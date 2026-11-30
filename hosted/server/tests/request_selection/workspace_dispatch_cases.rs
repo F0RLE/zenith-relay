@@ -558,10 +558,6 @@ async fn two_text_workers_serve_small_workspaces_under_continuous_shared_supply_
     const ROUNDS: usize = 6;
     const PROBE_INTERVAL: Duration = Duration::from_secs(2);
     let f = Fixture::new().await;
-    sqlx::query("ALTER DATABASE postgres SET track_functions='all'")
-        .execute(&f.admin)
-        .await
-        .unwrap();
     let workers = text_workers(&f).await;
     let quiet = [
         fund_quiet_workspace(&f, "load-quiet-a").await,
@@ -640,7 +636,6 @@ async fn two_text_workers_serve_small_workspaces_under_continuous_shared_supply_
                     &b
                 ),
             );
-            eprintln!("shared-supplier probe {round}: {:?}, {:?}", left.1, right.1);
             delays.extend([left.1, right.1]);
             for receipt in [left.0, right.0] {
                 verify_receipt(&f.admin, receipt, f.b.item, 3500, 1600, "1600").await;
@@ -697,36 +692,6 @@ async fn two_text_workers_serve_small_workspaces_under_continuous_shared_supply_
         delays[delays.len() / 2].as_millis(),
         delays.last().unwrap().as_millis()
     );
-    report_dispatch_profile(&f.admin).await;
-}
-
-async fn report_dispatch_profile(db: &PgPool) {
-    let stats = sqlx::query_as::<_, (String, i64, i64, i64)>(
-        "SELECT funcname,calls,total_time::bigint,self_time::bigint
-         FROM pg_stat_user_functions WHERE schemaname='relay_hosted' AND calls>0
-         ORDER BY self_time DESC LIMIT 20",
-    )
-    .fetch_all(db);
-    let timing = sqlx::query_as::<_, (i64, Option<i64>, Option<i64>)>(
-        "SELECT count(*), avg(extract(epoch FROM claimed_at-started_at)*1000)::bigint,
-            avg(extract(epoch FROM closed_at-claimed_at)*1000)::bigint
-         FROM relay_hosted.text_requests WHERE NOT streaming AND closed_at IS NOT NULL",
-    )
-    .fetch_one(db);
-    if let Ok((stats, timing)) = tokio::time::timeout(Duration::from_millis(500), async {
-        tokio::join!(stats, timing)
-    })
-    .await
-    {
-        eprintln!(
-            "fixture DB (function, calls, total ms, self ms): {:?}",
-            stats.ok()
-        );
-        eprintln!(
-            "fixture JSON (completed, queue ms, active ms): {:?}",
-            timing.ok()
-        );
-    }
 }
 
 async fn load_response(
@@ -750,10 +715,6 @@ async fn load_response(
                 .await
                 .ok()
                 .and_then(Result::ok);
-            static PROFILE_REPORTED: AtomicBool = AtomicBool::new(false);
-            if !PROFILE_REPORTED.swap(true, SeqCst) {
-                report_dispatch_profile(db).await;
-            }
             panic!(
                 "{op} after {elapsed:?}: {error:?}; open requests (state, total, waiting): {open:?}"
             );
