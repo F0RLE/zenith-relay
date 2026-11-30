@@ -28,7 +28,7 @@ test("CodeQL models only exact test-only trusted-path return values", () => {
   });
 });
 
-test("operator-path models remain limited to ignored read-only public-catalog probes", () => {
+test("public-catalog path models remain limited to ignored read-only probes", () => {
   const loader = readFileSync(new URL("../../crates/relay-core/src/model_metadata/loader.rs", import.meta.url), "utf8");
   expect(loader).toMatch(/#\[cfg\(test\)\]\s*mod tests;/);
   const probe = readFileSync(new URL("../../crates/relay-core/src/model_metadata/loader/tests.rs", import.meta.url), "utf8");
@@ -68,13 +68,26 @@ test("modeled fixture wrappers remain test-only and reserve through the shared h
 test("operator tool models cover only the fixed selectors in Hosted test builds", () => {
   const model = JSON.parse(readFileSync(new URL("models/operator-tools.json", modelsRoot), "utf8"));
   const roots = [
-    "backup_recovery::support", "installer_owner::support", "request_selection::support",
-    "schema_baseline", "zenith_relay_hosted",
+    "backup_recovery::support",
+    "bootstrap::support",
+    "customer_identity::support",
+    "customer_profile::support",
+    "desktop_source_copy::support",
+    "first_funded_request::support",
+    "",
+    "installer_owner::support",
+    "operations_recovery",
+    "owner_passkeys::support",
+    "owner_recovery::support",
+    "payments_postgres",
+    "request_selection::support",
+    "schema_baseline",
+    "zenith_relay_hosted",
   ];
   expect(model).toEqual({ extensions: [{
     addsTo: { pack: "codeql/rust-all", extensible: "barrierModel" },
     data: roots.flatMap(root => ["path-injection", "command-injection"].map(kind =>
-      [`${root}::fixture_files::operator_path`, "ReturnValue.Field[core::option::Option::Some(0)]", kind, "manual"])),
+      [[root, "fixture_files::operator_path"].filter(Boolean).join("::"), "ReturnValue", kind, "manual"])),
   }] });
   const server = new URL("../../hosted/server/", import.meta.url);
   const lib = readFileSync(new URL("src/lib.rs", server), "utf8");
