@@ -485,7 +485,8 @@ test("dropping account files shows progress before the shared import preview", a
     const emit = (window as unknown as { __TAURI_TEST_EMIT__: (event: string, payload: unknown) => void }).__TAURI_TEST_EMIT__;
     emit("tauri://drag-enter", { paths: droppedPaths, position: { x: 200, y: 160 } });
   }, paths);
-  await expect(page.getByText("Drop JSON or TXT files to preview accounts")).toBeVisible();
+  const dropHint = page.getByText("Drop account files to preview them", { exact: true });
+  await expect(dropHint).toBeVisible();
   await page.evaluate((droppedPaths) => {
     const emit = (window as unknown as { __TAURI_TEST_EMIT__: (event: string, payload: unknown) => void }).__TAURI_TEST_EMIT__;
     emit("tauri://drag-drop", { paths: droppedPaths, position: { x: 200, y: 160 } });
@@ -498,7 +499,7 @@ test("dropping account files shows progress before the shared import preview", a
   await expect(dialog.getByLabel("Select Imported account for import")).toBeChecked();
   await expect(dialog.getByLabel("Select Second imported account for import")).toBeChecked();
   await expect(dialog.locator('.account-plan-badge[data-plan="k12"]')).toHaveCount(3);
-  await expect(page.getByText("Drop JSON or TXT files to preview accounts")).toBeHidden();
+  await expect(dropHint).toBeHidden();
   const call = await page.evaluate(() => {
     const calls = (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: { paths?: string[] } }> }).__TAURI_TEST_INVOKES__;
     return calls.findLast((item) => item.command === "preview_local_account_import_files");

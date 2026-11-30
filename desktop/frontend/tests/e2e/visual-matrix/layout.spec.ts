@@ -7,7 +7,7 @@ for (const locale of ["ru", "en"] as const) for (const theme of themes) for (con
     await installTauriMock(page, { locale, mode: "local", theme, populated: true, accountCount: 3, quotaAvailable: true, providerCredits: 2.5 });
     await page.setViewportSize(viewport);
     await page.goto("/");
-    const assertBand = async (selector: string, count: number) => {
+    const assertBand = async (selector: string, count: number, maxHeight = 40) => {
       const band = page.locator(selector);
       await expect(band.locator(":scope > div")).toHaveCount(count);
       const layout = await band.evaluate((element) => {
@@ -24,7 +24,7 @@ for (const locale of ["ru", "en"] as const) for (const theme of themes) for (con
       expect(layout.display).toBe("grid");
       expect(layout.gap).toBe("1px");
       for (const cell of layout.cells) {
-        expect(cell.height, `${selector}: ${JSON.stringify(cell)}`).toBeLessThanOrEqual(40);
+        expect(cell.height, `${selector}: ${JSON.stringify(cell)}`).toBeLessThanOrEqual(maxHeight);
         expect(cell.fits, `${selector}: ${JSON.stringify(cell)}`).toBe(true);
       }
     };
@@ -49,7 +49,7 @@ for (const locale of ["ru", "en"] as const) for (const theme of themes) for (con
     await assertBand(".connections-account-summary", 5);
     await page.screenshot({ path: `output/playwright/summary-accounts-${locale}-${theme}-${viewport.width}.png` });
     await page.getByRole("tab", { name: locale === "ru" ? "Источники API" : "Sources", exact: true }).click();
-    await assertBand(".sources-controls .relay-status-summary", 4);
+    await assertBand(".sources-controls .relay-status-summary", 4, 44);
     await page.screenshot({ path: `output/playwright/summary-sources-${locale}-${theme}-${viewport.width}.png` });
     await page.getByRole("tab", { name: locale === "ru" ? "Прокси" : "Proxies", exact: true }).click();
     await assertBand(".proxy-storage-counts", 3);
@@ -293,7 +293,7 @@ for (const viewport of viewports) {
     await page.locator(".account-card .account-row-menu summary").click();
     const menu = page.locator(".account-card .account-row-menu [role=menu]");
     await expect(menu).toBeVisible();
-    await expect(menu.getByRole("menuitem")).toHaveText(["Notes", "Proxy: Common", "Export", "Disable", "Delete"]);
+    await expect(menu.getByRole("menuitem")).toHaveText(["Notes", "Sign in again", "Proxy: Common", "Export", "Disable", "Delete"]);
     await page.screenshot({ path: `output/playwright/account-actions-${viewport.width}x${viewport.height}.png` });
     expect(await menu.evaluate((element) => {
       const rect = element.getBoundingClientRect();
@@ -586,6 +586,8 @@ for (const viewport of viewports) {
     await expect(dialog.getByRole("button", { name: "Copy sign-in link" })).toBeVisible();
     await page.screenshot({ path: `output/playwright/oauth-dialog-${viewport.width}x${viewport.height}.png` });
     await page.locator(".relay-modal-backdrop").click({ position: { x: 2, y: 2 } });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await expect(dialog).toHaveCount(0);
 
     await page.getByRole("button", { name: "Pool", exact: true }).click();

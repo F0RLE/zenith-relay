@@ -43,14 +43,14 @@ for (const guide of [
       await expect(chartTable).toHaveCount(1);
       await expect(chartTable.locator("tbody tr")).toHaveCount(5);
       await expect(document).toContainText(guide.locale === "ru"
-        ? "Codex — обычное переключение аккаунтов в установленном Codex"
-        : "Codex — switch the account used by the installed Codex client");
+        ? "Codex — для переключения аккаунтов в Codex."
+        : "Codex lets you switch accounts in Codex.");
       await expect(document).toContainText(guide.locale === "ru"
-        ? "Excel / Basis Points (BPS) — работа аккаунта через пул Relay"
-        : "Excel / Basis Points (BPS) — use the account in Relay's pool");
+        ? "Excel / Basis Points — для запросов через Excel и просмотра квоты аккаунта."
+        : "Excel / Basis Points lets you send requests through Excel and see the account's quota.");
       await expect(document).toContainText(guide.locale === "ru"
-        ? "более прямой путь сам по себе не делает её стабильнее"
-        : "a shorter protocol path does not imply greater stability");
+        ? "BPS и SIWC добавляются в пул вручную"
+        : "BPS and SIWC require manual pool admission");
       await chartTable.evaluate((table) => table.scrollIntoView({ block: "start" }));
       await page.screenshot({ path: testInfo.outputPath("help-charts.png") });
       await openContents();

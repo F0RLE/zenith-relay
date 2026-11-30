@@ -177,7 +177,8 @@ for (const locale of ["ru", "en"] as const) {
       await expect(selection).toHaveAttribute("aria-pressed", "false");
       await expect(card.getByRole("button", { name: russian ? "Часовой пояс прокси" : "Proxy timezone", exact: true })).toHaveCount(0);
       await card.locator(".account-row-menu summary").click();
-      await expect(page.getByRole("menuitem")).toHaveText(russian ? ["Название прокси", "Удалить"] : ["Rename proxy", "Delete"]);
+      await expect(card.getByRole("menuitem")).toHaveText(russian
+        ? ["Название прокси", "Экспортировать", "Удалить"] : ["Rename proxy", "Export", "Delete"]);
       await page.keyboard.press("Escape");
       await expect(card).not.toContainText("203.0.113.42");
       await expect(card).not.toContainText("Europe/Amsterdam");

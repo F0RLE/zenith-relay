@@ -320,15 +320,18 @@ for (const locale of ["en", "ru"] as const) {
       accountPlanType: null, accountQuotaMissing: true, quotaRefreshStatus: "pending",
     });
     await page.goto("/");
-    await page.getByRole("button", { name: locale === "ru" ? "Подключения" : "Connections", exact: true }).click();
-    const card = page.locator(".account-card").first();
-    await expect(card.locator(".account-plan-badge")).toHaveText(locale === "ru" ? "Тариф не передан" : "Plan not provided");
-    await expect(card.locator(".account-quota-refresh-state")).toHaveText(locale === "ru" ? "Квота не передана" : "Quota not provided");
-    await expect(card.locator(".quota-meter")).toHaveCount(0);
-    await page.getByRole("button", { name: locale === "ru" ? "Пул" : "Pool", exact: true }).click();
-    const member = page.locator('.pool-member-card[data-member-kind="account"]').first();
-    await expect(member.locator(".account-plan-badge")).toHaveText(locale === "ru" ? "Тариф не передан" : "Plan not provided");
-    await expect(member.locator(".account-quota-refresh-state")).toHaveText(locale === "ru" ? "Квота не передана" : "Quota not provided");
+    const russian = locale === "ru";
+    for (const [pageName, selector] of [
+      [russian ? "Подключения" : "Connections", ".account-card"],
+      [russian ? "Пул" : "Pool", '.pool-member-card[data-member-kind="account"]'],
+    ] as const) {
+      await page.getByRole("button", { name: pageName, exact: true }).click();
+      const card = page.locator(selector).first();
+      await expect(card.locator(".account-plan-badge")).toHaveText(russian ? "Тариф не передан" : "Plan not provided");
+      const signIn = card.getByRole("group", { name: russian ? "Войти для квоты" : "Sign in to see quota" });
+      await expect(signIn.getByRole("button")).toHaveCount(2);
+      await expect(card.locator(".quota-meter")).toHaveCount(0);
+    }
   });
 
   test(`SIWC exports only its registration-preserving format (${locale})`, async ({ page }) => {

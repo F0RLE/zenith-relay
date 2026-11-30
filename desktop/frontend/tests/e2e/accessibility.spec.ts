@@ -85,7 +85,9 @@ for (const [locale, connections, signIn, title] of [
     await page.getByRole("button", { name: title, exact: true }).click();
     const help = page.getByRole("dialog", { name: title, exact: true });
     await expect(help.getByRole("listitem").locator("strong")).toHaveText(["ChatGPT (SIWC)", "Excel / Basis Points", "Codex"]);
-    await expect(help.locator("article > p")).toHaveText(/тот же аккаунт.*Excel или Codex|same account through Excel or Codex/);
+    await expect(help.locator("article > p")).toHaveText(locale === "ru"
+      ? /выберите Excel или Codex и войдите в тот же аккаунт/
+      : /choose Excel or Codex and sign in to the same account/);
     await help.screenshot({ path: testInfo.outputPath("sign-in-methods.png") });
   });
 }
