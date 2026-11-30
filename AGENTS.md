@@ -23,6 +23,8 @@ Load guidance for the affected task only:
   [SIWC development](.agents/skills/relay-siwc-development/SKILL.md).
 - Sign-in/import/reauthentication: [connectors](.agents/skills/relay-account-connectors/SKILL.md).
 - Pool admission/renewal/quota/removal: [lifecycle](.agents/skills/relay-account-pool-lifecycle/SKILL.md).
+- Relay interface design, layout, accessibility, or UX writing: use the project
+  [Impeccable skill](.agents/skills/impeccable/SKILL.md). Skip it for literal text replacements and backend-only work.
 - Frontend-to-Rust commands: [Tauri commands](.agents/skills/tauri-calling-rust/SKILL.md).
 - Rust-to-frontend events/progress: [Tauri events](.agents/skills/tauri-calling-frontend/SKILL.md).
 - Agent instructions and skills: [agent guidance](docs/CONTRIBUTING.md#agent-guidance).
@@ -61,6 +63,11 @@ preserves newer user logins.
 Use the affected [checks](docs/CONTRIBUTING.md#verification); broaden only for a
 changed contract or unresolved failure. Documentation edits use content/link
 and diff checks. Release gates remain separate.
+
+Set the repository working directory explicitly for file probes. In PowerShell,
+read `rg`'s `$LASTEXITCODE` immediately: `1` is an empty search result, not a
+failure. Preserve other failures; for required reads, use
+`Get-Content -LiteralPath ... -ErrorAction Stop`.
 
 Workspace task/authorization rules apply when that file is present. For a
 standalone checkout, preserve unrelated work, complete authorized local edits
