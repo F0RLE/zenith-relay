@@ -4,6 +4,7 @@
 .hosted-app .table-status[data-status="warning"] { color: var(--warning); }
 .hosted-app .usage-page .request-table :is(th, td) { padding: 12px 6px; overflow-wrap: anywhere; }
 .hosted-app .usage-page .request-table th { font-size: 13px; line-height: 18px; }
+.hosted-app .usage-page .request-table th[data-column="status"] { white-space: nowrap; }
 .hosted-app .usage-page .request-table td { font-size: 14px; line-height: 20px; }
 .hosted-app .usage-page .request-table .model-name { font: 600 14px/20px var(--font-body); }
 .hosted-app .usage-page .request-table :is(th, td):is([data-column="model"], [data-column="reasoning"], [data-column="protocol"], [data-column="tier"], [data-column="key"]) { text-align: start; }
@@ -19,7 +20,7 @@
 .hosted-app .usage-page .pagination { font-size: 13px; }
 
 .request-table col[data-column="time"] { width: 8.5%; }
-.request-table col[data-column="status"] { width: 5%; }
+.request-table col[data-column="status"] { width: max(64px, 5%); }
 .request-table col[data-column="model"] { width: 13%; }
 .request-table col[data-column="reasoning"] { width: 12%; }
 .request-table col[data-column="protocol"], .request-table col[data-column="speed"] { width: 8.5%; }
@@ -30,7 +31,6 @@
 .request-table col[data-column="request"] { width: 52px; }
 @container relay-page (width > 1060px) {
   .request-table[data-layout="compact"] col[data-column="time"] { width: 11%; }
-  .request-table[data-layout="compact"] col[data-column="status"] { width: 56px; }
   .request-table[data-layout="compact"] col[data-column="model"] { width: auto; }
   .request-table[data-layout="compact"] col[data-column="reasoning"] { width: 15%; }
   .request-table[data-layout="compact"] col[data-column="key"] { width: 11%; }
@@ -41,7 +41,6 @@
 @container relay-page (max-width: 1060px) {
   .request-table :is([data-column="protocol"], [data-column="tier"], [data-column="speed"]) { display: none; }
   .request-table col[data-column="time"] { width: 11%; }
-  .request-table col[data-column="status"] { width: 56px; }
   .request-table col[data-column="model"] { width: auto; }
   .request-table col[data-column="reasoning"] { width: 15%; }
   .request-table col[data-column="key"] { width: 11%; }
