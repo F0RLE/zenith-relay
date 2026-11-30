@@ -2,8 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import type { CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { hasTooltipKeyboardFocus, isTooltipFocusSuppressed } from "./focus";
-import { positionTooltip } from "./tooltipPosition";
-import type { TooltipPosition } from "./tooltipPosition";
+import { positionTooltip, type TooltipPosition } from "../../../../../../../shared/frontend/tooltipPosition";
 
 export function mergeDescribedBy(...values: Array<string | undefined>) {
   const describedByIds = new Set(values.flatMap((describedByValue) => describedByValue?.split(/\s+/).filter(Boolean) ?? []));
@@ -123,8 +122,8 @@ export function useTooltip<T extends HTMLElement>(label: string) {
       style={position ? {
         left: position.left,
         top: position.top,
-        "--relay-tooltip-arrow-left": `${position.arrowLeft}px`,
-        "--relay-tooltip-arrow-top": `${position.arrowTop}px`,
+        "--tooltip-arrow-x": `${position.arrowLeft}px`,
+        "--tooltip-arrow-y": `${position.arrowTop}px`,
       } as CSSProperties : undefined}
     >
       {label}

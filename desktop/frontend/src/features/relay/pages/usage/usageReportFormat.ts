@@ -1,9 +1,7 @@
 import type { TFunction } from "i18next";
-import type { ErrorOrigin, ToolUseDiagnostics, UsageTotals } from "../../api/types";
-import { formatNumber } from "../../numberFormatting";
+import type { ErrorOrigin, ToolUseDiagnostics } from "../../api/types";
+import { formatNumber } from "../../../../../../../shared/frontend/numberFormatting";
 import { normalizeReasoningEffort } from "../../poolFormatting";
-import { observedTokensPerSecond } from "../../usageSpeed";
-import { totalsFromRows } from "./usageData";
 import type { CodexRequestOrigin, UsageRow } from "./usageData";
 
 export function formatTiming(ttft: number | null, duration: number, locale: string, t: TFunction) {
@@ -22,25 +20,6 @@ export function missingRequiredToolCall(tools: ToolUseDiagnostics | null | undef
   return Boolean(tools && tools.forwardedToolCount > 0 && tools.toolCallCount === 0
     && tools.terminalOutput === "text" && (tools.toolChoice === "required" || tools.toolChoice === "specific"));
 }
-
-export type AggregateRow = {
-  name: string;
-  requests: number;
-  success: number;
-  inputTokens: number;
-  cachedInputTokens: number;
-  cachedInputSamples: number;
-  cacheWriteInputTokens: number;
-  cacheWriteInputSamples: number;
-  reasoningTokens: number;
-  outputTokens: number;
-  tokens: number;
-  ttft: number;
-  ttftCount: number;
-  duration: number;
-  generationSpeed: number | null;
-  apiEquivalent: UsageTotals["apiEquivalent"];
-};
 
 export function formatDurationMs(elapsedMs: number | null, locale: string, t: TFunction): string {
   if (elapsedMs == null || !Number.isFinite(elapsedMs)) return "—";
@@ -139,36 +118,4 @@ export function prefixErrorOrigin(origin: ErrorOrigin | null | undefined, messag
   const label = origin === "account" ? "Account" : origin === "provider" ? "Provider" : "Relay";
   const unprefixed = message.replace(/^(?:Account|Provider|Relay):\s*/i, "");
   return `${label}: ${unprefixed}`;
-}
-
-export function aggregateRowsFromUsage(rows: UsageRow[], field: "model" | "connection", unknown: string): AggregateRow[] {
-  const groups = new Map<string, UsageRow[]>();
-  for (const row of rows) {
-    const key = row[field] || unknown;
-    const group = groups.get(key);
-    if (group) group.push(row);
-    else groups.set(key, [row]);
-  }
-  return [...groups.entries()].map(([groupLabel, groupRows]) => aggregateRowFromTotals(groupLabel, totalsFromRows(groupRows)));
-}
-
-export function aggregateRowFromTotals(rowLabel: string, totals: UsageTotals): AggregateRow {
-  return {
-    name: rowLabel,
-    requests: totals.requests,
-    success: totals.successfulRequests,
-    inputTokens: totals.inputTokens,
-    cachedInputTokens: totals.cachedInputTokens,
-    cachedInputSamples: totals.cachedInputSamples,
-    cacheWriteInputTokens: totals.cacheWriteInputTokens ?? 0,
-    cacheWriteInputSamples: totals.cacheWriteInputSamples ?? 0,
-    reasoningTokens: totals.reasoningTokens,
-    outputTokens: totals.outputTokens,
-    tokens: totals.totalTokens,
-    ttft: totals.ttftMs,
-    ttftCount: totals.ttftSamples,
-    duration: totals.latencyMs,
-    generationSpeed: observedTokensPerSecond(totals.generationOutputTokens, totals.generationMs),
-    apiEquivalent: totals.apiEquivalent,
-  };
 }

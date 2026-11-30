@@ -56,7 +56,7 @@ test("pool preserves backend order when linked quota expires while idle", async 
   expect(mutations).toHaveLength(0);
 });
 
-test("quota waits place weekly exhaustion after temporary five-hour waits", async ({ page }) => {
+test("quota waits follow the backend member order instead of the quota clocks", async ({ page }) => {
   await installTauriMock(page, { locale: "en", populated: true, accountCount: 6 });
   await page.goto("/");
   await page.evaluate(async () => {
@@ -92,7 +92,11 @@ test("quota waits place weekly exhaustion after temporary five-hour waits", asyn
     });
     runtime.gateway.poolRouting = { ...runtime.gateway.poolRouting!, version: 3, mode: "automatic",
       members: runtime.accounts.map((account) => ({ kind: "account", id: account.id, weight: 1, maxConcurrency: 0 })) };
-    runtime.gateway.poolRotation = { preset: "recommended", memberOrder: [3, 4, 1, 0, 2, 5].map((index) => `account:${runtime.accounts[index]!.id}`) };
+    const key = (index: number) => `account:${runtime.accounts[index]!.id}`;
+    runtime.gateway.poolRotation = {
+      preset: "recommended",
+      memberOrder: [3, 0, 4, 1, 2, 5].map(key),
+    };
     runtime.gateway.routingOrder = runtime.accounts.map((account, index) => ({
       candidateId: account.id, kind: "oauth_account", available: index === 3,
       quotaWait: index !== 3 && index !== 5, inFlight: 0, activeRequestCount: 0,
@@ -109,7 +113,7 @@ test("quota waits place weekly exhaustion after temporary five-hour waits", asyn
   await page.getByRole("button", { name: "Pool", exact: true }).click();
   const cards = page.locator(".pool-member-card");
   await expect(cards.locator(".pool-member-name")).toHaveText([
-    "Ready", "Primary wait soon", "Primary wait late", "Weekly exhausted", "Both exhausted", "Disabled",
+    "Ready", "Weekly exhausted", "Primary wait soon", "Primary wait late", "Both exhausted", "Disabled",
   ]);
   await expect(cards.nth(1).locator(".pool-member-kind-icon")).toHaveAttribute("data-status", "warning");
   await expect(cards.nth(3).locator(".pool-member-kind-icon")).toHaveAttribute("data-status", "warning");
@@ -281,8 +285,9 @@ for (const width of [1160, 390]) {
     await activity("account_synthetic", 21, 1);
     await expect(firstAccount).toHaveAttribute("data-current", "true");
     // No full state event: activity must refresh the authoritative rank before the 5s fallback.
-    // The next-candidate badge is intentionally absent; wait for the snapshot itself.
+    // The summary only displays the new candidate after the scheduler acknowledges the event.
     await expect.poll(async () => page.evaluate(() => (window as unknown as { __POOL_ORDER_READS__: number }).__POOL_ORDER_READS__), { timeout: 2_000 }).toBe(readsBeforeActivity + 1);
+    await expect(page.getByRole("group", { name: "Следующий кандидат" })).toContainText("Account 2");
     await expect(cards.locator(".pool-member-name")).toHaveText(["Account 1", "Account 2", "Example compatible API"], { timeout: 2_000 });
     await expect(page.locator(".pool-member-card[data-next], .pool-member-card.next")).toHaveCount(0);
 

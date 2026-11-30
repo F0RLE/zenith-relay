@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { buildProxyBindings, latestProxyCheck, proxyTimezone } from "../src/features/relay/pages/connections/proxyStorageModel";
+import type { ProxyCheckResult, ProxyPoolEntry } from "../src/features/relay/api/types";
+import { buildProxyBindings, filterProxyRows, latestProxyCheck, proxyStorageRows, proxyTimezone } from "../src/features/relay/pages/connections/proxyStorageModel";
 
 describe("proxy storage bindings", () => {
   test("new background observations replace an older manual check", () => {
@@ -47,5 +48,40 @@ describe("proxy storage bindings", () => {
     });
     expect(bindings.get("proxy-a")).toEqual({ accountNames: [], sourceNames: ["Other"], isCommon: false });
     expect(bindings.get("proxy-b")).toEqual({ accountNames: [], sourceNames: ["First", "Second"], isCommon: false });
+  });
+
+  test("search shares the newest projected check with display and retains binding and declared metadata", () => {
+    const saved: ProxyCheckResult = {
+      proxyId: "proxy-a", checkedAtMs: 1, elapsedMs: 1, ip: "203.0.113.9",
+      countryCode: "NL", errorCode: null, city: "Amsterdam",
+    };
+    const manual: ProxyCheckResult = {
+      ...saved, checkedAtMs: 2, ip: "203.0.113.10", countryCode: "JP",
+      city: "Tokyo", region: "Kanto", timezone: null,
+    };
+    let savedReads = 0;
+    const entries: ProxyPoolEntry[] = [{
+      id: "proxy-a", label: "East exit", endpoint: "east.example:443", assignedAccountIds: ["a"],
+      countryCode: "FR", region: "Île-de-France", createdAtMs: 1, timezone: "Europe/Amsterdam",
+      get lastCheck() { savedReads += 1; return saved; },
+    }, {
+      id: "proxy-b", endpoint: "west.example:443", assignedAccountIds: [],
+      countryCode: null, region: null, createdAtMs: 2, timezone: "Europe/Amsterdam",
+    }];
+    const bindings = buildProxyBindings({
+      entries, accounts: [{ id: "a", label: "Example account" }],
+      sources: [{ proxyId: "proxy-a", name: "Example source" }],
+      commonProxyId: null, unknownAccountLabel: "Unknown",
+    });
+    const rows = proxyStorageRows(entries, bindings, { "proxy-a": { pending: true, result: manual } });
+    expect(rows[0]?.lastCheck).toBe(manual);
+    expect(rows[0]?.pending).toBe(true);
+    expect(filterProxyRows(rows, " ")).toBe(rows);
+    for (const query of [" tokYO ", "203.0.113.10", "Kanto", "East exit", "east.example", "France", "example account", "example source"]) {
+      expect(filterProxyRows(rows, query).map(({ entry }) => entry.id)).toEqual(["proxy-a"]);
+    }
+    expect(filterProxyRows(rows, "203.0.113.9")).toEqual([]);
+    expect(filterProxyRows(rows, "Europe/Amsterdam").map(({ entry }) => entry.id)).toEqual(["proxy-b"]);
+    expect(savedReads).toBe(1);
   });
 });

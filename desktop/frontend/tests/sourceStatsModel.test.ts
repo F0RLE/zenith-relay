@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { SourceStats } from "../src/features/relay/api/types";
-import { formatSourceAmount, projectedSourceStats, settledSourceStats, sourceStatsAmounts, sourceStatsStatus } from "../src/features/relay/sourceStatsModel";
+import { formatSourceAmount, sourceStatsAmounts, sourceStatsStatus } from "../../../shared/frontend/sourceStats";
+import { projectedSourceStats, settledSourceStats } from "../src/features/relay/sourceStatsModel";
 
 const legacy: SourceStats = { provider: "zenith", balanceMicroUsd: 0, spentMicroUsd: 1_000_000, requests: null, totalTokens: null };
 

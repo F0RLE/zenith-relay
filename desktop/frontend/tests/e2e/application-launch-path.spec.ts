@@ -221,6 +221,42 @@ test("refresh reads native settings without starting a proxy probe or claiming a
   expect((await calls(page)).filter(({ command }) => command === "check_local_stored_proxy")).toEqual([]);
 });
 
+test("a late Claude connection read cannot overwrite settings reloaded on focus", async ({ page }) => {
+  await installTauriMock(page, { locale: "en", mode: "local", populated: true });
+  await page.goto("/");
+  await page.evaluate(() => {
+    const host = window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (name: string, args?: unknown, options?: unknown) => Promise<unknown> };
+      finishStaleConnectionRead?: () => void;
+    };
+    const invoke = host.__TAURI_INTERNALS__.invoke.bind(host.__TAURI_INTERNALS__);
+    host.__TAURI_INTERNALS__.invoke = (name, args, options) => {
+      if (name !== "get_application_connection") return invoke(name, args, options);
+      if (host.finishStaleConnectionRead) return Promise.resolve({
+        proxyId: null, nativeSupported: true, status: "default", revision: "0",
+      });
+      return new Promise((resolve) => {
+        host.finishStaleConnectionRead = () => resolve({
+          proxyId: "proxy_synthetic_1", nativeSupported: true, status: "saved", revision: "stale",
+        });
+      });
+    };
+  });
+  const connection = await openClaudeConnection(page);
+  await expect(connection.locator(".application-connection-status")).toHaveClass(/is-pending/);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  const defaultChoice = connection.getByRole("button", { name: "Connection: As usual" });
+  await expect(defaultChoice).toBeEnabled();
+  await page.evaluate(async () => {
+    (window as unknown as { finishStaleConnectionRead: () => void }).finishStaleConnectionRead();
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  });
+  await expect(defaultChoice).toBeEnabled();
+  await chooseOption(page, connection, "Connection", "proxy_synthetic_1");
+  expect((await calls(page)).filter(({ command }) => command === "set_application_connection").at(-1)?.args)
+    .toEqual({ application: "claude-desktop", proxyId: "proxy_synthetic_1", expectedRevision: "0" });
+});
+
 test("unsupported Claude configurations disable saving without offering a service", async ({ page }) => {
   await installTauriMock(page, { locale: "en", claudeConnectionSupported: false });
   await page.goto("/");

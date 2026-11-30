@@ -23,21 +23,6 @@
   min-width: 0;
 }
 
-.gateway-opencode-panel {
-  min-height: 320px;
-  display: flex;
-  flex-direction: column;
-}
-
-.gateway-opencode-development {
-  flex: 1;
-  display: grid;
-  place-items: center;
-  color: var(--relay-muted);
-  font-size: 13px;
-  text-align: center;
-}
-
 .gateway-page:has(> .gateway-empty-tab-panel) {
   min-height: 100%;
   display: flex;

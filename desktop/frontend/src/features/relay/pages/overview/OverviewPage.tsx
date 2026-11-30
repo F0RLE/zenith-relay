@@ -1,4 +1,4 @@
-import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, ArrowRight, CircleAlert, Play, Square, Users } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { relayCommands } from "../../api/commands";
@@ -9,11 +9,12 @@ import { useRelayState } from "../../state/RelayStateProvider";
 import { useSavedChoice } from "../../state/usePendingFlag";
 import { useRelayUsageContext } from "../../state/relayStateContext";
 import { readRelayPreference, removeRelayPreference, writeRelayPreference } from "../../state/relayPreferences";
-import { emptyUsageTotals, formatCompactNumber } from "../../usageTotals";
+import { formatCompactNumber } from "../../usageTotals";
 import { getCachedOverviewAnalytics, isOverviewAnalyticsFresh, loadOverviewAnalytics } from "./overviewAnalyticsCache";
-import { analyticsFromPage, chartWindows, DAY_MS, HOUR_MS, localSamples, type Analytics, type AnalyticsScope, type Range } from "./overviewAnalyticsModel";
+import { analyticsFromReport, chartWindows, DAY_MS, HOUR_MS, type Analytics, type AnalyticsScope, type Range } from "./overviewAnalyticsModel";
 import AnalyticsPanel from "./OverviewAnalytics";
-import WeeklyCapacityChart from "./WeeklyCapacityChart";
+import { OverviewMetrics } from "./OverviewMetrics";
+const WeeklyCapacityChart = lazy(() => import("./WeeklyCapacityChart"));
 
 export function OverviewPage() {
   const { t, i18n } = useTranslation();
@@ -112,7 +113,7 @@ export function OverviewPage() {
       includePoolMembers: false,
       ...(analyticsScopeQuery ? { sourceOrAccountQuery: analyticsScopeQuery } : {}),
     };
-    const load = () => relayCommands.localUsagePage(usageQuery).then((page) => analyticsFromPage(page.totals, page.buckets, localSamples(page.events), windows));
+    const load = () => relayCommands.localUsagePage(usageQuery).then(analyticsFromReport);
     loadOverviewAnalytics(usageScope, load, usageChanged, signal)
       .then((analyticsResult) => {
         if (!analyticsResult) {
@@ -129,11 +130,9 @@ export function OverviewPage() {
     return () => controller.abort();
   }, [mode, range, runtimeReady, usageRevision, usageAvailable, usageScope, analyticsScopeQuery, windowEndMs, windowStartMs, windows]);
 
-  const totals = analytics?.totals ?? emptyUsageTotals();
-  const requests = totals.requests;
+  const totals = analytics?.totals;
   const models = runtime?.gateway.visibleModelIds.length ?? 0;
   const healthy = [...(runtime?.sources ?? []), ...(runtime?.accounts ?? []).filter((account) => !account.routeInactive)].filter((poolMember) => poolMember.enabled).length;
-  const errors = Math.max(0, totals.requests - totals.successfulRequests);
 
   const primary = <>
     <Button
@@ -162,12 +161,12 @@ export function OverviewPage() {
   </>;
 
   return <section className="relay-page"><PageHeader title={t("nav.overview")} actions={runtimeReady ? primary : undefined} />
-      <div className="metric-band overview-metrics">
-        <div><Activity aria-hidden /><span>{t("overview.requestsToday")}</span><strong>{analytics ? formatCompactNumber(requests, locale) : "—"}</strong></div>
-        <div><Users aria-hidden /><span>{t("overview.healthy")}</span><strong>{runtime ? healthy : "—"}</strong></div>
-        <div><ArrowRight aria-hidden /><span>{t("overview.models")}</span><strong>{runtime ? models || "-" : "—"}</strong></div>
-        <div><CircleAlert aria-hidden /><span>{t("overview.errors")}</span><strong>{analytics ? formatCompactNumber(errors, locale) : "—"}</strong></div>
-      </div>
+      <OverviewMetrics items={[
+        { icon: <Activity aria-hidden />, label: t("overview.requestsToday"), value: totals ? formatCompactNumber(totals.requests, locale) : "—" },
+        { icon: <Users aria-hidden />, label: t("overview.healthy"), value: runtime ? healthy : "—" },
+        { icon: <ArrowRight aria-hidden />, label: t("overview.models"), value: runtime ? models || "-" : "—" },
+        { icon: <CircleAlert aria-hidden />, label: t("overview.errors"), value: totals ? formatCompactNumber(Math.max(0, totals.requests - totals.successfulRequests), locale) : "—" },
+      ]} />
       <AnalyticsPanel
         range={range}
         setRange={setRange}
@@ -179,7 +178,9 @@ export function OverviewPage() {
         setScope={setAnalyticsScope}
         scopeOptions={analyticsScopeOptions}
         capacity={mode === "local" && runtimeReady && !analyticsScopeSelection.startsWith("source:")
-          ? <WeeklyCapacityChart windows={windows} revision={runtime?.weeklyCapacityRevision ?? 0} {...(analyticsScopeQuery ? { accountId: analyticsScopeQuery } : {})} /> : null}
+          ? <Suspense fallback={null}>
+            <WeeklyCapacityChart windows={windows} revision={runtime?.weeklyCapacityRevision ?? 0} {...(analyticsScopeQuery ? { accountId: analyticsScopeQuery } : {})} />
+          </Suspense> : null}
       />
     {applicationDialog ? (
       <ApplicationPickerDialog

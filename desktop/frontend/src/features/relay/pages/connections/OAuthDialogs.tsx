@@ -1,23 +1,26 @@
 import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 import { ArrowRight, Check, ChevronDown, CircleAlert, CircleHelp, Clock3, Copy, ExternalLink, Loader2, Lock, Network } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import type { AccountLoginDraftRef } from "../../accountLoginDraft";
 import { relayCommands } from "../../api/commands";
-import type { OAuthClientKind, OAuthFlow, ProxyPoolEntry } from "../../api/types";
+import type { OAuthClientKind, OAuthFlow, ProxyPoolEntry, SignInNetwork } from "../../api/types";
 import { Button, Dialog, IconButton, copyText } from "../../components/Ui";
 import { AccountLoginNotes } from "../../components/AccountLoginNotes";
 import { secondsUntil, useRelativeTimeClock } from "../../hooks/useRelativeTimeClock";
 import { useTransientFlag } from "../../hooks/useTransientFlag";
 import { readRelayPreference, writeRelayPreference } from "../../state/relayPreferences";
 import { useRelayState } from "../../state/RelayStateProvider";
+import { proxyCountryName } from "./proxyStorageModel";
 import { isHttpProxyEndpoint, rememberedSignInProxyId } from "./signInProxyPreference";
 import { OAuthPage } from "./OAuthPage";
 
 const HelpTopicDialog = lazy(async () => ({ default: (await import("../../help/HelpCenter")).HelpTopicDialog }));
 const NOTES_EXPANDED = "relay.signInNotesExpanded";
 
-export function OAuthDialog({ flow, notesAccountId, onCancel, onUseProxy, onUseClient, starting = false }: {
+export function OAuthDialog({ flow, notesAccountId, loginDraft, onCancel, onUseProxy, onUseClient, starting = false }: {
   flow: OAuthFlow;
   notesAccountId?: string | undefined;
+  loginDraft: AccountLoginDraftRef;
   onCancel: () => Promise<void>;
   onUseProxy?: ((proxyId: string) => void) | undefined;
   onUseClient?: ((clientKind: OAuthClientKind) => void) | undefined;
@@ -209,8 +212,9 @@ export function OAuthDialog({ flow, notesAccountId, onCancel, onUseProxy, onUseC
           <span>{t("accounts.loginDetails")}</span>
           <ChevronDown aria-hidden />
         </button>
-        {notesOpen ? <AccountLoginNotes key={flow.loginId} {...(loginNotesAccountId ? { accountId: loginNotesAccountId } : {})} loginId={flow.loginId} /> : null}
+        {notesOpen ? <AccountLoginNotes key={loginNotesAccountId} {...(loginNotesAccountId ? { accountId: loginNotesAccountId } : {})} draftRef={loginDraft} /> : null}
       </section>
+      {flow.signInNetwork ? <SignInNetworkHint network={flow.signInNetwork} /> : null}
     </div>
   );
   return <>
@@ -219,6 +223,8 @@ export function OAuthDialog({ flow, notesAccountId, onCancel, onUseProxy, onUseC
       title={t("accounts.signIn")}
       headerActions={<IconButton label={t("accounts.signInHelp")} icon={<CircleHelp aria-hidden />} onClick={() => setHelpOpen(true)} />}
       onClose={requestClose}
+      closeOnBackdrop={false}
+      nativeEditMenu={flow.embedded === true}
     >
       {flow.embedded ? (
         <div className="oauth-workspace">
@@ -249,6 +255,25 @@ export function OAuthDialog({ flow, notesAccountId, onCancel, onUseProxy, onUseC
     ) : null}
     {helpOpen ? <Suspense fallback={null}><HelpTopicDialog topic="sign-in" onClose={() => setHelpOpen(false)} /></Suspense> : null}
   </>;
+}
+
+function SignInNetworkHint({ network }: { network: SignInNetwork }) {
+  const { t, i18n } = useTranslation();
+  const { fromFile, hint } = network;
+  const previousSignIn = hint.kind === "last_sign_in";
+  return <div className="oauth-network-hint">
+    <Network aria-hidden />
+    <dl>
+      {previousSignIn ? <>
+        <dt>{t(fromFile ? "accounts.signInNetwork.fileSignIn" : "accounts.signInNetwork.lastSignIn")}</dt>
+        <dd>{t("accounts.signInNetwork.viaProxy")}</dd>
+      </> : null}
+      {hint.countryCode ? <>
+        <dt>{t(previousSignIn ? "accounts.signInNetwork.proxyCountry" : "accounts.signInNetwork.fileProxy")}</dt>
+        <dd>{proxyCountryName(hint.countryCode, i18n.resolvedLanguage ?? i18n.language)}</dd>
+      </> : null}
+    </dl>
+  </div>;
 }
 
 function SignInProxyDialog({

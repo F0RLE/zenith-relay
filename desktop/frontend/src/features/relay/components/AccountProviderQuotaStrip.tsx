@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import type { AccountSummary } from "../api/types";
-import { formatNumber } from "../numberFormatting";
+import { formatNumber } from "../../../../../../shared/frontend/numberFormatting";
 
 const CREDIT_MICRO_UNITS = 1_000_000;
 

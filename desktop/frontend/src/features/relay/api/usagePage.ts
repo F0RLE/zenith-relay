@@ -1,6 +1,15 @@
 import type { LocalUsagePage, UsageQuery } from "./types";
+import { isUsageTotals } from "../usageTotals";
 
 type UsagePageReader = (query: UsageQuery) => Promise<LocalUsagePage>;
+
+export function hasUsagePageData(page: LocalUsagePage): boolean {
+  const validGroups = (groups: LocalUsagePage["models"]) => Array.isArray(groups) && groups.every((group) =>
+    group && typeof group.key === "string" && (group.label == null || typeof group.label === "string") && isUsageTotals(group.totals));
+  return (page.hasMore === undefined || typeof page.hasMore === "boolean")
+    && Array.isArray(page.events) && isUsageTotals(page.totals)
+    && validGroups(page.models) && validGroups(page.poolMembers);
+}
 
 /** Older hosts expose historical models/members through aggregate projections. */
 export function createUsagePageReader(read: UsagePageReader) {
@@ -8,6 +17,10 @@ export function createUsagePageReader(read: UsagePageReader) {
 
   return async (query: UsageQuery = {}) => {
     const page = await read(query);
+    if (query.includeReport === true && (!page || !hasUsagePageData(page)
+      || (page.hasMore !== undefined && (query.includeModels || query.includePoolMembers)))) {
+      throw new Error("Incomplete local usage report");
+    }
     // An older desktop can silently ignore unknown input fields. Never label
     // an unfiltered total as conversation or memory usage.
     if (query.workload && page.workload !== query.workload) {

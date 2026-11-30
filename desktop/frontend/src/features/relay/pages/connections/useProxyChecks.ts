@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { relayCommands } from "../../api/commands";
 import type { ProxyCheckResult } from "../../api/types";
+import type { ProxyCheckState } from "./proxyStorageModel";
 
-export type ProxyCheckState = { pending: boolean; result?: ProxyCheckResult };
 export type ProxyChecks = ReturnType<typeof useProxyChecks>;
 
 /** Tracks pending checks; saved diagnostics come from the proxy pool. */

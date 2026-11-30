@@ -2,7 +2,7 @@ import { CircleAlert, Clock3, Download, Link2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { relayCommands } from "../../api/commands";
 import { Button, CopyButton, Dialog } from "../../components/Ui";
-import { formatNumber } from "../../numberFormatting";
+import { formatNumber } from "../../../../../../../shared/frontend/numberFormatting";
 import { useRelayState } from "../../state/RelayStateProvider";
 import { tokenSpeed } from "../../usageSpeed";
 import { formatFullNumber, measuredCacheHitRate } from "../../usageTotals";

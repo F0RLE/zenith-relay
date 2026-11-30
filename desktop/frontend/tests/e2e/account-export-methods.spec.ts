@@ -20,18 +20,24 @@ test("export includes only the chosen sign-in methods and adapts formats", async
   await installTauriMock(page, { populated: true, usageActive: false,
     accountRouteKinds: ["codex", "excel_bps", "siwc"], accountRoutesGrouped: true });
   const dialog = await openExport(page);
-  const methods = dialog.getByRole("group", { name: "Sign-in methods" });
+  const methods = dialog.getByRole("region", { name: "Sign-in methods" });
   await expect(methods.getByRole("checkbox", { name: "Codex", exact: true })).toBeChecked();
   await expect(methods.getByRole("checkbox", { name: "Excel / BPS" })).not.toBeChecked();
   await expect(methods.getByRole("checkbox", { name: "SIWC" })).not.toBeChecked();
-  await expect(dialog.getByRole("radio")).toHaveCount(8);
+  const format = dialog.getByRole("button", { name: "Export format: Zenith" });
+  await format.click();
+  await expect(page.getByRole("option")).toHaveCount(8);
+  await page.keyboard.press("Escape");
   await methods.getByRole("checkbox", { name: "Codex", exact: true }).uncheck();
   await expect(dialog.getByRole("button", { name: "Download JSON" })).toBeDisabled();
   await expect(dialog.getByRole("button", { name: "Copy JSON" })).toBeDisabled();
   await methods.getByRole("checkbox", { name: "Excel / BPS" }).check();
-  await expect(dialog.getByRole("radio")).toHaveCount(2);
+  await format.click();
+  await expect(page.getByRole("option")).toHaveCount(2);
+  await page.keyboard.press("Escape");
   await methods.getByRole("checkbox", { name: "SIWC" }).check();
-  await expect(dialog.getByRole("radio")).toHaveCount(1);
+  await expect(format).toHaveCount(0);
+  await expect(dialog.getByText("Zenith", { exact: true })).toBeVisible();
   await expect(dialog.getByRole("alert")).toContainText("Sign in to SIWC again");
   await dialog.screenshot({ path: "output/playwright/export-sign-in-methods.png" });
   await dialog.getByRole("button", { name: "Download JSON" }).click();
@@ -90,4 +96,18 @@ test("changing sign-in methods clears permission to export proxy credentials", a
   await expect(proxy).not.toBeChecked();
   await dialog.getByRole("button", { name: "Download JSON" }).click();
   expect(await exports(page)).toEqual([{ accountIds: ["account_synthetic_1", "account_synthetic_2"], format: "zenith", destination: "download" }]);
+});
+
+test("CLIProxyAPI export requires fresh consent to include the proxy", async ({ page }) => {
+  await installTauriMock(page, { populated: true, usageActive: false,
+    accountRouteKinds: ["codex", "excel_bps"], accountRoutesGrouped: true });
+  const dialog = await openExport(page);
+  const proxy = dialog.getByRole("checkbox", { name: "Include account proxies" });
+  await proxy.check();
+  await dialog.getByRole("button", { name: "Export format: Zenith" }).click();
+  await page.getByRole("option", { name: "CLIProxyAPI", exact: true }).click();
+  await expect(proxy).not.toBeChecked();
+  await proxy.check();
+  await dialog.getByRole("button", { name: "Download JSON" }).click();
+  expect(await exports(page)).toEqual([{ accountIds: ["account_synthetic_1"], format: "cpa", destination: "download", includeProxies: true }]);
 });

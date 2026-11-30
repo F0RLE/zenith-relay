@@ -40,6 +40,10 @@ for (const theme of ["light", "dark"] as const) {
     await port.focus();
     await expect(port).toHaveCSS("outline-style", "solid");
     await expect(port).toHaveCSS("outline-width", "2px");
+    await port.click();
+    await port.press("ArrowLeft");
+    await expect(port).toBeFocused();
+    await expect(port).toHaveCSS("outline-style", "none");
 
     const modePicker = page.locator(".mode-picker-trigger");
     await modePicker.click();
@@ -61,10 +65,27 @@ test("interactive controls have names and dialogs trap focus", async ({ page }) 
   await page.keyboard.press("Shift+Tab");
   await expect(dialog.getByRole("button", { name: "Notes", exact: true })).toBeFocused();
   await page.keyboard.press("Tab");
-  await expect(dialog.getByRole("button", { name: "Sign-in and Basis Points", exact: true })).toBeFocused();
+  await expect(dialog.getByRole("button", { name: "Sign-in methods", exact: true })).toBeFocused();
   await expect(page.getByRole("tooltip")).toBeVisible();
   // Passive tooltips must not require a second Escape to close a dialog.
   await page.keyboard.press("Escape");
   await expect(page.getByRole("tooltip")).toHaveCount(0);
   await expect(dialog).toBeHidden();
 });
+
+for (const [locale, connections, signIn, title] of [
+  ["ru", "Подключения", "Войти", "Способы входа"],
+  ["en", "Connections", "Sign in", "Sign-in methods"],
+] as const) {
+  test(`sign-in help shows the three methods in ${locale}`, async ({ page }, testInfo) => {
+    await installTauriMock(page, { mode: "local", locale, theme: "dark", populated: true });
+    await page.goto("/");
+    await page.getByRole("button", { name: connections, exact: true }).click();
+    await page.getByRole("button", { name: signIn, exact: true }).first().click();
+    await page.getByRole("button", { name: title, exact: true }).click();
+    const help = page.getByRole("dialog", { name: title, exact: true });
+    await expect(help.getByRole("listitem").locator("strong")).toHaveText(["ChatGPT (SIWC)", "Excel / Basis Points", "Codex"]);
+    await expect(help.locator("article > p")).toHaveText(/тот же аккаунт.*Excel или Codex|same account through Excel or Codex/);
+    await help.screenshot({ path: testInfo.outputPath("sign-in-methods.png") });
+  });
+}

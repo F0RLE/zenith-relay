@@ -2,17 +2,18 @@ import { describe, expect, test } from "bun:test";
 import {
   effectiveSourceProtocolBindings,
   sourceModelsWithCacheWritePricing,
-  sourceSupportsNativeProtocol,
-  sourceSupportsNativeResponses,
-} from "../src/features/relay/sourceProtocolBindings";
+  sourceProtocolCapabilities,
+  type ProtocolBindingSource,
+} from "../../../shared/frontend/sourceProtocolBindings";
 import type { SourceSummary } from "../src/features/relay/api/types";
+
+const nativeProtocols = (source: ProtocolBindingSource) => sourceProtocolCapabilities(source).nativeProtocols;
 
 describe("source protocol bindings", () => {
   test("Interactions is native-only and never supplies a Responses or Messages bridge", () => {
     const source = { wireApi:"gemini_interactions", models:["synthetic"], protocolBindings:[{wireApi:"gemini_interactions",adapter:"native",modelIds:["synthetic"]}] } satisfies Pick<SourceSummary,"wireApi"|"models"|"protocolBindings">;
     expect(effectiveSourceProtocolBindings(source)).toHaveLength(1);
-    expect(sourceSupportsNativeProtocol(source,"gemini_interactions")).toBe(true);
-    expect(sourceSupportsNativeResponses(source)).toBe(false);
+    expect(nativeProtocols(source)).toEqual(new Set(["gemini_interactions"]));
     expect(sourceModelsWithCacheWritePricing(source)).toEqual([]);
   });
   test("cache-write pricing follows Messages upstream routes", () => {
@@ -68,7 +69,7 @@ describe("source protocol bindings", () => {
         modelIds: ["claude-bridge"],
       },
     ]);
-    expect(sourceSupportsNativeResponses(source)).toBe(true);
+    expect(nativeProtocols(source).has("responses")).toBe(true);
   });
 
   test("does not treat a bridge-only source as a direct Responses endpoint", () => {
@@ -83,7 +84,7 @@ describe("source protocol bindings", () => {
       }],
     } satisfies Pick<SourceSummary, "wireApi" | "models" | "protocolBindings">;
 
-    expect(sourceSupportsNativeResponses(source)).toBe(false);
+    expect(nativeProtocols(source).size).toBe(0);
   });
 
   test("normalizes legacy bridge reasoning to the internal adaptive translator", () => {
@@ -114,7 +115,7 @@ describe("source protocol bindings", () => {
     } satisfies Pick<SourceSummary, "wireApi" | "models" | "protocolBindings">;
 
     expect(effectiveSourceProtocolBindings(source)[0].adapter).toBe("responses_to_gemini");
-    expect(sourceSupportsNativeResponses(source)).toBe(false);
+    expect(nativeProtocols(source).size).toBe(0);
   });
 
   test("does not expand an empty Gemini bridge to the source catalog", () => {
@@ -153,7 +154,7 @@ describe("source protocol bindings", () => {
       ],
     } satisfies Pick<SourceSummary, "wireApi" | "models" | "protocolBindings">;
 
-    expect(sourceSupportsNativeResponses(source)).toBe(true);
+    expect(nativeProtocols(source)).toEqual(new Set(["responses", "messages"]));
     expect(sourceModelsWithCacheWritePricing(source)).toEqual(["claude-messages"]);
     expect(effectiveSourceProtocolBindings(source)[1]?.cacheWriteTtl).toBe("1h");
   });
@@ -171,7 +172,7 @@ describe("source protocol bindings", () => {
     } satisfies Pick<SourceSummary, "wireApi" | "models" | "protocolBindings">;
 
     expect(effectiveSourceProtocolBindings(source)[0]?.modelIds).toEqual(["GPT-Legacy"]);
-    expect(sourceSupportsNativeResponses(source)).toBe(true);
+    expect(nativeProtocols(source).has("responses")).toBe(true);
   });
 
   test("does not expand an empty binding in a multi-route source", () => {
@@ -194,7 +195,7 @@ describe("source protocol bindings", () => {
       ],
     } satisfies Pick<SourceSummary, "wireApi" | "models" | "protocolBindings">;
 
-    expect(sourceSupportsNativeResponses(source)).toBe(false);
+    expect(nativeProtocols(source)).toEqual(new Set(["messages"]));
     expect(sourceModelsWithCacheWritePricing(source)).toEqual(["claude-messages"]);
   });
 
@@ -210,7 +211,7 @@ describe("source protocol bindings", () => {
         protocolBindings: [{ wireApi, adapter: "native", modelIds: [...modelIds] }],
       } satisfies Pick<SourceSummary, "wireApi" | "models" | "protocolBindings">;
 
-      expect(sourceSupportsNativeProtocol(source)).toBe(false);
+      expect(nativeProtocols(source).size).toBe(0);
       expect(sourceModelsWithCacheWritePricing(source)).toEqual([]);
     });
   }
@@ -224,7 +225,7 @@ describe("source protocol bindings", () => {
         resolvedProtocolBindings: resolvedProtocolBindings.map(binding => ({ ...binding, modelIds: [...binding.modelIds] })),
       } satisfies Pick<SourceSummary, "wireApi" | "models" | "protocolBindings" | "resolvedProtocolBindings">;
 
-      expect(sourceSupportsNativeResponses(source)).toBe(false);
+      expect(nativeProtocols(source).has("responses")).toBe(false);
       expect(sourceModelsWithCacheWritePricing(source)).toEqual([]);
     });
   }
@@ -237,7 +238,7 @@ describe("source protocol bindings", () => {
     } satisfies Pick<SourceSummary, "wireApi" | "models" | "protocolBindings">;
 
     expect(effectiveSourceProtocolBindings(source)).toEqual([]);
-    expect(sourceSupportsNativeResponses(source)).toBe(false);
+    expect(nativeProtocols(source).size).toBe(0);
   });
 
   test("does not expose duplicate routes rejected by the backend", () => {
@@ -251,7 +252,7 @@ describe("source protocol bindings", () => {
     } satisfies Pick<SourceSummary, "wireApi" | "models" | "protocolBindings">;
 
     expect(effectiveSourceProtocolBindings(source)).toEqual([]);
-    expect(sourceSupportsNativeResponses(source)).toBe(false);
+    expect(nativeProtocols(source).size).toBe(0);
   });
 
   test("does not expose Messages cache TTL on a native Responses route", () => {
@@ -262,7 +263,7 @@ describe("source protocol bindings", () => {
     } satisfies Pick<SourceSummary, "wireApi" | "models" | "protocolBindings">;
 
     expect(effectiveSourceProtocolBindings(source)).toEqual([]);
-    expect(sourceSupportsNativeResponses(source)).toBe(false);
+    expect(nativeProtocols(source).size).toBe(0);
   });
 
   test("keeps explicit manual models when the source catalog is not yet known", () => {
@@ -273,6 +274,6 @@ describe("source protocol bindings", () => {
     } satisfies Pick<SourceSummary, "wireApi" | "models" | "protocolBindings">;
 
     expect(effectiveSourceProtocolBindings(source)[0]?.modelIds).toEqual(["Manual-Model"]);
-    expect(sourceSupportsNativeResponses(source)).toBe(true);
+    expect(nativeProtocols(source).has("responses")).toBe(true);
   });
 });

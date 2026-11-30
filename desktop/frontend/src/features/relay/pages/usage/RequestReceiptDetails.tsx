@@ -13,7 +13,7 @@ function connectionChoice(routing: UsageRow["routing"]) {
   if (routing.cacheContext?.baseline === "completed_request" && routing.cacheContext.candidateChanged === true) {
     if (routing.cacheAffinity?.reason === "owner_unavailable") {
       if (routing.cacheAffinity.ownerBlockReason === "rate_limited") return "rateLimit";
-      if (routing.cacheAffinity.ownerBlockReason === "quota_exhausted") return "quota";
+      if (routing.cacheAffinity.ownerBlockReason === "quota_exhausted" || routing.cacheAffinity.ownerBlockReason === "linked_quota_exhausted") return "quota";
     }
     return "changed";
   }

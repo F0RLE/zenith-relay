@@ -206,6 +206,15 @@ test("API source connection cards show model totals without pool activity", asyn
   await expect(card.locator(".pool-member-context")).toHaveCount(0);
   await expect(card).not.toContainText("Active requests");
   await expect(card).not.toContainText("Operation mode");
+  const finances = page.locator(".sources-controls").getByRole("button", { name: "Show balance and spending", exact: true });
+  await expect(finances).toHaveAttribute("aria-pressed", "true");
+  await finances.click();
+  await expect(finances).toHaveAttribute("aria-pressed", "false");
+  await expect(card.locator('[data-metric="balance"], [data-metric="spend"]')).toHaveCount(0);
+  await expect(card.locator('[data-metric="models"]')).toContainText("2");
+  await expect(card.locator('[data-metric="requests"]')).toContainText("27");
+  await finances.click();
+  await expect(card.locator('[data-metric="balance"]')).toContainText("$12.34");
 });
 
 test("different sources retain their own amounts and currencies", async ({ page }) => {

@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import type { TFunction } from "i18next";
 import type { AccountSummary } from "../src/features/relay/api/types";
-import { accountMetadataHint, accountRouteConnections, expandAccountRouteIds } from "../src/features/relay/accountRoutes";
+import { accountMetadataPresentation, accountRouteConnections, expandAccountRouteIds } from "../src/features/relay/accountRoutes";
 
 function inventory(count: number) {
   return Array.from({ length: count }, (_, index) => ({
@@ -55,21 +55,23 @@ test("metadata hints reuse only the formatter while dates, locale and freshness 
   }).format(timestamp);
   const formatter = spyOn(Intl, "DateTimeFormat").mockImplementation((locale, options) => new NativeFormatter(locale, options));
   try {
-    accountMetadataHint(account, "plan", now, t, "en-GB");
+    accountMetadataPresentation(account, "plan", now, t, "en-GB");
     formatter.mockClear();
     const englishTime = expectedTime("en-GB", now - 60_000);
     for (let index = 0; index < 100; index += 1) {
-      expect(accountMetadataHint(account, index % 2 ? "plan" : "quota", now, t, "en-GB"))
-        .toContain(englishTime);
+      const presentation = accountMetadataPresentation(account, index % 2 ? "plan" : "quota", now, t, "en-GB");
+      expect(presentation.hint).toContain(englishTime);
+      expect(presentation.stale).toBe(false);
     }
     expect(formatter).not.toHaveBeenCalled();
-    expect(accountMetadataHint(account, "plan", now, t, "ru")).toContain(expectedTime("ru", now - 60_000));
+    expect(accountMetadataPresentation(account, "plan", now, t, "ru").hint).toContain(expectedTime("ru", now - 60_000));
     expect(formatter).toHaveBeenCalledTimes(1);
     account.subscription.updatedAtMs = now - 120_000;
     account.quotaRefreshStatus = "failed";
-    const refreshed = accountMetadataHint(account, "plan", now, t, "ru");
-    expect(refreshed).toContain(expectedTime("ru", now - 120_000));
-    expect(refreshed).toContain("accounts.routeMetadataStale");
+    const refreshed = accountMetadataPresentation(account, "plan", now, t, "ru");
+    expect(refreshed.hint).toContain(expectedTime("ru", now - 120_000));
+    expect(refreshed.hint).toContain("accounts.routeMetadataStale");
+    expect(refreshed.stale).toBe(true);
     expect(formatter).toHaveBeenCalledTimes(1);
   } finally {
     formatter.mockRestore();

@@ -9,16 +9,16 @@ import { useRelayState } from "../../state/RelayStateProvider";
 import { orderedPoolMembers, poolMembersFromRuntime } from "./poolMembersModel";
 import { routingMemberKey } from "./poolRoutingEdits";
 import { usePoolRoutingEditor } from "./usePoolRoutingEditor";
-import { rotationModeName, usesManualOrder, usesRequestShares } from "./rotationModes";
+import { rotationModeName, rotationStrategies, usesManualOrder, usesRequestShares, type PoolRotationStrategy } from "./rotationModes";
 import { RotationNumberInput } from "./RotationNumberInput";
 
 const HelpTopicDialog = lazy(async () => ({ default: (await import("../../help/HelpCenter")).HelpTopicDialog }));
-const MODES = [
-  { modeId: "automatic", policyMode: "automatic", icon: Sparkles },
-  { modeId: "subscriptionExpiry", policyMode: "subscription_expiry", icon: CalendarClock },
-  { modeId: "roundRobin", policyMode: "round_robin", icon: ListOrdered },
-  { modeId: "failover", policyMode: "failover", icon: ShieldCheck },
-] as const;
+const STRATEGY_ICONS = {
+  automatic: Sparkles,
+  subscription_expiry: CalendarClock,
+  round_robin: ListOrdered,
+  failover: ShieldCheck,
+} satisfies Record<PoolRotationStrategy, typeof Sparkles>;
 
 export function RoutingPolicyDialog({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation();
@@ -30,7 +30,7 @@ export function RoutingPolicyDialog({ onClose }: { onClose: () => void }) {
   const dragRef = useRef<(PointerDragPosition & { member: string }) | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const members = new Map((runtime ? poolMembersFromRuntime(runtime) : []).map((member) => [`${member.kind}:${member.id}`, member]));
-  const modes = MODES.filter(({ policyMode }) => policyMode !== "subscription_expiry" || runtime?.capabilities.features.includes("rotation_subscription_expiry"));
+  const modes = rotationStrategies.filter((mode) => mode !== "subscription_expiry" || runtime?.capabilities.features.includes("rotation_subscription_expiry"));
   const manualOrder = usesManualOrder(policy.mode);
   const shares = usesRequestShares(policy.mode);
   const selectedMode = rotationModeName(policy.mode);
@@ -44,7 +44,7 @@ export function RoutingPolicyDialog({ onClose }: { onClose: () => void }) {
     const nextModeIndex = event.key === "Home" ? 0 : event.key === "End" ? modes.length - 1 : (index + (offset ?? 0) + modes.length) % modes.length;
     const option = modes[nextModeIndex];
     if (!option) return;
-    edit({ type: "mode", mode: option.policyMode });
+    edit({ type: "mode", mode: option });
     event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[nextModeIndex]?.focus();
   };
   const move = (sourceIndex: number, targetIndex: number) => {
@@ -100,8 +100,10 @@ export function RoutingPolicyDialog({ onClose }: { onClose: () => void }) {
         <aside className="pool-routing-strategy" aria-label={t("pool.routingStrategy")}>
           <h3>{t("pool.routingStrategy")}</h3>
           <div className="pool-routing-modes" role="radiogroup" aria-label={t("pool.routingStrategy")} aria-orientation="vertical">
-            {modes.map(({ modeId, policyMode, icon: Icon }, index) => (
-              <button
+            {modes.map((policyMode, index) => {
+              const modeId = rotationModeName(policyMode);
+              const Icon = STRATEGY_ICONS[policyMode];
+              return <button
                 key={modeId}
                 type="button"
                 role="radio"
@@ -114,8 +116,8 @@ export function RoutingPolicyDialog({ onClose }: { onClose: () => void }) {
                 onClick={() => edit({ type: "mode", mode: policyMode })}
               >
                 <Icon aria-hidden /><span>{t(`pool.rotationModes.${modeId}`)}</span>
-              </button>
-            ))}
+              </button>;
+            })}
           </div>
           {selectedMode === "roundRobin" ? <div className="pool-routing-shares">
             <span>{t("pool.weightedRoundRobin")}</span>

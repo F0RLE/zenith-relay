@@ -3,13 +3,60 @@ import { emitTauriEvent, installTauriMock } from "./tauri-mock";
 
 async function openAccounts(page: Page, locale = "en") {
   await page.goto("/");
-  await page.getByRole("button", { name: locale === "ru" ? "Подключения" : "Connections", exact: true }).click();
   await expect(page.locator("#splash-screen")).toHaveCount(0);
+  await page.getByRole("button", { name: locale === "ru" ? "Подключения" : "Connections", exact: true }).click();
 }
 
 async function calls(page: Page) {
   return page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: Record<string, unknown> }> }).__TAURI_TEST_INVOKES__);
 }
+
+test("an active account can sign in again without starting a separate connection", async ({ page }) => {
+  await installTauriMock(page, { populated: true, usageActive: false, accountOAuthClientKind: "excel_bps", locale: "ru" });
+  await openAccounts(page, "ru");
+  const card = page.locator(".account-card");
+  await card.locator(".account-row-menu summary").click();
+  await page.getByRole("menuitem", { name: "Войти заново", exact: true }).press("Enter");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  expect((await calls(page)).find((call) => call.command === "start_codex_oauth")?.args)
+    .toMatchObject({ accountId: "account_synthetic", presentation: { openWindow: false } });
+  await emitTauriEvent(page, "relay-oauth-status", { loginId: "oauth_synthetic", status: "callback_received" });
+  await expect(dialog).toHaveCount(0);
+  await expect(card).toHaveCount(1);
+  expect((await calls(page)).some((call) => call.command === "select_local_account_route")).toBe(false);
+});
+
+test("filters accounts by their selected sign-in method, not linked methods", async ({ page }) => {
+  await installTauriMock(page, {
+    populated: true, usageActive: false, accountRouteKinds: ["codex", "siwc", "excel_bps"],
+    accountRouteGroups: [{ members: [0, 1], selected: 1 }], locale: "ru", theme: "dark",
+  });
+  await openAccounts(page, "ru");
+  const filter = page.getByRole("button", { name: /^Фильтр по авторизации:/ });
+  const cards = page.locator(".account-card");
+  await expect(cards).toHaveCount(2);
+  await filter.press("Enter");
+  await expect(page.getByRole("option", { name: "Все (2)", exact: true })).toBeVisible();
+  await expect(page.getByRole("option", { name: "SIWC (1)", exact: true })).toBeVisible();
+  await page.getByRole("option", { name: "Codex (0)", exact: true }).click();
+  await expect(cards).toHaveCount(0);
+  await filter.click();
+  await page.getByRole("option", { name: "Excel / BPS (1)", exact: true }).click();
+  await expect(cards.locator(".account-route-selector > button")).toHaveAttribute("data-value", "excel_bps");
+  await filter.click();
+  await page.getByRole("option", { name: "SIWC (1)", exact: true }).click();
+  await expect(cards.locator(".account-route-selector > button")).toHaveAttribute("data-value", "siwc");
+  expect((await calls(page)).some((call) => call.command === "select_local_account_route")).toBe(false);
+
+  await cards.locator(".account-route-selector > button").click();
+  await page.getByRole("option", { name: "Codex", exact: true }).click();
+  await expect(cards).toHaveCount(0);
+  await page.getByRole("button", { name: "Сбросить фильтры", exact: true }).click();
+  await expect(filter).toHaveAttribute("data-value", "all");
+  await expect(cards).toHaveCount(2);
+  await expect(cards.locator('.account-route-selector > button[data-value="codex"]')).toHaveCount(1);
+});
 
 test("refreshing SIWC keeps its model discovery identity when quota comes from a linked route", async ({ page }) => {
   await installTauriMock(page, {
@@ -100,6 +147,36 @@ test("Excel returns after selecting SIWC without another authorization or duplic
   expect(recorded.filter((call) => call.command === "select_local_account_route").at(-1)?.args)
     .toEqual({ accountId: "account_synthetic_2", connectionId: "account_synthetic_1", attach: false });
   expect(recorded.some((call) => call.command === "start_codex_oauth")).toBe(false);
+});
+
+test("switching to a matching imported SIWC waits for sign-in without replacing Excel on cancel", async ({ page }) => {
+  await installTauriMock(page, {
+    populated: true, usageActive: false, accountRouteKinds: ["excel_bps", "siwc"],
+    accountRouteReauthIndexes: [1], accountRouteReauthReason: "imported_connection",
+  });
+  await openAccounts(page);
+  const excel = page.locator('.account-route-selector > button[data-value="excel_bps"]');
+  const dialog = page.getByRole("dialog");
+  const chooseSiwc = async () => {
+    await excel.click();
+    await page.getByRole("option", { name: "SIWC · Connect", exact: true }).click();
+    await expect(dialog).toBeVisible();
+    expect((await calls(page)).findLast((call) => call.command === "start_codex_oauth")?.args)
+      .toMatchObject({ accountId: "account_synthetic_2", clientKind: "siwc" });
+  };
+  await chooseSiwc();
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(excel).toBeVisible();
+  expect((await calls(page)).some((call) => call.command === "select_local_account_route")).toBe(false);
+  await chooseSiwc();
+  expect((await calls(page)).some((call) => call.command === "select_local_account_route")).toBe(false);
+  await emitTauriEvent(page, "relay-oauth-status", { loginId: "oauth_synthetic", status: "callback_received" });
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator(".account-card")).toHaveCount(1);
+  await expect(page.locator(".account-route-selector > button")).toHaveAttribute("data-value", "siwc");
+  expect((await calls(page)).filter((call) => call.command === "select_local_account_route").map((call) => call.args))
+    .toEqual([{ accountId: "account_synthetic_1", connectionId: "account_synthetic_2", attach: true }]);
 });
 
 test("an outdated route projection reuses the linked Excel grant instead of authorizing it again", async ({ page }) => {
@@ -209,7 +286,7 @@ for (const locale of ["en", "ru"] as const) {
       await expect(card).toHaveCount(1);
       await expect(card.locator(".account-plan-badge")).toHaveText("Plus");
       await expect(card.locator(".account-plan-badge")).toHaveAttribute("data-relay-tooltip", /Codex/);
-      await expect(card.locator(".quota-stack")).toHaveAttribute("data-relay-tooltip", /Codex/);
+      await expect(card.locator(".quota-stack")).toHaveAttribute("data-relay-tooltip", /Excel \/ BPS/);
       await expect(card.locator(".account-route-metadata, .account-quota-refresh-state")).toHaveCount(0);
       await expect(card.locator(".quota-meter")).toHaveCount(2);
       const changes = (await calls(page)).filter((call) => call.command === "select_local_account_route");
@@ -249,6 +326,36 @@ for (const locale of ["en", "ru"] as const) {
 }
 
 for (const donor of ["codex", "excel_bps"] as const) {
+  test(`a linked ${donor} plan is consistent across the subscription filter, grouping, and search`, async ({ page }) => {
+    await installTauriMock(page, {
+      populated: true, locale: "ru", usageActive: false, accountLabel: "Synthetic account",
+      accountRouteKinds: [donor, "siwc", "siwc"],
+      accountRouteGroups: [{ members: [0, 1], selected: 1 }],
+    });
+    await openAccounts(page, "ru");
+    const cards = page.locator(".account-card");
+    const subscriptionFilter = page.getByRole("button", { name: /^Фильтр по подписке:/ });
+    await expect(cards).toHaveCount(2);
+    await subscriptionFilter.click();
+    await expect(page.getByRole("option", { name: "Все (2)", exact: true })).toBeVisible();
+    await expect(page.getByRole("option", { name: "Неизвестно (1)", exact: true })).toBeVisible();
+    await page.getByRole("option", { name: "Plus (1)", exact: true }).click();
+    await expect(cards).toHaveCount(1);
+    await expect(cards.locator(".account-plan-badge")).toHaveText("Plus");
+    await expect(cards.locator(".account-plan-badge")).toHaveAttribute("data-relay-tooltip", donor === "codex" ? /Codex/ : /Excel \/ BPS/);
+    await expect(cards.locator(".account-route-selector > button")).toHaveAttribute("data-value", "siwc");
+    await subscriptionFilter.click();
+    await page.getByRole("option", { name: "Все (2)", exact: true }).click();
+    await page.getByRole("button", { name: "По подписке", exact: true }).click();
+    const groupBadges = page.locator(".account-plan-group-heading .account-plan-badge");
+    await expect(groupBadges).toHaveText(["Plus", "Неизвестно"]);
+    await expect(cards.locator(".account-plan-badge")).toHaveText(["Plus", "Тариф не передан"]);
+    await page.getByPlaceholder("Поиск", { exact: true }).fill("plus");
+    await expect(groupBadges).toHaveText(["Plus"]);
+    await expect(cards.locator(".account-route-selector > button")).toHaveAttribute("data-value", "siwc");
+    expect((await calls(page)).some((call) => call.command === "select_local_account_route")).toBe(false);
+  });
+
   test(`SIWC displays and manually refreshes ${donor} metadata without changing the selected route`, async ({ page }) => {
     await installTauriMock(page, { populated: true, usageActive: false, accountRouteKinds: [donor, "siwc"], accountRoutesGrouped: true });
     await openAccounts(page);
@@ -465,6 +572,7 @@ for (const scenario of ["stale", "unknown-time", "different-plan", "own-limit", 
           const indicator = item.locator(".account-kind-icon, .pool-member-kind-icon");
           await expect(indicator).toHaveAttribute("data-status", "ready");
           await expect(indicator).toHaveAttribute("aria-label", /In rotation/);
+          await expect(item.getByText("Waiting for quota", { exact: true })).toHaveCount(0);
           await expect(item.locator(".quota-stack")).toHaveAttribute("data-relay-tooltip", /Codex quota exhausted/);
           await expect(indicator).not.toHaveAttribute("aria-label", /quota_prepare|Update failed/);
           await page.mouse.move(0, 0);

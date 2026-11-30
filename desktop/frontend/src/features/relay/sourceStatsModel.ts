@@ -1,5 +1,4 @@
-import type { SourceStats, SourceStatsAmount, SourceStatsStatus } from "./api/types";
-import { formatNumber } from "./numberFormatting";
+import { sourceStatsStatus, type SourceStats, type SourceStatsStatus } from "../../../../../shared/frontend/sourceStats";
 
 export type SourceStatsState = {
   stats: SourceStats | null;
@@ -7,11 +6,6 @@ export type SourceStatsState = {
   failed: boolean;
   error?: SourceStatsStatus;
 };
-
-export function sourceStatsStatus(stats: SourceStats): SourceStatsStatus {
-  const status = stats.status ?? "available";
-  return status === "available" && stats.provider === "unsupported" ? "unsupported" : status;
-}
 
 function olderSourceObservation(previousStats: SourceStats | null | undefined, nextStats: SourceStats): boolean {
   if (previousStats?.asOfMs == null) return false;
@@ -42,16 +36,4 @@ export function projectedSourceStats(previousState: SourceStatsState | undefined
     return previousState;
   }
   return { ...settledSourceStats(previousState?.stats ?? null, nextStats), loading: previousState?.loading ?? false };
-}
-
-export function sourceStatsAmounts(stats: SourceStats | null | undefined): SourceStatsAmount[] {
-  if (!stats || sourceStatsStatus(stats) !== "available") return [];
-  if (stats.amounts?.length) return stats.amounts;
-  return [{ currency: "USD", balanceMicros: stats.balanceMicroUsd, spentMicros: stats.spentMicroUsd }];
-}
-
-export function formatSourceAmount(micros: number, currency: SourceStatsAmount["currency"], locale: string): string {
-  return formatNumber(micros / 1_000_000, locale, currency === "CREDITS"
-    ? { maximumFractionDigits: 2 }
-    : { style: "currency", currency, minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }

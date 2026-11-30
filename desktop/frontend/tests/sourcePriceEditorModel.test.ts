@@ -112,6 +112,19 @@ describe("source price editor model", () => {
     ]);
   });
 
+  test("price fields describe the exact input-token ranges", () => {
+    expect(priceContextRanges([
+      "base", "above100k", "above128k", "above200k", "above272k", "above512k",
+    ])).toEqual([
+      { band: "base", min: undefined, max: 100_000 },
+      { band: "above100k", min: 100_000, max: 128_000 },
+      { band: "above128k", min: 128_000, max: 200_000 },
+      { band: "above200k", min: 200_000, max: 272_000 },
+      { band: "above272k", min: 272_000, max: 512_000 },
+      { band: "above512k", min: 512_000, max: undefined },
+    ]);
+  });
+
   test("editing one base field preserves automatic prices and every model-specific schedule", () => {
     const price = {
       inputMicroUsdPerMillion: 1_000_000, outputMicroUsdPerMillion: 2_000_000,

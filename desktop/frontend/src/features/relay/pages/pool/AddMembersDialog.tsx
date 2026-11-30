@@ -1,11 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Check, CheckCheck, Layers, Plus, Search, Server, UserRound } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { AccountBadges, Button, Dialog, EmptyState, OptionMenu, accountErrorLabel } from "../../components/Ui";
-import { accountPlanOption, compareAccountPlans } from "../../accountPlans";
+import { compareAccountPlans } from "../../../../../../../shared/frontend/accountPlans";
+import { accountPlanOptions, accountPlanRows, matchesAccountPlanRow } from "../../accountPlanModel";
 import { accountQuotaRefreshState, currentAccountErrorCode } from "../../accountStatus";
-import { compareStableText, toggle } from "../../poolHelpers";
+import { compareStableText, createQueryMatcher, toggle } from "../../../../../../../shared/frontend/collectionHelpers";
 import { canAccountJoinPool, updatePoolMembership } from "../../poolMembership";
 import { useRelayState } from "../../state/RelayStateProvider";
 import { accountPickerTone, compareMemberPickerHealth, MEMBER_PICKER_HEALTH_ORDER, memberPickerHealth, sourcePickerTone, type MemberPickerHealth } from "./memberPickerStatus";
@@ -63,31 +64,29 @@ export function AddMembersDialog({ onClose, onAddSource }: { onClose: () => void
   const [planFilter, setPlanFilter] = useState("all");
   const [healthFilter, setHealthFilter] = useState<HealthFilter>("all");
   const listRef = useRef<HTMLDivElement>(null);
-  const allAccounts = (runtime?.accounts ?? []).filter((account) => !account.routeInactive && canAccountJoinPool(account) && !account.inPool);
+  const inventory = runtime?.accounts;
+  const unknownPlan = t("common.unknown");
+  const allAccounts = useMemo(
+    () => (inventory ?? []).filter((account) => !account.routeInactive && canAccountJoinPool(account) && !account.inPool),
+    [inventory],
+  );
   const allSources = (runtime?.sources ?? []).filter((source) => !source.inPool);
-  const planType = (account: AccountSummary) => account.subscription.planType;
-  const planOptions = new Map<string, { id: string; label: string; count: number }>();
-  for (const account of allAccounts) {
-    const option = accountPlanOption(planType(account), t("common.unknown"));
-    const existingOption = planOptions.get(option.id);
-    planOptions.set(option.id, { ...option, count: (existingOption?.count ?? 0) + 1 });
-  }
-  const plans = [...planOptions.values()].sort(compareAccountPlans);
-  const activePlan = view !== "accounts" || !planOptions.has(planFilter) ? "all" : planFilter;
-  const normalizedQuery = query.trim().toLocaleLowerCase();
-  const matches = (...searchFields: Array<string | null | undefined>) => !normalizedQuery || searchFields.some((searchField) => searchField?.toLocaleLowerCase().includes(normalizedQuery));
+  const accountRows = useMemo(() => accountPlanRows(allAccounts, inventory ?? [], unknownPlan), [allAccounts, inventory, unknownPlan]);
+  const plans = useMemo(() => accountPlanOptions(accountRows), [accountRows]);
+  const activePlan = view !== "accounts" || !plans.some((plan) => plan.id === planFilter) ? "all" : planFilter;
+  const matches = createQueryMatcher(query);
   const accountNeedsRecovery = (account: AccountSummary) => Boolean(account.recoveryRequired);
-  const listedAccounts = allAccounts
-    .filter((account) => view !== "sources" && (view !== "selected" || accountIds.includes(account.id)))
-    .filter((account) => activePlan === "all" || accountPlanOption(planType(account), t("common.unknown")).id === activePlan)
-    .filter((account) => matches(account.identityHint, account.label, planType(account)));
+  const listedAccounts = accountRows
+    .filter(({ account }) => view !== "sources" && (view !== "selected" || accountIds.includes(account.id)))
+    .filter(({ plan }) => activePlan === "all" || plan.id === activePlan)
+    .filter((row) => matchesAccountPlanRow(row, matches));
   const listedSources = allSources
-    .filter((source) => view !== "accounts" && (view !== "selected" || sourceIds.includes(source.id)) && matches(source.name, source.baseUrl));
+    .filter((source) => view !== "accounts" && (view !== "selected" || sourceIds.includes(source.id)) && (!matches || matches(source.name, source.baseUrl)));
   const healthCounts = new Map<MemberPickerHealth, number>();
   const countHealth = (health: MemberPickerHealth) => healthCounts.set(health, (healthCounts.get(health) ?? 0) + 1);
-  const rankedAccounts = listedAccounts.map((account) => ({
-    account,
-    health: memberPickerHealth(accountPickerTone(account, accountNeedsRecovery(account))),
+  const rankedAccounts = listedAccounts.map((row) => ({
+    ...row,
+    health: memberPickerHealth(accountPickerTone(row.account, accountNeedsRecovery(row.account))),
   }));
   const rankedSources = listedSources.map((source) => ({
     source,
@@ -104,9 +103,8 @@ export function AddMembersDialog({ onClose, onAddSource }: { onClose: () => void
   const accounts = rankedAccounts
     .filter((rankedAccount) => matchesHealth(rankedAccount.health))
     .sort((left, right) => compareMemberPickerHealth(left.health, right.health)
-      || compareAccountPlans(accountPlanOption(planType(left.account), t("common.unknown")), accountPlanOption(planType(right.account), t("common.unknown")))
-      || compareStableText(left.account.label, right.account.label))
-    .map((rankedAccount) => rankedAccount.account);
+      || compareAccountPlans(left.plan, right.plan)
+      || compareStableText(left.account.label, right.account.label));
   const sources = rankedSources
     .filter((rankedSource) => matchesHealth(rankedSource.health))
     .sort((left, right) => compareMemberPickerHealth(left.health, right.health) || compareStableText(left.source.name, right.source.name))
@@ -117,13 +115,13 @@ export function AddMembersDialog({ onClose, onAddSource }: { onClose: () => void
   const selectedCount = selectedAccounts.length + selectedSources.length;
   const availableCount = allAccounts.length + allSources.length;
   const shownCount = accounts.length + sources.length;
-  const checkedCount = accounts.filter((account) => accountIds.includes(account.id)).length + sources.filter((source) => sourceIds.includes(source.id)).length;
+  const checkedCount = accounts.filter(({ account }) => accountIds.includes(account.id)).length + sources.filter((source) => sourceIds.includes(source.id)).length;
   const shownSelected = shownCount > 0 && checkedCount === shownCount;
   const toggleShown = () => {
     const mergeVisibleIds = (selectedIds: string[], visibleIds: string[]) => shownSelected
       ? selectedIds.filter((memberId) => !visibleIds.includes(memberId))
       : [...new Set([...selectedIds, ...visibleIds])];
-    setAccountIds((previousAccountIds) => mergeVisibleIds(previousAccountIds, accounts.map((account) => account.id)));
+    setAccountIds((previousAccountIds) => mergeVisibleIds(previousAccountIds, accounts.map(({ account }) => account.id)));
     setSourceIds((previousSourceIds) => mergeVisibleIds(previousSourceIds, sources.map((source) => source.id)));
   };
   useEffect(() => { listRef.current?.scrollTo({ top: 0 }); }, [view, query, activePlan, activeHealth]);
@@ -237,13 +235,13 @@ export function AddMembersDialog({ onClose, onAddSource }: { onClose: () => void
         </div>
         <div ref={listRef} className="pool-picker-list">
           {accounts.length ? <section aria-label={t("connections.accounts")} className="pool-member-options">
-            {accounts.map((account) => (
+            {accounts.map(({ account, planType }) => (
               <MemberOption
                 key={account.id}
                 {...accountPickerStatus(account, accountNeedsRecovery(account), t)}
                 name={account.label}
                 icon={<UserRound />}
-                badge={<AccountBadges planType={planType(account)} oauthClientKind={account.oauthClientKind} unknown={t("common.unknown")} />}
+                badge={<AccountBadges planType={planType} oauthClientKind={account.oauthClientKind} unknown={unknownPlan} />}
                 checked={accountIds.includes(account.id)}
                 disabled={saving}
                 onChange={() => setAccountIds((previousAccountIds) => toggle(previousAccountIds, account.id))}

@@ -1,4 +1,7 @@
 import type { AccountSummary, ProxyCheckResult, ProxyPoolEntry, SourceSummary } from "../../api/types";
+import { createQueryMatcher } from "../../../../../../../shared/frontend/collectionHelpers";
+
+export type ProxyCheckState = { pending: boolean; result?: ProxyCheckResult };
 
 export function latestProxyCheck(entry: Pick<ProxyPoolEntry, "lastCheck">, manual?: ProxyCheckResult) {
   const saved = entry.lastCheck;
@@ -8,6 +11,19 @@ export function latestProxyCheck(entry: Pick<ProxyPoolEntry, "lastCheck">, manua
 /** A fresh check can explicitly clear a stale zone after an exit-IP change. */
 export function proxyTimezone(entry: Pick<ProxyPoolEntry, "timezone">, result?: ProxyCheckResult): string | null {
   return result?.timezone === undefined ? entry.timezone ?? null : result.timezone;
+}
+
+let countryNames: { language: string; formatter: Intl.DisplayNames } | undefined;
+
+export function proxyCountryName(code: string, language: string): string {
+  try {
+    if (countryNames?.language !== language) {
+      countryNames = { language, formatter: new Intl.DisplayNames([language], { type: "region" }) };
+    }
+    return countryNames.formatter.of(code) ?? code;
+  } catch {
+    return code;
+  }
 }
 
 type ProxyBinding = {
@@ -48,4 +64,44 @@ export function buildProxyBindings({
       isCommon,
     }];
   }));
+}
+
+type ProxyStorageRow = {
+  entry: ProxyPoolEntry;
+  usage: ProxyBinding;
+  pending: boolean;
+  lastCheck: ProxyCheckResult | undefined;
+};
+
+export function proxyStorageRows(
+  entries: readonly ProxyPoolEntry[],
+  bindings: ReadonlyMap<string, ProxyBinding>,
+  checks: Readonly<Record<string, ProxyCheckState>>,
+): ProxyStorageRow[] {
+  return entries.map((entry) => {
+    const check = checks[entry.id];
+    return {
+      entry,
+      usage: bindings.get(entry.id)!,
+      pending: Boolean(check?.pending),
+      lastCheck: latestProxyCheck(entry, check?.result),
+    };
+  });
+}
+
+export function filterProxyRows(rows: readonly ProxyStorageRow[], query: string) {
+  const matches = createQueryMatcher(query);
+  return matches ? rows.filter(({ entry, usage, lastCheck }) => matches(
+    entry.label,
+    entry.endpoint,
+    entry.countryCode,
+    entry.region,
+    lastCheck?.ip,
+    lastCheck?.countryCode,
+    lastCheck?.region,
+    lastCheck?.city,
+    usage.accountNames,
+    usage.sourceNames,
+    proxyTimezone(entry, lastCheck),
+  )) : rows;
 }

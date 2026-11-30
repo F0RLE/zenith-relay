@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "../bun-playwright";
 import { installTauriMock } from "./tauri-mock";
-import { chooseOption, openGatewayApi, openGatewayApplication } from "./operations/helpers";
+import { chooseOption, openGatewayAccounts, openGatewayApi, openGatewayApplication } from "./operations/helpers";
 
 type PendingSettingWindow = Window & {
   __TAURI_INTERNALS__: { invoke: (command: string, args?: unknown, options?: unknown) => Promise<unknown> };
@@ -27,6 +27,7 @@ async function holdSettingSave(page: Page, command: string, fails: boolean) {
 const settings = [
   { label: "Allow background tasks", command: "set_local_codex_background_tasks", open: openGatewayApplication },
   { label: "Wait for route recovery", command: "set_local_chatgpt_retry_until_available", open: openGatewayApi },
+  { label: "Reject model substitution", command: "set_local_block_degraded_routes", open: openGatewayAccounts },
   {
     label: "Debug mode", command: "set_diagnostic_debug_mode",
     open: async (page: Page) => { await page.getByRole("button", { name: "Settings", exact: true }).click(); },

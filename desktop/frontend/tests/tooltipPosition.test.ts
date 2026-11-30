@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
-import { positionTooltip } from "../src/features/relay/components/ui/tooltipPosition";
-import type { TooltipPlacement } from "../src/features/relay/components/ui/tooltipPosition";
+import { positionTooltip, type TooltipPlacement } from "../../../shared/frontend/tooltipPosition";
 
 const viewport = { width: 800, height: 600 };
 const tooltip = { width: 160, height: 32 };

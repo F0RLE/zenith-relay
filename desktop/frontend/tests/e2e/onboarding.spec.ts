@@ -160,7 +160,7 @@ test("local quick setup imports through the unified dialog and selects pool memb
   const dialog = page.getByRole("dialog", { name: "Import accounts" });
   await dialog.getByRole("button", { name: /Choose account files/ }).click();
   await expect(dialog.getByLabel("Add selected to pool after import")).toBeChecked();
-  await dialog.getByRole("button", { name: /Import 2 account/ }).click();
+  await dialog.getByRole("button", { name: "Import 2", exact: true }).click();
   await expect(page.getByRole("dialog", { name: "Add a regular account to the pool?", exact: true })).toHaveCount(0);
   await expect(dialog).not.toBeVisible();
   const call = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: Record<string, unknown> }> }).__TAURI_TEST_INVOKES__.findLast((item) => item.command === "confirm_local_account_import"));
@@ -175,7 +175,7 @@ test("local quick setup imports account files and allows adding an API before co
   await page.getByRole("button", { name: /Import accounts/ }).click();
   const dialog = page.getByRole("dialog", { name: "Import accounts" });
   await dialog.getByRole("button", { name: /Choose account files/ }).click();
-  await dialog.getByRole("button", { name: /Import 2 account/ }).click();
+  await dialog.getByRole("button", { name: "Import 2", exact: true }).click();
   await expect(dialog.getByRole("status")).toContainText("Importing");
   await expect(dialog).toBeHidden();
   const ready = page.locator(".setup-pool-ready");
@@ -208,7 +208,7 @@ test("failed account import keeps setup on the connection step and permits retry
   await page.getByRole("button", { name: /Import accounts/ }).click();
   const dialog = page.getByRole("dialog", { name: "Import accounts" });
   await dialog.getByRole("button", { name: /Choose account files/ }).click();
-  await dialog.getByRole("button", { name: /Import 2 account/ }).click();
+  await dialog.getByRole("button", { name: "Import 2", exact: true }).click();
   await expect(dialog.getByRole("alert")).toContainText("Some accounts were not imported");
   await expect(dialog.getByRole("button", { name: "Retry failed" })).toBeVisible();
   await page.screenshot({ path: "output/playwright/onboarding-import-error-1160x760.png" });
@@ -228,7 +228,7 @@ test("closing the account preview cancels its session before leaving setup", asy
   await page.getByRole("button", { name: /Import accounts/ }).click();
   const dialog = page.getByRole("dialog", { name: "Import accounts" });
   await dialog.getByRole("button", { name: /Choose account files/ }).click();
-  await expect(dialog.getByRole("button", { name: /Import 2 account/ })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Import 2", exact: true })).toBeVisible();
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(dialog).toBeHidden();
   await page.getByRole("button", { name: "Back" }).click();
@@ -270,7 +270,7 @@ test("all onboarding steps keep progress and actions in one bounded workspace", 
   await page.screenshot({ path: "output/playwright/onboarding-step-2-connection-ru-dark-1160x760.png" });
 
   await page.getByRole("button", { name: /Импортировать учётные записи/ }).click();
-  const dialog = page.getByRole("dialog", { name: "Импортировать учётные записи" });
+  const dialog = page.getByRole("dialog", { name: "Импорт аккаунтов" });
   await dialog.getByRole("button", { name: /Выбрать файлы/ }).click();
   await dialog.getByRole("button", { name: "Импортировать: 2" }).click();
   await expect(dialog).toBeHidden();
@@ -292,7 +292,7 @@ test("local quick setup combines an account and an OpenRouter source in the pool
   await page.getByRole("button", { name: /Import accounts/ }).click();
   const importDialog = page.getByRole("dialog", { name: "Import accounts" });
   await importDialog.getByRole("button", { name: /Choose account files/ }).click();
-  await importDialog.getByRole("button", { name: /Import 2 account/ }).click();
+  await importDialog.getByRole("button", { name: "Import 2", exact: true }).click();
   await expect(importDialog).toBeHidden();
   await expect(page.locator(".setup-pool-ready")).toBeVisible();
   await page.getByRole("button", { name: /^Add API source/ }).click();

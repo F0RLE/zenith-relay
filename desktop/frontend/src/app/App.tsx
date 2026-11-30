@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useState } from "react";
 import { TitleBar } from "../components/TitleBar";
 import { AppContextMenu } from "../features/relay/components/ContextMenu";
 import { AppTooltips } from "../features/relay/components/AppTooltips";
+import { trackPointerFocus } from "../features/relay/components/ui/focus";
 import { getPlatform, platformFromUserAgent, type Platform } from "../platform/desktop";
 import "../styles.css";
 import { RelayApp } from "./RelayApp";
@@ -9,6 +10,8 @@ import { RelayApp } from "./RelayApp";
 export function App() {
   const [platform, setPlatform] = useState<Platform | "unknown">(() => platformFromUserAgent(navigator.userAgent));
   const [starting, setStarting] = useState(() => document.documentElement.dataset["startupReady"] !== "true");
+
+  useLayoutEffect(trackPointerFocus, []);
 
   useLayoutEffect(() => {
     // Keep native window controls usable while the workspace waits for data.

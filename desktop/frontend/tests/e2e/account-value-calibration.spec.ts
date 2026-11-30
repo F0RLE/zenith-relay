@@ -45,6 +45,37 @@ test("mixed workloads display one observed estimate instead of a range or midpoi
   await expect(page.getByRole("tooltip")).toContainText("80%");
 });
 
+test("usage outside Relay hides the forecast without hiding the subscription quota", async ({ page }, testInfo) => {
+  await installTauriMock(page, { accountWeeklyCapacityCoverage: true });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  const card = page.locator(".account-card").first();
+  const dollars = card.locator(".account-value-strip dd");
+  const menu = card.locator(".account-row-menu summary");
+  const outside = card.getByRole("menuitemcheckbox", { name: "Usage outside Relay" });
+  const weeklyQuota = card.locator(".quota-meter").last();
+  await expect(dollars).toHaveText(["$14.1", "≈$6.4", "78%"]);
+  await expect(weeklyQuota.locator("strong")).toHaveText("64%");
+  await expect(weeklyQuota.locator("small")).toHaveText(/\d/);
+  await menu.click();
+  await expect(outside).toHaveAttribute("aria-checked", "false");
+  await outside.focus();
+  await outside.press("Enter");
+  await expect(menu).toBeFocused();
+  await expect(dollars).toHaveText(["$14.1", "78%"]);
+  await expect(weeklyQuota.locator("strong")).toHaveText("64%");
+  await expect(weeklyQuota.locator("small")).toHaveText(/\d/);
+  await menu.click();
+  await expect(outside).toHaveAttribute("aria-checked", "true");
+  await page.screenshot({ path: testInfo.outputPath("account-usage-outside-relay.png") });
+  await page.getByRole("button", { name: "Pool", exact: true }).click();
+  await expect(page.locator('[data-metric="api-remaining"] strong')).toHaveText("—");
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  await menu.click();
+  await outside.click();
+  await expect(dollars).toHaveText(["$14.1", "—", "78%"]);
+});
+
 for (const locale of ["en", "ru"] as const) {
   test(`pool dollar toggle controls totals and cards across reloads (${locale})`, async ({ page }) => {
     await installTauriMock(page, { locale, theme: "dark" });

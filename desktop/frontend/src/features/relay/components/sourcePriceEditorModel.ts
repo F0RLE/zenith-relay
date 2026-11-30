@@ -1,7 +1,10 @@
 import type { ApiModelPriceOverride, SourceSummary } from "../api/types";
 import { PRICE_CONTEXT_THRESHOLDS, type LongContextRates, type PriceContextBand, type ResolvedModelPrice, type TokenPrice, type TokenRateSet } from "../api/types/pricing";
 import { formatEditableModelPrice, parseEditableModelPrice } from "../modelPricing";
-import { modelIdKey, uniqueModelIds } from "../modelGroups";
+import { modelIdKey, uniqueModelIds } from "../../../../../../shared/frontend/modelCatalog";
+import type { PriceBand, PriceSchedule } from "../../../../../../shared/frontend/pricing";
+
+export { priceContextRanges, type PriceBand, type PriceSchedule } from "../../../../../../shared/frontend/pricing";
 
 export type SourceRateDraft = {
   input: string;
@@ -11,8 +14,6 @@ export type SourceRateDraft = {
   cacheWrite1h: string;
   cacheWrite?: string;
 };
-export type PriceSchedule = "standard" | "flex" | "priority" | "ultrafast";
-export type PriceBand = "base" | PriceContextBand;
 export type SourcePriceDraft = SourceRateDraft & {
   schedules?: Partial<Record<string, SourceRateDraft>>;
 };
@@ -65,17 +66,6 @@ export function publishedPriceTiers(price: TokenPrice | undefined, draft?: Sourc
 export function publishedPriceBands(price: TokenPrice | undefined, draft?: SourcePriceDraft, tier: PriceSchedule = "standard"): PriceBand[] {
   return ["base", ...contextBands.filter((band) =>
     hasRates(price?.[band]?.[tier]) || hasDraftRates(draft?.schedules?.[`${band}.${tier}`]))];
-}
-
-export function priceContextRanges(bands: readonly PriceBand[]) {
-  return bands.map((band, index) => {
-    const next = bands[index + 1];
-    return {
-      band,
-      min: band === "base" ? undefined : PRICE_CONTEXT_THRESHOLDS[band],
-      max: next && next !== "base" ? PRICE_CONTEXT_THRESHOLDS[next] : undefined,
-    };
-  });
 }
 
 export function sourcePriceCacheWrites(price: TokenPrice | undefined, draft?: SourcePriceDraft) {

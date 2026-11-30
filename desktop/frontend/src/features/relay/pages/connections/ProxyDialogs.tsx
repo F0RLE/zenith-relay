@@ -1,22 +1,28 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRefreshSafeDraft } from "../../hooks/useRefreshSafeDraft";
 import type { TFunction } from "i18next";
-import { CircleAlert, CircleCheck, Database, Eye, EyeOff, Globe, Loader2, Network, Pencil, Plus, RefreshCw, Server, Shuffle, Trash2, Upload, UsersRound, WifiOff, X } from "lucide-react";
+import { CircleAlert, CircleCheck, Database, Download, Eye, EyeOff, Globe, Loader2, Network, Pencil, Plus, RefreshCw, Server, Shuffle, Trash2, Upload, UsersRound, WifiOff, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { relayCommands } from "../../api/commands";
-import type { AccountSummary, ProxyPoolEntry, ProxyPoolImportResult, ProxyPoolSummary, StoredProxyAssignmentResult } from "../../api/types";
+import type { AccountSummary, ProxyCheckResult, ProxyPoolEntry, ProxyPoolImportResult, ProxyPoolSummary, StoredProxyAssignmentResult } from "../../api/types";
+import { accountPlanRows, matchesAccountPlanRow } from "../../accountPlanModel";
 import { AccountBadges, ActionMenu, ActionMenuItem, Button, Dialog, EmptyState, IconButton, OptionMenu, SecretField, StatusIcon, useConfirm } from "../../components/Ui";
 import { useRelayState } from "../../state/RelayStateProvider";
-import { setVisibleIdsSelected, toggleSelectedId } from "../../state/selectionModel";
+import { retainSelectedIds, setVisibleIdsSelected, toggleSelectedId } from "../../state/selectionModel";
 import { captureOperationResult } from "../../state/relayOperationModel";
-import { matchesQuery, NoResults } from "./connectionHelpers";
+import { createQueryMatcher } from "../../../../../../../shared/frontend/collectionHelpers";
+import { formatShortDateTime } from "../../dateFormatting";
+import { NoResults } from "./connectionHelpers";
 import { useProxyPool } from "../../hooks/useProxyPool";
-import type { ProxyChecks, ProxyCheckState } from "./useProxyChecks";
-import { buildProxyBindings, latestProxyCheck, proxyTimezone } from "./proxyStorageModel";
+import type { ProxyChecks } from "./useProxyChecks";
+import { buildProxyBindings, filterProxyRows, latestProxyCheck, proxyCountryName, proxyStorageRows, type ProxyCheckState } from "./proxyStorageModel";
 import { ProxySpeedTest } from "./ProxySpeedTest";
+import { ProxyExportDialog } from "./ProxyExportDialog";
 import { AccountCardLayout } from "./AccountCard";
 
 type AccountProxyChoice = "direct" | "automatic" | "stored" | "custom" | "common";
+
+const EMPTY_PROXIES: readonly ProxyPoolEntry[] = [];
 
 export function ProxyStorageView({ revision, diagnostics, onImport }: { revision: number; diagnostics: ProxyChecks; onImport: () => void }) {
   const { t, i18n } = useTranslation();
@@ -27,38 +33,43 @@ export function ProxyStorageView({ revision, diagnostics, onImport }: { revision
   const [selected, setSelected] = useState<string[]>([]);
   const [managedProxyId, setManagedProxyId] = useState<string | null>(null);
   const [renamedProxyId, setRenamedProxyId] = useState<string | null>(null);
+  const [exportIds, setExportIds] = useState<string[] | null>(null);
   const selectAllRef = useRef<HTMLInputElement>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
-  const accountList = (runtime?.accounts ?? []).filter((account) => !account.recoveryRequired);
-  const bindings = buildProxyBindings({
-    entries: pool?.entries ?? [],
+  const entries = pool?.entries ?? EMPTY_PROXIES;
+  const accounts = runtime?.accounts;
+  const sources = runtime?.sources;
+  const commonProxyId = runtime?.gateway.commonProxyId;
+  const unknownAccountLabel = t("accounts.importUnknownAccount");
+  const accountList = useMemo(() => (accounts ?? []).filter((account) => !account.recoveryRequired), [accounts]);
+  const bindings = useMemo(() => buildProxyBindings({
+    entries,
     accounts: accountList,
-    sources: runtime?.sources ?? [],
-    commonProxyId: runtime?.gateway.commonProxyId,
-    unknownAccountLabel: t("accounts.importUnknownAccount"),
-  });
-  const assignedCount = [...bindings.values()].filter((binding) => binding.accountNames.length || binding.sourceNames.length || binding.isCommon).length;
-  const proxyEntries = (pool?.entries ?? []).filter((proxyEntry) => matchesQuery(
-    query,
-    proxyEntry.label,
-    proxyEntry.endpoint,
-    proxyEntry.countryCode,
-    proxyEntry.region,
-    latestProxyCheck(proxyEntry, diagnostics.checks[proxyEntry.id]?.result)?.ip,
-    latestProxyCheck(proxyEntry, diagnostics.checks[proxyEntry.id]?.result)?.countryCode,
-    latestProxyCheck(proxyEntry, diagnostics.checks[proxyEntry.id]?.result)?.region,
-    latestProxyCheck(proxyEntry, diagnostics.checks[proxyEntry.id]?.result)?.city,
-    bindings.get(proxyEntry.id)?.accountNames,
-    bindings.get(proxyEntry.id)?.sourceNames,
-    proxyTimezone(proxyEntry, latestProxyCheck(proxyEntry, diagnostics.checks[proxyEntry.id]?.result)),
-  ));
-  const allSelectableSelected = proxyEntries.length > 0 && proxyEntries.every((proxyEntry) => selected.includes(proxyEntry.id));
-  const someVisibleSelected = proxyEntries.some((proxyEntry) => selected.includes(proxyEntry.id));
+    sources: sources ?? [],
+    commonProxyId,
+    unknownAccountLabel,
+  }), [accountList, commonProxyId, entries, sources, unknownAccountLabel]);
+  const assignedCount = useMemo(() => {
+    let count = 0;
+    for (const binding of bindings.values()) {
+      if (binding.accountNames.length || binding.sourceNames.length || binding.isCommon) count += 1;
+    }
+    return count;
+  }, [bindings]);
+  const rows = useMemo(() => proxyStorageRows(entries, bindings, diagnostics.checks), [entries, bindings, diagnostics.checks]);
+  const visibleRows = useMemo(() => filterProxyRows(rows, query), [rows, query]);
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
+  const someVisibleSelected = selectedSet.size > 0 && visibleRows.some(({ entry }) => selectedSet.has(entry.id));
+  const allSelectableSelected = someVisibleSelected && visibleRows.every(({ entry }) => selectedSet.has(entry.id));
   useEffect(() => {
     if (selectAllRef.current) selectAllRef.current.indeterminate = someVisibleSelected && !allSelectableSelected;
   }, [someVisibleSelected, allSelectableSelected, pool]);
-  useEffect(() => setSelected((previousSelectedProxyIds) => previousSelectedProxyIds.filter((proxyId) => pool?.entries.some((proxyEntry) => proxyEntry.id === proxyId))), [pool]);
-  useEffect(() => setDeleteError(null), [selected]);
+  useEffect(() => setSelected((previous) => retainSelectedIds(previous, entries)), [entries]);
+  useEffect(() => setDeleteError(null), [selected, pool]);
+  const exportProxies = () => {
+    if (busy || failed || !pool?.entries.length) return;
+    setExportIds(selected.length ? selected : pool.entries.map(entry => entry.id));
+  };
   const clearCommonProxy = async () => {
     if (busy || !await confirm(t("proxies.clearCommonConfirm"), {
       danger: true,
@@ -70,12 +81,15 @@ export function ProxyStorageView({ revision, diagnostics, onImport }: { revision
   const remove = async (proxyIds: string[]) => {
     if (busy) return;
     setDeleteError(null);
-    if (proxyIds.some((id) => bindings.get(id)?.sourceNames.length || bindings.get(id)?.isCommon)) {
+    if (proxyIds.some((id) => {
+      const binding = bindings.get(id);
+      return binding?.sourceNames.length || binding?.isCommon;
+    })) {
       setDeleteError(t("proxies.deleteBlocked"));
       return;
     }
-    const selectedProxyEntries = (pool?.entries ?? []).filter((proxyEntry) => proxyIds.includes(proxyEntry.id));
-    const assignedProxyEntries = selectedProxyEntries.filter((proxyEntry) => proxyEntry.assignedAccountIds.length);
+    const removing = new Set(proxyIds);
+    const assignedProxyEntries = entries.filter((entry) => removing.has(entry.id) && entry.assignedAccountIds.length);
     const assignedAccountIds = new Set(assignedProxyEntries.flatMap((proxyEntry) => proxyEntry.assignedAccountIds));
     const message = assignedProxyEntries.length
       ? t("proxies.deleteAssignedConfirm", { count: proxyIds.length, proxyCount: assignedProxyEntries.length, accountCount: assignedAccountIds.size })
@@ -103,6 +117,7 @@ export function ProxyStorageView({ revision, diagnostics, onImport }: { revision
     />;
   }
   if (!pool) return <div className="center-loading" role="status"><Loader2 className="spin" aria-hidden />{t("common.loading")}</div>;
+  const language = i18n.resolvedLanguage ?? i18n.language;
   const managedProxy = pool.entries.find((proxyEntry) => proxyEntry.id === managedProxyId) ?? null;
   const renamedProxy = pool.entries.find((proxyEntry) => proxyEntry.id === renamedProxyId) ?? null;
   const commonProxyControl = runtime?.gateway.commonProxyConfigured ? <Button
@@ -126,9 +141,9 @@ export function ProxyStorageView({ revision, diagnostics, onImport }: { revision
             ref={selectAllRef}
             type="checkbox"
             checked={allSelectableSelected}
-            disabled={!proxyEntries.length || Boolean(busy)}
+            disabled={!visibleRows.length || Boolean(busy)}
             aria-label={t("proxies.selectAllFree")}
-            onChange={(event) => setSelected((selectedIds) => setVisibleIdsSelected(selectedIds, proxyEntries.map((proxyEntry) => proxyEntry.id), event.target.checked))}
+            onChange={(event) => setSelected((selectedIds) => setVisibleIdsSelected(selectedIds, visibleRows.map(({ entry }) => entry.id), event.target.checked))}
           />
         {selected.length ? <span className="proxy-selected-count">{t("proxies.selectedCount", { count: selected.length })}</span> : <label className="search-field">
           <span className="sr-only">{t("common.search")}</span>
@@ -136,6 +151,8 @@ export function ProxyStorageView({ revision, diagnostics, onImport }: { revision
         </label>}
         </div>
         <div className="connection-command-actions">
+          <IconButton label={t(selected.length ? "proxies.exportSelected" : "proxies.exportAll")} icon={<Download aria-hidden />}
+            aria-haspopup="dialog" disabled={Boolean(busy) || failed} onClick={exportProxies} />
           {selected.length ? <>
             <IconButton className="danger" label={t("common.delete")} icon={<Trash2 aria-hidden />} busy={busy === "proxy-delete-selected"} disabled={Boolean(busy)} onClick={() => void remove(selected)} />
             <IconButton label={t("accounts.clearSelection")} icon={<X aria-hidden />} disabled={Boolean(busy)} onClick={() => { setSelected([]); setDeleteError(null); }} />
@@ -148,19 +165,11 @@ export function ProxyStorageView({ revision, diagnostics, onImport }: { revision
     </div> : commonProxyControl ? <div className="inline-actions">{commonProxyControl}</div> : null}
     {deleteError ? <p className="proxy-storage-error" role="alert"><CircleAlert aria-hidden />{deleteError}</p> : null}
     {!pool.total ? <EmptyState title={t("proxies.emptyTitle")} description={t("proxies.emptyDescription")} action={<Button variant="primary" icon={<Upload aria-hidden />} onClick={onImport}>{t("proxies.import")}</Button>} />
-      : !proxyEntries.length ? <NoResults />
-        : <div className="account-list proxy-storage-list" role="list">{proxyEntries.map((proxyEntry) => {
-          const usage = bindings.get(proxyEntry.id)!;
-          const checkState = diagnostics.checks[proxyEntry.id];
-          const lastCheck = latestProxyCheck(proxyEntry, checkState?.result);
-          const success = Boolean(lastCheck?.ip && !lastCheck.errorCode);
-          const statusLabel = t(checkState?.pending ? "proxies.checking" : success ? "proxies.checkSuccess" : lastCheck ? "proxies.checkFailed" : "proxies.notChecked");
-          const country = lastCheck?.countryCode ? proxyLocationLabel({ countryCode: lastCheck.countryCode, region: null }, i18n.resolvedLanguage ?? i18n.language, t) : null;
-          const location = [...new Set([country, lastCheck?.city ?? lastCheck?.region].filter(Boolean))].join(" · ");
+      : !visibleRows.length ? <NoResults />
+        : <div className="account-list proxy-storage-list" role="list">{visibleRows.map(({ entry: proxyEntry, usage, pending, lastCheck }) => {
+          const { state, location, checkedAt, label: statusLabel, tone } = proxyCheckPresentation(lastCheck, pending, language, t);
           const label = proxyEntry.label || proxyEntry.endpoint;
-          const isSelected = selected.includes(proxyEntry.id);
-          const diagnosticHint = [location, statusLabel,
-            lastCheck ? t("proxies.checkedAt", { time: new Intl.DateTimeFormat(i18n.resolvedLanguage ?? i18n.language, { dateStyle: "short", timeStyle: "short" }).format(lastCheck.checkedAtMs) }) : null,
+          const diagnosticHint = [location, statusLabel, checkedAt,
             lastCheck?.ipv4 ? `IPv4: ${lastCheck.ipv4}` : lastCheck?.ip,
             lastCheck?.ipv6 ? `IPv6: ${lastCheck.ipv6}` : null,
             lastCheck?.timezone,
@@ -171,25 +180,28 @@ export function ProxyStorageView({ revision, diagnostics, onImport }: { revision
             className="proxy-storage-row"
             label={label}
             identityVisible
-            selected={isSelected}
+            selected={selectedSet.has(proxyEntry.id)}
             selectionDisabled={Boolean(busy)}
             onToggleSelected={() => setSelected((ids) => toggleSelectedId(ids, proxyEntry.id))}
-            icon={<StatusIcon className="account-kind-icon" status={checkState?.pending ? "info" : success ? "ready" : lastCheck ? "error" : "disabled"} label={statusLabel}><Network aria-hidden /></StatusIcon>}
+            icon={<StatusIcon className="account-kind-icon" status={tone} label={statusLabel}><Network aria-hidden /></StatusIcon>}
             details={proxyEntry.label && proxyEntry.label !== proxyEntry.endpoint ? <small className="proxy-card-endpoint" data-relay-tooltip={proxyEntry.endpoint}>{proxyEntry.endpoint}</small> : null}
             menu={<ActionMenu className="account-row-menu">
                 <ActionMenuItem icon={<Pencil aria-hidden />} disabled={Boolean(busy)} onClick={() => setRenamedProxyId(proxyEntry.id)}>{t("proxies.rename")}</ActionMenuItem>
+                <ActionMenuItem icon={<Download aria-hidden />} aria-haspopup="dialog" disabled={Boolean(busy) || failed} onClick={event => {
+                  event.currentTarget.closest("details")?.querySelector("summary")?.focus({ preventScroll: true });
+                  setExportIds([proxyEntry.id]);
+                }}>{t("proxies.export")}</ActionMenuItem>
                 <ActionMenuItem danger icon={<Trash2 aria-hidden />} disabled={Boolean(busy)} onClick={() => void remove([proxyEntry.id])}>{t("common.delete")}</ActionMenuItem>
               </ActionMenu>}
             actions={<>
-              <IconButton label={t("proxies.testConnection")} icon={<Globe aria-hidden />} disabled={Boolean(busy) || Boolean(checkState?.pending)} onClick={() => void diagnostics.check(proxyEntry.id)} />
+              <IconButton label={t("proxies.testConnection")} icon={<Globe aria-hidden />} disabled={Boolean(busy) || pending} onClick={() => void diagnostics.check(proxyEntry.id)} />
               {speedAction}
               <IconButton label={t("proxies.manageAccounts")} icon={<UsersRound aria-hidden />} disabled={Boolean(busy)} onClick={() => setManagedProxyId(proxyEntry.id)} />
             </>}
           >
             <div className="proxy-card-details">
-              <div className="proxy-card-location" data-relay-tooltip={diagnosticHint} tabIndex={0}
-                data-state={checkState?.pending ? "pending" : success ? "success" : lastCheck ? "failed" : "unknown"}>
-                <span className="proxy-region">{location || (checkState?.pending ? t("proxies.checking") : lastCheck ? t("proxies.geoUnknown") : t("proxies.notChecked"))}</span>
+              <div className="proxy-card-location" data-relay-tooltip={diagnosticHint} tabIndex={0} data-state={state}>
+                <span className="proxy-region">{location || (pending || !lastCheck ? statusLabel : t("proxies.geoUnknown"))}</span>
               </div>
               <span className="proxy-card-latency" data-relay-tooltip={t("proxies.latencyHint")} tabIndex={0}>{lastCheck && Number.isFinite(lastCheck.elapsedMs) ? t("proxies.latency", { ms: lastCheck.elapsedMs }) : "—"}</span>
               {speedValue}
@@ -203,6 +215,7 @@ export function ProxyStorageView({ revision, diagnostics, onImport }: { revision
         })}</div>}
     {managedProxy ? <ProxyAccountsDialog proxyEntry={managedProxy} accounts={accountList} onSaved={setPool} onClose={() => setManagedProxyId(null)} /> : null}
     {renamedProxy ? <ProxyRenameDialog key={renamedProxy.id} proxyEntry={renamedProxy} onSaved={setPool} onClose={() => setRenamedProxyId(null)} /> : null}
+    {exportIds ? <ProxyExportDialog proxyIds={exportIds} onClose={() => setExportIds(null)} /> : null}
   </div>;
 }
 
@@ -230,19 +243,32 @@ function ProxyRenameDialog({ proxyEntry, onSaved, onClose }: { proxyEntry: Proxy
   </Dialog>;
 }
 
-function ProxyDiagnostic({ state, saved, compact = false }: { state: ProxyCheckState | undefined; saved?: ProxyPoolEntry["lastCheck"]; compact?: boolean }) {
+const proxyCheckStates = {
+  pending: { label: "proxies.checking", tone: "info", Icon: Loader2 },
+  success: { label: "proxies.checkSuccess", tone: "ready", Icon: CircleCheck },
+  failed: { label: "proxies.checkFailed", tone: "error", Icon: CircleAlert },
+  unknown: { label: "proxies.notChecked", tone: "disabled", Icon: Globe },
+} as const;
+
+function proxyCheckPresentation(check: ProxyCheckResult | undefined, pending: boolean, language: string, t: TFunction) {
+  const success = Boolean(check?.ip && !check.errorCode);
+  const state = pending ? "pending" : success ? "success" : check ? "failed" : "unknown";
+  const { label, tone, Icon } = proxyCheckStates[state];
+  const country = check?.countryCode ? proxyCountryName(check.countryCode, language) : null;
+  const location = [...new Set([country, check?.city ?? check?.region].filter(Boolean))].join(" · ");
+  const checkedAt = check ? t("proxies.checkedAt", { time: formatShortDateTime(check.checkedAtMs, language) }) : null;
+  return { state, success, label: t(label), tone, Icon, location, checkedAt };
+}
+
+function ProxyDiagnostic({ state, saved }: { state: ProxyCheckState | undefined; saved?: ProxyPoolEntry["lastCheck"] }) {
   const { t, i18n } = useTranslation();
   const proxyCheckResult = latestProxyCheck({ lastCheck: saved ?? null }, state?.result);
-  const pending = state?.pending;
-  const success = Boolean(proxyCheckResult?.ip && !proxyCheckResult.errorCode);
-  const Icon = pending ? Loader2 : success ? CircleCheck : proxyCheckResult ? CircleAlert : Globe;
-  const country = proxyCheckResult?.countryCode ? proxyLocationLabel({ countryCode: proxyCheckResult.countryCode, region: null }, i18n.resolvedLanguage ?? i18n.language, t) : null;
-  const location = [...new Set([country, proxyCheckResult?.city ?? proxyCheckResult?.region].filter(Boolean))].join(" · ");
-  const checkedAt = proxyCheckResult
-    ? new Intl.DateTimeFormat(i18n.resolvedLanguage ?? i18n.language, { dateStyle: "short", timeStyle: "short" }).format(proxyCheckResult.checkedAtMs)
-    : undefined;
+  const pending = Boolean(state?.pending);
+  const { state: status, success, Icon, label, location, checkedAt } = proxyCheckPresentation(
+    proxyCheckResult, pending, i18n.resolvedLanguage ?? i18n.language, t,
+  );
   const details = [
-    checkedAt ? t("proxies.checkedAt", { time: checkedAt }) : null,
+    checkedAt,
     t("proxies.latencyHint"),
     proxyCheckResult?.ipv4 ? `IPv4: ${proxyCheckResult.ipv4}` : null,
     proxyCheckResult?.ipv6 ? `IPv6: ${proxyCheckResult.ipv6}` : null,
@@ -254,9 +280,8 @@ function ProxyDiagnostic({ state, saved, compact = false }: { state: ProxyCheckS
       headers: proxyCheckResult.timing.responseHeadersMs ?? "—", body: proxyCheckResult.timing.responseCompleteMs ?? "—",
     }) : null,
   ].filter(Boolean).join("\n");
-  if (compact && !success && (!proxyCheckResult || pending)) return null;
-  return <div className="proxy-diagnostic" data-relay-tooltip={details} data-state={pending ? "pending" : success ? "success" : proxyCheckResult ? "failed" : "unknown"} role="status">
-    {!compact ? <div className="proxy-diagnostic-status"><Icon className={pending ? "spin" : undefined} aria-hidden /><strong>{t(pending ? "proxies.checking" : success ? "proxies.checkSuccess" : proxyCheckResult ? "proxies.checkFailed" : "proxies.notChecked")}</strong></div> : null}
+  return <div className="proxy-diagnostic" data-relay-tooltip={details} data-state={status} role="status">
+    <div className="proxy-diagnostic-status"><Icon className={pending ? "spin" : undefined} aria-hidden /><strong>{label}</strong></div>
     {success && proxyCheckResult ? <>
       <strong className="proxy-region">{location || t("proxies.geoUnknown")}</strong>
       <div className="proxy-diagnostic-details"><code>{proxyCheckResult.ip}</code><small>{t("proxies.latency", { ms: proxyCheckResult.elapsedMs })}</small></div>
@@ -266,12 +291,16 @@ function ProxyDiagnostic({ state, saved, compact = false }: { state: ProxyCheckS
 
 function ProxyAccountsDialog({ proxyEntry, accounts, onSaved, onClose }: { proxyEntry: ProxyPoolEntry; accounts: AccountSummary[]; onSaved: (pool: ProxyPoolSummary) => void; onClose: () => void }) {
   const { t } = useTranslation();
-  const { busy, perform } = useRelayState();
+  const { busy, perform, runtime } = useRelayState();
   const [selected, setSelected] = useState(proxyEntry.assignedAccountIds);
   const [query, setQuery] = useState("");
-  const planType = (account: AccountSummary) => account.subscription.planType;
-  const visible = accounts.filter((account) => matchesQuery(query, account.label, account.identityHint, planType(account)));
-  const allSelected = accounts.length > 0 && accounts.every((account) => selected.includes(account.id));
+  const inventory = runtime?.accounts ?? accounts;
+  const unknownPlan = t("common.unknown");
+  const rows = useMemo(() => accountPlanRows(accounts, inventory, unknownPlan), [accounts, inventory, unknownPlan]);
+  const matches = createQueryMatcher(query);
+  const visible = matches ? rows.filter((row) => matchesAccountPlanRow(row, matches)) : rows;
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
+  const allSelected = accounts.length > 0 && accounts.every((account) => selectedSet.has(account.id));
   const save = async () => {
     const captured = await captureOperationResult(
       (work) => perform(`proxy-accounts-${proxyEntry.id}`, work, "feedback.saved", { backgroundRefresh: true }),
@@ -305,27 +334,15 @@ function ProxyAccountsDialog({ proxyEntry, accounts, onSaved, onClose }: { proxy
           <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("common.search")} />
         </label>
       </div>
-      <div className="scope-grid proxy-account-grid">{visible.map((account) => <label key={account.id}>
-        <input type="checkbox" checked={selected.includes(account.id)} onChange={() => setSelected((selectedIds) => toggleSelectedId(selectedIds, account.id))} />
+      <div className="scope-grid proxy-account-grid">{visible.map(({ account, planType }) => <label key={account.id}>
+        <input type="checkbox" checked={selectedSet.has(account.id)} onChange={() => setSelected((selectedIds) => toggleSelectedId(selectedIds, account.id))} />
         <span className="proxy-account-identity" data-relay-tooltip={account.label}><strong>{account.label}</strong></span>
-        <AccountBadges planType={planType(account)} oauthClientKind={account.oauthClientKind} unknown={t("common.unknown")} />
+        <AccountBadges planType={planType} oauthClientKind={account.oauthClientKind} unknown={unknownPlan} />
       </label>)}</div>
       {!visible.length ? <NoResults /> : null}
       <p className="form-note">{t("proxies.sharedProxyHint")}</p>
     </div>
   </Dialog>;
-}
-
-function proxyLocationLabel(proxyEntry: Pick<ProxyPoolEntry, "countryCode" | "region">, language: string, t: TFunction) {
-  let country = proxyEntry.countryCode;
-  if (country) {
-    try {
-      country = new Intl.DisplayNames([language], { type: "region" }).of(country) ?? country;
-    } catch {
-      // Keep the declared country code when the runtime cannot localize it.
-    }
-  }
-  return [country, proxyEntry.region ? t("proxies.regionValue", { region: proxyEntry.region }) : null].filter(Boolean).join(" · ") || t("proxies.locationUnknown");
 }
 
 export function ProxyImportDialog({ diagnostics, onImported, onClose }: { diagnostics: ProxyChecks; onImported: () => void; onClose: () => void }) {
@@ -483,7 +500,8 @@ export function BulkProxyDialog({ accountIds, onClose }: { accountIds: string[];
   const { runtime, busy, perform } = useRelayState();
   const { pool, setPool } = useProxyPool();
   const [assignmentResult, setAssignmentResult] = useState<StoredProxyAssignmentResult | null>(null);
-  const accounts = (runtime?.accounts ?? []).filter((account) => accountIds.includes(account.id));
+  const selectedSet = useMemo(() => new Set(accountIds), [accountIds]);
+  const accounts = (runtime?.accounts ?? []).filter((account) => selectedSet.has(account.id));
   const needProxy = accounts.filter((account) => account.proxyMode !== "account").length;
   const assign = async () => {
     const captured = await captureOperationResult(

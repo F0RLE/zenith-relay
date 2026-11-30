@@ -7,7 +7,8 @@ import type {
 } from "../../api/types/hostedDevice";
 import { Button, IconButton, PageHeader } from "../../components/Ui";
 import { HostedConnections } from "./HostedConnections";
-import { HostedOverviewPanel, HostedUsagePanel } from "./HostedObservations";
+import { HostedUsagePanel } from "./HostedObservations";
+import { HostedOverviewPanel } from "./HostedOverview";
 import { hostedErrorKey } from "./hostedErrors";
 
 export type HostedView = "overview" | "connections" | "pool" | "usage";
@@ -24,11 +25,11 @@ export function HostedPageFrame({ page, origin, refresh, children }: {
 }) {
   const { t } = useTranslation();
   return <section className="relay-page relay-workspace-page hosted-page">
-    <PageHeader workspace title={t(`nav.${page}`)} actions={origin && <>
+    <PageHeader workspace={page !== "overview"} title={t(`nav.${page}`)} actions={origin && <>
       <span className="hosted-active-server"><span className="sr-only">{t("hosted.server")}: </span>{origin}</span>
       {refresh && <IconButton label={t("common.refresh")} icon={<RefreshCw aria-hidden />} busy={refresh.busy} onClick={refresh.run} />}
     </>} />
-    <div className="hosted-device-pane">{children}</div>
+    <div className={page === "overview" ? "hosted-device-pane hosted-overview-pane" : "hosted-device-pane"}>{children}</div>
   </section>;
 }
 
@@ -49,6 +50,7 @@ export function HostedDataPage({ page, device, expires, onReadFailure, children 
   const inventory = data?.kind === "inventory" ? data.value : undefined;
   const usage = data?.kind === "usage" ? data.value : undefined;
   const busy = !current || preparing;
+  const error = current && "error" in current ? t(hostedErrorKey(current.error)) : undefined;
 
   useEffect(() => {
     mounted.current = true;
@@ -116,7 +118,7 @@ export function HostedDataPage({ page, device, expires, onReadFailure, children 
     setFocusReview(undefined);
     changeFilter(query.filter);
   } }}>
-    {page === "overview" && <HostedOverviewPanel hours={query.filter.hours} busy={busy}
+    {page === "overview" && <HostedOverviewPanel hours={query.filter.hours} busy={busy} error={error}
       value={data?.kind === "overview" ? data.value : undefined} onChange={hours => changeFilter({ ...query.filter, hours })} />}
     {page === "usage" && <HostedUsagePanel value={usage} filter={query.filter} model={model} setModel={setModel} busy={busy}
       onChange={changeFilter} canGoBack={query.cursors.length > 0}
@@ -129,8 +131,8 @@ export function HostedDataPage({ page, device, expires, onReadFailure, children 
         {inventory.next_after && <Button disabled={busy} onClick={() => pageRows(inventory.next_after)}>{t("hosted.next")}</Button>}
       </div>}
     </>)}
-    {busy && <p className="hosted-read-state" role="status">{t("common.loading")}</p>}
-    {current && "error" in current && <p className="hosted-read-state error-text" role="alert">{t(hostedErrorKey(current.error))}</p>}
+    {page !== "overview" && busy && <p className="hosted-read-state" role="status">{t("common.loading")}</p>}
+    {page !== "overview" && error && <p className="hosted-read-state error-text" role="alert">{error}</p>}
     {children}
   </HostedPageFrame>;
 }

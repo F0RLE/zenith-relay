@@ -23,7 +23,7 @@ export type PoolMembershipInput = {
 };
 
 export type PoolMembershipExecutor = {
-  setLocal: (accountIds: string[], sourceIds: string[], inPool: boolean) => Promise<unknown>;
+  setLocal: (accountIds: string[], sourceIds: string[], inPool: boolean) => Promise<void>;
 };
 
 const relayPoolMembershipExecutor: PoolMembershipExecutor = {

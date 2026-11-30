@@ -44,9 +44,16 @@ export interface HostedOverview {
   active_attempts: string;
   metrics?: {
     pool: { members: string; ready: string; busy: string } | null;
-    generation: { samples: string; tokens_per_second: number } | null;
+    generation: HostedGeneration | null;
   };
+  buckets?: {
+    requests: string;
+    input_tokens: string | null;
+    output_tokens: string | null;
+    generation: HostedGeneration | null;
+  }[];
 }
+interface HostedGeneration { samples: string; tokens_per_second: number }
 export interface HostedUsageFilter {
   hours: HostedHours;
   model: string | null;
@@ -73,16 +80,23 @@ export interface HostedUsage {
 
 export type HostedCopyState = "awaiting_approval" | "approved" | "expired" | "committed" | "conflict";
 
+export interface HostedCopyPlan {
+  origin: string;
+  installation_id: string;
+  device_id: string;
+  operation_id: string;
+  source_id: string;
+  label: string;
+  endpoint: string;
+  proxy: { endpoint: string; authenticated: boolean; binding_id?: string } | null;
+}
+
 export interface HostedCopyReview {
   code: string;
-  plan: {
-    origin: string;
-    installation_id: string;
-    device_id: string;
-    operation_id: string;
-    source_id: string;
-    label: string;
-    endpoint: string;
-    proxy: { endpoint: string; authenticated: boolean } | null;
-  };
+  plans: HostedCopyPlan[];
+}
+
+export interface HostedCopyPreparation {
+  review: HostedCopyReview | null;
+  unavailable: string[];
 }

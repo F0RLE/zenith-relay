@@ -2,7 +2,7 @@ import { KeyRound } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { AccountSummary } from "../api/types";
 import { subscriptionExpiryFormatter } from "../hooks/useRelativeTimeClock";
-import { formatDetailedRemainingTime } from "../quotaFormatting";
+import { formatDetailedRemainingTime } from "../../../../../../shared/frontend/quotaFormatting";
 
 /** Informational only: reaching expiry never changes the account or its tokens. */
 export function AccountTokenExpiry({ account, nowMs }: { account: AccountSummary; nowMs: number }) {

@@ -1,6 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { ChevronDown } from "lucide-react";
-import type { HostedHours, HostedOverview, HostedUsage, HostedUsageFilter } from "../../api/types/hostedDevice";
+import { isHostedModelId, maxHostedModelIdLength } from "../../../../../../../shared/frontend/hostedModels";
+import type { HostedHours, HostedUsage, HostedUsageFilter } from "../../api/types/hostedDevice";
 import { Button, CopyButton, OptionMenu } from "../../components/Ui";
 
 const periods = { 24: "usage.daily", 168: "usage.weekly", 720: "usage.monthly" } as const;
@@ -13,7 +14,6 @@ export function useHostedFormatting() {
   return {
     date: (ms: number) => new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(ms),
     count: (n: string) => new Intl.NumberFormat(locale).format(BigInt(n)),
-    rate: (n: number) => new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(n),
   };
 }
 
@@ -22,39 +22,6 @@ function Period({ hours, onChange, busy }: { hours: HostedHours; onChange: (n: H
   return <OptionMenu label={t("usage.range")} value={String(hours)} disabled={busy} align="start" fitContent
     options={periodOptions.map(n => ({ value: String(n), label: t(periods[n]) }))}
     onChange={value => { const picked = periodOptions.find(n => String(n) === value); if (picked) onChange(picked); }} />;
-}
-
-export function HostedOverviewPanel({ value, hours, busy, onChange }: {
-  value: HostedOverview | undefined; hours: HostedHours; busy: boolean; onChange: (hours: HostedHours) => void;
-}) {
-  const { t } = useTranslation();
-  const { date, count, rate } = useHostedFormatting();
-  const { pool, generation } = value?.metrics ?? {};
-  return <>
-    <div className="hosted-observation-bar">
-      <Period hours={hours} busy={busy} onChange={onChange} />
-      {value && <small>{t("hosted.observedAt", { date: date(value.as_of_ms) })}</small>}
-    </div>
-    {value && <dl className="hosted-metrics">
-      <div><dt>{t("usage.requests")}</dt><dd>{count(value.requests)}</dd></div>
-      <div><dt>{t("hosted.requestErrors")}</dt><dd>{count(value.errors)}</dd></div>
-      <div><dt>{t("usage.tokens")}</dt><dd>{value.total_tokens === null ? "—" : count(value.total_tokens)}</dd>
-        {value.requests !== "0" && (value.token_samples !== value.requests || value.partial_tokens !== "0") &&
-          <dd className="hosted-metric-note">{t("hosted.tokenCoverage", { samples: count(value.token_samples), requests: count(value.requests), partial: count(value.partial_tokens) })}</dd>}
-      </div>
-      <div><dt>{t("hosted.activeRequests")}</dt><dd>{count(value.active_requests)}</dd></div>
-      <div><dt>{t("hosted.activeAttempts")}</dt><dd>{count(value.active_attempts)}</dd></div>
-      {value.metrics && <>
-        <div><dt>{t("hosted.poolReady")}</dt><dd>{pool ? `${count(pool.ready)} / ${count(pool.members)}` : "—"}</dd>
-          {pool && pool.busy !== "0" && <dd className="hosted-metric-note">{t("hosted.poolBusy", { busy: count(pool.busy) })}</dd>}
-        </div>
-        <div><dt>{t("usage.generationSpeed")}</dt>
-          <dd>{generation ? <>{rate(generation.tokens_per_second)} <small>{t("usage.tokensPerSecondUnit")}</small></> : "—"}</dd>
-          {generation && <dd className="hosted-metric-note">{t("hosted.speedCoverage", { samples: count(generation.samples) })}</dd>}
-        </div>
-      </>}
-    </dl>}
-  </>;
 }
 
 type UsageSelection = Pick<HostedUsageFilter, "hours" | "model" | "execution">;
@@ -66,7 +33,7 @@ export function HostedUsagePanel({ value, filter, model, setModel, busy, onChang
   const { t } = useTranslation();
   const { date, count } = useHostedFormatting();
   const modelId = model.trim();
-  const validModel = !modelId || /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(modelId);
+  const validModel = !modelId || isHostedModelId(modelId);
   const search = (changes: Partial<UsageSelection>) => onChange({ ...filter, ...changes });
   return <>
     <div className="hosted-observation-bar">
@@ -80,7 +47,7 @@ export function HostedUsagePanel({ value, filter, model, setModel, busy, onChang
       if (validModel && !busy) search({ model: modelId || null });
     }}>
       <label className="relay-field"><span>{t("common.model")}</span>
-        <input value={model} onChange={e => setModel(e.target.value)} maxLength={128} autoComplete="off" spellCheck={false}
+        <input value={model} onChange={e => setModel(e.target.value)} maxLength={maxHostedModelIdLength} autoComplete="off" spellCheck={false}
           placeholder={t("usage.anyModel")} aria-invalid={!validModel} disabled={busy} />
       </label>
       <Button type="submit" disabled={!validModel || busy}>{t("common.search")}</Button>

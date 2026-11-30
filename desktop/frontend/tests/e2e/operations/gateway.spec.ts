@@ -1,6 +1,6 @@
 import { expect, test } from "../../bun-playwright";
 import { installTauriMock } from "../tauri-mock";
-import { chooseOption, openGatewayApi, openGatewayApplication } from "./helpers";
+import { chooseOption, openGatewayAccounts, openGatewayApi, openGatewayApplication } from "./helpers";
 
 test("application chrome is not text-selectable", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true });
@@ -81,8 +81,7 @@ for (const mode of ["local"] as const) {
 test("API degraded-route switch is on for ChatGPT accounts and saves immediately", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true });
   await page.goto("/");
-  await page.getByRole("button", { name: "Access", exact: true }).click();
-  await page.getByRole("tab", { name: "Accounts", exact: true }).click();
+  await openGatewayAccounts(page);
   const toggle = page.getByRole("checkbox", { name: "Reject model substitution", exact: true });
   await expect(toggle).toBeChecked();
   await expect(page.getByText("For ChatGPT accounts. Reject responses reporting a different model or an internal downgrade id such as degrade2.")).toBeVisible();
@@ -132,7 +131,8 @@ test("local commands are reachable from the operational UI", async ({ page }) =>
   await expect(page.getByRole("tab").allTextContents()).resolves.toEqual(["Accounts", "Sources", "Proxies", "Automations", "Trash"]);
   await page.getByRole("tab", { name: "Sources" }).click();
   const sourceRow = page.locator(".source-card").filter({ hasText: "Example compatible API" });
-  await sourceRow.getByRole("button", { name: "Launch", exact: true }).click();
+  await sourceRow.locator(".account-row-menu summary").click();
+  await sourceRow.getByRole("menuitem", { name: "Launch", exact: true }).click();
   await page.getByRole("dialog", { name: "Where do you want to launch this source?" }).getByRole("button", { name: "ChatGPT", exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string }> }).__TAURI_TEST_INVOKES__.some((call) => call.command === "launch_codex_source"))).toBe(true);
   await page.getByRole("button", { name: "Edit" }).click();
@@ -179,6 +179,7 @@ test("local commands are reachable from the operational UI", async ({ page }) =>
   const importDialog = page.getByRole("dialog", { name: "Import accounts" });
   await importDialog.getByRole("button", { name: "Choose account files" }).click();
   await expect(importDialog.getByText("Package description")).toBeVisible();
+  await importDialog.getByText("Package description", { exact: true }).click();
   await expect(importDialog.getByRole("heading", { name: "Seller package" })).toBeVisible();
   const imported = importDialog.getByLabel("Select Imported account for import");
   const secondImported = importDialog.getByLabel("Select Second imported account for import");
@@ -188,7 +189,7 @@ test("local commands are reachable from the operational UI", async ({ page }) =>
   await expect(existing).not.toBeChecked();
   await importDialog.getByLabel("Add selected to pool after import", { exact: true }).check();
   await expect(importDialog.getByLabel("Assign a stored proxy")).not.toBeChecked();
-  await importDialog.getByRole("button", { name: "Import 2 account(s)" }).click();
+  await importDialog.getByRole("button", { name: "Import 2", exact: true }).click();
   await expect(page.getByRole("dialog", { name: "Add a regular account to the pool?", exact: true })).toHaveCount(0);
   await expect(importDialog).toBeHidden();
   const importCalls = await page.evaluate(() => {
@@ -383,7 +384,8 @@ test("source launch picker starts the selected source in OpenCode", async ({ pag
   await page.getByRole("tab", { name: "Sources", exact: true }).click();
 
   const sourceRow = page.locator(".source-card").filter({ hasText: "Example compatible API" });
-  await sourceRow.getByRole("button", { name: "Launch", exact: true }).click();
+  await sourceRow.locator(".account-row-menu summary").click();
+  await sourceRow.getByRole("menuitem", { name: "Launch", exact: true }).click();
   const picker = page.getByRole("dialog", { name: "Where do you want to launch this source?" });
   await picker.getByRole("button", { name: "OpenCode", exact: true }).click();
   await expect(page.getByText("Client launched.", { exact: true })).toBeVisible();

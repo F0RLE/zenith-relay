@@ -263,12 +263,15 @@ test("account export supports bulk copy and per-account download", async ({ page
   await page.locator(".account-bulk-menu summary").click();
   await page.getByRole("menuitem", { name: "Export all" }).click();
   let dialog = page.getByRole("dialog", { name: "Export accounts" });
-  await expect(dialog.getByRole("radio")).toHaveCount(8);
-  await expect(dialog.getByRole("radio", { name: "Zenith" })).toHaveAttribute("aria-checked", "true");
+  await dialog.getByRole("button", { name: "Export format: Zenith" }).click();
+  await expect(page.getByRole("option")).toHaveCount(8);
+  await expect(page.getByRole("option", { name: "Zenith" })).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("Escape");
   await expect(dialog.getByRole("button", { name: "Copy JSON" })).toBeEnabled();
-  await expect(dialog).not.toContainText("Reusable credentials");
-  await expect(dialog.locator(".account-export-methods")).toHaveCount(0);
-  await expect(dialog.getByRole("checkbox")).not.toBeChecked();
+  await expect(dialog).toContainText("This copy contains sign-in credentials");
+  await expect(dialog.getByRole("checkbox", { name: "Codex", exact: true })).toBeChecked();
+  await expect(dialog.getByRole("checkbox", { name: "Include account proxies" })).not.toBeChecked();
+  await dialog.getByText("Package description", { exact: true }).click();
   const markdownDescription = "# Seller package\n\n- Two Business accounts";
   await dialog.locator('input[type="file"][accept*=".md"]').setInputFiles({ name: "offer.md", mimeType: "text/markdown", buffer: Buffer.from(markdownDescription) });
   await expect(dialog.getByRole("heading", { name: "Seller package" })).toBeVisible();
@@ -280,7 +283,8 @@ test("account export supports bulk copy and per-account download", async ({ page
   await page.locator(".account-card .account-row-menu summary").click();
   await page.getByRole("menuitem", { name: "Export" }).click();
   dialog = page.getByRole("dialog", { name: "Export accounts" });
-  await dialog.getByRole("radio", { name: "9router" }).click();
+  await dialog.getByRole("button", { name: "Export format: Zenith" }).click();
+  await page.getByRole("option", { name: "9router" }).click();
   await dialog.getByRole("button", { name: "Download JSON" }).click();
   await expect(page.getByText("Account export saved.")).toBeVisible();
 
@@ -333,13 +337,13 @@ for (const locale of ["en", "ru"] as const) {
     await page.getByRole("button", { name: locale === "en" ? "Connections" : "Подключения", exact: true }).click();
     await page.locator(".account-bulk-menu summary").click();
     await page.getByRole("menuitem", { name: locale === "en" ? "Export all" : "Экспортировать все", exact: true }).click();
-    const dialog = page.getByRole("dialog", { name: locale === "en" ? "Export accounts" : "Экспорт учётных записей" });
+    const dialog = page.getByRole("dialog", { name: locale === "en" ? "Export accounts" : "Экспорт аккаунтов" });
     await expect(dialog.getByRole("alert")).toContainText(locale === "en" ? "Sign in to SIWC again after import" : "После импорта SIWC войдите заново");
     await expect(dialog.getByRole("alert")).toContainText(locale === "en"
-      ? "do not use the same token on two devices"
-      : "один токен нельзя использовать на двух устройствах");
-    await expect(dialog.getByRole("radio")).toHaveCount(1);
-    await expect(dialog.getByRole("radio", { name: "Zenith", exact: true })).toHaveAttribute("aria-checked", "true");
+      ? "This copy contains sign-in credentials"
+      : "Копия содержит данные для входа");
+    await expect(dialog.locator('[aria-haspopup="listbox"]')).toHaveCount(0);
+    await expect(dialog.getByText("Zenith", { exact: true })).toBeVisible();
     await dialog.getByRole("button", { name: locale === "en" ? "Download JSON" : "Скачать JSON", exact: true }).click();
     const exports = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: { input: unknown } }> }).__TAURI_TEST_INVOKES__.filter((call) => call.command === "export_local_accounts"));
     expect(exports).toHaveLength(1);
@@ -355,6 +359,7 @@ test("Zenith package descriptions render Markdown without active content", async
   await page.getByRole("menuitem", { name: "Export all" }).click();
 
   const dialog = page.getByRole("dialog", { name: "Export accounts" });
+  await dialog.getByText("Package description", { exact: true }).click();
   await dialog.getByLabel("Markdown description").fill([
     "## Safe package",
     "",
@@ -379,15 +384,10 @@ test("bulk account export only offers formats that support one JSON document", a
   await page.locator(".account-bulk-menu summary").click();
   await page.getByRole("menuitem", { name: "Export all" }).click();
   const dialog = page.getByRole("dialog", { name: "Export accounts" });
-  await expect(dialog.getByRole("radio")).toHaveCount(5);
-  await expect(dialog.locator('[role="radio"][data-value="zenith"]')).toBeVisible();
-  await expect(dialog.locator('[role="radio"][data-value="sub2api"]')).toBeVisible();
-  await expect(dialog.locator('[role="radio"][data-value="cockpit"]')).toBeVisible();
-  await expect(dialog.locator('[role="radio"][data-value="9router"]')).toBeVisible();
-  await expect(dialog.locator('[role="radio"][data-value="codex_manager"]')).toBeVisible();
-  await expect(dialog.locator('[role="radio"][data-value="cpa"]')).toHaveCount(0);
-  await expect(dialog.locator('[role="radio"][data-value="codex"]')).toHaveCount(0);
-  await expect(dialog.locator('[role="radio"][data-value="axon_hub"]')).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Export format: Zenith" }).click();
+  await expect(page.getByRole("listbox", { name: "Export format" }).getByRole("option")).toHaveText([
+    "Zenith", "sub2api", "Cockpit Tools", "9router", "Bulk JSON",
+  ]);
 });
 
 test("frequent account actions use full-width zones and secondary actions stay in the menu", async ({ page }) => {
@@ -406,7 +406,8 @@ test("frequent account actions use full-width zones and secondary actions stay i
   await expect(menu.getByRole("menuitem", { name: "Proxy: Common", exact: true })).toBeVisible();
   await expect(menu.getByRole("menuitem", { name: "Export" })).toBeVisible();
   await expect(menu.getByRole("menuitem", { name: "Notes", exact: true })).toBeVisible();
-  await expect(menu.getByRole("menuitem")).toHaveCount(5);
+  await expect(menu.getByRole("menuitem", { name: "Sign in again", exact: true })).toBeVisible();
+  await expect(menu.getByRole("menuitem")).toHaveCount(6);
   await expect(menu.getByRole("menuitem", { name: "Disable" })).toBeVisible();
   await expect(menu.getByRole("menuitem", { name: "Delete", exact: true })).toBeVisible();
   await expect(menu.getByRole("menuitem", { name: "Delete permanently", exact: true })).toHaveCount(0);
@@ -441,7 +442,8 @@ test("plan filters keep unavailable accounts visible with typed errors", async (
   await page.getByRole("button", { name: "Connections", exact: true }).click();
 
   const filters = page.locator(".account-filter-stack");
-  await expect(filters.locator(".account-filter-menu")).toHaveCount(2);
+  await expect(filters.locator(".account-filter-menu")).toHaveCount(3);
+  await expect(filters.getByRole("button", { name: /^Filter by sign-in method:/ })).toBeVisible();
   await chooseOption(page, filters, "Filter by plan", "business");
   await expect(page.locator(".account-card")).toHaveCount(1);
   await expect(page.locator(".account-card")).toContainText("Business Workspace");
@@ -883,7 +885,7 @@ test("icon actions explain themselves and scrollbars follow the active theme", a
   expect(await tooltip.evaluate((element, button) => {
     const rect = element.getBoundingClientRect();
     const anchor = button.getBoundingClientRect();
-    const arrow = Number.parseFloat(getComputedStyle(element).getPropertyValue("--relay-tooltip-arrow-left"));
+    const arrow = Number.parseFloat(getComputedStyle(element, "::before").left);
     return Math.abs(rect.left + arrow - (anchor.left + anchor.width / 2)) <= 1;
   }, await refreshAll.elementHandle())).toBe(true);
 

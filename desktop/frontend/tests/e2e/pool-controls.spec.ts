@@ -6,8 +6,9 @@ async function expectPanelFits(page: Page) {
   const panel = page.locator(".pool-controls");
   expect(await panel.evaluate((element) => {
     const bounds = element.getBoundingClientRect();
-    const selectors = ".pool-priority-label, .pool-speed-control, .pool-control-group, .pool-current-route, .pool-active-models, .pool-summary > div";
+    const selectors = ".pool-priority-label, .pool-speed-control, .pool-control-group, .pool-current-route, .pool-active-models, .pool-next-route, .pool-summary > div";
     return Array.from(element.querySelectorAll<HTMLElement>(selectors)).flatMap((item) => {
+      if (!item.getClientRects().length) return [];
       const rect = item.getBoundingClientRect();
       const fits = rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1
         && rect.top >= bounds.top - 1 && rect.bottom <= bounds.bottom + 1
@@ -16,8 +17,8 @@ async function expectPanelFits(page: Page) {
       return fits ? [] : [{ selector: item.className, text: item.textContent, width: item.clientWidth, scrollWidth: item.scrollWidth, left: rect.left, right: rect.right }];
     }).concat(bounds.left >= 0 && bounds.right <= innerWidth ? [] : [{ selector: "panel", text: null, width: element.clientWidth, scrollWidth: element.scrollWidth, left: bounds.left, right: bounds.right }]);
   })).toEqual([]);
-  expect(await panel.locator(".pool-runtime-strip, .pool-summary").evaluateAll((rows) => rows.every((row) => {
-    const children = Array.from(row.children).map((child) => child.getBoundingClientRect());
+  expect(await panel.locator(".pool-runtime-strip, .pool-route-details, .pool-summary").evaluateAll((rows) => rows.every((row) => {
+    const children = Array.from(row.children).map((child) => child.getBoundingClientRect()).filter((box) => box.height > 0);
     return children.every((a, index) => children.slice(index + 1).every((b) =>
       a.right <= b.left + 1 || b.right <= a.left + 1 || a.bottom <= b.top + 1 || b.bottom <= a.top + 1,
     ));
@@ -34,8 +35,8 @@ for (const theme of ["light", "dark"] as const) {
       const panel = page.getByRole("group", { name: "Распределение запросов" });
       await expect(panel.getByRole("heading", { name: "Распределение запросов" })).toBeVisible();
       await expect(panel.locator(".pool-current-route")).toContainText("Работает сейчас: Personal Plus");
-      await expect(panel).not.toContainText("Следующий кандидат");
-      await expect(page.locator(".pool-next-route, .pool-member-card[data-next], .pool-member-card.next")).toHaveCount(0);
+      await expect(panel.getByRole("group", { name: "Следующий кандидат" })).toContainText("Business Workspace");
+      await expect(page.locator(".pool-member-card[data-next], .pool-member-card.next")).toHaveCount(0);
       await expect(panel.locator("[data-active-models]")).toHaveAttribute("data-active-request-count", "1");
       await expect(panel.locator(".pool-summary > div")).toHaveCount(5);
       await expect(panel.locator('[data-tone="error"] strong')).toHaveText("1");
@@ -117,8 +118,8 @@ test("pool controls keep idle routes distinct from active requests", async ({ pa
   const panel = page.getByRole("group", { name: "Request distribution" });
   await expect(panel.locator(".pool-current-route")).toHaveAttribute("data-active", "false");
   await expect(panel.locator(".pool-current-route")).toContainText("Last request: Personal Plus");
-  await expect(panel).not.toContainText("Next candidate");
-  await expect(page.locator(".pool-next-route, .pool-member-card[data-next], .pool-member-card.next")).toHaveCount(0);
+  await expect(panel.getByRole("group", { name: "Next candidate" })).toContainText("Example compatible API");
+  await expect(page.locator(".pool-member-card[data-next], .pool-member-card.next")).toHaveCount(0);
   await expect(panel.locator(".pool-active-models")).toBeHidden();
 });
 

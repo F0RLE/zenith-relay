@@ -1,14 +1,13 @@
 import { expect, test, type Locator, type Page } from "../bun-playwright";
 import { installTauriMock } from "./tauri-mock";
 
-async function expectFieldWidth(page: Page, trigger: Locator) {
+async function expectFieldWidth(page: Page, trigger: Locator, fitContent = false) {
   await trigger.click();
   const list = page.locator(".relay-option-list");
   await expect(list).toHaveAttribute("data-positioned", "true");
   const anchor = (await trigger.boundingBox())!;
   const panel = (await list.boundingBox())!;
-  if (await list.getByRole("searchbox").count()) {
-    // Language search is a wider, viewport-clamped panel, not a field-sized list.
+  if (fitContent || await list.getByRole("searchbox").count()) {
     expect(panel.width).toBeGreaterThanOrEqual(anchor.width);
     expect(panel.x).toBeGreaterThanOrEqual(8);
     expect(panel.x + panel.width).toBeLessThanOrEqual(page.viewportSize()!.width - 7);
@@ -119,9 +118,11 @@ for (const width of [1160, 390]) {
       await expect(trigger).toBeFocused();
     }
     await page.getByRole("tab", { name: "Sources", exact: true }).click();
-    const order = page.locator(".sources-sort-controls .relay-option-trigger");
-    await expectFieldWidth(page, order);
-    await page.keyboard.press("Escape");
+    for (const trigger of await page.locator(".source-state-menu .relay-option-trigger, .source-order-menu .relay-option-trigger").all()) {
+      await expectFieldWidth(page, trigger, true);
+      await page.keyboard.press("Escape");
+      await expect(trigger).toBeFocused();
+    }
     await page.locator(".source-card").first().getByRole("button", { name: "Edit", exact: true }).click();
     const dialog = page.getByRole("dialog");
     await expectFieldWidth(page, dialog.getByRole("button", { name: /^Proxy:/ }));

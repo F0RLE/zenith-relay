@@ -97,6 +97,23 @@ test("SIWC without its own counters does not expose a quota-polling state", () =
   expect(accountQuotaRefreshState({ ...siwc, oauthClientKind: "codex" })).toBe("pending");
 });
 
+test("SIWC reset timestamps and Fast counters do not hide missing base quota", () => {
+  const reset = { kind: "primary" as const, availableBasisPoints: null, explicitlyFull: null, resetAtMs: 5000, windowMinutes: 300, observedAtMs: 1 };
+  const siwc = account({
+    oauthClientKind: "siwc", quotaRefreshStatus: "failed",
+    quota: {
+      primary: reset,
+      supplemental: [{ id: "fast", label: "Fast", serviceTier: "fast", window: { ...reset, availableBasisPoints: 9000 } }],
+      error: { code: "quota_timeout", occurredAtMs: 123 },
+    },
+  });
+  expect(accountQuotaRefreshState(siwc)).toBe("not_available");
+  expect(currentAccountErrorCode(siwc)).toBeNull();
+  expect(accountQuotaRefreshState({ ...siwc, quotaRefreshStatus: "updated", quota: {
+    ...siwc.quota, primary: { ...reset, availableBasisPoints: 0 },
+  } })).toBe("updated");
+});
+
 test("SIWC ignores obsolete quota polling errors without hiding route failures", () => {
   const siwc = account({
     oauthClientKind: "siwc", health: "degraded", quotaRefreshStatus: "failed",
@@ -177,6 +194,18 @@ describe("account status policy", () => {
     const waiting = account({ operationalStatus: "quotaWait", routingBlockReason: "quota_exhausted" });
     expect(accountDisplayStatus(waiting, candidate)).toBe("quotaWait");
     expect(accountSurfaceTone(waiting, false, candidate)).toBe("warning");
+  });
+
+  test("a recovered route clears the old runtime quota wait, not an account block", () => {
+    const waiting = account({ oauthClientKind: "siwc", operationalStatus: "quotaWait" });
+    const ready = { available: true } as CandidateRuntimeSnapshot;
+    expect(accountDisplayStatus(waiting, { ...ready, available: false, quotaWait: true })).toBe("quotaWait");
+    expect(accountDisplayStatus(waiting, ready)).toBe("rotation");
+    expect(accountSurfaceTone(waiting, false, ready)).toBe("ready");
+    expect(accountDisplayStatus({ ...waiting, quota: { limitReached: true } }, ready)).toBe("quotaWait");
+    expect(accountDisplayStatus({ ...waiting, routingBlockReason: "quota_exhausted" }, ready)).toBe("quotaWait");
+    expect(accountDisplayStatus({ ...waiting, routeInactive: true }, ready)).toBe("quotaWait");
+    expect(accountDisplayStatus({ ...waiting, authState: { state: "requires_reauth", reason: "invalid_grant" } }, ready)).toBe("unavailable");
   });
 
   test("keeps account eligibility and error precedence explicit", () => {

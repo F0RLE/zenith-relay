@@ -96,12 +96,15 @@ test("unknown token expiry stays unknown without a reauthentication banner", asy
 });
 
 for (const locale of ["en", "ru"] as const) {
-  test(`${locale} reauthentication keeps historical economics without quota or remaining forecasts`, async ({ page }, testInfo) => {
-    const labels = (locale === "ru" ? ru : en).accounts.accountValue;
+  test(`${locale} reauthentication fills the quota area and keeps historical economics`, async ({ page }, testInfo) => {
+    const copy = locale === "ru" ? ru : en;
+    const labels = copy.accounts.accountValue;
+    const wide = locale === "en";
     await page.setViewportSize({ width: locale === "ru" ? 390 : 1160, height: 900 });
     await page.clock.setFixedTime(now);
     await installTauriMock(page, {
-      mode: "local", locale, theme: locale === "ru" ? "dark" : "light", populated: true, accountCount: 1,
+      mode: "local", locale, theme: wide ? "light" : "dark", populated: true,
+      accountCount: wide ? 2 : 1, supplementalQuota: wide,
       accountOAuthClientKind: "excel_bps", accountAuthReason: "expired_refresh_token",
       quotaRefreshStatus: "requires_reauth",
       accountCredentialDiagnostics: {
@@ -110,18 +113,40 @@ for (const locale of ["en", "ru"] as const) {
     });
     await page.goto("/");
     for (const surface of ["connections", "pool"] as const) {
-      const navigation = surface === "connections"
-        ? (locale === "ru" ? ru : en).nav.connections
-        : (locale === "ru" ? ru : en).nav.pool;
-      await page.getByRole("button", { name: navigation, exact: true }).click();
-      const card = page.locator(surface === "connections" ? ".account-card" : '.pool-member-card[data-member-kind="account"]').first();
+      await page.getByRole("button", { name: copy.nav[surface], exact: true }).click();
+      const signInLabel = { name: copy.accounts.quotaRefreshStatus.requires_reauth, exact: true };
+      const card = page.locator(surface === "connections" ? ".account-card" : '.pool-member-card[data-member-kind="account"]')
+        .filter({ has: page.getByRole("button", signInLabel) });
+      const signIn = card.getByRole("button", signInLabel);
       const strip = card.locator(".account-value-strip");
       await expect(strip).toHaveAttribute("data-columns", "2");
       await expect(strip.locator("dt")).toHaveText([labels.used, labels.payback]);
       await expect(strip.locator("dd")).toHaveText([/14[.,]1/, /78\s*%/]);
       await expect(card.locator(".quota-stack")).toHaveCount(0);
       await expect(card.locator(".reset-credits-control")).toHaveCount(0);
-      await expect(card.locator(".account-quota-refresh-state.requires_reauth")).toBeVisible();
+      await expect(card.locator(".account-token-expiry")).toHaveText(copy.accounts.tokenExpiry.expired);
+      await expect(signIn).toBeVisible();
+      const layout = await signIn.evaluate(button => {
+        const area = button.parentElement!;
+        const frame = area.getBoundingClientRect(), action = button.getBoundingClientRect();
+        const padding = getComputedStyle(area);
+        const label = button.querySelector("span")!.getBoundingClientRect(), icon = button.querySelector("svg")!.getBoundingClientRect();
+        return {
+          height: action.height,
+          edges: [
+            action.top - frame.top - parseFloat(padding.paddingTop),
+            frame.bottom - action.bottom - parseFloat(padding.paddingBottom),
+            action.left - frame.left - parseFloat(padding.paddingLeft),
+            frame.right - action.right - parseFloat(padding.paddingRight),
+          ],
+          center: [
+            (icon.left + label.right - action.left - action.right) / 2,
+            (label.top + label.bottom - action.top - action.bottom) / 2,
+          ],
+        };
+      });
+      for (const offset of [...layout.edges, ...layout.center]) expect(Math.abs(offset)).toBeLessThan(1);
+      if (wide) expect(layout.height).toBeGreaterThan(56);
       expect(await strip.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
       await card.screenshot({ path: testInfo.outputPath(`${surface}-reauth-economics.png`), animations: "disabled" });
     }

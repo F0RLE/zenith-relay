@@ -1,11 +1,13 @@
 import { useRef, useState } from "react";
 import type { HTMLAttributes, ReactNode } from "react";
 import {
+  ArrowUpRight,
   Check,
   Download,
   ListMinus,
   ListPlus,
   Loader2,
+  LogIn,
   Network,
   Play,
   Power,
@@ -19,11 +21,10 @@ import {
 import { useTranslation } from "react-i18next";
 import { relayCommands } from "../../api/commands";
 import type { AccountSummary, CandidateRuntimeSnapshot } from "../../api/types";
-import { accountDisplayStatus, accountQuotaRefreshState, accountSurfaceTone, canLaunchCodexAccount, currentAccountErrorCode, transientCandidateTone } from "../../accountStatus";
+import { accountDisplayStatus, accountQuotaRefreshState, accountStatusLabelKey, accountSurfaceTone, canLaunchCodexAccount, currentAccountErrorCode, transientCandidateTone } from "../../accountStatus";
 import { refreshOneAccountQuota } from "../../accountQuotaRefresh";
-import { accountMetadataHint, accountMetadataIsStale, accountMetadataSources, accountRouteConnections, accountSubscriptionSource } from "../../accountRoutes";
+import { accountCardMetadata, accountRouteConnections } from "../../accountRoutes";
 import {
-  AccountBadges,
   ActionMenu,
   ActionMenuItem,
   Dialog,
@@ -37,7 +38,7 @@ import { AccountProviderQuotaStrip } from "../../components/AccountProviderQuota
 import { AccountQuotaPanel } from "../../components/AccountQuotaPanel";
 import { AccountSubscriptionLine } from "../../components/AccountSubscriptionLine";
 import { ResetCreditsControl } from "../../components/ResetCreditsControl";
-import { formatDetailedRemainingTime } from "../../quotaFormatting";
+import { candidateRetryHint } from "../../poolFormatting";
 import { upcomingModelRetries } from "../../routingOrder";
 import { canAccountJoinPool, updatePoolMembership } from "../../poolMembership";
 import { useRelayState } from "../../state/RelayStateProvider";
@@ -45,7 +46,7 @@ import { usePendingFlag } from "../../state/usePendingFlag";
 import { accountParticipates } from "./accountTableModel";
 import { AccountLoginNotes } from "../../components/AccountLoginNotes";
 import { AccountTokenExpiry } from "../../components/AccountTokenExpiry";
-import { AccountRouteSelector } from "../../components/AccountRouteSelector";
+import { AccountRouteBadges } from "../../components/AccountRouteSelector";
 import { useConnectionAccountRemoval } from "./accountRemoval";
 
 type AccountCardProps = {
@@ -73,39 +74,29 @@ export function AccountCard({
   onExport,
   onReauthenticate,
 }: AccountCardProps) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const [notesOpen, setNotesOpen] = useState(false);
   const confirm = useConfirm();
   const membershipPending = useRef(false);
   const { mode, runtime, perform, activateCodexProfile, refresh, busy, accountIdentitiesVisible, accountValueVisible } = useRelayState();
-  const metadata = accountMetadataSources(account, runtime?.accounts ?? [], nowMs);
-  const subscription = accountSubscriptionSource(account, runtime?.accounts ?? []);
+  const metadata = accountCardMetadata(account, runtime?.accounts ?? [], nowMs);
   const { remove, openDeleteMenu, permanentDeleteMenu } = useConnectionAccountRemoval();
   const participation = usePendingFlag(accountParticipates(account));
   const enabledFlag = usePendingFlag(account.enabled);
+  const coverage = account.weeklyCapacityCoverage;
+  const mixedUsage = usePendingFlag(coverage?.mixedUsage ?? false);
   const participates = participation.checked;
   const accountEnabled = enabledFlag.checked;
   const recoveryRequired = Boolean(account.recoveryRequired);
   const showNotes = mode === "local" && !recoveryRequired && account.secretAvailable;
   const errorCode = recoveryRequired ? null : currentAccountErrorCode(account);
   const operationalStatus = accountDisplayStatus(account, runtimeState);
-  const operationalLabel = recoveryRequired ? t("accounts.recoveryRequiredHint") : t(`pool.memberStatus.${operationalStatus}`);
+  const operationalLabel = recoveryRequired ? t("accounts.recoveryRequiredHint") : t(accountStatusLabelKey(account, operationalStatus, runtimeState));
   const modelRetries = upcomingModelRetries(runtimeState, nowMs);
-  const firstModelRetry = modelRetries[0];
-  const modelRetryHint = firstModelRetry
-    ? t("pool.modelRetryAt", {
-      models: modelRetries.map((retry) => retry.model).join(", "),
-      time: formatDetailedRemainingTime(firstModelRetry.retryAtMs, nowMs, t),
-    })
-    : null;
   const runtimeTone = operationalStatus === "rotation"
     ? transientCandidateTone(runtimeState, nowMs, false) ?? (modelRetries.length ? "warning" : null)
     : null;
-  const runtimeHint = runtimeState?.halfOpen
-    ? t("pool.recoveryProbe")
-    : modelRetryHint ?? (runtimeState?.nextRetryAtMs != null && runtimeState.nextRetryAtMs > nowMs
-      ? t("pool.retryAt", { time: formatDetailedRemainingTime(runtimeState.nextRetryAtMs, nowMs, t) })
-      : null);
+  const runtimeHint = runtimeState?.linkedQuotaWait ? undefined : candidateRetryHint(runtimeState, modelRetries, nowMs, t);
   const proxyLabel = account.proxyAvailable === false && account.proxyMode === "direct" ? t("proxies.modes.blocked") : t(`proxies.modes.${account.proxyMode ?? "direct"}`);
   const poolActionLabel = participates ? t("accounts.excludeFromPool") : t(account.oauthClientKind === "codex" && !runtime?.gateway.codexTextModelsEnabled ? "accounts.includeImagesInPool" : "accounts.includeInPool");
   const quotaStatus = accountQuotaRefreshState(account);
@@ -182,15 +173,17 @@ export function AccountCard({
               <UserRound aria-hidden />
             </StatusIcon>
           )}
-        details={<div className="account-identity-meta"><AccountBadges planType={metadata.plan.subscription.planType} oauthClientKind={account.oauthClientKind} unknown={t("common.unknown")}
-          planHint={metadata.plan.id !== account.id ? accountMetadataHint(metadata.plan, "plan", nowMs, t, i18n.language) : undefined}
-          planStale={metadata.plan.id !== account.id && accountMetadataIsStale(metadata.plan, "plan", nowMs)}
-          routeControl={<AccountRouteSelector account={account} />} /></div>}
+        details={<div className="account-identity-meta"><AccountRouteBadges account={account} plan={metadata.plan} nowMs={nowMs} /></div>}
         menu={
           <ActionMenu className="account-row-menu">
             {showNotes ? (
               <ActionMenuItem icon={<StickyNote aria-hidden />} onClick={() => setNotesOpen(true)}>
                 {t("accounts.loginDetails")}
+              </ActionMenuItem>
+            ) : null}
+            {showNotes && account.oauthClientKind && quotaStatus !== "requires_reauth" ? (
+              <ActionMenuItem icon={<LogIn aria-hidden />} disabled={Boolean(busy)} onClick={() => onReauthenticate(account)}>
+                {t("accounts.signInAgain")}
               </ActionMenuItem>
             ) : null}
             {recoveryRequired ? (
@@ -205,6 +198,29 @@ export function AccountCard({
             >
               {t("proxies.proxy")}: {proxyLabel}
             </ActionMenuItem>
+            {mode === "local" && coverage && !recoveryRequired ? (
+              <ActionMenuItem
+                icon={mixedUsage.checked ? <Check aria-hidden /> : <ArrowUpRight aria-hidden />}
+                role="menuitemcheckbox"
+                aria-checked={mixedUsage.checked}
+                title={t("accounts.accountValue.outsideRelayHint")}
+                disabled={mixedUsage.saving}
+                onClick={(event) => {
+                  event.currentTarget.closest("details")?.querySelector("summary")?.focus({ preventScroll: true });
+                  mixedUsage.select(!mixedUsage.checked, () => perform(
+                    "weekly-capacity-coverage",
+                    () => relayCommands.setWeeklyCapacityCoverage({
+                      accountId: account.id, ledgerKey: coverage.ledgerKey,
+                      mixedUsage: !mixedUsage.checked, expectedMixedUsage: coverage.mixedUsage,
+                    }),
+                    "feedback.saved",
+                    { uiLock: false, refreshOnError: true },
+                  ));
+                }}
+              >
+                {t("accounts.accountValue.outsideRelay")}
+              </ActionMenuItem>
+            ) : null}
             <ActionMenuItem
               icon={<Download aria-hidden />}
               disabled={!account.secretAvailable && !accountRouteConnections(account, runtime?.accounts ?? []).some((connection) => connection.secretAvailable)}
@@ -277,13 +293,12 @@ export function AccountCard({
         </>}
       >
         <div className="account-card-quota compact-quota-layout">
-          <AccountQuotaPanel account={account} nowMs={nowMs} onReauthenticate={onReauthenticate} />
+          <AccountQuotaPanel account={account} quotaSource={metadata.quota} nowMs={nowMs} quotaWaiting={operationalStatus === "quotaWait"} onReauthenticate={onReauthenticate} />
           {mode === "local" ? <ResetCreditsControl account={account} onCompleted={() => refresh()} /> : null}
         </div>
         <AccountProviderQuotaStrip account={account} />
         <AccountTokenExpiry account={account} nowMs={nowMs} />
-        <AccountSubscriptionLine activeUntilMs={subscription.subscription.activeUntilMs} nowMs={nowMs}
-          hint={subscription.id !== account.id ? accountMetadataHint(subscription, "plan", nowMs, t, i18n.language) : undefined} />
+        <AccountSubscriptionLine accountId={account.id} source={metadata.subscription} nowMs={nowMs} />
         {accountValueVisible ? <AccountValueStrip account={account} /> : null}
       </AccountCardLayout>
       {permanentDeleteMenu}

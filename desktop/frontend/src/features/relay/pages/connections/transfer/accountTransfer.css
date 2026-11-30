@@ -1,0 +1,202 @@
+/* Hallmark · theme: Relay Desktop · shape: component · genre: modern-minimal · signature: account checklist */
+.relay-dialog.account-transfer-dialog {
+  --transfer-gutter: 24px;
+  width: min(616px, 100%);
+}
+.relay-dialog.account-transfer-dialog > header {
+  min-height: 0;
+  padding: 20px 56px 16px var(--transfer-gutter);
+}
+.relay-dialog.account-transfer-dialog > header h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 20px;
+  line-height: 1.3;
+  overflow-wrap: break-word;
+  text-wrap: balance;
+}
+.account-transfer-dialog > header h2 svg { width: 19px; height: 19px; flex: none; color: var(--relay-accent-hover); }
+.account-transfer-dialog .relay-dialog-body { padding: 0 var(--transfer-gutter) 12px; scrollbar-gutter: auto; }
+.relay-dialog.account-transfer-dialog > footer {
+  min-height: 0;
+  flex-wrap: nowrap;
+  gap: 8px;
+  padding: 12px var(--transfer-gutter) 16px;
+  border-top: 1px solid var(--relay-border);
+}
+.relay-dialog.account-export-dialog > footer { display: grid; justify-content: stretch; gap: 8px; }
+.transfer-footer-actions { display: flex; align-items: center; gap: 8px; }
+.transfer-cancel, .transfer-back { margin-inline-end: auto; }
+.transfer-body, .transfer-settings { display: grid; min-width: 0; }
+.transfer-body { gap: 8px; }
+.transfer-contents { min-width: 0; }
+.transfer-list-heading, .transfer-options, .transfer-setting-line, .transfer-setting-line > span,
+.transfer-select-all, .transfer-search, .transfer-option label, .transfer-disclosure > summary,
+.transfer-account-group, .transfer-methods, .transfer-method, .transfer-record-title, .transfer-record-meta {
+  display: flex;
+  align-items: center;
+}
+.transfer-list-heading {
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  min-height: 44px;
+  padding-block: 4px;
+  border-bottom: 1px solid var(--relay-border-strong);
+}
+.transfer-select-all, .transfer-account-group { min-height: 36px; gap: 12px; cursor: pointer; }
+.transfer-select-all strong { font-size: 14px; font-weight: 650; }
+.transfer-count { color: var(--relay-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+.transfer-search {
+  gap: 8px;
+  width: min(180px, 100%);
+  min-height: 32px;
+  margin-inline-start: auto;
+  padding-inline: 8px;
+  border: 1px solid var(--relay-border);
+  border-radius: 7px;
+  color: var(--relay-secondary);
+}
+.transfer-search svg, .transfer-settings svg, .transfer-notice svg { width: 15px; height: 15px; flex: none; }
+.transfer-search input[type="search"] {
+  width: 100%; min-width: 0; border: 0; background: transparent;
+  color: var(--relay-text); font: inherit; font-size: 12px;
+}
+.transfer-search input::placeholder { color: var(--relay-secondary); }
+.transfer-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: min(35dvh, 328px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.transfer-list > li + li { border-top: 1px solid var(--relay-border); }
+.transfer-account-single, .transfer-export-row, .transfer-import-row, .transfer-import-group-heading {
+  display: grid;
+  align-items: center;
+  gap: 12px;
+  min-height: 42px;
+  padding: 4px 4px 4px 0;
+}
+.transfer-account-single { grid-template-columns: auto minmax(0, 1fr) auto; cursor: pointer; }
+.transfer-account-label, .transfer-record-title strong {
+  min-width: 0; overflow-wrap: anywhere; color: var(--relay-text); font-size: 14px; font-weight: 550;
+}
+.transfer-single-method { color: var(--relay-secondary); font-size: 12px; }
+.transfer-export-row { grid-template-columns: minmax(0, 1fr) minmax(0, auto); }
+.transfer-methods { justify-content: flex-end; flex-wrap: wrap; gap: 4px; }
+.transfer-method {
+  min-height: 32px; padding-inline: 8px; gap: 4px;
+  border: 1px solid var(--relay-border); border-radius: 6px;
+  color: var(--relay-secondary); font-size: 12px; cursor: pointer;
+}
+.transfer-method:has(:checked), .transfer-route-options label:has(:checked) {
+  background: var(--relay-accent-soft); border-color: transparent; color: var(--relay-text);
+}
+.transfer-method:has(:disabled), .transfer-account-single:has(:disabled), .transfer-import-row[data-blocked] { cursor: not-allowed; }
+.import-account-list { max-height: min(42dvh, 344px); }
+.transfer-import-row, .transfer-import-group-heading {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  padding: 8px;
+}
+.transfer-import-row:not([data-blocked]), .transfer-import-group-heading:has(input:enabled) { cursor: pointer; }
+.transfer-import-group-heading {
+  min-height: 40px;
+  padding-block: 6px;
+  background: var(--relay-subtle);
+}
+.transfer-import-methods { padding-inline-start: 20px; }
+.transfer-import-row[data-method] { min-height: 36px; }
+.transfer-import-row[data-method] + .transfer-import-row { border-top: 1px solid var(--relay-border); }
+.transfer-import-row[data-method] .transfer-record-title { justify-content: flex-start; gap: 2px 8px; }
+.transfer-import-row[data-method] .transfer-record-title strong { font-size: 13px; }
+.transfer-record { display: grid; min-width: 0; gap: 2px; }
+.transfer-record-title { justify-content: space-between; flex-wrap: wrap; gap: 2px 12px; }
+.transfer-row-state, .transfer-row-preferred, .transfer-record-meta, .transfer-record > small, .transfer-hint {
+  color: var(--relay-secondary); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere;
+}
+.transfer-row-state { max-width: 17ch; text-align: end; }
+.transfer-row-state[data-status="notes"] { color: var(--relay-accent-hover); }
+.transfer-row-state[data-status="invalid"] { color: var(--relay-error); }
+.transfer-row-state:is([data-status="quota_failed"], [data-status="needs_sign_in"]) { color: var(--relay-warning); }
+.transfer-record-meta { flex-wrap: wrap; gap: 2px 8px; }
+.transfer-settings { border-top: 1px solid var(--relay-border-strong); }
+.transfer-settings:empty { display: none; }
+.transfer-options { justify-content: space-between; flex-wrap: wrap; gap: 0 16px; padding-block: 4px; }
+.transfer-option { min-width: 0; }
+.transfer-option label, .transfer-disclosure > summary, .transfer-setting-line {
+  gap: 8px; min-height: 36px; color: var(--relay-text); font-size: 13px;
+}
+.transfer-setting-line { max-width: 100%; }
+.transfer-setting-line > span { gap: 8px; color: var(--relay-secondary); }
+.transfer-setting-line .relay-option-menu { min-width: 0; }
+.transfer-option label, .transfer-disclosure > summary { cursor: pointer; }
+.transfer-disclosure { min-width: 0; }
+.transfer-disclosure > summary { width: fit-content; max-width: 100%; color: var(--relay-secondary); list-style: none; }
+.transfer-disclosure > summary::-webkit-details-marker { display: none; }
+.transfer-disclosure > summary > svg:last-child { width: 13px; }
+.transfer-disclosure[open] > summary > svg:last-child { transform: rotate(90deg); }
+.transfer-disclosure > .markdown-description { padding-block: 4px 8px; }
+.transfer-settings .account-export-description-field { padding: 0 0 8px; background: transparent; }
+.transfer-settings .account-export-description-field textarea { background: var(--relay-subtle); }
+.transfer-route { min-width: 0; margin: 12px 0 0; padding: 0; border: 0; }
+.transfer-route legend { padding: 0; color: var(--relay-text); font-size: 13px; font-weight: 600; }
+.transfer-route-options { display: flex; flex-wrap: wrap; gap: 8px; padding-block: 8px; }
+.transfer-route-options label {
+  display: flex; align-items: center; min-height: 36px; gap: 8px; padding: 4px 12px;
+  border: 1px solid var(--relay-border); border-radius: 7px; font-size: 13px; cursor: pointer;
+}
+.transfer-hint { display: block; padding-block-end: 6px; }
+.transfer-notice {
+  display: flex; align-items: flex-start; gap: 8px; margin: 0;
+  color: var(--relay-secondary); font-size: 12px; line-height: 1.45;
+}
+.transfer-notice svg { margin-top: 1px; }
+.transfer-success { color: var(--relay-accent-hover); font-size: 14px; font-weight: 600; }
+.transfer-notice.error-text { color: var(--relay-error); }
+.transfer-empty { margin: 0; padding: 12px 0; color: var(--relay-secondary); font-size: 13px; }
+.transfer-file-source {
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  min-height: 84px; margin-block-start: 4px; padding: 12px 16px;
+  border: 1px dashed var(--relay-border-strong); border-radius: 10px;
+  background: var(--relay-subtle); color: var(--relay-text); font: inherit; text-align: start; cursor: pointer;
+}
+.transfer-file-source > svg { width: 25px; height: 25px; color: var(--relay-accent-hover); }
+.transfer-file-source > span { display: grid; gap: 4px; }
+.transfer-file-source strong { font-size: 14px; font-weight: 600; }
+.transfer-file-source small { color: var(--relay-secondary); font-size: 12px; }
+.transfer-paste > textarea { min-height: 84px; }
+.account-transfer-dialog :is(summary, button, input, textarea, [tabindex="0"]):focus-visible,
+.transfer-search:has(> input:focus-visible) { outline: var(--desktop-focus-outline); outline-offset: -2px; }
+.transfer-file-source:active, .transfer-method:active:not(:has(:disabled)) { background: var(--relay-accent-soft); }
+@media (hover: hover) {
+  .transfer-account-single:hover:not(:has(:disabled)), .transfer-import-row:not([data-blocked]):hover { background: var(--relay-subtle); }
+  .transfer-disclosure > summary:hover, .transfer-option label:hover { color: var(--relay-accent-hover); }
+  .transfer-method:hover:not(:has(:disabled)), .transfer-route-options label:hover, .transfer-file-source:hover { border-color: var(--relay-accent-hover); }
+}
+@media (max-width: 560px) {
+  .relay-dialog.account-transfer-dialog { --transfer-gutter: 16px; }
+  .relay-dialog.account-transfer-dialog > header { padding-block: 16px 12px; }
+  .relay-dialog.account-transfer-dialog > footer { padding-block: 12px 16px; }
+  .relay-dialog.account-transfer-dialog > footer .relay-button { flex: 0 1 auto; min-width: 0; padding-inline: 12px; }
+  .transfer-list-heading { gap: 2px 8px; }
+  .transfer-list { max-height: min(31dvh, 244px); }
+  .import-account-list { max-height: min(40dvh, 260px); }
+  .transfer-import-row, .transfer-import-group-heading { gap: 8px; }
+  .transfer-import-methods { padding-inline-start: 12px; }
+  .transfer-search { width: min(136px, 42%); }
+  .transfer-export-row { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .transfer-methods { justify-content: flex-start; padding: 0 0 4px 28px; }
+  .transfer-footer-actions .transfer-copy { width: 40px; }
+  .transfer-footer-actions .transfer-copy > span, .transfer-back > span { display: none; }
+  .transfer-route-options label { flex: 1 1 auto; }
+}
+@media (max-width: 405px) {
+  .transfer-list-heading:has(.transfer-search) .transfer-count { margin-inline-start: auto; }
+  .transfer-search { width: 100%; margin-block-end: 4px; }
+}
+@media (pointer: coarse) {
+  .transfer-account-single, .transfer-import-row, .transfer-import-group-heading, .transfer-method, .transfer-option label, .transfer-route-options label { min-height: 44px; }
+}

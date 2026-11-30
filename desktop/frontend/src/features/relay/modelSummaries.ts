@@ -2,24 +2,34 @@ import type {
   AccountSummary,
   ModelSummary,
   RuntimeSnapshot,
+  SourceSummary,
 } from "./api/types";
-import { groupModels, modelIdKey, orderModelIdsBySnapshot } from "./modelGroups";
+import { groupModels, modelIdKey } from "../../../../../shared/frontend/modelCatalog";
+import { orderModelIdsBySnapshot } from "./modelCatalogSnapshot";
 import { sortReasoningEfforts } from "./poolFormatting";
 
 export function modelSummaries(runtime: RuntimeSnapshot): ModelSummary[] {
+  return summarizeModels(runtime, "all");
+}
+
+/** Order the complete pool inventory, including temporarily unavailable members. */
+export function currentPoolModelSummaries(runtime: RuntimeSnapshot): ModelSummary[] {
+  return summarizeModels(runtime, "pool");
+}
+
+function summarizeModels(runtime: RuntimeSnapshot, scope: "all" | "pool"): ModelSummary[] {
   // `gateway.models` is a derived projection and can lag a source/account
   // refresh. Merge it with the catalogs carried by the current members even
   // when the derived array is non-empty. Apply the complete backend order
   // after merging, so temporarily unavailable members keep their position.
   const summaries = new Map<string, ModelSummary>();
-  const order: string[] = [];
+  const memberCounts = new Map<string, number>();
   const catalog = new Map(
     Object.entries(runtime.gateway.modelCatalog ?? {}).map(([modelId, identity]) => [modelIdKey(modelId), identity]),
   );
   const add = (modelId: string, incomingModelSummary?: ModelSummary) => {
     const normalizedModelId = modelIdKey(modelId);
     if (!normalizedModelId) return;
-    if (!summaries.has(normalizedModelId)) order.push(normalizedModelId);
     const incomingSummary = incomingModelSummary
       ? normalizeModelSummary(incomingModelSummary)
       : fallbackModelSummary(modelId.trim());
@@ -34,61 +44,42 @@ export function modelSummaries(runtime: RuntimeSnapshot): ModelSummary[] {
     summaries.set(normalizedModelId, existingSummary
       ? mergeModelSummary(existingSummary, incomingSummary)
       : incomingSummary);
+    return normalizedModelId;
+  };
+  const addMember = (member: Pick<SourceSummary, "inPool" | "models" | "protocolBindings">) => {
+    const countedIds = scope === "all" || member.inPool ? new Set<string>() : undefined;
+    for (const modelId of member.models) {
+      const key = add(modelId);
+      if (key) countedIds?.add(key);
+    }
+    // A partially migrated source can have the model only on its binding.
+    for (const binding of member.protocolBindings ?? []) {
+      for (const modelId of binding.modelIds) {
+        const key = add(modelId);
+        if (scope === "pool" && key) countedIds?.add(key);
+      }
+    }
+    if (!countedIds) return;
+    for (const key of countedIds) {
+      memberCounts.set(key, (memberCounts.get(key) ?? 0) + 1);
+    }
   };
 
   for (const model of runtime.gateway.models ?? []) add(model.id, model);
   for (const modelId of runtime.gateway.visibleModelIds) add(modelId);
   // Preserve the first spelling of shared IDs while merging inventories.
-  for (const account of runtime.accounts) {
-    for (const modelId of account.models) add(modelId);
-  }
-  for (const source of runtime.sources) {
-    for (const modelId of source.models) add(modelId);
-    // A partially migrated source can have the model only on its binding.
-    for (const binding of source.protocolBindings ?? []) {
-      for (const modelId of binding.modelIds) add(modelId);
-    }
-  }
-  const memberCount = new Map<string, number>();
-  for (const member of [...runtime.sources, ...runtime.accounts]) {
-    const memberModelIds = new Set(member.models.map((modelId) => modelIdKey(modelId)).filter(Boolean));
-    for (const modelId of memberModelIds) memberCount.set(modelId, (memberCount.get(modelId) ?? 0) + 1);
-  }
+  for (const account of runtime.accounts) addMember(account);
+  for (const source of runtime.sources) addMember(source);
 
-  return orderModelIdsBySnapshot(order, runtime.gateway.models ?? [], runtime.gateway.modelCatalog).map((modelId) => {
-    const modelSummary = summaries.get(modelId)!;
-    const count = memberCount.get(modelId);
-    return count == null ? modelSummary : { ...modelSummary, memberCount: count };
-  });
-}
-
-/**
- * Return the complete model inventory that can be ordered for this pool.
- *
- * The rules page edits this complete pool inventory. Runtime availability is
- * shown by member/runtime surfaces and must not remove a model from the
- * saved order merely because a route is temporarily unavailable.
- */
-export function currentPoolModelSummaries(runtime: RuntimeSnapshot): ModelSummary[] {
-  const memberCounts = new Map<string, number>();
-  const addMember = (ids: string[]) => {
-    for (const modelId of new Set(ids.map((modelId) => modelIdKey(modelId)).filter(Boolean))) {
-      memberCounts.set(modelId, (memberCounts.get(modelId) ?? 0) + 1);
-    }
-  };
-  for (const source of runtime.sources) {
-    if (!source.inPool) continue;
-    // Keep the complete ordering inventory consistent with modelSummaries:
-    // a partially migrated source can carry an ID only on its route binding.
-    addMember([...source.models, ...(source.protocolBindings ?? []).flatMap((binding) => binding.modelIds)]);
+  const order = orderModelIdsBySnapshot([...summaries.keys()], runtime.gateway.models ?? [], runtime.gateway.modelCatalog);
+  const result: ModelSummary[] = [];
+  for (const modelId of order) {
+    const memberCount = memberCounts.get(modelId);
+    if (scope === "pool" && memberCount === undefined) continue;
+    const summary = summaries.get(modelId)!;
+    result.push(memberCount === undefined ? summary : { ...summary, memberCount });
   }
-  for (const account of runtime.accounts) {
-    if (!account.inPool) continue;
-    addMember(account.models);
-  }
-  return modelSummaries(runtime)
-    .filter((model) => memberCounts.has(modelIdKey(model.id)))
-    .map((model) => ({ ...model, memberCount: memberCounts.get(modelIdKey(model.id))! }));
+  return result;
 }
 
 function normalizeModelSummary(model: ModelSummary): ModelSummary {

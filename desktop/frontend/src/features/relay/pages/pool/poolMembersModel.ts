@@ -1,5 +1,5 @@
-import type { CandidateRuntimeSnapshot, OperationalStatus, RuntimeActivitySnapshot, RuntimeActivityState, RuntimeSnapshot } from "../../api/types";
-import { accountDisplayStatus, currentAccountErrorCode } from "../../accountStatus";
+import type { CandidateRuntimeSnapshot, RuntimeActivitySnapshot, RuntimeActivityState, RuntimeSnapshot } from "../../api/types";
+import { accountDisplayStatus, candidateWaitStatus, currentAccountErrorCode, type MemberDisplayStatus } from "../../accountStatus";
 import { providerCreditsSummary, type ProviderCreditsSummary } from "../../providerCredits";
 import {
   activeModelCounts,
@@ -9,7 +9,7 @@ import {
 } from "../../routingOrder";
 import { createRuntimeCandidateLookup, indexCandidatesByMember } from "../../runtimeCandidateIndex";
 import type { PoolMember } from "../../poolHelpers";
-import { modelIdKey } from "../../modelGroups";
+import { modelIdKey } from "../../../../../../../shared/frontend/modelCatalog";
 
 export type PoolMemberStatusCounts = {
   rotation: number;
@@ -20,7 +20,6 @@ export type PoolMemberStatusCounts = {
 };
 
 export type PoolProviderCreditsSummary = ProviderCreditsSummary;
-type PoolMemberDisplayStatus = OperationalStatus | "cooldown" | "busy" | "draining";
 
 export type PoolActivityState = {
   activeMembers: PoolMember[];
@@ -73,10 +72,10 @@ function runtimeStateForMember(
 ) {
   const kind = member.kind === "source" ? "api_source" : "oauth_account";
   const runtimeState = runtimeFor(
-      member.id,
-      kind,
-      "all",
-      member.kind === "source" ? member.wireApi : undefined,
+    member.id,
+    kind,
+    "all",
+    member.kind === "source" ? member.wireApi : undefined,
   );
   if (runtimeState) return runtimeState;
 
@@ -86,20 +85,23 @@ function runtimeStateForMember(
   const activities = activityFor(member.id, kind);
   if (!activities.some((candidate) => candidate.activeRequestCount > 0)) return undefined;
 
-  return activityRuntimeState(member, activities);
+  return activityRuntimeState(member.id, kind, {
+    inFlight: activities.reduce((total, activity) => total + activity.inFlight, 0),
+    activeRequestCount: activities.reduce((total, activity) => total + activity.activeRequestCount, 0),
+    activeModels: activeModelCounts(activities),
+  });
 }
 
 function activityRuntimeState(
-  member: PoolMember,
-  activities: readonly RuntimeActivitySnapshot[],
+  candidateId: string,
+  kind: CandidateRuntimeSnapshot["kind"],
+  { inFlight, activeRequestCount, activeModels }: Pick<RuntimeActivitySnapshot, "inFlight" | "activeRequestCount" | "activeModels">,
 ): CandidateRuntimeSnapshot {
-  const activeModels = activeModelCounts(activities);
-  const activeRequestCount = activities.reduce((total, activity) => total + activity.activeRequestCount, 0);
   return {
-    candidateId: member.id,
-    kind: member.kind === "source" ? "api_source" : "oauth_account",
+    candidateId,
+    kind,
     available: true,
-    inFlight: activities.reduce((total, activity) => total + activity.inFlight, 0),
+    inFlight,
     activeRequestCount,
     activeModels,
     lastUsedAtMs: null,
@@ -127,18 +129,13 @@ export function orderedPoolMembers<T extends { kind: "account" | "source"; id: s
 }
 
 /** Explicit live waits narrow readiness; a bare unavailable preview can be stale. */
-export function poolMemberDisplayStatus(member: PoolMember, candidate?: CandidateRuntimeSnapshot): PoolMemberDisplayStatus {
+export function poolMemberDisplayStatus(member: PoolMember, candidate?: CandidateRuntimeSnapshot): MemberDisplayStatus {
   if (member.kind === "account") return accountDisplayStatus(member, candidate);
   if (!member.enabled) return "disabled";
   if (member.draining) return "draining";
   if (member.operationalStatus === "disabled") return "disabled";
   if (!member.secretAvailable) return "unavailable";
-  if (candidate?.available === false) {
-    if (candidate.quotaWait) return "quotaWait";
-    if (candidate.nextRetryAtMs != null) return "cooldown";
-    if (candidate.capacityWait) return "busy";
-  }
-  return member.operationalStatus;
+  return candidateWaitStatus(candidate) ?? member.operationalStatus;
 }
 
 export function poolActivityState(
@@ -149,7 +146,18 @@ export function poolActivityState(
   visibleModelIds?: readonly string[],
 ): PoolActivityState {
   const effectiveOrder = activityRuntimeOrder(runtimeOrder, activity, members);
-  const activeMembers = members.filter((member) => activeRequestCount(runtimeByMember.get(member.id)) > 0);
+  const activeMembers: PoolMember[] = [];
+  const activeRuntime: CandidateRuntimeSnapshot[] = [];
+  let activeRequestTotal = 0;
+  for (const member of members) {
+    const candidate = runtimeByMember.get(member.id);
+    const count = activeRequestCount(candidate);
+    if (candidate && count > 0) {
+      activeMembers.push(member);
+      activeRuntime.push(candidate);
+      activeRequestTotal += count;
+    }
+  }
   const canRoute = createMemberRouteCheck(visibleModelIds);
   let nextMember: PoolMember | null = null;
   for (const candidate of effectiveOrder) {
@@ -159,11 +167,6 @@ export function poolActivityState(
       && canRoute(member)) ?? null;
     if (nextMember) break;
   }
-  const activeRuntime = activeMembers.flatMap((member) => {
-    const candidate = runtimeByMember.get(member.id);
-    return candidate ? [candidate] : [];
-  });
-  const activeRequestTotal = activeRuntime.reduce((total, candidate) => total + activeRequestCount(candidate), 0);
   const activeModels = activeModelCounts(activeRuntime);
   const lastUsedRuntime = effectiveOrder.reduce<CandidateRuntimeSnapshot | null>((latest, candidate) => (
     candidate.lastUsedAtMs != null
@@ -197,28 +200,21 @@ export function poolActivityState(
  */
 function activityRuntimeOrder(
   runtimeOrder: readonly CandidateRuntimeSnapshot[],
-  activity?: RuntimeActivityState,
-  members: readonly PoolMember[] = [],
+  activity: RuntimeActivityState | undefined,
+  members: readonly PoolMember[],
 ) {
   if (!activity) return runtimeOrder;
   const activities = currentRuntimeActivities(runtimeOrder, Object.values(activity.candidates));
   const known = new Set(runtimeOrder.map((candidate) => candidate.candidateId));
   const missingActive = activities
     .filter((candidate) => candidate.activeRequestCount > 0 && !known.has(candidate.candidateId))
-    .map((candidate) => ({
-      candidateId: candidate.candidateId,
-      kind: members.some((member) => member.kind === "source" && memberBelongsToCandidateId(member, candidate.candidateId))
-        ? "api_source" as const
-        : "oauth_account" as const,
-      available: true,
-      inFlight: candidate.inFlight,
-      activeRequestCount: candidate.activeRequestCount,
-      activeModels: candidate.activeModels,
-      lastUsedAtMs: null,
-      nextRetryAtMs: null,
-      halfOpen: false,
-      dispatches: 0,
-    } satisfies CandidateRuntimeSnapshot));
+    .map((candidate) => activityRuntimeState(
+      candidate.candidateId,
+      members.some((member) => member.kind === "source" && memberBelongsToCandidateId(member, candidate.candidateId))
+        ? "api_source"
+        : "oauth_account",
+      candidate,
+    ));
   return applyRuntimeActivities([...runtimeOrder, ...missingActive], activities);
 }
 
@@ -271,16 +267,18 @@ export function poolMemberStatusCounts(
   members: readonly PoolMember[],
   runtimeByMember?: ReadonlyMap<string, CandidateRuntimeSnapshot | undefined>,
 ): PoolMemberStatusCounts {
-  const statuses = members.map((member) => poolMemberDisplayStatus(member, runtimeByMember?.get(member.id)));
-  return {
-    rotation: statuses.filter((status) => status === "rotation").length,
-    quotaWait: statuses.filter((status) => status === "quotaWait").length,
-    waiting: statuses.filter((status) => status === "quotaWait" || status === "busy" || status === "cooldown").length,
-    errors: members.filter((member, index) => statuses[index] === "unavailable" || (member.kind === "account"
-      ? Boolean(currentAccountErrorCode(member))
-      : Boolean(member.lastErrorCode?.trim()))).length,
-    disabled: statuses.filter((status) => status === "disabled" || status === "draining").length,
-  };
+  const counts: PoolMemberStatusCounts = { rotation: 0, quotaWait: 0, waiting: 0, errors: 0, disabled: 0 };
+  for (const member of members) {
+    const status = poolMemberDisplayStatus(member, runtimeByMember?.get(member.id));
+    if (status === "rotation") counts.rotation++;
+    if (status === "quotaWait") counts.quotaWait++;
+    if (status === "quotaWait" || status === "busy" || status === "cooldown") counts.waiting++;
+    if (status === "disabled" || status === "draining") counts.disabled++;
+    if (status === "unavailable" || (member.kind === "account" ? currentAccountErrorCode(member) : member.lastErrorCode?.trim())) {
+      counts.errors++;
+    }
+  }
+  return counts;
 }
 
 /**

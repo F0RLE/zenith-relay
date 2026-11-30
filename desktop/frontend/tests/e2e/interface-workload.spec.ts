@@ -147,6 +147,7 @@ for (const [command, success] of [
       await page.getByRole("button", { name: "Connections", exact: true }).click();
       await page.locator(".account-bulk-menu summary").click();
       await page.getByRole("menuitem", { name: "Export all" }).click();
+      await dialog.getByText("Package description", { exact: true }).click();
       await dialog.getByLabel("Markdown description").fill("Synthetic package description");
     } else {
       await page.getByRole("button", { name: "Usage", exact: true }).click();

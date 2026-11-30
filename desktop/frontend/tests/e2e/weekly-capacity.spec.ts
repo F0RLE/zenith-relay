@@ -278,3 +278,37 @@ test("unrelated state events and navigation do not reload measured history", asy
   await expect(page.locator(".weekly-capacity")).toContainText("No measurements");
   expect(await reads()).toBe(baseline);
 });
+
+test("outside usage invalidates a previously displayed weekly history", async ({ page }) => {
+  const now = Date.now();
+  await page.clock.setFixedTime(now);
+  const report = fixture(now);
+  report.summaries = report.summaries.slice(0, 1);
+  report.groups = report.groups.slice(0, 1);
+  report.models = report.models.slice(0, 1);
+  await installTauriMock(page, { accountWeeklyCapacityCoverage: true, weeklyCapacity: report });
+  await page.goto("/");
+  const chart = page.locator(".weekly-capacity");
+  await expect(chart.locator(".overview-chart-dot")).toHaveCount(5);
+  const connections = () => page.getByRole("button", { name: "Connections", exact: true }).click();
+  const overview = () => page.getByRole("button", { name: "Overview", exact: true }).click();
+  const card = page.locator(".account-card").first();
+  const coverage = card.getByRole("menuitemcheckbox", { name: "Usage outside Relay" });
+  await connections();
+  const toggleCoverage = async (checked: boolean) => {
+    await card.locator(".account-row-menu summary").click();
+    await expect(coverage).toHaveAttribute("aria-checked", String(checked));
+    await coverage.click();
+  };
+  await toggleCoverage(false);
+  await expect(card.locator(".account-value-strip dd")).toHaveCount(2);
+  await overview();
+  await expect(chart).toContainText("No measurements");
+  await expect(chart.locator(".overview-chart-dot")).toHaveCount(0);
+
+  await connections();
+  await toggleCoverage(true);
+  await expect(card.locator(".account-value-strip dd").nth(1)).toHaveText("—");
+  await overview();
+  await expect(chart).toContainText("No measurements");
+});

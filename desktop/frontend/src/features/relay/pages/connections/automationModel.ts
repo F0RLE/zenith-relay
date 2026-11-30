@@ -2,8 +2,10 @@ import type { TFunction } from "i18next";
 import { automationDefaultNames } from "../../../../i18n/automationNames";
 import type { AccountSummary, RuntimeSnapshot, WakeTask } from "../../api/types";
 import { defaultWakeInput } from "../../api/commands";
-import { memberModelIsEnabled } from "../../components/poolMemberEditorModel";
-import { modelIdKey, orderModelIdsBySnapshot, uniqueModelIds } from "../../modelGroups";
+import { selectAutomationTargetModels } from "../../../../../../../shared/frontend/automationModels";
+import { modelIdKey, uniqueModelIds } from "../../../../../../../shared/frontend/modelCatalog";
+import { orderModelIdsBySnapshot } from "../../modelCatalogSnapshot";
+export { weeklyResetThresholdBasisPoints } from "../../../../../../../shared/frontend/weeklyQuotaReset";
 
 export type AutomationSelectorKind = WakeTask["accountSelector"]["kind"];
 export type AutomationTriggerKind = WakeTask["trigger"]["kind"];
@@ -52,14 +54,7 @@ export function automationTargetModels(
   accounts: readonly AccountSummary[],
   selectorKind: AutomationSelectorKind,
 ) {
-  const modelSets = accounts.map((account) => account.models.filter((model) =>
-    memberModelIsEnabled(account.allowedModels, account.excludedModels, model),
-  ));
-  if (selectorKind !== "account_ids") return modelSets.flat();
-  if (modelSets.length <= 1) return modelSets.flat();
-  return modelSets[0]!.filter((model) => modelSets.slice(1).every((set) =>
-    set.some((candidate) => modelIdKey(candidate) === modelIdKey(model)),
-  ));
+  return selectAutomationTargetModels(accounts, selectorKind === "account_ids");
 }
 
 export function availableAutomationModels(
@@ -103,11 +98,6 @@ export type AutomationSubmission = {
   operationId: string;
   base: Omit<WakeTask, "id" | "createdAtMs" | "updatedAtMs">;
 };
-
-export function weeklyResetThresholdBasisPoints(percent: string): number | null {
-  const normalized = percent.trim() || "0";
-  return /^(?:100|[1-9]?\d)$/.test(normalized) ? Number(normalized) * 100 : null;
-}
 
 export function buildAutomationSubmission(input: {
   task: WakeTask | null;

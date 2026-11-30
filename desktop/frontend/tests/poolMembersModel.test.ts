@@ -350,6 +350,20 @@ describe("pool members model", () => {
       .toEqual({ rotation: 0, quotaWait: 0, waiting: 1, errors: 0, disabled: 0 });
   });
 
+  test("quota, cooldown and capacity waits have the same precedence for both member kinds", () => {
+    for (const kind of ["account", "source"] as const) {
+      const ready = member(kind, kind);
+      const busy = candidate(ready.id, { available: false, capacityWait: true });
+      const cooling = { ...busy, nextRetryAtMs: 200 };
+      const quota = { ...cooling, quotaWait: true };
+      expect(poolMemberDisplayStatus(ready, busy)).toBe("busy");
+      expect(poolMemberDisplayStatus(ready, cooling)).toBe("cooldown");
+      expect(poolMemberDisplayStatus(ready, quota)).toBe("quotaWait");
+      expect(poolMemberDisplayStatus(ready, { ...quota, available: true })).toBe("rotation");
+      expect(poolMemberDisplayStatus({ ...ready, secretAvailable: false }, quota)).toBe("unavailable");
+    }
+  });
+
   test("new activity invalidates the whole preference, not just its first member", () => {
     const members = [member("account", "a"), member("account", "b")];
     const order = [candidate("a", { activityRevision: 2, selectionRank: 1 }), candidate("b", { activityRevision: 2, selectionRank: 0, nextForNewRequest: true })];
@@ -507,13 +521,22 @@ describe("pool members model", () => {
           activeRequestCount: 2,
           activeModels: [{ model: "gpt-5.4", requestCount: 2 }],
         },
+        "source-active::images": {
+          revision: 12,
+          candidateId: "source-active::images",
+          inFlight: 0,
+          activeRequestCount: 1,
+          activeModels: [{ model: "gpt-image-test", requestCount: 1 }],
+        },
       },
     };
     const runtimeByMember = poolMemberRuntimeStates(members, order, activity);
     const state = poolActivityState(members, runtimeByMember, order, activity, ["gpt-5.4"]);
 
     expect(state.activeMembers.map((item) => item.id)).toEqual(["source-active"]);
-    expect(state.activeRequestTotal).toBe(2);
+    expect(runtimeByMember.get("source-active")?.inFlight).toBe(2);
+    expect(state.activeRequestTotal).toBe(3);
+    expect(state.activeModels).toEqual([{ model: "gpt-5.4", requestCount: 2 }, { model: "gpt-image-test", requestCount: 1 }]);
     expect(state.nextMember).toBeNull();
   });
 

@@ -1,8 +1,9 @@
 import type { AccountSummary, OAuthClientKind } from "./api/types";
 import type { TFunction } from "i18next";
 import { accountQuotaRefreshState } from "./accountStatus";
-import { accountPlanOption } from "./accountPlans";
-import { isFastSupplementalQuota } from "./quotaFormatting";
+import { formatShortDateTime } from "./dateFormatting";
+import { accountPlanOption, knownAccountPlanType } from "../../../../../shared/frontend/accountPlans";
+import { hasBaseQuotaCounters, isFastSupplementalQuota } from "../../../../../shared/frontend/quotaFormatting";
 
 export const accountRouteNames: Record<OAuthClientKind, string> = { codex: "Codex", siwc: "SIWC", excel_bps: "Excel / BPS" };
 
@@ -47,29 +48,24 @@ export function accountRouteConnections(account: AccountSummary, accounts: reado
 }
 
 export function preferredAccountRouteConnection(connections: readonly AccountSummary[], kind: OAuthClientKind) {
-  const matches = connections.filter((connection) => connection.oauthClientKind === kind);
-  return matches.find((connection) => !connection.recoveryRequired && connection.secretAvailable !== false
-    && connection.authState.state === "active") ?? matches[0];
+  let fallback: AccountSummary | undefined;
+  for (const connection of connections) {
+    if (connection.oauthClientKind !== kind) continue;
+    if (!connection.recoveryRequired && connection.secretAvailable !== false && connection.authState.state === "active") return connection;
+    fallback ??= connection;
+  }
+  return fallback;
 }
 
 // Display freshness only; mirrors the core's default QUOTA_STALE_AFTER_MS, not admission.
 const ROUTE_METADATA_MAX_AGE_MS = 20 * 60_000;
 
-let metadataDateFormatter: { locale: string; formatter: Intl.DateTimeFormat } | undefined;
-
-function formatMetadataDate(timestampMs: number, locale: string) {
-  if (metadataDateFormatter?.locale === locale) {
-    return metadataDateFormatter.formatter.format(timestampMs);
-  }
-  const formatter = new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" });
-  metadataDateFormatter = { locale, formatter };
-  return formatter.format(timestampMs);
-}
-
 export function accountMetadataObservation(account: AccountSummary, resource: "plan" | "quota") {
-  const windows = [account.quota.primary, account.quota.secondary,
-    ...(account.quota.supplemental ?? []).filter((item) => !isFastSupplementalQuota(item)).map((item) => item.window),
-  ].filter((window) => window != null);
+  const windows = resource === "quota"
+    ? [account.quota.primary, account.quota.secondary,
+      ...(account.quota.supplemental ?? []).filter((item) => !isFastSupplementalQuota(item)).map((item) => item.window),
+    ].filter((window) => window != null)
+    : [];
   const timestamps = resource === "plan" ? [account.subscription.updatedAtMs] : windows.map((window) => window.observedAtMs);
   const observedAtMs = timestamps.length && timestamps.every((time) => time != null && Number.isFinite(time) && time > 0 && time <= 8.64e15)
     ? Math.min(...timestamps as number[]) : null;
@@ -80,16 +76,37 @@ export function accountMetadataObservation(account: AccountSummary, resource: "p
   return { observedAtMs, latestObservedAtMs, staleAtMs };
 }
 
-export function accountMetadataIsStale(account: AccountSummary, resource: "plan" | "quota", nowMs: number) {
-  const { latestObservedAtMs, staleAtMs } = accountMetadataObservation(account, resource);
+export function accountMetadataDeadlines(accounts: readonly AccountSummary[] = []) {
+  return accounts.flatMap((account) => [
+    accountMetadataObservation(account, "plan").staleAtMs,
+    accountMetadataObservation(account, "quota").staleAtMs,
+    account.subscription.activeUntilMs,
+    account.quota.primary?.resetAtMs,
+    account.quota.secondary?.resetAtMs,
+    ...(account.quota.supplemental ?? []).map((item) => item.window.resetAtMs),
+  ]);
+}
+
+function metadataObservationIsStale(
+  account: AccountSummary,
+  { latestObservedAtMs, staleAtMs }: ReturnType<typeof accountMetadataObservation>,
+  nowMs: number,
+) {
   return latestObservedAtMs == null || latestObservedAtMs > nowMs || staleAtMs == null || nowMs >= staleAtMs
     || account.quotaRefreshStatus === "failed" || Boolean(account.quota.error)
     || (account.refreshState != null && account.refreshState.quota !== "fresh");
 }
 
-/** Display evidence from a linked reader without changing the selected route's admission. */
+export function accountMetadataIsStale(account: AccountSummary, resource: "plan" | "quota", nowMs: number) {
+  return metadataObservationIsStale(account, accountMetadataObservation(account, resource), nowMs);
+}
+
+/** Format the linked reader's quota, not the selected route's admission state. */
 export function linkedAccountQuotaState(source: AccountSummary, nowMs: number): "available" | "exhausted" | "weekly_exhausted" | "stale" {
-  if (accountMetadataIsStale(source, "quota", nowMs)) return "stale";
+  return accountMetadataIsStale(source, "quota", nowMs) ? "stale" : observedQuotaState(source);
+}
+
+function observedQuotaState(source: AccountSummary) {
   const windows = [source.quota.primary, source.quota.secondary];
   if (windows.some((window) => window?.availableBasisPoints === 0 && window.windowMinutes === 10_080)) {
     return "weekly_exhausted";
@@ -98,42 +115,94 @@ export function linkedAccountQuotaState(source: AccountSummary, nowMs: number): 
     ? "exhausted" : "available";
 }
 
-export function accountMetadataHint(source: AccountSummary, resource: "plan" | "quota", nowMs: number, t: TFunction, locale: string) {
-  const { observedAtMs } = accountMetadataObservation(source, resource);
+export function accountMetadataPresentation(source: AccountSummary, resource: "plan" | "quota", nowMs: number, t: TFunction, locale: string) {
+  const observation = accountMetadataObservation(source, resource);
+  const { observedAtMs } = observation;
+  const stale = metadataObservationIsStale(source, observation, nowMs);
   const time = observedAtMs != null && observedAtMs <= nowMs
-    ? formatMetadataDate(observedAtMs, locale)
+    ? formatShortDateTime(observedAtMs, locale)
     : t("accounts.routeMetadataTimeUnknown");
-  const quotaState = resource === "quota" ? linkedAccountQuotaState(source, nowMs) : null;
+  const quotaState = resource === "quota" && !stale ? observedQuotaState(source) : null;
   const client = source.oauthClientKind ? accountRouteNames[source.oauthClientKind] : t("common.unknown");
-  return [
+  const hint = [
     t("accounts.routeMetadataSource", { client, time }),
-    accountMetadataIsStale(source, resource, nowMs) ? t("accounts.routeMetadataStale") : null,
+    stale ? t("accounts.routeMetadataStale") : null,
     quotaState === "exhausted" || quotaState === "weekly_exhausted"
       ? t(`accounts.linkedQuotaStatus.${quotaState}`, { client }) : null,
   ].filter(Boolean).join(" · ");
+  return { hint, stale };
 }
 
-/** Linked-route references only: association proves neither the same workspace nor shared limits. */
-export function accountMetadataSources(account: AccountSummary, accounts: readonly AccountSummary[], nowMs = Date.now()) {
-  let plan = account;
-  let quota = account;
-  if (account.oauthClientKind !== "siwc" || account.recoveryRequired
-    || accountQuotaRefreshState(account) === "requires_reauth") return { plan, quota };
-  const hasQuota = (candidate: AccountSummary) => Boolean(candidate.quota.primary || candidate.quota.secondary
-    || candidate.quota.supplemental?.some((window) => !isFastSupplementalQuota(window)));
-  for (const connection of accountMetadataConnections(account, accounts)) {
-    if (!account.subscription.planType?.trim() && connection.subscription.planType?.trim()
-      && (plan === account || (accountMetadataObservation(connection, "plan").observedAtMs ?? 0)
-        > (accountMetadataObservation(plan, "plan").observedAtMs ?? 0))) plan = connection;
-    if (!account.quota.limitReached && !hasQuota(account) && hasQuota(connection)) {
-      const sourceStale = accountMetadataIsStale(connection, "quota", nowMs);
-      const currentStale = accountMetadataIsStale(quota, "quota", nowMs);
-      if (quota === account || (currentStale && !sourceStale)
-        || (currentStale === sourceStale && (accountMetadataObservation(connection, "quota").observedAtMs ?? 0)
-          > (accountMetadataObservation(quota, "quota").observedAtMs ?? 0))) quota = connection;
+export type AccountDisplayPlan = { source: AccountSummary; planType: string | null };
+
+/** A display reference, not entitlement or quota for the selected connection. */
+export function accountDisplayPlan(account: AccountSummary, accounts: readonly AccountSummary[]): AccountDisplayPlan {
+  return selectDisplayPlan(account, () => accountReferenceConnections(account, accounts));
+}
+
+function linkedPlanType(account: AccountSummary) {
+  return account.subscription.status === "forbidden" || account.credentialDiagnostics?.recovery === "sign_in"
+    ? null : knownAccountPlanType(account.subscription.planType);
+}
+
+function selectDisplayPlan(account: AccountSummary, connections: () => readonly AccountSummary[]): AccountDisplayPlan {
+  const planType = knownAccountPlanType(account.subscription.planType);
+  if (planType != null) return { source: account, planType };
+  let latest = -1;
+  let reference: AccountDisplayPlan | undefined;
+  for (const connection of connections()) {
+    const linkedPlan = linkedPlanType(connection);
+    if (linkedPlan == null) continue;
+    const observed = accountMetadataObservation(connection, "plan").observedAtMs ?? 0;
+    if (observed > latest) {
+      latest = observed;
+      reference = { source: connection, planType: linkedPlan };
     }
   }
-  return { plan, quota };
+  return reference ?? { source: account, planType: null };
+}
+
+export function accountQuotaSource(account: AccountSummary, accounts: readonly AccountSummary[], nowMs = Date.now()) {
+  return needsLinkedQuota(account)
+    ? selectLinkedQuotaSource(account, accountReferenceConnections(account, accounts), nowMs)
+    : account;
+}
+
+function needsLinkedQuota(account: AccountSummary) {
+  return account.oauthClientKind === "siwc" && !account.quota.limitReached && !hasBaseQuotaCounters(account.quota);
+}
+
+function selectLinkedQuotaSource(account: AccountSummary, connections: readonly AccountSummary[], nowMs: number) {
+  let quota = account;
+  for (const connection of connections) {
+    if (!hasBaseQuotaCounters(connection.quota) || connection.subscription.status === "forbidden") continue;
+    const credentials = connection.credentialDiagnostics;
+    if (credentials != null && !credentials.hasRefreshToken
+      && credentials.expiresAtMs != null && nowMs >= credentials.expiresAtMs) continue;
+    if (quota === account || prefersQuotaSource(connection, quota, nowMs)) quota = connection;
+  }
+  return quota;
+}
+
+function prefersQuotaSource(next: AccountSummary, current: AccountSummary, nowMs: number) {
+  const hasFreshBpsZero = (account: AccountSummary) =>
+    account.oauthClientKind === "excel_bps" && account.quotaRefreshStatus !== "failed" && !account.quota.error
+    && (account.subscription.activeUntilMs == null || nowMs < account.subscription.activeUntilMs)
+    && [account.quota.primary, account.quota.secondary].some((window) =>
+      window?.availableBasisPoints === 0 && window.observedAtMs > 0 && window.observedAtMs <= nowMs
+      && nowMs < window.observedAtMs + ROUTE_METADATA_MAX_AGE_MS && (window.resetAtMs == null || nowMs < window.resetAtMs));
+  const nextZero = hasFreshBpsZero(next);
+  const currentZero = hasFreshBpsZero(current);
+  if (nextZero !== currentZero) return nextZero;
+  const nextObservation = accountMetadataObservation(next, "quota");
+  const currentObservation = accountMetadataObservation(current, "quota");
+  const nextStale = metadataObservationIsStale(next, nextObservation, nowMs);
+  const currentStale = metadataObservationIsStale(current, currentObservation, nowMs);
+  if (nextStale !== currentStale) return !nextStale;
+  const nextIsBps = next.oauthClientKind === "excel_bps";
+  const currentIsBps = current.oauthClientKind === "excel_bps";
+  if (!nextStale && nextIsBps !== currentIsBps) return nextIsBps;
+  return (nextObservation.observedAtMs ?? 0) > (currentObservation.observedAtMs ?? 0);
 }
 
 function accountMetadataConnections(account: AccountSummary, accounts: readonly AccountSummary[]) {
@@ -142,6 +211,11 @@ function accountMetadataConnections(account: AccountSummary, accounts: readonly 
     && connection.secretAvailable !== false && connection.enabled !== false && !connection.draining
     && connection.health !== "blocked" && connection.health !== "unhealthy"
     && accountQuotaRefreshState(connection) !== "requires_reauth" && connection.authState.state !== "error");
+}
+
+function accountReferenceConnections(account: AccountSummary, accounts: readonly AccountSummary[]) {
+  return account.recoveryRequired || accountQuotaRefreshState(account) === "requires_reauth"
+    ? [] : accountMetadataConnections(account, accounts);
 }
 
 /** Reset credits stay with the native connection that can verify and redeem them. */
@@ -153,17 +227,30 @@ export function accountResetCreditsSource(account: AccountSummary, accounts: rea
       || (connection.quota.updatedAtMs ?? 0) > (source.quota.updatedAtMs ?? 0) ? connection : source, null);
 }
 
-/** A linked date is display-only and must describe the displayed plan, never the selected token. */
-export function accountSubscriptionSource(account: AccountSummary, accounts: readonly AccountSummary[]) {
-  if (account.subscription.activeUntilMs != null || account.recoveryRequired
-    || accountQuotaRefreshState(account) === "requires_reauth") return account;
-  const { plan } = accountMetadataSources(account, accounts);
-  const planId = accountPlanOption(plan.subscription.planType, "unknown").id;
-  return accountMetadataConnections(account, accounts)
-    .filter((connection) => connection.subscription.activeUntilMs != null
-      && accountPlanOption(connection.subscription.planType, "unknown").id === planId)
-    .reduce((source, connection) => source === account
-      || (connection.subscription.updatedAtMs ?? 0) > (source.subscription.updatedAtMs ?? 0) ? connection : source, account);
+/** Resolve a card's references from one set of usable connections. */
+export function accountCardMetadata(account: AccountSummary, accounts: readonly AccountSummary[], nowMs: number) {
+  let references: readonly AccountSummary[] | undefined;
+  const connections = () => references ??= accountReferenceConnections(account, accounts);
+  const plan = selectDisplayPlan(account, connections);
+  return {
+    plan,
+    quota: needsLinkedQuota(account) ? selectLinkedQuotaSource(account, connections(), nowMs) : account,
+    subscription: account.subscription.activeUntilMs == null && plan.planType != null
+      ? selectSubscriptionSource(account, plan.planType, connections()) : account,
+  };
+}
+
+/** A linked date describes the displayed plan, not the selected token. */
+function selectSubscriptionSource(account: AccountSummary, planType: string, connections: readonly AccountSummary[]) {
+  const planId = accountPlanOption(planType, "unknown").id;
+  let source = account;
+  for (const connection of connections) {
+    if (connection.subscription.activeUntilMs == null) continue;
+    const linkedPlan = linkedPlanType(connection);
+    if (linkedPlan == null || accountPlanOption(linkedPlan, "unknown").id !== planId) continue;
+    if (source === account || (connection.subscription.updatedAtMs ?? 0) > (source.subscription.updatedAtMs ?? 0)) source = connection;
+  }
+  return source;
 }
 
 export function expandAccountRouteIds(ids: string[], accounts: AccountSummary[]): string[] {

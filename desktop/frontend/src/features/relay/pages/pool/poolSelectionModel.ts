@@ -1,5 +1,5 @@
 import type { AccountSummary } from "../../api/types";
-import { accountMetadataSources } from "../../accountRoutes";
+import { accountQuotaSource } from "../../accountRoutes";
 import { accountQuotaRefreshState } from "../../accountStatus";
 import type { PoolMember } from "../../poolHelpers";
 
@@ -15,7 +15,7 @@ export function poolRefreshTargets(members: readonly PoolMember[], accounts: rea
     if (member.kind === "source") {
       if (member.secretAvailable) sourceIds.push(member.id);
     } else if (canRefresh(member)) {
-      const reader = accountMetadataSources(member, accounts).quota;
+      const reader = accountQuotaSource(member, accounts);
       if (canRefresh(reader)) accountIds.add(reader.id);
     }
   }

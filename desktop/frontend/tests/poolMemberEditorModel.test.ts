@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { AccountSummary, RuntimeSnapshot, SourceSummary } from "../src/features/relay/api/types";
-import { groupModels, memberModelCatalog } from "../src/features/relay/modelGroups";
+import { groupModels } from "../../../shared/frontend/modelCatalog";
+import { memberModelCatalog } from "../src/features/relay/modelCatalogSnapshot";
 import {
   memberModelIsEnabled,
   modelSelectionForMember,

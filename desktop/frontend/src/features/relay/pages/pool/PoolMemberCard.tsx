@@ -3,18 +3,18 @@ import { useTranslation } from "react-i18next";
 import type { AccountSummary, CandidateRuntimeSnapshot, PoolRoutingMode } from "../../api/types";
 import { rotationModeName } from "./rotationModes";
 import { poolMemberDisplayStatus } from "./poolMembersModel";
-import { accountQuotaRefreshState, accountSurfaceTone, currentAccountErrorCode, operationalStatusTone, transientCandidateTone } from "../../accountStatus";
+import { accountQuotaRefreshState, accountStatusLabelKey, accountSurfaceTone, currentAccountErrorCode, operationalStatusTone, transientCandidateTone } from "../../accountStatus";
 import { refreshOneAccountQuota } from "../../accountQuotaRefresh";
-import { accountMetadataHint, accountMetadataIsStale, accountMetadataSources, accountSubscriptionSource } from "../../accountRoutes";
+import { accountCardMetadata } from "../../accountRoutes";
 import { ResetCreditsControl } from "../../components/ResetCreditsControl";
-import { AccountBadges, IconButton, StatusIcon, accountErrorLabel } from "../../components/Ui";
+import { IconButton, StatusIcon, accountErrorLabel } from "../../components/Ui";
 import { AccountValueStrip } from "../../components/AccountValueStrip";
 import { AccountProviderQuotaStrip } from "../../components/AccountProviderQuotaStrip";
 import { AccountQuotaPanel } from "../../components/AccountQuotaPanel";
 import { AccountSubscriptionLine } from "../../components/AccountSubscriptionLine";
 import { AccountTokenExpiry } from "../../components/AccountTokenExpiry";
-import { AccountRouteSelector } from "../../components/AccountRouteSelector";
-import { formatDetailedRemainingTime } from "../../quotaFormatting";
+import { AccountRouteBadges } from "../../components/AccountRouteSelector";
+import { candidateRetryHint } from "../../poolFormatting";
 import { activeRequestCount, upcomingModelRetries } from "../../routingOrder";
 import type { PoolMember } from "../../poolHelpers";
 import { SourceStatsPanel } from "../../components/SourceStatsPanel";
@@ -58,10 +58,9 @@ export function PoolMemberCard({
   onRefreshSource,
   onReauthenticate,
 }: PoolMemberCardProps) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const { mode, runtime, perform, refresh, busy, accountValueVisible, codexPoolOauthSelection } = useRelayState();
-  const metadata = member.kind === "account" ? accountMetadataSources(member, runtime?.accounts ?? [], nowMs) : null;
-  const subscription = member.kind === "account" ? accountSubscriptionSource(member, runtime?.accounts ?? []) : null;
+  const metadata = member.kind === "account" ? accountCardMetadata(member, runtime?.accounts ?? [], nowMs) : null;
   const statusKey = poolMemberDisplayStatus(member, runtimeState);
   const statusTone = statusKey === "draining" ? "disabled"
     : statusKey === "cooldown" || statusKey === "busy" ? "warning" : operationalStatusTone(statusKey);
@@ -74,13 +73,6 @@ export function PoolMemberCard({
   const activeRequests = activeRequestCount(runtimeState);
   const isCurrent = activeRequests > 0;
   const modelRetries = upcomingModelRetries(runtimeState, nowMs);
-  const firstModelRetry = modelRetries[0];
-  const modelRetryHint = firstModelRetry
-    ? t("pool.modelRetryAt", {
-      models: modelRetries.map((retry) => retry.model).join(", "),
-      time: formatDetailedRemainingTime(firstModelRetry.retryAtMs, nowMs, t),
-    })
-    : null;
   const memberErrorCode = member.kind === "source" ? member.lastErrorCode?.trim() : errorCode;
   const visibleMemberErrorCode = member.kind === "source" ? memberErrorCode : displayedErrorCode;
   const runtimeTone = statusKey === "rotation"
@@ -91,23 +83,17 @@ export function PoolMemberCard({
         : transientCandidateTone(runtimeState, nowMs, false)
     : null;
   const surfaceTone = member.kind === "account"
-    ? accountSurfaceTone(member)
+    ? accountSurfaceTone(member, undefined, runtimeState)
     : visibleMemberErrorCode ? "error" : statusTone;
   const indicatorTone = statusKey === "disabled" || statusKey === "draining" || statusKey === "cooldown" || statusKey === "busy" || statusKey === "unavailable"
     ? statusTone
     : surfaceTone === "ready" ? runtimeTone ?? statusTone : surfaceTone;
-  const runtimeHint = runtimeState?.halfOpen
-    ? t("pool.recoveryProbe")
-    : modelRetryHint
-      ? modelRetryHint
-      : runtimeState?.nextRetryAtMs != null && runtimeState.nextRetryAtMs > nowMs
-      ? t("pool.retryAt", { time: formatDetailedRemainingTime(runtimeState.nextRetryAtMs, nowMs, t) })
-      : undefined;
+  const runtimeHint = runtimeState?.linkedQuotaWait ? undefined : candidateRetryHint(runtimeState, modelRetries, nowMs, t);
   const memberName = member.kind === "source" ? member.name : member.label;
   const editLabel = `${t("pool.editMember")}: ${memberName}`;
   const removeLabel = `${t("pool.removeMember")}: ${memberName}`;
   const removing = busy === `pool-remove-${member.id}`;
-  const statusLabel = t(`pool.memberStatus.${statusKey}`);
+  const statusLabel = t(member.kind === "account" ? accountStatusLabelKey(member, statusKey, runtimeState) : `pool.memberStatus.${statusKey}`);
   const errorLabel = visibleMemberErrorCode
     ? member.kind === "account" ? accountErrorLabel(visibleMemberErrorCode, t) : t("pool.runtimeError", { code: visibleMemberErrorCode })
     : null;
@@ -156,10 +142,7 @@ export function PoolMemberCard({
           </strong>
           <div className="pool-member-meta">
             {member.kind === "account"
-              ? <AccountBadges planType={metadata!.plan.subscription.planType} oauthClientKind={member.oauthClientKind} unknown={t("common.unknown")}
-                planHint={metadata!.plan.id !== member.id ? accountMetadataHint(metadata!.plan, "plan", nowMs, t, i18n.language) : undefined}
-                planStale={metadata!.plan.id !== member.id && accountMetadataIsStale(metadata!.plan, "plan", nowMs)}
-                routeControl={<AccountRouteSelector account={member} />} />
+              ? <AccountRouteBadges account={member} plan={metadata!.plan} nowMs={nowMs} />
               : <small data-relay-tooltip={detail}>{detail}</small>}
           </div>
         </div>
@@ -172,7 +155,7 @@ export function PoolMemberCard({
       </header>
       <div className={`pool-member-card-quota${member.kind === "account" ? " compact-quota-layout" : ""}`}>
         {member.kind === "account"
-          ? <AccountQuotaPanel account={member} nowMs={nowMs} onReauthenticate={onReauthenticate} />
+          ? <AccountQuotaPanel account={member} quotaSource={metadata!.quota} nowMs={nowMs} quotaWaiting={statusKey === "quotaWait"} onReauthenticate={onReauthenticate} />
           : <SourceStatsPanel source={member} {...(sourceState ? { state: sourceState } : {})} />}
         {mode === "local" && member.kind === "account" ? <ResetCreditsControl account={member} onCompleted={() => refresh()} /> : null}
       </div>
@@ -180,8 +163,7 @@ export function PoolMemberCard({
       {member.kind === "account" ? (
         <>
           <AccountTokenExpiry account={member} nowMs={nowMs} />
-          <AccountSubscriptionLine activeUntilMs={subscription!.subscription.activeUntilMs} nowMs={nowMs}
-            hint={subscription!.id !== member.id ? accountMetadataHint(subscription!, "plan", nowMs, t, i18n.language) : undefined} />
+          <AccountSubscriptionLine accountId={member.id} source={metadata!.subscription} nowMs={nowMs} />
         </>
       ) : (
         <div className="pool-member-context" data-kind="source">

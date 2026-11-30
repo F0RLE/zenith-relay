@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { relayCommands } from "../api/commands";
-import { forgetAccountLoginDraft, mergeAccountLoginDraft, takeAccountLoginDraft } from "../accountLoginDraft";
+import { mergeAccountLoginDraft, type AccountLoginDraft } from "../accountLoginDraft";
 import type { OAuthClientKind, OAuthCompletion, OAuthFlow, OAuthFlowEvent } from "../api/types";
 import { useRelayState } from "../state/RelayStateProvider";
 import { applyOAuthFlowEvent } from "../oauthFlowEvent";
@@ -19,6 +19,8 @@ export function useOAuthSignIn(onComplete?: (result: OAuthCompletion) => void | 
   const completingRef = useRef(false);
   const mountedRef = useRef(true);
   const lifecycleRef = useRef(0);
+  const loginDraft = useRef<AccountLoginDraft | undefined>(undefined);
+  const notesTarget = useRef<string | undefined>(undefined);
   onCompleteRef.current = onComplete;
 
   const ensureListener = useCallback(async () => {
@@ -42,7 +44,8 @@ export function useOAuthSignIn(onComplete?: (result: OAuthCompletion) => void | 
         async () => {
           const completed = await relayCommands.completeOAuth(loginId);
           saved = true;
-          const draft = takeAccountLoginDraft(loginId);
+          const draft = loginDraft.current;
+          loginDraft.current = undefined;
           const accountId = completed.account.id;
           if (draft && accountId && (draft.email || draft.phone || draft.password || draft.totpSecret)) {
             try {
@@ -103,6 +106,9 @@ export function useOAuthSignIn(onComplete?: (result: OAuthCompletion) => void | 
     const lifecycle = lifecycleRef.current;
     const isCurrent = () => mountedRef.current && lifecycleRef.current === lifecycle;
     const previous = flowRef.current;
+    const nextNotesTarget = accountId ?? notesAccountId;
+    if (notesTarget.current !== nextNotesTarget) loginDraft.current = undefined;
+    notesTarget.current = nextNotesTarget;
     const requestedClientKind = clientKind ?? previous?.clientKind;
     let previousCancelled = false;
     earlyEventsRef.current.clear();
@@ -124,7 +130,6 @@ export function useOAuthSignIn(onComplete?: (result: OAuthCompletion) => void | 
             await relayCommands.cancelOAuth(previous.loginId);
             previousCancelled = true;
             flowRef.current = null;
-            forgetAccountLoginDraft(previous.loginId);
           }
           if (!isCurrent()) return;
           const issued = await relayCommands.startOAuth(openWindow, accountId, proxyId, clientKind, automaticLogin, notesAccountId, embedded);
@@ -155,7 +160,6 @@ export function useOAuthSignIn(onComplete?: (result: OAuthCompletion) => void | 
       return false;
     }
     if (!isCurrent()) {
-      forgetAccountLoginDraft(started.loginId);
       await relayCommands.cancelOAuth(started.loginId).catch(() => undefined);
       return false;
     }
@@ -172,11 +176,11 @@ export function useOAuthSignIn(onComplete?: (result: OAuthCompletion) => void | 
   const cancel = useCallback(async () => {
     if (completingRef.current) return;
     lifecycleRef.current += 1;
+    loginDraft.current = undefined;
     const activeFlow = flowRef.current;
     flowRef.current = null;
     if (mountedRef.current) setFlow(null);
     if (activeFlow) {
-      forgetAccountLoginDraft(activeFlow.loginId);
       try {
         await perform("oauth-cancel", () => relayCommands.cancelOAuth(activeFlow.loginId));
       } catch {
@@ -190,17 +194,17 @@ export function useOAuthSignIn(onComplete?: (result: OAuthCompletion) => void | 
     return () => {
       mountedRef.current = false;
       lifecycleRef.current += 1;
+      loginDraft.current = undefined;
       const listener = listenerRef.current;
       listenerRef.current = null;
       if (listener) void listener.then((unlisten) => unlisten()).catch(() => undefined);
       const activeFlow = flowRef.current;
       flowRef.current = null;
       if (activeFlow && !completingRef.current) {
-        forgetAccountLoginDraft(activeFlow.loginId);
         void relayCommands.cancelOAuth(activeFlow.loginId).catch(() => undefined);
       }
     };
   }, []);
 
-  return { flow, starting, start, cancel };
+  return { flow, starting, start, cancel, loginDraft };
 }

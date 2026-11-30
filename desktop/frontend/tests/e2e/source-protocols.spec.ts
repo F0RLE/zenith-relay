@@ -44,7 +44,8 @@ test("native Messages source can launch OpenCode while direct ChatGPT is disable
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   await page.getByRole("tab", { name: "Sources", exact: true }).click();
   const sourceRow = page.locator(".source-card").filter({ hasText: "Example compatible API" });
-  await sourceRow.getByRole("button", { name: "Launch", exact: true }).click();
+  await sourceRow.locator(".account-row-menu summary").click();
+  await sourceRow.getByRole("menuitem", { name: "Launch", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Where do you want to launch this source?" });
   await expect(dialog.getByRole("button", { name: "ChatGPT", exact: true })).toBeDisabled();
   await dialog.getByRole("button", { name: "OpenCode", exact: true }).click();
@@ -61,7 +62,8 @@ for (const resolvedRoutes of [[], [{ wireApi: "responses", adapter: "native", mo
     await page.getByRole("tab", { name: "Sources", exact: true }).click();
     const source = page.locator(".source-card[data-source-id='source_synthetic']");
     await expect(source.getByRole("button", { name: "Edit", exact: true })).toBeEnabled();
-    await expect(source.getByRole("button", { name: "Launch", exact: true })).toBeDisabled();
+    await source.locator(".account-row-menu summary").click();
+    await expect(source.getByRole("menuitem", { name: "Launch", exact: true })).toBeDisabled();
   });
 }
 

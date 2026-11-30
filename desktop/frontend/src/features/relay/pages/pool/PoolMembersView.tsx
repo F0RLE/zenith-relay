@@ -6,10 +6,10 @@ import { requireCompleteSourceCatalog } from "../../hooks/sourceRefresh";
 import type { AccountSummary, CandidateRuntimeSnapshot, DefaultServiceTier } from "../../api/types";
 import { refreshAllAccountQuotas } from "../../accountQuotaRefresh";
 import { useRelativeTimeClock } from "../../hooks/useRelativeTimeClock";
-import { accountMetadataObservation } from "../../accountRoutes";
+import { accountMetadataDeadlines } from "../../accountRoutes";
 import { PoolMemberEditor } from "../../components/PoolMemberEditor";
 import { Button, EmptyState, IconButton, useConfirm } from "../../components/Ui";
-import { formatNumber } from "../../numberFormatting";
+import { formatNumber } from "../../../../../../../shared/frontend/numberFormatting";
 import { activeRequestCount } from "../../routingOrder";
 import { memberName, type PoolMember } from "../../poolHelpers";
 import { updatePoolMembership } from "../../poolMembership";
@@ -68,17 +68,11 @@ export function PoolMembersView({ onAdd, onRoutingPolicy, onReauthenticate, supp
   const memberOrder = runtime?.gateway.poolRotation?.memberOrder;
   const rotationMode = runtime?.gateway.poolRouting?.mode ?? null;
   const routingTitle = t(rotationMode === "automatic" ? "pool.distributionTitle" : rotationMode === "subscription_expiry" ? "pool.expiryTitle" : rotationMode === "failover" ? "pool.failoverTitle" : "pool.priorityTitle");
-  const memberTimestamps = useMemo(() => poolMembers.flatMap((member) => [
+  const metadataDeadlines = useMemo(() => accountMetadataDeadlines(runtime?.accounts), [runtime?.accounts]);
+  const memberTimestamps = useMemo(() => metadataDeadlines.concat(poolMembers.flatMap((member) => [
     member.kind === "account" && !member.recoveryRequired ? member.credentialDiagnostics?.expiresAtMs : null,
     runtimeByMember.get(member.id)?.nextRetryAtMs,
-  ]).concat((runtime?.accounts ?? []).flatMap((account) => [
-    accountMetadataObservation(account, "plan").staleAtMs,
-    accountMetadataObservation(account, "quota").staleAtMs,
-    account.subscription.activeUntilMs,
-    account.quota.primary?.resetAtMs,
-    account.quota.secondary?.resetAtMs,
-    ...(account.quota.supplemental ?? []).map((window) => window.window.resetAtMs),
-  ])), [poolMembers, runtimeByMember, runtime?.accounts]);
+  ])), [metadataDeadlines, poolMembers, runtimeByMember]);
   const nowMs = useRelativeTimeClock(memberTimestamps);
   const members = useMemo(
     () => orderedPoolMembers(poolMembers, memberOrder),
@@ -122,6 +116,7 @@ export function PoolMembersView({ onAdd, onRoutingPolicy, onReauthenticate, supp
   };
   const {
     activeMembers,
+    nextMember,
     activeRequestTotal,
     activeModels,
     lastUsedRuntime,
@@ -138,6 +133,7 @@ export function PoolMembersView({ onAdd, onRoutingPolicy, onReauthenticate, supp
     : null;
   const availability = poolRoutingAvailability(members, visibleModelIds, activeRequestTotal);
   const noAvailableModels = availability === "noModels";
+  const nextName = nextMember ? memberName(nextMember) : null;
   const counts = poolMemberStatusCounts(members, runtimeByMember);
   const firstActiveMember = activeMembers[0];
   const idleRouteSummary = noAvailableModels
@@ -243,16 +239,24 @@ export function PoolMembersView({ onAdd, onRoutingPolicy, onReauthenticate, supp
             <div className="pool-route-summary">
               <strong className="pool-current-route" data-active={activeRequestTotal > 0} data-relay-tooltip={routingSummary}>{routingSummary}</strong>
             </div>
-            <span
-              className="pool-active-models"
-              aria-hidden={!activeRequestSummary}
-              data-active-request-count={activeRequestTotal}
-              data-active-models={activeModels.map(({ model, requestCount }) => `${model}:${requestCount}`).join(",")}
-              data-relay-tooltip={activeRequestSummary ?? undefined}
-            >
-              <Cpu aria-hidden />
-              <span>{activeRequestSummary}</span>
-            </span>
+            <div className="pool-route-details">
+              <span
+                className="pool-active-models"
+                aria-hidden={!activeRequestSummary}
+                data-active-request-count={activeRequestTotal}
+                data-active-models={activeModels.map(({ model, requestCount }) => `${model}:${requestCount}`).join(",")}
+                data-relay-tooltip={activeRequestSummary ?? undefined}
+              >
+                <Cpu aria-hidden />
+                <span>{activeRequestSummary}</span>
+              </span>
+              {nextName ? <div className="pool-next-route" role="group" aria-label={t("pool.nextCandidate")}
+                data-relay-tooltip={`${nextName} · ${t("pool.nextCandidateHint")}`}>
+                <span className="pool-next-label" aria-hidden>{t("pool.nextCandidate")}:</span>
+                <span className="pool-next-label-compact" aria-hidden>{t("pool.nextCandidateCompact")}:</span>
+                <strong>{nextName}</strong>
+              </div> : null}
+            </div>
           </div>
         </div>}
         </div>
@@ -310,7 +314,7 @@ export function PoolMembersView({ onAdd, onRoutingPolicy, onReauthenticate, supp
     </div>
     <div className="pool-member-list" role="list" aria-label={t("pool.members")}>
       {members.map((member) => {
-        const memberId = `${member.kind}:${member.id}`;
+        const memberId = poolMemberKey(member);
         const runtimeState = runtimeByMember.get(member.id);
         const isCurrent = activeRequestCount(runtimeState) > 0;
         const isLastUsed = !isCurrent && runtimeState != null && runtimeState.lastUsedAtMs != null && runtimeState.lastUsedAtMs === lastUsedRuntime?.lastUsedAtMs;

@@ -23,27 +23,47 @@ for (const locale of ["en", "ru"] as const) {
     await expect.poll(() => local.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
   });
 
-  test(`${locale} mode picker separates Hosted from the computer without stopping its API`, async ({ page }) => {
-    await installTauriMock(page, { mode: "local", locale, populated: true, gatewayRunning: true });
+  test(`${locale} disconnected Hosted centers pairing and leaves the local API running`, async ({ page }, info) => {
+    await installTauriMock(page, { mode: "local", locale, theme: locale === "ru" ? "dark" : "light", populated: true, gatewayRunning: true });
     await page.goto("/");
     const computer = locale === "ru" ? "На устройстве" : "Computer";
     const hosted = locale === "ru" ? "На сервере" : "Relay Hosted";
     await page.locator(".mode-picker-trigger").click();
     await expect(page.getByRole("menuitemradio")).toHaveText([computer, hosted]);
     await page.getByRole("menuitemradio", { name: hosted, exact: true }).click();
-    const labels = locale === "ru" ? ["Обзор", "Подключения", "Пул", "Использование"] : ["Overview", "Connections", "Pool", "Usage"];
     const settings = locale === "ru" ? "Настройки" : "Settings";
-    await expect(page.getByRole("heading", { name: labels[0], exact: true })).toBeVisible();
-    const main = page.locator(".sidebar-main-nav");
+    const help = locale === "ru" ? "Помощь" : "Help";
+    const collapse = locale === "ru" ? "Свернуть боковую панель" : "Collapse sidebar";
+    const expand = locale === "ru" ? "Развернуть боковую панель" : "Expand sidebar";
+    const title = locale === "ru" ? "Подключите сервер" : "Connect to a Hosted server";
+    const openSettings = locale === "ru" ? "Открыть настройки" : "Open settings";
+    const prompt = page.locator(".hosted-connect-prompt");
+    await expect(prompt.getByRole("heading", { name: title, exact: true })).toBeVisible();
     const utilities = page.locator(".sidebar-nav-utilities");
-    await expect(main.getByRole("button")).toHaveText(labels);
+    const footer = page.locator(".sidebar-footer");
+    await expect(page.locator(".sidebar-main-nav")).toHaveCount(0);
+    await expect(page.locator(".relay-content .relay-page-header")).toHaveCount(0);
     await expect(utilities.getByRole("button")).toHaveText([settings]);
-    await expect(main.getByRole("button", { name: labels[0], exact: true })).toHaveAttribute("aria-current", "page");
-    for (const name of labels.slice(1)) {
-      await main.getByRole("button", { name, exact: true }).click();
-      await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
-      await expect(main.getByRole("button", { name, exact: true })).toHaveAttribute("aria-current", "page");
+    await expect(footer.locator(".sidebar-version")).toBeVisible();
+    for (const [width, height] of [[1160, 760], [840, 560]] as const) {
+      await page.setViewportSize({ width, height });
+      await expect(footer.getByRole("button", { name: width === 1160 ? collapse : expand })).toBeVisible();
+      const offset = await prompt.evaluate(node => {
+        const pane = node.closest(".relay-content")!.getBoundingClientRect();
+        const box = node.getBoundingClientRect();
+        return Math.max(Math.abs(box.x + box.width / 2 - (pane.x + pane.width / 2)),
+          Math.abs(box.y + box.height / 2 - (pane.y + pane.height / 2)));
+      });
+      expect(offset, `Hosted prompt centering at ${width}×${height}`).toBeLessThanOrEqual(1);
+      await page.screenshot({ path: info.outputPath(`hosted-connect-${locale}-${width}.png`) });
     }
+    await footer.getByRole("button", { name: expand }).click();
+    await expect(footer.getByRole("button", { name: collapse })).toBeVisible();
+    await footer.getByRole("button", { name: collapse }).click();
+    await prompt.getByRole("button", { name: openSettings, exact: true }).press("Enter");
+    await expect(page.getByRole("heading", { name: settings, exact: true })).toBeVisible();
+    await page.locator(".relay-sidebar").getByRole("button", { name: help, exact: true }).click();
+    await expect(page.locator(".relay-page-header").getByRole("heading", { name: help, exact: true })).toBeVisible();
     await utilities.getByRole("button", { name: settings, exact: true }).click();
     await expect(page.getByRole("heading", { name: settings, exact: true })).toBeVisible();
     await expect(utilities.getByRole("button", { name: settings, exact: true })).toHaveAttribute("aria-current", "page");
@@ -51,12 +71,65 @@ for (const locale of ["en", "ru"] as const) {
     await expect.poll(() => page.evaluate(() => localStorage.getItem("relay.mode"))).toBe("hosted");
     expect((await calls(page)).some(({ command }) => ["stop_local_gateway", "prepare_hosted_device", "get_relay_storage_info", "get_diagnostic_settings"].includes(command) ||
       command.startsWith("read_hosted_") || command.startsWith("get_remote_"))).toBe(false);
-    await page.screenshot({ path: `output/playwright/hosted-${locale}.png` });
 
     await expect(page.getByRole("button", {name:locale === "ru" ? "Открыть демо" : "Open demo"})).toHaveCount(0);
     await page.locator(".mode-picker-trigger").click();
     await page.getByRole("menuitemradio", { name: computer, exact: true }).click();
     await expect(page.getByRole("button", { name: locale === "ru" ? "Остановить API" : "Stop API", exact: true })).toBeVisible();
+  });
+
+  test(`${locale} Hosted invitation uses a compact form with on-demand help`, async ({ page }, info) => {
+    const ru = locale === "ru";
+    await installTauriMock(page, { mode: "hosted", locale, theme: ru ? "dark" : "light" });
+    await page.goto("/");
+    await page.getByRole("button", { name: ru ? "Открыть настройки" : "Open settings", exact: true }).click();
+    const form = page.locator(".hosted-invitation-form");
+    const card = form.locator("xpath=ancestor::section[1]");
+    const input = form.getByRole("textbox", { name: ru ? "Приглашение" : "Invitation", exact: true });
+    const submit = form.getByRole("button", { name: ru ? "Проверить сервер" : "Review server", exact: true });
+    const help = form.getByRole("button", { name: ru ? "Где взять приглашение" : "Where to find the invitation", exact: true });
+    const description = ru ? "Скопируйте приглашение из раздела «Подключения» на сервере." : "Copy the invitation from the server’s Connections page.";
+    const tip = page.getByRole("tooltip").filter({ hasText: description });
+    await expect(submit).toBeDisabled();
+    await expect(page.getByText(description, { exact: true })).toHaveCount(0);
+    await form.locator("label").click();
+    await expect(input).toBeFocused();
+    await input.blur();
+    await card.screenshot({ path: info.outputPath(`hosted-pairing-${locale}.png`) });
+
+    await help.hover();
+    await expect(tip).toHaveCSS("opacity", "1");
+    await page.keyboard.press("Escape");
+    await expect(tip).toHaveCount(0);
+    await help.click();
+    await expect(tip).toHaveAttribute("data-instant", "true");
+    await expect(help).toHaveAccessibleDescription(description);
+    await expect(tip).toHaveCSS("opacity", "1");
+    await page.screenshot({ path: info.outputPath(`hosted-pairing-hint-${locale}.png`) });
+    await input.click();
+    await expect(tip).toHaveCount(0);
+    await input.press("Shift+Tab");
+    await expect(help).toBeFocused();
+    await expect(tip).toBeVisible();
+    await help.press("Escape");
+    await expect(tip).toHaveCount(0);
+
+    for (const width of [1160, 480, 320]) {
+      await page.setViewportSize({ width, height: 760 });
+      if (width < 1160) await expect(page.locator(".relay-shell")).toHaveClass(/sidebar-collapsed/);
+      const field = (await input.boundingBox())!;
+      const button = (await submit.boundingBox())!;
+      const row = (await form.boundingBox())!;
+      expect(Math.abs(button.x + button.width - row.x - row.width)).toBeLessThanOrEqual(1);
+      if (width === 320) {
+        expect(button.y).toBeGreaterThanOrEqual(field.y + field.height);
+      } else {
+        expect(button.x).toBeGreaterThanOrEqual(field.x + field.width);
+        expect(Math.abs(button.y + button.height / 2 - field.y - field.height / 2)).toBeLessThanOrEqual(1);
+      }
+      expect(await form.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+      if (width === 480) await card.screenshot({ path: info.outputPath(`hosted-pairing-${locale}-narrow.png`) });
+    }
   });
 }
 

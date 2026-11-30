@@ -1,5 +1,5 @@
 import type { CandidateRuntimeSnapshot, PoolRotationView, RuntimeActivitySnapshot, RuntimeSnapshot } from "./api/types";
-import { modelIdKey } from "./modelGroups";
+import { modelIdKey } from "../../../../../shared/frontend/modelCatalog";
 
 export function preferNewerPoolRotation(
   current: PoolRotationView | undefined,
@@ -50,6 +50,7 @@ function sameRuntimeCandidate(left: CandidateRuntimeSnapshot | undefined, right:
     && left.kind === right.kind
     && left.available === right.available
     && left.quotaWait === right.quotaWait
+    && left.linkedQuotaWait === right.linkedQuotaWait
     && left.capacityWait === right.capacityWait
     && left.nextForNewRequest === right.nextForNewRequest
     && left.selectionRank === right.selectionRank
@@ -127,9 +128,8 @@ export function activeRequestCount(candidate: CandidateRuntimeSnapshot | undefin
 
 /** Returns only currently active per-model cooldowns in their display order. */
 export function upcomingModelRetries(candidate: CandidateRuntimeSnapshot | undefined, nowMs: number) {
-  return [...(candidate?.modelRetries ?? [])]
-    .filter((retry) => retry.retryAtMs > nowMs)
-    .sort((left, right) => left.retryAtMs - right.retryAtMs);
+  return candidate?.modelRetries?.filter((retry) => retry.retryAtMs > nowMs)
+    .sort((left, right) => left.retryAtMs - right.retryAtMs) ?? [];
 }
 
 export function compareRuntimeActivity(

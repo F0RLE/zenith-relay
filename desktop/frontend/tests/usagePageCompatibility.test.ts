@@ -15,6 +15,23 @@ const history = () => page({
   poolMembers: ["historical-member"].map((key) => ({ key, totals: emptyUsageTotals() })),
 });
 
+describe("local usage report projection", () => {
+  test("does not accept missing native report fields as zero or empty", async () => {
+    for (const field of ["totals", "models", "poolMembers", "events"] as const) {
+      const read = createUsagePageReader(async () => ({ ...page(), [field]: undefined }));
+      await expect(read({ includeReport: true })).rejects.toThrow("Incomplete local usage report");
+    }
+  });
+
+  test("bounded sends can still be listed but cannot stand in for aggregates", async () => {
+    const sends = page({ hasMore: false });
+    const read = createUsagePageReader(async () => sends);
+    expect(await read({ includeReport: true, includeEvents: true })).toBe(sends);
+    await expect(read({ includeReport: true, includeModels: true })).rejects.toThrow("Incomplete local usage report");
+    await expect(read({ includeReport: true, includePoolMembers: true })).rejects.toThrow("Incomplete local usage report");
+  });
+});
+
 describe("usage filter compatibility", () => {
   test("does not mislabel an old host's unfiltered totals as memory usage", async () => {
     const load = createUsagePageReader(async () => page());

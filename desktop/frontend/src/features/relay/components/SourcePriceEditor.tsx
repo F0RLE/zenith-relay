@@ -2,12 +2,13 @@ import { ChevronDown, RotateCcw } from "lucide-react";
 import { useState, type CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
 import type { SourceSummary } from "../api/types";
-import { groupModels, memberModelCatalog, modelIdKey, orderModelIdsBySnapshot } from "../modelGroups";
+import { groupModels, modelIdKey } from "../../../../../../shared/frontend/modelCatalog";
+import { memberModelCatalog, orderModelIdsBySnapshot } from "../modelCatalogSnapshot";
 import {
   formatModelPricePlaceholder,
   parseEditableModelPrice,
 } from "../modelPricing";
-import { sourceModelsWithCacheWritePricing } from "../sourceProtocolBindings";
+import { sourceModelsWithCacheWritePricing } from "../../../../../../shared/frontend/sourceProtocolBindings";
 import { useRelayState } from "../state/RelayStateProvider";
 import { IconButton, OptionMenu, ToggleSwitch } from "./Ui";
 import {

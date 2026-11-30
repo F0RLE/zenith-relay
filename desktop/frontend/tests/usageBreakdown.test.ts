@@ -40,15 +40,18 @@ describe("usageBreakdown", () => {
     });
   });
 
-  test("falls back to canonical total only when it was not reported", () => {
-    expect(usageBreakdown({
+  test("falls back to the sum only when no total was reported", () => {
+    const tokens = {
       inputTokens: 12,
       cachedInputTokens: null,
       cacheWriteInputTokens: null,
       outputTokens: 8,
       reasoningTokens: 20,
       totalTokens: null,
-    })).toMatchObject({ total: 20, reasoning: 8, visibleOutput: 0 });
+    };
+    expect(usageBreakdown(tokens)).toMatchObject({ total: 20, reasoning: 8, visibleOutput: 0 });
+    expect(usageBreakdown({ ...tokens, totalTokens: 25 }).total).toBe(25);
+    expect(usageBreakdown({ ...tokens, outputTokens: null }).total).toBeNull();
   });
 
   test("cache components alone do not establish an input total or regular input", () => {

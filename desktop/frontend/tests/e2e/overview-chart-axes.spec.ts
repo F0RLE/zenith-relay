@@ -1,5 +1,34 @@
 import { expect, test } from "../bun-playwright";
 import { installTauriMock } from "./tauri-mock";
+import { overviewPalette } from "../../../../shared/frontend/test-fixtures/overviewPalette";
+
+for (const theme of ["light", "dark"] as const) {
+  test(`${theme} overview uses the shared palette for plots and legend`, async ({ page }) => {
+    await installTauriMock(page, { mode: "local", theme, populated: true });
+    await page.goto("/");
+    await expect(page.locator(".overview-analytics")).toHaveAttribute("aria-busy", "false");
+
+    const tokens = page.locator(".overview-token-trend");
+    for (const tone of ["input", "output", "cache-write", "cache-read", "cache-rate"] as const) {
+      const color = overviewPalette[tone][theme];
+      await expect(tokens.locator(`.overview-token-trend-legend .is-${tone} i`)).toHaveCSS("border-top-color", color);
+      await expect(tokens.locator(`.overview-token-trend-line.is-${tone}`).first()).toHaveCSS("stroke", color);
+      await expect(tokens.locator(`.overview-token-trend-dot.is-${tone}`).first()).toHaveCSS("border-top-color", color);
+    }
+    await expect(tokens.locator(".overview-token-trend-legend .is-cache-rate i")).toHaveCSS("border-top-style", "dashed");
+
+    for (const tone of ["speed", "e2e-speed"] as const) {
+      const chart = page.locator(`.overview-chart.${tone}`);
+      await expect(chart.locator(".overview-chart-line").first()).toHaveCSS("stroke", overviewPalette[tone][theme]);
+      await expect(chart.locator(".overview-chart-dot").first()).toHaveCSS("border-top-color", overviewPalette[tone][theme]);
+    }
+    for (const tone of ["cost", "requests"] as const) {
+      const bar = page.locator(`.overview-chart.${tone} .overview-chart-bar`).first();
+      await bar.focus();
+      await expect(bar).toHaveCSS("background-color", overviewPalette[tone][theme]);
+    }
+  });
+}
 
 for (const locale of ["en", "ru"] as const) {
   for (const theme of ["light", "dark"] as const) {

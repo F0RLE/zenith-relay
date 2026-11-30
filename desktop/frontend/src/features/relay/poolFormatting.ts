@@ -1,18 +1,31 @@
-import { formatMicroUsd } from "./currencyFormatting";
+import type { TFunction } from "i18next";
+import { formatMicroUsd } from "../../../../../shared/frontend/currencyFormatting";
+import { formatDetailedRemainingTime } from "../../../../../shared/frontend/quotaFormatting";
+import type { CandidateRuntimeSnapshot } from "./api/types";
+
+export function candidateRetryHint(
+  candidate: CandidateRuntimeSnapshot | undefined,
+  modelRetries: Readonly<NonNullable<CandidateRuntimeSnapshot["modelRetries"]>>,
+  nowMs: number,
+  t: TFunction,
+) {
+  if (candidate?.halfOpen) return t("pool.recoveryProbe");
+  const first = modelRetries[0];
+  if (first) return t("pool.modelRetryAt", {
+    models: modelRetries.map(({ model }) => model).join(", "),
+    time: formatDetailedRemainingTime(first.retryAtMs, nowMs, t),
+  });
+  const retryAtMs = candidate?.nextRetryAtMs;
+  return retryAtMs != null && retryAtMs > nowMs
+    ? t("pool.retryAt", { time: formatDetailedRemainingTime(retryAtMs, nowMs, t) })
+    : undefined;
+}
 
 export function formatApiEquivalent(microUsd: number, locale: string) {
   return `≈${formatMicroUsd(microUsd, locale, {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
-}
-
-export function formatAccountValueMicroUsd(accountValueMicroUsd: number, locale: string, approximate = false) {
-  const formatted = formatMicroUsd(accountValueMicroUsd, locale, {
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 2,
-  });
-  return `${approximate ? "≈" : ""}${formatted}`;
 }
 
 export function formatReasoningEffort(effort: string) {

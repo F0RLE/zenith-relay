@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { setVisibleIdsSelected, toggleSelectedId } from "../src/features/relay/state/selectionModel";
+import { retainSelectedIds, setVisibleIdsSelected, toggleSelectedId } from "../src/features/relay/state/selectionModel";
 
 describe("identity selection", () => {
   test("toggles an identity without mutating the input or reordering others", () => {
@@ -22,5 +22,14 @@ describe("identity selection", () => {
     expect(setVisibleIdsSelected(["hidden", "a", "b"], ["a", "b"], false))
       .toEqual(["hidden"]);
     expect(setVisibleIdsSelected(["hidden"], [], false)).toEqual(["hidden"]);
+  });
+
+  test("pruning removes missing IDs without reordering or replacing unchanged selection", () => {
+    const selected = ["b", "a"];
+    const inventory = [{ id: "a" }, { id: "c" }, { id: "b" }];
+    expect(retainSelectedIds(selected, inventory)).toBe(selected);
+    expect(retainSelectedIds(selected, inventory.slice(0, 2))).toEqual(["a"]);
+    expect(retainSelectedIds(selected, [])).toEqual([]);
+    expect(selected).toEqual(["b", "a"]);
   });
 });

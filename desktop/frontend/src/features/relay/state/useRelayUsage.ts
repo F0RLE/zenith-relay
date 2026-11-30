@@ -41,16 +41,6 @@ export function useRelayUsage(commands: RelayUsageCommands) {
     if (options.force) cache.current = null;
     const key = JSON.stringify(query);
     const requestedRevision = resetRevision.current;
-    if (cache.current?.key !== key) {
-      void usagePreview.restoreKey(key).then(() => {
-        if (options.signal?.aborted || resetRevision.current !== requestedRevision || displayedQueryKey.current !== key || cache.current?.key === key) return;
-        const previous = usagePreview.peek(key);
-        if (previous) {
-          cache.current = { key, data: previous, updatedAt: 0, revision: undefined };
-          setReport({ key, data: previous });
-        }
-      });
-    }
     const queryChanged = displayedQueryKey.current !== key;
     if (queryChanged) {
       // Invalidate even when a cached report avoids starting another request.
@@ -69,8 +59,15 @@ export function useRelayUsage(commands: RelayUsageCommands) {
         request.current.invalidate();
         return cached.data;
       }
-    } else if (queryChanged) {
-      setReport(null);
+    } else {
+      if (queryChanged) setReport(null);
+      void usagePreview.restoreKey(key).then(() => {
+        if (options.signal?.aborted || resetRevision.current !== requestedRevision || displayedQueryKey.current !== key || cache.current?.key === key) return;
+        const preview = usagePreview.peek(key);
+        // A saved preview omits provider error details. It may fill an
+        // empty view, but must not replace the displayed report on refresh.
+        if (preview) setReport((current) => current?.key === key ? current : { key, data: preview });
+      });
     }
     const accept = (page: LocalUsagePage) => {
       if (options.signal?.aborted) return;

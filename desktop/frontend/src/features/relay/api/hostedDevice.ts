@@ -1,6 +1,6 @@
 import { invoke } from "./commands";
 import type {
-  HostedCopyReview, HostedCopyState, HostedDevicePage, HostedDeviceRead, HostedDeviceReview,
+  HostedCopyPreparation, HostedCopyReview, HostedCopyState, HostedDevicePage, HostedDeviceRead, HostedDeviceReview,
   HostedHours, HostedOverview, HostedPoolChange, HostedPoolReview, HostedReadScope, HostedUsage, HostedUsageFilter,
 } from "./types/hostedDevice";
 
@@ -22,11 +22,13 @@ export const listCopySources = (invitation: string) =>
   invoke<{ id: string; label: string }[]>("list_hosted_copy_sources", { invitation });
 export const getCopyReview = (invitation: string) =>
   invoke<HostedCopyReview | null>("get_hosted_copy", { invitation });
-export const prepareCopy = (invitation: string, sourceId: string) =>
-  invoke<HostedCopyReview>("prepare_hosted_copy", { invitation, sourceId });
+export const saveCopyReview = (invitation: string, operations: string[]) =>
+  invoke<void>("save_hosted_copy_review", { invitation, operations });
+export const prepareCopy = (invitation: string, sourceIds: string[]) =>
+  invoke<HostedCopyPreparation>("prepare_hosted_copy", { invitation, sourceIds });
 export const checkCopy = (invitation: string, operationId: string) =>
   invoke<HostedCopyState>("hosted_copy_status", { invitation, operationId });
 export const confirmCopy = (invitation: string, operationId: string) =>
   invoke<HostedCopyState>("confirm_hosted_copy", { invitation, operationId });
 export const clearCopy = (invitation: string, operationId: string) =>
-  invoke<void>("clear_hosted_copy", { invitation, operationId });
+  invoke<HostedCopyReview | null>("clear_hosted_copy", { invitation, operationId });

@@ -268,7 +268,8 @@ test("source picker explains unavailable ChatGPT and leaves OpenCode usable", as
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   await page.getByRole("tab", { name: "Sources", exact: true }).click();
   const sourceRow = page.locator(".source-card").filter({ hasText: "Example compatible API" });
-  await sourceRow.getByRole("button", { name: "Launch", exact: true }).click();
+  await sourceRow.locator(".account-row-menu summary").click();
+  await sourceRow.getByRole("menuitem", { name: "Launch", exact: true }).click();
   const picker = page.getByRole("dialog", { name: "Where do you want to launch this source?" });
   const chatgpt = picker.getByRole("button", { name: "ChatGPT", exact: true });
   await expect(chatgpt).toBeDisabled();

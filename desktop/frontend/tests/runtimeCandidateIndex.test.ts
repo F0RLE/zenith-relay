@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { CandidateRuntimeSnapshot, RuntimeActivitySnapshot } from "../src/features/relay/api/types";
-import { createRuntimeCandidateLookup, indexCandidatesByMember, runtimeCandidateForMember } from "../src/features/relay/runtimeCandidateIndex";
+import { activeRuntimeCandidateIds, createRuntimeCandidateLookup, indexCandidatesByMember, runtimeCandidateForMember } from "../src/features/relay/runtimeCandidateIndex";
 
 function candidate(candidateId: string, kind: CandidateRuntimeSnapshot["kind"], active = false): CandidateRuntimeSnapshot {
   return {
@@ -11,6 +11,26 @@ function candidate(candidateId: string, kind: CandidateRuntimeSnapshot["kind"], 
 }
 
 describe("runtime candidate index", () => {
+  test("account route locks share one activity scan and release on the next snapshot", () => {
+    const order = Array.from({ length: 600 }, (_, index) => candidate(`account-${index}`, "oauth_account"));
+    const exact = "account-599";
+    order.push({ ...candidate(exact, "oauth_account"), inFlight: 1 });
+    order.push({ ...candidate("reported", "oauth_account"), activeRequestCount: 1 });
+    let visits = 0;
+    const snapshot = new Proxy(order, {
+      get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key)) visits += 1;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    for (let index = 0; index < 600; index += 1) {
+      expect(activeRuntimeCandidateIds(snapshot).has(`account-${index}`)).toBe(index === 599);
+    }
+    expect(activeRuntimeCandidateIds(snapshot).has("reported")).toBe(true);
+    expect(visits).toBe(order.length);
+    expect(activeRuntimeCandidateIds(order.slice(0, 600)).size).toBe(0);
+  });
+
   test("preserves aggregation, protocol filters and exact kind across overlapping IDs", () => {
     const order = [
       candidate("shared", "oauth_account"), candidate("shared::messages", "api_source", true),

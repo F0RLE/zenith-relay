@@ -1,5 +1,5 @@
+import { modelIdKey, reorderById } from "../../../../../../../shared/frontend/modelCatalog";
 import type { DefaultServiceTier, ModelSummary } from "../../api/types";
-import { modelIdKey } from "../../modelGroups";
 import { normalizeReasoningEffort } from "../../poolFormatting";
 
 export type ModelRuleGroup = {
@@ -50,18 +50,6 @@ export function modelSignature(models: ModelSummary[]) {
     model.reasoningAllowedLevels?.join(","),
     model.reasoningConfigurable,
   ].join(":" )).join("\u0000");
-}
-
-/** Reorder two rows without mutating the catalog delivered by the runtime. */
-export function reorderById<T extends { id: string }>(rows: readonly T[], sourceId: string, targetId: string) {
-  if (sourceId === targetId) return null;
-  const sourceIndex = rows.findIndex((modelRow) => modelRow.id === sourceId);
-  const targetIndex = rows.findIndex((modelRow) => modelRow.id === targetId);
-  if (sourceIndex < 0 || targetIndex < 0) return null;
-  const reorderedRows = [...rows];
-  const [moved] = reorderedRows.splice(sourceIndex, 1);
-  reorderedRows.splice(targetIndex, 0, moved!);
-  return reorderedRows;
 }
 
 /** Flatten groups after moving a complete provider block to another block. */

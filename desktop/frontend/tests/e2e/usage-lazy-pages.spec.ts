@@ -17,7 +17,8 @@ test("only the selected page is retained and other pages reload on navigation", 
   await page.getByRole("button", { name: "Usage", exact: true }).click();
   await expect(page.locator(".usage-page")).toHaveAttribute("aria-busy", "false");
   await expect(page.locator(".usage-request-table tbody tr")).toHaveCount(50);
-  await expect(page.locator(".usage-overview")).toBeVisible();
+  const requests = page.locator(".usage-overview .usage-metric").filter({ hasText: "Client requests" }).locator("strong");
+  await expect(requests).toHaveText("120");
   await expect(page.getByRole("button", { name: "Period statistics", exact: true })).toHaveCount(0);
   const first = await page.locator(".usage-request-table tbody tr").first().textContent();
   const eventReads = async () => (await reads(page)).filter(({ input }) => input?.includeEvents !== false && !input?.requestId);
@@ -28,6 +29,7 @@ test("only the selected page is retained and other pages reload on navigation", 
   await page.locator(".usage-pagination").getByRole("button", { name: "Page 2", exact: true }).click();
   await expect(page.locator(".usage-pagination [aria-current=page]")).toHaveText("2");
   await expect(page.locator(".usage-request-table tbody tr")).toHaveCount(50);
+  await expect(requests).toHaveText("120");
   expect((await eventReads()).map(({ input }) => input?.page)).toEqual([1, 2]);
   await page.clock.fastForward(2_000);
   await page.locator(".usage-pagination").getByRole("button", { name: "Page 1", exact: true }).click();
@@ -41,6 +43,7 @@ test("only the selected page is retained and other pages reload on navigation", 
   expect((await eventReads()).map(({ input }) => input?.page)).toEqual([1, 2, 1, 2]);
   await page.locator(".usage-pagination").getByRole("button", { name: "Page 3", exact: true }).click();
   await expect(page.locator(".usage-request-table tbody tr")).toHaveCount(20);
+  await expect(requests).toHaveText("120");
   await expect(page.locator(".usage-page")).toHaveAttribute("aria-busy", "false");
   expect((await eventReads()).map(({ input }) => input?.page)).toEqual([1, 2, 1, 2, 3]);
   await page.screenshot({ path: "output/playwright/usage-selected-page.png" });
@@ -65,6 +68,8 @@ test("totals accompany the selected page while history filter choices wait for e
   expect(statistics[0]?.input?.includeFilterOptions).toBe(false);
   await page.getByRole("tab", { name: "Models", exact: true }).click();
   await expect(page.locator(".usage-page")).toHaveAttribute("aria-busy", "false");
+  await expect(page.locator(".usage-models-table tbody tr")).toHaveCount(120);
+  await expect(page.locator(".usage-request-table")).toHaveCount(0);
   const aggregate = (await reads(page)).at(-1)!;
   expect(aggregate).toMatchObject({ includeReport: true, input: { includeEvents: false, includeModels: true, includePoolMembers: false, includeFilterOptions: false } });
 });

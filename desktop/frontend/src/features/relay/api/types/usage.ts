@@ -76,7 +76,7 @@ export type CacheAffinityMember = {
 export type CacheAffinityDiagnostics = {
   selection: "preferred" | "warm_alternative" | "other";
   reason: "retained" | "no_binding" | "routing_policy" | "response_owner" | "owner_unavailable" | "recovery_probe" | "parallel_load" | "quota_headroom" | "provider_credits" | "health";
-  ownerBlockReason?: "already_tried" | "not_allowed" | "owner_mismatch" | "disabled" | "draining" | "route_unavailable" | "model_unavailable" | "operation_unavailable" | "auth_required" | "auth_blocked" | "quota_exhausted" | "rate_limited" | "circuit_open" | "recovery_busy" | "capacity_busy" | null;
+  ownerBlockReason?: "already_tried" | "not_allowed" | "owner_mismatch" | "disabled" | "draining" | "route_unavailable" | "model_unavailable" | "operation_unavailable" | "auth_required" | "auth_blocked" | "quota_exhausted" | "linked_quota_exhausted" | "rate_limited" | "circuit_open" | "recovery_busy" | "capacity_busy" | null;
   preferred: CacheAffinityMember | null;
   selected: CacheAffinityMember;
   bestQuotaRemainingBasisPoints: number | null;
@@ -120,7 +120,7 @@ export type RoutingDiagnostics = {
     responseFormat?: "json" | "sse" | "websocket_frames" | null;
     handshakeMs?: number | null;
     connectionReused?: boolean | null;
-    connectionResetReason?: "new_session" | "missing_context" | "session_unavailable" | "session_wait_timeout" | "session_capacity_exceeded" | "session_expired" | "credential_changed" | "authorization_changed" | "connection_expired" | "connection_closed" | "pending_frame" | "heartbeat_failed" | "response_interrupted" | "response_failed" | "unproven_output" | null;
+    connectionResetReason?: "new_session" | "missing_context" | "session_unavailable" | "session_wait_timeout" | "session_capacity_exceeded" | "session_expired" | "credential_changed" | "authorization_changed" | "connection_expired" | "connection_closed" | "web_search_activated" | "pending_frame" | "heartbeat_failed" | "response_interrupted" | "response_failed" | "unproven_output" | null;
     sessionWaitMs?: number | null;
     reauth?: boolean | null;
     responseHeadersMs?: number | null;
@@ -249,6 +249,8 @@ export type RoutingDiagnostics = {
 export type RequestContextSize = {
   bodyBytes: number;
   instructionBytes: number;
+  /** Consecutive system/developer items at either end of the prepared BPS input. */
+  instructionPlacement?: { leadingBytes: number; trailingBytes: number };
   conversationBytes: number;
   toolCatalogBytes: number;
   /** Disjoint categories sum to conversationBytes; absent in legacy observations. */
@@ -399,9 +401,9 @@ export type UsageTotals = {
   inputTokens: number;
   cachedInputTokens: number;
   cachedInputSamples: number;
-  /** Valid input/cache pairs from physical sends, independent of logical requests. */
-  cacheRateInputTokens: number;
-  cacheRateCachedInputTokens: number;
+  /** Valid pairs from physical sends; older previews can omit these counters. */
+  cacheRateInputTokens?: number;
+  cacheRateCachedInputTokens?: number;
   cacheWriteInputTokens?: number;
   cacheWriteInputSamples?: number;
   reasoningTokens: number;

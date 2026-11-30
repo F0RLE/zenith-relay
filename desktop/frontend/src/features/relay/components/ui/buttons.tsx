@@ -2,41 +2,41 @@ import type { ReactNode } from "react";
 import { Loader2 } from "lucide-react";
 import { mergeDescribedBy, useTooltip } from "./tooltip";
 
-export function Button({
+type ButtonProps = React.ButtonHTMLAttributes<HTMLButtonElement>;
+
+function TooltipButton({
   children,
-  icon,
-  variant = "secondary",
-  busy,
-  className,
-  title,
+  type = "button",
+  disabled = false,
+  tooltipText,
+  showTooltipOnClick = false,
+  onClick,
   onMouseEnter,
   onMouseLeave,
   onFocus,
   onBlur,
   onPointerDown,
   ...props
-}: React.ButtonHTMLAttributes<HTMLButtonElement> & {
-  icon?: ReactNode;
-  variant?: "primary" | "secondary" | "ghost" | "danger";
-  busy?: boolean;
+}: ButtonProps & {
+  tooltipText?: string | undefined;
+  showTooltipOnClick?: boolean;
 }) {
-  const tooltip = useTooltip<HTMLElement>(title ?? "");
-  const hasTooltip = Boolean(title);
-  const disabled = Boolean(busy || props.disabled);
+  const tooltip = useTooltip<HTMLElement>(tooltipText ?? "");
+  const hasTooltip = tooltipText !== undefined;
   const button = <button
     ref={hasTooltip && !disabled ? (node) => { tooltip.anchorRef.current = node; } : undefined}
-    type={props.type ?? "button"}
-    className={`relay-button ${variant}${className ? ` ${className}` : ""}`}
+    type={type}
     {...props}
     aria-describedby={mergeDescribedBy(props["aria-describedby"], tooltip.describedBy)}
     disabled={disabled}
+    onClick={showTooltipOnClick ? (event) => { tooltip.showNow(); onClick?.(event); } : onClick}
     onMouseEnter={disabled ? undefined : (event) => { if (hasTooltip) tooltip.show(); onMouseEnter?.(event); }}
     onMouseLeave={disabled ? undefined : (event) => { if (hasTooltip) tooltip.hideAfterHover(); onMouseLeave?.(event); }}
     onFocus={disabled ? undefined : (event) => { if (hasTooltip) tooltip.showAfterFocus(); onFocus?.(event); }}
     onBlur={disabled ? undefined : (event) => { if (hasTooltip) tooltip.hide(); onBlur?.(event); }}
     onPointerDown={disabled ? undefined : (event) => { if (hasTooltip) tooltip.pointerStart(); onPointerDown?.(event); }}
   >
-    {busy ? <Loader2 className="spin" aria-hidden /> : icon}<span>{children}</span>
+    {children}
   </button>;
   return <>
     {hasTooltip && disabled ? (
@@ -57,58 +57,53 @@ export function Button({
   </>;
 }
 
+export function Button({
+  children,
+  icon,
+  variant = "secondary",
+  busy,
+  className,
+  title,
+  ...props
+}: ButtonProps & {
+  icon?: ReactNode;
+  variant?: "primary" | "secondary" | "ghost" | "danger";
+  busy?: boolean;
+}) {
+  return <TooltipButton
+    {...props}
+    className={`relay-button ${variant}${className ? ` ${className}` : ""}`}
+    disabled={Boolean(busy || props.disabled)}
+    tooltipText={title || undefined}
+  >
+    {busy ? <Loader2 className="spin" aria-hidden /> : icon}<span>{children}</span>
+  </TooltipButton>;
+}
+
 export function IconButton({
   label,
   icon,
   busy = false,
   className = "",
   title,
-  onMouseEnter,
-  onMouseLeave,
-  onFocus,
-  onBlur,
-  onPointerDown,
+  showTooltipOnClick,
   ...props
-}: React.ButtonHTMLAttributes<HTMLButtonElement> & {
+}: ButtonProps & {
   label: string;
   icon: ReactNode;
   busy?: boolean;
+  showTooltipOnClick?: boolean;
 }) {
-  const tooltip = useTooltip<HTMLElement>(title ?? label);
-  const disabled = Boolean(busy || props.disabled);
-  const button = <button
-    ref={disabled ? undefined : (node) => { tooltip.anchorRef.current = node; }}
-    type={props.type ?? "button"}
-    className={`relay-icon-button ${className}`.trim()}
+  return <TooltipButton
     aria-label={label}
     {...props}
-    disabled={disabled}
+    className={`relay-icon-button ${className}`.trim()}
+    disabled={Boolean(busy || props.disabled)}
     aria-busy={busy || props["aria-busy"]}
-    aria-describedby={mergeDescribedBy(props["aria-describedby"], tooltip.describedBy)}
-    onMouseEnter={disabled ? undefined : (event) => { tooltip.show(); onMouseEnter?.(event); }}
-    onMouseLeave={disabled ? undefined : (event) => { tooltip.hideAfterHover(); onMouseLeave?.(event); }}
-    onFocus={disabled ? undefined : (event) => { tooltip.showAfterFocus(); onFocus?.(event); }}
-    onBlur={disabled ? undefined : (event) => { tooltip.hide(); onBlur?.(event); }}
-    onPointerDown={disabled ? undefined : (event) => { tooltip.pointerStart(); onPointerDown?.(event); }}
+    tooltipText={title ?? label}
+    showTooltipOnClick={showTooltipOnClick ?? false}
   >
     {busy ? <Loader2 className="spin" aria-hidden /> : icon}
-  </button>;
-  return <>
-    {disabled ? (
-      <span
-        ref={(node) => { tooltip.anchorRef.current = node; }}
-        className="relay-disabled-tooltip-anchor"
-        tabIndex={0}
-        aria-describedby={tooltip.describedBy}
-        onFocus={tooltip.showAfterFocus}
-        onBlur={tooltip.hide}
-        onMouseEnter={tooltip.show}
-        onMouseLeave={tooltip.hideAfterHover}
-      >
-        {button}
-      </span>
-    ) : button}
-    {tooltip.tooltip}
-  </>;
+  </TooltipButton>;
 }
 

@@ -51,6 +51,8 @@ async function expectControlsFit(panel: Locator) {
     const bounds = element.getBoundingClientRect();
     const selectors = ".account-command-context, .account-filter-stack, .account-command-actions, .connection-status-summary > div";
     return bounds.left >= 0 && bounds.right <= innerWidth
+      && Array.from(element.querySelectorAll<HTMLElement>(".account-filter-menu .relay-option-trigger > span"))
+        .every((label) => label.scrollWidth <= label.clientWidth + 1)
       && Array.from(element.querySelectorAll<HTMLElement>(selectors)).every((item) => {
         const rect = item.getBoundingClientRect();
         return rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1
@@ -65,6 +67,47 @@ async function expectControlsFit(panel: Locator) {
   }))).toBe(true);
 }
 
+test("API sources use a compact Hosted toolbar with a single add action", async ({ page }, testInfo) => {
+  await installTauriMock(page, { mode: "local", locale: "ru", theme: "dark", populated: true, accountCount: 3, sourceCount: 2 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Подключения", exact: true }).click();
+  const accounts = page.locator(".connections-account-controls");
+  const sources = page.locator(".sources-controls");
+  const measure = (panel: Locator) => panel.evaluate(element => {
+    const styles = (selector: string, properties: string[]) => {
+      const style = getComputedStyle(element.querySelector(selector)!);
+      return properties.map(property => style.getPropertyValue(property));
+    };
+    const fieldProperties = ["height", "font-size", "border-color", "border-radius", "background-color"];
+    return {
+      height: element.getBoundingClientRect().height,
+      cell: styles(".relay-status-summary > div", ["gap", "background-color"]),
+      count: styles(".relay-status-summary strong", ["font-size", "line-height"]),
+      label: styles(".relay-status-summary span", ["font-size", "line-height"]),
+      search: styles(".search-field input", fieldProperties),
+      filter: styles(".relay-option-trigger", fieldProperties),
+    };
+  });
+  await page.evaluate(() => document.fonts.ready);
+  const accountLayout = await measure(accounts);
+  await accounts.screenshot({ path: testInfo.outputPath("account-toolbar.png"), animations: "disabled" });
+  await page.getByRole("tab", { name: "Источники API", exact: true }).click();
+  const sourceLayout = await measure(sources);
+  expect(sourceLayout).toMatchObject({ cell: accountLayout.cell, count: accountLayout.count, label: accountLayout.label });
+  expect(sourceLayout.search).toEqual(sourceLayout.filter);
+  expect(sourceLayout.height).toBeLessThanOrEqual(accountLayout.height + 8);
+  const add = sources.getByRole("button", { name: "Добавить источник", exact: true });
+  await expect(page.getByRole("button", { name: "Добавить источник", exact: true })).toHaveCount(1);
+  await expect(add).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("source-connections.png"), animations: "disabled" });
+  await add.press("Enter");
+  const dialog = page.getByRole("dialog", { name: "Добавить источник", exact: true });
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(add).toBeFocused();
+});
+
 for (const theme of ["light", "dark"] as const) {
   for (const width of [1160, 840, 390, 360]) {
     test(`connection controls fit filters and selection in ${theme} at ${width}px`, async ({ page }, testInfo) => {
@@ -73,10 +116,18 @@ for (const theme of ["light", "dark"] as const) {
       await page.goto("/");
       await page.getByRole("button", { name: "Подключения", exact: true }).click();
       const panel = page.locator(".connections-account-controls");
-      await expect(panel.locator('[data-summary="provider-credits"] strong')).toHaveText("376,5");
+      const summary = panel.locator(".connection-status-summary");
+      await expect(summary.locator('[data-summary="provider-credits"] strong')).toHaveText("376,5");
+      const countColors = await summary.locator("strong").evaluateAll(counts => counts.map(count => getComputedStyle(count).color));
+      expect(new Set(countColors).size).toBe(1);
+      await expect(summary.locator('[data-tone="ready"] > svg')).not.toHaveCSS("color", countColors[0]!);
+      expect(await panel.locator(".account-filter-menu .relay-option-trigger").evaluateAll(filters => filters.map(filter => {
+        const { borderTopWidth, borderTopColor } = getComputedStyle(filter);
+        return borderTopWidth === "1px" && borderTopColor !== "rgba(0, 0, 0, 0)";
+      }))).toEqual([true, true, true]);
       await expectControlsFit(panel);
       if (width === 1160) expect((await panel.boundingBox())!.height).toBeLessThanOrEqual(120);
-      const summaryBox = (await panel.locator(".connection-status-summary").boundingBox())!;
+      const summaryBox = (await summary.boundingBox())!;
       const toolbarBox = (await panel.locator(".account-command-bar").boundingBox())!;
       expect(summaryBox.y + summaryBox.height).toBeLessThan(toolbarBox.y);
       if (width <= 390) {

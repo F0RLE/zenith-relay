@@ -108,14 +108,22 @@ export function RelayStateProvider({ children }: { children: ReactNode }) {
       { backgroundRefresh: true, ...(launchAfter ? { afterWork: relayCommands.launchManagedCodex } : {}) });
   }, [confirm, perform, profileSwitchBackupPrompt, t]);
 
-  const setCodexBackgroundTasksEnabled = useCallback((enabled: boolean) => perform(
-    "codex-background-tasks",
-    mode === "local"
-      ? () => relayCommands.setCodexBackgroundTasks(enabled)
-      : () => Promise.reject(new Error(t("errors.chatgpt_background_tasks_unavailable"))),
+  const saveLocalSetting = useCallback((
+    operationId: string,
+    unavailableKey: string,
+    save: () => Promise<unknown>,
+  ) => perform(
+    operationId,
+    mode === "local" ? save : () => Promise.reject(new Error(t(unavailableKey))),
     "feedback.saved",
     { backgroundRefresh: true, uiLock: false },
   ), [mode, perform, t]);
+
+  const setCodexBackgroundTasksEnabled = useCallback((enabled: boolean) => saveLocalSetting(
+    "codex-background-tasks",
+    "errors.chatgpt_background_tasks_unavailable",
+    () => relayCommands.setCodexBackgroundTasks(enabled),
+  ), [saveLocalSetting]);
 
   const restartManagedCodexIfRunning = useCallback(async () => {
     const wasRunning = await relayCommands.stopManagedCodex();
@@ -136,23 +144,17 @@ export function RelayStateProvider({ children }: { children: ReactNode }) {
     return true;
   }, [mode, perform, restartManagedCodexIfRunning, t]);
 
-  const setRouteRecoveryEnabled = useCallback((enabled: boolean) => perform(
+  const setRouteRecoveryEnabled = useCallback((enabled: boolean) => saveLocalSetting(
     "route-recovery",
-    mode === "local"
-      ? () => relayCommands.setChatgptRetryUntilAvailable(enabled)
-      : () => Promise.reject(new Error(t("errors.chatgpt_retry_until_available_unavailable"))),
-    "feedback.saved",
-    { backgroundRefresh: true, uiLock: false },
-  ), [mode, perform, t]);
+    "errors.chatgpt_retry_until_available_unavailable",
+    () => relayCommands.setChatgptRetryUntilAvailable(enabled),
+  ), [saveLocalSetting]);
 
-  const setBlockDegradedRoutesEnabled = useCallback((enabled: boolean) => perform(
+  const setBlockDegradedRoutesEnabled = useCallback((enabled: boolean) => saveLocalSetting(
     "block-degraded-routes",
-    mode === "local"
-      ? () => relayCommands.setBlockDegradedRoutes(enabled)
-      : () => Promise.reject(new Error(t("errors.block_degraded_routes_unavailable"))),
-    "feedback.saved",
-    { backgroundRefresh: true, uiLock: false },
-  ), [mode, perform, t]);
+    "errors.block_degraded_routes_unavailable",
+    () => relayCommands.setBlockDegradedRoutes(enabled),
+  ), [saveLocalSetting]);
 
   useEffect(() => {
     const systemTheme = window.matchMedia("(prefers-color-scheme: dark)");

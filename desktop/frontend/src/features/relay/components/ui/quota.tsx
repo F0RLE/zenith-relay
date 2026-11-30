@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import type { QuotaSnapshot, QuotaWindow } from "../../api/types";
-import { formatDetailedRemainingTime, formatSupplementalQuotaLabel, isFastSupplementalQuota, quotaWindowLabel } from "../../quotaFormatting";
+import { formatDetailedRemainingTime, formatSupplementalQuotaLabel, isFastSupplementalQuota, quotaWindowLabel } from "../../../../../../../shared/frontend/quotaFormatting";
 
 export function QuotaMeter({ window, kind, label, nowMs, concise = false }: { window: QuotaWindow | null; kind?: "primary" | "secondary"; label?: string; nowMs?: number; concise?: boolean }) {
   const { i18n, t } = useTranslation();

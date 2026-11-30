@@ -11,7 +11,6 @@ import type {
   UsageTotals,
 } from "../../api/types";
 import type { TokenSpeedSample } from "../../usageSpeed";
-import { totalsFromUsageSamples, type UsageTotalsSample } from "../../usageTotals";
 import { modelIdForDisplay } from "./usageModelIdentity";
 
 export type CodexRequestOrigin =
@@ -144,60 +143,23 @@ export function usageRowsFromLocal(events: readonly LocalUsage[], labels: LocalU
   });
 }
 
-/** Reports show the latest result of each Relay request, never its intermediate failures. */
-export function logicalRequestRows(rows: readonly UsageRow[]): UsageRow[] {
-  const requests = new Map<string, UsageRow>();
-  for (const row of rows) {
-    const key = row.requestId ? `request:${row.requestId}` : `record:${row.id}`;
-    const previous = requests.get(key);
-    if (!previous || row.attempt > previous.attempt
-      || (row.attempt === previous.attempt && Date.parse(row.time) > Date.parse(previous.time))) {
-      requests.set(key, row);
-    }
-  }
-  return [...requests.values()].sort((left, right) => Date.parse(right.time) - Date.parse(left.time));
+function usageRecordKey(id: UsageRow["id"]): string {
+  return `record:${typeof id}:${id}`;
 }
 
-export function totalsFromRows(rows: UsageRow[]): UsageTotals {
-  const uniqueSends = physicalRequestRows(rows);
-  const sends = totalsFromUsageSamples(uniqueSends.map(usageTotalsSampleFromRow));
-  const requests = totalsFromUsageSamples(logicalRequestRows(uniqueSends).map(usageTotalsSampleFromRow));
-  return { ...requests,
-    inputTokens: sends.inputTokens, cachedInputTokens: sends.cachedInputTokens,
-    cachedInputSamples: sends.cachedInputSamples, cacheWriteInputTokens: sends.cacheWriteInputTokens ?? 0,
-    cacheRateInputTokens: sends.cacheRateInputTokens,
-    cacheRateCachedInputTokens: sends.cacheRateCachedInputTokens,
-    cacheWriteInputSamples: sends.cacheWriteInputSamples ?? 0, reasoningTokens: sends.reasoningTokens,
-    outputTokens: sends.outputTokens, totalTokens: sends.totalTokens, apiEquivalent: sends.apiEquivalent,
-  };
+export function physicalRequestKey(row: UsageRow): string {
+  return row.requestId ? `request:${row.requestId}:${row.attempt}` : usageRecordKey(row.id);
 }
 
 /** Each upstream send is visible once; repeated observations replace that send. */
 export function physicalRequestRows(rows: readonly UsageRow[]): UsageRow[] {
   const sends = new Map<string, UsageRow>();
   for (const row of rows) {
-    const key = row.requestId ? `${row.requestId}:${row.attempt}` : `record:${row.id}`;
+    const key = physicalRequestKey(row);
     const previous = sends.get(key);
     if (!previous || Date.parse(row.time) >= Date.parse(previous.time)) sends.set(key, row);
   }
   return [...sends.values()].sort((a, b) => Date.parse(b.time) - Date.parse(a.time) || b.attempt - a.attempt);
-}
-
-function usageTotalsSampleFromRow(row: UsageRow): UsageTotalsSample {
-  return {
-    success: row.success,
-    latencyMs: row.duration,
-    ttftMs: row.ttft,
-    generationMs: row.generationMs,
-    inputTokens: row.inputTokens,
-    cachedInputTokens: row.cachedInputTokens,
-    cacheWriteInputTokens: row.cacheWriteInputTokens,
-    reasoningTokens: row.reasoningTokens,
-    outputTokens: row.outputTokens,
-    totalTokens: row.tokens,
-    apiEquivalent: row.apiEquivalent,
-    imageUsage: row.imageUsage,
-  };
 }
 
 export function usageSpeedSample(row: UsageRow): TokenSpeedSample {

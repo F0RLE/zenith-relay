@@ -647,6 +647,35 @@ for (const client of ["Codex", "ChatGPT (SIWC)", "Excel / Basis Points"]) {
   });
 }
 
+test("finishing sign-in saves notes from before the method change", async ({ page }) => {
+  await installNotesMock(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Подключения", exact: true }).click();
+  await page.evaluate(() => {
+    const host = window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (command: string, args?: unknown, options?: unknown) => Promise<unknown> };
+    };
+    const invoke = host.__TAURI_INTERNALS__.invoke.bind(host.__TAURI_INTERNALS__);
+    let attempt = 0;
+    host.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+      const result = await invoke(command, args, options);
+      return command === "start_codex_oauth" ? { ...result as object, loginId: `oauth_synthetic_${++attempt}` } : result;
+    };
+  });
+  await page.getByRole("button", { name: "Войти", exact: true }).first().click();
+  const dialog = page.getByRole("dialog", { name: "Войти", exact: true });
+  await dialog.getByRole("button", { name: "Заметки", exact: true }).click();
+  const password = dialog.getByLabel("Пароль", { exact: true });
+  await password.fill("synthetic-before-switch");
+  await dialog.getByText("ChatGPT (SIWC)", { exact: true }).click();
+  await dialog.getByRole("button", { name: "Открыть форму", exact: true }).click();
+  await expect(password).toHaveValue("synthetic-before-switch");
+  await emitTauriEvent(page, "relay-oauth-status", { loginId: "oauth_synthetic_2", status: "callback_received" });
+  await expect(dialog).toHaveCount(0);
+  const saved = await openNotes(page);
+  await expect(saved.getByLabel("Пароль", { exact: true })).toHaveValue("synthetic-before-switch");
+});
+
 test("cancelling pre-login notes does not change an account or leak into the next sign-in", async ({ page }) => {
   await installNotesMock(page, { values: { password: "synthetic-stored-password" } });
   await page.goto("/");

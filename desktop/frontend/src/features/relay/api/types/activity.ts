@@ -4,6 +4,7 @@ export type CandidateRuntimeSnapshot = {
   available: boolean;
   /** Runtime quota/rate wait, distinct from unavailable credentials or routes. */
   quotaWait?: boolean;
+  linkedQuotaWait?: boolean;
   capacityWait?: boolean;
   nextForNewRequest?: boolean;
   /** Common scheduler fallback preference; absent when model routes disagree. */

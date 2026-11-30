@@ -9,10 +9,5 @@ export function OpenCodeApplicationSettings() {
     <div className="gateway-settings-panel">
       <ApplicationProtocolControl application="opencode" />
     </div>
-    <div className="gateway-opencode-panel">
-      <div className="gateway-opencode-development" role="status">
-        <strong>{t("gateway.openCodeInDevelopment")}</strong>
-      </div>
-    </div>
   </section>;
 }

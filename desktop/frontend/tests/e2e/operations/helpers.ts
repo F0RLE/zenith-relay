@@ -11,14 +11,21 @@ export async function settleConfirmation(page: Page, accept = true) {
   await dialog.getByRole("button", { name: accept ? "Confirm" : "Cancel" }).click();
 }
 
-export async function openGatewayApi(page: Page) {
+async function openGatewayTab(page: Page, name: string | RegExp) {
   await page.getByRole("button", { name: "Access", exact: true }).click();
-  await page.getByRole("tab", { name: /^(Local|Server) API$/ }).click();
+  await page.getByRole("tab", { name, exact: true }).click();
+}
+
+export function openGatewayApi(page: Page) {
+  return openGatewayTab(page, /^(Local|Server) API$/);
+}
+
+export function openGatewayAccounts(page: Page) {
+  return openGatewayTab(page, "Accounts");
 }
 
 export async function openGatewayApplication(page: Page) {
-  await page.getByRole("button", { name: "Access", exact: true }).click();
-  await page.getByRole("tab", { name: "Applications", exact: true }).click();
+  await openGatewayTab(page, "Applications");
   await page.getByRole("tab", { name: "ChatGPT", exact: true }).click();
 }
 

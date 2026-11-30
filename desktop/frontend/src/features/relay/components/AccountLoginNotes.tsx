@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { relayCommands } from "../api/commands";
-import { editedLoginNotes, getAccountLoginDraft, rememberAccountLoginDraft, type AccountLoginDraft, type LoginNoteEdits } from "../accountLoginDraft";
+import { editedLoginNotes, type AccountLoginDraft, type AccountLoginDraftRef, type LoginNoteEdits } from "../accountLoginDraft";
 import { secondsUntil, useRelativeTimeClock } from "../hooks/useRelativeTimeClock";
 import { useTransientFlag } from "../hooks/useTransientFlag";
 import { useTotpPreview } from "../hooks/useTotpPreview";
@@ -11,7 +11,7 @@ import { CopyButton, IconButton, SecretField, copyText } from "./Ui";
 
 type AccountLoginNotesProps = {
   accountId?: string;
-  loginId?: string;
+  draftRef?: AccountLoginDraftRef | undefined;
 };
 
 type PendingSave = {
@@ -19,12 +19,12 @@ type PendingSave = {
   loginValues: AccountLoginDraft;
 };
 
-export function AccountLoginNotes({ accountId, loginId }: AccountLoginNotesProps) {
+export function AccountLoginNotes({ accountId, draftRef }: AccountLoginNotesProps) {
   const { t } = useTranslation();
   const { refresh, perform } = useRelayState();
   const emailId = useId();
   const notesRef = useRef<HTMLElement>(null);
-  const initialDraft = useRef(loginId && !accountId ? getAccountLoginDraft(loginId) : undefined);
+  const initialDraft = useRef(accountId ? undefined : draftRef?.current);
   const [email, setEmail] = useState(initialDraft.current?.email ?? "");
   const [phone, setPhone] = useState(initialDraft.current?.phone ?? "");
   const [password, setPassword] = useState(initialDraft.current?.password ?? "");
@@ -55,7 +55,7 @@ export function AccountLoginNotes({ accountId, loginId }: AccountLoginNotesProps
   const updateDraftField = (field: keyof AccountLoginDraft, fieldValue: string, setFieldValue: (value: string) => void) => {
     dirtyFields.current[field] = true;
     latestValues.current = { ...latestValues.current, [field]: fieldValue };
-    if (loginId && !accountId) rememberAccountLoginDraft(loginId, latestValues.current);
+    if (draftRef && !accountId) draftRef.current = latestValues.current;
     setFieldValue(fieldValue);
   };
 
@@ -228,7 +228,7 @@ export function AccountLoginNotes({ accountId, loginId }: AccountLoginNotesProps
           </div>
         </div>
         <SecretField
-          key={`${accountId ?? loginId}:password`}
+          key={`${accountId}:password`}
           label={t("accounts.loginPassword")}
           value={password}
           disabled={!ready}
@@ -240,7 +240,7 @@ export function AccountLoginNotes({ accountId, loginId }: AccountLoginNotesProps
           <input type="tel" value={phone} disabled={!ready} autoComplete="off" spellCheck={false} onChange={(event) => updateDraftField("phone", event.target.value, setPhone)} onBlur={() => void save()} />
         </label>
         <SecretField
-          key={`${accountId ?? loginId}:totp`}
+          key={`${accountId}:totp`}
           label={t("accounts.loginTotpSecret")}
           value={totpSecret}
           disabled={!ready}

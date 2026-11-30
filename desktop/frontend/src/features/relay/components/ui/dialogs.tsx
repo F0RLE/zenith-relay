@@ -21,8 +21,10 @@ export function Dialog({
   wide = false,
   className = "",
   backdropClassName = "",
+  closeOnBackdrop = true,
   restoreFocus = "immediate",
   layer = "default",
+  nativeEditMenu = false,
 }: {
   title: string;
   titleIcon?: ReactNode;
@@ -34,8 +36,10 @@ export function Dialog({
   wide?: boolean;
   className?: string;
   backdropClassName?: string;
+  closeOnBackdrop?: boolean;
   restoreFocus?: "immediate" | "after-paint";
   layer?: "default" | "top";
+  nativeEditMenu?: boolean;
 }) {
   const { t } = useTranslation();
   const dialogRef = useRef<HTMLElement>(null);
@@ -144,16 +148,16 @@ export function Dialog({
       className={`relay-modal-backdrop${layer === "top" ? " relay-modal-backdrop-top" : ""}${backdropClassName ? ` ${backdropClassName}` : ""}`}
       role="presentation"
       onPointerDown={(event) => {
-        if (event.target !== event.currentTarget) return;
-        // Do not let the default mouse focus overwrite the restored opener
-        // after this backdrop disappears during pointerdown.
+        if (event.target !== event.currentTarget || (nativeEditMenu && event.button !== 0)) return;
+        // Preserve focus in the dialog or on its restored opener.
         event.preventDefault();
-        onClose();
+        if (closeOnBackdrop) onClose();
       }}
     >
       <section
         ref={dialogRef}
         data-relay-dialog
+        data-relay-native-edit-menu={nativeEditMenu ? "" : undefined}
         className={`relay-dialog ${wide ? "wide" : ""}${className ? ` ${className}` : ""}`}
         role="dialog"
         aria-modal="true"

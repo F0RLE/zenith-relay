@@ -150,7 +150,8 @@ for (const state of [
     await expect(page.getByRole("tooltip")).toContainText(state.label);
     await expect(page.getByRole("tooltip")).not.toContainText("In rotation");
     if ("sourceEnabled" in state.options || "sourceSecretAvailable" in state.options) {
-      await expect(card.getByRole("button", { name: "Launch", exact: true })).toBeDisabled();
+      await card.locator(".account-row-menu summary").click();
+      await expect(card.getByRole("menuitem", { name: "Launch", exact: true })).toBeDisabled();
     }
     expect((await commands(page)).some((call) => call.command.startsWith("launch_"))).toBe(false);
   });
@@ -344,19 +345,20 @@ for (const mode of ["local"] as const) {
     await page.getByRole("tab", { name: "Sources", exact: true }).click();
     const cards = page.locator(".source-card");
     await expect(cards).toHaveCount(3);
-    const search = page.getByRole("textbox", { name: "Search", exact: true });
+    const toolbar = page.locator(".sources-controls");
+    const search = toolbar.getByRole("searchbox", { name: "Search", exact: true });
     await search.fill("Backup API");
     await expect(cards).toHaveCount(2);
     await cards.nth(0).getByRole("button", { name: "Select Backup API 1" }).click();
     await cards.nth(1).getByRole("button", { name: "Select Backup API 2" }).click();
-    await expect(page.locator(".sources-selection-toolbar")).toContainText("Selected: 2");
+    await expect(toolbar.getByRole("status")).toHaveText("Selected: 2");
     await expect(search).toHaveCount(0);
-    await page.locator(".sources-selection-toolbar").getByRole("button", { name: "Remove from pool", exact: true }).click();
+    await toolbar.getByRole("button", { name: "Remove from pool", exact: true }).click();
     await expect(cards).toHaveCount(2);
     await expect(cards.nth(0)).toHaveAttribute("data-in-pool", "false");
     await expect(cards.nth(1)).toHaveAttribute("data-in-pool", "false");
-    await page.getByRole("button", { name: "Clear selection", exact: true }).click();
-    await expect(page.locator(".sources-selection-toolbar")).toHaveCount(0);
+    await toolbar.getByRole("button", { name: "Clear selection", exact: true }).click();
+    await expect(toolbar.getByRole("status")).toHaveCount(0);
     await expect(search).toHaveValue("Backup API");
     await search.fill("");
     await expect(cards).toHaveCount(3);

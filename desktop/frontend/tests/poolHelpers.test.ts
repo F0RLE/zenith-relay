@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { AccountSummary, CandidateRuntimeSnapshot, RuntimeSnapshot, SourceSummary } from "../src/features/relay/api/types";
-import { toggle } from "../src/features/relay/poolHelpers";
+import { toggle } from "../../../shared/frontend/collectionHelpers";
 import { orderedPoolMembers } from "../src/features/relay/pages/pool/poolMembersModel";
 import {
   currentPoolModelSummaries,
@@ -304,15 +304,22 @@ describe("pool helpers", () => {
     });
   });
 
-  test("keeps a binding-only pooled source model in the saved order inventory", () => {
+  test("keeps binding-only models in pool order and counts each member once", () => {
     const snapshot = runtime({
-      sources: [source({
-        models: [],
-        protocolBindings: [{ wireApi: "responses", adapter: "native", modelIds: ["binding-only"] }],
-      })],
+      sources: [
+        source({ id: "pooled", protocolBindings: [
+          { wireApi: "responses", adapter: "native", modelIds: ["Binding-only", " binding-only "] },
+          { wireApi: "messages", adapter: "native", modelIds: ["BINDING-ONLY"] },
+        ] }),
+        source({ id: "outside", inPool: false, models: ["outside-only"] }),
+      ],
     });
 
-    expect(currentPoolModelSummaries(snapshot).map((model) => model.id)).toEqual(["binding-only"]);
+    expect(currentPoolModelSummaries(snapshot)).toMatchObject([{ id: "Binding-only", memberCount: 1 }]);
+    expect(modelSummaries(snapshot)).toMatchObject([
+      { id: "Binding-only", memberCount: 0 },
+      { id: "outside-only", memberCount: 1 },
+    ]);
   });
 
   test("keeps every pooled provider model and its catalog group when the gateway rows lag", () => {

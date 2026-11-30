@@ -5,29 +5,7 @@ export type AccountLoginDraft = {
   totpSecret: string;
 };
 
-const drafts = new Map<string, AccountLoginDraft>();
-
-export function getAccountLoginDraft(loginId: string) {
-  return drafts.get(loginId);
-}
-
-export function rememberAccountLoginDraft(loginId: string, draft: AccountLoginDraft) {
-  if (!draft.email && !draft.phone && !draft.password && !draft.totpSecret) {
-    drafts.delete(loginId);
-    return;
-  }
-  drafts.set(loginId, draft);
-}
-
-export function takeAccountLoginDraft(loginId: string) {
-  const draft = drafts.get(loginId);
-  drafts.delete(loginId);
-  return draft;
-}
-
-export function forgetAccountLoginDraft(loginId: string) {
-  drafts.delete(loginId);
-}
+export type AccountLoginDraftRef = { current: AccountLoginDraft | undefined };
 
 export function mergeAccountLoginDraft(existingDraft: AccountLoginDraft, draft: AccountLoginDraft): AccountLoginDraft {
   return {

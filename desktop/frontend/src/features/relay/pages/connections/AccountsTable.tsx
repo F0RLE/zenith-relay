@@ -20,7 +20,6 @@ import {
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { accountPlanOption } from "../../accountPlans";
 import type { AccountSummary, CandidateRuntimeSnapshot } from "../../api/types";
 import {
   refreshAllAccountQuotas,
@@ -36,26 +35,25 @@ import {
   OptionMenu,
   AccountPlanBadge,
 } from "../../components/Ui";
-import { formatNumber } from "../../numberFormatting";
+import { formatNumber } from "../../../../../../../shared/frontend/numberFormatting";
 import { providerCreditsSummary } from "../../providerCredits";
 import { routingOrderPositions } from "../../routingOrder";
 import { createRuntimeCandidateLookup } from "../../runtimeCandidateIndex";
 import { canAccountJoinPool, updatePoolMembership } from "../../poolMembership";
 import { useRelayState } from "../../state/RelayStateProvider";
-import { toggleSelectedId } from "../../state/selectionModel";
+import { retainSelectedIds, toggleSelectedId } from "../../state/selectionModel";
 import { NoResults } from "./connectionHelpers";
 import { AccountErrorDialog } from "./AccountErrorDialog";
 import { AccountCard } from "./AccountCard";
-import { accountMetadataObservation, visibleAccounts } from "../../accountRoutes";
+import { accountPlanCounts, accountPlanOptions, accountPlanRows, type AccountPlanRow } from "../../accountPlanModel";
+import { accountMetadataDeadlines, accountRouteNames, visibleAccounts } from "../../accountRoutes";
 import { useConnectionAccountRemoval } from "./accountRemoval";
 import {
   accountCounts,
-  accountPlanOptions,
   accountSelectionState,
   activeAccountPlan,
-  accountParticipates,
-  filterAndSortAccounts,
-  visiblePlanCounts as buildVisiblePlanCounts,
+  filterAndSortAccountRows,
+  type AccountAuthFilter,
   type ParticipationFilter,
 } from "./accountTableModel";
 
@@ -100,28 +98,26 @@ export function AccountsTable({
   const [selected, setSelected] = useState<string[]>([]);
   const [planFilter, setPlanFilter] = useState("all");
   const [participationFilter, setParticipationFilter] = useState<ParticipationFilter>("all");
+  const [authFilter, setAuthFilter] = useState<AccountAuthFilter>("all");
   const [groupByPlan, setGroupByPlan] = useState(() => localStorage.getItem("relay.accountsGroupByPlan") === "true");
   const [errorDetails, setErrorDetails] = useState<AccountSummary | null>(null);
   const [quotaReport, setQuotaReport] = useState<{ succeeded: number; failed: number } | null>(null);
-  const allAccounts = useMemo(() => visibleAccounts(runtime?.accounts ?? EMPTY_ACCOUNTS), [runtime?.accounts]);
+  const inventory = runtime?.accounts ?? EMPTY_ACCOUNTS;
+  const allAccounts = useMemo(() => visibleAccounts(inventory), [inventory]);
   const runtimeOrder = runtime?.gateway.routingOrder ?? EMPTY_RUNTIME_ORDER;
   const runtimeFor = useMemo(() => createRuntimeCandidateLookup(runtimeOrder), [runtimeOrder]);
-  const accountTimestamps = useMemo(() => (runtime?.accounts ?? EMPTY_ACCOUNTS).flatMap((account) => [
-    accountMetadataObservation(account, "plan").staleAtMs,
-    accountMetadataObservation(account, "quota").staleAtMs,
-    account.subscription.activeUntilMs,
+  const metadataDeadlines = useMemo(() => accountMetadataDeadlines(runtime?.accounts), [runtime?.accounts]);
+  const accountTimestamps = useMemo(() => metadataDeadlines.concat((runtime?.accounts ?? EMPTY_ACCOUNTS).flatMap((account) => [
     !account.recoveryRequired ? account.credentialDiagnostics?.expiresAtMs : null,
-    account.quota.primary?.resetAtMs,
-    account.quota.secondary?.resetAtMs,
-    ...(account.quota.supplemental ?? []).map((quotaWindow) => quotaWindow.window.resetAtMs),
     ...(account.inPool
       ? (runtimeFor(account.id, "oauth_account")?.modelRetries ?? []).map((retry) => retry.retryAtMs)
       : []),
-  ]), [runtime?.accounts, runtimeFor]);
+  ])), [metadataDeadlines, runtime?.accounts, runtimeFor]);
   const nowMs = useRelativeTimeClock(accountTimestamps);
   const unknownPlanLabel = t("common.unknown");
-  const plans = useMemo(() => accountPlanOptions(allAccounts, unknownPlanLabel), [allAccounts, unknownPlanLabel]);
-  const { errorCount, inPoolCount, disabledCount } = useMemo(() => accountCounts(allAccounts), [allAccounts]);
+  const rows = useMemo(() => accountPlanRows(allAccounts, inventory, unknownPlanLabel), [allAccounts, inventory, unknownPlanLabel]);
+  const plans = useMemo(() => accountPlanOptions(rows), [rows]);
+  const { errorCount, inPoolCount, disabledCount, authCounts } = useMemo(() => accountCounts(allAccounts), [allAccounts]);
   const providerCredits = useMemo(() => providerCreditsSummary(allAccounts), [allAccounts]);
   const providerCreditsValue = providerCredits == null
     ? null
@@ -134,19 +130,21 @@ export function AccountsTable({
     account.inPool ? runtimeFor(account.id, "oauth_account") : undefined,
   ])), [allAccounts, runtimeFor]);
   const activePlan = useMemo(() => activeAccountPlan(planFilter, plans, errorCount), [errorCount, planFilter, plans]);
-  useEffect(() => setSelected((previousSelectedAccountIds) => previousSelectedAccountIds.filter((accountId) => allAccounts.some((account) => account.id === accountId))), [runtime?.accounts]);
-  useEffect(() => { setSelected([]); setPlanFilter("all"); setParticipationFilter("all"); }, [mode]);
+  useEffect(() => setSelected((previous) => retainSelectedIds(previous, allAccounts)), [allAccounts]);
+  useEffect(() => { setSelected([]); setPlanFilter("all"); setParticipationFilter("all"); setAuthFilter("all"); }, [mode]);
   const canRefreshQuota = mode === "local";
-  const accounts = useMemo(() => filterAndSortAccounts(
-    allAccounts,
+  const visibleRows = useMemo(() => filterAndSortAccountRows(
+    rows,
     query,
     activePlan,
     participationFilter,
     groupByPlan,
     runtimePosition,
-    unknownPlanLabel,
-  ), [activePlan, allAccounts, groupByPlan, participationFilter, query, runtimePosition, unknownPlanLabel]);
-  const filtersActive = Boolean(query.trim()) || activePlan !== "all" || participationFilter !== "all";
+    authFilter,
+  ), [activePlan, authFilter, groupByPlan, participationFilter, query, rows, runtimePosition]);
+  const accounts = useMemo(() => visibleRows.map(({ account }) => account), [visibleRows]);
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
+  const filtersActive = Boolean(query.trim()) || activePlan !== "all" || participationFilter !== "all" || authFilter !== "all";
   const filtersHideAccounts = filtersActive && accounts.length !== allAccounts.length;
   const {
     selectedAccounts,
@@ -156,13 +154,18 @@ export function AccountsTable({
     canIncludeSelected,
     canExcludeSelected,
     allSelected,
-  } = useMemo(() => accountSelectionState(allAccounts, accounts, selected), [accounts, allAccounts, selected]);
-  const visiblePlanCounts = useMemo(() => buildVisiblePlanCounts(accounts, unknownPlanLabel), [accounts, unknownPlanLabel]);
+  } = useMemo(() => accountSelectionState(allAccounts, accounts, selectedSet), [accounts, allAccounts, selectedSet]);
+  const visiblePlanCounts = useMemo(() => groupByPlan ? accountPlanCounts(visibleRows) : null, [groupByPlan, visibleRows]);
+  const authFilterOptions = useMemo(() => (["all", "codex", "excel_bps", "siwc"] as const).map((value) => {
+    const method = value === "all" ? t("accounts.allMethods") : accountRouteNames[value];
+    const count = value === "all" ? allAccounts.length : authCounts.get(value) ?? 0;
+    return { value, label: t("accounts.authFilterOption", { method, count }), shortLabel: `${t("accounts.authMethod")}: ${method}` };
+  }), [allAccounts.length, authCounts, t]);
   const participationOptions = useMemo(() => (["all", "included", "excluded"] as const).map((participationFilterValue) => {
-    const count = participationFilterValue === "all" ? allAccounts.length : allAccounts.filter((account) => accountParticipates(account) === (participationFilterValue === "included")).length;
+    const count = participationFilterValue === "all" ? allAccounts.length : participationFilterValue === "included" ? inPoolCount : allAccounts.length - inPoolCount;
     const participationLabel = t(`accounts.participation.${participationFilterValue}`);
     return { value: participationFilterValue, label: t("accounts.participationFilterOption", { state: participationLabel, count }), shortLabel: `${t("accounts.poolParticipation")}: ${participationLabel}` };
-  }), [allAccounts, t]);
+  }), [allAccounts.length, inPoolCount, t]);
   const planFilterOptions = useMemo(() => [
     { value: "all", label: t("accounts.planFilterOption", { plan: t("accounts.allPlans"), count: allAccounts.length }), shortLabel: `${t("accounts.plan")}: ${t("accounts.allPlans")}` },
     ...(errorCount ? [{ value: "errors", label: t("accounts.planFilterOption", { plan: t("accounts.errorsOnly"), count: errorCount }), shortLabel: `${t("accounts.plan")}: ${t("accounts.errorsOnly")}` }] : []),
@@ -246,8 +249,8 @@ export function AccountsTable({
           </div>
         ) : null}
       </div>
-      <div className="account-command-bar" data-selection={selectedCount > 0}>
-        <div className="account-command-context">
+      <div className="connection-command-bar account-command-bar" data-selection={selectedCount > 0}>
+        <div className="connection-command-context account-command-context">
           <input
             type="checkbox"
             aria-label={t("accounts.selectAll")}
@@ -259,7 +262,7 @@ export function AccountsTable({
           {selectedCount
             ? <span>{t("accounts.selectedCount", { count: selectedCount })}</span>
             : (
-              <label className="search-field account-search">
+              <label className="search-field">
                 <span className="sr-only">{t("common.search")}</span>
                 <input value={query} onChange={(event) => onQuery(event.target.value)} placeholder={t("common.search")} />
               </label>
@@ -289,6 +292,16 @@ export function AccountsTable({
                 }}
               />
             ) : null}
+            <OptionMenu
+              className="account-filter-menu"
+              label={t("accounts.filterByAuthMethod")}
+              value={authFilter}
+              options={authFilterOptions}
+              onChange={(value) => {
+                setSelected([]);
+                setAuthFilter(value as AccountAuthFilter);
+              }}
+            />
             {allAccounts.length > 1 ? (
               <IconButton
                 className="account-group-toggle"
@@ -300,7 +313,7 @@ export function AccountsTable({
             ) : null}
           </div>
         ) : null}
-        <div className="account-command-actions">
+        <div className="connection-command-actions account-command-actions">
           {selectedCount ? <>
             {canIncludeSelected ? (
               <IconButton
@@ -386,6 +399,7 @@ export function AccountsTable({
             onQuery("");
             setPlanFilter("all");
             setParticipationFilter("all");
+            setAuthFilter("all");
           }}
         >
           <X aria-hidden />
@@ -395,11 +409,10 @@ export function AccountsTable({
     ) : null}
     {accounts.length ? (
       <AccountList
-        accounts={accounts}
-        groupByPlan={groupByPlan}
+        rows={visibleRows}
         planCounts={visiblePlanCounts}
         nowMs={nowMs}
-        selected={selected}
+        selected={selectedSet}
         canRefreshQuota={canRefreshQuota}
         runtimeByAccount={runtimeByAccount}
         onToggleSelected={toggleSelected}
@@ -429,8 +442,7 @@ function AccountQuotaReport({ report, onClose }: { report: { succeeded: number; 
 }
 
 function AccountList({
-  accounts,
-  groupByPlan,
+  rows,
   planCounts,
   nowMs,
   selected,
@@ -442,11 +454,10 @@ function AccountList({
   onExport,
   onReauthenticate,
 }: {
-  accounts: AccountSummary[];
-  groupByPlan: boolean;
-  planCounts: ReadonlyMap<string, number>;
+  rows: readonly AccountPlanRow[];
+  planCounts: ReturnType<typeof accountPlanCounts> | null;
   nowMs: number;
-  selected: readonly string[];
+  selected: ReadonlySet<string>;
   canRefreshQuota: boolean;
   runtimeByAccount: ReadonlyMap<string, CandidateRuntimeSnapshot | undefined>;
   onToggleSelected: (accountId: string) => void;
@@ -459,34 +470,28 @@ function AccountList({
   const unknownPlan = t("common.unknown");
   return (
     <div className="account-list" role="list" aria-label={t("connections.accounts")}>
-      {accounts.map((account, index) => {
-        const planType = account.subscription.planType;
-        const plan = accountPlanOption(planType, unknownPlan);
-        const previousAccount = index ? accounts[index - 1] : undefined;
-        const previousPlan = previousAccount ? accountPlanOption(previousAccount.subscription.planType, unknownPlan).id : null;
-        return (
-          <Fragment key={account.id}>
-            {groupByPlan && plan.id !== previousPlan ? (
-              <div className="account-plan-group-heading" role="presentation">
-                <AccountPlanBadge planType={planType} unknown={unknownPlan} />
-                <span>{t("accounts.groupCount", { count: planCounts.get(plan.id) ?? 0 })}</span>
-              </div>
-            ) : null}
-            <AccountCard
-              account={account}
-              nowMs={nowMs}
-              selected={selected.includes(account.id)}
-              canRefreshQuota={canRefreshQuota}
-              runtimeState={account.inPool ? runtimeByAccount.get(account.id) : undefined}
-              onToggleSelected={onToggleSelected}
-              onShowError={onShowError}
-              onProxy={onProxy}
-              onExport={onExport}
-              onReauthenticate={onReauthenticate}
-            />
-          </Fragment>
-        );
-      })}
+      {rows.map(({ account, plan, planType }, index) => (
+        <Fragment key={account.id}>
+          {planCounts && plan.id !== rows[index - 1]?.plan.id ? (
+            <div className="account-plan-group-heading" role="presentation">
+              <AccountPlanBadge planType={planType} unknown={unknownPlan} />
+              <span>{t("accounts.groupCount", { count: planCounts.get(plan.id)?.count ?? 0 })}</span>
+            </div>
+          ) : null}
+          <AccountCard
+            account={account}
+            nowMs={nowMs}
+            selected={selected.has(account.id)}
+            canRefreshQuota={canRefreshQuota}
+            runtimeState={account.inPool ? runtimeByAccount.get(account.id) : undefined}
+            onToggleSelected={onToggleSelected}
+            onShowError={onShowError}
+            onProxy={onProxy}
+            onExport={onExport}
+            onReauthenticate={onReauthenticate}
+          />
+        </Fragment>
+      ))}
     </div>
   );
 }

@@ -1,14 +1,13 @@
-import type { Analytics } from "./overviewAnalyticsModel";
-import type { UsageTotals } from "../../api/types";
-import { emptyUsageTotals } from "../../usageTotals";
+import { isOverviewAnalytics, type Analytics } from "./overviewAnalyticsModel";
 import { createAnalyticsPersistence } from "./analyticsPersistence";
 
 const MAX_CACHED_ANALYTICS = 8;
 const ANALYTICS_REVALIDATION_COOLDOWN_MS = 1_000;
 const ANALYTICS_STORAGE_KEY = "relay.overviewAnalyticsCache.v1";
 type AnalyticsCacheEntry = { analytics: Analytics; updatedAt: number };
+type AnalyticsRead = { scope: string; generation: number; promise: Promise<Analytics | null> };
 const analyticsCache = new Map<string, AnalyticsCacheEntry>();
-const analyticsInFlight = new Map<string, Promise<Analytics | null>>();
+let analyticsInFlight: AnalyticsRead | undefined;
 let cacheHydrated = false;
 let cacheGeneration = 0;
 const persistence = createAnalyticsPersistence(persistCache, (work) => {
@@ -23,22 +22,6 @@ if (typeof window !== "undefined") {
   });
 }
 
-function validCounter(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0;
-}
-
-function validTotals(value: unknown): value is UsageTotals {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const counters = value as Record<string, unknown>;
-  const { apiEquivalent, ...fields } = emptyUsageTotals();
-  const equivalent = counters["apiEquivalent"];
-  return Object.keys(fields).every((key) => validCounter(counters[key])
-    || (counters[key] === undefined && (key === "cacheWriteInputTokens" || key === "cacheWriteInputSamples"
-      || key === "cacheRateInputTokens" || key === "cacheRateCachedInputTokens")))
-    && equivalent != null && typeof equivalent === "object" && !Array.isArray(equivalent)
-    && Object.keys(apiEquivalent).every((key) => validCounter((equivalent as Record<string, unknown>)[key]));
-}
-
 function hydrateCache() {
   if (cacheHydrated) return;
   cacheHydrated = true;
@@ -50,12 +33,10 @@ function hydrateCache() {
     storedEntries.slice(-MAX_CACHED_ANALYTICS).forEach((storedEntry) => {
       if (!storedEntry || typeof storedEntry !== "object") return;
       const storedEntryRecord = storedEntry as { scope?: unknown; value?: unknown };
-      if (typeof storedEntryRecord.scope !== "string" || !storedEntryRecord.value || typeof storedEntryRecord.value !== "object") return;
-      const analytics = storedEntryRecord.value as Partial<Analytics>;
-      if (!validTotals(analytics.totals) || !Array.isArray(analytics.buckets)
-        || !analytics.buckets.every((bucket) => bucket != null && Number.isFinite(bucket.startMs) && validTotals(bucket.totals))) return;
+      const { scope, value } = storedEntryRecord;
+      if (typeof scope !== "string" || !isOverviewAnalytics(value)) return;
       // Display persisted snapshots immediately and revalidate after each restart.
-      analyticsCache.set(storedEntryRecord.scope, { analytics: analytics as Analytics, updatedAt: 0 });
+      analyticsCache.set(scope, { analytics: value, updatedAt: 0 });
     });
   } catch {
     // A corrupt or unavailable browser store must not block the Overview.
@@ -98,7 +79,6 @@ export function clearOverviewAnalytics() {
   cacheGeneration += 1;
   cacheHydrated = true;
   analyticsCache.clear();
-  analyticsInFlight.clear();
   persistence.request();
   persistence.flush();
 }
@@ -110,18 +90,22 @@ export function isOverviewAnalyticsFresh(scope: string, now = Date.now()) {
   return age >= 0 && age < ANALYTICS_REVALIDATION_COOLDOWN_MS;
 }
 
-/** Deduplicates concurrent refreshes for the same report scope. */
+/** Shares one native read and skips scopes abandoned while it is running. */
 export function loadOverviewAnalytics(scope: string, loader: () => Promise<Analytics | null>, force = false, signal?: AbortSignal): Promise<Analytics | null> {
+  return readAnalytics(scope, loader, force, cacheGeneration, signal);
+}
+
+function readAnalytics(scope: string, loader: () => Promise<Analytics | null>, force: boolean, generation: number, signal?: AbortSignal): Promise<Analytics | null> {
   if (signal?.aborted) return Promise.reject(signal.reason);
-  const existing = analyticsInFlight.get(scope);
+  if (generation !== cacheGeneration) return Promise.resolve(null);
+  const existing = analyticsInFlight;
   if (existing) {
-    if (!force) return existing;
-    // An event may queue revalidation behind a slow read. Navigation cancels
-    // that intent, not the shared native read another visitor can still use.
-    const reload = () => loadOverviewAnalytics(scope, loader, false, signal);
-    return existing.then(reload, reload);
+    if (!force && existing.scope === scope && existing.generation === generation) return existing.promise;
+    // SQLite serializes reports; wait here rather than queue an uncancellable
+    // native call for a scope the user may already have abandoned.
+    const reload = () => readAnalytics(scope, loader, false, generation, signal);
+    return existing.promise.then(reload, reload);
   }
-  const generation = cacheGeneration;
   const analyticsRequest = loader()
     .then((loadedAnalytics) => {
       if (generation !== cacheGeneration) return null;
@@ -129,8 +113,8 @@ export function loadOverviewAnalytics(scope: string, loader: () => Promise<Analy
       return loadedAnalytics;
     })
     .finally(() => {
-      if (analyticsInFlight.get(scope) === analyticsRequest) analyticsInFlight.delete(scope);
+      if (analyticsInFlight?.promise === analyticsRequest) analyticsInFlight = undefined;
     });
-  analyticsInFlight.set(scope, analyticsRequest);
+  analyticsInFlight = { scope, generation, promise: analyticsRequest };
   return analyticsRequest;
 }

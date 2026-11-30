@@ -3,12 +3,38 @@ import { memo, useMemo } from "react";
 import { Activity, CreditCard, Database, Gauge, Timer } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { UsageTotals } from "../../api/types";
-import { formatApproximateUsd, formatScaledUsd, pricedUsd } from "../../currencyFormatting";
+import { formatApproximateUsd, formatScaledUsd, pricedUsd } from "../../../../../../../shared/frontend/currencyFormatting";
 import { OptionMenu, Tabs } from "../../components/Ui";
-import { formatNumber } from "../../numberFormatting";
+import { formatNumber } from "../../../../../../../shared/frontend/numberFormatting";
 import { formatTokenSpeed, observedTokensPerSecond } from "../../usageSpeed";
-import { cacheHitRate, emptyUsageTotals, formatCompactNumber, formatFullNumber } from "../../usageTotals";
+import { cacheHitRate, formatCompactNumber, formatFullNumber } from "../../usageTotals";
 import { fillBuckets, lineSegments, type Analytics, type Range, type WindowBucket } from "./overviewAnalyticsModel";
+
+type RangeItems = { id: Range; label: string }[];
+
+export function OverviewAnalyticsPanel({ range, setRange, rangeItems, controls, loading, hasData, message, children }: {
+  range: Range;
+  setRange: (range: Range) => void;
+  rangeItems: RangeItems;
+  controls?: ReactNode;
+  loading: boolean;
+  hasData: boolean;
+  message?: ReactNode;
+  children: ReactNode;
+}) {
+  const { t } = useTranslation();
+  return <section className={`overview-analytics ${loading ? "loading" : ""} ${hasData ? "has-data" : ""}`} aria-busy={loading}>
+    <header className="overview-analytics-header">
+      <h2>{t("overview.analytics")}</h2>
+      <div className="overview-analytics-controls">
+        {controls}
+        <Tabs value={range} onChange={selected => setRange(selected as Range)} label={t("overview.period")} items={rangeItems} />
+      </div>
+    </header>
+    {message}
+    {children && <div className="overview-chart-stack">{children}</div>}
+  </section>;
+}
 
 type AnalyticsPanelProps = {
   range: Range;
@@ -37,33 +63,24 @@ function AnalyticsPanel({
 }: AnalyticsPanelProps) {
   const { t, i18n } = useTranslation();
   const locale = i18n.resolvedLanguage ?? i18n.language;
-  const hasAnalytics = analytics !== null;
-  const buckets = useMemo(() => analytics ? fillBuckets(windows, analytics.buckets) : windows.map(emptyUsageTotals), [analytics, windows]);
+  const buckets = useMemo(() => analytics ? fillBuckets(windows, analytics.buckets) : [], [analytics, windows]);
   const requestSeries = useMemo(() => buckets.map((totals) => totals.requests || null), [buckets]);
   const apiCostSeries = useMemo(() => buckets.map((totals) => pricedUsd(totals.apiEquivalent)), [buckets]);
   const generationSpeedSeries = useMemo(() => buckets.map((totals) => observedTokensPerSecond(totals.generationOutputTokens, totals.generationMs)), [buckets]);
   const endToEndSpeedSeries = useMemo(() => buckets.map((totals) => observedTokensPerSecond(totals.speedOutputTokens, totals.speedDurationMs)), [buckets]);
-  const totals = useMemo(() => analytics?.totals ?? emptyUsageTotals(), [analytics]);
-  const averageGenerationSpeed = observedTokensPerSecond(totals.generationOutputTokens, totals.generationMs);
-  const averageE2eSpeed = observedTokensPerSecond(totals.speedOutputTokens, totals.speedDurationMs);
-  const apiTotal = totals.apiEquivalent;
-  const rangeTabs = useMemo(() => [{ id: "today", label: t("overview.ranges.today") }, { id: "week", label: t("overview.ranges.week") }, { id: "month", label: t("overview.ranges.month") }], [t]);
+  const totals = analytics?.totals;
+  const rangeTabs = useMemo<RangeItems>(() => [{ id: "today", label: t("overview.ranges.today") }, { id: "week", label: t("overview.ranges.week") }, { id: "month", label: t("overview.ranges.month") }], [t]);
 
-  return <section className={`overview-analytics ${loading ? "loading" : ""} ${hasAnalytics ? "has-data" : ""}`} aria-busy={loading}>
-    <header className="overview-analytics-header">
-      <h2>{t("overview.analytics")}</h2>
-      <div className="overview-analytics-controls">
-        <OptionMenu className="overview-scope-menu" label={t("overview.scopeLabel")} value={scope} onChange={setScope} options={scopeOptions} />
-        <Tabs value={range} onChange={(selectedRange) => setRange(selectedRange as Range)} label={t("overview.period")} items={rangeTabs} />
-      </div>
-    </header>
-    {error ? <p className="overview-analytics-message error-text" role="alert">{t("overview.analyticsUnavailable")}</p> : null}
-    {hasAnalytics ? <div className="overview-chart-stack">
-      <TokenUsageTrend buckets={buckets} totals={totals} windows={windows} />
+  return <OverviewAnalyticsPanel range={range} setRange={setRange} rangeItems={rangeTabs}
+    loading={loading} hasData={totals !== undefined}
+    controls={<OptionMenu className="overview-scope-menu" label={t("overview.scopeLabel")} value={scope} onChange={setScope} options={scopeOptions} />}
+    message={error ? <p className="overview-analytics-message error-text" role="alert">{t("overview.analyticsUnavailable")}</p> : null}>
+    {totals ? <>
+      <LocalTokenUsageTrend buckets={buckets} totals={totals} windows={windows} />
       <OverviewChart
         icon={<CreditCard aria-hidden />}
         title={t("usage.apiEquivalent")}
-        summary={formatApproximateUsd(pricedUsd(apiTotal), locale)}
+        summary={formatApproximateUsd(pricedUsd(totals.apiEquivalent), locale)}
         seriesValues={apiCostSeries}
         windows={windows}
         variant="bars"
@@ -85,7 +102,7 @@ function AnalyticsPanel({
       <OverviewChart
         icon={<Gauge aria-hidden />}
         title={t("usage.generationSpeed")}
-        summary={formatTokenSpeed(averageGenerationSpeed, locale, t("usage.tokensPerSecondUnit"))}
+        summary={formatTokenSpeed(observedTokensPerSecond(totals.generationOutputTokens, totals.generationMs), locale, t("usage.tokensPerSecondUnit"))}
         seriesValues={generationSpeedSeries}
         windows={windows}
         variant="line"
@@ -96,7 +113,7 @@ function AnalyticsPanel({
       <OverviewChart
         icon={<Timer aria-hidden />}
         title={t("usage.summaryMetrics.e2eSpeed")}
-        summary={formatTokenSpeed(averageE2eSpeed, locale, t("usage.tokensPerSecondUnit"))}
+        summary={formatTokenSpeed(observedTokensPerSecond(totals.speedOutputTokens, totals.speedDurationMs), locale, t("usage.tokensPerSecondUnit"))}
         seriesValues={endToEndSpeedSeries}
         windows={windows}
         variant="line"
@@ -105,49 +122,75 @@ function AnalyticsPanel({
         formatAxis={(axisValue) => formatNumber(axisValue, locale, { maximumFractionDigits: 1 })}
       />
       {capacity}
-    </div> : capacity ? <div className="overview-chart-stack">{capacity}</div> : null}
-  </section>;
+    </> : capacity}
+  </OverviewAnalyticsPanel>;
 }
 
 export default memo(AnalyticsPanel);
-function TokenUsageTrend({ buckets, totals, windows }: { buckets: UsageTotals[]; totals: UsageTotals; windows: WindowBucket[] }) {
+
+function ChartTimeAxis({ windows }: { windows: WindowBucket[] }) {
+  const last = windows.length - 1;
+  const intervals = windows.length <= 7 ? 2 : 3;
+  const compact = Array.from({ length: intervals + 1 }, (_, tick) => Math.round(tick * last / intervals));
+  return <div className="overview-chart-x-axis" style={{ gridTemplateColumns: `repeat(${windows.length}, minmax(0, 1fr))` }} aria-hidden>
+    {windows.map((window, index) => <span key={window.startMs}
+      data-visible={window.showLabel} data-compact={compact.includes(index)}>{window.label}</span>)}
+  </div>;
+}
+
+function LocalTokenUsageTrend({ buckets, totals, windows }: { buckets: UsageTotals[]; totals: UsageTotals; windows: WindowBucket[] }) {
+  const { t } = useTranslation();
+  const tokenSeries = [
+    { label: t("overview.tokenTrend.input"), color: "input", points: buckets.map((totals) => totals.requests > 0 || totals.inputTokens > 0 ? totals.inputTokens : null) },
+    { label: t("overview.tokenTrend.output"), color: "output", points: buckets.map((totals) => totals.requests > 0 || totals.outputTokens > 0 ? totals.outputTokens : null) },
+    { label: t("overview.tokenTrend.cacheWrite"), color: "cache-write", points: buckets.map((totals) => totals.cacheWriteInputSamples ? totals.cacheWriteInputTokens ?? 0 : null) },
+    { label: t("overview.tokenTrend.cacheRead"), color: "cache-read", points: buckets.map((totals) => totals.cachedInputSamples ? totals.cachedInputTokens : null) },
+  ];
+  return <TokenUsageTrend tokenSeries={tokenSeries} totalTokens={totals.totalTokens} windows={windows}
+    cacheRates={{ points: buckets.map(cacheHitRate), average: cacheHitRate(totals) }} />;
+}
+
+export function TokenUsageTrend({ tokenSeries, totalTokens, windows, cacheRates, summaryHint }: {
+  tokenSeries: { color: string; label: string; points: (number | null)[] }[];
+  totalTokens: number | null;
+  windows: WindowBucket[];
+  cacheRates?: { points: (number | null)[]; average: number | null };
+  summaryHint?: string | undefined;
+}) {
   const { t, i18n } = useTranslation();
   const locale = i18n.resolvedLanguage ?? i18n.language;
-  const tokenSeries = [
-    { key: "input", label: t("overview.tokenTrend.input"), color: "input", points: buckets.map((totals) => totals.requests > 0 || totals.inputTokens > 0 ? totals.inputTokens : null) },
-    { key: "output", label: t("overview.tokenTrend.output"), color: "output", points: buckets.map((totals) => totals.requests > 0 || totals.outputTokens > 0 ? totals.outputTokens : null) },
-    { key: "cacheWrite", label: t("overview.tokenTrend.cacheWrite"), color: "cache-write", points: buckets.map((totals) => totals.cacheWriteInputSamples ? totals.cacheWriteInputTokens ?? 0 : null) },
-    { key: "cacheRead", label: t("overview.tokenTrend.cacheRead"), color: "cache-read", points: buckets.map((totals) => totals.cachedInputSamples ? totals.cachedInputTokens : null) },
-  ];
   const maxTokens = Math.max(0, ...tokenSeries.flatMap((series) => series.points.filter((tokenValue): tokenValue is number => tokenValue != null))) || 1;
-  const cacheRateValues = buckets.map(cacheHitRate);
-  const averageCacheRate = cacheHitRate(totals);
-  const hasData = tokenSeries.some((series) => series.points.some((tokenValue) => tokenValue != null && tokenValue > 0));
+  const hasData = tokenSeries.some((series) => series.points.some((tokenValue) => tokenValue != null && (!cacheRates || tokenValue > 0)));
+  const summary = totalTokens == null ? "—" : formatCompactNumber(totalTokens, locale);
   return <article className="overview-chart tokens overview-token-trend">
     <header className="overview-token-trend-header">
       <div className="overview-chart-title"><Database aria-hidden /><span><strong>{t("overview.tokenUsage")}</strong></span></div>
-      <div className="overview-token-trend-summary"><strong className="overview-chart-summary">{formatCompactNumber(totals.totalTokens, locale)}</strong><small>{averageCacheRate == null ? "—" : `${averageCacheRate.toFixed(0)}% ${t("overview.tokenTrend.cacheRateShort")}`}</small></div>
+      <div className="overview-token-trend-summary">
+        <strong className="overview-chart-summary" data-relay-tooltip={summaryHint} tabIndex={summaryHint ? 0 : undefined}
+          aria-label={summaryHint ? `${summary}: ${summaryHint}` : undefined}>{summary}</strong>
+        {cacheRates && <small>{cacheRates.average == null ? "—" : `${cacheRates.average.toFixed(0)}% ${t("overview.tokenTrend.cacheRateShort")}`}</small>}
+      </div>
     </header>
-    <div className="overview-token-trend-legend" aria-label={t("overview.tokenTrend.legend")}>
-      {tokenSeries.map((series) => <span key={series.key} className={`is-${series.color}`}><i aria-hidden />{series.label}</span>)}
-      <span className="is-cache-rate"><i aria-hidden />{t("overview.tokenTrend.cacheRate")}</span>
+    {windows.length > 0 && <><div className="overview-token-trend-legend" aria-label={t("overview.tokenTrend.legend")}>
+      {tokenSeries.map((series) => <span key={series.color} className={`is-${series.color}`}><i aria-hidden />{series.label}</span>)}
+      {cacheRates && <span className="is-cache-rate"><i aria-hidden />{t("overview.tokenTrend.cacheRate")}</span>}
     </div>
     <div className="overview-token-trend-body">
-      <div className="overview-token-trend-axis" aria-hidden><span>{formatCompactNumber(maxTokens, locale)}</span><span>{formatCompactNumber(maxTokens / 2, locale)}</span><span>0</span></div>
+      <div className="overview-token-trend-axis" aria-hidden>{(hasData || cacheRates) && <><span>{formatCompactNumber(maxTokens, locale)}</span><span>{formatCompactNumber(maxTokens / 2, locale)}</span><span>0</span></>}</div>
       <div className="overview-token-trend-plot">
         <div className="overview-token-trend-canvas">
           <svg aria-hidden viewBox="0 0 100 100" preserveAspectRatio="none">
             <path className="overview-chart-grid" d="M0 0H100 M0 50H100 M0 100H100" />
             {tokenSeries.map((series) => lineSegments(series.points, maxTokens).map((path, index) => (
-              <path className={`overview-token-trend-line is-${series.color}`} d={path} key={`${series.key}-${index}`} />
+              <path className={`overview-token-trend-line is-${series.color}`} d={path} key={`${series.color}-${index}`} />
             )))}
-            {lineSegments(cacheRateValues, 100).map((path, index) => (
+            {cacheRates && lineSegments(cacheRates.points, 100).map((path, index) => (
               <path className="overview-token-trend-line is-cache-rate" d={path} key={`cache-rate-${index}`} />
             ))}
           </svg>
           <ol className="overview-token-trend-points" style={{ gridTemplateColumns: `repeat(${windows.length}, minmax(0, 1fr))` }}>
             {windows.map((window, index) => {
-              const cacheRate = cacheRateValues[index];
+              const cacheRate = cacheRates?.points[index];
               return (
                 <li key={window.startMs}>
                   {tokenSeries.map((series) => {
@@ -156,7 +199,7 @@ function TokenUsageTrend({ buckets, totals, windows }: { buckets: UsageTotals[];
                     const amount = formatCompactNumber(tokenValue, locale);
                     return (
                       <span
-                        key={series.key}
+                        key={series.color}
                         tabIndex={0}
                         className={`overview-token-trend-dot is-${series.color}`}
                         style={{ top: `${(1 - tokenValue / maxTokens) * 100}%` }}
@@ -182,10 +225,10 @@ function TokenUsageTrend({ buckets, totals, windows }: { buckets: UsageTotals[];
           </ol>
           {!hasData ? <span className="overview-chart-empty">{t("overview.noMeasurements")}</span> : null}
         </div>
-        <div className="overview-chart-x-axis" style={{ gridTemplateColumns: `repeat(${windows.length}, minmax(0, 1fr))` }} aria-hidden>{windows.map((window) => <span key={window.startMs} data-visible={window.showLabel}>{window.label}</span>)}</div>
+        <ChartTimeAxis windows={windows} />
       </div>
-      <div className="overview-token-trend-rate-axis" aria-hidden><span>100%</span><span>50%</span><span>0%</span></div>
-    </div>
+      <div className="overview-token-trend-rate-axis" aria-hidden>{cacheRates && <><span>100%</span><span>50%</span><span>0%</span></>}</div>
+    </div></>}
   </article>;
 }
 export function OverviewChart({
@@ -204,6 +247,7 @@ export function OverviewChart({
   emptyLabel,
   summaryHint,
   connectGaps,
+  hideEmptyScale,
 }: {
   icon: ReactNode;
   title: string;
@@ -218,18 +262,19 @@ export function OverviewChart({
   pointLabel?: (index: number) => string | undefined;
   details?: (index: number) => ReactNode;
   emptyLabel?: string;
-  summaryHint?: string;
+  summaryHint?: string | undefined;
   connectGaps?: boolean;
+  hideEmptyScale?: boolean;
 }) {
   const { t } = useTranslation();
   const measured = seriesValues.filter((chartValue): chartValue is number => chartValue != null);
   const max = Math.max(0, ...measured) || 1;
-  const axisLabels = [formatAxis(max), formatAxis(max / 2), "0"];
   const hasData = measured.length > 0;
+  const axisLabels = hasData || !hideEmptyScale ? [formatAxis(max), formatAxis(max / 2), "0"] : [];
   const segments = variant === "line" ? lineSegments(seriesValues, max, connectGaps) : [];
   return <article className={`overview-chart ${tone}`}>
     <header><div className="overview-chart-title">{icon}<span><strong>{title}</strong></span></div>{controls}<strong className="overview-chart-summary" data-relay-tooltip={summaryHint} tabIndex={summaryHint ? 0 : undefined} aria-label={summaryHint ? `${summary}: ${summaryHint}` : undefined}>{summary}</strong></header>
-    <div className="overview-chart-body">
+    {windows.length > 0 && <div className="overview-chart-body">
       <div className="overview-chart-y-axis" aria-hidden>{axisLabels.map((label, index) => <span key={index}>{label}</span>)}</div>
       <div className="overview-chart-plot">
         <div className="overview-chart-canvas">
@@ -262,9 +307,9 @@ export function OverviewChart({
           </ol>
           {!hasData ? <span className="overview-chart-empty">{emptyLabel ?? t("overview.noMeasurements")}</span> : null}
         </div>
-        <div className="overview-chart-x-axis" style={{ gridTemplateColumns: `repeat(${windows.length}, minmax(0, 1fr))` }} aria-hidden>{windows.map((window) => <span key={window.startMs} data-visible={window.showLabel}>{window.label}</span>)}</div>
+        <ChartTimeAxis windows={windows} />
       </div>
       <div className="overview-chart-y-axis overview-chart-y-axis-right" aria-hidden>{axisLabels.map((label, index) => <span key={index}>{label}</span>)}</div>
-    </div>
+    </div>}
   </article>;
 }

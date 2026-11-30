@@ -47,6 +47,29 @@ test("a new connection filter clears the previous report while loading", async (
   await expect(page.locator(".overview-analytics")).toHaveAttribute("aria-busy", "false");
 });
 
+test("an incomplete native projection does not replace Overview with empty analytics", async ({ page }) => {
+  await installTauriMock(page, { locale: "en", populated: true });
+  await page.goto("/");
+  const overview = page.locator(".overview-analytics");
+  const usage = overview.locator(".overview-chart.tokens .overview-chart-summary");
+  await expect(usage).toHaveText("28");
+  await page.evaluate(() => {
+    const host = window as TestWindow;
+    const invoke = host.__TAURI_INTERNALS__.invoke.bind(host.__TAURI_INTERNALS__);
+    host.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+      const result = await invoke(command, args, options);
+      if (command === "get_local_usage_page") delete (result as { buckets?: unknown }).buckets;
+      return result;
+    };
+  });
+  await emitTauriEvent(page, "zenith-usage-recorded", null);
+  await expect(overview.getByRole("alert")).toBeVisible();
+  await expect(usage).toHaveText("28");
+  await overview.getByRole("tab", { name: "Week", exact: true }).click();
+  await expect(overview.getByRole("alert")).toBeVisible();
+  await expect(overview).not.toHaveClass(/has-data/);
+  await expect(usage).toHaveCount(0);
+});
 
 for (const legacy of [false, true]) {
   test(`${legacy ? "legacy" : "current"} valid persisted analytics remain available offline`, async ({ page }) => {

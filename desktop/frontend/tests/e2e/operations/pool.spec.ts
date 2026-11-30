@@ -345,13 +345,13 @@ test("pool refreshes the active member immediately on a runtime activity event",
 });
 
 test("pool keeps the last completed route visible after its lease is released", async ({ page }) => {
-  await installTauriMock(page, { mode: "local", locale: "en", populated: true, accountCount: 4, usageAccountIndex: 3, usageActive: false });
+  await installTauriMock(page, { mode: "local", locale: "en", populated: true, accountCount: 4, usageAccountIndex: 3, usageActive: false, nextCandidateId: "source_synthetic" });
   await page.goto("/");
   await page.getByRole("button", { name: "Pool", exact: true }).click();
   const priority = page.locator(".pool-controls");
   await expect(priority).toContainText("Request distribution");
   await expect(priority).toContainText("Last request: Pro account");
-  await expect(priority).not.toContainText("Next candidate");
+  await expect(priority.getByRole("group", { name: "Next candidate" })).toContainText("Example compatible API");
   await expect(priority.locator("[data-ready-route]")).toHaveCount(0);
   await expect(page.locator('.pool-member-card[data-member-label="Pro account"]')).toHaveAttribute("data-last-used", "true");
   await expect(page.locator(".pool-member-card[data-next], .pool-member-card.next")).toHaveCount(0);
@@ -364,6 +364,7 @@ test("pool waits for actual requests without predicting an account or models", a
     locale: "en",
     populated: true,
     mixedModels: true,
+    nextCandidateId: null,
     quotaAvailable: true,
     usagePresent: false,
     usageActive: false,
@@ -700,9 +701,9 @@ test("source and automation rows keep rare actions in consistent menus", async (
 
   await page.getByRole("tab", { name: "Sources" }).click();
   let actions = page.locator(".source-card .account-card-actions");
-  expect(await actions.locator(":scope > *").evaluateAll((items) => items.map((item) => item.getAttribute("aria-label")))).toEqual(["Remove from pool", "Refresh API data", "Edit", "Launch"]);
+  expect(await actions.locator(":scope > *").evaluateAll((items) => items.map((item) => item.getAttribute("aria-label")))).toEqual(["Remove from pool", "Refresh API data", "Edit"]);
   await page.locator(".source-card .account-row-menu summary").click();
-  await expect(page.getByRole("menuitem")).toHaveText(["Disable", "Delete"]);
+  await expect(page.getByRole("menuitem")).toHaveText(["Launch", "Disable", "Delete"]);
   await page.keyboard.press("Escape");
 
   await page.getByRole("tab", { name: "Automations" }).click();
@@ -809,4 +810,19 @@ test("ChatGPT account picker includes quota-wait and Free pool accounts", async 
 
   const call = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: Record<string, unknown> }> }).__TAURI_TEST_INVOKES__.findLast((item) => item.command === "attach_codex_to_local_gateway"));
   expect(call?.args).toEqual({ boundOauthAccountId: "account_synthetic" });
+});
+
+test("ChatGPT account picker displays a linked plan without offering the linked sign-in", async ({ page }) => {
+  await installTauriMock(page, {
+    mode: "local", locale: "en", populated: true, accountLabel: "Synthetic account",
+    accountRouteKinds: ["codex", "excel_bps"], accountRoutesGrouped: true,
+    accountRoutePlanTypes: [null, "plus"],
+  });
+  await page.goto("/");
+  await openGatewayApplication(page);
+  await page.locator(".client-setup").getByRole("button", { name: /^Account:/ }).click();
+  const options = page.getByRole("option");
+  await expect(options).toHaveCount(2);
+  await expect(page.getByRole("option", { name: "Synthetic account · Plus", exact: true })).toHaveAttribute("data-value", "account_synthetic_1");
+  await expect(page.getByRole("option", { name: "Without account", exact: true })).toHaveAttribute("data-value", "none");
 });

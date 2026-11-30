@@ -3,9 +3,7 @@ import { createInstance } from "i18next";
 import {
   codexRequestOriginFromErrorCategory,
   normalizeObservedServiceTier,
-  logicalRequestRows,
   physicalRequestRows,
-  totalsFromRows,
   usageRowsFromLocal,
   type UsageRow,
 } from "../src/features/relay/pages/usage/usageData";
@@ -131,19 +129,6 @@ describe("usage data", () => {
       await i18n.init({ lng: locale, resources: { [locale]: { translation } }, initImmediate: false });
       expect(requestStatusLabel(cancelled, i18n.t.bind(i18n))).toBe(expected);
     }
-    expect(totalsFromRows([cancelled]).totalTokens).toBe(cancelled.tokens!);
-  });
-  test("image modality counters are included subsets, not additional tokens", () => {
-    const image = row({ inputTokens: 10, outputTokens: 5, tokens: 15, reasoningTokens: null,
-      imageUsage: { inputTextTokens: 3, inputImageTokens: 7, outputImageTokens: 5, generatedImages: 1 } });
-    const totals = totalsFromRows([image, image]);
-    expect(totals.inputTokens).toBe(10);
-    expect(totals.outputTokens).toBe(5);
-    expect(totals.totalTokens).toBe(15);
-    expect(totals.ttftSamples).toBe(0);
-    expect(totals.generationSamples).toBe(0);
-    expect(totals.speedOutputTokens).toBe(0);
-    expect(totals.speedDurationMs).toBe(0);
   });
   test("catalog discovery is pending, not a failed or successful logical request", async () => {
     const pending = row({ success: false, routing: {
@@ -243,37 +228,21 @@ describe("usage data", () => {
     expect(formatReasoningEffort("none", t)).toBe("Выключено");
   });
 
-  test("reports keep one final result across connections and preserve separate client requests", () => {
-    const final = row({ id: 3, attempt: 3, connection: "Fallback", time: "2026-08-23T00:00:03Z" });
-    const other = row({ id: 4, requestId: "request-other", success: false, time: "2026-08-23T00:00:04Z" });
-    const requests = logicalRequestRows([
-      row({ id: 1, success: false, time: "2026-08-23T00:00:01Z" }),
-      final,
-      row({ id: 2, attempt: 2, success: false, time: "2026-08-23T00:00:09Z" }),
-      other,
-    ]);
-    expect(requests).toEqual([other, final]);
-    expect(totalsFromRows(requests).requests).toBe(2);
-    expect(totalsFromRows(requests).successfulRequests).toBe(1);
-    expect(logicalRequestRows([row({ id: 10, requestId: null }), row({ id: 11, requestId: null })])).toHaveLength(2);
-  });
-
-  test("send rows preserve all usage and deduplicate only the same physical send", () => {
+  test("send rows retain each attempt and replace only repeated observations of that send", () => {
     const lookup = row({ id: 1, success: false, tokens: 15, inputTokens: 10, outputTokens: 5, cachedInputTokens: 5 });
     const final = row({ id: 2, attempt: 2, duration: 8000, inputTokens: 30, cachedInputTokens: 20 });
     const corrected = { ...lookup, tokens: 25, inputTokens: 20, time: "2026-08-23T00:00:09Z" };
     const rows = physicalRequestRows([lookup, final, corrected, final]);
-    expect(rows).toHaveLength(2);
-    expect(rows[0]).toBe(corrected);
-    const totals = totalsFromRows(rows);
-    expect(totals.requests).toBe(1);
-    expect(totals.successfulRequests).toBe(1);
-    expect(totals.totalTokens).toBe(70);
-    expect(totals.cachedInputSamples).toBe(2);
-    expect(totals.cacheRateInputTokens).toBe(50);
-    expect(totals.cacheRateCachedInputTokens).toBe(25);
-    expect(totals.latencyMs).toBe(8000);
-    expect(totals.apiEquivalent.microUsd).toBe(3_000_000);
+    expect(rows).toEqual([corrected, final]);
+  });
+
+  test("legacy record IDs do not collide with request attempts or other ID types", () => {
+    const sends = [
+      row({ id: 1, requestId: null }),
+      row({ id: "1", requestId: null }),
+      row({ id: 2, requestId: "record" }),
+    ];
+    expect(physicalRequestRows(sends)).toEqual(sends);
   });
 
   test("short request labels preserve the differing suffix instead of repeating an identical prefix", () => {
@@ -456,22 +425,6 @@ describe("usage data", () => {
       accountLabels: new Map(),
       sourceLabels: new Map([["source-1", "Primary source"]]),
     })[0]?.connection).toBe("Removed account");
-  });
-
-  test("aggregates usage and marks rows without a price as unpriced", () => {
-    const totals = totalsFromRows([
-      row(),
-      row({ id: "unpriced", requestId: "unpriced", success: false, tokens: 10, outputTokens: null, apiEquivalent: null }),
-    ]);
-
-    expect(totals).toMatchObject({
-      requests: 2,
-      successfulRequests: 1,
-      inputTokens: 40,
-      outputTokens: 25,
-      totalTokens: 55,
-      apiEquivalent: { microUsd: 1_500_000, pricedTokens: 45, unpricedTokens: 10 },
-    });
   });
 
   test("renders unavailable and partially priced API equivalents consistently", () => {

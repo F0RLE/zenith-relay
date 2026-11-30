@@ -59,7 +59,7 @@ describe("pool economics", () => {
       apiEquivalent: { microUsd: 30_000_000, pricedTokens: 150, unpricedTokens: 0 }, purchaseCostMicroUsd: 30_000_000,
     }), source()])).toMatchObject({
       used: { microUsd: 130_000_000, pricedTokens: 650, unpricedTokens: 0 },
-      remainingMicroUsd: 10_000_000, remainingApproximate: false,
+      remainingEstimate: { microUsd: 10_000_000, approximate: false },
       purchaseMicroUsd: 40_000_000, recoveredMicroUsd: 50_000_000,
       payback: 1.25, paybackApproximate: false, accountCount: 2,
     });
@@ -68,26 +68,26 @@ describe("pool economics", () => {
   test("excludes connections outside the pool and inactive routes, not paused pool members", () => {
     expect(poolEconomics([
       account({ enabled: false }), account({ inPool: false }), account({ routeInactive: true }), source({ inPool: false }),
-    ])).toMatchObject({ used: { microUsd: 20_000_000 }, accountCount: 1, remainingMicroUsd: 5_000_000, payback: 2 });
+    ])).toMatchObject({ used: { microUsd: 20_000_000 }, accountCount: 1, remainingEstimate: { microUsd: 5_000_000 }, payback: 2 });
   });
 
   test("marks partial coverage and excludes unknown-cost accounts from both sides of payback", () => {
     expect(poolEconomics([account(), account({ id: "unknown-account", purchaseCostMicroUsd: null, quota: { ...account().quota, directBalanceMicroUsd: null } })]))
-      .toMatchObject({ used: { microUsd: 40_000_000 }, remainingMicroUsd: 5_000_000,
-        remainingCount: 1, remainingApproximate: true, purchaseCount: 1, payback: 2, paybackApproximate: true });
+      .toMatchObject({ used: { microUsd: 40_000_000 }, remainingEstimate: { microUsd: 5_000_000, approximate: true },
+        remainingCount: 1, purchaseCount: 1, payback: 2, paybackApproximate: true });
   });
 
   test("keeps unknown or source-only remaining value and payback unavailable", () => {
-    expect(poolEconomics([])).toMatchObject({ remainingMicroUsd: null, payback: null });
-    expect(poolEconomics([source()])).toMatchObject({ remainingMicroUsd: null, payback: null });
+    expect(poolEconomics([])).toMatchObject({ remainingEstimate: null, payback: null });
+    expect(poolEconomics([source()])).toMatchObject({ remainingEstimate: null, payback: null });
     expect(poolEconomics([account({ purchaseCostMicroUsd: null, quota: { ...account().quota, directBalanceMicroUsd: null } })]))
-      .toMatchObject({ remainingMicroUsd: null, payback: null });
+      .toMatchObject({ remainingEstimate: null, payback: null });
     expect(poolEconomics([account({ purchaseCostMicroUsd: 0 })])).toMatchObject({ purchaseCount: 1, payback: null });
   });
 
   test("preserves measured zero and incomplete pricing without inventing zero payback", () => {
     expect(poolEconomics([account({ apiEquivalent: { microUsd: 0, pricedTokens: 0, unpricedTokens: 0 }, quota: { ...account().quota, directBalanceMicroUsd: 0 } })]))
-      .toMatchObject({ remainingMicroUsd: 0, payback: 0, paybackApproximate: false });
+      .toMatchObject({ remainingEstimate: { microUsd: 0 }, payback: 0, paybackApproximate: false });
     expect(poolEconomics([account({ apiEquivalent: { microUsd: 0, pricedTokens: 0, unpricedTokens: 10 } })]))
       .toMatchObject({ payback: null, paybackApproximate: true });
     expect(poolEconomics([account({ apiEquivalent: { microUsd: 20_000_000, pricedTokens: 100, unpricedTokens: 10 } })]))
@@ -99,17 +99,33 @@ describe("pool economics", () => {
     const secondary = { kind: "secondary" as const, availableBasisPoints: 5_000, explicitlyFull: false, resetAtMs: now + 6 * 86_400_000, windowStartMs: now - 86_400_000, windowMinutes: 10_080, observedAtMs: now };
     const quota = { ...account().quota, directBalanceMicroUsd: null, secondary };
     const quotaWindowUsage = calibratedWeek(now, { availableBasisPoints: 5_000 });
-    expect(poolEconomics([account({ quota, quotaWindowUsage })])).toMatchObject({ remainingMicroUsd: 5_000_000, remainingApproximate: true });
+    expect(poolEconomics([account({ quota, quotaWindowUsage })]))
+      .toMatchObject({ remainingEstimate: { microUsd: 5_000_000, approximate: true } });
     expect(poolEconomics([account({ quota, quotaWindowUsage: { ...quotaWindowUsage, observedAtMs: 9_999 } })]))
-      .toMatchObject({ remainingMicroUsd: null });
+      .toMatchObject({ remainingEstimate: null });
   });
 
   test("linked connections contribute real usage but only one remaining subscription", () => {
     const quotaWindowUsage = calibratedWeek(Date.now(), { availableBasisPoints: 8_400 });
     const quota = { ...account().quota, directBalanceMicroUsd: null };
     const members = ["codex", "bps", "siwc"].map((id) => account({ id, quota, quotaWindowUsage, creditBalanceKey: "synthetic-ledger" }));
-    expect(poolEconomics(members)).toMatchObject({ used: { microUsd: 60_000_000 }, remainingMicroUsd: 8_400_000,
+    expect(poolEconomics(members)).toMatchObject({ used: { microUsd: 60_000_000 }, remainingEstimate: { microUsd: 8_400_000 },
       remainingCount: 1, remainingTotalCount: 1, accountCount: 3 });
+  });
+
+  test("outside usage keeps direct balances and ignores stale forecasts for the same subscription", () => {
+    const now = Date.now();
+    const quotaWindowUsage = calibratedWeek(now);
+    const quota = { ...account().quota, directBalanceMicroUsd: null };
+    const weeklyCapacityCoverage = { ledgerKey: quotaWindowUsage.ledgerKey, mixedUsage: true };
+    const linked = ["codex", "bps", "siwc"].map((id) => account({ id, quota, quotaWindowUsage, weeklyCapacityCoverage }));
+    expect(poolEconomics(linked, now)).toMatchObject({
+      used: { microUsd: 60_000_000 }, remainingEstimate: null, remainingCount: 0, remainingTotalCount: 1,
+    });
+    const cash = { ...linked[0]!, quota: { ...quota, directBalanceMicroUsd: 5_000_000 } };
+    expect(poolEconomics([cash, ...linked.slice(1)], now)).toMatchObject({
+      remainingEstimate: { microUsd: 5_000_000, approximate: false }, remainingCount: 1, remainingTotalCount: 1,
+    });
   });
 
   test("pool sums shared median estimates once per proven ledger", () => {
@@ -120,23 +136,37 @@ describe("pool economics", () => {
     const linked = ["codex", "bps"].map((id) => account({ id, quota, quotaWindowUsage }));
     const total = poolEconomics([...linked, account({ id: "cash" })]);
     expect(total.remainingCount).toBe(2);
-    expect(total.remainingMicroUsd).toBe(9_930_000);
     expect(total.remainingEstimate).toEqual({ microUsd: 9_930_000, approximate: true });
   });
 
   test("direct balances deduplicate only proven identities and use the freshest observation", () => {
     const first = account({ id: "first", creditBalanceKey: "shared", quota: { ...account().quota, updatedAtMs: 1 } });
     const next = account({ id: "next", creditBalanceKey: "shared", quota: { ...account().quota, updatedAtMs: 2, directBalanceMicroUsd: 3_000_000 } });
-    expect(poolEconomics([first, next])).toMatchObject({ remainingMicroUsd: 3_000_000, remainingTotalCount: 1 });
-    expect(poolEconomics([next, first])).toMatchObject({ remainingMicroUsd: 3_000_000 });
-    expect(poolEconomics([account({ id: "a" }), account({ id: "b" })])).toMatchObject({ remainingMicroUsd: 10_000_000, remainingTotalCount: 2 });
+    expect(poolEconomics([first, next])).toMatchObject({ remainingEstimate: { microUsd: 3_000_000 }, remainingTotalCount: 1 });
+    expect(poolEconomics([next, first])).toMatchObject({ remainingEstimate: { microUsd: 3_000_000 } });
+    expect(poolEconomics([account({ id: "a" }), account({ id: "b" })]))
+      .toMatchObject({ remainingEstimate: { microUsd: 10_000_000 }, remainingTotalCount: 2 });
+  });
+
+  test("later unknown evidence cannot wipe a measured zero on the same ledger", () => {
+    const measured = account({ id: "measured", creditBalanceKey: "shared", quota: {
+      ...account().quota, updatedAtMs: 1, directBalanceMicroUsd: 0,
+    } });
+    const unknown = account({ id: "unknown", creditBalanceKey: "shared", quota: {
+      ...account().quota, updatedAtMs: 2, directBalanceMicroUsd: null,
+    } });
+    for (const members of [[measured, unknown], [unknown, measured]]) {
+      expect(poolEconomics(members)).toMatchObject({
+        remainingEstimate: { microUsd: 0, approximate: false }, remainingCount: 1, remainingTotalCount: 1,
+      });
+    }
   });
 
   test("expires pool forecasts even if the member array has not changed", () => {
     const now = Date.now();
     const quotaWindowUsage = calibratedWeek(now);
     const members = [account({ quota: { ...account().quota, directBalanceMicroUsd: null }, quotaWindowUsage })];
-    expect(poolEconomics(members, now).remainingMicroUsd).toBe(5_800_000);
-    expect(poolEconomics(members, quotaWindowUsage.calibration.validUntilMs).remainingMicroUsd).toBeNull();
+    expect(poolEconomics(members, now).remainingEstimate?.microUsd).toBe(5_800_000);
+    expect(poolEconomics(members, quotaWindowUsage.calibration.validUntilMs).remainingEstimate).toBeNull();
   });
 });

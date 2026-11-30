@@ -87,7 +87,7 @@ for (const locale of locales) {
       await page.getByRole("button", { name: "Подключения", exact: true }).click();
       await page.getByRole("button", { name: "Импорт", exact: true }).click();
 
-      const dialog = page.getByRole("dialog", { name: "Импортировать учётные записи" });
+      const dialog = page.getByRole("dialog", { name: "Импорт аккаунтов" });
       await expect(dialog).toBeVisible();
       expect(await dialog.evaluate((element) => {
         const rect = element.getBoundingClientRect();
@@ -96,13 +96,14 @@ for (const locale of locales) {
       expect(await dialog.locator("button span").evaluateAll((items) => items.every((item) => item.scrollWidth <= item.clientWidth))).toBe(true);
       await page.screenshot({ path: `output/playwright/account-import-empty-ru-${theme}-${viewport.width}x${viewport.height}.png` });
 
-      await dialog.getByRole("button", { name: "Выбрать файлы аккаунтов" }).click();
+      await dialog.getByRole("button", { name: "Выбрать файлы" }).click();
       await expect(dialog.getByText("Подготавливаем импорт", { exact: true })).toBeVisible();
       await page.screenshot({ path: `output/playwright/account-import-loading-ru-${theme}-${viewport.width}x${viewport.height}.png` });
       await expect(dialog.getByLabel("Выбрать Imported account для импорта")).toBeChecked();
       await expect(dialog.getByLabel("Выбрать Second imported account для импорта")).toBeChecked();
       await expect(dialog.getByLabel("Выбрать все записи")).toHaveJSProperty("indeterminate", true);
       await expect(dialog.getByText("Описание пакета", { exact: true })).toBeVisible();
+      await dialog.getByText("Описание пакета", { exact: true }).click();
       await expect(dialog.getByRole("heading", { name: "Состав пакета" })).toBeVisible();
       await expect(dialog.locator('.account-plan-badge[data-plan="k12"]')).toHaveCount(3);
       expect(await dialog.locator(".relay-dialog-body").evaluate((body) => {

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "../../bun-playwright";
-import type { OAuthViewBounds, ProxyPoolSummary } from "../../../src/features/relay/api/types";
+import type { OAuthViewBounds, ProxyPoolSummary, SignInNetwork } from "../../../src/features/relay/api/types";
 import { emitTauriEvent, installTauriMock } from "../tauri-mock";
 
 function invokes(page: Page) {
@@ -22,6 +22,26 @@ async function showSignIn(page: Page, locale: "en" | "ru") {
 }
 
 test.use({ deviceScaleFactor: 1.5 });
+
+test("a backdrop click leaves sign-in open without clearing the draft", async ({ page }) => {
+  await installTauriMock(page, { populated: true });
+  const dialog = await openSignIn(page);
+  await expect(dialog.getByRole("button", { name: "Open sign-in page" })).toBeEnabled();
+  await dialog.getByRole("button", { name: "Notes", exact: true }).click();
+  const email = dialog.getByLabel("Email", { exact: true });
+  await email.fill("draft@example.test");
+
+  await page.locator(".relay-modal-backdrop").filter({ has: dialog }).click({ position: { x: 4, y: 4 } });
+  await expect(dialog).toBeVisible();
+  await expect(email).toHaveValue("draft@example.test");
+  await expect(email).toBeFocused();
+  const cancellations = async () => (await invokes(page)).filter(({ command }) => command === "cancel_codex_oauth").length;
+  expect(await cancellations()).toBe(0);
+
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect.poll(cancellations).toBe(1);
+});
 
 test("the native pane follows resize, yields to the proxy picker and hides on completion", async ({ page }) => {
   await installTauriMock(page, { populated: true, proxyCount: 2 });
@@ -52,8 +72,8 @@ test("the native pane follows resize, yields to the proxy picker and hides on co
   await expect.poll(placement).toBeNull();
 });
 
-test("changing the method after opening the form gives the new attempt a closed page", async ({ page }) => {
-  await installTauriMock(page, { populated: true });
+test("opening the form, changing the method and choosing a proxy keep sign-in notes", async ({ page }) => {
+  await installTauriMock(page, { populated: true, proxyCount: 1 });
   await page.addInitScript(() => {
     const host = window as unknown as { __TAURI_INTERNALS__: { invoke: (command: string, args?: Record<string, unknown>, options?: unknown) => Promise<unknown> } };
     const invoke = host.__TAURI_INTERNALS__.invoke.bind(host.__TAURI_INTERNALS__);
@@ -64,16 +84,37 @@ test("changing the method after opening the form gives the new attempt a closed 
     };
   });
   const dialog = await openSignIn(page);
+  const notes = dialog.getByRole("button", { name: "Notes", exact: true });
+  await notes.click();
+  const fields = [
+    ["Email", "draft@example.test"],
+    ["Phone", "+15550000123"],
+    ["Password", "synthetic-draft"],
+    ["2FA secret", "GEZDGNBVGY3TQOJQ"],
+  ].map(([name, value]) => ({ input: dialog.getByLabel(name!, { exact: true }), value: value! }));
+  for (const { input, value } of fields) await input.fill(value);
   await dialog.getByRole("button", { name: "Open sign-in page" }).click();
   await expect(dialog.getByRole("button", { name: "Go to sign-in page" })).toBeEnabled();
+  for (const { input, value } of fields) await expect(input).toHaveValue(value);
   await dialog.getByText("ChatGPT (SIWC)", { exact: true }).click();
   await expect(dialog.getByRole("region", { name: "Sign-in page" })).toHaveText("The sign-in page will appear here.");
   await expect(dialog.getByRole("button", { name: "Open sign-in page" })).toBeEnabled();
+  for (const { input, value } of fields) await expect(input).toHaveValue(value);
   const calls = await invokes(page);
   expect(calls.findLast(({ command }) => command === "update_codex_oauth_view")?.args).toMatchObject({
     loginId: "oauth_synthetic_1", bounds: null,
   });
   expect(calls.some(({ command, args }) => command === "update_codex_oauth_view" && args.loginId === "oauth_synthetic_2")).toBe(false);
+  await notes.click();
+  await notes.click();
+  for (const { input, value } of fields) await expect(input).toHaveValue(value);
+  await dialog.getByRole("button", { name: "Sign in with a proxy" }).click();
+  await expect(dialog.getByRole("button", { name: "Go to sign-in page" })).toBeEnabled();
+  for (const { input, value } of fields) await expect(input).toHaveValue(value);
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await showSignIn(page, "en");
+  for (const { input } of fields) await expect(input).toHaveValue("");
 });
 
 test("left-click uses the only compatible proxy from the fresh pool", async ({ page }) => {
@@ -180,6 +221,86 @@ test("sign-in notes remember both states after closing the dialog and reloading"
   await expect(email).toHaveCount(0);
 });
 
+const networkPreviews = [
+  {
+    network: { fromFile: true, hint: { kind: "last_sign_in", countryCode: "DE" } },
+    labels: ["Прошлый вход (из файла)", "Через прокси", "Страна прокси", "Германия"],
+    width: 1160, height: 760, theme: "dark", image: "sign-in-network.png",
+  },
+  {
+    network: { fromFile: true, hint: { kind: "checked_proxy", countryCode: "DE" } },
+    labels: ["Прокси из файла", "Германия"],
+    width: 840, height: 560, theme: "light", image: "sign-in-proxy-from-file.png",
+  },
+  {
+    network: { fromFile: false, hint: { kind: "last_sign_in" } },
+    labels: ["Последний вход", "Через прокси"],
+    width: 390, height: 620, theme: "dark", image: "sign-in-network-narrow.png",
+  },
+] as const satisfies Array<{
+  network: SignInNetwork;
+  labels: readonly string[];
+  width: number;
+  height: number;
+  theme: "dark" | "light";
+  image: string;
+}>;
+
+for (const { network, labels, width, height, theme, image } of networkPreviews) {
+  test(`sign-in shows ${network.hint.kind} at the bottom of the ${width}px layout`, async ({ page }, testInfo) => {
+    await page.setViewportSize({ width, height });
+    await installTauriMock(page, {
+      populated: true, locale: "ru", theme, accountAuthReason: "invalid_grant", quotaRefreshStatus: "requires_reauth",
+    });
+    await page.addInitScript((signInNetwork) => {
+      const host = window as unknown as { __TAURI_INTERNALS__: { invoke: (command: string, args?: Record<string, unknown>, options?: unknown) => Promise<unknown> } };
+      const invoke = host.__TAURI_INTERNALS__.invoke.bind(host.__TAURI_INTERNALS__);
+      host.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+        if (command === "reveal_local_account_login") return {
+          accountId: args?.["accountId"], email: null, phone: null, password: null,
+          totpSecret: null, totpCode: null, totpExpiresAtMs: null,
+        };
+        const result = await invoke(command, args, options);
+        return command === "start_codex_oauth" && args?.["accountId"]
+          ? { ...result as object, signInNetwork }
+          : result;
+      };
+    }, network);
+    await page.goto("/");
+    await page.getByRole("button", { name: "Подключения", exact: true }).click();
+    await page.getByRole("button", { name: "Требуется вход", exact: true }).first().click();
+    const dialog = page.getByRole("dialog", { name: "Войти", exact: true });
+    const hint = dialog.locator(".oauth-network-hint");
+    await expect(hint.locator("dt, dd")).toHaveText([...labels]);
+    await expect(dialog.getByRole("region", { name: "Страница входа" }))
+      .toHaveText("Здесь откроется страница входа.");
+    const notes = dialog.getByRole("button", { name: "Заметки", exact: true });
+    if (width >= 1000) {
+      await notes.click();
+      await expect(dialog.getByLabel("Почта", { exact: true })).toBeEditable();
+    }
+    await expect(hint).toBeInViewport({ ratio: 1 });
+    await expect(dialog.getByText("Codex", { exact: true })).toBeInViewport({ ratio: 1 });
+    const hintBox = (await hint.boundingBox())!;
+    const notesBox = (await dialog.locator(".oauth-notes-card").boundingBox())!;
+    const paneBox = (await dialog.locator(".oauth-page").boundingBox())!;
+    expect(hintBox.y).toBeGreaterThanOrEqual(notesBox.y + notesBox.height);
+    if (width > 700) {
+      expect(hintBox.x + hintBox.width).toBeLessThan(paneBox.x);
+      expect(Math.abs(hintBox.y + hintBox.height - paneBox.y - paneBox.height)).toBeLessThanOrEqual(4);
+    } else expect(hintBox.y + hintBox.height).toBeLessThan(paneBox.y);
+    expect((await invokes(page)).some(({ command }) => command === "resume_codex_oauth")).toBe(false);
+    await page.mouse.move(0, 0);
+    await dialog.screenshot({ path: testInfo.outputPath(image), scale: "css", animations: "disabled" });
+
+    await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    const newSignIn = await showSignIn(page, "ru");
+    await expect(newSignIn.getByRole("button", { name: "Открыть форму", exact: true })).toBeEnabled();
+    await expect(newSignIn.locator(".oauth-network-hint")).toHaveCount(0);
+  });
+}
+
 for (const [width, height] of [[1160, 760], [840, 560], [390, 620]] as const) {
   test(`notes and the sign-in pane stay separate at ${width}px`, async ({ page }, testInfo) => {
     const locale = width === 390 ? "en" : "ru";
@@ -237,74 +358,41 @@ for (const [width, height] of [[1160, 760], [840, 560], [390, 620]] as const) {
   });
 }
 
-test("provider edit actions use the launcher menu and hide the native pane while open", async ({ page }) => {
-  await installTauriMock(page, { populated: true, locale: "ru" });
-  const dialog = await openSignIn(page, "ru");
-  await dialog.getByRole("button", { name: "Открыть форму", exact: true }).click();
-  await expect(dialog.getByRole("button", { name: "Перейти к форме", exact: true })).toBeEnabled();
-  await expect.poll(async () => (await invokes(page)).findLast(({ command }) => command === "update_codex_oauth_view")?.args.bounds).toBeTruthy();
-  const context = { loginId: "oauth_synthetic", requestId: "synthetic-menu", x: 30, y: 80, canCopy: true, canCut: true, canPaste: true, canSelectAll: true };
-  await emitTauriEvent(page, "relay-oauth-edit-menu", context);
-  const menu = page.getByRole("menu", { name: "Контекстное меню", exact: true });
-  await expect(menu).toBeVisible();
-  await expect(menu.getByRole("menuitem")).toHaveCount(4);
-  await expect.poll(async () => (await invokes(page)).findLast(({ command }) => command === "update_codex_oauth_view")?.args.bounds).toBeNull();
-  await page.screenshot({ path: "output/playwright/sign-in-launcher-edit-menu.png" });
-  await menu.getByRole("menuitem", { name: "Копировать", exact: true }).click();
-  await expect(menu).toHaveCount(0);
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("synthetic selection");
-  expect((await invokes(page)).filter(({ command }) => command === "edit_codex_oauth_view").map(({ args }) => args.action)).toEqual(["read", "dismiss"]);
-  await emitTauriEvent(page, "relay-oauth-edit-menu", { ...context, requestId: "paste-menu" });
-  await menu.getByRole("menuitem", { name: "Вставить", exact: true }).click();
-  await expect(menu).toHaveCount(0);
-  expect((await invokes(page)).findLast(({ command }) => command === "edit_codex_oauth_view")?.args).toEqual({ loginId: context.loginId, requestId: "paste-menu", action: "paste", value: "synthetic selection" });
-  await emitTauriEvent(page, "relay-oauth-edit-menu", { ...context, requestId: "select-menu" });
-  await menu.getByRole("menuitem", { name: "Выделить всё", exact: true }).click();
-  await expect(menu).toHaveCount(0);
-  expect((await invokes(page)).findLast(({ command }) => command === "edit_codex_oauth_view")?.args.action).toBe("selectAll");
-  await emitTauriEvent(page, "relay-oauth-edit-menu", { ...context, requestId: "cancel-menu" });
-  await expect(menu).toBeVisible();
-  await page.keyboard.press("Escape");
-  await expect(menu).toHaveCount(0);
-  await expect(dialog).toBeVisible();
-  await emitTauriEvent(page, "relay-oauth-edit-menu", { ...context, loginId: "old-attempt" });
-  await expect(menu).toHaveCount(0);
-  await emitTauriEvent(page, "relay-oauth-edit-menu", { ...context, requestId: "readonly-menu", canCut: false, canPaste: false });
-  await expect(menu.getByRole("menuitem")).toHaveCount(2);
-  await expect(menu.getByRole("menuitem", { name: "Вставить", exact: true })).toHaveCount(0);
-  await page.keyboard.press("Escape");
-  await emitTauriEvent(page, "relay-oauth-edit-menu", { ...context, requestId: "close-menu" });
-  await expect(menu).toBeVisible();
-  await emitTauriEvent(page, "relay-oauth-status", { loginId: context.loginId, status: "callback_received" });
-  await expect(menu).toHaveCount(0);
-  await expect.poll(async () => (await invokes(page)).findLast(({ command }) => command === "edit_codex_oauth_view")?.args).toEqual({ loginId: context.loginId, requestId: "close-menu", action: "dismiss" });
-  await emitTauriEvent(page, "relay-oauth-edit-menu", { ...context, requestId: "late-menu" });
-  await expect(menu).toHaveCount(0);
-});
-
-test("provider cut keeps the selection when copying fails and can retry", async ({ page }) => {
+test("right-click in the sign-in pane does not open a Relay menu or hide the pane", async ({ page }) => {
   await installTauriMock(page, { populated: true });
   const dialog = await openSignIn(page);
   await dialog.getByRole("button", { name: "Open sign-in page", exact: true }).click();
-  await expect.poll(async () => (await invokes(page)).findLast(({ command }) => command === "update_codex_oauth_view")?.args.bounds).toBeTruthy();
-  const context = { loginId: "oauth_synthetic", requestId: "cut-menu", x: 30, y: 80, canCopy: true, canCut: true, canPaste: true, canSelectAll: true };
-  await emitTauriEvent(page, "relay-oauth-edit-menu", context);
-  const menu = page.getByRole("menu");
-  await expect(menu).toBeVisible();
-  await page.evaluate(() => {
-    const exec = document.execCommand.bind(document);
-    let fail = true;
-    document.execCommand = (command, ...args) => {
-      if (command === "copy" && fail) { fail = false; return false; }
-      return exec(command, ...args);
-    };
+  await expect(dialog.getByRole("button", { name: "Go to sign-in page" })).toBeEnabled();
+  const placements = async () => (await invokes(page)).filter(({ command }) => command === "update_codex_oauth_view");
+  const before = (await placements()).length;
+  expect((await placements()).at(-1)?.args.bounds).toBeTruthy();
+  await dialog.locator(".oauth-page-slot").click({ button: "right" });
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  expect((await placements()).slice(before).every(({ args }) => args.bounds !== null)).toBe(true);
+});
+
+test("sign-in notes leave right-click editing to WebView without hiding the form", async ({ page }) => {
+  await installTauriMock(page, { populated: true });
+  const dialog = await openSignIn(page);
+  await dialog.getByRole("button", { name: "Notes", exact: true }).click();
+  const email = dialog.getByLabel("Email", { exact: true });
+  await email.fill("synthetic@example.test");
+  await dialog.getByRole("button", { name: "Open sign-in page", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "Go to sign-in page", exact: true })).toBeEnabled();
+
+  const before = (await invokes(page)).length;
+  await email.press("ControlOrMeta+A");
+  expect(await email.evaluate((input) => input.dispatchEvent(
+    new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }),
+  ))).toBe(true);
+  await email.click({ button: "right" });
+  await expect(email).toBeFocused();
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await page.locator(".relay-modal-backdrop").filter({ has: dialog }).click({
+    button: "right", position: { x: 4, y: 4 },
   });
-  const cut = menu.getByRole("menuitem", { name: "Cut", exact: true });
-  await cut.click();
-  await expect(cut).toBeEnabled();
-  expect((await invokes(page)).filter(({ command }) => command === "edit_codex_oauth_view").map(({ args }) => args.action)).toEqual(["read"]);
-  await cut.click();
-  await expect(menu).toHaveCount(0);
-  expect((await invokes(page)).filter(({ command }) => command === "edit_codex_oauth_view").map(({ args }) => args.action)).toEqual(["read", "read", "cut"]);
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("synthetic selection");
+  await expect(dialog).toBeVisible();
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  expect((await invokes(page)).slice(before).some(({ command, args }) =>
+    command === "update_codex_oauth_view" && args.bounds === null)).toBe(false);
 });

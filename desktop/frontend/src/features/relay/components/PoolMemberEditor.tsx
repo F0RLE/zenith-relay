@@ -6,8 +6,10 @@ import { relayCommands } from "../api/commands";
 import { SourcePriceEditor } from "./SourcePriceEditor";
 import { parseSourcePriceDrafts, sourcePriceDrafts, type SourcePriceDrafts } from "./sourcePriceEditorModel";
 import { Button, Dialog, OptionMenu, Tabs, ToggleSwitch } from "./Ui";
-import { toggle, type PoolMember } from "../poolHelpers";
-import { groupModels, memberModelCatalog, modelIdKey, orderModelIdsBySnapshot } from "../modelGroups";
+import { toggle } from "../../../../../../shared/frontend/collectionHelpers";
+import type { PoolMember } from "../poolHelpers";
+import { groupModels, modelIdKey } from "../../../../../../shared/frontend/modelCatalog";
+import { memberModelCatalog, orderModelIdsBySnapshot } from "../modelCatalogSnapshot";
 import { useRelayState } from "../state/RelayStateProvider";
 import {
   modelSelectionForMember,

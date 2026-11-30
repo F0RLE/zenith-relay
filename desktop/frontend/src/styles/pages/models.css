@@ -626,6 +626,11 @@
   background: transparent;
 }
 
+.member-model-search:has(> input:focus-visible) {
+  outline: var(--desktop-focus-outline);
+  outline-offset: 1px;
+}
+
 .member-model-rules ul {
   margin: 0;
   padding: 0;

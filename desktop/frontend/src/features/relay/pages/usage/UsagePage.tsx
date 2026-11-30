@@ -1,11 +1,11 @@
-import "../../../../styles/pages/usage.css";
+import "../../../../../../../shared/frontend/styles/pages/usage.css";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CalendarDays, Download, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { relayCommands } from "../../api/commands";
 import type { UsageQuery, UsageTotals } from "../../api/types";
 import { ActionMenu, ActionMenuItem, Button, IconButton, OptionMenu, PageHeader, Tabs, useConfirm } from "../../components/Ui";
-import { orderModelIdsBySnapshot } from "../../modelGroups";
+import { orderModelIdsBySnapshot } from "../../modelCatalogSnapshot";
 import { useRelayState } from "../../state/RelayStateProvider";
 import { OPERATION_CANCELLED } from "../../state/relayOperationModel";
 import { useRelayUsageContext } from "../../state/relayStateContext";
@@ -20,7 +20,7 @@ import { CompactNumber } from "./usageReportParts";
 import { UsageMetric } from "./UsageMetric";
 import { UsagePagination } from "./UsagePagination";
 import { AccountUsageSummary } from "./AccountUsageSummary";
-import { physicalRequestRows, totalsFromRows, usageRowsFromLocal, type UsageRow } from "./usageData";
+import { physicalRequestRows, usageRowsFromLocal, type UsageRow } from "./usageData";
 import { formatUsageApiEquivalent } from "./usageFormatting";
 import { formatFullNumber } from "../../usageTotals";
 import { clearOverviewAnalytics } from "../overview/overviewAnalyticsCache";
@@ -38,7 +38,7 @@ const REQUEST_SEARCH_DEBOUNCE_MS = 250;
 
 export function UsagePage() {
   const { t, i18n } = useTranslation();
-  const { mode, runtime, busy, perform, accountDisplayName } = useRelayState();
+  const { mode, runtime, busy, perform } = useRelayState();
   const { usageRevision, localUsagePage, localUsageQueryKey, getCachedLocalUsage, loadLocalUsage, invalidateLocalUsage } = useRelayUsageContext();
   const confirm = useConfirm();
   const [view, setView] = useState<View>("requests");
@@ -120,7 +120,7 @@ export function UsagePage() {
   const displayedUsagePage = useRef(usagePage);
   displayedUsagePage.current = usagePage;
   const filterChoices = useLazyUsageFilterOptions(usageQuery, usageRevision, usagePage?.filterOptions, () => setUsageError(true));
-  const reportComplete = usagePage !== null && usagePage.hasMore === undefined;
+  const report = usagePage?.hasMore === undefined ? usagePage : null;
 
   useEffect(() => {
     if (!runtimeReady || !usageSupported) {
@@ -165,10 +165,6 @@ export function UsagePage() {
   // after a successful read.
   const awaitingReport = usageSupported && !usagePage && !usageError;
   const reportBusy = usageLoading || requestSearchPending || awaitingReport;
-  const totals = usagePage?.totals ?? totalsFromRows(rows);
-  const averageGenerationSpeed = observedTokensPerSecond(totals.generationOutputTokens, totals.generationMs);
-  const averageE2eSpeed = observedTokensPerSecond(totals.speedOutputTokens, totals.speedDurationMs);
-  const successRate = totals.requests ? Math.round(totals.successfulRequests / totals.requests * 100) : null;
   const timeFormatter = useMemo(() => new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "medium" }), [locale]);
   const formatTime = useCallback((timestamp: string) => timeFormatter.format(new Date(timestamp)), [timeFormatter]);
   const resetPage = (work: () => void) => { work(); setPage(1); detailsRef.current?.close(); };
@@ -208,11 +204,6 @@ export function UsagePage() {
     }, "feedback.cleared", { backgroundRefresh: true });
   };
   const canClear = mode === "local";
-  const modelGroups = usagePage?.models;
-  const poolMemberGroups = useMemo(() => usagePage?.poolMembers?.map((group) => ({
-    ...group,
-    label: accountLabels.get(group.key) ?? sourceLabels.get(group.key) ?? group.label ?? t("common.unknown"),
-  })), [accountDisplayName, accountLabels, mode, sourceLabels, t, usagePage?.poolMembers]);
   const modelOptionIds = useMemo(() => orderModelIdsBySnapshot(
     [
       ...(filterChoices.options?.models ?? runtime?.gateway.models?.map((model) => model.id) ?? []),
@@ -363,25 +354,17 @@ export function UsagePage() {
       onRequestChange={setRequestQuery}
     /> : null}
     {usagePage ? <>
-    {reportComplete && visibleSummaryMetrics.length ? (
-      <UsageSummary
-        visibleMetrics={visibleSummaryMetrics}
-        totals={totals}
-        successRate={successRate}
-        generationSpeed={averageGenerationSpeed}
-        e2eSpeed={averageE2eSpeed}
-        language={i18n.language}
-        locale={i18n.resolvedLanguage ?? i18n.language}
-      />
-    ) : null}
-    {reportComplete && selectedAccount && view !== "errors" ? <AccountUsageSummary account={selectedAccount} totals={totals} /> : null}
+    {report ? <UsageSummary visibleMetrics={visibleSummaryMetrics} totals={report.totals} /> : null}
+    {report && selectedAccount && view !== "errors" ? <AccountUsageSummary account={selectedAccount} totals={report.totals} /> : null}
     {view === "requests" ? <RequestsView
       rows={rows}
       formatTime={formatTime}
       onSelect={selectRequest}
     /> : null}
-    {view === "models" ? <AggregateView rows={rows} {...(modelGroups ? { groups: modelGroups } : {})} field="model" empty={t("usage.empty")} /> : null}
-    {view === "connections" ? <AggregateView rows={rows} {...(poolMemberGroups ? { groups: poolMemberGroups } : {})} field="connection" empty={t("usage.empty")} /> : null}
+    {view === "models" && report ? <AggregateView groups={report.models} field="model" /> : null}
+    {view === "connections" && report ? <AggregateView groups={report.poolMembers} field="connection"
+      labelForGroup={({ key, label }) => accountLabels.get(key) ?? sourceLabels.get(key) ?? label ?? t("common.unknown")}
+    /> : null}
     {view === "errors" ? <ErrorsView rows={errorRows} formatTime={formatTime} onSelect={selectRequest} /> : null}
     </> : null}
     {usageError ? <div role="alert" className="form-note error-text">
@@ -402,24 +385,14 @@ export function UsagePage() {
   </section>;
 }
 
-function UsageSummary({
-  visibleMetrics,
-  totals,
-  successRate,
-  generationSpeed,
-  e2eSpeed,
-  language,
-  locale,
-}: {
+function UsageSummary({ visibleMetrics, totals }: {
   visibleMetrics: UsageSummaryMetric[];
   totals: UsageTotals;
-  successRate: number | null;
-  generationSpeed: number | null;
-  e2eSpeed: number | null;
-  language: string;
-  locale: string;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const language = i18n.language;
+  const locale = i18n.resolvedLanguage ?? language;
+  const successRate = totals.requests ? Math.round(totals.successfulRequests / totals.requests * 100) : null;
   const speedUnit = t("usage.tokensPerSecondUnit");
   return (
     <section className="usage-overview" aria-label={t("usage.summary")}>
@@ -467,14 +440,14 @@ function UsageSummary({
         {visibleMetrics.includes("generationSpeed") ? (
           <UsageMetric
             label={t("usage.generationSpeed")}
-            value={formatTokenSpeed(generationSpeed, locale, speedUnit)}
+            value={formatTokenSpeed(observedTokensPerSecond(totals.generationOutputTokens, totals.generationMs), locale, speedUnit)}
             title={t("usage.generationSpeedHint")}
           />
         ) : null}
         {visibleMetrics.includes("e2eSpeed") ? (
           <UsageMetric
             label={t("usage.summaryMetrics.e2eSpeed")}
-            value={formatTokenSpeed(e2eSpeed, locale, speedUnit)}
+            value={formatTokenSpeed(observedTokensPerSecond(totals.speedOutputTokens, totals.speedDurationMs), locale, speedUnit)}
           />
         ) : null}
         </div> : null}

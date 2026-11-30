@@ -1,13 +1,22 @@
 import type { CandidateRuntimeSnapshot, SourceSummary } from "../../api/types";
-import { compareStableText } from "../../poolHelpers";
+import { compareStableText, createQueryMatcher } from "../../../../../../../shared/frontend/collectionHelpers";
 import { compareRoutingOrder } from "../../routingOrder";
-import { effectiveSourceProtocolBindings } from "../../sourceProtocolBindings";
+import { sourceProtocolCapabilities } from "../../../../../../../shared/frontend/sourceProtocolBindings";
 import { sourceHost } from "../../sourceUrl";
-import { matchesQuery } from "./connectionHelpers";
 
-export type SourceSortColumn = "status" | "name" | "server" | "models";
-export type SourceSortKey = "runtime" | SourceSortColumn;
+export type SourceSortKey = "runtime" | "status" | "name" | "server" | "models";
 export type SourceSortDirection = "asc" | "desc";
+
+const protocolsBySource = new WeakMap<SourceSummary, ReturnType<typeof sourceProtocolCapabilities>>();
+
+/** Search and launch share validated routes for the same immutable runtime source. */
+export function sourceListProtocols(source: SourceSummary) {
+  const current = protocolsBySource.get(source);
+  if (current) return current;
+  const capabilities = sourceProtocolCapabilities(source);
+  protocolsBySource.set(source, capabilities);
+  return capabilities;
+}
 
 /** Saved source readiness, evaluated independently of pool membership. */
 export function sourceStatus(
@@ -38,34 +47,21 @@ const sourceStatusRank: Record<SourceSummary["operationalStatus"], number> = {
   rotation: 3,
 };
 
-function sourceSortValue(source: SourceSummary, key: SourceSortColumn) {
-  switch (key) {
-    case "status": return sourceStatusRank[source.operationalStatus];
-    case "server": return sourceHost(source.baseUrl);
-    case "models": return source.models.length;
-    case "name": return source.name;
-  }
-}
-
-export function compareSources(
-  left: SourceSummary,
-  right: SourceSummary,
+function sourceComparator(
   key: SourceSortKey,
-  direction: SourceSortDirection,
+  visible: readonly SourceSummary[],
   runtimePosition: ReadonlyMap<string, number>,
-) {
-  if (key === "runtime") {
-    return compareRoutingOrder(left.id, right.id, runtimePosition)
-      || compareStableText(left.name, right.name)
-      || compareStableText(left.id, right.id);
+): (left: SourceSummary, right: SourceSummary) => number {
+  switch (key) {
+    case "runtime": return (left, right) => compareRoutingOrder(left.id, right.id, runtimePosition);
+    case "status": return (left, right) => sourceStatusRank[left.operationalStatus] - sourceStatusRank[right.operationalStatus];
+    case "models": return (left, right) => left.models.length - right.models.length;
+    case "name": return (left, right) => compareStableText(left.name, right.name);
+    case "server": {
+      const hosts = new Map(visible.map((source) => [source, sourceHost(source.baseUrl)]));
+      return (left, right) => compareStableText(hosts.get(left)!, hosts.get(right)!);
+    }
   }
-  const leftValue = sourceSortValue(left, key);
-  const rightValue = sourceSortValue(right, key);
-  const primary = typeof leftValue === "number" && typeof rightValue === "number"
-    ? leftValue - rightValue
-    : compareStableText(String(leftValue), String(rightValue));
-  if (primary) return direction === "asc" ? primary : -primary;
-  return compareStableText(left.name, right.name) || compareStableText(left.id, right.id);
 }
 
 export function filterAndSortSources(
@@ -75,13 +71,15 @@ export function filterAndSortSources(
   direction: SourceSortDirection,
   runtimePosition: ReadonlyMap<string, number>,
 ) {
-  return sources
-    .filter((source) => matchesQuery(
-      query,
-      source.name,
-      source.baseUrl,
-      effectiveSourceProtocolBindings(source).map((binding) => binding.wireApi),
-      source.models,
-    ))
-    .sort((left, right) => compareSources(left, right, key, direction, runtimePosition));
+  const matches = createQueryMatcher(query);
+  const visible = matches
+    ? sources.filter((source) => matches(source.name, source.baseUrl, source.models)
+      || matches(sourceListProtocols(source).protocols))
+    : [...sources];
+  if (visible.length < 2) return visible;
+  const compare = sourceComparator(key, visible, runtimePosition);
+  const order = key !== "runtime" && direction === "desc" ? -1 : 1;
+  return visible.sort((left, right) => order * compare(left, right)
+    || compareStableText(left.name, right.name)
+    || compareStableText(left.id, right.id));
 }

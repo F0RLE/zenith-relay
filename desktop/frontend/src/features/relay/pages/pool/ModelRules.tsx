@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { BrainCircuit, ChevronDown, ChevronRight, GripVertical } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { reorderById } from "../../../../../../../shared/frontend/modelCatalog";
 import { relayCommands } from "../../api/commands";
 import type { DefaultServiceTier, ModelSummary } from "../../api/types";
 import { Dialog, EmptyState, IconButton, ToggleSwitch } from "../../components/Ui";
@@ -20,7 +21,6 @@ import {
   normalizeReasoningSelection,
   pendingModelEnabled,
   reconcilePendingModelEnabled,
-  reorderById,
   reorderModelGroups,
   supportedReasoningLevels,
 } from "./modelRulesModel";

@@ -6,7 +6,7 @@ import { en } from "../src/i18n/locales/en";
 import { ru } from "../src/i18n/locales/ru";
 import type { AccountSummary, CandidateRuntimeSnapshot } from "../src/features/relay/api/types";
 import { currentAccountErrorCode, transientCandidateTone } from "../src/features/relay/accountStatus";
-import { formatDetailedRemainingTime, formatRemainingTime, quotaWindowLabel } from "../src/features/relay/quotaFormatting";
+import { formatDetailedRemainingTime, formatRemainingTime, quotaWindowLabel } from "../../../shared/frontend/quotaFormatting";
 import { sanitizeFeedbackError } from "../src/features/relay/state/feedback";
 
 describe("Relay translations", () => {

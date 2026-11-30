@@ -1,6 +1,6 @@
 export type RelayMode = "local" | "hosted";
 export type PageId = "overview" | "connections" | "pool" | "integrations" | "usage" | "profiles" | "settings" | "help";
-export type DefaultServiceTier = "standard" | "fast" | "ultrafast";
+export type { DefaultServiceTier } from "../../../../../../../shared/frontend/quota";
 export type ToolPolicyMode = "pass_through" | "automatic";
 export type ToolPolicy = {
   mode: ToolPolicyMode;

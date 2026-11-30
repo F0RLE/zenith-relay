@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { relayCommands } from "../../api/commands";
 import type { WeeklyCapacityReport } from "../../api/types/weeklyCapacity";
 import { OptionMenu } from "../../components/Ui";
-import { formatScaledUsd } from "../../currencyFormatting";
+import { formatScaledUsd } from "../../../../../../../shared/frontend/currencyFormatting";
 import { OverviewChart } from "./OverviewAnalytics";
 import { DAY_MS, HOUR_MS, type WindowBucket } from "./overviewAnalyticsModel";
 import { cachedCapacity, capacityCurrent, capacityModelOptions, formatCapacityEstimate, loadCapacity, nextCapacityExpiry } from "./weeklyCapacityModel";

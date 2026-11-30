@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { pricedUsd } from "../src/features/relay/currencyFormatting";
+import { pricedUsd } from "../../../shared/frontend/currencyFormatting";
 import { formatUsageApiEquivalent } from "../src/features/relay/pages/usage/usageFormatting";
 
 describe("priced usage display", () => {

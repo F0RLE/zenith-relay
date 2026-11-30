@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { reorderById } from "../../../shared/frontend/modelCatalog";
 import type { ModelSummary } from "../src/features/relay/api/types";
-import { orderModelIdsBySnapshot } from "../src/features/relay/modelGroups";
+import { orderModelIdsBySnapshot } from "../src/features/relay/modelCatalogSnapshot";
 import {
   completeModelDisplayOrder,
   modelSignature,
@@ -8,7 +9,6 @@ import {
   modelShowsContextControl,
   modelShowsReasoningControl,
   normalizeReasoningSelection,
-  reorderById,
   reorderModelGroups,
   supportedReasoningLevels,
   pendingModelEnabled,

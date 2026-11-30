@@ -1,4 +1,5 @@
 import type { AccountSummary, CandidateRuntimeSnapshot, OperationalStatus } from "./api/types";
+import { hasBaseQuotaCounters } from "../../../../../shared/frontend/quotaFormatting";
 
 export function canDisplayAccountQuota(account: AccountSummary): boolean {
   return account.authState.state === "active" && account.secretAvailable
@@ -11,6 +12,19 @@ const operationalStatusOrder: Record<OperationalStatus, number> = {
   unavailable: 2,
   disabled: 3,
 };
+const terminalBlockReasons = new Set([
+  "disabled",
+  "secret_unavailable",
+  "proxy_unavailable",
+  "auth_error",
+  "checkpoint",
+  "captcha",
+  "subscription_forbidden",
+  "account_unhealthy",
+]);
+
+type RuntimeWaitStatus = "quotaWait" | "cooldown" | "busy";
+export type MemberDisplayStatus = OperationalStatus | RuntimeWaitStatus | "draining";
 
 /** Presentation groups only; dispatch priority stays owned by the scheduler. */
 export function compareOperationalStatus(left: OperationalStatus, right: OperationalStatus) {
@@ -24,8 +38,16 @@ export function operationalStatusTone(status: OperationalStatus): "ready" | "war
   return "disabled";
 }
 
+/** A bare unavailable preview does not imply a specific wait. */
+export function candidateWaitStatus(candidate?: CandidateRuntimeSnapshot): RuntimeWaitStatus | undefined {
+  if (candidate?.available !== false) return undefined;
+  if (candidate.quotaWait) return "quotaWait";
+  if (candidate.nextRetryAtMs != null) return "cooldown";
+  return candidate.capacityWait ? "busy" : undefined;
+}
+
 /** Runtime waits narrow readiness without hiding account-owned blocking states. */
-export function accountDisplayStatus(account: AccountSummary, candidate?: CandidateRuntimeSnapshot): OperationalStatus | "cooldown" | "busy" | "draining" {
+export function accountDisplayStatus(account: AccountSummary, candidate?: CandidateRuntimeSnapshot): MemberDisplayStatus {
   if (!account.enabled) return "disabled";
   if (account.draining) return "draining";
   if (account.operationalStatus === "disabled") return "disabled";
@@ -34,12 +56,18 @@ export function accountDisplayStatus(account: AccountSummary, candidate?: Candid
     || account.health === "unhealthy" || account.health === "blocked") return "unavailable";
   if (account.routingBlockReason && account.routingBlockReason !== "quota_exhausted"
     && account.routingBlockReason !== "not_in_pool") return "unavailable";
-  if (candidate?.available === false) {
-    if (candidate.quotaWait) return "quotaWait";
-    if (candidate.nextRetryAtMs != null) return "cooldown";
-    if (candidate.capacityWait) return "busy";
-  }
+  const wait = candidateWaitStatus(candidate);
+  if (wait) return wait;
+  // A fresh scheduler read can arrive before the account summary refresh.
+  if (candidate?.available && account.inPool && !account.routeInactive && account.operationalStatus === "quotaWait"
+    && !account.routingBlockReason && !account.quota.limitReached) return "rotation";
   return account.operationalStatus;
+}
+
+export function accountStatusLabelKey(account: Pick<AccountSummary, "oauthClientKind">, status: ReturnType<typeof accountDisplayStatus>, candidate?: CandidateRuntimeSnapshot) {
+  return status === "quotaWait" && account.oauthClientKind === "siwc" && !candidate?.linkedQuotaWait
+    ? "pool.memberStatus.siwcQuotaWait"
+    : `pool.memberStatus.${status}` as const;
 }
 
 /** Shared account indicator; monitoring errors never override routing blocks. */
@@ -78,8 +106,7 @@ export function transientCandidateTone(
 }
 
 export function isCodexOauthAccountEligible(account: AccountSummary) {
-  return account.oauthClientKind !== "excel_bps" && !account.recoveryRequired && !account.draining
-    && canLaunchCodexAccount(account) && account.authState.state === "active";
+  return !account.draining && canLaunchCodexAccount(account) && account.authState.state === "active";
 }
 
 function requiresAccountReauthentication(account: Pick<AccountSummary, "authState" | "routingBlockReason">) {
@@ -100,22 +127,11 @@ export function canLaunchCodexAccount(account: Pick<AccountSummary, "oauthClient
   if (!account.enabled || !account.secretAvailable || account.proxyAvailable === false || requiresAccountReauthentication(account)) return false;
   if (account.clientAuthStatus === "login_required") return false;
   if (account.authState.state === "error" || account.health === "unhealthy" || account.health === "blocked") return false;
-  const terminalBlockReasons = new Set([
-    "disabled",
-    "secret_unavailable",
-    "proxy_unavailable",
-    "auth_error",
-    "checkpoint",
-    "captcha",
-    "subscription_forbidden",
-    "account_unhealthy",
-  ]);
   return !terminalBlockReasons.has(account.routingBlockReason ?? "");
 }
 
 function hasOwnQuotaMonitoring(account: Pick<AccountSummary, "oauthClientKind" | "quota">) {
-  return account.oauthClientKind !== "siwc" || Boolean(account.quota.primary || account.quota.secondary
-    || account.quota.supplemental?.length || account.quota.limitReached);
+  return account.oauthClientKind !== "siwc" || account.quota.limitReached || hasBaseQuotaCounters(account.quota);
 }
 
 /** A selected route's sign-in requirement always takes precedence over monitoring. */
@@ -170,9 +186,7 @@ export function accountErrorTranslationKey(code: string) {
   if (normalized === "models_forbidden") return "accounts.importFailureReasons.modelsForbidden";
   if (normalized === "models_endpoint_not_found") return "accounts.errors.modelsEndpointNotFound";
   if (normalized === "models_http_status") return "accounts.importFailureReasons.modelsHttpStatus";
-  const endpointPermission = normalized === "quota_forbidden" || normalized === "subscription_forbidden";
-  if (normalized === "subscription_forbidden") return "accounts.errors.blocked";
-  if (!endpointPermission && /forbidden|blocked/.test(normalized)) return "accounts.errors.blocked";
+  if (normalized !== "quota_forbidden" && /forbidden|blocked/.test(normalized)) return "accounts.errors.blocked";
   if (/rate.?limit|too_many/.test(normalized)) return "accounts.errors.rateLimited";
   if (normalized === "models_timeout") return "accounts.errors.modelsTimeout";
   if (normalized === "models_transport") return "accounts.errors.modelsConnection";

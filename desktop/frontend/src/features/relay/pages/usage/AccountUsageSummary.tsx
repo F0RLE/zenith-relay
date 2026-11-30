@@ -2,11 +2,10 @@ import { Activity, CreditCard } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { AccountSummary, UsageTotals } from "../../api/types";
-import { canDisplayAccountQuota } from "../../accountStatus";
-import { accountLifetimeEconomics, accountPaybackHint, buildAccountValueProjection, formatAccountPayback, formatRemainingApiEquivalent, remainingValueDeadlines, remainingValueHint } from "../../accountEconomics";
-import { useRelativeTimeClock } from "../../hooks/useRelativeTimeClock";
-import { formatAccountValueMicroUsd } from "../../poolFormatting";
-import { formatDetailedRemainingTime, formatQuotaRemaining, formatWindowDuration } from "../../quotaFormatting";
+import { accountPaybackHint, formatAccountPayback, formatRemainingApiEquivalent, remainingValueHint } from "../../accountEconomics";
+import { useAccountValueProjection } from "../../hooks/useAccountValueProjection";
+import { formatAccountValueMicroUsd } from "../../../../../../../shared/frontend/accountEconomics";
+import { formatDetailedRemainingTime, formatQuotaRemaining, formatWindowDuration } from "../../../../../../../shared/frontend/quotaFormatting";
 import { UsageMetric } from "./UsageMetric";
 import { formatUsageApiEquivalent } from "./usageFormatting";
 
@@ -15,24 +14,12 @@ export function AccountUsageSummary({ account, totals }: { account: AccountSumma
   const [calculationOpen, setCalculationOpen] = useState(false);
   const calculationRef = useRef<HTMLDetailsElement>(null);
   const locale = i18n.resolvedLanguage ?? i18n.language;
-  const economics = accountLifetimeEconomics(account);
-  const showRemaining = canDisplayAccountQuota(account);
-  const nowMs = useRelativeTimeClock(showRemaining ? [
-    account.quota.primary?.resetAtMs,
-    account.quota.secondary?.resetAtMs,
-    ...remainingValueDeadlines(account.quotaWindowUsage),
-  ] : []);
-  const { purchaseCostMicroUsd: purchaseCost, remainingApiEquivalent, payback, approximate } = buildAccountValueProjection(
-    economics.apiEquivalent,
-    showRemaining ? account.quota : undefined,
-    showRemaining ? account.quotaWindowUsage : undefined,
-    economics.purchaseCostMicroUsd,
-    nowMs,
-  );
-  const paybackTitle = accountPaybackHint(economics.apiEquivalent, purchaseCost, locale, t);
+  const { apiEquivalent, showQuota, showRemaining, nowMs, purchaseCostMicroUsd: purchaseCost, remainingApiEquivalent, payback, approximate } =
+    useAccountValueProjection(account, { showQuotaResets: true });
+  const paybackTitle = accountPaybackHint(apiEquivalent, purchaseCost, locale, t);
   const windows = (["primary", "secondary"] as const)
     .map((kind) => ({ kind, quota: account.quota[kind] }))
-    .filter(({ quota }) => showRemaining && Boolean(quota));
+    .filter(({ quota }) => showQuota && Boolean(quota));
 
   useEffect(() => {
     if (!calculationOpen) return;

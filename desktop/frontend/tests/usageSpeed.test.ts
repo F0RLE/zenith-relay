@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatTokenSpeed, tokenSpeed } from "../src/features/relay/usageSpeed";
+import { formatTokenSpeed, observedTokensPerSecond, tokenSpeed } from "../src/features/relay/usageSpeed";
 
 describe("usage token speed", () => {
   test("measures tokens after the first output over generation time", () => {
@@ -28,8 +28,15 @@ describe("usage token speed", () => {
   });
 
   test("ignores buffered outliers above the reasonable throughput limit", () => {
+    expect(tokenSpeed({ success: true, outputTokens: 51, durationMs: 50 })).toBe(1000);
     expect(tokenSpeed({ success: true, outputTokens: 52, durationMs: 50 })).toBeNull();
     expect(tokenSpeed({ success: true, outputTokens: 51, durationMs: 51 })).toBeCloseTo(980.3922, 4);
     expect(tokenSpeed({ success: true, outputTokens: 11, durationMs: 100 })).toBe(100);
+  });
+
+  test("does not display zero aggregate sample tokens as a measured speed", () => {
+    expect(observedTokensPerSecond(0, 200)).toBeNull();
+    expect(observedTokensPerSecond(20, 0)).toBeNull();
+    expect(observedTokensPerSecond(20, 200)).toBe(100);
   });
 });

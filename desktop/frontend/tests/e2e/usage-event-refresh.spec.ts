@@ -1,13 +1,14 @@
 import { expect, test, type Page } from "../bun-playwright";
-import { emitTauriEvent, installTauriMock } from "./tauri-mock";
+import type { LocalUsagePage } from "../../src/features/relay/api/types";
+import { emitTauriEvent, installTauriMock, type MockOptions } from "./tauri-mock";
 
 const usageReads = (page: Page) => page.evaluate(() => (window as unknown as {
   __TAURI_TEST_INVOKES__: Array<{ command: string }>;
 }).__TAURI_TEST_INVOKES__.filter(({ command }) => command === "get_local_usage_page").length);
 
-async function openUsage(page: Page) {
+async function openUsage(page: Page, options: MockOptions = {}) {
   await page.clock.install();
-  await installTauriMock(page, { locale: "en" });
+  await installTauriMock(page, { locale: "en", ...options });
   await page.goto("/");
   await page.getByRole("button", { name: "Usage", exact: true }).click();
   await expect(page.locator(".usage-page")).toHaveAttribute("aria-busy", "false");
@@ -105,6 +106,87 @@ async function holdNextUsageRead(page: Page, fail = false) {
 async function releaseSlowUsage(page: Page) {
   await page.evaluate(() => (window as unknown as { __RELEASE_SLOW_USAGE__: () => void }).__RELEASE_SLOW_USAGE__());
 }
+
+test("live history keeps an open request steady even when its send leaves the page", async ({ page }) => {
+  await page.setViewportSize({ width: 1160, height: 520 });
+  const message = "Synthetic provider temporarily unavailable.";
+  await openUsage(page, {
+    usageUpstreamError: { httpStatus: 503, code: "unavailable", message, redacted: false, truncated: false },
+    usageFilterHistory: Array.from({ length: 49 }, (_, index) => ({
+      wireApi: "responses", transport: "http", errorCategory: index === 48 ? "upstream_failure" : null,
+      ageDays: index / 1440,
+    })),
+  });
+  const table = page.locator(".usage-request-table");
+  const selected = table.getByRole("button", { name: "Request details: req_filter_49", exact: true });
+  await selected.click();
+  const dialog = page.getByRole("dialog", { name: "Request details", exact: true });
+  const technical = dialog.locator(".request-technical-details");
+  await technical.locator("summary").click();
+  await expect(dialog.getByText("req_filter_49", { exact: true })).toBeVisible();
+  const original = await dialog.elementHandle();
+  const bounds = await dialog.boundingBox();
+  const body = dialog.locator(".relay-dialog-body");
+  const scroll = await body.evaluate((element) => {
+    element.scrollTop = element.scrollHeight;
+    return element.scrollTop;
+  });
+  expect(scroll).toBeGreaterThan(0);
+  const expectStableDetails = async () => {
+    await expect(dialog.locator(".request-upstream-message pre")).toContainText(message);
+    await expect(technical).toHaveAttribute("open");
+    await expect(dialog.getByText("req_filter_49", { exact: true })).toBeVisible();
+    expect(await dialog.evaluate((element, first) => element === first, original)).toBe(true);
+    expect(await dialog.boundingBox()).toEqual(bounds);
+    expect(await body.evaluate((element) => element.scrollTop)).toBe(scroll);
+  };
+  await page.evaluate(() => {
+    const target = window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (command: string, args?: unknown, options?: unknown) => Promise<unknown> };
+      __RELEASE_SLOW_USAGE__?: () => void;
+    };
+    const invoke = target.__TAURI_INTERNALS__.invoke.bind(target.__TAURI_INTERNALS__);
+    let arrivals = 0;
+    target.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+      const result = await invoke(command, args, options);
+      if (command !== "get_local_usage_page") return result;
+      const report = result as LocalUsagePage;
+      const latest = report.events[0]!;
+      const additional = Array.from({ length: ++arrivals }, (_, index) => ({
+        ...latest, id: 100 + index, requestId: `req_arrival_${index + 1}`,
+        createdAt: new Date(Date.parse(latest.createdAt) + (index + 1) * 1000).toISOString(),
+      }));
+      const total = report.total + arrivals;
+      const updated = { ...report, total, totalPages: Math.ceil(total / report.pageSize),
+        events: [...additional.reverse(), ...report.events].slice(0, report.pageSize) };
+      if (arrivals !== 1) return updated;
+      return new Promise((resolve) => { target.__RELEASE_SLOW_USAGE__ = () => resolve(updated); });
+    };
+  });
+  const before = await usageReads(page);
+  await emitTauriEvent(page, "zenith-usage-recorded", null);
+  await page.clock.fastForward(500);
+  await expect.poll(() => usageReads(page)).toBe(before + 1);
+  await page.clock.runFor(100);
+  await expectStableDetails();
+  await releaseSlowUsage(page);
+  await expect(table.locator("tbody tr")).toHaveCount(50);
+  await expect(selected).toHaveCount(1);
+  await expectStableDetails();
+
+  await emitTauriEvent(page, "zenith-usage-recorded", null);
+  await page.clock.fastForward(500);
+  const newest = table.getByRole("button", { name: "Request details: req_arrival_2", exact: true });
+  await expect(newest).toHaveCount(1);
+  await expect(selected).toHaveCount(0);
+  await expectStableDetails();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await newest.click();
+  await expect(dialog.locator(".request-upstream-message")).toHaveCount(0);
+  await dialog.locator(".request-technical-details > summary").click();
+  await expect(dialog.getByText("req_arrival_2", { exact: true })).toBeVisible();
+});
 
 test("returning to Usage shares its pending read instead of starting another", async ({ page }) => {
   await openUsage(page);

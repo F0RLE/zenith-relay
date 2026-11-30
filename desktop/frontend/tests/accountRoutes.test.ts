@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { accountMetadataIsStale, accountMetadataObservation, accountMetadataSources, accountResetCreditsSource, accountRouteConnections, accountSubscriptionSource, expandAccountRouteIds, linkedAccountQuotaState, preferredAccountRouteConnection, visibleAccounts } from "../src/features/relay/accountRoutes";
+import { accountCardMetadata, accountDisplayPlan, accountMetadataDeadlines, accountMetadataIsStale, accountMetadataObservation, accountQuotaSource, accountResetCreditsSource, accountRouteConnections, expandAccountRouteIds, linkedAccountQuotaState, preferredAccountRouteConnection, visibleAccounts } from "../src/features/relay/accountRoutes";
 import { accountSurfaceTone } from "../src/features/relay/accountStatus";
 import type { AccountSummary } from "../src/features/relay/api/types";
 
@@ -56,6 +56,20 @@ test("a saved method prefers a usable grant over an expired duplicate without hi
 
 const primary = { kind: "primary", availableBasisPoints: 7500, explicitlyFull: false, resetAtMs: 5000, windowMinutes: 300, observedAtMs: 1000 } as const;
 
+test("card clocks include inactive reader deadlines and separate speed-tier resets", () => {
+  const siwc = metadataAccount("siwc", "siwc");
+  const excel = metadataAccount("excel", "excel_bps", {
+    subscription: { planType: "plus", activeUntilMs: 1_500_000, status: "active", updatedAtMs: 200 },
+    quota: {
+      ...emptyQuota, primary, secondary: { ...primary, kind: "secondary", resetAtMs: 7000 },
+      supplemental: [{ id: "fast", label: "Fast", serviceTier: "fast", window: { ...primary, resetAtMs: 2000 } }],
+    },
+  });
+  expect(accountMetadataDeadlines([siwc, excel]).filter(time => time != null))
+    .toEqual([1_200_200, 5000, 1_500_000, 5000, 7000, 2000]);
+  expect(accountMetadataDeadlines()).toEqual([]);
+});
+
 describe("SIWC linked reset credits", () => {
   const siwc = metadataAccount("siwc", "siwc");
   const bps = metadataAccount("bps", "excel_bps", {
@@ -111,21 +125,52 @@ describe("SIWC display metadata", () => {
       subscription: { planType: "chatgptplusplan", activeUntilMs: 9000, status: "active", updatedAtMs: 1000 },
       credentialDiagnostics: { status: "not_expired", expiresAtMs: 6000, hasRefreshToken: true, recovery: "none" },
     });
-    expect(accountSubscriptionSource(siwc, [siwc, bps])).toBe(bps);
+    expect(accountCardMetadata(siwc, [siwc, bps], 2000).subscription).toBe(bps);
     const codex = { ...siwc, oauthClientKind: "codex" as const };
-    expect(accountSubscriptionSource(codex, [codex, bps])).toBe(bps);
+    expect(accountCardMetadata(codex, [codex, bps], 2000).subscription).toBe(bps);
     const excel = { ...siwc, oauthClientKind: "excel_bps" as const };
     const codexSource = { ...bps, oauthClientKind: "codex" as const };
-    expect(accountSubscriptionSource(excel, [excel, codexSource])).toBe(codexSource);
+    expect(accountCardMetadata(excel, [excel, codexSource], 2000).subscription).toBe(codexSource);
     expect(siwc.subscription.activeUntilMs).toBeNull();
     expect(siwc.credentialDiagnostics?.expiresAtMs).toBe(3000);
     for (const donor of [
       { ...bps, routeGroupId: "other" },
       { ...bps, recoveryRequired: true },
       { ...bps, subscription: { ...bps.subscription, planType: "pro" } },
-    ]) expect(accountSubscriptionSource(siwc, [siwc, donor])).toBe(siwc);
+    ]) expect(accountCardMetadata(siwc, [siwc, donor], 2000).subscription).toBe(siwc);
     siwc.subscription.activeUntilMs = 5000;
-    expect(accountSubscriptionSource(siwc, [siwc, bps])).toBe(siwc);
+    expect(accountCardMetadata(siwc, [siwc, bps], 2000).subscription).toBe(siwc);
+  });
+
+  test("card references share one donor eligibility check and follow the quota clock", () => {
+    const siwc = metadataAccount("siwc", "siwc");
+    const codex = metadataAccount("codex", "codex", {
+      subscription: { ...siwc.subscription, planType: "chatgptplusplan", activeUntilMs: 9000, updatedAtMs: 1000 },
+      quota: { ...emptyQuota, primary: { ...primary, observedAtMs: 1500 } },
+    });
+    let checks = 0;
+    const bps = {
+      ...metadataAccount("bps", "excel_bps", {
+        subscription: { ...siwc.subscription, planType: "plus", updatedAtMs: 1800 },
+        quota: { ...emptyQuota, primary: { ...primary, resetAtMs: 3000 } },
+      }),
+      get enabled() { checks += 1; return true; },
+    };
+    const inventory = [siwc, codex, bps];
+    const fresh = accountCardMetadata(siwc, inventory, 2900);
+    expect(fresh.plan.source).toBe(bps);
+    expect(fresh.quota).toBe(bps);
+    expect(fresh.subscription).toBe(codex);
+    expect(checks).toBe(1);
+    const afterReset = accountCardMetadata(siwc, inventory, 3000);
+    expect(afterReset.quota).toBe(codex);
+    expect(afterReset.plan.source).toBe(bps);
+    expect(afterReset.subscription).toBe(codex);
+    expect(checks).toBe(2);
+    const needsSignIn = metadataAccount("siwc", "siwc", { authState: { state: "requires_reauth" } });
+    expect(accountCardMetadata(needsSignIn, [needsSignIn, codex, bps], 3000))
+      .toEqual({ plan: { source: needsSignIn, planType: null }, quota: needsSignIn, subscription: needsSignIn });
+    expect(checks).toBe(2);
   });
 
   test("prefers fresh Codex or BPS quota over a newer failed observation", () => {
@@ -137,11 +182,11 @@ describe("SIWC display metadata", () => {
       quota: { ...emptyQuota, primary: { ...primary, observedAtMs: 1500 }, updatedAtMs: 1500 },
       quotaRefreshStatus: "failed",
     });
-    expect(accountMetadataSources(siwc, [siwc, codex, bps], 2000).quota).toBe(codex);
+    expect(accountQuotaSource(siwc, [siwc, codex, bps], 2000)).toBe(codex);
     bps.quotaRefreshStatus = "updated";
-    expect(accountMetadataSources(siwc, [siwc, codex, bps], 2000).quota).toBe(bps);
+    expect(accountQuotaSource(siwc, [siwc, codex, bps], 2000)).toBe(bps);
     bps.subscription.activeUntilMs = 1800;
-    expect(accountMetadataSources(siwc, [siwc, codex, bps], 2000).quota).toBe(codex);
+    expect(accountQuotaSource(siwc, [siwc, codex, bps], 2000)).toBe(codex);
   });
 
   test("uses only an explicitly grouped connection without mutating dispatch or quota evidence", () => {
@@ -151,7 +196,9 @@ describe("SIWC display metadata", () => {
       quota: { ...siwc.quota, primary, updatedAtMs: 1000 },
     });
     const before = structuredClone([siwc, codex]);
-    expect(accountMetadataSources(siwc, [siwc, codex])).toEqual({ plan: codex, quota: codex });
+    const display = accountCardMetadata(siwc, [siwc, codex], 2000);
+    expect(display.plan).toEqual({ source: codex, planType: "plus" });
+    expect(display.quota).toBe(codex);
     expect([siwc, codex]).toEqual(before);
     expect(siwc.subscription.planType).toBeNull();
     expect(siwc.quota.primary).toBeNull();
@@ -167,7 +214,9 @@ describe("SIWC display metadata", () => {
       subscription: { ...siwc.subscription, planType: "plus", updatedAtMs: 2000 },
       quota: { ...siwc.quota, primary: { ...primary, observedAtMs: 2000 }, updatedAtMs: 2000 },
     });
-    expect(accountMetadataSources(siwc, [siwc, codex])).toEqual({ plan: siwc, quota: siwc });
+    const display = accountCardMetadata(siwc, [siwc, codex], 2000);
+    expect(display.plan).toEqual({ source: siwc, planType: "free" });
+    expect(display.quota).toBe(siwc);
   });
 
   test("chooses the newest plan and complete quota snapshot independently without adding windows", () => {
@@ -178,13 +227,48 @@ describe("SIWC display metadata", () => {
     });
     const excel = metadataAccount("excel", "excel_bps", {
       subscription: { ...siwc.subscription, planType: "pro", updatedAtMs: 3000 },
-      quota: { ...siwc.quota, secondary: { ...primary, kind: "secondary" }, updatedAtMs: 1000 },
+      quota: { ...siwc.quota, secondary: { ...primary, kind: "secondary", resetAtMs: 2500 }, updatedAtMs: 1000 },
     });
-    const display = accountMetadataSources(siwc, [excel, siwc, codex]);
-    expect(display.plan).toBe(excel);
+    const display = accountCardMetadata(siwc, [excel, siwc, codex], 3000);
+    expect(display.plan).toEqual({ source: excel, planType: "pro" });
     expect(display.quota).toBe(codex);
     expect(display.quota.quota.secondary).toBeNull();
-    expect(accountMetadataSources(siwc, [siwc, excel])).toEqual({ plan: excel, quota: excel });
+    expect(accountQuotaSource(siwc, [siwc, excel], 3000)).toBe(excel);
+  });
+
+  test("an unknown plan can fall back without borrowing native quota on a Codex route", () => {
+    const codex = metadataAccount("codex", "codex");
+    const bps = metadataAccount("bps", "excel_bps", {
+      subscription: { ...codex.subscription, planType: "plus", updatedAtMs: 1800 },
+      quota: { ...emptyQuota, primary },
+    });
+    for (const planType of [null, "", " UnKnOwN "]) {
+      const selected = { ...codex, subscription: { ...codex.subscription, planType } };
+      const inventory = [selected, bps];
+      expect(accountDisplayPlan(selected, inventory)).toEqual({ source: bps, planType: "plus" });
+      expect(accountCardMetadata(selected, inventory, 2000).quota).toBe(selected);
+    }
+    for (const unavailable of [
+      { ...bps, subscription: { ...bps.subscription, planType: "unknown" } },
+      { ...bps, subscription: { ...bps.subscription, status: "forbidden" } },
+      { ...bps, credentialDiagnostics: { status: "expired", expiresAtMs: 1800, hasRefreshToken: false, recovery: "sign_in" } as const },
+    ]) expect(accountDisplayPlan(codex, [codex, unavailable])).toEqual({ source: codex, planType: null });
+  });
+
+  test("fresh BPS supplies quota before a newer Codex reading, including for a reset-only SIWC window", () => {
+    const siwc = metadataAccount("siwc", "siwc", {
+      quota: { ...emptyQuota, primary: { ...primary, availableBasisPoints: null } },
+    });
+    const codex = metadataAccount("codex", "codex", {
+      quota: { ...emptyQuota, primary: { ...primary, observedAtMs: 1800 } },
+    });
+    const bps = metadataAccount("bps", "excel_bps", { quota: { ...emptyQuota, primary } });
+    expect(accountQuotaSource(siwc, [siwc, codex, bps], 2000)).toBe(bps);
+    bps.quota.primary = { ...primary, resetAtMs: 1500 };
+    bps.quota.secondary = { ...primary, kind: "secondary", availableBasisPoints: 0, resetAtMs: 9000 };
+    expect(accountQuotaSource(siwc, [siwc, codex, bps], 2000)).toBe(bps);
+    bps.authState = { state: "requires_reauth" };
+    expect(accountQuotaSource(siwc, [siwc, codex, bps], 2000)).toBe(codex);
   });
 
   test("never borrows from unrelated, detached, or recovery-owned accounts", () => {
@@ -202,23 +286,30 @@ describe("SIWC display metadata", () => {
       { ...source, authState: { state: "requires_reauth" } },
       { ...source, authState: { state: "error" } },
       { ...source, routingBlockReason: "reauth_required" as const },
-    ]) expect(accountMetadataSources(siwc, [siwc, donor])).toEqual({ plan: siwc, quota: siwc });
+    ]) {
+      const display = accountCardMetadata(siwc, [siwc, donor], 2000);
+      expect(display.plan).toEqual({ source: siwc, planType: null });
+      expect(display.quota).toBe(siwc);
+    }
     const ungrouped = { ...siwc, routeGroupId: null };
-    expect(accountMetadataSources(ungrouped, [ungrouped, source])).toEqual({ plan: ungrouped, quota: ungrouped });
+    expect(accountDisplayPlan(ungrouped, [ungrouped, source])).toEqual({ source: ungrouped, planType: null });
+    expect(accountQuotaSource(ungrouped, [ungrouped, source], 2000)).toBe(ungrouped);
   });
 
   test("fills only missing metadata and leaves other issuing clients unchanged", () => {
     const codex = metadataAccount("codex", "codex", { quota: { ...emptyQuota, primary, updatedAtMs: 1000 } });
     const siwc = metadataAccount("siwc", "siwc", { subscription: { ...codex.subscription, planType: "pro" } });
-    expect(accountMetadataSources(siwc, [siwc, codex])).toEqual({ plan: siwc, quota: codex });
-    expect(accountMetadataSources(codex, [siwc, codex])).toEqual({ plan: codex, quota: codex });
-    expect(accountMetadataSources(siwc, [siwc])).toEqual({ plan: siwc, quota: siwc });
+    const display = accountCardMetadata(siwc, [siwc, codex], 2000);
+    expect(display.plan).toEqual({ source: siwc, planType: "pro" });
+    expect(display.quota).toBe(codex);
+    expect(accountQuotaSource(codex, [siwc, codex], 2000)).toBe(codex);
+    expect(accountQuotaSource(siwc, [siwc], 2000)).toBe(siwc);
   });
 
   test("a reported SIWC limit cannot be replaced by another client's available quota", () => {
     const siwc = metadataAccount("siwc", "siwc", { quota: { ...emptyQuota, limitReached: true } });
     const source = metadataAccount("codex", "codex", { quota: { ...emptyQuota, primary } });
-    expect(accountMetadataSources(siwc, [siwc, source]).quota).toBe(siwc);
+    expect(accountQuotaSource(siwc, [siwc, source], 2000)).toBe(siwc);
   });
 
   test("does not turn a Fast-only signal or provider balance into shared quota windows", () => {
@@ -227,16 +318,16 @@ describe("SIWC display metadata", () => {
       quota: { ...emptyQuota, updatedAtMs: 9000, availableCreditsMicroUnits: 1_000_000,
         supplemental: [{ id: "fast", label: "Fast", serviceTier: "fast", window: primary }] },
     });
-    expect(accountMetadataSources(siwc, [siwc, source]).quota).toBe(siwc);
+    expect(accountQuotaSource(siwc, [siwc, source], 2000)).toBe(siwc);
     source.quota.supplemental = [{ id: "review", label: "Code review", window: primary }];
-    expect(accountMetadataSources(siwc, [siwc, source]).quota).toBe(source);
+    expect(accountQuotaSource(siwc, [siwc, source], 2000)).toBe(source);
   });
 
   test("selected-route recovery and reauthentication cannot use donor metadata or refresh", () => {
     const donor = metadataAccount("codex", "codex", { quota: { ...emptyQuota, primary } });
     for (const overrides of [{ recoveryRequired: true }, { authState: { state: "requires_reauth" } }]) {
       const siwc = metadataAccount("siwc", "siwc", overrides);
-      expect(accountMetadataSources(siwc, [siwc, donor])).toEqual({ plan: siwc, quota: siwc });
+      expect(accountQuotaSource(siwc, [siwc, donor], 2000)).toBe(siwc);
     }
   });
 
@@ -244,7 +335,7 @@ describe("SIWC display metadata", () => {
     const siwc = metadataAccount("siwc", "siwc");
     const old = metadataAccount("codex", "codex", { quota: { ...emptyQuota, primary, updatedAtMs: 9000 } });
     const newer = metadataAccount("excel", "excel_bps", { quota: { ...emptyQuota, primary: { ...primary, observedAtMs: 2000 }, updatedAtMs: 2000 } });
-    expect(accountMetadataSources(siwc, [siwc, old, newer]).quota).toBe(newer);
+    expect(accountQuotaSource(siwc, [siwc, old, newer], 3000)).toBe(newer);
     expect(accountMetadataObservation(old, "quota").observedAtMs).toBe(1000);
   });
 });
@@ -316,7 +407,7 @@ describe("linked quota presentation", () => {
     const siwc = metadataAccount("siwc", "siwc", { enabled: true, operationalStatus: "rotation" });
     const inventory = [siwc, source];
     const before = structuredClone(inventory);
-    expect(accountMetadataSources(siwc, inventory, now).quota).toBe(source);
+    expect(accountQuotaSource(siwc, inventory, now)).toBe(source);
     expect(linkedAccountQuotaState(source, now)).toBe("weekly_exhausted");
     expect(inventory).toEqual(before);
     expect(siwc.quota.limitReached).toBe(false);

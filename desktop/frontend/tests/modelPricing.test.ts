@@ -1,9 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import {
-  groupModels,
-  orderModelIdsBySnapshot,
-  uniqueModelIds,
-} from "../src/features/relay/modelGroups";
+import { groupModels, uniqueModelIds } from "../../../shared/frontend/modelCatalog";
+import { orderModelIdsBySnapshot } from "../src/features/relay/modelCatalogSnapshot";
 import {
   formatEditableModelPrice,
   parseEditableModelPrice,

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { CandidateRuntimeSnapshot, SourceSummary } from "../src/features/relay/api/types";
-import { filterAndSortSources, sourceStatus } from "../src/features/relay/pages/connections/sourceListModel";
+import { filterAndSortSources, sourceListProtocols, sourceStatus } from "../src/features/relay/pages/connections/sourceListModel";
 
 const source = (id: string, overrides: Partial<SourceSummary> = {}): SourceSummary => ({
   id,
@@ -45,9 +45,51 @@ describe("source list model", () => {
       source("alpha", { baseUrl: "https://api.example", models: ["claude"] }),
       source("beta", { name: "Backup", models: ["gpt"] }),
     ];
-    expect(filterAndSortSources(sources, "backup", "name", "asc", new Map()).map((item) => item.id)).toEqual(["beta"]);
+    expect(filterAndSortSources(sources, "  bAcKuP  ", "name", "asc", new Map()).map((item) => item.id)).toEqual(["beta"]);
+    expect(filterAndSortSources(sources, "api.example", "name", "asc", new Map()).map((item) => item.id)).toEqual(["alpha"]);
     expect(filterAndSortSources(sources, "claude", "name", "asc", new Map()).map((item) => item.id)).toEqual(["alpha"]);
     expect(sources.map((item) => item.id)).toEqual(["alpha", "beta"]);
+  });
+
+  test("sorts by host and port with ascending name and ID ties in either direction", () => {
+    const sources = Object.freeze([
+      source("raw", { baseUrl: "z.invalid" }),
+      source("port", { baseUrl: "https://a.example:9000/v1" }),
+      source("c", { name: "Second", baseUrl: "https://a.example/v1" }),
+      source("b", { name: "First", baseUrl: "http://a.example/v2" }),
+      source("a", { name: "First", baseUrl: "https://a.example/v3" }),
+    ]);
+    const order = new Map();
+    expect(filterAndSortSources(sources, "  ", "server", "asc", order).map(({ id }) => id))
+      .toEqual(["a", "b", "c", "port", "raw"]);
+    expect(filterAndSortSources(sources, "", "server", "desc", order).map(({ id }) => id))
+      .toEqual(["raw", "port", "a", "b", "c"]);
+  });
+
+  test("search skips unnecessary route validation and shares resolved capabilities with launch", () => {
+    const entry = source("alpha", {
+      wireApi: "messages",
+      protocolBindings: [{ wireApi: "messages", modelIds: ["gpt"] }],
+    });
+    const resolved = [{ wireApi: "responses", adapter: "responses_to_messages", modelIds: ["gpt"] }] as const;
+    let bindingReads = 0;
+    Object.defineProperty(entry, "resolvedProtocolBindings", { get: () => {
+      bindingReads += 1;
+      return resolved;
+    } });
+    const search = (query: string) => filterAndSortSources([entry], query, "name", "asc", new Map());
+    expect(search("  ")).toEqual([entry]);
+    expect(search("gpt")).toEqual([entry]);
+    expect(bindingReads).toBe(0);
+    expect(search(" ReSpoNses ")).toEqual([entry]);
+    const readsAfterSearch = bindingReads;
+    expect(readsAfterSearch).toBeGreaterThan(0);
+    expect(sourceListProtocols(entry).nativeProtocols.size).toBe(0);
+    expect(search("messages")).toEqual([]);
+    expect(bindingReads).toBe(readsAfterSearch);
+
+    const refreshed = { ...entry, resolvedProtocolBindings: [{ wireApi: "responses", modelIds: ["gpt"] }] } satisfies SourceSummary;
+    expect(sourceListProtocols(refreshed).nativeProtocols.has("responses")).toBe(true);
   });
 
   test("source readiness does not claim account rotation or depend on pool membership", () => {

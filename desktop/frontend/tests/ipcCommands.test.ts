@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
+import type { RuntimeSnapshot } from "../src/features/relay/api/types";
 import { initializeTauriMock } from "./e2e/tauri-mock/runtime";
 import type { MockOptions } from "./e2e/tauri-mock/options";
 
 function isolatedMock(options: MockOptions, preferences = new Map<string, string>()) {
   const window = {} as {
-    __TAURI_INTERNALS__: { invoke: (command: string) => Promise<unknown> };
+    __TAURI_INTERNALS__: { invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown> };
   };
   // Match Playwright's serialization boundary: no module closure is available
   // inside a new WebView, even when importing the function works in this runner.
@@ -41,6 +42,18 @@ test("browser mock reload retains preferences and explicit startup failures", as
   const { invoke } = isolatedMock({ profileSwitchBackupPrompt: true, runtimeState: "error" }, preferences);
   expect(preferences.get("relay.profileSwitchBackupPrompt")).toBe("0");
   await expect(invoke("get_local_runtime_state")).rejects.toMatchObject({ code: "invalid_state" });
+});
+
+test("pool membership writes acknowledge without returning a runtime snapshot", async () => {
+  const { invoke } = isolatedMock({ mode: "local", populated: true });
+  const before = await invoke("get_local_runtime_state") as RuntimeSnapshot;
+  const account = before.accounts[0]!;
+  const inPool = !account.inPool;
+  expect(await invoke("set_local_pool_membership", {
+    input: { accountIds: [account.id], sourceIds: [], inPool },
+  })).toBeNull();
+  const updated = await invoke("get_local_runtime_state") as RuntimeSnapshot;
+  expect(updated.accounts[0]).toMatchObject({ id: account.id, inPool });
 });
 
 test("renderer IPC calls reference registered desktop commands", () => {

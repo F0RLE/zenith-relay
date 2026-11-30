@@ -1,16 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, CircleAlert, CircleCheck, CirclePause, Cloud, ListMinus, ListPlus, Pencil, Play, Power, RefreshCw, Trash2, X } from "lucide-react";
+import { ArrowDownUp, CircleAlert, CircleCheck, CirclePause, Cloud, DollarSign, ListMinus, ListPlus, Pencil, Play, Plus, Power, RefreshCw, Search, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { relayCommands } from "../../api/commands";
 import type { CandidateRuntimeSnapshot, SourceSummary } from "../../api/types";
 import { ApplicationPickerDialog } from "../../components/ApplicationPickerDialog";
 import { SourceStatsPanel } from "../../components/SourceStatsPanel";
-import { formatDetailedRemainingTime } from "../../quotaFormatting";
-import { sourceSupportsNativeResponses, sourceSupportsNativeProtocol } from "../../sourceProtocolBindings";
-import { ActionMenu, ActionMenuItem, EmptyState, ErrorDetailsDialog, IconButton, OptionMenu, StatusIcon, useConfirm } from "../../components/Ui";
+import { ActionMenu, ActionMenuItem, Button, EmptyState, ErrorDetailsDialog, IconButton, OptionMenu, StatusIcon, useConfirm } from "../../components/Ui";
 import type { FeedbackError } from "../../state/feedback";
 import { useRelayState } from "../../state/RelayStateProvider";
-import { setVisibleIdsSelected, toggleSelectedId } from "../../state/selectionModel";
+import { retainSelectedIds, setVisibleIdsSelected, toggleSelectedId } from "../../state/selectionModel";
+import { candidateRetryHint } from "../../poolFormatting";
 import { NoResults } from "./connectionHelpers";
 import { routingOrderPositions, upcomingModelRetries } from "../../routingOrder";
 import { createRuntimeCandidateLookup } from "../../runtimeCandidateIndex";
@@ -18,16 +17,19 @@ import { updatePoolMembership } from "../../poolMembership";
 import { useRelativeTimeClock } from "../../hooks/useRelativeTimeClock";
 import type { SourceStatsState } from "../../sourceStatsModel";
 import { AccountCardLayout } from "./AccountCard";
-import { filterAndSortSources, sourceStatus, type SourceSortKey, type SourceSortDirection } from "./sourceListModel";
+import { filterAndSortSources, sourceListProtocols, sourceStatus, type SourceSortKey, type SourceSortDirection } from "./sourceListModel";
 import { sourceErrorDetails } from "./sourceError";
 
 const EMPTY_SOURCES: SourceSummary[] = [];
 const EMPTY_RUNTIME_ORDER: CandidateRuntimeSnapshot[] = [];
+const SOURCE_FILTERS = ["all", "pool", "outside", "error", "disabled"] as const;
+type SourceFilter = typeof SOURCE_FILTERS[number];
 
-export function SourcesList({ query, onQuery, sourceStats, onEdit, onRefresh, onRefreshSelected, onRefreshAll }: {
+export function SourcesList({ query, onQuery, sourceStats, onAdd, onEdit, onRefresh, onRefreshSelected, onRefreshAll }: {
   query: string;
   onQuery: (query: string) => void;
   sourceStats: Record<string, SourceStatsState>;
+  onAdd: () => void;
   onEdit: (source: SourceSummary) => void;
   onRefresh: (sourceId: string) => void;
   onRefreshSelected: (sourceIds: readonly string[]) => void;
@@ -37,18 +39,20 @@ export function SourcesList({ query, onQuery, sourceStats, onEdit, onRefresh, on
   const { mode, runtime, perform, refresh, activateCodexProfile, busy } = useRelayState();
   const confirm = useConfirm();
   const [sort, setSort] = useState<{ key: SourceSortKey; direction: SourceSortDirection }>({ key: "runtime", direction: "asc" });
+  const [filter, setFilter] = useState<SourceFilter>("all");
+  const [financeVisible, setFinanceVisible] = useState(true);
   const [pendingPool, setPendingPool] = useState<Record<string, boolean>>({});
   const [pendingEnabled, setPendingEnabled] = useState<Record<string, boolean>>({});
   const [launchSourceId, setLaunchSourceId] = useState<string | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [errorDetails, setErrorDetails] = useState<FeedbackError | null>(null);
   const selectAllRef = useRef<HTMLInputElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const wasSelecting = useRef(false);
   const sourcesSnapshot = runtime?.sources ?? EMPTY_SOURCES;
   useEffect(() => {
-    setSelected((previous) => previous.filter((id) => sourcesSnapshot.some((source) => source.id === id)));
-  }, [sourcesSnapshot]);
-  useEffect(() => {
     setSelected([]);
+    setFilter("all");
     setErrorDetails(null);
     setLaunchSourceId(null);
     setPendingPool({});
@@ -70,34 +74,60 @@ export function SourcesList({ query, onQuery, sourceStats, onEdit, onRefresh, on
     .flatMap((candidate) => candidate.kind === "api_source" ? [candidate.nextRetryAtMs] : []), [runtimeOrder]);
   const nowMs = useRelativeTimeClock(retryTimestamps);
   const runtimePosition = useMemo(() => routingOrderPositions(runtimeOrder), [runtimeOrder]);
+  const sourceStates = useMemo(() => new Map(sourcesSnapshot.map(source => {
+    const inPool = pendingPool[source.id] ?? source.inPool;
+    const enabled = pendingEnabled[source.id] ?? source.enabled;
+    const runtimeState = inPool ? runtimeBySource.get(source.id) : undefined;
+    return [source.id, { inPool, enabled, runtimeState, status: sourceStatus(source, runtimeState, nowMs, enabled) }] as const;
+  })), [nowMs, pendingEnabled, pendingPool, runtimeBySource, sourcesSnapshot]);
+  const filteredSources = useMemo(() => filter === "all" ? sourcesSnapshot : sourcesSnapshot.filter(source => {
+    const { inPool, enabled, status } = sourceStates.get(source.id)!;
+    return filter === "pool" ? inPool : filter === "outside" ? !inPool : filter === "error" ? status.tone === "error" : !enabled;
+  }), [filter, sourceStates, sourcesSnapshot]);
   const sources = useMemo(
-    () => filterAndSortSources(sourcesSnapshot, query, sort.key, sort.direction, runtimePosition),
-    [query, runtimePosition, sort.direction, sort.key, sourcesSnapshot],
+    () => filterAndSortSources(filteredSources, query, sort.key, sort.direction, runtimePosition),
+    [filteredSources, query, runtimePosition, sort.direction, sort.key],
   );
-  const selectedSources = sourcesSnapshot.filter((source) => selected.includes(source.id));
-  const selectedVisibleCount = sources.filter((source) => selected.includes(source.id)).length;
-  const allVisibleSelected = sources.length > 0 && selectedVisibleCount === sources.length;
   useEffect(() => {
-    if (selectAllRef.current) selectAllRef.current.indeterminate = selectedVisibleCount > 0 && !allVisibleSelected;
-  }, [selectedVisibleCount, allVisibleSelected]);
+    setSelected((previous) => retainSelectedIds(previous, sources));
+  }, [sources]);
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
+  const selectedSources = useMemo(
+    () => selectedSet.size ? sources.filter((source) => selectedSet.has(source.id)) : [],
+    [selectedSet, sources],
+  );
+  const selecting = selectedSources.length > 0;
+  const allVisibleSelected = selecting && selectedSources.length === sources.length;
+  useEffect(() => {
+    if (selectAllRef.current) selectAllRef.current.indeterminate = selecting && !allVisibleSelected;
+  }, [selecting, allVisibleSelected]);
+  useEffect(() => {
+    if (wasSelecting.current && !selecting && document.activeElement === document.body) {
+      searchRef.current?.focus({ preventScroll: true });
+    }
+    wasSelecting.current = selecting;
+  }, [selecting]);
   if (!runtime?.sources.length) {
-    return <EmptyState title={t("sources.emptyTitle")} description={t("sources.emptyDescription")} />;
+    return <EmptyState title={t("sources.emptyTitle")} description={t("sources.emptyDescription")}
+      action={<Button variant="primary" icon={<Plus aria-hidden />} aria-haspopup="dialog" disabled={Boolean(busy)} onClick={onAdd}>{t("sources.add")}</Button>} />;
   }
   const localSource = mode === "local";
-  const inPoolCount = sourcesSnapshot.filter((source) => pendingPool[source.id] ?? source.inPool).length;
-  const disabledCount = sourcesSnapshot.filter((source) => !(pendingEnabled[source.id] ?? source.enabled)).length;
-  const errorCount = sourcesSnapshot.filter((source) => sourceStatus(
-    source,
-    (pendingPool[source.id] ?? source.inPool) ? runtimeBySource.get(source.id) : undefined,
-    nowMs,
-    pendingEnabled[source.id] ?? source.enabled,
-  ).tone === "error").length;
+  let inPoolCount = 0, disabledCount = 0, errorCount = 0;
+  for (const { inPool, enabled, status } of sourceStates.values()) {
+    if (inPool) inPoolCount++;
+    if (!enabled) disabledCount++;
+    if (status.tone === "error") errorCount++;
+  }
   const launchSource = launchSourceId ? sourcesSnapshot.find((source) => source.id === launchSourceId) ?? null : null;
-  const sortColumn = (key: SourceSortKey) => setSort((previousSort) =>
-    previousSort.key === key
-      ? { key, direction: previousSort.direction === "asc" ? "desc" : "asc" }
-      : { key, direction: "asc" },
-  );
+  const stateLabels = [t("sources.allStates"), t("accounts.summary.inPool"), t("sources.outsidePool"), t("accounts.summary.errors"), t("accounts.summary.disabled")];
+  const sortLabels: Record<SourceSortKey, string> = {
+    runtime: t("sources.sortDefault"), status: t("common.status"), name: t("common.name"), server: t("sources.host"), models: t("common.models"),
+  };
+  const sortOptions = Object.entries(sortLabels).map(([value, label]) => ({ value, label }));
+  if (sort.key !== "runtime") sortOptions.push({
+    value: "reverse",
+    label: t(sort.direction === "asc" ? "sources.sortDescending" : "sources.sortAscending", { column: sortLabels[sort.key] }),
+  });
   const rememberFlag = (
     setFlag: (update: (previousFlags: Record<string, boolean>) => Record<string, boolean>) => void,
     id: string,
@@ -194,64 +224,65 @@ export function SourcesList({ query, onQuery, sourceStats, onEdit, onRefresh, on
           <div data-tone={errorCount ? "error" : "muted"}><CircleAlert aria-hidden /><strong>{errorCount}</strong><span>{t("accounts.summary.errors")}</span></div>
           <div data-tone="muted"><CirclePause aria-hidden /><strong>{disabledCount}</strong><span>{t("accounts.summary.disabled")}</span></div>
         </div>
-        <div className={`connection-command-bar source-command-bar${selectedSources.length ? " sources-selection-toolbar" : ""}`} data-selection={selectedSources.length > 0}>
-          <div className="connection-command-context">
+        <div className="connection-command-bar source-command-bar" data-selection={selecting}>
+          <label className="source-select-visible">
+            <span className="sr-only">{t("sources.selectVisible")}</span>
             <input
               ref={selectAllRef}
               type="checkbox"
               checked={allVisibleSelected}
               disabled={!sources.length || Boolean(busy)}
-              aria-label={t("sources.selectVisible")}
               onChange={(event) => setSelected((selectedIds) => setVisibleIdsSelected(
                 selectedIds, sources.map((source) => source.id), event.target.checked,
               ))}
             />
-            {selectedSources.length ? <span>{t("sources.selectedCount", { count: selectedSources.length })}</span> : <label className="search-field">
-              <span className="sr-only">{t("common.search")}</span>
-              <input value={query} onChange={(event) => onQuery(event.target.value)} placeholder={t("common.search")} />
-            </label>}
+          </label>
+          <div className="source-command-content">
+            <div className="source-command-standard" inert={selecting} aria-hidden={selecting || undefined}>
+              <label className="search-field source-search">
+                <Search aria-hidden />
+                <span className="sr-only">{t("common.search")}</span>
+                <input ref={searchRef} type="search" value={query} onChange={(event) => onQuery(event.target.value)} placeholder={t("common.search")} />
+              </label>
+              <OptionMenu className="source-state-menu" label={t("common.status")} value={filter}
+                options={SOURCE_FILTERS.map((value, index) => ({ value, label: stateLabels[index]! }))}
+                onChange={(value) => setFilter(value as SourceFilter)} fitContent />
+              <div className="source-command-actions">
+                <OptionMenu className="source-order-menu" label={t("sources.sortLabel")} value={sort.key}
+                  icon={<ArrowDownUp aria-hidden />} iconOnly fitContent options={sortOptions}
+                  onChange={(value) => setSort(previous => value === "reverse"
+                    ? { ...previous, direction: previous.direction === "asc" ? "desc" : "asc" }
+                    : { key: value as SourceSortKey, direction: "asc" })} />
+                <IconButton className="source-finance-button" label={t("sources.sourceFinances")}
+                  title={t(financeVisible ? "sources.hideSourceFinances" : "sources.sourceFinances")}
+                  icon={<DollarSign aria-hidden />} aria-pressed={financeVisible} onClick={() => setFinanceVisible(visible => !visible)} />
+                <IconButton label={t("sources.refreshData")} icon={<RefreshCw aria-hidden />} busy={busy === "sources-refresh-all"} disabled={Boolean(busy)} onClick={onRefreshAll} />
+                <IconButton className="source-add-button" label={t("sources.add")} icon={<Plus aria-hidden />} aria-haspopup="dialog" disabled={Boolean(busy)} onClick={onAdd} />
+              </div>
+            </div>
+            {selecting && <div className="source-command-selected">
+              <span role="status">{t("sources.selectedCount", { count: selectedSources.length })}</span>
+              <div className="source-command-actions">
+                <IconButton label={t("sources.addToPoolAction")} icon={<ListPlus aria-hidden />} disabled={Boolean(busy) || selectedSources.every((source) => sourceStates.get(source.id)!.inPool)} onClick={() => void updateSelectedParticipation(true)} />
+                <IconButton label={t("sources.removeFromPoolAction")} icon={<ListMinus aria-hidden />} disabled={Boolean(busy) || selectedSources.every((source) => !sourceStates.get(source.id)!.inPool)} onClick={() => void updateSelectedParticipation(false)} />
+                <ActionMenu label={t("common.actions")}>
+                  <ActionMenuItem icon={<RefreshCw aria-hidden />} disabled={Boolean(busy)} onClick={() => onRefreshSelected(selectedSources.map((source) => source.id))}>{t("sources.refreshData")}</ActionMenuItem>
+                  <ActionMenuItem icon={<Power aria-hidden />} disabled={Boolean(busy) || selectedSources.every((source) => sourceStates.get(source.id)!.enabled)} onClick={() => updateSelectedEnabled(true)}>{t("common.enable")}</ActionMenuItem>
+                  <ActionMenuItem icon={<Power aria-hidden />} disabled={Boolean(busy) || selectedSources.every((source) => !sourceStates.get(source.id)!.enabled)} onClick={() => updateSelectedEnabled(false)}>{t("common.disable")}</ActionMenuItem>
+                  <ActionMenuItem danger icon={<Trash2 aria-hidden />} disabled={Boolean(busy)} onClick={() => void deleteSelected()}>{t("common.delete")}</ActionMenuItem>
+                </ActionMenu>
+                <IconButton label={t("accounts.clearSelection")} icon={<X aria-hidden />} disabled={Boolean(busy)} onClick={() => setSelected([])} />
+              </div>
+            </div>}
           </div>
-          {!selectedSources.length ? <><div className="sources-sort-controls">
-          <OptionMenu
-            label={t("sources.sortLabel")}
-            value={sort.key}
-            onChange={(key) => setSort({ key: key as SourceSortKey, direction: "asc" })}
-            options={[
-              { value: "runtime", label: t("sources.sortDefault") },
-              { value: "status", label: t("common.status") },
-              { value: "name", label: t("common.name") },
-              { value: "server", label: t("sources.host") },
-              { value: "models", label: t("common.models") },
-            ].map((option) => ({ ...option, shortLabel: `${t("sources.sortLabel")}: ${option.label}` }))}
-          />
-          {sort.key !== "runtime" ? (
-            <IconButton
-              label={t(sort.direction === "asc" ? "sources.sortDescending" : "sources.sortAscending", { column: t("sources.sortLabel") })}
-              icon={sort.direction === "asc" ? <ArrowUp aria-hidden /> : <ArrowDown aria-hidden />}
-              onClick={() => sortColumn(sort.key)}
-            />
-          ) : null}
-          </div>
-          <IconButton label={t("sources.refreshData")} icon={<RefreshCw aria-hidden />} busy={busy === "sources-refresh-all"} disabled={Boolean(busy)} onClick={onRefreshAll} />
-          </> : <div className="sources-selection-actions">
-            <IconButton label={t("sources.addToPoolAction")} icon={<ListPlus aria-hidden />} disabled={Boolean(busy) || selectedSources.every((source) => pendingPool[source.id] ?? source.inPool)} onClick={() => void updateSelectedParticipation(true)} />
-            <IconButton label={t("sources.removeFromPoolAction")} icon={<ListMinus aria-hidden />} disabled={Boolean(busy) || selectedSources.every((source) => !(pendingPool[source.id] ?? source.inPool))} onClick={() => void updateSelectedParticipation(false)} />
-            <ActionMenu label={t("common.actions")}>
-              <ActionMenuItem icon={<RefreshCw aria-hidden />} disabled={Boolean(busy)} onClick={() => onRefreshSelected(selectedSources.map((source) => source.id))}>{t("sources.refreshData")}</ActionMenuItem>
-              <ActionMenuItem icon={<Power aria-hidden />} disabled={Boolean(busy) || selectedSources.every((source) => pendingEnabled[source.id] ?? source.enabled)} onClick={() => updateSelectedEnabled(true)}>{t("common.enable")}</ActionMenuItem>
-              <ActionMenuItem icon={<Power aria-hidden />} disabled={Boolean(busy) || selectedSources.every((source) => !(pendingEnabled[source.id] ?? source.enabled))} onClick={() => updateSelectedEnabled(false)}>{t("common.disable")}</ActionMenuItem>
-              <ActionMenuItem danger icon={<Trash2 aria-hidden />} disabled={Boolean(busy)} onClick={() => void deleteSelected()}>{t("common.delete")}</ActionMenuItem>
-            </ActionMenu>
-          <IconButton label={t("accounts.clearSelection")} icon={<X aria-hidden />} disabled={Boolean(busy)} onClick={() => setSelected([])} />
-          </div>}
         </div>
       </div>
         {!sources.length ? <NoResults /> : null}
         <div className="account-list source-cards" role="list">{sources.map((source) => {
           const sourceState = sourceStats[source.id];
-          const inPool = pendingPool[source.id] ?? source.inPool;
-          const enabled = pendingEnabled[source.id] ?? source.enabled;
-          const supportsNative = sourceSupportsNativeProtocol(source);
+          const { inPool, enabled, runtimeState, status } = sourceStates.get(source.id)!;
+          const isSelected = selectedSet.has(source.id);
+          const supportsNative = localSource && sourceListProtocols(source).nativeProtocols.size > 0;
           const launchDisabled = !localSource || !supportsNative || !enabled || !source.secretAvailable || Boolean(busy);
           const launchTitle = !localSource
             ? t("sources.launchLocalOnly")
@@ -260,22 +291,7 @@ export function SourcesList({ query, onQuery, sourceStats, onEdit, onRefresh, on
               : !enabled || !source.secretAvailable
                 ? t("sources.launchUnavailable")
                 : t("sources.launch");
-          const runtimeState = inPool
-             ? runtimeBySource.get(source.id)
-            : undefined;
-          const status = sourceStatus(source, runtimeState, nowMs, enabled);
-          const modelRetries = upcomingModelRetries(runtimeState, nowMs);
-          const firstModelRetry = modelRetries[0];
-          const runtimeHint = runtimeState?.halfOpen
-            ? t("pool.recoveryProbe")
-             : firstModelRetry
-               ? t("pool.modelRetryAt", {
-                 models: modelRetries.map((retry) => retry.model).join(", "),
-                 time: formatDetailedRemainingTime(firstModelRetry.retryAtMs, nowMs, t),
-               })
-            : runtimeState?.nextRetryAtMs != null && runtimeState.nextRetryAtMs > nowMs
-              ? t("pool.retryAt", { time: formatDetailedRemainingTime(runtimeState.nextRetryAtMs, nowMs, t) })
-              : null;
+          const runtimeHint = candidateRetryHint(runtimeState, upcomingModelRetries(runtimeState, nowMs), nowMs, t);
           const failure = sourceErrorDetails(source.lastErrorCode, t);
           const statusLabel = t(`sources.status.${status.key}`);
           const indicatorLabel = [statusLabel, runtimeHint, failure?.summary].filter(Boolean).join(" · ");
@@ -286,10 +302,10 @@ export function SourcesList({ query, onQuery, sourceStats, onEdit, onRefresh, on
             data-source-id={source.id}
             data-enabled={enabled}
             data-in-pool={inPool}
-            data-selected={selected.includes(source.id)}
+            data-selected={isSelected}
             label={source.name}
             identityVisible
-            selected={selected.includes(source.id)}
+            selected={isSelected}
             selectionDisabled={Boolean(busy)}
             onToggleSelected={() => setSelected((selectedIds) => toggleSelectedId(selectedIds, source.id))}
             icon={failure
@@ -305,6 +321,13 @@ export function SourcesList({ query, onQuery, sourceStats, onEdit, onRefresh, on
             details={<div className="source-card-host" data-relay-tooltip={source.baseUrl}><span>{source.baseUrl}</span></div>}
             menu={
               <ActionMenu className="account-row-menu">
+                <ActionMenuItem icon={<Play aria-hidden />} disabled={launchDisabled} title={launchDisabled ? launchTitle : undefined}
+                  aria-haspopup="dialog" onClick={(event) => {
+                    event.currentTarget.closest("details")?.querySelector("summary")?.focus({ preventScroll: true });
+                    setLaunchSourceId(source.id);
+                  }}>
+                  {t("sources.launch")}
+                </ActionMenuItem>
                 <ActionMenuItem
                   icon={<Power aria-hidden />}
                   disabled={Boolean(busy)}
@@ -329,7 +352,7 @@ export function SourcesList({ query, onQuery, sourceStats, onEdit, onRefresh, on
             }
             actions={<>
               <IconButton
-                className={inPool ? "danger" : ""}
+                className="source-membership-button"
                 label={t(inPool ? "sources.removeFromPoolAction" : "sources.addToPoolAction")}
                 icon={inPool ? <ListMinus aria-hidden /> : <ListPlus aria-hidden />}
                 disabled={Boolean(busy)}
@@ -348,22 +371,15 @@ export function SourcesList({ query, onQuery, sourceStats, onEdit, onRefresh, on
                 disabled={Boolean(busy)}
                 onClick={() => onEdit(source)}
               />
-              <IconButton
-                label={t("sources.launch")}
-                title={launchTitle}
-                icon={<Play aria-hidden />}
-                disabled={launchDisabled}
-                onClick={() => setLaunchSourceId(source.id)}
-              />
             </>}
           >
-            <SourceStatsPanel source={source} {...(sourceState ? { state: sourceState } : {})} />
+            <SourceStatsPanel source={source} {...(sourceState ? { state: sourceState } : {})} connectionCard={{ financeVisible }} />
           </AccountCardLayout>;
         })}</div>
       {errorDetails ? <ErrorDetailsDialog error={errorDetails} message={errorDetails.message} onClose={() => setErrorDetails(null)} /> : null}
       {launchSource ? <ApplicationPickerDialog
         title={t("sources.launchPickerTitle")}
-        chatGPTDisabled={!sourceSupportsNativeResponses(launchSource)}
+        chatGPTDisabled={!sourceListProtocols(launchSource).nativeProtocols.has("responses")}
         onClose={() => setLaunchSourceId(null)}
         onChatGPT={() => {
           void activateCodexProfile(`launch-source-${launchSource.id}`, () => relayCommands.launchCodexSource(launchSource.id), true)

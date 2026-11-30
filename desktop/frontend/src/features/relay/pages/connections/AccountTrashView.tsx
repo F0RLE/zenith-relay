@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw, RotateCcw, Trash2, UserRound, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { relayCommands } from "../../api/commands";
 import type { TrashedAccountSummary } from "../../api/types";
 import { Button, EmptyState, IconButton, StatusIcon, useConfirm } from "../../components/Ui";
 import { useRelayState } from "../../state/RelayStateProvider";
-import { toggleSelectedId } from "../../state/selectionModel";
+import { retainSelectedIds, toggleSelectedId } from "../../state/selectionModel";
+import { createQueryMatcher } from "../../../../../../../shared/frontend/collectionHelpers";
 import { AccountCardLayout } from "./AccountCard";
 import { NoResults } from "./connectionHelpers";
 
@@ -32,7 +33,7 @@ export function AccountTrashView() {
       const entries = await relayCommands.accountTrash();
       if (revision !== requestRevision.current) return;
       setAccounts(entries);
-      setSelected((previous) => previous.filter((accountId) => entries.some((entry) => entry.id === accountId)));
+      setSelected((previous) => retainSelectedIds(previous, entries));
     } catch {
       if (revision === requestRevision.current) setLoadFailed(true);
     } finally {
@@ -67,7 +68,11 @@ export function AccountTrashView() {
     }
   };
 
-  const visibleAccounts = accounts.filter((entry) => entry.label.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
+  const visibleAccounts = useMemo(() => {
+    const matches = createQueryMatcher(query);
+    return matches ? accounts.filter((account) => matches(account.label)) : accounts;
+  }, [accounts, query]);
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
   const toggleSelected = (accountId: string) => setSelected((selectedIds) => toggleSelectedId(selectedIds, accountId));
   const disabled = Boolean(busy) || loading;
 
@@ -75,7 +80,7 @@ export function AccountTrashView() {
     <div className="account-trash-toolbar">
       <div className="inline-actions">
         <input type="checkbox" aria-label={t("trash.selectAll")} disabled={!visibleAccounts.length || disabled}
-          checked={Boolean(visibleAccounts.length) && visibleAccounts.every((entry) => selected.includes(entry.id))}
+          checked={Boolean(visibleAccounts.length) && visibleAccounts.every((entry) => selectedSet.has(entry.id))}
           onChange={(event) => setSelected(event.target.checked ? visibleAccounts.map((entry) => entry.id) : [])} />
         <label className="search-field">
           <span className="sr-only">{t("common.search")}</span>
@@ -100,7 +105,7 @@ export function AccountTrashView() {
         <AccountCardLayout
           key={entry.id}
           label={entry.label}
-          selected={selected.includes(entry.id)}
+          selected={selectedSet.has(entry.id)}
           selectionDisabled={disabled}
           onToggleSelected={() => toggleSelected(entry.id)}
           icon={<StatusIcon className="account-kind-icon" status="disabled" label={t("trash.title")}><UserRound aria-hidden /></StatusIcon>}

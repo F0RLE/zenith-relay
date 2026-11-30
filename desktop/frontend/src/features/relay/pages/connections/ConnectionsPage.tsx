@@ -66,8 +66,6 @@ export function ConnectionsPage({ onImport }: { onImport: () => void }) {
     ? t("accounts.signIn")
     : view === "proxies"
       ? t("proxies.import")
-    : view === "sources"
-      ? t("sources.add")
       : t("automations.add");
 
   const primaryAction = () => {
@@ -79,12 +77,8 @@ export function ConnectionsPage({ onImport }: { onImport: () => void }) {
       setDialog("proxyImport");
       return;
     }
-    setEditingSource(null);
     setEditingAutomation(null);
-    setDialog(
-      view === "sources" ? "source"
-          : view === "automations" ? "automation" : null,
-    );
+    setDialog("automation");
   };
   const { refresh: refreshSourceData, refreshOne: refreshSingleSource } = useSourceRefresh({
     mode,
@@ -98,7 +92,7 @@ export function ConnectionsPage({ onImport }: { onImport: () => void }) {
       <PageHeader
         title={t("nav.connections")}
         navigation={<Tabs value={view} items={tabs} onChange={(nextView) => { if (nextView === "sources") sessionStorage.setItem(CONNECTIONS_VIEW_REQUEST, nextView); else sessionStorage.removeItem(CONNECTIONS_VIEW_REQUEST); setView(nextView as ConnectionView); }} label={t("connections.views")} />}
-        actions={view === "trash" ? undefined :
+        actions={view === "trash" || view === "sources" ? undefined :
           <>
             {view === "accounts" ? (
               <Button variant="secondary" icon={<Upload aria-hidden />} onClick={onImport}>
@@ -113,7 +107,6 @@ export function ConnectionsPage({ onImport }: { onImport: () => void }) {
                   ? <Upload aria-hidden />
                   : <Plus aria-hidden />}
               busy={view === "accounts" && busy === "oauth-start"}
-              disabled={view === "sources" && Boolean(busy)}
               onClick={primaryAction}
             >
               {primaryLabel}
@@ -121,7 +114,10 @@ export function ConnectionsPage({ onImport }: { onImport: () => void }) {
           </>
         }
       />
-      {view === "sources" ? <SourcesList query={query} onQuery={setQuery} sourceStats={sourceStats} onEdit={(source) => { setEditingSource(source); setDialog("source"); }} onRefresh={refreshSingleSource} onRefreshSelected={refreshSourceData} onRefreshAll={() => refreshSourceData()} /> : null}
+      {view === "sources" ? <SourcesList query={query} onQuery={setQuery} sourceStats={sourceStats}
+        onAdd={() => { setEditingSource(null); setDialog("source"); }}
+        onEdit={(source) => { setEditingSource(source); setDialog("source"); }}
+        onRefresh={refreshSingleSource} onRefreshSelected={refreshSourceData} onRefreshAll={() => refreshSourceData()} /> : null}
       {view === "accounts" ? (
         <AccountsTable
           query={query}

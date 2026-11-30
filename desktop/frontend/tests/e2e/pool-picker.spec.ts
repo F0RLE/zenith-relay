@@ -40,6 +40,33 @@ for (const mode of ["local"] as const) {
   });
 }
 
+test("the pool picker finds a SIWC connection by its linked plan", async ({ page }) => {
+  await installTauriMock(page, {
+    mode: "local", locale: "en", populated: true, poolMembers: false, accountLabel: "Synthetic account",
+    accountRouteKinds: ["excel_bps", "siwc", "siwc"],
+    accountRouteGroups: [{ members: [0, 1], selected: 1 }],
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Pool", exact: true }).click();
+  await page.getByRole("button", { name: "Add member", exact: true }).first().click();
+  const dialog = page.getByRole("dialog", { name: "Add connections to pool" });
+  await dialog.getByRole("navigation").getByRole("button", { name: "Accounts", exact: true }).click();
+  const rows = dialog.locator(".pool-picker-option");
+  await expect(rows).toHaveCount(2);
+  const planFilter = dialog.getByRole("button", { name: /^Filter by plan:/ });
+  await planFilter.click();
+  await page.getByRole("option", { name: "Plus", exact: true }).click();
+  await expect(rows).toHaveCount(1);
+  await expect(rows.locator(".account-plan-badge")).toHaveText("Plus");
+  await expect(rows.locator(".account-client-badge")).toHaveText("SIWC");
+  await planFilter.click();
+  await page.getByRole("option", { name: "All", exact: true }).click();
+  await dialog.getByRole("searchbox", { name: "Find a connection" }).fill("plus");
+  await expect(rows).toHaveCount(1);
+  await expect(rows.locator(".account-plan-badge")).toHaveText("Plus");
+  await expect(rows.locator(".account-client-badge")).toHaveText("SIWC");
+});
+
 for (const theme of ["light", "dark"] as const) {
   for (const viewport of [{ width: 1160, height: 900 }, { width: 840, height: 560 }, { width: 390, height: 700 }]) {
     test(`pool picker layout ${theme} ${viewport.width}x${viewport.height}`, async ({ page }) => {

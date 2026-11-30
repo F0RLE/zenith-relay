@@ -1,9 +1,8 @@
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { AccountSummary } from "../api/types";
-import { canDisplayAccountQuota } from "../accountStatus";
-import { accountLifetimeEconomics, accountPaybackHint, buildAccountValueProjection, formatAccountPayback, formatAccountUsageValue, formatRemainingApiEquivalent, remainingValueDeadlines, remainingValueHint } from "../accountEconomics";
-import { useRelativeTimeClock } from "../hooks/useRelativeTimeClock";
+import { accountPaybackHint, formatAccountPayback, formatAccountUsageValue, formatRemainingApiEquivalent, remainingValueHint } from "../accountEconomics";
+import { useAccountValueProjection } from "../hooks/useAccountValueProjection";
 import { useTooltip } from "./Ui";
 
 function AccountValueMetric({ title, state, children }: { title: string; state?: string; children: ReactNode }) {
@@ -29,22 +28,13 @@ function AccountValueMetric({ title, state, children }: { title: string; state?:
 export function AccountValueStrip({ account }: { account: AccountSummary }) {
   const { t, i18n } = useTranslation();
   const locale = i18n.resolvedLanguage ?? i18n.language;
-  const economics = accountLifetimeEconomics(account);
-  const showRemaining = canDisplayAccountQuota(account);
-  const nowMs = useRelativeTimeClock(showRemaining ? remainingValueDeadlines(account.quotaWindowUsage) : []);
-  const { purchaseCostMicroUsd: purchaseCost, remainingApiEquivalent, payback, approximate } = buildAccountValueProjection(
-    economics.apiEquivalent,
-    showRemaining ? account.quota : undefined,
-    showRemaining ? account.quotaWindowUsage : undefined,
-    economics.purchaseCostMicroUsd,
-    nowMs,
-  );
-  const paybackTitle = accountPaybackHint(economics.apiEquivalent, purchaseCost, locale, t);
+  const { apiEquivalent, showRemaining, purchaseCostMicroUsd, remainingApiEquivalent, payback, approximate } = useAccountValueProjection(account);
+  const paybackTitle = accountPaybackHint(apiEquivalent, purchaseCostMicroUsd, locale, t);
 
   return <dl className="account-value-strip" data-columns={showRemaining ? 3 : 2}>
-    <AccountValueMetric title={t("accounts.accountValue.usedHint", { count: economics.apiEquivalent.unpricedTokens })}>
+    <AccountValueMetric title={t("accounts.accountValue.usedHint", { count: apiEquivalent.unpricedTokens })}>
       <dt>{t("accounts.accountValue.used")}</dt>
-      <dd>{formatAccountUsageValue(economics.apiEquivalent, locale)}</dd>
+      <dd>{formatAccountUsageValue(apiEquivalent, locale)}</dd>
     </AccountValueMetric>
     {showRemaining ? <AccountValueMetric title={remainingValueHint(remainingApiEquivalent, locale, t)}>
       <dt>{t(remainingApiEquivalent && !remainingApiEquivalent.approximate ? "accounts.accountValue.remainingDirect" : "accounts.accountValue.remaining")}</dt>

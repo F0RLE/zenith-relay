@@ -66,6 +66,47 @@ test("member model search changes only the chosen model and preserves hidden sel
   await expect(dialog.getByRole("switch", { name: "Allow model-12", exact: true })).not.toBeChecked();
 });
 
+for (const theme of ["light", "dark"] as const) {
+  test(`member model search shows a focus ring only for keyboard navigation in ${theme}`, async ({ page }, testInfo) => {
+    const accountModels = Array.from({ length: 10 }, (_, index) => `gpt-example-${index + 1}`);
+    await installTauriMock(page, { mode: "local", populated: true, locale: "en", theme, accountModels });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Pool", exact: true }).click();
+    await page.getByRole("button", { name: "Pool member policy: Personal Plus", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Pool member policy", exact: true });
+    const field = dialog.locator(".member-model-search");
+    const search = dialog.getByRole("searchbox", { name: "Find a model" });
+    const border = await field.evaluate((element) => getComputedStyle(element).borderColor);
+
+    await field.locator("svg").click();
+    await expect(search).toBeFocused();
+    await expect(search).toHaveCSS("outline-style", "none");
+    await expect(field).toHaveCSS("outline-style", "none");
+    await search.pressSequentially("example");
+    await search.press("Home");
+    await expect(search).toHaveValue("example");
+    await expect(dialog.getByRole("switch")).toHaveCount(accountModels.length);
+    await expect(search).toHaveCSS("outline-style", "none");
+    await expect(field).toHaveCSS("outline-style", "none");
+    await expect(field).toHaveCSS("border-color", border);
+    await dialog.screenshot({ path: testInfo.outputPath("model-search-pointer.png") });
+
+    await page.keyboard.press("Tab");
+    await expect(dialog.locator(".member-model-group > summary")).toBeFocused();
+    await page.keyboard.press("Shift+Tab");
+    await expect(search).toBeFocused();
+    await expect(field).toHaveCSS("outline-style", "solid");
+    await expect(field).toHaveCSS("outline-width", "2px");
+    await expect(search).toHaveCSS("outline-style", "none");
+    await dialog.screenshot({ path: testInfo.outputPath("model-search-keyboard.png") });
+
+    await search.click();
+    await expect(field).toHaveCSS("outline-style", "none");
+    await page.emulateMedia({ forcedColors: "active" });
+    await expect(field).toHaveCSS("outline-style", "solid");
+  });
+}
+
 test("member groups retain excluded models and search opens their group", async ({ page }) => {
   const inventory = ["gpt-5.4", "gpt-5.4-mini", "claude-opus-4-8", "gemini-3.1-pro-preview", "grok-4.5", "glm-5.2", "provider-alias"];
   await installTauriMock(page, { mode: "local", populated: true, serverModelOrder: inventory, omittedPoolModels: ["claude-opus-4-8"] });
@@ -204,6 +245,10 @@ for (const [width, height] of [[1160, 760], [840, 560], [740, 760], [640, 720], 
           await input.fill("12.75");
           await expect(input).toBeFocused();
           await expect(input).toHaveValue("12.75");
+          await expect(input).toHaveCSS("outline-style", "none");
+          await page.keyboard.press("Tab");
+          await page.keyboard.press("Shift+Tab");
+          await expect(input).toBeFocused();
           await expectPriceInputsFit(dialog);
           await expect(input).toHaveCSS("text-align", "right");
           await expect(input).toHaveCSS("outline-style", "solid");

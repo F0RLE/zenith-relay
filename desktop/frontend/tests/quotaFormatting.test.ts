@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatQuotaRemaining, formatSupplementalQuotaLabel, formatWindowDuration, isFastSupplementalQuota, quotaWindowLabel } from "../src/features/relay/quotaFormatting";
+import { formatQuotaRemaining, formatSupplementalQuotaLabel, formatWindowDuration, isFastSupplementalQuota, quotaWindowLabel } from "../../../shared/frontend/quotaFormatting";
 
 const countTranslation = ((key: string, options?: { count?: number }) => `${key}:${options?.count ?? ""}`) as never;
 

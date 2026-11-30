@@ -1,14 +1,18 @@
 import { CalendarDays } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { accountMetadataPresentation } from "../accountRoutes";
+import type { AccountSummary } from "../api/types";
 import { subscriptionExpiryFormatter } from "../hooks/useRelativeTimeClock";
-import { formatDetailedRemainingTime } from "../quotaFormatting";
+import { formatDetailedRemainingTime } from "../../../../../../shared/frontend/quotaFormatting";
 
 /** One subscription date presentation for Connections and Pool account cards. */
-export function AccountSubscriptionLine({ activeUntilMs, nowMs, hint }: { activeUntilMs: number | null; nowMs: number; hint?: string | undefined }) {
+export function AccountSubscriptionLine({ accountId, source, nowMs }: { accountId: string; source: AccountSummary; nowMs: number }) {
   const { t, i18n } = useTranslation();
+  const { activeUntilMs } = source.subscription;
   if (activeUntilMs == null) return null;
 
-  const expired = activeUntilMs != null && activeUntilMs <= nowMs;
+  const hint = source.id !== accountId ? accountMetadataPresentation(source, "plan", nowMs, t, i18n.language).hint : undefined;
+  const expired = activeUntilMs <= nowMs;
   const date = subscriptionExpiryFormatter(i18n.resolvedLanguage ?? i18n.language).format(activeUntilMs);
   const remaining = formatDetailedRemainingTime(activeUntilMs, nowMs, t);
 

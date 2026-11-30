@@ -42,8 +42,8 @@
   --relay-overlay: rgb(32 43 41 / 52%);
   --relay-scrollbar-thumb: #bacbbd;
   --relay-scrollbar-thumb-hover: #829387;
-  --relay-tooltip-bg: #202b29;
-  --relay-tooltip-text: #fffefa;
+  --tooltip-surface: #202b29;
+  --tooltip-foreground: #fffefa;
 }
 
 :root[data-theme="dark"] {
@@ -77,8 +77,8 @@
   --relay-overlay: rgb(0 0 0 / 62%);
   --relay-scrollbar-thumb: #555550;
   --relay-scrollbar-thumb-hover: #777772;
-  --relay-tooltip-bg: #292a27;
-  --relay-tooltip-text: #f2f0eb;
+  --tooltip-surface: #292a27;
+  --tooltip-foreground: #f2f0eb;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -113,7 +113,7 @@
     --relay-overlay: rgb(0 0 0 / 62%);
     --relay-scrollbar-thumb: #555550;
     --relay-scrollbar-thumb-hover: #777772;
-    --relay-tooltip-bg: #292a27;
-    --relay-tooltip-text: #f2f0eb;
+    --tooltip-surface: #292a27;
+    --tooltip-foreground: #f2f0eb;
   }
 }

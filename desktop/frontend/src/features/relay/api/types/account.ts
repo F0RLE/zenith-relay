@@ -56,6 +56,7 @@ export type AccountSummary = {
   apiEquivalent: ApiEquivalentSummary;
   /** Backend projection across the account's explicitly linked sign-in methods. */
   economics?: AccountEconomics | null;
+  weeklyCapacityCoverage?: { ledgerKey: string; mixedUsage: boolean };
   quotaWindowUsage?: QuotaWindowUsage | null;
   purchaseCostMicroUsd?: number | null;
   subscription: { planType: string | null; activeUntilMs: number | null; status: string; updatedAtMs: number | null };
@@ -110,6 +111,7 @@ export type AccountExportInput = {
   destination: "copy" | "download";
   description?: string;
   includeProxies?: boolean;
+  filePassword?: string;
 };
 
 export type AccountExportResult = {
@@ -132,7 +134,9 @@ export type ImportSession = {
       identity: string;
       authMode: string;
       oauthClientKind?: OAuthClientKind;
+      bundleRoute?: { group: number; selected: boolean };
       bundleProxyEndpoint?: string;
+      restoreNotes?: boolean;
       sourceName: string;
       quotaStatus: string;
       status: string;
@@ -151,9 +155,11 @@ export type ImportSession = {
 
 export type ConfirmAccountImportResponse = {
   sessionId: string;
+  unlinkedGroups?: number;
   results: Array<{
     itemId: string;
     status: "succeeded" | "failed";
+    created?: boolean;
     account?: { account: { id: string } };
     accountId?: string;
     source?: { id: string };
@@ -180,6 +186,11 @@ export type OAuthFlowDiagnostic = {
 
 export type OAuthPageState = "closed" | "opened" | "failed";
 
+export type SignInNetwork = {
+  fromFile: boolean;
+  hint: { kind: "last_sign_in"; countryCode?: string } | { kind: "checked_proxy"; countryCode: string };
+};
+
 export type OAuthFlow = {
   embedded?: boolean;
   pageState?: OAuthPageState;
@@ -193,6 +204,7 @@ export type OAuthFlow = {
   targetAccountId?: string;
   notesAccountId?: string;
   clientKind?: OAuthClientKind;
+  signInNetwork?: SignInNetwork;
 };
 
 export type OAuthViewBounds = { x: number; y: number; width: number; height: number };

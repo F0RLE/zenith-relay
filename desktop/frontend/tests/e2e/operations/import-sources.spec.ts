@@ -12,7 +12,8 @@ test("account file export includes proxies only for an explicit Zenith choice", 
   const include = dialog.getByRole("checkbox", { name: "Include account proxies" });
   await expect(include).not.toBeChecked();
   await include.check();
-  await dialog.getByRole("radio", { name: "sub2api", exact: true }).click();
+  await dialog.getByRole("button", { name: "Export format: Zenith" }).click();
+  await page.getByRole("option", { name: "sub2api", exact: true }).click();
   await expect(include).toHaveCount(0);
   await dialog.getByRole("button", { name: "Download JSON" }).click();
   const lastRequest = () => page.evaluate(() => (window as unknown as {
@@ -34,7 +35,7 @@ test("account file import waits for a route choice before confirming", async ({ 
   await page.getByRole("button", { name: "Import", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Import accounts" });
   await dialog.getByRole("button", { name: "Choose account files" }).click();
-  const confirm = dialog.getByRole("button", { name: "Import 2 account(s)" });
+  const confirm = dialog.getByRole("button", { name: "Import 2", exact: true });
   await expect(confirm).toBeDisabled();
   await expect(dialog.getByText("Proxy: http://proxy.example.test:8123")).toBeVisible();
   await dialog.getByRole("radio", { name: "Use proxies from the file" }).check();
@@ -392,7 +393,7 @@ test("account import can reuse an already assigned stored proxy", async ({ page 
   await expect(assignProxy).toBeEnabled();
   await expect(dialog).toContainText("1 stored proxy endpoint(s) available");
   await assignProxy.check();
-  await dialog.getByRole("button", { name: "Import 2 account(s)" }).click();
+  await dialog.getByRole("button", { name: "Import 2", exact: true }).click();
   await expect(dialog).toBeHidden();
 
   const assignment = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: Record<string, unknown> }> }).__TAURI_TEST_INVOKES__.findLast((call) => call.command === "assign_free_local_account_proxies"));
@@ -407,10 +408,10 @@ test("SIWC import labels its client and requires sign-in before pool admission",
   const dialog = page.getByRole("dialog", { name: "Import accounts" });
   await expect(dialog.getByRole("textbox", { name: "Account data or tokens", exact: true })).toBeVisible();
   await dialog.getByRole("button", { name: "Choose account files" }).click();
-  await expect(dialog.getByRole("alert")).toContainText("Sign in again to authorize this host");
-  await expect(dialog.getByText("ChatGPT (SIWC)", { exact: true })).toHaveCount(3);
-  await expect(dialog.getByLabel("Add imported accounts to the pool", { exact: true })).toHaveCount(0);
-  await dialog.getByRole("button", { name: "Import 2 account(s)" }).click();
+  await expect(dialog.getByText("Sign-in required", { exact: true })).toHaveCount(2);
+  await expect(dialog.getByText("SIWC", { exact: true })).toHaveCount(3);
+  await expect(dialog.getByLabel("Add selected to pool after import", { exact: true })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Import 2", exact: true }).click();
   await expect(dialog).toBeHidden();
   const calls = await page.evaluate(() => (window as unknown as {
     __TAURI_TEST_INVOKES__: Array<{ command: string; args: { input?: { addToPool?: boolean } } }>;
@@ -512,7 +513,7 @@ test("local account import reports live per-account progress", async ({ page }) 
   await page.getByRole("button", { name: "Import", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Import accounts" });
   await dialog.getByRole("button", { name: "Choose account files" }).click();
-  await dialog.getByRole("button", { name: "Import 2 account(s)" }).click();
+  await dialog.getByRole("button", { name: "Import 2", exact: true }).click();
 
   const progress = dialog.locator(".import-progress");
   await expect(progress).toBeVisible();
@@ -528,7 +529,7 @@ test("failed-only retry sends only the failed account", async ({ page }) => {
   await page.getByRole("button", { name: "Import", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Import accounts" });
   await dialog.getByRole("button", { name: "Choose account files" }).click();
-  await dialog.getByRole("button", { name: "Import 2 account(s)" }).click();
+  await dialog.getByRole("button", { name: "Import 2", exact: true }).click();
   await dialog.getByRole("button", { name: "Retry failed" }).click();
   await expect(dialog.getByRole("alert")).toBeVisible();
 
@@ -543,11 +544,11 @@ test("failed-only retry sends only the failed account", async ({ page }) => {
 });
 
 for (const scenario of [
-  { mode: "local", locale: "en", code: "provider_account_id_missing", nav: "Connections", action: "Import", title: "Import accounts", input: "Account data or tokens", preview: "Preview import", confirm: "Import 2 account(s)", heading: "Some accounts were not imported", reason: "The imported record and its token claims do not contain a ChatGPT account ID.", close: "Close" },
-  { mode: "local", locale: "ru", code: "models_http_status", nav: "Подключения", action: "Импорт", title: "Импортировать учётные записи", input: "Данные аккаунтов или токены", preview: "Проверить импорт", confirm: "Импортировать: 2", heading: "Часть учётных записей не импортирована", reason: "При проверке доступных моделей провайдер вернул неожиданный ответ.", close: "Закрыть" },
-  { mode: "local", locale: "en", code: "models_forbidden", nav: "Connections", action: "Import", title: "Import accounts", input: "Account data or tokens", preview: "Preview import", confirm: "Import 2 account(s)", heading: "Some accounts were not imported", reason: "The model-list request was rejected (HTTP 403). Check access and refresh models.", close: "Close" },
-  { mode: "local", locale: "ru", code: "models_forbidden", nav: "Подключения", action: "Импорт", title: "Импортировать учётные записи", input: "Данные аккаунтов или токены", preview: "Проверить импорт", confirm: "Импортировать: 2", heading: "Часть учётных записей не импортирована", reason: "Запрос списка моделей отклонён (HTTP 403). Проверьте доступ и обновите модели.", close: "Закрыть" },
-  { mode: "local", locale: "ru", code: "item_not_found", nav: "Подключения", action: "Импорт", title: "Импортировать учётные записи", input: "Данные аккаунтов или токены", preview: "Проверить импорт", confirm: "Импортировать: 2", heading: "Часть учётных записей не импортирована", reason: "Не пройдена финальная проверка аккаунта. Обновите его данные или прокси и повторите импорт.", close: "Закрыть" },
+  { mode: "local", locale: "en", code: "provider_account_id_missing", nav: "Connections", action: "Import", title: "Import accounts", input: "Account data or tokens", preview: "Preview import", confirm: "Import 2", heading: "Some accounts were not imported", reason: "The imported record and its token claims do not contain a ChatGPT account ID.", close: "Close" },
+  { mode: "local", locale: "ru", code: "models_http_status", nav: "Подключения", action: "Импорт", title: "Импорт аккаунтов", input: "Данные аккаунтов или токены", preview: "Проверить импорт", confirm: "Импортировать: 2", heading: "Часть учётных записей не импортирована", reason: "При проверке доступных моделей провайдер вернул неожиданный ответ.", close: "Закрыть" },
+  { mode: "local", locale: "en", code: "models_forbidden", nav: "Connections", action: "Import", title: "Import accounts", input: "Account data or tokens", preview: "Preview import", confirm: "Import 2", heading: "Some accounts were not imported", reason: "The model-list request was rejected (HTTP 403). Check access and refresh models.", close: "Close" },
+  { mode: "local", locale: "ru", code: "models_forbidden", nav: "Подключения", action: "Импорт", title: "Импорт аккаунтов", input: "Данные аккаунтов или токены", preview: "Проверить импорт", confirm: "Импортировать: 2", heading: "Часть учётных записей не импортирована", reason: "Запрос списка моделей отклонён (HTTP 403). Проверьте доступ и обновите модели.", close: "Закрыть" },
+  { mode: "local", locale: "ru", code: "item_not_found", nav: "Подключения", action: "Импорт", title: "Импорт аккаунтов", input: "Данные аккаунтов или токены", preview: "Проверить импорт", confirm: "Импортировать: 2", heading: "Часть учётных записей не импортирована", reason: "Не пройдена финальная проверка аккаунта. Обновите его данные или прокси и повторите импорт.", close: "Закрыть" },
 ] as const) {
   test(`${scenario.mode} ${scenario.locale} ${scenario.code} import failures identify the safe account and explain the cause`, async ({ page }) => {
     await installTauriMock(page, { mode: scenario.mode, locale: scenario.locale, populated: true, importResult: "item_failure", importFailureCode: scenario.code });
@@ -586,9 +587,9 @@ test("missing import session keeps the dialog open with recovery guidance", asyn
   const dialog = page.getByRole("dialog", { name: "Import accounts" });
   await dialog.getByLabel("Account data or tokens").fill('{"accounts":[]}');
   await dialog.getByRole("button", { name: "Preview import" }).click();
-  await dialog.getByRole("button", { name: "Import 2 account(s)" }).click();
+  await dialog.getByRole("button", { name: "Import 2", exact: true }).click();
   await expect(dialog.getByRole("alert")).toContainText("The operation did not finish");
-  await expect(dialog.getByRole("button", { name: "Import 2 account(s)" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Import 2", exact: true })).toBeVisible();
   await expect(dialog.getByLabel("Resume import session ID")).toHaveCount(0);
   await expect(page.locator(".global-feedback.error")).toBeVisible();
   const layers = await page.evaluate(() => ({
@@ -630,11 +631,14 @@ test("empty local Sources opens the compact source picker", async ({ page }) => 
     && call.args.provider === "openrouter"
   )))).toBe(true);
   const key = dialog.getByRole("textbox", { name: "Upstream API key", exact: true });
-  await key.focus();
+  await page.keyboard.press("Tab");
+  await expect(key).toBeFocused();
   expect(await key.evaluate((input) => {
     const field = input.closest<HTMLElement>(".secret-field")!;
     return { inputOutline: getComputedStyle(input).outlineStyle, inputOutlineWidth: getComputedStyle(input).outlineWidth, fieldOutline: getComputedStyle(field).outlineStyle, fieldShadow: getComputedStyle(field).boxShadow };
   })).toEqual({ inputOutline: "solid", inputOutlineWidth: "2px", fieldOutline: "none", fieldShadow: "none" });
+  await key.click();
+  await expect(key).toHaveCSS("outline-style", "none");
 
   await dialog.getByRole("radio", { name: /Zenith API/ }).click();
   await dialog.getByRole("textbox", { name: "Upstream API key", exact: true }).fill("test-source-key");
@@ -643,7 +647,8 @@ test("empty local Sources opens the compact source picker", async ({ page }) => 
   await expect(page.getByText("Zenith API", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Mode: Computer", exact: true })).toBeVisible();
   const createdSource = page.locator(".source-card").filter({ hasText: "Zenith API" });
-  await expect(createdSource.getByRole("button", { name: "Launch", exact: true })).toBeEnabled();
+  await createdSource.locator(".account-row-menu summary").click();
+  await expect(createdSource.getByRole("menuitem", { name: "Launch", exact: true })).toBeEnabled();
   const calls = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: Record<string, unknown> }> }).__TAURI_TEST_INVOKES__);
   expect(calls.find((call) => call.command === "create_local_source")?.args.input).toMatchObject({
     name: "Zenith API",
@@ -760,7 +765,8 @@ test("bridge-only sources stay pool-compatible but cannot launch ChatGPT directl
   await page.getByRole("tab", { name: "Sources", exact: true }).click();
 
   const sourceRow = page.locator(".source-card").filter({ hasText: "Example compatible API" });
-  const launch = sourceRow.getByRole("button", { name: "Launch", exact: true });
+  await sourceRow.locator(".account-row-menu summary").click();
+  const launch = sourceRow.getByRole("menuitem", { name: "Launch", exact: true });
   await launch.click();
   const dialog = page.getByRole("dialog", { name: "Where do you want to launch this source?" });
   await expect(dialog.getByRole("button", { name: "ChatGPT", exact: true })).toBeDisabled();
@@ -776,7 +782,8 @@ test("local Sources manages and launches saved sources without balance controls"
   await expect(page.getByText("Balance", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Top up", exact: true })).toHaveCount(0);
   const source = page.locator(".source-card").filter({ hasText: "Example compatible API" });
-  await source.getByRole("button", { name: "Launch", exact: true }).click();
+  await source.locator(".account-row-menu summary").click();
+  await source.getByRole("menuitem", { name: "Launch", exact: true }).click();
   await page.getByRole("dialog", { name: "Where do you want to launch this source?" }).getByRole("button", { name: "ChatGPT", exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string }> }).__TAURI_TEST_INVOKES__.some((call) => call.command === "launch_codex_source"))).toBe(true);
   const calls = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: Record<string, unknown> }> }).__TAURI_TEST_INVOKES__);

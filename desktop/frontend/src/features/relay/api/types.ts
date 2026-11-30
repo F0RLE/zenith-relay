@@ -65,6 +65,7 @@ export type {
   OAuthFlow,
   OAuthFlowEvent,
   OAuthPageState,
+  SignInNetwork,
   OAuthViewBounds,
   OAuthCompletion,
 } from "./types/account";

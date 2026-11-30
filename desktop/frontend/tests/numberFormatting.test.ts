@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatNumber, getNumberFormatter } from "../src/features/relay/numberFormatting";
+import { formatNumber, getNumberFormatter } from "../../../shared/frontend/numberFormatting";
 
 describe("number formatting cache", () => {
   test("preserves locale and precision", () => {

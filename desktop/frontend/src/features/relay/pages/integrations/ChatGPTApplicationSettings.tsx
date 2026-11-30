@@ -1,7 +1,8 @@
 import { ArrowRightLeft, UserRound } from "lucide-react";
+import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
+import { accountPlanRows } from "../../accountPlanModel";
 import { relayCommands } from "../../api/commands";
-import { formatAccountPlan } from "../../accountPlans";
 import { isCodexOauthAccountEligible } from "../../accountStatus";
 import { Button, OptionMenu, SettingToggle } from "../../components/Ui";
 import { CodexBackgroundTasksControl } from "../../components/CodexBackgroundTasksControl";
@@ -33,18 +34,25 @@ export function ChatGPTApplicationSettings() {
 function ChatGPTSetup() {
   const { t } = useTranslation();
   const { runtime, busy, perform, activateCodexProfile, codexPoolOauthSelection, setCodexPoolOauthSelection } = useRelayState();
-  const eligibleAccounts = (runtime?.accounts ?? [])
-    .filter(isCodexOauthAccountEligible)
-    .sort((left, right) => left.label.localeCompare(right.label) || left.id.localeCompare(right.id));
+  const inventory = runtime?.accounts;
+  const unknownPlan = t("common.unknown");
+  const accounts = useMemo(() => {
+    if (!inventory) return [];
+    const eligible = inventory
+      .filter(isCodexOauthAccountEligible)
+      .sort((left, right) => left.label.localeCompare(right.label) || left.id.localeCompare(right.id));
+    return accountPlanRows(eligible, inventory, unknownPlan);
+  }, [inventory, unknownPlan]);
   const reserveEnabled = (runtime?.gateway.chatgptInterfaceQuotaReserveBasisPoints ?? 100) > 0;
   const reserve = usePendingFlag(reserveEnabled);
 
-  const selectedAccount = eligibleAccounts.find((account) => account.id === codexPoolOauthSelection);
-  const selection = !eligibleAccounts.length || codexPoolOauthSelection === "none"
-    ? "none"
-    : selectedAccount?.id ?? "none";
+  const selectedAccount = accounts.find(({ account }) => account.id === codexPoolOauthSelection)?.account;
+  const selection = selectedAccount?.id ?? "none";
   const accountOptions = [
-    ...eligibleAccounts.map((account) => ({ value: account.id, label: `${account.label} · ${formatAccountPlan(account.subscription.planType, t("common.unknown"))}` })),
+    ...accounts.map(({ account, plan }) => ({
+      value: account.id,
+      label: `${account.label} · ${plan.label}`,
+    })),
     { value: "none", label: t("gateway.oauthBindingNone") },
   ];
   const switchNow = () => activateCodexProfile(
@@ -60,7 +68,7 @@ function ChatGPTSetup() {
     </header>
     <div className="oauth-binding-settings">
       <div className="relay-field oauth-binding-account-control">
-        <OptionMenu className="field-option-menu" label={t("gateway.oauthBindingAccount")} value={selection} onChange={setCodexPoolOauthSelection} options={accountOptions} disabled={!eligibleAccounts.length} />
+        <OptionMenu className="field-option-menu" label={t("gateway.oauthBindingAccount")} value={selection} onChange={setCodexPoolOauthSelection} options={accountOptions} disabled={!accounts.length} />
       </div>
       <Button
         className="oauth-binding-switch"

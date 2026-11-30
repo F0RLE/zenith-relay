@@ -2,11 +2,11 @@ import { type ReactNode } from "react";
 import { CheckCircle2, CirclePause, Copy, KeyRound, Laptop, Link2, RefreshCw, Save } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { relayCommands } from "../../api/commands";
+import { RoutePolicyControl } from "../../components/RoutePolicyControl";
 import { ActionMenu, ActionMenuItem, CopyButton, EmptyState, IconButton, copyText, useConfirm } from "../../components/Ui";
 import { sourcePort } from "../../sourceUrl";
 import { useRelayState } from "../../state/RelayStateProvider";
 import { useRefreshSafeDraft } from "../../hooks/useRefreshSafeDraft";
-import { RouteRecoveryControl } from "./RouteRecoveryControl";
 import { NetworkAccessControl } from "./NetworkAccessControl";
 
 export function GatewayApiTab({ running, endpoint, actions }: { running: boolean; endpoint: string; actions: ReactNode }) {
@@ -108,7 +108,7 @@ export function GatewayApiTab({ running, endpoint, actions }: { running: boolean
         </form> : null}
       </section>
       {mode === "local" ? <NetworkAccessControl port={currentPort} running={running} /> : null}
-      <RouteRecoveryControl />
+      <RoutePolicyControl policy="recovery" />
     </div>
   </section>;
 }

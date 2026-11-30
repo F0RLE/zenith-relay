@@ -74,6 +74,9 @@
 .proxy-card-uses > span { display: inline-flex; align-items: center; gap: 4px; }
 .proxy-card-uses svg { width: 13px; height: 13px; }
 .proxy-rename-form { display: grid; gap: 16px; }
+.relay-dialog.proxy-export-dialog { width: min(460px, 100%); }
+.proxy-export-dialog > header h2 { display: flex; align-items: center; gap: 8px; }
+.proxy-export-dialog > header h2 > svg { flex: none; width: 18px; height: 18px; }
 .proxy-speed-test[data-state="error"], .proxy-speed-value[data-state="error"] { color: var(--relay-error); }
 .proxy-speed-test[data-state="success"], .proxy-speed-value[data-state="success"] { color: var(--relay-accent); }
 .proxy-region { color: var(--relay-text); overflow-wrap: anywhere; }

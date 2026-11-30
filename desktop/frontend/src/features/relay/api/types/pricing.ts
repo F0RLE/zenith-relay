@@ -1,50 +1,10 @@
-import type { DefaultServiceTier } from "./common";
-
-export type QuotaWindow = {
-  kind: "primary" | "secondary";
-  providerCycleId?: string | null;
-  windowStartMs?: number | null;
-  availableBasisPoints: number | null;
-  explicitlyFull: boolean | null;
-  resetAtMs: number | null;
-  windowMinutes: number | null;
-  observedAtMs: number;
-};
-
-export type SupplementalQuotaWindow = {
-  id: string;
-  label: string;
-  serviceTier?: DefaultServiceTier | null;
-  window: QuotaWindow;
-};
-
-export type QuotaSnapshot = {
-  primary: QuotaWindow | null;
-  secondary: QuotaWindow | null;
-  supplemental?: SupplementalQuotaWindow[];
-  limitReached: boolean;
-  resetCreditsAvailable: number | null;
-  /** Provider-reported credits in millionths of one credit; informational only. */
-  availableCreditsMicroUnits?: number | null;
-  /** Fresh positive or unlimited provider credits keep an exhausted account eligible. */
-  providerCreditsAvailable?: boolean;
-  providerCreditsUnlimited?: boolean;
-  /** Complete ledger observation; passive quota headers never advance it. */
-  providerCreditsObservedAtMs?: number | null;
-  directBalanceMicroUsd?: number | null;
-  updatedAtMs: number | null;
-  error: { code: string; occurredAtMs: number } | null;
-};
+import type { ApiEquivalentSummary, PriceContextBand, TokenRateSet } from "../../../../../../../shared/frontend/pricing";
+export { PRICE_CONTEXT_THRESHOLDS, type ApiEquivalentSummary, type PriceContextBand, type TokenRateSet } from "../../../../../../../shared/frontend/pricing";
+export type { QuotaSnapshot, QuotaWindow, QuotaWindowUsage, SupplementalQuotaWindow } from "../../../../../../../shared/frontend/quota";
 
 export type ConsumeResetCreditResponse = {
   refreshed: boolean;
   refreshError?: string;
-};
-
-export type ApiEquivalentSummary = {
-  microUsd: number;
-  pricedTokens: number;
-  unpricedTokens: number;
 };
 
 /** Components of the same API-price estimate, not separate billed charges. */
@@ -85,41 +45,6 @@ export type PricingMetadata = {
   unpricedTokens?: number;
 };
 
-export type QuotaWindowUsage = {
-  ledgerKey: string;
-  kind: "primary" | "secondary";
-  windowStartMs: number;
-  observedAtMs: number;
-  windowMinutes: number;
-  resetAtMs: number;
-  availableBasisPoints: number;
-  calibration: {
-    profileId: string;
-    workload: string;
-    cacheBand: number | null;
-    outputBand: number | null;
-    medianMicroUsd: number | null;
-    lowMicroUsd: number;
-    highMicroUsd: number;
-    accountCount: number;
-    profileCount?: number;
-    pricingCoverageBasisPoints?: number;
-    observedAtMs: number;
-    validUntilMs: number;
-  };
-};
-
-/** Published input-token price thresholds, independent of maximum context. */
-export const PRICE_CONTEXT_THRESHOLDS = {
-  above100k: 100_000,
-  above128k: 128_000,
-  above200k: 200_000,
-  above272k: 272_000,
-  above512k: 512_000,
-} as const;
-
-export type PriceContextBand = keyof typeof PRICE_CONTEXT_THRESHOLDS;
-
 export type PriceSchedules = {
   flex?: TokenRateSet | undefined;
   priority?: TokenRateSet | undefined;
@@ -133,15 +58,6 @@ export type ApiModelPriceOverride = PriceSchedules & {
   cacheWrite1hMicroUsdPerMillion?: number | null | undefined;
   cacheWriteMicroUsdPerMillion?: number | null | undefined;
   outputMicroUsdPerMillion: number;
-};
-
-export type TokenRateSet = {
-  input?: number | undefined;
-  output?: number | undefined;
-  cacheRead?: number | undefined;
-  cacheWrite5m?: number | undefined;
-  cacheWrite1h?: number | undefined;
-  cacheWrite?: number | undefined;
 };
 
 export type LongContextRates = {

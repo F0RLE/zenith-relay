@@ -1,9 +1,23 @@
 import type { CandidateRuntimeSnapshot } from "./api/types";
 import { activeModelCounts, activeRequestCount } from "./routingOrder";
-import { modelIdKey } from "./modelGroups";
+import { modelIdKey } from "../../../../../shared/frontend/modelCatalog";
 
 type CandidateKind = CandidateRuntimeSnapshot["kind"];
 type CandidateIdentity = { candidateId: string; kind?: CandidateKind };
+
+const activeIdsByOrder = new WeakMap<readonly CandidateRuntimeSnapshot[], ReadonlySet<string>>();
+
+/** Share activity checks across cards in one immutable routing snapshot. */
+export function activeRuntimeCandidateIds(order: readonly CandidateRuntimeSnapshot[]): ReadonlySet<string> {
+  const cached = activeIdsByOrder.get(order);
+  if (cached) return cached;
+  const activeIds = new Set<string>();
+  for (const candidate of order) {
+    if (activeRequestCount(candidate) > 0 || candidate.inFlight > 0) activeIds.add(candidate.candidateId);
+  }
+  activeIdsByOrder.set(order, activeIds);
+  return activeIds;
+}
 
 /** Index one snapshot, preserving candidate order and source/protocol grouping. */
 export function indexCandidatesByMember<T extends CandidateIdentity>(candidates: Iterable<T>) {

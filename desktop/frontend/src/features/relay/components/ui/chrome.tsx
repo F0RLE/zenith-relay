@@ -3,7 +3,7 @@ import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import type { OAuthClientKind } from "../../api/types";
 import { accountErrorTranslationKey } from "../../accountStatus";
-import { accountPlanOption } from "../../accountPlans";
+import { accountPlanOption } from "../../../../../../../shared/frontend/accountPlans";
 
 export function accountErrorLabel(code: string, t: TFunction) {
   return t(`usage.errorCategories.${code.trim().toLowerCase()}`, {

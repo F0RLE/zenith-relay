@@ -1,5 +1,25 @@
 import { describe, expect, test } from "bun:test";
-import { formatAccountValueMicroUsd, formatApiEquivalent, normalizeReasoningEffort, sortReasoningEfforts } from "../src/features/relay/poolFormatting";
+import type { TFunction } from "i18next";
+import { formatAccountValueMicroUsd } from "../../../shared/frontend/accountEconomics";
+import type { CandidateRuntimeSnapshot } from "../src/features/relay/api/types";
+import { candidateRetryHint, formatApiEquivalent, normalizeReasoningEffort, sortReasoningEfforts } from "../src/features/relay/poolFormatting";
+import { upcomingModelRetries } from "../src/features/relay/routingOrder";
+
+test("retry text prefers a probe, then the earliest active model retry, then a general retry", () => {
+  const candidate: CandidateRuntimeSnapshot = {
+    candidateId: "synthetic", kind: "oauth_account", available: false, inFlight: 0,
+    lastUsedAtMs: null, nextRetryAtMs: 6000, halfOpen: true, dispatches: 0,
+    modelRetries: [{ model: "later", retryAtMs: 4000 }, { model: "expired", retryAtMs: 1000 }, { model: "first", retryAtMs: 3000 }],
+  };
+  const t = ((key: string, values: { models?: string; time?: string; count?: number } = {}) =>
+    [key, values.models, values.time, values.count].filter((value) => value != null).join(" ")) as TFunction;
+  const hintAt = (nowMs: number) => candidateRetryHint(candidate, upcomingModelRetries(candidate, nowMs), nowMs, t);
+  expect(hintAt(1000)).toBe("pool.recoveryProbe");
+  candidate.halfOpen = false;
+  expect(hintAt(1000)).toBe("pool.modelRetryAt first, later timeShort.seconds 2");
+  expect(hintAt(4000)).toBe("pool.retryAt timeShort.seconds 2");
+  expect(hintAt(6000)).toBeUndefined();
+});
 
 describe("pool currency formatting", () => {
   test("formats account value with optional approximation marker", () => {

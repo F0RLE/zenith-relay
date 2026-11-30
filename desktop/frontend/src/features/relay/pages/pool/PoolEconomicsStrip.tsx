@@ -1,9 +1,9 @@
 import { useMemo } from "react";
 import { DollarSign, TrendingUp, Wallet } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { formatAccountPayback, formatRemainingApiEquivalent, remainingValueDeadlines } from "../../accountEconomics";
+import { accountWeeklyValueUsage, formatAccountPayback, formatRemainingApiEquivalent, remainingValueDeadlines } from "../../accountEconomics";
 import { useRelativeTimeClock } from "../../hooks/useRelativeTimeClock";
-import { formatAccountValueMicroUsd } from "../../poolFormatting";
+import { formatAccountValueMicroUsd } from "../../../../../../../shared/frontend/accountEconomics";
 import type { PoolMember } from "../../poolHelpers";
 import { formatUsageApiEquivalent } from "../usage/usageFormatting";
 import { poolEconomics } from "./poolEconomics";
@@ -11,7 +11,7 @@ import { poolEconomics } from "./poolEconomics";
 export function PoolEconomicsStrip({ members }: { members: readonly PoolMember[] }) {
   const { t, i18n } = useTranslation();
   const locale = i18n.resolvedLanguage ?? i18n.language;
-  const nowMs = useRelativeTimeClock(members.flatMap((member) => member.kind === "account" ? remainingValueDeadlines(member.quotaWindowUsage) : []));
+  const nowMs = useRelativeTimeClock(members.flatMap((member) => member.kind === "account" ? remainingValueDeadlines(accountWeeklyValueUsage(member)) : []));
   const economics = useMemo(() => poolEconomics(members, nowMs), [members, nowMs]);
   return <div className="pool-economics relay-status-summary" role="group" aria-label={t("pool.economicsLabel")}>
     <div role="group" tabIndex={0} aria-label={t("accounts.accountValue.used")} data-metric="api-used" data-relay-tooltip={`${t("accounts.accountValue.used")}. ${t("pool.economicsUsedHint", { count: economics.used.unpricedTokens })}`}>

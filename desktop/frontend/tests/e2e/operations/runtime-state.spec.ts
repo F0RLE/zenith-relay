@@ -427,13 +427,13 @@ test("account import preview selects all rows and exposes partial selection", as
   await expect(imported).toBeChecked();
   await expect(secondImported).toBeChecked();
   await expect(existing).toBeChecked();
-  await expect(dialog.getByRole("button", { name: "Import 3 account(s)" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Import 3", exact: true })).toBeVisible();
 
   await secondImported.uncheck();
   await expect(selectAll).not.toBeChecked();
   await expect(selectAll).toHaveAttribute("aria-checked", "mixed");
   await expect(selectAll).toHaveJSProperty("indeterminate", true);
-  await expect(dialog.getByRole("button", { name: "Import 2 account(s)" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Import 2", exact: true })).toBeVisible();
 
   await selectAll.check();
   await expect(selectAll).toBeChecked();
@@ -443,7 +443,7 @@ test("account import preview selects all rows and exposes partial selection", as
   await expect(existing).not.toBeChecked();
 });
 
-test("account import preview keeps existing and invalid rows selectable", async ({ page }) => {
+test("account import can include an existing record but never submits an invalid row", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true, importPreviewError: true });
   await page.goto("/");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
@@ -458,18 +458,20 @@ test("account import preview keeps existing and invalid rows selectable", async 
   const invalid = dialog.getByLabel("Select Invalid imported account for import");
 
   await expect(existing).toBeEnabled();
-  await expect(invalid).toBeEnabled();
-  await invalid.check();
-  await expect(invalid).toBeChecked();
-  await expect(dialog.getByRole("button", { name: "Import 3 account(s)" })).toBeVisible();
+  await expect(invalid).toBeDisabled();
+  await expect(dialog.getByRole("button", { name: "Import 2", exact: true })).toBeVisible();
 
   await selectAll.check();
   await expect(imported).toBeChecked();
   await expect(secondImported).toBeChecked();
   await expect(existing).toBeChecked();
-  await expect(invalid).toBeChecked();
-  await expect(dialog.getByRole("button", { name: "Import 4 account(s)" })).toBeVisible();
-  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(invalid).not.toBeChecked();
+  await dialog.getByRole("button", { name: "Import 3", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  const ids = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__:
+    { command: string; args: { input: { selectedItemIds: string[] } } }[] }).__TAURI_TEST_INVOKES__
+    .findLast(({ command }) => command === "confirm_local_account_import")?.args.input.selectedItemIds);
+  expect(ids).toEqual(["import_0123456789abcdef", "import_1111222233334444", "import_fedcba9876543210"]);
 });
 
 

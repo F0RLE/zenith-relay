@@ -81,6 +81,8 @@
 
 .pool-priority-context {
   min-width: 0;
+  flex: 1;
+  container: pool-priority / inline-size;
   display: grid;
   gap: 5px;
 }
@@ -356,7 +358,7 @@
 .pool-runtime-strip {
   min-width: 0;
   display: grid;
-  grid-template-rows: 18px 18px;
+  grid-template-rows: 18px minmax(18px, auto);
   align-items: center;
   gap: 4px;
   font-size: 12px;
@@ -393,7 +395,53 @@
 }
 
 .pool-active-models[aria-hidden="true"] {
-  visibility: hidden;
+  display: none;
+}
+
+.pool-route-details {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.pool-next-route {
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  color: var(--relay-muted);
+}
+
+.pool-next-route > span {
+  flex: none;
+}
+
+.pool-next-label-compact {
+  display: none;
+}
+
+.pool-next-route strong {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--relay-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+@container pool-priority (max-width: 420px) {
+  .pool-route-details {
+    gap: 10px;
+  }
+
+  .pool-active-models:not([aria-hidden="true"]) + .pool-next-route .pool-next-label {
+    display: none;
+  }
+
+  .pool-active-models:not([aria-hidden="true"]) + .pool-next-route .pool-next-label-compact {
+    display: inline;
+  }
 }
 
 .pool-active-models > svg {

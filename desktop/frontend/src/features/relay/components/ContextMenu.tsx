@@ -127,19 +127,30 @@ export function AppContextMenu() {
 
   useEffect(() => {
     const open = (event: MouseEvent) => {
-      if (event.defaultPrevented || (event.target instanceof Element && event.target.closest("[data-relay-context-action]"))) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (event.defaultPrevented || target?.closest("[data-relay-context-action]")) return;
+      const field = textFieldFrom(target);
+      const selection = field ? null : window.getSelection();
+      const dialogs = document.querySelectorAll("[data-relay-dialog]");
+      const dialog = dialogs[dialogs.length - 1];
+      if (dialog?.hasAttribute("data-relay-native-edit-menu")) {
+        const hasTextTarget = field ? !field.disabled
+          : target && selection && !selection.isCollapsed && selection.containsNode(target, true);
+        if (!target || !dialog.contains(target) || !hasTextTarget) event.preventDefault();
+        setContext(null);
+        return;
+      }
       event.preventDefault();
-      const field = textFieldFrom(event.target);
       const selectionStart = field?.selectionStart ?? 0;
       const selectionEnd = field?.selectionEnd ?? selectionStart;
       const text = field
         ? field.value.slice(selectionStart, selectionEnd)
-        : window.getSelection()?.toString() ?? "";
+        : selection?.toString() ?? "";
       if (!field && !text) {
         setContext(null);
         return;
       }
-      const targetRect = event.target instanceof Element ? event.target.getBoundingClientRect() : null;
+      const targetRect = target?.getBoundingClientRect();
       setContext({
         x: event.clientX || (targetRect?.left ?? 0) + 8,
         y: event.clientY || (targetRect?.top ?? 0) + 8,

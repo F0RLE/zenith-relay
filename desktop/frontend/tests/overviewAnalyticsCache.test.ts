@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { emptyUsageTotals } from "../src/features/relay/usageTotals";
-import { getCachedOverviewAnalytics, isOverviewAnalyticsFresh, loadOverviewAnalytics, rememberOverviewAnalytics } from "../src/features/relay/pages/overview/overviewAnalyticsCache";
+import { clearOverviewAnalytics, getCachedOverviewAnalytics, isOverviewAnalyticsFresh, loadOverviewAnalytics, rememberOverviewAnalytics } from "../src/features/relay/pages/overview/overviewAnalyticsCache";
 
 describe("overview analytics cache", () => {
   test("returns the last complete snapshot for a scope", () => {
@@ -78,6 +78,70 @@ describe("overview analytics cache", () => {
     await expect(first).resolves.toBe(analytics);
     expect(getCachedOverviewAnalytics(scope)).toBe(analytics);
     expect(isOverviewAnalyticsFresh(scope)).toBe(true);
+  });
+
+  test("rapid scope changes start only the held read and the final selection", async () => {
+    const analytics = { totals: emptyUsageTotals(), buckets: [] };
+    const reads: string[] = [];
+    let finish!: () => void;
+    const first = loadOverviewAnalytics("burst:first", () => {
+      reads.push("first");
+      return new Promise<typeof analytics>((resolve) => { finish = () => resolve(analytics); });
+    });
+    const abandoned = Array.from({ length: 10 }, (_, index) => {
+      const controller = new AbortController();
+      const load = loadOverviewAnalytics(`burst:${index}`, () => {
+        reads.push(`abandoned:${index}`);
+        return Promise.resolve(analytics);
+      }, false, controller.signal).catch((error: unknown) => error);
+      controller.abort();
+      return load;
+    });
+    const last = loadOverviewAnalytics("burst:last", () => {
+      reads.push("last");
+      return Promise.resolve(analytics);
+    });
+
+    const readsWhileHeld = [...reads];
+    finish();
+    await first;
+    const discarded = await Promise.all(abandoned);
+    await expect(last).resolves.toBe(analytics);
+    expect(readsWhileHeld).toEqual(["first"]);
+    expect(reads).toEqual(["first", "last"]);
+    for (const result of discarded) expect(result).toMatchObject({ name: "AbortError" });
+    expect(getCachedOverviewAnalytics("burst:last")).toBe(analytics);
+  });
+
+  test("clearing the cache discards queued reads from the old generation", async () => {
+    const scope = "cache-clear-with-pending-read";
+    const older = { totals: { ...emptyUsageTotals(), requests: 9 }, buckets: [] };
+    const cleared = { totals: emptyUsageTotals(), buckets: [] };
+    let finish!: () => void;
+    const first = loadOverviewAnalytics(scope, () => new Promise<typeof older>((resolve) => {
+      finish = () => resolve(older);
+    }));
+    let obsoleteReads = 0;
+    const obsolete = loadOverviewAnalytics(scope, () => {
+      obsoleteReads += 1;
+      return Promise.resolve(older);
+    }, true);
+    clearOverviewAnalytics();
+    let currentReads = 0;
+    const current = loadOverviewAnalytics(scope, () => {
+      currentReads += 1;
+      return Promise.resolve(cleared);
+    });
+    const currentReadsWhileHeld = currentReads;
+    finish();
+
+    await expect(first).resolves.toBeNull();
+    await expect(obsolete).resolves.toBeNull();
+    await expect(current).resolves.toBe(cleared);
+    expect(obsoleteReads).toBe(0);
+    expect(currentReadsWhileHeld).toBe(0);
+    expect(currentReads).toBe(1);
+    expect(getCachedOverviewAnalytics(scope)).toBe(cleared);
   });
 
   for (const fail of [false, true]) {

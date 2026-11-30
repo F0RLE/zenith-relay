@@ -31,9 +31,11 @@ export type AccountMockOptions = {
   accountCount?: number;
   accountLabel?: string;
   accountRouteKinds?: Array<NonNullable<AccountSummary["oauthClientKind"]>>;
+  accountRoutePlanTypes?: Array<AccountSummary["subscription"]["planType"]>;
   accountRoutesGrouped?: boolean;
   accountRouteGroups?: Array<{ members: number[]; selected: number }>;
   accountRouteReauthIndexes?: number[];
+  accountRouteReauthReason?: string;
   accountRouteSelectError?: boolean;
   oauthCompletedRouteKind?: NonNullable<AccountSummary["oauthClientKind"]>;
   accountOAuthClientKind?: AccountSummary["oauthClientKind"];
@@ -41,6 +43,7 @@ export type AccountMockOptions = {
   accountQuotaMissing?: boolean;
   accountCalibrationMissing?: boolean;
   accountCalibrationMixed?: boolean;
+  accountWeeklyCapacityCoverage?: boolean;
   accountCredentialDiagnostics?: AccountSummary["credentialDiagnostics"];
   accountModels?: string[];
   accountAllowedModels?: string[];
@@ -204,6 +207,7 @@ export type PoolMockOptions = {
 
 export type ProxyMockOptions = {
   proxyCount?: number;
+  proxyExportCancelled?: boolean;
   commonProxyConfigured?: boolean;
   commonProxyId?: string | null;
   accountProxyRequired?: boolean;

@@ -1,4 +1,4 @@
-import { formatNumber } from "../../numberFormatting";
+import { formatNumber } from "../../../../../../../shared/frontend/numberFormatting";
 import type { ToolUseDiagnostics } from "../../api/types";
 
 const units = {

@@ -202,6 +202,96 @@ test("quota waits and disabled models stay visible without extra pool banners", 
   await expect(page.locator(".pool-current-route")).toHaveText("No available models");
 });
 
+for (const width of [1920, 390]) {
+  test(`pool keeps recovery forecasts off the screen at ${width}px`, async ({ page }, testInfo) => {
+    const locale = width === 390 ? "en" : "ru";
+    await page.setViewportSize({ width, height: 900 });
+    await page.clock.install();
+    await installTauriMock(page, {
+      mode: "local", locale, theme: width === 390 ? "light" : "dark",
+      accountCount: 4, quotaAvailable: true, usagePresent: false,
+    });
+    await page.goto("/");
+    await page.getByRole("button", { name: locale === "ru" ? "Пул" : "Pool", exact: true }).click();
+    await setPoolState(page, ["quotaWait", "quotaWait", "quotaWait", "unavailable"], "complete", true, [1, 0, 2, 3]);
+    await page.evaluate(async () => {
+      const scope = window as unknown as {
+        __TAURI_INTERNALS__: { invoke: (command: string, args?: unknown, options?: unknown) => Promise<unknown> };
+      };
+      const invoke = scope.__TAURI_INTERNALS__.invoke.bind(scope.__TAURI_INTERNALS__);
+      const runtime = await invoke("get_local_runtime_state") as RuntimeSnapshot;
+      const [weekly, short, unknown] = runtime.accounts;
+      const now = Date.now();
+      const shortReset = now + 20_000;
+      const weeklyReset = now + 3 * 86_400_000;
+      weekly.quota.primary!.availableBasisPoints = 0;
+      weekly.quota.primary!.resetAtMs = now + 60_000;
+      weekly.quota.secondary!.availableBasisPoints = 0;
+      weekly.quota.secondary!.resetAtMs = weeklyReset;
+      short.quota.primary!.windowMinutes = 300;
+      short.quota.primary!.resetAtMs = shortReset;
+      if (unknown.quota.primary) unknown.quota.primary.resetAtMs = null;
+      if (unknown.quota.secondary) unknown.quota.secondary.resetAtMs = null;
+      const poolRotation = {
+        ...runtime.gateway.poolRotation!,
+        recoveryOrder: [
+          { memberKey: `account:${short.id}`, atMs: shortReset },
+          { memberKey: `account:${weekly.id}`, atMs: weeklyReset },
+        ],
+      };
+      runtime.gateway.poolRotation = poolRotation;
+      for (const [index, candidate] of runtime.gateway.routingOrder!.entries()) {
+        candidate.quotaWait = index < 3;
+        // Linked quota evaluation can wake earlier than the real reset.
+        candidate.nextRetryAtMs = index === 0 ? now + 5_000 : index === 1 ? shortReset : null;
+        candidate.linkedQuotaWait = index === 0;
+      }
+      scope.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+        if (command === "test_confirm_recovery") {
+          short.operationalStatus = "rotation";
+          short.routingBlockReason = null;
+          short.quota.limitReached = false;
+          short.quota.primary!.availableBasisPoints = 10_000;
+          short.quota.primary!.resetAtMs = Date.now() + 18_000_000;
+          poolRotation.recoveryOrder.shift();
+          const ready = runtime.gateway.routingOrder![1]!;
+          ready.available = ready.nextForNewRequest = true;
+          ready.quotaWait = false;
+          ready.nextRetryAtMs = null;
+          return;
+        }
+        if (command === "get_local_runtime_state") return structuredClone(runtime);
+        if (command === "get_local_runtime_order") return structuredClone({
+          routingOrder: runtime.gateway.routingOrder, poolRotation: runtime.gateway.poolRotation,
+        });
+        return invoke(command, args, options);
+      };
+    });
+    await emitTauriEvent(page, "zenith-state-changed", null);
+
+    const cards = page.locator(".pool-member-card");
+    const forecast = page.locator(".pool-recovery-summary, .pool-member-recovery");
+    await expect(cards.locator(".pool-member-name")).toHaveText(["Fixture 2", "Fixture 1", "Fixture 3", "Fixture 4"]);
+    await expect(forecast).toHaveCount(0);
+    await expect(cards.first().locator(".pool-member-kind-icon")).toHaveAttribute("data-status", "warning");
+    await expect(page.locator(".pool-next-route")).toHaveCount(0);
+    await page.screenshot({ path: testInfo.outputPath("pool-waiting.png"), animations: "disabled" });
+
+    await page.clock.fastForward(21_000);
+    await expect(cards.first().locator(".pool-member-kind-icon")).toHaveAttribute("data-status", "warning");
+    await expect(page.locator(".pool-next-route")).toHaveCount(0);
+
+    await page.evaluate(() => (window as unknown as { __TAURI_INTERNALS__: { invoke: (command: string) => Promise<unknown> } })
+      .__TAURI_INTERNALS__.invoke("test_confirm_recovery"));
+    await emitTauriEvent(page, "zenith-state-changed", null);
+    await expect(page.locator(".pool-next-route")).toContainText("Fixture 2");
+    await expect(forecast).toHaveCount(0);
+    expect(await page.locator(".pool-route-details, .pool-member-card").evaluateAll((elements) =>
+      elements.every((element) => element.scrollWidth <= element.clientWidth))).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath("pool-next.png"), animations: "disabled" });
+  });
+}
+
 test("SIWC quota wait without counters stays a waiting warning on both account surfaces", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", accountCount: 2, usagePresent: false });
   await page.goto("/");
@@ -274,14 +364,14 @@ test("pool separates preview from confirmed activity and rejects replaced runtim
   await emitTauriEvent(page, "zenith-state-changed", null);
   const summary = page.locator(".pool-controls");
   await expect(summary).toContainText("Waiting for the first request");
-  await expect(summary).not.toContainText("Next candidate");
+  await expect(summary.getByRole("group", { name: "Next candidate" })).toContainText("Example compatible API");
   const event = (runtimeId: number, revision: number, candidateId: string, count: number) => emitTauriEvent(page, "zenith-runtime-activity", {
     runtimeId, revision, candidateId, inFlight: count, activeRequestCount: count,
     activeModels: count ? [{ model: "gpt-5.4", requestCount: count }] : [],
   });
   await event(2, 1, "account_synthetic", 1);
   await expect(summary).toContainText("Active now: Personal Plus");
-  await expect(summary).not.toContainText("Next candidate");
+  await expect(summary.getByRole("group", { name: "Next candidate" })).toHaveCount(0);
   await event(1, 100, "account_synthetic", 0);
   await event(2, 2, "source_synthetic", 1);
   await expect(summary.locator("[data-active-request-count]")).toHaveAttribute("data-active-request-count", "2");
@@ -301,7 +391,7 @@ test("pool separates preview from confirmed activity and rejects replaced runtim
     })) ?? [];
   });
   await emitTauriEvent(page, "zenith-state-changed", null);
-  await expect(summary).not.toContainText("Next candidate");
+  await expect(summary.getByRole("group", { name: "Next candidate" })).toContainText("Example compatible API");
   await expect(summary).toContainText("Active now: Personal Plus");
 });
 

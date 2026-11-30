@@ -274,6 +274,7 @@ for (const viewport of viewports) {
     await expect(dialog).toBeVisible();
     await expect(dialog.getByRole("button", { name: "Copy JSON" })).toBeVisible();
     await expect(dialog.getByRole("button", { name: "Download JSON" })).toBeVisible();
+    await dialog.getByText("Package description", { exact: true }).click();
     await dialog.getByLabel("Markdown description").fill("## Package contents\n\n- Two Business accounts\n- Active subscription");
     await dialog.getByRole("button", { name: "Preview", exact: true }).click();
     await expect(dialog.getByRole("heading", { name: "Package contents" })).toBeVisible();
@@ -412,7 +413,7 @@ for (const viewport of viewports) {
     await page.locator(".relay-sidebar nav button").nth(1).click();
     const cards = page.locator(".account-card");
     await expect(cards).toHaveCount(3);
-    await expect(page.locator(".account-filter-menu")).toHaveCount(2);
+    await expect(page.locator(".account-filter-menu")).toHaveCount(3);
     const business = cards.filter({ has: page.getByText("Business Workspace", { exact: true }) });
     const backup = cards.filter({ has: page.getByText("Backup account", { exact: true }) });
     await expect(business).toContainText("Business");
@@ -548,6 +549,30 @@ for (const viewport of viewports) {
     await page.screenshot({ path: `output/playwright/shell-expanded-${viewport.width}x${viewport.height}.png` });
   });
 
+  test(`API source actions fit ${viewport.width}x${viewport.height}`, async ({ page }, testInfo) => {
+    await installTauriMock(page, { locale: "en", mode: "local", theme: "light", populated: true });
+    await page.setViewportSize(viewport);
+    await page.goto("/");
+
+    await page.getByRole("button", { name: "Connections", exact: true }).click();
+    await page.getByRole("tab", { name: "Sources" }).click();
+    const sourceActions = page.locator(".source-card .account-card-actions");
+    expect(await sourceActions.locator(":scope > *").evaluateAll((items) => items.map((item) => item.getAttribute("aria-label")))).toEqual(["Remove from pool", "Refresh API data", "Edit"]);
+    const menuTrigger = page.locator(".source-card .account-row-menu summary");
+    await menuTrigger.click();
+    const sourceMenu = page.getByRole("menu");
+    await expect(sourceMenu.getByRole("menuitem")).toHaveText(["Launch", "Disable", "Delete"]);
+    await expect(sourceMenu.getByRole("menuitem", { name: "Delete" })).toBeVisible();
+    await expect.poll(() => sourceMenu.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 36 && rect.bottom <= innerHeight;
+    })).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath("source-actions.png"), animations: "disabled" });
+    await page.keyboard.press("Escape");
+    await expect(sourceMenu).toBeHidden();
+    await expect(menuTrigger).toBeFocused();
+  });
+
   test(`secondary actions and dialogs ${viewport.width}x${viewport.height}`, async ({ page }) => {
     await installTauriMock(page, { locale: "en", mode: "local", theme: "light", populated: true, diagnosticDebug: true });
     await page.setViewportSize(viewport);
@@ -562,22 +587,6 @@ for (const viewport of viewports) {
     await page.screenshot({ path: `output/playwright/oauth-dialog-${viewport.width}x${viewport.height}.png` });
     await page.locator(".relay-modal-backdrop").click({ position: { x: 2, y: 2 } });
     await expect(dialog).toHaveCount(0);
-
-    await page.getByRole("tab", { name: "Sources" }).click();
-    const sourceActions = page.locator(".source-card .account-card-actions");
-    expect(await sourceActions.locator(":scope > *").evaluateAll((items) => items.map((item) => item.getAttribute("aria-label")))).toEqual(["Remove from pool", "Refresh API data", "Edit", "Launch"]);
-    await page.locator(".source-card .account-row-menu summary").click();
-    const sourceMenu = page.getByRole("menu");
-    await expect(sourceMenu.getByRole("menuitem")).toHaveText(["Disable", "Delete"]);
-    await expect(sourceMenu.getByRole("menuitem", { name: "Delete" })).toBeVisible();
-    // The popover is placed after it is inserted, so poll the settled rect
-    // instead of reading one frame that may still be unplaced.
-    await expect.poll(() => sourceMenu.evaluate((element) => {
-      const rect = element.getBoundingClientRect();
-      return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 36 && rect.bottom <= innerHeight;
-    })).toBe(true);
-    await page.screenshot({ path: `output/playwright/source-actions-${viewport.width}x${viewport.height}.png` });
-    await page.keyboard.press("Escape");
 
     await page.getByRole("button", { name: "Pool", exact: true }).click();
     await page.getByRole("button", { name: "Pool member policy: Personal Plus", exact: true }).click();

@@ -16,6 +16,7 @@ export function initializeTauriMock(input: MockOptions) {
     const usagePresent = populated && input.usagePresent !== false;
     let sourceStatsIndex = 0;
     let sourceFollowupPending = false;
+    let oauthTargetAccountId: string | undefined;
     const readRuntimeState = async (snapshot: unknown) => {
       if (input.runtimeStateDelayMs) await new Promise((resolve) => setTimeout(resolve, input.runtimeStateDelayMs));
       if (input.runtimeState === "error") throw { code: "invalid_state", message: "Synthetic startup read failure" };
@@ -189,7 +190,11 @@ export function initializeTauriMock(input: MockOptions) {
       { label: "Free reserve", plan: "free", activeUntilMs: null, proxyMode: "direct", models: ["gpt-5.4-mini"], primary: 8800, primaryMinutes: 43_200, secondary: null, priority: 1, health: "healthy", error: null },
     ] as const;
     const accounts: AccountSummary[] = Array.from({ length: accountCount }, (_, index) => {
-      if (index === 0) return { ...account, quotaWindowUsage: input.accountQuotaMissing || input.accountCalibrationMissing ? null : account.quotaWindowUsage };
+      if (index === 0) return {
+        ...account,
+        ...(input.accountWeeklyCapacityCoverage ? { weeklyCapacityCoverage: { ledgerKey: "synthetic-ledger", mixedUsage: false } } : {}),
+        quotaWindowUsage: input.accountQuotaMissing || input.accountCalibrationMissing ? null : account.quotaWindowUsage,
+      };
       const variant = accountVariants[index % accountVariants.length];
       const item = structuredClone(account);
       item.id = `account_synthetic_${index + 1}`;
@@ -294,19 +299,21 @@ export function initializeTauriMock(input: MockOptions) {
           connection.quota.providerCreditsAvailable = false;
           connection.quota.providerCreditsUnlimited = false;
         }
+        const planType = input.accountRoutePlanTypes?.[index];
+        if (planType !== undefined) connection.subscription.planType = planType;
         return Object.assign(connection, input.accountRoutesGrouped ? {
-          routeGroupId: "account_synthetic_1", routeInactive: index !== 0, inPool: index === 0,
+          routeGroupId: "account_synthetic_1", routeInactive: index !== 0, inPool: index === 0 && (input.poolMembers ?? true),
         } : {});
       }));
     }
     for (const group of input.accountRouteGroups ?? []) {
       const groupId = accounts[group.members[0]!]!.id;
       for (const index of group.members) Object.assign(accounts[index]!, {
-        routeGroupId: groupId, routeInactive: index !== group.selected, inPool: index === group.selected,
+        routeGroupId: groupId, routeInactive: index !== group.selected, inPool: index === group.selected && (input.poolMembers ?? true),
       });
     }
     for (const index of input.accountRouteReauthIndexes ?? []) Object.assign(accounts[index]!, {
-      authState: { state: "requires_reauth", reason: "token_rotation_recovery_required" },
+      authState: { state: "requires_reauth", reason: input.accountRouteReauthReason ?? "token_rotation_recovery_required" },
       quotaRefreshStatus: "requires_reauth",
     });
     const savedAccountModels = new Map(accounts.map((account) => [account.id, [...account.models]]));
@@ -325,7 +332,7 @@ export function initializeTauriMock(input: MockOptions) {
           ? ["model_catalog_refresh_deferred:codex_running"]
           : [],
     };
-    const localRuntime = { ...runtimeData, gateway: { ...runtimeData.gateway, poolRotation: { preset: "recommended", memberOrder: [] } as PoolRotationView } };
+    const localRuntime = { ...runtimeData, weeklyCapacityRevision: 0, gateway: { ...runtimeData.gateway, poolRotation: { preset: "recommended", memberOrder: [] } as PoolRotationView } };
     const refreshRotationView = () => {
       const policy = localRuntime.gateway.poolRouting;
       const limited = policy.members.some((member) => member.maxConcurrency !== 0);
@@ -700,7 +707,9 @@ export function initializeTauriMock(input: MockOptions) {
           case "get_local_weekly_capacity": {
             if (input.weeklyCapacityError) throw { code: "io", message: "Synthetic capacity error" };
             const query = args.input as { bucketMs: number };
-            const report = (query.bucketMs === 86_400_000 ? input.dailyWeeklyCapacity : undefined) ?? input.weeklyCapacity;
+            const report = localRuntime.weeklyCapacityRevision === 0
+              ? (query.bucketMs === 86_400_000 ? input.dailyWeeklyCapacity : undefined) ?? input.weeklyCapacity
+              : undefined;
             return structuredClone(report ?? { generatedAtMs: Date.now(), summaries: [], models: [], groups: [], events: [] });
           }
           case "get_local_usage_page": {
@@ -744,8 +753,8 @@ export function initializeTauriMock(input: MockOptions) {
               };
             }
             const totals = { ...usageTotals(events), ...input.usageSummaryTotals };
-            const createdAtMs = events[0] ? Date.parse(events[0].createdAt) : 0;
-            const bucketStart = query.bucketMs && query.fromMs != null ? query.fromMs + Math.floor((createdAtMs - query.fromMs) / query.bucketMs) * query.bucketMs : null;
+            const bucketStart = events[0] && query.bucketMs && query.fromMs != null
+              ? query.fromMs + Math.floor((Date.parse(events[0].createdAt) - query.fromMs) / query.bucketMs) * query.bucketMs : null;
             const buckets = bucketStart == null ? [] : [{ startMs: bucketStart, totals }];
             const groups = (keyFor: (event: typeof localUsage[number]) => string) =>
               [...new Set(events.map(keyFor))].map((key) => ({ key, totals: usageTotals(events.filter((event) => keyFor(event) === key)) }));
@@ -766,25 +775,25 @@ export function initializeTauriMock(input: MockOptions) {
             const request = args.input as Record<string, unknown> & { sourceId?: string; sourcePriorities?: Record<string, number> };
             if (input.sourceUpdateDelayMs) await new Promise((resolve) => setTimeout(resolve, input.sourceUpdateDelayMs));
             const target = localRuntime.sources.find((item) => item.id === request.sourceId);
-            if (target) Object.assign(target, request);
+            if (target) Object.assign(target, request, { inPool: target.inPool });
             for (const [sourceId, priority] of Object.entries(request.sourcePriorities ?? {})) {
               const source = localRuntime.sources.find((item) => item.id === sourceId);
               if (source) source.priority = priority;
             }
             refreshGatewayModels(localRuntime);
-            return structuredClone(localRuntime);
+            return null;
           }
-          case "rotate_local_source_key": return structuredClone(localRuntime);
+          case "rotate_local_source_key": return null;
           case "set_local_source_enabled": {
             const target = localRuntime.sources.find((item) => item.id === args.sourceId);
             if (target) target.enabled = Boolean(args.enabled);
             refreshGatewayModels(localRuntime);
-            return structuredClone(localRuntime);
+            return null;
           }
           case "delete_local_source": {
             localRuntime.sources = localRuntime.sources.filter((source) => source.id !== args.sourceId);
             refreshGatewayModels(localRuntime);
-            return structuredClone(localRuntime);
+            return null;
           }
           case "test_local_source": return structuredClone(source);
           case "refresh_local_source_data":
@@ -835,6 +844,20 @@ export function initializeTauriMock(input: MockOptions) {
             if (input.resetCreditsRefreshError) return { refreshed: false, refreshError: input.resetCreditsRefreshError };
             return { refreshed: true };
           }
+          case "set_local_weekly_capacity_coverage": {
+            const request = args.input as { accountId: string; ledgerKey: string; mixedUsage: boolean; expectedMixedUsage: boolean };
+            const setting = localRuntime.accounts.find((item) => item.id === request.accountId)?.weeklyCapacityCoverage;
+            if (setting?.ledgerKey !== request.ledgerKey || setting.mixedUsage !== request.expectedMixedUsage) {
+              throw { code: "conflict", message: "Subscription coverage changed" };
+            }
+            for (const account of localRuntime.accounts) {
+              if (account.weeklyCapacityCoverage?.ledgerKey !== setting.ledgerKey) continue;
+              account.weeklyCapacityCoverage.mixedUsage = request.mixedUsage;
+              account.quotaWindowUsage = null;
+            }
+            localRuntime.weeklyCapacityRevision += 1;
+            return null;
+          }
           case "update_local_account": {
             const request = args.input as { accountId?: string; priority?: number; weight?: number; draining?: boolean; purchaseCostMicroUsd?: number; allowedModels?: string[]; excludedModels?: string[] };
             const target = localRuntime.accounts.find((item) => item.id === request.accountId);
@@ -845,13 +868,13 @@ export function initializeTauriMock(input: MockOptions) {
             if (target && request.allowedModels) target.allowedModels = request.allowedModels;
             if (target && request.excludedModels) target.excludedModels = request.excludedModels;
             refreshGatewayModels(localRuntime);
-            return structuredClone(localRuntime);
+            return null;
           }
           case "set_local_account_enabled": {
             const target = localRuntime.accounts.find((item) => item.id === args.accountId);
             if (target) target.enabled = Boolean(args.enabled);
             refreshGatewayModels(localRuntime);
-            return structuredClone(localRuntime);
+            return null;
           }
           case "local_account_route_candidates": {
             const current = localRuntime.accounts.find((item) => item.id === args.accountId);
@@ -870,6 +893,7 @@ export function initializeTauriMock(input: MockOptions) {
             if (input.accountRouteSelectError) throw { code: "conflict", message: "Synthetic route switch rejected" };
             const current = localRuntime.accounts.find((item) => item.id === args.accountId)!;
             const next = localRuntime.accounts.find((item) => item.id === args.connectionId)!;
+            const selected = args.quotaOnly ? current : next;
             const linked = Boolean(current.routeGroupId && current.routeGroupId === next.routeGroupId);
             if (current.routeInactive) throw { code: "conflict", message: "The selected account route changed; refresh and try again" };
             if (!args.attach && !linked) throw { code: "conflict", message: "This route does not belong to the selected account" };
@@ -879,20 +903,20 @@ export function initializeTauriMock(input: MockOptions) {
               || (current.routeGroupId && item.routeGroupId === current.routeGroupId)
               || (next.routeGroupId && item.routeGroupId === next.routeGroupId)).map((item) => item.id);
             for (const task of localRuntime.automations) {
-              if (task.accountSelector.kind === "account_ids" && task.accountSelector.values.some((id) => id !== next.id && groupIds.includes(id))) {
-                task.accountSelector.values = [...new Set([...task.accountSelector.values.filter((id) => !groupIds.includes(id)), next.id])];
+              if (!args.quotaOnly && task.accountSelector.kind === "account_ids" && task.accountSelector.values.some((id) => id !== selected.id && groupIds.includes(id))) {
+                task.accountSelector.values = [...new Set([...task.accountSelector.values.filter((id) => !groupIds.includes(id)), selected.id])];
               }
             }
             for (const item of localRuntime.accounts) {
               if (groupIds.includes(item.id)) {
                 item.routeGroupId = group;
-                item.routeInactive = item.id !== next.id;
-                item.inPool = item.id === next.id && inPool;
+                item.routeInactive = item.id !== selected.id;
+                item.inPool = item.id === selected.id && inPool;
               }
             }
-            next.weight = current.weight;
+            selected.weight = current.weight;
             localRuntime.gateway.poolRouting.members = localRuntime.gateway.poolRouting.members.filter((member) => member.kind !== "account" || !groupIds.includes(member.id) || member.id === current.id);
-            for (const member of localRuntime.gateway.poolRouting.members) if (member.kind === "account" && member.id === current.id) member.id = next.id;
+            for (const member of localRuntime.gateway.poolRouting.members) if (member.kind === "account" && member.id === current.id) member.id = selected.id;
             refreshGatewayModels(localRuntime);
             return null;
           }
@@ -918,7 +942,7 @@ export function initializeTauriMock(input: MockOptions) {
             }
             for (const item of localRuntime.sources) if (request.sourceIds.includes(item.id)) item.inPool = request.inPool;
             refreshGatewayModels(localRuntime);
-            return structuredClone(localRuntime);
+            return null;
           }
           case "set_local_model_enabled": {
             const request = args.input as { modelId: string; enabled: boolean };
@@ -966,12 +990,12 @@ export function initializeTauriMock(input: MockOptions) {
           case "update_chatgpt_interface_quota_reserve": {
             const request = args.input as { reserveBasisPoints: number };
             localRuntime.gateway.chatgptInterfaceQuotaReserveBasisPoints = request.reserveBasisPoints;
-            return structuredClone(localRuntime);
+            return null;
           }
           case "set_local_codex_background_tasks": {
             const request = args.input as { enabled: boolean };
             localRuntime.gateway.codexBackgroundTasksEnabled = request.enabled;
-            return structuredClone(localRuntime);
+            return null;
           }
           case "get_local_codex_memory_model": return (args.stage === "extraction" ? input.codexMemoryExtractionModel : input.codexMemoryModel) ?? null;
           case "set_local_codex_memory_model": {
@@ -988,22 +1012,22 @@ export function initializeTauriMock(input: MockOptions) {
             const request = args.input as { stage: "extraction" | "consolidation"; enabled: boolean };
             if (request.stage === "extraction") localRuntime.gateway.codexMemoryExtractionEnabled = request.enabled;
             else localRuntime.gateway.codexMemoryConsolidationEnabled = request.enabled;
-            return structuredClone(localRuntime);
+            return null;
           }
           case "set_local_codex_websockets": {
             const request = args.input as { enabled: boolean };
             localRuntime.gateway.codexWebsocketsEnabled = request.enabled;
-            return structuredClone(localRuntime);
+            return null;
           }
           case "set_local_chatgpt_retry_until_available": {
             const request = args.input as { enabled: boolean };
             localRuntime.gateway.chatgptRetryUntilAvailable = request.enabled;
-            return structuredClone(localRuntime);
+            return null;
           }
           case "set_local_block_degraded_routes": {
             const request = args.input as { enabled: boolean };
             localRuntime.gateway.blockDegradedRoutesEnabled = request.enabled;
-            return structuredClone(localRuntime);
+            return null;
           }
           case "set_local_codex_text_models": {
             const request = args.input as { enabled: boolean; expectedEnabled: boolean; riskAccepted: boolean };
@@ -1014,7 +1038,7 @@ export function initializeTauriMock(input: MockOptions) {
             localRuntime.gateway.codexTextModelsEnabled = request.enabled;
             return null;
           }
-        case "update_local_routing": {
+          case "update_local_routing": {
             const request = args.input as { poolRouting?: PoolRoutingPolicy; poolRoutingEdits?: PoolRoutingEdit[]; expectedPoolRouting?: PoolRoutingPolicy; maxRetryCandidates?: number; defaultServiceTier?: "standard" | "fast" | "ultrafast" };
             if (request.poolRouting || request.poolRoutingEdits) {
               if (JSON.stringify(request.expectedPoolRouting) !== JSON.stringify(localRuntime.gateway.poolRouting)) throw { code: "conflict", message: "pool routing changed" };
@@ -1044,7 +1068,7 @@ export function initializeTauriMock(input: MockOptions) {
             if (request.maxRetryCandidates !== undefined) localRuntime.gateway.maxRetryCandidates = request.maxRetryCandidates;
             if (request.defaultServiceTier !== undefined) localRuntime.gateway.defaultServiceTier = request.defaultServiceTier;
             refreshRotationView();
-            return structuredClone(localRuntime);
+            return null;
           }
           case "list_local_account_trash":
             return localAccountTrash.map((entry) => ({ id: entry.record.id, label: entry.record.label, trashedAtMs: entry.trashedAtMs }));
@@ -1076,14 +1100,14 @@ export function initializeTauriMock(input: MockOptions) {
             for (const entry of proxyEntries) entry.assignedAccountIds = entry.assignedAccountIds.filter((accountId) => accountId !== args.accountId);
             localRuntime.accounts = localRuntime.accounts.filter((item) => item.id !== args.accountId);
             refreshGatewayModels(localRuntime);
-            return structuredClone(localRuntime);
+            return null;
           }
           case "delete_local_accounts": {
             const accountIds = new Set((args.accountIds as string[] | undefined) ?? []);
             for (const entry of proxyEntries) entry.assignedAccountIds = entry.assignedAccountIds.filter((accountId) => !accountIds.has(accountId));
             localRuntime.accounts = localRuntime.accounts.filter((item) => !accountIds.has(item.id));
             refreshGatewayModels(localRuntime);
-            return structuredClone(localRuntime);
+            return null;
           }
           case "set_local_account_proxy": {
             const request = args.input as { accountId: string; proxyUrl: string | null; bypassCommonProxy?: boolean };
@@ -1097,7 +1121,7 @@ export function initializeTauriMock(input: MockOptions) {
               target.proxyAvailable = target.proxyMode !== "direct" || !localRuntime.gateway.accountProxyRequired;
             }
             refreshGatewayModels(localRuntime);
-            return structuredClone(localRuntime);
+            return null;
           }
           case "get_local_proxy_pool": return proxyPool();
           case "rename_local_stored_proxy": {
@@ -1150,6 +1174,12 @@ export function initializeTauriMock(input: MockOptions) {
               }, input.proxyCheckDelayMs ?? 0);
             }
             return { added, duplicates, addedProxyIds, pool: proxyPool() };
+          }
+          case "export_local_proxy_pool": return !input.proxyExportCancelled;
+          case "export_local_proxy_pool_text": {
+            const ids = new Set(args.proxyIds as string[]);
+            return proxyEntries.filter(entry => ids.has(entry.id))
+              .map(entry => `${entry.endpoint.replace("://", "://proxy-test-user:proxy-test-pass@")}\n`).join("");
           }
           case "delete_local_stored_proxy": {
             proxyEntries = proxyEntries.filter((entry) => entry.id !== String(args.proxyId));
@@ -1240,7 +1270,9 @@ export function initializeTauriMock(input: MockOptions) {
           case "start_codex_oauth": {
             const presentation = args.presentation as { embedded?: boolean; openWindow?: boolean } | undefined;
             const pageState = presentation?.openWindow !== false || args.automaticLogin ? "opened" : "closed";
-            const flow = { loginId: "oauth_synthetic", embedded: presentation?.embedded === true && (input.platform ?? "windows") === "windows", pageState, clientKind: String(args.clientKind ?? (args.accountId ? account.oauthClientKind : "codex")), ...(args.accountId ? { targetAccountId: String(args.accountId) } : {}), authorizationUrl: "https://auth.example.invalid/authorize", redirectUri: "http://127.0.0.1:1455/auth/callback", expiresAtMs: Date.now() + 600_000, status: "pending" };
+            oauthTargetAccountId = args.accountId ? String(args.accountId) : undefined;
+            const target = localRuntime.accounts.find((saved) => saved.id === oauthTargetAccountId);
+            const flow = { loginId: "oauth_synthetic", embedded: presentation?.embedded === true && (input.platform ?? "windows") === "windows", pageState, clientKind: String(args.clientKind ?? target?.oauthClientKind ?? "codex"), ...(oauthTargetAccountId ? { targetAccountId: oauthTargetAccountId } : {}), authorizationUrl: "https://auth.example.invalid/authorize", redirectUri: "http://127.0.0.1:1455/auth/callback", expiresAtMs: Date.now() + 600_000, status: "pending" };
             if (input.oauthCallbackBeforeStartReturns) {
               for (const [id, listener] of eventListeners) {
                 if (listener.event === "relay-oauth-status") callbacks.get(listener.handler)?.({ event: listener.event, id, payload: { loginId: flow.loginId, status: "callback_received" } });
@@ -1250,8 +1282,7 @@ export function initializeTauriMock(input: MockOptions) {
           }
           case "resume_codex_oauth": return { loginId: String(args.loginId ?? "oauth_synthetic"), authorizationUrl: "https://auth.example.invalid/authorize", redirectUri: "http://localhost:1455/auth/callback", expiresAtMs: Date.now() + 600_000, status: "pending" };
           case "update_codex_oauth_view": return true;
-          case "edit_codex_oauth_view": return { ok: true, ...(args.action === "read" ? { text: "synthetic selection" } : {}) };
-          case "cancel_codex_oauth": return null;
+          case "cancel_codex_oauth": oauthTargetAccountId = undefined; return null;
           case "complete_codex_oauth": {
             if (input.oauthCompletionDeferred) {
               await new Promise<void>((resolve) => {
@@ -1259,8 +1290,16 @@ export function initializeTauriMock(input: MockOptions) {
               });
             }
             if (input.oauthCompletionError) throw { code: "invalid_state", message: "Synthetic account save failed" };
+            const target = localRuntime.accounts.find((saved) => saved.id === oauthTargetAccountId);
+            if (target) {
+              target.authState = { state: "active" };
+              target.quotaRefreshStatus = "updated";
+              oauthTargetAccountId = undefined;
+              return { account: { id: target.id } };
+            }
             if (input.oauthCompletedRouteKind) {
               const saved: AccountSummary = { ...structuredClone(localRuntime.accounts[0]!), id: "account_synthetic_route", oauthClientKind: input.oauthCompletedRouteKind, inPool: false, routeGroupId: null, routeInactive: false };
+              if (input.quotaAvailable && saved.oauthClientKind !== "siwc") saved.quota = structuredClone(quota);
               if (!localRuntime.accounts.some((account) => account.id === saved.id)) localRuntime.accounts.push(saved);
               return { account: { id: saved.id } };
             }
@@ -1269,9 +1308,9 @@ export function initializeTauriMock(input: MockOptions) {
             }
             return { account: { id: account.id } };
           }
-          case "start_local_gateway": localRuntime.gateway.running = true; refreshGatewayModels(localRuntime); return structuredClone(localRuntime);
-          case "stop_local_gateway": localRuntime.gateway.running = false; refreshGatewayModels(localRuntime); return structuredClone(localRuntime);
-          case "restart_local_gateway": refreshGatewayModels(localRuntime); return structuredClone(localRuntime);
+          case "start_local_gateway": localRuntime.gateway.running = true; refreshGatewayModels(localRuntime); return null;
+          case "stop_local_gateway": localRuntime.gateway.running = false; refreshGatewayModels(localRuntime); return null;
+          case "restart_local_gateway": refreshGatewayModels(localRuntime); return null;
           case "reveal_local_gateway_api_key": return args.network ? networkGatewayApiKey : localGatewayApiKey;
           case "rotate_local_gateway_api_key": {
             if (args.network) { networkGatewayApiKey = "zlr_synthetic_rotated_network_key"; return networkGatewayApiKey; }
@@ -1280,7 +1319,7 @@ export function initializeTauriMock(input: MockOptions) {
           case "update_local_gateway_port": {
             const port = Number(args.port);
             localRuntime.gateway.baseUrl = `http://127.0.0.1:${port}/v1`;
-            return structuredClone(localRuntime);
+            return null;
           }
           case "set_local_common_proxy": {
             const request = args.input as { proxyUrl: string | null };
@@ -1293,12 +1332,12 @@ export function initializeTauriMock(input: MockOptions) {
               item.proxyAvailable = Boolean(request.proxyUrl) || !localRuntime.gateway.accountProxyRequired;
             }
             refreshGatewayModels(localRuntime);
-            return structuredClone(localRuntime);
+            return null;
           }
-          case "create_quota_wake_automation": Object.assign(automation, args.input); localRuntime.automations = [automation]; return structuredClone(localRuntime);
-          case "update_quota_wake_automation": Object.assign(automation, args.input); return structuredClone(localRuntime);
-          case "set_quota_wake_automation_enabled": automation.enabled = Boolean(args.enabled); return structuredClone(localRuntime);
-          case "delete_quota_wake_automation": localRuntime.automations = []; return structuredClone(localRuntime);
+          case "create_quota_wake_automation": Object.assign(automation, args.input); localRuntime.automations = [automation]; return null;
+          case "update_quota_wake_automation": Object.assign(automation, args.input); return null;
+          case "set_quota_wake_automation_enabled": automation.enabled = Boolean(args.enabled); return null;
+          case "delete_quota_wake_automation": localRuntime.automations = []; return null;
           case "launch_managed_codex_profile":
             if (input.codexWebsocketsFailure === "restart") throw { code: "io", message: "Synthetic ChatGPT restart failure" };
             return null;

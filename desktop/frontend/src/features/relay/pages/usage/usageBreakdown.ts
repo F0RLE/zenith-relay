@@ -1,4 +1,6 @@
-export type UsageBreakdownInput = {
+import { knownTokenTotal, uncachedInputTokens } from "../../../../../../../shared/frontend/usageMath";
+
+type UsageBreakdownInput = {
   inputTokens: number | null;
   cachedInputTokens: number | null;
   cacheWriteInputTokens: number | null;
@@ -7,7 +9,7 @@ export type UsageBreakdownInput = {
   totalTokens: number | null;
 };
 
-export type UsageBreakdown = {
+type UsageBreakdown = {
   inputTotal: number | null;
   uncachedInput: number | null;
   cacheRead: number | null;
@@ -29,9 +31,6 @@ export function usageBreakdown(input: UsageBreakdownInput): UsageBreakdown {
   const reportedCacheWrite = nonNegativeTokenCount(input.cacheWriteInputTokens);
   const cacheRead = inputTotal != null && reportedCacheRead != null && reportedCacheRead > inputTotal ? null : reportedCacheRead;
   const cacheWrite = inputTotal != null && reportedCacheWrite != null && reportedCacheWrite > inputTotal ? null : reportedCacheWrite;
-  const cacheSum = (cacheRead ?? 0) + (cacheWrite ?? 0);
-  const uncachedInput = inputTotal != null && cacheRead != null && cacheWrite != null && cacheSum <= inputTotal
-    ? inputTotal - cacheSum : null;
   const outputTotal = nonNegativeTokenCount(input.outputTokens);
   const reasoning = outputTotal == null || input.reasoningTokens == null
     ? nonNegativeTokenCount(input.reasoningTokens)
@@ -39,14 +38,12 @@ export function usageBreakdown(input: UsageBreakdownInput): UsageBreakdown {
 
   return {
     inputTotal,
-    uncachedInput,
+    uncachedInput: uncachedInputTokens(inputTotal, cacheRead, cacheWrite),
     cacheRead,
     cacheWrite,
     outputTotal,
     reasoning,
     visibleOutput: outputTotal == null ? null : outputTotal - (reasoning ?? 0),
-    total: nonNegativeTokenCount(input.totalTokens) ?? (
-      inputTotal == null || outputTotal == null ? null : inputTotal + outputTotal
-    ),
+    total: nonNegativeTokenCount(input.totalTokens) ?? knownTokenTotal(inputTotal, outputTotal),
   };
 }

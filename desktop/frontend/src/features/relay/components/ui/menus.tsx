@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, MoreHorizontal } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { observeOverlayPosition } from "../../../../../../../shared/frontend/observeOverlayPosition";
 import { mergeDescribedBy, useTooltip } from "./tooltip";
 
 export function ActionMenu({ children, className = "", label }: { children: ReactNode; className?: string; label?: string }) {
@@ -50,12 +51,7 @@ export function ActionMenu({ children, className = "", label }: { children: Reac
       panel.style.right = "auto";
     };
     place();
-    window.addEventListener("resize", place);
-    window.addEventListener("scroll", place, true);
-    return () => {
-      window.removeEventListener("resize", place);
-      window.removeEventListener("scroll", place, true);
-    };
+    return observeOverlayPosition(place);
   }, [open, children]);
   return (
     <details ref={menuRef} className={`relay-action-menu ${className}`.trim()} onToggle={(event) => setOpen(event.currentTarget.open)}>
@@ -101,11 +97,12 @@ export function ActionMenuItem({ children, icon, danger = false, className = "",
   </>;
 }
 
-export function OptionMenu({ label, value, options, icon, onChange, className = "", disabled = false, align = "end", fitContent = false, listClassName = "", showSelectionIndicator = true, search }: {
+export function OptionMenu({ label, value, options, icon, iconOnly = false, onChange, className = "", disabled = false, align = "end", fitContent = false, listClassName = "", showSelectionIndicator = true, search }: {
   label: string;
   value: string;
   options: Array<{ value: string; label: string; shortLabel?: string; searchText?: string }>;
   icon?: ReactNode;
+  iconOnly?: boolean;
   onChange: (value: string) => void;
   className?: string;
   disabled?: boolean;
@@ -125,6 +122,7 @@ export function OptionMenu({ label, value, options, icon, onChange, className = 
   const [position, setPosition] = useState<{ left: number; top: number; width: number; maxHeight: number } | null>(null);
   const selected: (typeof options)[number] | undefined = options.find((option) => option.value === value)
     ?? (value ? { value, label: value } : options[0]);
+  const triggerLabel = `${label}: ${selected?.label ?? ""}`;
 
   const close = (restoreFocus = false) => {
     setOpen(false);
@@ -255,10 +253,11 @@ export function OptionMenu({ label, value, options, icon, onChange, className = 
       ref={triggerRef}
       type="button"
       className="relay-option-trigger"
-      aria-label={`${label}: ${selected?.label ?? ""}`}
+      aria-label={triggerLabel}
       aria-haspopup="listbox"
       aria-expanded={open}
       data-value={value}
+      data-relay-tooltip={iconOnly ? triggerLabel : undefined}
       disabled={disabled}
       onClick={() => setOpen((previousOpen) => !previousOpen)}
       onKeyDown={(event) => {
@@ -273,8 +272,7 @@ export function OptionMenu({ label, value, options, icon, onChange, className = 
       }}
     >
       {icon}
-      <span>{selected?.shortLabel ?? selected?.label}</span>
-      <ChevronDown aria-hidden />
+      {!iconOnly && <><span>{selected?.shortLabel ?? selected?.label}</span><ChevronDown aria-hidden /></>}
     </button>
     {open && typeof document !== "undefined" ? createPortal(
       <div

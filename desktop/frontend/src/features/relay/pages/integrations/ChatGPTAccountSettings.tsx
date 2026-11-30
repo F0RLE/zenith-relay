@@ -1,7 +1,7 @@
-import { DegradedRoutesControl } from "./DegradedRoutesControl";
+import { RoutePolicyControl } from "../../components/RoutePolicyControl";
 
 export function ChatGPTAccountSettings() {
   return <div className="integration-account-settings">
-    <DegradedRoutesControl />
+    <RoutePolicyControl policy="degradedRoutes" />
   </div>;
 }

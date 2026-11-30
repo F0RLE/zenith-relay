@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { APP_VERSION } from "../../../platform/desktop";
 import { revealStartupShell } from "../../../platform/startup";
 import type { PageId, RelayMode } from "../api/types";
+import type { HostedGrant } from "../pages/hosted/HostedServerPage";
 import { OverviewPage } from "../pages/overview/OverviewPage";
 import { useRelayState, type Feedback } from "../state/RelayStateProvider";
 import { Button, EmptyState, ErrorDetailsDialog, IconButton } from "../components/Ui";
@@ -60,6 +61,8 @@ const pageModule = (mode: RelayMode, page: PageId) =>
 export function RelayShell() {
   const { t } = useTranslation();
   const { mode, setMode, page, setPage, feedback, clearFeedback, loading, runtime, runtimeReady } = useRelayState();
+  const [hostedGrant, setHostedGrant] = useState<HostedGrant>();
+  const showMainNavigation = mode === "local" || (hostedGrant !== undefined && hostedGrant.expires > Date.now());
   const pageNeedsRuntime = mode === "local" && page !== "settings" && page !== "help";
   const navigationRevision = useRef(0);
   const [navigationFailure, setNavigationFailure] = useState<PageId | null>(null);
@@ -175,6 +178,12 @@ export function RelayShell() {
     let unlisten: (() => void) | undefined;
     try {
       void getCurrentWebview().onDragDropEvent((event) => {
+        const dialogs = document.querySelectorAll("[data-relay-dialog]");
+        const top = dialogs.item(dialogs.length - 1);
+        if (top && !top.querySelector("[data-import-file-target]")) {
+          setImportDragActive(false);
+          return;
+        }
         if (event.payload.type === "enter" || event.payload.type === "over") {
           setImportDragActive(true);
           return;
@@ -227,6 +236,7 @@ export function RelayShell() {
                   onClick={() => {
                     navigationRevision.current += 1;
                     setNavigationFailure(null);
+                    if (modeOption !== mode) setHostedGrant(undefined);
                     setMode(modeOption);
                     setImportRequest(null);
                     setImportDragActive(false);
@@ -241,11 +251,11 @@ export function RelayShell() {
             </div>
           ) : null}
         </div>
-        <div className="sidebar-navigation">
+        {showMainNavigation && <div className="sidebar-navigation">
           <nav className="sidebar-main-nav" aria-label={t("nav.label")}>
             <div className="sidebar-nav-group">{mainPages.map(navigationButton)}</div>
           </nav>
-        </div>
+        </div>}
         <div className="sidebar-bottom">
           {feedback ? <div className="sidebar-feedback"><GlobalFeedback feedback={feedback} clearFeedback={clearFeedback} focusAfterClose={focusModePicker} /></div> : null}
           {availableUpdate ? (
@@ -301,15 +311,17 @@ export function RelayShell() {
           loading ? null : <RuntimeUnavailable />
         ) : (
           <div inert={pageNeedsRuntime && !runtimeReady} style={{ display: "contents" }}>
-          <Suspense key={mode === "hosted" ? mode : page} fallback={null}>
-            <Page
-              page={page}
-              onImport={() => openImport()}
-              updateCheckState={updateCheckState}
-              updateVersion={availableUpdate?.version ?? null}
-              onCheckUpdates={() => checkUpdates({ openWhenAvailable: true, includeSkipped: true })}
-            />
-          </Suspense>
+            <Suspense key={mode === "hosted" ? mode : page} fallback={null}>
+              {mode === "hosted" ? <hostedPage.Component grant={hostedGrant} onGrantChange={setHostedGrant}>
+                {page === "help" && <helpCenter.Component />}
+              </hostedPage.Component> : <LocalPage
+                page={page}
+                onImport={() => openImport()}
+                updateCheckState={updateCheckState}
+                updateVersion={availableUpdate?.version ?? null}
+                onCheckUpdates={() => checkUpdates({ openWhenAvailable: true, includeSkipped: true })}
+              />}
+            </Suspense>
           </div>
         )}
         {pageNeedsRuntime && (runtime || page === "overview") && !runtimeReady && !loading ? <RuntimeUnavailable /> : null}
@@ -411,11 +423,7 @@ function GlobalFeedback({ feedback, clearFeedback, focusAfterClose }: { feedback
   </>;
 }
 
-function Page({ page, onImport, updateCheckState, updateVersion, onCheckUpdates }: { page: PageId; onImport: () => void; updateCheckState: UpdateCheckState; updateVersion: string | null; onCheckUpdates: () => Promise<UpdateCheckState> }) {
-  const { mode } = useRelayState();
-  if (mode === "hosted") return <hostedPage.Component>
-    {page === "help" && <helpCenter.Component />}
-  </hostedPage.Component>;
+function LocalPage({ page, onImport, updateCheckState, updateVersion, onCheckUpdates }: { page: PageId; onImport: () => void; updateCheckState: UpdateCheckState; updateVersion: string | null; onCheckUpdates: () => Promise<UpdateCheckState> }) {
   if (page === "overview") return <OverviewPage />;
   if (page === "connections") return <connectionsPage.Component onImport={onImport} />;
   if (page === "pool") return <poolPage.Component />;

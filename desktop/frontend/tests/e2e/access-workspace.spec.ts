@@ -35,7 +35,10 @@ test("Access unifies pool API and applications with keyboard navigation", async 
   await expect(page.locator('.application-launch-path[data-application="claude-desktop"]')).toBeVisible();
   await claude.press("ArrowDown");
   await expect(page.getByRole("tab", { name: "OpenCode", exact: true })).toBeFocused();
-  await expect(page.locator(".gateway-opencode-development")).toContainText("In development");
+  const openCode = page.getByRole("tabpanel", { name: "OpenCode", exact: true });
+  await expect(openCode.getByRole("textbox", { name: "Application path" })).toBeVisible();
+  await expect(openCode.getByRole("heading", { name: "Request format" })).toBeVisible();
+  await expect(openCode.getByText("In development", { exact: true })).toHaveCount(0);
   await apiTab.click();
   await page.getByRole("button", { name: "Stop API", exact: true }).click();
   await expect(page.getByRole("button", { name: "Start API", exact: true })).toBeVisible();
