@@ -39,9 +39,10 @@ for (const locale of ["en", "ru"] as const) {
       await expect(page.locator(".overview-analytics")).toHaveAttribute("aria-busy", "false");
 
       const tones = ["cost", "requests", "speed", "e2e-speed", "weekly-capacity"];
+      const stack = page.locator(".overview-chart-stack");
+      await expect(stack.locator(":scope > .overview-chart:not(.tokens)")).toHaveCount(tones.length);
       for (const viewport of [{ width: 1600, height: 1000 }, { width: 1160, height: 900 }, { width: 390, height: 844 }]) {
         await page.setViewportSize(viewport);
-        const stack = page.locator(".overview-chart-stack");
         const layout = await stack.evaluate((node) => {
           const bounds = node.getBoundingClientRect();
           return {
@@ -75,8 +76,6 @@ for (const locale of ["en", "ru"] as const) {
           }
         }
         await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-        const charts = page.locator(".overview-chart-stack > .overview-chart:not(.tokens)");
-        await expect(charts).toHaveCount(tones.length);
         for (const tone of tones) {
           const chart = page.locator(`.overview-chart.${tone}`);
           const left = chart.locator(".overview-chart-y-axis:not(.overview-chart-y-axis-right)");
