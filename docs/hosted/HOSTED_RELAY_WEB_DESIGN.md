@@ -1,12 +1,10 @@
 # Hosted Relay Web Design
 
-**Design specification for future implementation.**
-Some screens already exist in the [web preview](../../hosted/web/README.md); its guide
-describes what can run locally and which integrations are still pending.
-This document owns visuals, screen composition and interaction states.
-[Architecture](HOSTED_RELAY_ARCHITECTURE.md) owns routes, permissions and data/money
-semantics; [roadmap](HOSTED_RELAY_ROADMAP.md#hosted-implementation-work-packages)
-owns delivery and acceptance. Link to their owning sections.
+This is the planned interface. The [web preview](../../hosted/web/README.md)
+lists the screens you can run locally and the integrations they still need.
+For routes, permissions, data and billing, see [Architecture](HOSTED_RELAY_ARCHITECTURE.md).
+For build order and acceptance checks, see the
+[roadmap](HOSTED_RELAY_ROADMAP.md#hosted-implementation-work-packages).
 
 Navigation: [principles](#design-principles) · [visual system](#visual-system) ·
 [layout](#layout-and-responsive-behavior) · [components](#shared-components) ·
@@ -32,7 +30,7 @@ Navigation: [principles](#design-principles) · [visual system](#visual-system) 
    are different labels, not interchangeable numbers. An error is not proof that
    a request was free. Missing data never looks like a successful zero.
 4. **Three distinct environments.** Public product explanation, customer cabinet
-   and passkey-protected owner panel share primitives, not data or authority.
+   and owner panel share primitives, not data or authority.
 5. **One obvious next action.** Each screen has a clear primary task. Secondary
    navigation is quiet; destructive and chargeable actions are never defaults.
 6. **Reuse proven components.** Use suitable licensed accessible primitives,
@@ -46,12 +44,10 @@ Relay's existing Desktop design, light/dark themes and single-workspace model.
 
 The public landing uses a deliberately short, separate visual composition: a plain
 explanation of API access, a large green opening and a full-width woven connection
-field. Four first questions follow on the same page, with all answers visible.
-Native scrolling and the Questions anchor move to them; scrolling is not intercepted.
-There is no helper note under the
-hero actions, product-data showcase, pricing fixtures or placeholder
-connection settings. Start and Open cabinet enter Overview directly; Models and
-pricing opens the catalog. Login may guard a target, but no welcome dialog precedes it.
+field. Public prices and API connection follow in the same document with native
+scrolling and a sticky header. The Models and pricing link jumps to `/#pricing`.
+Start opens sign-in in the first screen. With a customer session, Open cabinet
+goes directly to Overview.
 The connection field is illustrative, not live traffic: three SVG thread bundles
 connect an application through Relay to a model. Request strokes travel at constant
 speed with staggered 4.8–6.4 second cycles. Hover and theme changes do not reset the
@@ -65,8 +61,8 @@ The public landing omits demo/development labels; synthetic
 money and account data are confined to development fixtures. The frontend
 now exposes the customer `/app/*` shell and the separate owner `/admin/*` shell;
 the landing enters the customer shell. Production builds omit fixtures and show
-unavailable data/actions until backend integration, without inventing a session,
-balance or role. Sign-in remains disconnected. One shared theme preference carries
+unavailable actions when their backend is not configured, without inventing a
+session, balance or role. One shared theme preference carries
 between landing and cabinet. Local mode, application launching, profiles and Desktop
 runtime/credentials are not copied into the web application.
 The cabinet reuses base components with a Hosted-only composition layer:
@@ -82,10 +78,12 @@ green in both themes, pale supporting text and a cream selected row. The pine ba
 panel sits beside payment history at wide widths. Its demo top-up form is inline:
 amount input, quick amounts and a payment-method selector sourced from the demo
 snapshot. Errors and success stay on the page; no payment provider is called.
-Keys, connections and pool members use full-width resource rows. The logo toggles
-the rail without navigation or closes the phone drawer. Customer balance and keys
-sit above the footer divider; sign-out is the footer action. No Help/Settings
-sidebar entry. Security and setup actions appear in context when their APIs exist.
+Keys, connections and pool members use full-width resource rows. The logo
+links to `/`. The right-edge grip collapses or expands the sidebar on wide
+windows; narrower windows use an icon rail or the phone drawer. Customers and
+owners open Profile from the bottom of the sidebar and sign out inside it.
+A divider separates the Help link to `/docs` from the account rows.
+Security and setup actions appear when their APIs exist.
 These compositions collapse to one column when their container is narrow.
 Request details place model/status above key and UTC context, with diagnostics
 at the trailing edge. Exact posted charge leads the left-aligned timing row;
@@ -194,21 +192,22 @@ wrapped content. A breakpoint cannot override reading order or reachable actions
 
 ### Public shell
 
-Align hero, FAQ and footer with the existing landing column in
+Align the hero, pricing, connection and footer with the existing landing column in
 [the web design system](../../hosted/web/DESIGN.md). Keep the mark on the left,
 language, theme and cabinet entry on the right; no extra section-navigation menu.
 The sticky header must not cover anchor headings or focused fields.
-Footer groups product/help and operator-provided legal/support links compactly.
+The footer keeps API guide and policies/support links centered between the
+wordmark and Back to top.
 No fixed deployment domain or unverifiable trust logo.
 
-Use a restrained Relay wordmark and an original small route/connection motif.
-Review final vector artwork for appearance and provenance. Keep Desktop's existing
-brand files. Favicon remains recognizable at small size without text.
+Use the installation name and logo together without a product suffix. The
+original route motif is the default mark. Render custom artwork at its own
+aspect ratio and use the same mark for the favicon. Desktop keeps its own assets.
 
 ### Customer shell
 
 Keep the existing rail, responsive drawer and six [primary destinations](../../hosted/web/src/features/app/routes.ts)
-in order: Overview, Usage, Models, Status, Keys, Balance. The header holds page
+in order: Overview, Usage, Models, Status, Keys, Profile. The header holds page
 context, notifications, language and theme; account security is a contextual task,
 not a role switch or another sidebar item. Show a service-condition banner only
 when relevant. The mobile drawer traps focus, closes on explicit action/Escape
@@ -217,7 +216,7 @@ and returns focus to its trigger.
 ### Owner shell
 
 Authenticated owner pages use the same sidebar and content geometry as the
-preview, with `Owner` in the header and service access mode in Overview.
+preview. The Overview header uses the customer layout with owner period controls.
 Production links to Overview, Connections, Pool, Payment methods, Usage and
 Notifications. The preview's Models screen has no production sidebar entry;
 published model configuration remains in Pool. Sign-in stays outside the
@@ -282,21 +281,22 @@ to see how the tabs connect.
 | Models `/app/models` (WS-05) | Inspect granted offers, compare published context bands, copy a model ID. | Model, protocol and applicable prices. Changing the displayed band does not configure the client. |
 | Status `/app/status` (WS-05) | Choose 24h/7d, find a model and inspect an interval by pointer, keyboard or touch. | Observed availability and scoped request/latency samples, or no evidence. No check/probe button. |
 | Keys `/app/keys` (WS-06) | Create, copy once, edit limits/expiry, reissue or revoke with inline confirmation; retrieve nonsecret client setup. | Masked list and effective policy. Reissue first, migrate client, revoke old key separately. |
-| Balance `/app/billing` (WS-07) | Top up, return to the same payment, inspect receipt/posting or request an eligible refund. | Available funds, outstanding holds when relevant, and authoritative payment/journal results. No duplicate cost graph. |
+| Profile `/app/profile` (WS-07/08) | Top up and inspect receipts, copy an invite link, or set up an authenticator and manage browser sessions. | API funds and holds stay in Balance. Referrals shows aggregate rewards separately. |
 
 | Owner tab | What the owner can do | What changes |
 | --- | --- | --- |
 | Overview `/admin/overview` (WS-13) | Choose 24h/7d/30d/All time; drill into Usage, readiness or an outstanding case. | Platform charts, including **posted customer charges**. Reading never restarts, tests or opens the service. |
 | Connections `/admin/connections` (WS-14) | Add/reauthenticate Accounts; edit an API's purchase rates, default markup and per-model selling prices; import/bind Proxies; park, trash or restore. Open the membership action or pair Desktop when needed. | Protected inventory and pricing drafts. Saving an API does not admit it to the pool or publish an offer. |
-| Pool `/admin/pools` (WS-15) | Participants: add from inventory, edit member rules, pause/resume, remove, configure rotation, see active model/member. Model rules: edit state/prices inline, reorder and publish. | Acknowledged membership/policy or tariff revision. A live highlight is observed work, never the predicted next member. |
-| Models `/admin/models` (WS-16) | Inspect the effective storefront, compare bands, copy the ID; open its Pool rule to edit. | What is actually published, without impersonating a customer or displaying drafts as prices. No second editor. |
+| Pool `/admin/pools` (WS-15) | Participants: add from inventory, edit member rules, pause/resume, remove, configure rotation, see active model/member. | Acknowledged membership or policy revision. A live highlight is observed work, never the predicted next member. |
+| Pool → Models `/admin/pools?tab=models` (WS-16) | Find and reorder models; edit a model's tariff, templates and supply policy. | Keep the published tariff visible and separate from drafts and purchase costs. |
 | Usage `/admin/usage` (WS-20) | Filter platform history/errors, inspect the request and its attempts, or follow an exact support reference to a guarded case. | What executed, what was charged, what remains unresolved. No replay, prompt viewer or editable charge. |
 | Notifications `/admin/notifications` (WS-10) | Create/edit/discard a draft; review audience, confirm publication, then check delivery. | One in-app notice per eligible recipient/revision. Saving a draft or reopening the tab sends nothing. |
+| Profile `/admin/profile` (WS-22) | Manage passkeys, linked sign-in methods and 2FA, or confirm sign-out. | Sign-out ends the session in the current browser. |
 
 **Outside the sidebars:** WS-01/02 handle public entry and customer sign-in;
-WS-08 is signed-in account/security, WS-10 the customer's bell. WS-09 remains
+WS-10 is the customer's bell. WS-09 remains
 removed. Owner sign-in (WS-11) and setup (WS-12) lead to the same owner workspace.
-Reach pairing, support/refunds, operations, security and audit (WS-17–19/21–23)
+Reach pairing, support/refunds, operations and audit
 from the [owning context](HOSTED_RELAY_ARCHITECTURE.md#owner-browser-navigation).
 WS-24 applies everywhere, not as a destination.
 
@@ -311,23 +311,24 @@ Keep a way to recover a payment, key issue or import after the original tab clos
 
 ### WS-01 — Landing page
 
-**Entry:** anonymous `/`; signed-in visitors may still read it. The header action
-becomes Open cabinet. Never
+**Entry:** public `/`. With sign-in configured, guests see Start and signed-in
+customers see Open cabinet. Wait for the session check before showing either. Never
 render personalized balances into public/cacheable HTML.
 
-**Composition:** keep the hero and four visible FAQ answers (`/#faq` or `/#features`).
-Explain how to use a Relay key in an external client. If this site offers Image
-Studio, link it as a separate way to use the same balance, not as an API test.
-Start/Open cabinet targets Overview, via `/login` only when
-needed; no first-use dialog. Theme and language require no account. Keep
-configured terms, privacy, support and independent service status in the footer.
+**Composition:** hero, centered prices (`/#pricing`), then a compact API guide
+strip (`/#connection` → `/docs`) and the footer. Short wheel or swipe gestures
+can center the hero or prices below the sticky header; the guide and footer
+remain in ordinary flow. Fast bursts, reversals, tall content and reduced
+motion keep native scrolling.
+New input interrupts centering.
+If the session expires before a cabinet link on the landing page is followed,
+open sign-in there. Theme and language require no account.
 
-**Before paying:** one quiet Models and pricing link opens the planned public
-`/models` directly. Reuse the catalog table with the public projection only;
-visitors can compare prices/bands without registration. The preview currently
-links to `/app/models`, which in the service is the **authenticated** catalog.
-Do not stretch the landing with a second price table, invented discounts,
-performance counters or a seven-section sales funnel.
+**Before paying:** the price table shows up to four published models, exact
+input/output rates and sourced official comparisons where available. Preserve
+server order and server-calculated savings. Show a link to `/app/models` when
+the cabinet is enabled and the response confirms more than four publications.
+The development preview alone can use clearly labeled example rates.
 
 **States/actions:** public configuration failure shows neutral branding and an
 unavailable message, not another installation's defaults. If prices cannot load,
@@ -336,14 +337,12 @@ If there are no published models, say so and do not advertise functioning paid
 access. Visible login methods and whether registration is open come from policy.
 A maintenance/closed banner is above the hero; do not hide outage/support links.
 
-**Mobile:** hero becomes text then diagram; diagram is decorative to assistive
-technology when its text is already stated. Pricing rows become model cards with
-labelled component prices and Details.
-No invented customer counters, reviews, endorsements or product screenshots.
+**Mobile:** hero keeps text above its labelled diagram. Pricing rows reflow
+into a two-column grid with labelled rates; there is no horizontal page overflow.
 
-**Linked site pages:** put **API guide** (`/docs`) and **Policies** (`/legal`) in
-the footer. Link to the same guide from the key setup example and to the operator's
-terms/refund policy before checkout. No sign-in is needed to read either page.
+**Linked site pages:** put **API guide** (`/docs`) and **Policies and support**
+(`/legal`) in the footer. Link to the same guide from the key setup example and
+to the operator's terms/refund policy before checkout. Neither page needs sign-in.
 When offered, **Image Studio** (`/studio`) follows the
 [sign-in and key selection flow](HOSTED_RELAY_ARCHITECTURE.md#entering-studio-with-a-relay-key).
 After sign-in, show the key picker before the model controls. When there are no
@@ -355,12 +354,17 @@ Keep these entries out of both sidebars. Use the content and branding of the
 
 ### WS-02 — Customer sign-in and return
 
-**Entry:** `/login`, or a protected customer route without a valid customer
-session. Store only a validated same-origin destination, not arbitrary redirects.
+**Entry:** the landing sign-in panel, the dialog on public reading pages,
+`/login`, or a protected customer route without a valid customer session.
+Store only a validated same-origin destination, not arbitrary redirects.
 Returning to a protected detail still requires a fresh authorized lookup.
 
-**Composition:** centered surface up to 440 pixels wide: brand/back-to-site;
-`Sign in to Relay`; short statement that a new account may be
+**Composition:** the landing keeps the heading in the green field and groups
+Back with the enabled methods on the right. On phones the green field fills the
+screen behind a single column. The separate entry page uses a centered surface
+up to 440 pixels wide:
+brand/back-to-site;
+`Sign in`; short statement that a new account may be
 created if registration is open; vertical configured provider buttons; required
 policy/terms disclosure; support and theme/language controls. Do not render empty
 email/password fields, an unsupported password reset or a separate duplicate
@@ -389,14 +393,18 @@ provider controls remain usable with the software keyboard, zoom and back gestur
 Each customer page uses the customer API only. The displayed customer is the
 authenticated personal workspace, never a chosen owner-panel filter. Each passport
 inherits WS-24's loading, denied, unavailable and session-expiry behavior.
-After session verification, use the shared sidebar and mobile drawer. Keep keys
-and balance above sign-out. The header links to Balance and Account security,
-then shows the bell, language and theme controls.
+After session verification, use the shared sidebar and mobile drawer. Place API
+keys after Overview and Profile at the bottom. Place the Balance shortcut
+before the notification bell, language code and theme.
 
 ### WS-03 — Overview
 
-Start with the period/model selector and the charts: normalized tokens, posted
-usage charges, logical requests and observed speeds. Default to rolling 24h;
+Use the same layout as the owner overview with customer-scoped data. Start
+with the model and period controls, then tokens and cache hits, performance,
+posted API charges and requests. Cache hits use reported cache reads divided by
+input over the same requests. Show both speed lines by default: generation and
+including wait time. Settlement details stay in Usage.
+Default to rolling 24h;
 7d/30d also end at the server snapshot, not midnight. Selecting a bucket opens
 Usage with the same model, exact UTC bounds and report revision. Missing samples
 stay missing. Keep wallet and key shortcuts in the rail, notices in the bell and
@@ -454,16 +462,15 @@ the old chart total.
 
 ### WS-05 — Models and prices
 
-**Header:** `Models`; start directly with the read-only grouped catalog, without
-a generic filter toolbar, unit banner or key action. Use the authorized publisher groups and relative
-model order from the [catalog contract](HOSTED_RELAY_ARCHITECTURE.md#pool-model-controls-and-catalog-order),
-without alphabetical/popularity re-sorting or inferring capability from a name.
+**Composition:** the landing's centered `Pricing` block inside the customer
+workspace. Browse one publisher at a time, up to ten models per page (four on
+narrow or short screens), in the authorized
+[catalog order](HOSTED_RELAY_ARCHITECTURE.md#pool-model-controls-and-catalog-order).
 
-**Row/card:** readable public name, with exact model ID available for copying/details;
-supported protocols/capabilities;
-input, cached input and output rates with currency/per-million unit; band/details
-indicator and evidence-backed availability. No Get key/Connect action. Desktop uses a comparative table;
-mobile uses labelled stacked rows. Never show internal account counts or inventories.
+**Rows:** copyable model ID, aligned input/output prices and, when available,
+official comparisons and savings. Protocol, cache pricing and context belong in
+the row details. Phones stack prices with labels; the workspace keeps native
+scrolling. No key action or internal inventory.
 
 **Detail:** the server chooses the displayed pricing variant. Show published
 context bands once: a single band is static, two switch inline, more use the
@@ -475,18 +482,23 @@ only where the server deliberately exposes that public descriptor; no hidden-cat
 discovery via client guesses. Scheduled revisions show effective time and scope;
 historical request prices stay in Usage.
 
-The restricted catalog supplies the exact model ID, Responses protocol, published
+The restricted catalog supplies the exact model ID, native protocol, published
 input/output/cache-read rates and nullable publisher in the saved display order.
-Group unknown publishers under **Other** when there are known groups. Missing
-context and cache-write rates use a dash; omit savings without a reference price.
+Group unknown publishers under **Other** when there are known groups. Omit
+unpublished context and cache details; keep explicit zero rates.
 
 **States:** no authorized models points to support/account policy; temporary
 capacity is different from absent grant, disabled route or missing tariff. A model
 without a complete qualified price cannot look ready for paid use. Do not present
 roadmap connectors as available options.
 
-**Status (`/app/status`):** keep 24h/7d beside the heading, the summary above
-the model table, and one legend beside search. Read only the
+**Status (`/app/status`):** keep 24h/7d in the heading. Place the company menu
+at the start of the table toolbar, before the legend and search.
+Start at the first catalog company; “All companies” remains selectable.
+The selected company scopes the totals and
+model history; search only narrows the model rows. Show cache
+hits per model and in the server's overall total, not as an average of model
+percentages. Read only the
 [authorized history](HOSTED_RELAY_ARCHITECTURE.md#model-status-history).
 Missing samples stay neutral with accessible text; fewer observations are not
 an outage, 100% uptime or a measured zero latency. Latency uses measured
@@ -496,8 +508,11 @@ time to completion, with sample coverage in the detail.
 
 **Header:** `API keys`, primary Create key. Use the existing inline editor and
 row actions, not a key-settings screen.
-List columns: name/prefix, status, allowed models/operations, effective limits,
-expiry, last use and Actions. Never fetch a stored full secret for this list.
+Group name and masked prefix in one cell. Show status, limits or expiry, and
+the latest recorded request start for that key (dash if absent).
+Show inherited limits/expiry once, not as unlimited. Put supported actions
+behind the row menu; confirm reissue and revoke inline, with Cancel focused.
+Never fetch a stored full secret for this list.
 
 **Create form:** name, optional daily spend limit and expiry; inherit the
 workspace's server policy. Do not ask a user to reselect every allowed model.
@@ -505,13 +520,13 @@ Display narrower effective scope/limits when relevant; offer a restriction only
 where supported. Units, reset time, inheritance and upper bounds are explicit;
 empty is not Unlimited. Server field errors stay beside their fields.
 
-**One-time result:** replace the form with a transient secret panel, explicit Copy,
-warning that the secret cannot be shown again, and Done. Done closes the panel in
-place; arriving from Studio adds no return button. Provide the configured
+**One-time result:** show Key created, Copy and Done, with a short reminder that
+the key can only be copied here. Done closes the result in place; arriving from
+Studio adds no return button. Provide the configured
 inference base URL, exact model/protocol and a copyable placeholder configuration
-here and from the masked key row later; the secret never returns with them. Do not copy
-automatically, put it in a URL or announce it through a live region. Leaving warns
-that the display will be lost, not that the key will be undone. If issuance committed
+here and from the masked key row later; the secret never returns with them. Never render
+the secret, copy it automatically, put it in a URL or announce it through a live region.
+Closing the result removes the option to copy, not the key. If issuance committed
 but the response was lost, show the resulting masked key/status and the replacement
 path; never silently issue another key or claim the key is absent.
 
@@ -525,13 +540,13 @@ new-use blocking versus in-flight work at confirmation. A successful revoke is v
 in the list; repeated confirmation addresses the same operation.
 
 **States/mobile:** empty list has Create key; expired/revoked entries are
-readable, not deleted. Policy changes/conflicts require reload and review. Full
-secret display is private even in responsive screenshots/test fixtures; use synthetic
-values. The mobile key card keeps name/status/scope and an accessible action menu.
+readable, not deleted. Policy changes/conflicts require reload and review.
+The mobile key row keeps the masked identity, status, policy, latest request and
+accessible action menu.
 
 ### WS-07 — Billing, payments and refunds
 
-**Header:** `Balance`; available amount and inline Top up beside payment history,
+**Profile → Balance:** available amount and inline Top up beside payment history,
 stacked on phones. Show actual holds when they explain unavailable funds; avoid
 a permanent reserve tutorial. Journal detail is reachable from the balance or
 a linked request/payment. Pending payments are history rows, not spendable funds.
@@ -581,28 +596,30 @@ rejected/paid outcome from the server. It is a request, not an instant credit bu
 Show protected refund funds separately; no promise that account closure or a failed
 generation guarantees a refund. Chargeback/review states give safe next actions.
 
-**Mobile/error:** funds precede tabs; payment review is a readable full-width step,
+**Mobile/error:** funds precede payment history; payment review is a readable full-width step,
 not compressed modal columns. Critical confirmations do not auto-dismiss. If any
 money mutation acknowledgement is lost, preserve the operation reference and offer
 Check status; never display guessed balances or invite an unqualified duplicate.
 
 ### WS-08 — Settings and account security
 
-**Layout:** open account/security from the signed-in account context rather than a
-primary Settings destination. Group sign-in methods, sessions, notice preferences
-and account closure; keep appearance controls in the shell.
+**Layout:** Profile lists Balance, Referrals and Account & security.
+The header amount jumps to Balance. Open Account & security from Profile.
+Keep appearance controls in the shell. Referrals shows the calculated reward
+separately from the API balance. Help beside the invite link covers eligibility,
+the fixed rate, refunds and reward availability. Show the recovery code only
+during authenticator setup.
 
-- Account shows server-provided identity/workspace context; no editable field can
-  reassign the authenticated user. Only supported profile edits are offered.
-- Sign-in methods list verified links with provider and safe label. Add method
-  begins a server-bound authenticated linking flow; unlink explains the remaining
-  access method and fresh-proof requirements. The last usable method is protected.
-  Same email is not automatic account merge; failures preserve existing access.
-- **Browser sessions** is available from the signed-in header at
-  `/app/overview?panel=account`. Show the current session first, then other active
+- Account & security uses separate dialogs for name, password, email linking
+  and sign-out. Open password recovery only for an email session with a
+  configured provider page.
+- Linking a configured sign-in method requires fresh sign-in and confirmation.
+  Email address equality does not link or merge accounts.
+- **Browser sessions** shows the current session first, then other active
   sessions by last activity, with sign-in and activity times. No device names are
-  inferred. End a session with inline confirmation; ending the current session
-  returns to sign-in. If the result is unknown, refresh the list before retrying.
+  inferred. End other sessions with inline confirmation. If the result is
+  unknown, refresh the list before retrying. **Sign out** in Account & security ends the
+  current session and returns to sign-in.
 - Notifications show supported event preferences and threshold semantics. External
   delivery appears only for a qualified channel with verified recipient/consent;
   in-app read status is not acceptance of a tariff or resolution of an incident.
@@ -615,11 +632,10 @@ Each editable section has its own Save/Cancel state, revision conflict and resul
 Navigating away warns about ordinary unsaved edits; credentials/proof are not saved
 in a browser draft. Failed save never marks unrelated sections as successfully saved.
 
-### WS-09 — Removed standalone help
+### WS-09 — Help
 
-There is no cabinet Help tab, modal or `/app/help` route; its legacy preview URL
-also uses the normal not-found state. Connection instructions live beside key
-issuance and link to the public `/docs` guide.
+The sidebar and key page link directly to public `/docs`. The legacy `/app/help`
+route returns the normal not-found state.
 
 ### WS-10 — Notices
 
@@ -633,10 +649,11 @@ one domain-approved action. Read/unread is independent of payment, incident or
 price acceptance. Open rechecks target permission/current state; a deleted/expired
 target gives a safe explanation. Notices are not HTML supplied by a provider.
 
-Low funds opens Billing; payment opens its status; delayed settlement opens own
-Usage; security change opens account controls; scheduled change opens the published safe
-detail. Persistent service restrictions remain in the page banner even after the
-notice is read. Empty means no retained notices; failed load is not an empty list.
+Low funds opens Billing; payment opens its status; security change opens account
+controls; scheduled change opens the published safe detail. Pending settlement
+stays in Usage and the request receipt, without ringing the bell. Persistent
+service restrictions remain in the page banner even after the notice is read.
+Empty means no retained notices; failed load is not an empty list.
 
 **Owner (`/admin/notifications`):** keep Draft, Publish and delivery progress
 distinct. Confirm content and audience before the first send. Refresh or a lost
@@ -661,17 +678,18 @@ service. On later visits Overview opens normally; show unresolved tasks only.
 ### WS-11 — Owner sign-in
 
 **Entry:** `/admin/login`; `/admin` redirects here without a valid owner session.
-Show a compact centered card: Relay, Owner sign-in, explanation of existing-owner
-access, Sign in with passkey, recovery guidance and Back to public site. Do not
-offer Google/Telegram customer sign-in, a password box or public Create owner.
+Keep the compact **Owner sign-in** card. Lead with **Sign in with passkey**;
+show **Continue with Google** and **Continue with Telegram** only when enabled
+for owner sign-in. Keep recovery and the link back to the public site. There is
+no public owner registration.
 
-Sign in opens the platform's passkey ceremony. Distinguish cancellation, unsupported
-context, expired attempt, denied owner authority and unavailable verification with
-safe wording. Never describe an unknown account as an existing owner. Successful
-proof still requires server role verification before navigating to Overview/setup.
-Recovery explains the audited server-local process without creating an online
-reset bypass. The browser owns device/passkey selection; no fake QR or credential
-chooser that implies unsupported authentication. Mobile uses the same native flow.
+After the passkey ceremony or provider return, show an authenticator code field
+in the same card only if the server requires 2FA. Allow paste and focus the field
+when the step opens. An expired attempt offers a fresh sign-in, not a way around
+the code. Use safe messages for cancellation, an unavailable method and refused
+access; never disclose whether a submitted identity is linked. Open the validated
+owner destination only after the [server verifies all required proofs](HOSTED_RELAY_ARCHITECTURE.md#administrator-sign-in-and-recovery).
+Keep server-local recovery guidance available on desktop and mobile.
 
 ### WS-12 — Setup and launch readiness
 
@@ -702,8 +720,8 @@ evidence. Do not display production-ready from a percentage-complete progress ba
 
 ### WS-13 — Owner overview
 
-**Header:** Overview, current service mode plus observed health as separate labels,
-last refresh and Review operations action. Setup blockers appear before metrics.
+**Header:** Overview, model and period controls, refresh and the exact UTC range
+on the title. Open Errors in Usage. Keep service management links below the report.
 
 **Order:** show a setup blocker or actionable incident only when applicable, then
 the rolling-period charts, including **posted customer charges**. No permanent
@@ -715,8 +733,8 @@ in the relevant detail, not a guessed profit curve.
 Click model/source opens the corresponding permitted detail; an incident opens
 Operations or the filtered Errors view. A card has no implicit Enable all, probe,
 reauthenticate or retry action. On mobile show critical incidents before charts;
-do not put essential warnings
-below a long analytics dashboard.
+do not put essential warnings below a long analytics dashboard. Overview, Usage
+and request details share the same rendering in development and on the server.
 
 ### WS-14 — Connections and credential inventory
 
@@ -738,38 +756,35 @@ Private owner metadata never appears in customer Usage or public APIs.
 Refresh displayed status is a read; Check source/Refresh credentials is a separate
 explicit domain action with scope and any external effect disclosed.
 
-**API purchase control:** in **Edit → Connection**, show **Relay purchase limit**:
+**API purchase control:** in **Edit → Settings**, show **Relay purchase limit**:
 **No Relay limit** (default) or **Monthly limit** with one USD amount. In capped
 mode show this month's accounted spend, the amount reserved for open attempts
 and when the allowance renews (UTC). Keep **Provider balance** separate, in the
 units the connector reports, with its freshness. The seller tops up directly
 with the provider; there is no second wallet or checkout here. If new sends are
 blocked, identify whether provider credit or the Relay limit needs attention.
-This control is owner-only; model prices still belong in **Edit → Models**.
+This control is owner-only; purchase prices are on **Edit → Prices**.
 
 **Import:** follow [SC-09: choose source, preview, confirm, inspect each result](HOSTED_RELAY_ARCHITECTURE.md#from-connection-import-to-first-offer).
 For a qualified provider login use its consent flow; for a supported file show
-only safe selectable rows. For an API source use the compact Connection/Models
-editor: endpoint/protocol, write-only credential, proxy, then declared versus
-observed models. **Edit → Models** shows the API-wide default markup once above
-the model list. On a model row the seller edits **Purchase** and **Sale**
-together using the [shared price editor](#ws-16--models-and-tariffs). Saving
-the connection does not publish the prices.
-In the static API inventory, open this editor from the connection card's model
-count. It edits rates for admitted models; declared IDs and verified models
-outside the pool remain read-only.
+only safe selectable rows.
+
+**API provider editor:** the pencil and model count open **Models**. Use the
+Desktop layout: model IDs grouped by known publisher, a count, per-connection
+switches, and search for longer lists. Keep refresh history, verified models
+and declared-only IDs under **Settings**.
+**Prices** shows the API-wide default markup and rates for admitted models using
+the [shared price editor](#ws-16--models-and-tariffs).
 For a Desktop transfer, the browser opens pairing/status only;
 Desktop selects the local data. The result's next action is **Review in Pool**,
 not an automatic admission. An interrupted operation can be reopened by reference.
 
 On HTTPS installations with web intake enabled, **API providers → Add API
-connection** uses the Connection/Models editor with the supported Responses
-protocol, masked key and proxy fields, and optional declared IDs. Save confirms
-with a passkey. A lost reply offers **Check connection save**, without resending
-the key. The card separates declared models from current verified observations.
-In local HTTPS qualification, the same **Models** dialog offers **Check model**
-with explicit billing bounds and passkey confirmation. The short check may
-incur upstream charges. Reopening the dialog reads the last receipt and does
+connection** accepts the endpoint, masked key and optional proxy. A lost reply
+offers **Check connection save**, without resending
+the key. In local HTTPS qualification, **Settings** offers **Check model**
+with explicit billing bounds. The short check may
+incur upstream charges. Opening **Settings** reads the last receipt and does
 not start a check. A passed check updates verified observations only.
 
 **Proxies:** preview valid/error rows without echoing authentication. Choose the
@@ -791,8 +806,8 @@ speed tests or promise that a proxy reachable from Desktop works on the server.
 | Permanently remove | Explicit target and irreversibility; fresh proof/fencing per policy; never promise removal erases financial/audit obligations. |
 | Export credentials | Separate deliberate secret-export action with fresh proof, scope and protected delivery; no generic export from a filtered table. |
 
-In the static API inventory, keep pause/resume and a compact **Actions**
-disclosure on the source row. Park and trash confirm inline; a trashed row
+In the API inventory, pause/resume belongs in the source's **Actions** menu.
+Park and trash confirm inline; a trashed row
 offers restore in place. Show membership separately from pause and draining.
 Pool Participants reads those states without treating a retained publishing
 anchor as a member.
@@ -808,7 +823,7 @@ settings in detail. No hover-only credential or destructive controls.
 
 **Layout:** title and explicit pool selector only when more than one supported
 pool exists; active configuration revision and pending-activation banner; tabs
-Participants and Model rules. Rotation settings open from Participants, not a
+Participants and Models. Rotation settings open from Participants, not a
 third tab. Highlight observed active work only, never a predicted next member.
 Add participant selects saved eligible
 inventory.
@@ -826,16 +841,17 @@ work from the server. No animation from a click or preview speed, and no “next
 Advanced route/quota/tool options appear only on a member/policy that supports
 them, not as a permanent control strip.
 
-The restricted API pool's pencil opens the Desktop-style member editor.
-**Models** shows only admitted exact model IDs and their switches. One
-**Save** confirms the whole draft with a passkey. A conflict reloads the current
+The restricted API pool's pencil opens **Models** in the member editor, with
+switches for the current catalog and checked models on that source. One
+**Save** applies the whole draft. A conflict reloads the current
 flags for review. **Settings** holds whole-connection pause, resume and removal.
 Neither tab becomes a second price or publication editor.
 
 Keep participant rotation separate from model display order. The rotation editor
-shows only backend-qualified strategies and connector-supported controls. The
-restricted API pool supports **Automatic** and **Primary & reserve**. Show member
-order controls only in the latter; **Save** confirms the change with one passkey.
+uses the same strategy list as Desktop. The restricted API pool enables
+**Automatic**, **Round robin** and **Primary & reserve**. **Expiring first**
+is visible but disabled because the worker has no subscription expiry evidence.
+Show member order controls only for the ordered modes; **Save** applies the current draft.
 After a conflict show the current policy and discard the stale draft. Show the
 saved mode beside observed dispatches without marking a predicted member. Quota
 uses shared terminology with provider-specific units and windows; unknown data
@@ -843,11 +859,9 @@ is not unlimited capacity. Additional reset controls appear only when supported,
 independently of quota display. Authentication methods vary by provider. A
 provider account, an authorization method and a model publisher are distinct.
 
-**Model rules** owns catalog state, ordering and publication. Its rows expose
-price components/bands inline using the same editor as Connections. Collapse a company
-locally to navigate, or deliberately move a company/model to change display
-order. Draft/save, publish and effective state are distinct. See WS-16 below
-for the editor's price review and the storefront readback.
+**Models** owns catalog order and publication. Open a row to edit the tariff
+using the shared price editor. Draft, publication and effective state are distinct.
+See WS-16 below for the editor and the storefront readback.
 
 On a subscription offer with a qualified API alternative, show one owner control:
 **Use paid API when subscription quota runs out** (off by default). In the
@@ -866,11 +880,14 @@ writes. Mobile uses stacked policy sections and full-width review.
 
 ### WS-16 — Models and tariffs
 
-**Navigation:** `/admin/models` answers “What offer is published now?” It is a
-read-only storefront view, not a simulated customer session or proof of any
-particular key's grant. Use the same catalog presentation as WS-05. An owner
-edit link opens **Pool → Model rules** on that model; preserve its identity and
-return context. Connections and Pool use the same pricing draft and publish review.
+**Navigation:** `/admin/pools?tab=models` lists the model ID, publisher, publication
+state, live rates and admitted source count. Search by name, ID or publisher.
+Open a model for **Prices**, **Templates** or **Sources**. Hosted currently
+exposes one text tariff per model. In the preview, choose the mode and its
+input-token band separately; switching keeps edits per variant. A single
+variant needs no selector. Templates show the winning rate per component and
+copy only to the draft. Sources includes backup routing. Preserve the search on
+return. Connections and Pool share the pricing draft and publish contract.
 
 **Editing a rule:** readable model name with exact ID available for copying/details,
 supported operations/protocols, qualification/grant
@@ -879,29 +896,24 @@ and Actions. Qualification, publication and paid enablement are separate decisio
 No switch creates capability or upstream permission. Explain why a route is blocked
 and which permitted setup action can resolve it without exposing data to customers.
 
-**Grouped workspace:** use the existing compact publisher-group pattern, such as
+**Pool ordering:** use the existing compact publisher-group pattern, such as
 OpenAI with its model rows, under the [canonical model-order contract](HOSTED_RELAY_ARCHITECTURE.md#pool-model-controls-and-catalog-order).
 Group headers collapse/expand and expose accessible reorder controls; model rows
 move only within their publisher group. Dragging has keyboard/button equivalents.
 Collapse changes presentation only, not enablement. Keep disabled rows editable
 for the owner and retain their saved positions.
 
-Align model name, configured state and currency/per-million price components in
-one readable surface rather than nested model cards. Preserve the Hosted design
-system; on narrow screens use labelled rows with reachable state/order controls.
-Show the selected context/service-tier variant and distinguish input, cache and
-output prices without guessed zeroes. Customer views project the authorized order
-and published tariffs, not private routes, draft prices or management switches.
-Conflicting saves retain the user's draft and offer a fresh server revision; never
-silently overwrite newer order, model settings or prices.
+Align model name, configured state and price components in one table. On
+narrow screens use labelled rows. Distinguish input, cache and output without
+guessed zeroes. Customer views project the authorized order and published
+tariffs, not private routes, draft prices or management switches.
 
-**Shared price editor:** one row per supported component for the selected
-variant, with **Purchase · [API label]** and **Sale · [public model]** side by
-side in USD per million tokens. In Connections the source is already selected;
-in Pool show a source choice only when there is more than one. Switching the
-source changes the purchase column, not the model's selling rule. For
-subscription-only supply, show fixed selling prices without inventing a token
-purchase cost.
+**Shared price editor:** in Pool, show the live and proposed selling rates
+side by side in USD per million tokens. Keep **Purchase prices** collapsed
+until needed. In Connections the source is already selected; in Pool show a
+source choice only when there is more than one. Switching the source changes
+the purchase rates, not the model's selling rule. For subscription-only supply,
+show fixed selling prices without inventing a token purchase cost.
 
 On the model row choose **Use API default**, **Model markup** or **Fixed prices**.
 For a percentage show the server's proposed selling rates; for fixed prices
@@ -914,9 +926,10 @@ Review compares the proposed prices with the published ones and shows effective
 time and reason. The [pricing rules](HOSTED_RELAY_ARCHITECTURE.md#api-source-rates-and-the-public-tariff)
 stay on the server. Customers see no purchase costs, markups or source picker.
 
-**Publish flow:** draft -> validate -> review old/new revision and affected scope
--> required notice/effective-time check -> fresh verification -> explicit publish
--> confirmed schedule/current revision. Display pending/failed activation honestly.
+**Publish flow:** save the draft, check the changed rates side by side, then
+publish in the owner session. Prices take effect immediately where allowed;
+increases go through the scheduled change review. The variant editor scopes
+confirmation to the selected variants. Display pending/failed activation honestly.
 Ordinary increases/removals use the reviewed server notice policy; the form cannot
 silently shorten it. Emergency restriction has a separate reasoned action and
 does not reprice existing holds. Historical tariffs remain readable, never editable.
@@ -967,7 +980,8 @@ the keys/limits, payment, request or audit evidence needed for the case. Link to
 its authoritative record. No impersonation, raw session view or provider secrets.
 
 Show the current access state and latest receipt. Suspend, reinstate and close
-use inline review and passkey confirmation. **Check result** recovers the same
+use inline review and [owner confirmation](HOSTED_RELAY_ARCHITECTURE.md#owner-confirmation-by-action).
+**Check result** recovers the same
 receipt after a lost acknowledgement. Limit/grant changes show affected keys,
 not a silent policy overwrite. Money adjustments link
 to WS-19's audited journal flow; no editable Balance input on the customer profile.
@@ -1059,8 +1073,9 @@ text; public status links must be reachable independently of this backend.
 
 ### WS-22 — Owner settings
 
-Enter a named configuration task from its setup/readiness step or Owner security
-from the signed-in owner context. Provide a form only for an operator change that
+Enter a named configuration task from its setup/readiness step. Open
+**Profile** (`/admin/profile`) from the bottom of the owner's sidebar for security
+and sign-out. Provide a form only for an operator change that
 belongs to the service; quote host-managed settings read-only with a runbook link.
 No general settings hub or web controls to rewrite deployment files/certificates.
 
@@ -1071,10 +1086,13 @@ Customer sign-in shows configured providers and safe callback requirements; secr
 are write-only replacement fields with configured-state indicators, never reveal
 buttons. Testing an integration is explicit and distinct from reading its status.
 
-Owner security lists passkeys/recovery guidance and authorized pairing context.
-Adding/removing privileged access needs fresh proof and the server's remaining-
-access guards; customer login linking does not grant owner rights. Runtime policy
-values show units, bounds and effects; unknown mandatory launch values remain blockers.
+**Owner security** groups passkeys, linked Google/Telegram accounts and optional
+authenticator app 2FA in Profile. Show
+link/unlink actions and confirmation. For 2FA setup, show a QR code and manual
+setup key only during enrollment; enable it after verifying a code. After a
+committed change to links or 2FA, explain why a new sign-in is required. Keep
+recovery guidance and authorized pairing context here. Runtime policy values
+show units, bounds and effects; unknown mandatory launch values remain blockers.
 
 **Setup → Money → Payment methods** opens the [checkout builder](HOSTED_RELAY_ARCHITECTURE.md#payment-method-builder),
 not a new sidebar tab or the refund queue. An empty installation shows one action:
@@ -1174,8 +1192,7 @@ allowlist below specifies presentation state, not a new API or authorization inp
 | --- | --- | --- |
 | Public landing | Named section anchors; configured locale/theme preferences | No personalized IDs, key or identity callback material in landing links |
 | Customer reports | `from`, `to`, `model`, `key`, `outcome`; `request` for own detail | UTC bounded range, public model ID and opaque own key/request IDs only; `key` is never a bearer secret |
-| Customer billing | Supported `tab`, `payment` | Own opaque payment reference; amount/success in a URL is not trusted evidence |
-| Account controls | `panel=account` on Overview; supported section only | No linked identity secrets or editable private fields in the URL |
+| Customer profile | `#balance`, `#referrals`, `#security`; `#account` also jumps to Account & security. Legacy `tab` values still work. `id` opens a wallet entry. | Use only an opaque own wallet-entry ID. URL amounts or success flags are not evidence. |
 | Owner reports | Supported time/model/source/customer/key/origin/category/stage/severity/state selectors | Bounded opaque authorized IDs/enums; no freeform provider body or unbounded query |
 | Owner connection/pool detail | Supported tab and opaque object reference | Fresh authority/revision lookup; URL does not grant mutation scope |
 
@@ -1210,7 +1227,7 @@ Submission displays progress and prevents another submission of the same effect.
 Server payments, credential updates and inference continue after page navigation.
 A slow operation stays pending with a safe reference/status action.
 Use server deadlines/retry guidance; no frontend timeout converts pending to failed.
-Ordinary unsaved edits get Leave/Stay; loss of a displayed one-time key gets a
+Ordinary unsaved edits get Leave/Stay; loss of one-time key copying gets a
 different warning. Escape/back closes the view; committed operations stay active.
 
 Fresh-proof prompts show action context before the platform ceremony. After proof,
@@ -1231,7 +1248,7 @@ Money/secret/error explanations are visible in text, not only in hover tooltips.
 | Mobile filters | WS-03/04/20 | Supported fields, active-count, Apply/Reset | Cancel preserves applied query; no fetched data from an unsubmitted filter |
 | Model detail | WS-01/05/16 | Appropriate public/customer/owner projection, exact bands and scope | Unauthorized/private fields never fall back into a public sheet |
 | Customer request detail | WS-03/04 | Both outcome dimensions, usage/charge basis, safe support | Expired/foreign detail has no raw fallback |
-| Key creation / one-time display | WS-06 | Own workspace, effective policy, confirmed issue, explicit copy warning | Lost response checks issuance; leaving cannot reveal it later |
+| Key creation / one-time copy | WS-06 | Own workspace, effective policy, confirmed issue, explicit copy warning | Lost response checks issuance; leaving cannot restore key copying |
 | Key/session revoke | WS-06/08/17 | Exact target and future-use effect | Unknown result checks same action; no promise of refund/cancelled upstream work |
 | Top-up review / payment status | WS-07 | Quote, fees/currency, stable reference and server state | Return/cancelled tab does not invent paid/failed state |
 | Refund request / approval | WS-07/19 | Eligible amount, policy, reason and affected holds | Request/approval/returned money remain different states |
@@ -1384,7 +1401,7 @@ case when needed.
 | WS-05/06: models, status and keys | H07, H09, H12, H14 | Exact bands/scopes, grant removal, neutral history without observations, bounded limits, one-time key, lost acknowledgement and revoke semantics |
 | WS-07: money | H04, H08, H14 | Quote/intent/credit/refund distinctions, duplicate/lost return, holds and exact monetary display |
 | WS-08/10: account, notices | H06, H09, H12, H14, H15 | Last-login/session safety, confirmed owner publication, per-recipient read state and permission |
-| WS-11/12: owner auth/setup | H03, H05, H15, H16 | No public ownership claim, fresh proof, real readiness evidence, invalidation and guarded opening |
+| WS-11/12: owner auth/setup | H03, H05, H15, H16 | Linked owner methods, no panel before required 2FA, safe return and recovery, no public ownership claim, guarded opening |
 | WS-13/14/15/16: capacity/pool/prices | H01, H04, H07, H15 | Parity, saved versus admitted, current counts, stale/partial mutations and revisioned publication |
 | WS-17/18/19: access/customers/payments | H04, H05, H08, H09, H15 | Separate authorities, no impersonation, audited restrictions/adjustments and money outcome recovery |
 | WS-20/21/22/23: diagnosis/operations/config/audit | H03, H05, H12, H15, H16 | Safe timeline, bounded diagnostics, service lifecycle, protected settings and attributable noneditable audit |

@@ -1,8 +1,7 @@
 # Contributing to Zenith Relay
 
-Zenith Relay is a local-first desktop application. Keep changes small, prove
-the behavior they alter, and do not move private Zenith backend concerns into
-this repository.
+Keep each change focused and test the behavior you change. Private Zenith
+backend code belongs in its own repository.
 
 Navigation: [setup](#development-setup) · [checks](#verification) ·
 [documentation](#documentation-policy) · [release flow](#change-and-release-flow) ·
@@ -135,6 +134,13 @@ For OpenAI model migrations, start with the current
 and the maintained [OpenAI migration contract](../.agents/skills/relay-protocol-adapters/references/contracts.md#openai-model-migrations).
 Check model-specific parameters, tool support, cache accounting and ordered
 continuation together.
+
+When comparing models, give both the same task, tools, reasoning effort and
+acceptance check. With GPT-6.2 Astra, say what to finish and which decisions
+need approval: an ambiguous request can end with a proposed next step.
+For example: “Fix the clipped sign-in dialog. Keep the button order from the
+screenshot and verify that both buttons fit at 360 px and 1160 px. Ask before
+changing the sign-in flow.”
 
 Follow the [protocol skill](../.agents/skills/relay-protocol-adapters/SKILL.md) and
 the matrix for the affected protocol pair and contract. Third-party comparisons
@@ -281,8 +287,8 @@ translated guides and UI copy in separate locale-specific files.
 
 `AGENTS.md` owns repository guidance; legal terms stay in `LICENSE` and the
 Contributor Agreement. Keep screenshots under `docs/screenshots/`.
-Hosted deployment procedures belong to its future operator guide, not bundled
-Desktop Help; the Help document size gate remains unchanged.
+Hosted deployment procedures belong in the
+[server guide](../hosted/server/README.md#install-on-a-vps), not in Desktop Help.
 Do not add parallel architecture/handoff documents, transcripts, completed TODOs,
 or per-model tables copied from generated data. Publishing an export is separate
 from generating it. Mark proposals as proposals, not available features.
@@ -402,9 +408,10 @@ lockfiles. Release gates are listed separately below.
 Script, documentation and guardrail checks run first. Desktop UI, web and Rust
 then run in independent, sequential lanes, two at a time. Use `--jobs 1` for
 sequential execution or `--jobs 3` for all three lanes. A failure stops scheduling;
-started commands finish before the runner exits unsuccessfully. Each command
-reports elapsed time. Desktop Rust tests use one thread. Both Rust packages
-reuse `desktop/src-tauri/target`; explicit Cargo target-directory overrides take priority.
+started commands finish before the runner reports failed steps, working
+directories, and exit reasons. Each command reports elapsed time. Desktop Rust
+tests use one thread. Cargo defaults to each package's own `target/`; the
+Desktop CI runtime job explicitly shares its target with core checks.
 The root and `desktop/frontend` verification commands use the same runner.
 
 Full verification needs the pinned Rust toolchain and native build libraries,
@@ -454,11 +461,12 @@ uses that same snapshot for all Cargo audits. Both frontend packages run
 `bun audit`. A new advisory can fail CI without a source change; investigate
 and remediate it rather than pinning an old database to obtain a passing check.
 
-Desktop pins three reviewed upstream changes pending published releases:
+Desktop pins upstream changes pending published releases:
 
-- `proc-macro-error2`: [PR #14](https://github.com/GnomedDev/proc-macro-error-2/pull/14),
-  commit `53ff94b61c678593158db1a3d50269c6f0de0db7`, fixes the private `proc_macro`
-  re-export. Its attribute macro uses the same revision.
+- `age`: [commit `11c93ccd`](https://github.com/str4d/rage/commit/11c93ccd835302b94cacda33c480dc0327ac40b6)
+  moves X25519 and HPKE/P-256 off the versions flagged by RustSec.
+  The Codex compatibility fixture covers the existing scrypt format; the
+  master key is unchanged.
 - `i18n-config`: merged [PR #176](https://github.com/kellpossible/cargo-i18n/pull/176),
   commit `2ce7b1dfe9a8cc224288bf50cbc2a67a6de863c4`, replaces unmaintained
   `basic-toml` with `toml` for localization build configuration.
@@ -469,14 +477,9 @@ Desktop pins three reviewed upstream changes pending published releases:
   Tauri's driven runtime rather than a private D-Bus executor.
 
 Script checks enforce immutable, credential-free Git sources, matching manifest
-and lockfile revisions, and the maintained parser. `age` stays on the parallel
-security release 0.11.5: published 0.12.1 unconditionally adds HPKE/P-256 and
-`crypto-bigint` 0.5, which fails the unfiltered audit with
-[RUSTSEC-2026-0387](https://rustsec.org/advisories/RUSTSEC-2026-0387.html).
-Remove that hold only after a fixed stable parent is available and the synthetic
-Codex encrypted-authorization fixture still passes. Do not change its format or
-master key. Replace each Git pin when a reviewed published release includes its
-fix; keep dependency audits and compiler checks enabled.
+and lockfile revisions, and the maintained parser. Replace each Git pin when a
+reviewed published release includes its fix; keep dependency audits and compiler
+checks enabled.
 
 Hosted keeps `webauthn-rs` on 0.5.5: 0.6.2 requires `crypto-glue` with an RSA
 feature the fixed `rsa` 0.10.0 removed. The resolved prerelease fails
@@ -496,7 +499,7 @@ The remaining GTK3 dependency families retain these upstream constraints:
 
 | Advisory | Dependency owner and required migration |
 | --- | --- |
-| [RUSTSEC-2024-0370](https://rustsec.org/advisories/RUSTSEC-2024-0370.html) | Tauri's GTK 0.18 family uses `proc-macro-error` 1 through `glib-macros` and `gtk3-macros`. The separate `proc-macro-error2` override does not replace it. |
+| [RUSTSEC-2024-0370](https://rustsec.org/advisories/RUSTSEC-2024-0370.html) | Tauri's GTK 0.18 family uses `proc-macro-error` 1 through `glib-macros` and `gtk3-macros`. |
 | [RUSTSEC-2024-0429](https://rustsec.org/advisories/RUSTSEC-2024-0429.html) | GTK 0.18 retains `glib` 0.18. The published fix requires `glib` 0.20 or newer, so qualify a coordinated Tauri/GTK migration rather than mixing incompatible GTK types. |
 
 These paths are absent from the Windows dependency graph but remain relevant to
@@ -673,7 +676,8 @@ request. From `desktop/frontend`, the same commands are
 `bun run check:guardrails -- "$BASE_REF"` and
 `bun run check:duplicates -- "$BASE_REF"`.
 Local guardrails also check non-ignored, untracked Rust source files without
-changing the Git index.
+changing the Git index. The duplicate-code check covers Core, Desktop and Hosted
+Rust, and compares Desktop, Hosted and shared frontend sources together.
 
 For PR template or metadata-workflow changes, run the isolated policy tests:
 
@@ -777,8 +781,8 @@ bun run test:e2e
 Browser tests use only loopback. Install their Chromium with
 `bunx --no-install playwright install chromium`, or set
 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to an existing executable. The Build workflow
-checks this package separately and exercises the built site against the independent
-Rust server, a disposable PostgreSQL cluster and a virtual passkey. For local
+checks Hosted in a sparse checkout without `desktop/`. It exercises the built site
+against the Rust server, a disposable PostgreSQL cluster and a virtual passkey. For local
 commands and test prerequisites see the [server guide](../hosted/server/README.md#verify).
 The installed Desktop WebView and real authenticator/provider acceptance remain separate.
 
@@ -791,7 +795,8 @@ bun scripts/maintenance/clean.mjs
 ~~~
 
 The default removes only `desktop/frontend/.build`, `desktop/frontend/dist`, and `hosted/web/dist`. Add `--all`
-to also remove test reports, Desktop browser captures, `.build/desktop`, Rust targets, and Tauri
+to also remove test reports, Desktop browser captures, `.build/desktop`,
+`.build/rust/msbuild-temp`, Rust targets, and Tauri
 permission schemas. **This includes the locally built release executable.**
 From `desktop/frontend`, the equivalent commands are `bun run clean` and `bun run clean:all`.
 
@@ -949,7 +954,7 @@ Use the same explicit `ZENITH_CLAUDE_CODE_BIN`. The fixture owns both loopback
 servers and synthetic keys; it never attaches to the running Relay or a real
 provider. It checks the client alias, canonical upstream model, exact effort,
 one physical request and one successful usage record per case. The bounded
-observer buffers the synthetic SSE reply; this is not a TTFT/latency benchmark.
+observer buffers the synthetic SSE reply for correctness checks.
 Client token-count calls remain local fixture replies, not token-count endpoint
 qualification. Desktop UI handoff, sparse menus and real-provider acceptance
 remain separate.

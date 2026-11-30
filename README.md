@@ -11,8 +11,8 @@
 </div>
 
 <p align="center">
-  Relay keeps user-owned accounts and API sources in one place, selects an
-  eligible connection for each request, and exposes a private compatible API.
+  Connect your client to one private API. Relay routes each request to an
+  available account or API source from your pool.
 </p>
 
 ## What it does
@@ -111,6 +111,9 @@ Use **Recovery** to restore saved client settings.
 
 Use the [documentation index and repository tree](docs/README.md) to find the
 owning guide or source directory.
+
+To self-host Relay, see [Relay Hosted installation](hosted/server/README.md#install-on-a-vps)
+for Docker Compose and the Ubuntu installer.
 
 Read [CONTRIBUTING.md](docs/CONTRIBUTING.md) before changing the project.
 Implemented contracts are mapped in [PLANNING.md](docs/project/PLANNING.md);

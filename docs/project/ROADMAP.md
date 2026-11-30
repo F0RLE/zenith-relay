@@ -7,13 +7,10 @@ Hosted implementation has its own [delivery plan](../hosted/HOSTED_RELAY_ROADMAP
 
 ## Delivery focus
 
-Prioritize a qualified current runtime, a reusable product core, and Hosted
-implementation over adding unrelated providers or expanding Desktop features.
-These are delivery priorities, not claims that planned capabilities are shipped.
-
-**Active:** Desktop/runtime confirmation and the first closed Hosted installation.
-The Hosted boundary qualifies one synthetic native text route; it does not close
-the installed-client and real-provider checks below.
+**First:** verify the existing Desktop routes, reuse the core in Hosted, and
+get the first closed Hosted installation running. New providers and Desktop
+features come later. The Hosted test covers one synthetic native text route;
+the installed-client and real-provider checks below are still open.
 
 | Priority | Target | Exit evidence |
 | --- | --- | --- |
@@ -63,10 +60,9 @@ run results in the task conversation; do not add execution diaries to this file.
 
 ### Model, provider, and harness compatibility
 
-The shared typed pipeline, four interoperable native paths plus native-only
-Gemini Interactions, multiple source/model bindings,
-and native-upstream selection are implemented. Remaining work covers
-qualification and specific missing semantics.
+The shared typed pipeline, five native paths, twenty conversion directions,
+multiple source/model bindings, and native-upstream selection are implemented.
+Remaining work covers qualification and specific missing semantics.
 
 | Work | Acceptance |
 | --- | --- |
@@ -88,10 +84,9 @@ evidence. Discovery must not generate paid probes across a catalog.
 
 ### Client and provider acceptance
 
-Gemini Interactions needs permitted live qualification of the exact source,
-model and key scope for JSON/SSE text → calls → results → next answer, terminal
-usage and interruption. Account OAuth, agents/background execution, remote
-retrieval and cross-protocol conversion require separate qualification. Other
+Gemini Interactions needs permitted live qualification of the exact native or
+converted source, model, and key scope for JSON/SSE text → calls → results →
+next answer, terminal usage and interruption. Other
 account connectors are paused; their current scope is frontend and
 credential-family metadata.
 

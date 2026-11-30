@@ -1,16 +1,18 @@
 # Changelog
 
-All notable Zenith Relay changes are recorded here. The `Unreleased` section
-tracks merged or review-ready work that has not been published as a release;
-release entries summarize user-visible behavior and link to the relevant changes.
-
 [Russian translation](CHANGELOG.ru.md)
 
 ## [Unreleased]
 
-Development changes are tracked in [PR #102](https://github.com/F0RLE/zenith-relay/pull/102).
+Changes ready for review or merged but not yet released: [PR #102](https://github.com/F0RLE/zenith-relay/pull/102).
 
 ### Changed
+
+- CLIProxyAPI account files can carry the proxy with explicit consent. Export
+  uses the access token's issue time rather than the file creation time.
+
+- Export all or selected saved proxies from Connections as a `.txt` list that
+  can be imported again.
 
 - Applications launched from Relay can use a saved proxy independently of pool
   routing and native sign-in. Authenticated proxies use a managed local bridge
@@ -50,7 +52,8 @@ Development changes are tracked in [PR #102](https://github.com/F0RLE/zenith-rel
 - Hide and block native Codex Images for known Free plans, with an OpenAI provider
   restriction explanation. Backend model availability controls pool admission;
   accounts with no available models have no Add to pool action. Text and removal
-  of existing members remain available, and plan changes update routes in place.
+  of existing members remain available. Plan changes update routes in place
+  without losing saved model IDs.
 
 - Disable Excel/BPS Images by default because upstream availability is unreliable.
   Reject requests locally with a provider-unavailability explanation, preserve BPS
@@ -114,7 +117,7 @@ Development changes are tracked in [PR #102](https://github.com/F0RLE/zenith-rel
 - Image API-equivalent costs now use parsed text/image/cache rates, including
   separate SVG authoring. Request details itemize the estimate; account totals
   retain repriceable image usage after history retention. Unknown components
-  stay unpriced. Image timing shows total duration, not text first-token timing.
+  stay unpriced. Image timing shows total response duration.
 
 - Image failures with generated output or SVG work are not replayed on another
   participant or after token renewal. Capability errors no longer match echoed
@@ -482,6 +485,8 @@ Development changes are tracked in [PR #102](https://github.com/F0RLE/zenith-rel
   Request and response forwarding share credential and connection-option filters;
   opaque bytes cannot hide connection-local fields. Ambiguous singleton response
   headers are omitted while Relay-generated JSON/SSE content types remain intact.
+- HTTP and WebSocket reject repeated JSON fields before routing instead of
+  silently accepting the last value.
 - Partial mixed-protocol catalog refreshes preserve the failed binding's previous
   models and evidence while accepting complete successful reads. Failed empty
   bindings remain retryable without exposing unrelated models; partial results

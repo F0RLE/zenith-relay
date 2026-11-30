@@ -1,14 +1,10 @@
 # Zenith Relay architecture
 
-Current implementation contracts. Code and focused tests define exact behavior.
-Use [ROADMAP.md](ROADMAP.md) for open work, [CONTRIBUTING.md](../CONTRIBUTING.md)
-for development checks, and [Help](../help/en/README.md) for user steps.
+Use this guide for current Desktop behavior and the code and tests for exact details.
+See the [roadmap](ROADMAP.md) for planned work, the [contributor guide](../CONTRIBUTING.md)
+for development checks, and [Help](../help/en/README.md) for user instructions.
 
 ## Contract map
-
-This is the current architecture reference, not a delivery plan. The historical
-filename remains stable for existing links. Use the owning section below rather
-than treating release notes or planned Hosted contracts as runtime behavior.
 
 | Question | Current contract |
 | --- | --- |
@@ -38,6 +34,7 @@ describes the planned service.
 | `crates/relay-core` | Shared discovery, routing, protocols, quota, scheduling, usage |
 | `hosted/server` | Independent [closed PostgreSQL installation](../../hosted/server/README.md), owner passkeys/sessions, private connection vault and journal-backed credits for verified invoices |
 | `hosted/web` | Production landing, owner passkey enrollment and restricted identity controls, customer OIDC entry and personal wallet, independent development dashboard fixtures |
+| [`shared/frontend`](../../shared/frontend) | Base styles, pure presentation helpers and read-only data shapes used by both frontends; no client state, IPC or HTTP |
 | `crates/relay-core/catalog` | Versioned model policies and export schemas bundled with the shared core |
 | `scripts` | Build, setup, verification, release and maintenance commands; shared helpers in `lib` |
 | `docs/project`, `docs/hosted`, `docs/help`, `docs/releases` | Current contracts and Desktop roadmap, future Hosted plans, localized user steps, release history; navigation in `docs/README.md` |
@@ -70,8 +67,9 @@ registration references the owning integration modules without changing IPC name
 Desktop UI lives in `desktop/frontend/src/features/relay`: `pages/` owns page-specific views and
 models, `state/` owns shared state, `api/` owns typed IPC, and `shell/` owns
 navigation. Cross-page domain helpers stay at the feature root. `desktop/frontend/tests/`
-contains unit and browser tests; `hosted/web/src/` and `hosted/web/tests/` belong only to the
-independent preview. `scripts/{build,setup,check,release,maintenance}/` groups
+contains unit and browser tests; `hosted/web/src/` and `hosted/web/tests/` belong to
+Hosted. Both clients import from `shared/frontend`, not from one another.
+`scripts/{build,setup,check,release,maintenance}/` groups
 commands by purpose; helpers used only by one group stay in that group.
 
 Browser tests keep the public mock helpers in `desktop/frontend/tests/e2e/tauri-mock.ts`,
@@ -273,7 +271,10 @@ screen with a retry action. The interactive metric still waits for a successful 
 and paint; revealing navigation does not record backend readiness or health.
 Opening folders, exporting accounts/Usage/configuration, previewing a preset and copying
 an API key do not reload the full runtime. Applying a preset, rotating a key and
-other runtime mutations retain their refresh. Settings reuse immutable native
+other runtime mutations retain their refresh. A configuration preset requires
+the preview's current revision and writes gateway settings and member rules in
+one transaction before runtime replacement. Apply and rollback preserve live
+account and source observations. Settings reuse immutable native
 storage roots only within the current renderer; mutable diagnostic settings still
 revalidate. Network observation does not restart for unrelated busy/feedback
 changes, and an older network read cannot undo a completed sharing change.
@@ -432,8 +433,8 @@ including on failure; a new query shows absent content or a read error until its
 own result arrives. Unknown counters never become zero or a false empty report.
 Request-ID search commits after a 250 ms pause; clearing or leaving cancels it.
 
-Native pagination reuses one exact-scope/history/pricing summary with a 2 MiB
-retained-data budget, excluding diagnostics, events and filter inventories.
+Native usage reuses up to four exact-scope/history/pricing summaries within one
+2 MiB retained-data budget, excluding diagnostics, events and filter inventories.
 Oversized results return uncached. Writes, corrections, retention and clearing
 invalidate summaries and revision/period-scoped filter choices. Sends-only counts
 are lower bounds; the optional IPC `includeReport` flag defaults to full reports.
@@ -566,11 +567,16 @@ the extra WebSocket check. No redirects or direct proxy fallback are allowed.
 Connections stores accounts, API sources, and proxies. Saving a connection does
 not enable pool membership. Access owns listener/key settings and account
 request policies; Pool owns membership and per-model rules.
+API-source creation, import and key rotation share one save path. A failed live
+update restores that source and its key before rebuilding the prior routes.
 
 Explicit source catalog refresh returns a credential-free summary of model IDs
 added and removed at the fenced commit, rather than comparing a stale renderer
 snapshot. Partial reads report their committed changes and incomplete status;
 failed reads and retained manual lists are distinct from complete refreshes.
+Failed runtime publication rolls back only the refreshed source, preserving
+newer usage timestamps and neighboring records.
+Changing a source's proxy retires its older catalog and balance reads.
 Connections refreshes catalogs and balance without an additional result line.
 Pool refresh keeps manual model lists and does not report incomplete discovery
 as success.
@@ -595,10 +601,9 @@ private windows; cleanup waits for WebView2 processes using that directory,
 then applies bounded file-lock retries off the UI thread. Process inspection is
 limited to this cleanup, and no command-line data enters diagnostics. Leftovers
 after an interrupted cleanup are never reopened.
-The embedded pane sends bounded edit-menu coordinates and action flags to the
-main window, without field contents. Relay handles clipboard actions only after
-a menu selection, bound to the active sign-in and menu; provider pages receive
-no clipboard or Tauri command access.
+Both sides of the Windows sign-in dialog use WebView2's native edit menu
+without hiding the form. Only cut, copy, paste and select all are retained;
+WebView2 runs them directly without a Relay clipboard or command bridge.
 Linux/macOS use the engine's new ephemeral context/data store. Codex, SIWC and
 BPS never reuse browser cookies or site storage from an earlier opening. Focusing
 an open page or continuing it manually keeps the current attempt. OAuth state,
@@ -723,6 +728,8 @@ An overlapping turn waits up to two seconds for the same lane before using an
 isolated socket. Cancelling that wait sends nothing and releases its queue slot.
 The store holds at most 32 retained lanes, expires
 idle lanes after 30 minutes, and replaces sockets older than 55 minutes between turns.
+Warm lookups inspect only the requested lane under a shared lock; expired or
+new lanes use exclusive admission and reap stale entries.
 At capacity, a new session reclaims the least recently used unlocked lane with
 no pending borrower; active owners and queued borrowers cannot be evicted.
 Authorization and dispatch budget are rechecked after waiting, before binding
@@ -828,8 +835,8 @@ Fresh-socket diagnostics include a bounded reset reason for session isolation,
 expiry, changed authorization, peer closure, pending frames or unproven output.
 `session_wait_timeout` distinguishes a busy-lane wait from
 `session_capacity_exceeded`; historical `session_unavailable` remains readable.
-Opt-in `sessionWaitMs` measures local lane acquisition, not provider TTFT or an
-additional phase to add to the request's elapsed duration.
+Opt-in `sessionWaitMs` measures local lane acquisition within the request's
+elapsed duration.
 Full-history payload diagnostics distinguish missing socket checkpoints, changed
 settings, edited prior input, mismatched output and an absent new suffix.
 With diagnostics enabled, the first mismatched output within the first 32 items
@@ -1026,6 +1033,26 @@ in a file-local table. Preview shows origins without userinfo; for a bound row
 network checks wait for the importer's route choice. Existing accounts keep
 their route. Configuration presets contain proxy references, not proxy credentials.
 
+CLIProxyAPI exports carry one Codex connection per file and include its `proxy_url`
+only by opt-in. Imports of standalone Codex records accept that field for HTTP(S)
+proxies with a port and use the same route confirmation. `last_refresh` reflects
+the access token's issuance claim when plausible; file creation time is not a
+refresh, and without that claim the field is omitted.
+
+When proxy transfer is enabled, a Zenith bundle can include a redacted hint
+from the connection's last sign-in in a Relay proxy window or the exported
+proxy's last check. Country describes a proxy check, not the OAuth location.
+The sign-in dialog shows imported hints for that connection; they never select
+a route. A successful local sign-in replaces the hint.
+
+Export selection is by saved connection ID, including distinct connections of
+the same kind. Exports read shared notes from the group's notes owner and keep
+each method's own credentials. Zenith uses file-local positions to group the
+exported methods and mark the selected one. The hint narrows optional pool
+admission; it does not establish a trusted association or change existing routes.
+Import can fill empty notes only for a matching saved grant. Automatic proxy
+assignment uses the confirmation's newly created accounts.
+
 SIWC exports retain
 the issued client ID, subject, issuer, host ID, scopes and refresh timing alongside
 the tokens; Codex-only and unqualified third-party formats reject SIWC rather
@@ -1073,6 +1100,10 @@ authorization and renewal. Common login notes reference one retained credential
 record; other saved notes are not erased. Pool policy, weight and concurrency
 follow the selected connection. A switch fences dispatch and rejects while any
 affected route has active requests; continuation identifiers are never rewritten.
+Repeat sign-in keeps the local account ID when the issuing client, workspace and
+provider user match, or when the same SIWC registration and subject match.
+Changing the provider email does not move usage history to a new account.
+Before linking a different method, renew the original sign-in if its email is stale.
 Group membership and selected route are saved atomically with account records.
 Explicit account selectors in automations follow the selected route in the same
 transaction, without moving wake history or reset-credit fingerprints. A switch
@@ -1086,19 +1117,26 @@ resumes its own saved notes, without copying or overwriting credentials. It is
 not exposed by the current account-card UI.
 Shared notes remain with their original owner; the other card may need its login
 notes entered again. Account-card deletion includes all grouped connections.
-Export lets the user select saved sign-in methods; only the explicitly selected
-connections are included. Exported registrations remain separate, and local card
-associations must be re-established after import.
+Export includes only the selected sign-in methods and keeps each method's own
+tokens. Login-note fields use the account's saved shared notes. Exported
+registrations remain separate; local card associations must be re-established
+after import.
 Account and pool cards show the plan separately from the issuing-client badge:
 Codex, SIWC or BPS. Missing legacy client metadata displays as Codex.
-When SIWC omits its plan or quota windows, explicitly grouped Codex/BPS
-observations fill the existing plan badge and quota meters without an extra section.
-Stored SIWC metadata remains unchanged. Fresh primary/secondary windows from
-the newest usable linked Codex or BPS connection also rank SIWC in automatic
-rotation while SIWC has no own quota evidence. The reference retains its source
-and expires at the oldest window's freshness bound, any reported reset, or
-subscription expiry. Missing counters, failed reads, recovery, unavailable
-credentials and reauthentication cannot supply this ranking signal.
+Cards, plan search, filters, groups and account pickers use the selected
+connection's plan, or the newest known plan from a usable linked Codex/BPS
+connection when it is missing. The sign-in filter still uses the selected method.
+When SIWC omits quota windows, explicitly grouped Codex/BPS observations fill
+the existing quota meters.
+If quota is missing, the card offers available Excel or Codex sign-ins.
+A quota-only link keeps SIWC selected without moving pool membership or
+retargeting automations.
+Stored SIWC metadata remains unchanged. While SIWC has no own quota evidence,
+fresh quota from a usable linked BPS connection takes precedence over Codex.
+Positive primary/secondary observations rank SIWC in automatic rotation.
+The ranking reference expires at the oldest window's freshness bound, the
+first relevant reset, subscription expiry or access-only token expiry. Failed
+reads, recovery, unavailable credentials and reauthentication exclude a source.
 Without a scheduler snapshot, automatic pool-card ordering uses the same linked
 display observation when fresh; live scheduler ranks and resource evidence remain
 authoritative. Reference observations never transfer provider credits or access.
@@ -1113,8 +1151,7 @@ without changing the selected SIWC route or copying counters into its record.
 SIWC app limits remain separate. Native reset HTTP rejects SIWC credentials
 before constructing a request; a standalone SIWC grant does not provide reset
 credit availability or direct redemption support.
-Search, filters and groups use the selected connection's own metadata. A missing
-subscription date can display a linked Codex/BPS date for the same displayed plan,
+A missing subscription date can display a linked Codex/BPS date for the same displayed plan,
 with its source in the tooltip; it never changes the saved subscription or access.
 Each OAuth connection displays only its own token expiry, including Codex and SIWC.
 SIWC without its own counters or a reported limit has no quota-polling status.
@@ -1127,28 +1164,30 @@ or mixed. Own SIWC zero quota, reported limits and
 reauthentication remain authoritative. Recovery, unavailable credentials and
 reauthentication exclude reference donors.
 Source and observation time are available on hover and keyboard focus, and in
-accessible labels. The top-left card indicator describes the selected route;
-a linked reader's stale or exhausted quota stays on the reference meters.
-Authorization errors, disabled and recovery states keep priority. Own SIWC
-reported limits and runtime quota waits remain authoritative.
+accessible labels. The card indicator shows “Waiting for quota” when the selected
+route is waiting on linked BPS. Authorization errors, disabled and recovery
+states keep priority.
 Reference data is marked stale
 after 20 minutes (the core default observation bound), or earlier at a reported
 reset/subscription expiry, failed/stale refresh, or missing/future timestamp.
 Neither displayed references nor ranking hints grant execution capacity. Stale values retain
 their warning and historical-data tooltip; local timers do not poll providers. Manual quota
-refresh uses the owning Codex/BPS reader without switching the selected route,
-including when the group has no saved counters yet. Bulk refresh deduplicates
+refresh checks the saved Codex/BPS authorization through its own quota read and
+existing renewal flow. It tries another linked reader when the first returns no
+usable quota. An expired access-only reader can surface its own sign-in action
+without switching SIWC or using its token. Bulk refresh deduplicates
 reader accounts. Active group traffic keeps its linked readers on the same
 active refresh cadence through the refresh owner's connection-group index.
 Linking or detaching methods updates that index without invalidating unrelated
 reads. Repeated traffic does not rescan inventory; existing jobs, backoff and
 revision fences apply.
-Reference refreshes update ranking without rebuilding the gateway or changing
-the selected execution route. Zero reference quota only withdraws its ranking
-advantage; it does not exhaust SIWC. Own quota, auth, cooldowns, model access and
-opaque continuation ownership remain authoritative. References never copy
-credentials, balances, reset credits or execution eligibility, and introduce no
-extra background requests.
+Reference refreshes update ranking and availability without changing the
+selected route or rebuilding the gateway. A fresh zero in an ordinary BPS window
+or a fresh explicit BPS limit defers SIWC while the evidence is valid. The expiry
+or reset of that evidence is a recheck deadline, not proof of restored quota.
+A Codex zero only affects ranking. Own quota, auth, cooldowns, model access and
+opaque continuation ownership remain authoritative. Linked evidence never copies
+credentials, balances or reset credits, and introduces no extra background requests.
 The route selector contains only the three clients. Missing connections start
 their sign-in flow directly, without a connection-confirmation dialog. Existing
 connections switch directly. The account-card menu has no connection-management
@@ -1303,9 +1342,8 @@ context/input/output with these ceilings while preserving smaller custom windows
 Sparse renderer catalog merges retain the same route tuple and existing known
 ceilings, filling missing numeric fields without mutating the source summaries.
 
-OpenCode's [generation path is streaming](https://github.com/anomalyco/opencode/blob/810c0eba1a7348036f8bdf61e6632d0c36c6876c/packages/opencode/src/session/llm.ts#L276-L290).
-Its initial pool connection and catalog refresh therefore use a fresh streaming
-view of the same endpoint observations: explicitly non-streaming alternatives are
+OpenCode's initial pool connection and catalog refresh use a fresh streaming
+view of the endpoint observations: explicitly non-streaming alternatives are
 removed before aggregating features, efforts or numeric limits. General inventory
 and pool policy fields remain unchanged. Pooled profiles fill unknown generation
 controls from the selected SDK client's resolved alternatives; reference denials
@@ -1385,15 +1423,18 @@ provider defaults. Explicit unsupported evidence still denies reasoning. This
 stage does not ingest participant reasoning/tool capability flags.
 
 Explicit endpoint configuration and the source's per-model endpoint catalog
-take priority over manufacturer defaults. When the source declares the client's
-protocol, use native forwarding before conversion, without a preliminary failed
-conversion or generation probe. Hosted tools and their options stay native;
-declaring a protocol does not independently establish hosted-tool availability.
-Discovery accepts the published `endpoints` path list alongside its existing
-endpoint aliases, including OpenRouter's `/api/v1/responses`,
-`/api/v1/chat/completions` and `/api/v1/messages` paths. Earlier explicit fields
-and Gemini generation-method declarations retain precedence. Unrecognized paths
-grant no protocol; endpoint declarations grant no tool, reasoning or cache feature.
+take priority over manufacturer defaults. Exact protocol-specific roots such as
+[Google's OpenAI-compatible root](https://aistudio.google.com/docs/openai) and
+[DeepSeek's Anthropic-compatible root](https://api-docs.deepseek.com/guides/anthropic_api/)
+pin the configured protocol for both discovery and dispatch. Discovery ignores
+stored bindings for other protocols at a pinned endpoint. Prefer native
+forwarding when it supports the request; do not probe with generation. Hosted
+tools and their options stay native; a protocol declaration grants no hosted tool.
+Discovery accepts explicit `endpoints` paths, including OpenRouter's
+`/api/v1/responses`, `/api/v1/chat/completions` and `/api/v1/messages`.
+An explicit Interactions path declares that protocol independently of Gemini
+Generate Content. Earlier explicit fields and Gemini generation-method
+declarations retain precedence. Unrecognized paths grant no protocol.
 The configured API origin/prefix remains unchanged. Contract:
 [OpenRouter model endpoints](https://openrouter.ai/docs/guides/overview/models#endpoints).
 Exact negative evidence and an endpoint pin remain authoritative. Retained
@@ -1409,9 +1450,9 @@ default from `model_metadata/protocol_policy.rs` and `crates/relay-core/catalog/
 OpenAI Responses, Anthropic Messages, Google Gemini, and xAI/Z.ai Chat Completions.
 Service profiles and model names cannot recreate an explicitly rejected endpoint.
 Unknown identities use their exact endpoint evidence and configured
-preferences/fallback. Existing continuation ownership cannot change protocol
-because source declarations or preferences change. Several bindings share one
-physical member, quota, and capacity.
+preferences/fallback. A reference refresh can update ranking and request
+capabilities, not add or remove bindings from the live source graph. Continuations
+keep their bound protocol. Several bindings share one member, quota, and capacity.
 
 Display identity never rewrites route IDs. Exact qualified IDs precede a unique
 leaf; ambiguous leaves stay separate. [Catalog policy](../../crates/relay-core/catalog/README.md)
@@ -1492,6 +1533,8 @@ origins do not participate.
   Desktop reads subscription metadata once after authorization recovery, preserves
   the last known date on failure, and records redacted diagnostics without treating
   an optional metadata failure as a quota or account-access rejection.
+  On Excel/BPS, an explicit plan in the current account's quota response takes
+  precedence over a conflicting subscription lookup, including its expiry.
   Failed subscription reads pause for at least one minute when transient, or
   30 minutes otherwise, preserving a longer Retry-After. This pauses only
   subscription reads for the current registration, including manual retries,
@@ -1744,10 +1787,9 @@ image output does not also incur a per-image estimate. Unsplit mixed-modality
 cache, inconsistent counters and missing tariffs remain unpriced. An unknown
 cache count does not invent a discount. These are API-equivalent estimates, not
 actual subscription credit debits or evidence of consumption of the text quota.
-Request details show the same backend-calculated components; image rows show
-total response time without text TTFT or token speed. Image observations do not
-contribute to aggregate text TTFT, generation throughput, or end-to-end token
-speed; their request counts, total duration, tokens and costs remain included.
+Request details show the backend-calculated components and total response time
+for images. Image observations contribute request counts, duration, tokens and
+costs. The text timing aggregates use text requests.
 The indexed image-usage flag is derived from the saved modality data on every
 write and backfilled for retained history; aggregate timing reads stay covered
 by the compact report index instead of scanning image JSON.
@@ -1812,6 +1854,9 @@ or selected member from weekly reset checks or reset-budget projection. Other
 health failures, reauthentication, recovery, disabling and draining still block
 automatic redemption. Generation wakes retain their own health requirements.
 
+Editing, disabling or removing a Desktop rule saves its change and cancels
+its unfinished wakes in one commit. Weekly reset fingerprints are preserved.
+
 Weekly rules can instead opt into a remaining-quota threshold, stored as integer
 basis points from 0 to 10,000. Existing rules and new forms leave this mode off.
 Blank or 0 means exhausted only; 100% never redeems a completely full window.
@@ -1862,10 +1907,13 @@ normal adaptive selection applies. Existing response ownership and warm-chat
 retention remain unchanged. Both modes expose the backend's displayed member
 order and preserve saved request shares and concurrency limits.
 
-Automatic selection first filters compatible, enabled, available members. For
-independent work, healthy subscriptions with fresh dates and positive quota are
-grouped into three-day bands (up to 3 days, over 3 through 6, and so on); the
-nearest eligible band takes priority even when its spending-pressure multiplier
+Automatic selection first filters compatible, enabled, available members.
+Independent work prefers ready Desktop SIWC members without a direct or linked
+plan before comparing expiry, load or headroom. This priority leaves recovery
+trials, ready warm routes and response ownership unchanged.
+For independent work, healthy subscriptions with fresh dates and positive quota
+are then grouped into three-day bands (up to 3 days, over 3 through 6, and so on);
+the nearest eligible band takes priority even when its spending-pressure multiplier
 is one. A SIWC member with a fresh linked estimate of 2% or less loses expiry
 priority when a healthy, eligible alternative has at least ten percentage points
 more. To skip the entire nearest band, the selected replacement must itself
@@ -1887,8 +1935,8 @@ the same rule before moving durable prompt affinity. SIWC with a linked estimate
 uses a 2% low-water mark instead of 10%, with the same ten-point replacement
 margin. A missing or expired estimate preserves warm affinity. While the
 primary owner is quota- or rate-limited, the same margin applies to each
-replacement of its warm SIWC backup. A linked estimate, including a fresh zero, only ranks members;
-it does not block admission. Other warm alternatives and
+replacement of its warm SIWC backup. A fresh linked BPS exhaustion defers
+admission; a Codex estimate only ranks members. Other warm alternatives and
 independent work outside expiry groups use the five-point band. Fresh provider
 credits are the fallback. Soft health/first-output latency and request weights
 resolve remaining choices. Wallet prices do not rank members. Latency affects
@@ -2041,13 +2089,15 @@ members. Card contents retain their normal text direction. Only members with
 active requests get a subtle card outline, without an activity badge; next
 candidates remain neutral. The backend publishes the complete kind-qualified
 card order in `poolRotation.memberOrder`; the frontend maps it to inventory
-without sorting by quota, subscription, status or activity. Unranked automatic
-candidates use the same fresh expiry bands and reset-budget evidence as admission,
-then load and resource headroom. Other modes retain their saved order. Among
-waiting cards, a fresh exhausted secondary window follows temporary primary-window
-waits, even when its retry time is earlier or runtime timing is absent. Stale or
-unknown counters do not establish that category. Retry time orders members within
-the category; this presentation does not change saved routing or admission.
+without sorting by quota, subscription, status or activity. Automatic orders
+unranked ready SIWC members without a plan ahead of expiry, load and headroom.
+`poolRotation.recoveryOrder` ranks timed waits by the first projected recovery
+among permitted routes. All blocking deadlines on a route must pass. For linked
+BPS exhaustion, use the latest known reset of its exhausted windows, not the
+freshness deadline that schedules re-evaluation. A reported limit without a
+known exhausted window has no recovery forecast. Untimed waits follow timed waits.
+Elapsed forecasts never mark a member ready. Recovery order does not change saved
+routing or admission.
 Quota waits, retry cooldowns and occupied capacity keep
 distinct labels, including saved API-source cards. A quota wait does not require
 a known retry deadline; occupied capacity alone is not an unavailable source.
@@ -2078,9 +2128,9 @@ of their magnitude; only live responses participate in freshness comparisons.
 Routing previews exclude globally disabled models without hiding their in-flight
 work. Visible runtime pages also force a full snapshot once per minute as a
 bounded fallback for missed state notifications; hidden or unrelated pages do not.
-Recovery and retry details stay in status-icon hints, not duplicate lines in
-account cards on Pool or Connections.
-Actual selection depends on the request's model, affinity and current load.
+Pool previews the next candidate when fresh text model/protocol routes agree.
+Route-specific retry details stay in status-icon hints. Actual selection depends
+on the request's model, protocol, affinity and current load.
 
 Pool card selection is separate from the member editor and uses kind-qualified
 identities. Select-all and selected count share the existing toolbar with bulk
@@ -2164,9 +2214,12 @@ not a separate runtime mode. Round-robin cursors
 survive member changes while their route remains configured; removing the last
 route discards its cursor, including during model-inventory replacement.
 
-Admission queues, waits, and generation attempts are bounded. One logical
-request owns its dispatch, transport, auth-repair, retry, and irreversible-send
-budgets across HTTP, SSE, WebSocket, and account paths. Retries require:
+Admission queues, waits, and generation attempts are bounded. Capacity waits
+rotate by authenticated key, using the oldest compatible request for each key.
+A routine slot release wakes the capacity coordinator; recovery waits still
+receive availability events. One logical request owns its dispatch, transport,
+auth-repair, retry, and irreversible-send budgets across HTTP, SSE, WebSocket,
+and account paths. Retries require:
 
 - a proven not-sent outcome or pre-execution rejection;
 - repeatable input and valid continuation ownership;
@@ -2193,6 +2246,8 @@ capacity even after reauthentication. Only a still-current revision can update
 rotation circuits, mandatory/shared cooldowns, first-output latency samples or
 recovery credits. The revision guard spans the scheduler mutation and its
 observation callback; replacement cannot interleave between validation and commit.
+An SIWC WebSocket peer close before a terminal event counts toward the selected
+account/model/operation circuit without permitting a retry of that generation.
 
 With diagnostics enabled, tracked HTTP request/attempt observations include
 optional `requestTiming.waiting` counters for local capacity admission, scheduled
@@ -2307,6 +2362,9 @@ message boundaries. Only comparison copies change; outgoing arguments, retained
 native blocks and opaque reasoning remain unchanged. Strings, negative zero,
 nonintegral values, array order, call IDs/names, roles, model and route ownership
 still distinguish history. Inexact client rounding cannot restore another call.
+Full-history Responses replay restores reasoning from the saved assistant turn.
+A reasoning item after a new tool result or user message cannot extend that
+prefix and is rejected before dispatch.
 Adapter compatibility failures before candidate reservation are recorded as
 Relay-local request failures for HTTP and WebSocket. WebSocket continuation
 rejections at the final pre-send guard use the same diagnostics, including on
@@ -2339,13 +2397,13 @@ bridge installation, and subsequent turns reuse those diagnostics rather than
 rebuilding the request for telemetry. They are not cached across routes or turns;
 continuation validation still runs immediately before payload preparation.
 
-Native account sockets retain whether the first prepared request declared hosted
-web search, including non-generating prewarm requests. First activation on a
-socket opened without search reconnects before dispatch. A connection-bound
-`previous_response_id` is replaced only with locally retained native history on
-the same owner; missing history produces an explicit continuation error instead
-of moving the opaque reference. Explicit current tool catalogs override historical
-discoveries. API-source sockets, BPS and SIWC keep their existing transport rules.
+Native account and SIWC sockets remember whether their opening request declared
+hosted web search, even during prewarm. If search is first enabled later, Relay
+reconnects before sending the request (`web_search_activated` in SIWC diagnostics).
+A socket opened with search is reusable after a turn without it. Relay replaces
+a connection-bound `previous_response_id` with retained native history from the
+same owner; missing history returns a continuation error. An explicit current
+tool catalog takes precedence over historical declarations.
 
 While an HTTP/SSE fallback or connection setup owns a pending response, a valid
 `response.interrupt` with `mode: discard_partial_items` receives
@@ -2459,12 +2517,17 @@ sixty seconds without shortening provider deadlines. Successful recovery resets
 backoff, not a newer active cooldown. Group observations are memory-only, bounded
 to 4096 entries and ten minutes, and invalidated on removal or permission change.
 
-After a proven pre-execution BPS rate-limit refusal, further dispatches and
-recovery waits for that logical request share a monotonic deadline: the configured
-recovery window, capped at thirty seconds, even in persistent-wait mode. This
-does not interrupt an accepted generation, shorten provider cooldowns, or change
-quota/auth policy. An independent ready member may still recover the request
-within the existing dispatch budget. Exhaustion preserves the rate-limit refusal.
+After a repeat of the same organization/model TPM refusal before execution, the
+logical request waits out the group's pause before retrying on any route. With
+persistent waiting enabled, its owner preference survives the pause. Without
+persistent waiting, a pause that cannot fit the remaining retry window returns
+429 with the remaining `Retry-After`. Other requests and weekly quota are unaffected
+by this request-local wait.
+
+Automatic BPS rate-limit recovery uses the configured window, at most thirty
+seconds from the first proven rejection. Persistent waiting suspends that time
+cap, not the dispatch or wire budget. Turning waiting off restores the original
+deadline. Expiry does not interrupt an accepted generation.
 Within an HTTP success response, a 429 status or rate-limit message alone does
 not authorize retry. A recognized transient error discriminator is required,
 and generation evidence still prevents replay.
@@ -2580,22 +2643,30 @@ incomplete responses with their usage, even when no visible output was generated
 
 ### Shared conversion architecture
 
-Four wire contracts: Responses, Chat Completions, Anthropic Messages, and Gemini
-Generate Content. Matching contracts use native forwarding. The twelve converted
-directions use one typed pipeline:
+Five wire contracts: Responses, Chat Completions, Anthropic Messages, Gemini
+Generate Content, and Gemini Interactions. Matching contracts use native
+forwarding; all twenty converted directions use one typed pipeline:
 
 `client codec → translation/model.rs → upstream codec`, with the inverse return path.
 
-Gemini Interactions is an additional **native-only** API-source contract at
-`POST /v1beta/interactions`, using `gemini_interactions` and Google API-key
-authentication. Configure an explicit Interactions source/endpoint; Generate
-Content discovery does not grant this protocol. Model JSON/SSE, original tools,
-opaque state and request extensions stay native. Cross-protocol conversion,
-agents, background execution and remote retrieval/cancellation are not provided.
-`previous_interaction_id` requires a locally recorded owner bound to the caller,
-model and exact source/authorization. It cannot fall back to another account or
-source, and unknown state is rejected. Lifecycle-only SSE is not generation;
-completion requires a valid terminal, with known partial usage retained on failure.
+Gemini Interactions uses `POST /v1/interactions` or `/v1beta/interactions`. Select
+Interactions explicitly; a bare Google API host then resolves to `/v1/interactions`.
+Generate Content discovery does not enable it. Native model routes preserve
+the wire contract. Converted routes carry text, supported image/PDF inputs,
+generation controls and client function calls/results in JSON/SSE. For
+Interactions, provider-hosted tools stay native. Agents, background execution
+and remote retrieval/cancellation are outside the model route.
+
+`previous_interaction_id` and native long-decode `continuation_token` are scoped
+to the caller, model, and original route. Relay forwards a native SSE checkpoint
+before the first output and retains its route binding if the stream drops.
+Stored hops can resume with both fields; `store: false` uses the token with
+resent input and does not bind an interaction ID.
+Converted replies use a Relay ID and a bounded local checkpoint; `store: false`
+does not create an ID binding or save that checkpoint. Conversion to Interactions
+uses stateless requests with original signed steps in order, never a foreign ID.
+Lifecycle-only SSE is not generation; modern `requires_action` waits for
+`interaction.completed` and its final usage. Failures retain known partial usage.
 
 Dispatch is in `protocol/adapter/contracts/source.rs`; preparation distinguishes
 `PreparedAdapterRequest::Native` from `Translated`. Portable content is separate
@@ -2614,6 +2685,11 @@ Ambiguous client state headers remain excluded. Native SSE/WS frames
 retain wire bytes except explicit terminal validation, bounded-frame rejection,
 and safe error rewriting. The first valid terminal ends consumption without
 waiting for EOF or trailing data.
+
+Client authentication accepts one credential header: Bearer, Messages
+`x-api-key`, or Gemini `x-goog-api-key`. LAN admission uses the same credential
+as the route handler. Relay-generated HTTP rejections use the client API's
+error envelope; Messages includes a matching `request-id` and `request_id`.
 
 Relay bounds each incoming SSE event and the buffered pre-output prefix to
 64 MiB. This is a local memory safeguard, not a provider limit or a cap on total
@@ -2835,6 +2911,23 @@ fixed diagnostic paths without query text or URLs. The field shapes follow the
   preservation. Schemas and forced choices remain enforced; unknown references,
   MCP changes and incompatible late-system targets fail explicitly.
   Contract: [Messages inline tools](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages).
+- Desktop [Message Threads](https://platform.claude.com/docs/en/build-with-claude/message-threads)
+  forwards `thread.type: create` or `continue` on native `/v1/messages` with
+  `anthropic-version: 2026-10-21` and `anthropic-beta: message-threads-2026-08-12`.
+  Compatible sources other than the direct Claude API need confirmed
+  `message_threads` support. Cache controls and usage stay provider-managed.
+  Continue with `previous_message_id` and only the new messages, omitting
+  top-level `system` and `tools`. Keep provider-fixed fields such as
+  `cache_control` and the beta set unchanged. Relay keeps a hashed binding in
+  bounded memory for up to five minutes, scoped to the local key, model, provider
+  workspace/profile, and exact upstream route and credential. Continuations
+  don't write persistent tool or prompt affinity. Bind after a valid
+  JSON terminal or SSE `message_stop`, including `pause_turn`; skip refusals,
+  fallback turns, cut-off tool calls and interrupted streams. Unknown ownership
+  returns `404 thread_not_found`. Native thread errors reach the client without
+  route changes or replay; the client keeps history to create a new thread.
+  Threads are unavailable through conversion or `count_tokens` and are not
+  eligible for Anthropic zero data retention.
 - Responses `web_search` / `web_search_2025_08_26` can use the native Messages
   `web_search_20250305` tool. JSON and SSE retain search IDs, queries, URL sources
   and URL citations, including mixed hosted searches and client functions.
@@ -2859,11 +2952,15 @@ fixed diagnostic paths without query text or URLs. The field shapes follow the
   aliases are retained. The maintained official references are the
   [Messages token-count API](https://platform.claude.com/docs/en/api/messages/count_tokens)
   and [Gemini token-count API](https://ai.google.dev/api/tokens).
-- Base64 PDF inputs preserve bytes and labels across the twelve conversions.
-  Responses/Messages also exchange HTTPS PDF URLs without Relay fetching them
-  and preserve PDF tool results. Chat/Gemini URL conversion, provider file IDs,
-  document citations/context and non-default rendering controls require a
-  compatible native endpoint rather than lossy extraction or invented metadata.
+- Converted Gemini text formats accept both legacy `responseMimeType`/schema
+  and `responseFormat.text`; conflicting forms or non-text formats fail.
+- Base64 PDF inputs preserve bytes and representable filenames. Responses,
+  Messages and Interactions can carry HTTPS PDF URLs, including from Gemini
+  `fileData`; Relay does not fetch them. Chat and converted Generate Content
+  inputs require inline PDF data. Responses and Messages preserve PDF tool
+  results; both Gemini formats also carry unlabelled inline PDFs. Interactions
+  carries mixed Generate Content JSON and media as ordered text/media blocks.
+  Files API references, unsupported labels and document controls stay native.
 - Native Gemini `CONTINUATION` is an incomplete generation with a required opaque
   candidate token. JSON/SSE retain it and trailing usage. Its route owner is
   bound through the existing affinity store to the local key, model and exact
@@ -3041,6 +3138,8 @@ fixed diagnostic paths without query text or URLs. The field shapes follow the
   decoding, parsing and upstream generation have no new total deadline.
   This limits parallel buffering, not body/context size or total process memory.
   Encoding errors, field order and exact numbers are preserved.
+  HTTP and WebSocket reject duplicate JSON object fields at any depth with
+  `invalid_request` before routing. An ambiguous WebSocket `stream_id` is not echoed.
   Completed, Incomplete, and Invalid remain separate across JSON and streaming. SSE/WS lifecycle and
   terminal status must agree; EOF or bare `[DONE]` is not proof of completion.
 - Incomplete/refused/invalid responses retain known usage but do not establish
@@ -3081,9 +3180,10 @@ from that lane's identified active owner is ignored, including a late cached
 parent arriving before another lane obtains its response ID. Events without a
 lane can use a known active response ID or the active default lane. Identifier-free
 legacy events remain accepted with one owner; ambiguous named-lane output is rejected.
-Requests requiring a replacement socket wait for active owners to drain. Background
-authorization renewal keeps reading active upstream responses and bounded client
-input. Its unsent reservation is separate from dispatched generations; cancellation
+Requests requiring a replacement socket wait for active owners to drain. Capacity
+wait and authorization renewal keep reading active upstream responses and bounded
+client input. A capacity wait yields to a pending safe retry. An authorization
+reservation is separate from dispatched generations; cancellation
 releases that reservation while a started grant rotation finishes persistence.
 Admission rechecks the current route and authorization before dispatch. Replacement
 retains the request identity and budget, and rejects an opaque-only predecessor
@@ -3108,7 +3208,8 @@ active owner's lease and retains its own observed usage.
 One client-socket owner retains pending `response.create` frames in per-lane FIFO order
 across native connection preparation, retry and HTTP fallback. The local queue
 allows at most 32 requests and 64 MiB of retained wire data; these are Relay
-resource limits, not provider concurrency limits. Queued requests are prepared
+resource limits, not provider concurrency limits. A frame waiting for socket
+replacement keeps its queue position and byte budget. Queued requests are prepared
 only after the preceding response in their lane finishes, so continuations resolve against
 completed state and acquire their own current policy, budget and lease. Invalid
 queued JSON, queue overflow and unsupported controls return a local request error
@@ -3131,9 +3232,11 @@ usage and releases its lease. Completed HTTP continuation state can fork across
 lanes under the existing key, route and authorization ownership rules; this does
 not establish same-native-socket opaque continuation support. The connection
 stays HTTP-backed if the upstream WebSocket setting changes while it is open.
-Validation errors and late stream failures stay lane-scoped. One physical client
-reader/writer owns all output and acknowledges writes before each lane advances.
-Controls are bounded separately to eight frames per lane and 16 KiB per frame.
+Validation errors and late stream failures stay lane-scoped. The client reader
+and lane owners keep running while one physical writer flushes frames in order.
+A lane advances only after its frame is flushed. Controls are bounded separately
+to eight frames per lane and 16 KiB per frame. Overflow of the 16-frame queue
+for local errors and heartbeats closes the connection.
 Disconnect cancels active owners, releases their leases and discards pending
 requests without dispatching them. Native-enabled connections use the shared-socket
 bridge described above; their automatic HTTP fallback remains sequential. A handoff
@@ -3287,6 +3390,12 @@ Token/cache usage, pricing, total latency, TTFT/generation speed, outcomes,
 attempt history, errors, and all authorization/schema/size guards stay active.
 No debug setting changes routing, provider caching, or tool execution policy.
 
+Support exports show the saved request TTFT and latest retained send timing
+with or without request phase detail. Total time outside that send is not a
+retry timer. With retained phases, the first complete upstream tool on the
+latest send uses the same request clock as upstream TTFT. These summaries are
+computed on export; unobserved phases stay null.
+
 Desktop saves, configuration/route switches, and refresh commands record bounded
 `command_save`, `command_switch`, and `command_refresh` samples in the existing
 local performance store while Debug is enabled. Each sample spans
@@ -3346,8 +3455,9 @@ Usage-backed capacity collection still pairs its read with the usage revision
 and retains the existing commit fences.
 
 Logical totals/timings remain separate from physical-send consumption/pricing.
-Price groups preserve member/model/tier/context boundaries; bucket rounding is
-separate from report totals. Every path keeps the `(requestId, attempt)` legacy
+Price groups preserve member/model/tier/context boundaries. All-time reports
+merge unrecorded sends into matching rollups before pricing. Bucket rounding
+is separate from report totals. Every path keeps the `(requestId, attempt)` legacy
 exclusion. Account quota windows use the same read snapshot and pager budget,
 with pricing after snapshot release. Cache publication retains the revision
 captured before reading, so concurrent writes cannot relabel stale results or
@@ -3359,8 +3469,9 @@ is not reconstructed. Actual retry/stop decisions are recorded when known.
 Retention captures at most 256 oldest expired request IDs in one transaction;
 archiving physical sends and deleting history use exactly that captured batch.
 Startup, every 256 new requests, and a once-per-minute Desktop worker use bounded
-batches. The worker skips a busy writer; aggregate
-totals survive expiration and caches are invalidated after a committed batch.
+batches. The worker reserves the SQLite writer before reading a batch and defers
+if it is busy. Failures log the stage and SQLite result code when available.
+Aggregate totals survive expiration and caches are invalidated after a committed batch.
 
 Schema 46 stores identical routing/tool diagnostic JSON once in an immutable,
 SHA-256-indexed dictionary. Request results and physical sends retain independent
@@ -3659,10 +3770,19 @@ consumes existing state events even with the window hidden; it makes no provider
 requests and does not project the UI snapshot. It pairs at least 500 basis points
 of quota consumption with completely priced input/cache/output usage from that
 interval. Codex/BPS routes sharing a native workspace identity count once, using
-the newest usable weekly window with a known plan. SIWC usage stays in request
-statistics: a registration identity or app ceiling cannot tie it to that weekly window.
+the newest usable weekly window with a known plan. An explicit route group with
+one unambiguous native workspace includes plan-enabled SIWC sends once in the
+same estimate. This attribution is statistical: only Codex/BPS provide the
+weekly percentage and reset, and SIWC app ceilings are not weekly observations.
 Unknown ledger identity/plan, incomplete prices or missing observations produce
 gaps. Subscription price does not determine a quota multiplier.
+
+The **Usage outside Relay** preference is local and shared by all routes of a
+proven subscription workspace. Mixed usage excludes that workspace from weekly
+value projections, cohort medians and chart history, without changing observed
+quota, recorded usage or provider balances. Turning it off starts at a fresh
+quota observation and requires a valid paired sample from that workspace before
+its forecast returns. Earlier samples stay stored but are not reused.
 
 Capacity = interval API-equivalent microUSD × 10,000 / consumed basis points.
 Intervals containing image usage are excluded from this text calibration even
@@ -3859,6 +3979,7 @@ Interrupted writes remain distinguishable from saved settings and can be retried
 For a Relay-owned Claude profile, proxy writes retain its recovery fingerprints;
 catalog refreshes preserve the proxy fields. Profile restore retains a profile
 that still contains connection settings rather than deleting those settings.
+Profile and proxy operations refuse symbolic links and Windows junctions.
 No account proxy binding, pool route, global network setting or other client is
 changed.
 
@@ -4087,18 +4208,17 @@ route recovery is disabled. Scope revocations and explicit model disabling still
 apply. Unrecognized stateless history cannot establish old route ownership.
 Image endpoints and HTTP/WebSocket settings remain
 separate. App catalogs project only matching text routes and capabilities.
-OpenCode can select the matching SDK; Codex and Claude keep their native client APIs.
+OpenCode can select the matching provider package; Codex and Claude keep their native client APIs.
 Older shared-key profiles keep Auto until explicit reconnection. Refresh preserves
 their existing credential and never adopts a newer external login. Settings saves
 are revision-checked and do not restart applications or replace the running gateway.
 
-OpenCode profiles explicitly disable standard SDK reasoning variants that the
-model route does not advertise; omission would let OpenCode restore its built-in
-defaults. Models without evidenced effort levels retain the provider's default
-mode. Refresh can re-enable a newly supported effort, removes stale generated
-variants, and preserves genuinely custom user variants.
-An explicit generated `reasoning: false` also disables every standard SDK effort;
-absence of a generated variant map must not restore built-in reasoning defaults.
+Relay writes the [OpenCode 2.x provider format](https://opencode.ai/docs/providers/#custom)
+with native packages for Responses, Chat Completions, Messages, and Gemini.
+It sets [`capabilities.reasoning`](https://opencode.ai/docs/models/#variants)
+from the selected route's available levels. Without an evidenced control the
+client offers no automatic variant; the provider default still works. Refresh
+updates the generated controls and keeps manually defined variants.
 
 Direct OpenCode profiles constrain reference token limits by the exact selected
 source/model/native endpoint's current numeric evidence. Other models and protocols
@@ -4110,16 +4230,16 @@ stale generated variants without selecting another effort for the user.
 Pooled profiles use the eligible alternatives for the selected client API, not
 model-wide flags alone. Direct and pooled profiles remove explicitly unsupported
 image input while retaining separately declared PDF/audio/video modalities.
-Attachment support is disabled only when no non-text input remains; this does
-not add support for undeclared media or qualify the client's actual upload flow.
+Allowed input types do not qualify the client's actual upload flow.
 Saved custom windows remain preferences within current generated ceilings; refresh
 cannot restore an older larger window over a known bound. Smaller saved windows
 remain intact, including when source bounds later relax. Fresh profiles use current
 evidence. Generated input/output limits fit their configured context window.
-Unknown ceilings do not invent new restrictions. Direct launch and pooled exports
-share the supported SDK protocol set: native Gemini Interactions alone is not an
-OpenCode route, and an empty compatible catalog cannot be reported as a connected
-direct model set. Catalog refresh may still remove obsolete managed entries.
+Unknown ceilings do not invent new restrictions. OpenCode can use an
+Interactions upstream through a streaming adapter in the pool; direct launch
+requires a streaming route in a format the SDK supports natively. An empty
+compatible catalog cannot be reported as connected. Catalog refresh may still
+remove obsolete managed entries.
 
 Managed Codex Responses requests using Relay's reserved model aliases treat
 `reasoning.effort: none` as a picker placeholder only when reference metadata
@@ -4134,7 +4254,10 @@ effort, and cannot be removed by the model variant configuration. Clients that
 cache the profile at startup must reload before its new effort list takes effect.
 
 Connect validates routes, key, catalog, ownership, and launch target before process
-changes. Only the requested launch preference starts the client after attachment.
+changes. ChatGPT validates its catalog through the running gateway. Claude Desktop
+and OpenCode retain only configured streaming routes for the profile's authenticated
+key in that gateway; quota and cooldown do not change this catalog. Only the
+requested launch preference starts the client after attachment.
 Overview opens the selected installed application with its existing configuration,
 preserving running clients. It works with the local API stopped, an empty pool,
 or a stale runtime/profile. Profile attachment, catalog refresh, credential changes
@@ -4177,17 +4300,19 @@ native credentials, files and protected binding secrets for conditional error ro
 History repair uses the saved effective provider, including custom API providers, and
 preserves rollout content and newer chats. History rollback follows a failed connection
 restore. This in-process rollback is not a durable power-loss transaction.
-OpenCode and Claude retain their separate recovery scopes. OpenCode restores its
-saved connection without requiring a current Relay provider entry. Current
-foreign providers, model selections and unrelated preferences remain current,
-including removed preferences; a missing config restores the complete snapshot
-and its original model selection. Semantically unchanged config keeps its bytes.
+OpenCode and Claude retain their separate recovery scopes. Reconnecting OpenCode
+replaces only Relay's reserved entries in the old `provider` map. OpenCode restores
+its saved connection without requiring a current Relay provider entry or reviving
+legacy Relay entries. Newer settings for other providers take precedence.
+Current non-Relay model selections and unrelated preferences are preserved.
+If the config is missing, recovery restores the snapshot without legacy Relay
+entries. Semantically unchanged config keeps its bytes.
 A successfully consumed snapshot reports completion even when Relay's entries
 were already removed. Malformed config or recovery data retains the snapshot;
 the command clears only OpenCode's catalog warning after successful recovery.
 Recovery parses captured config bytes before preparing a replacement. Comments
 remain token separators; unterminated comments and empty comma entries are
-rejected. A non-object `provider` value stays untouched rather than being erased
+rejected. A non-object `providers` or `provider` value stays untouched rather than being erased
 by the connection merge. Conflicting snapshots or a malformed missing-file
 marker require recovery. Config, snapshot and name bytes are rechecked before
 applying the prepared restore and before consuming its record. Observed changes

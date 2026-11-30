@@ -10,9 +10,10 @@ owner passkey sign-in, a service-mode overview and server-side logout. A separat
 private storage role owns encrypted, revision-fenced connection and proxy secrets.
 A private [text worker](../../hosted/server/README.md#first-funded-text-request)
 uses the [shared core](../../crates/relay-core/src/gateway/hosted.rs) and a PostgreSQL
-wallet for bounded JSON or separately verified native text SSE. The disposable
-funded JSON journey links the approved customer's key, Usage receipt and Balance
-entry. Public paid inference is closed; the full dashboards remain
+wallet for bounded JSON or separately verified native text SSE. A test in a
+disposable installation follows one funded JSON request from an approved
+customer's key to its Usage receipt and Balance entry. Public paid inference
+is closed; the full dashboards remain
 [development previews](../../hosted/web/README.md).
 
 ## Step-by-step scenario map
@@ -22,12 +23,12 @@ These scenarios follow one installation from setup to closure. The
 
 | Scenario | Action and result | Owning packages |
 | --- | --- | --- |
-| SC-01 | **Install and establish ownership.** [Local setup](#owner-setup-and-readiness) initializes PostgreSQL and the vault and enrolls the first owner with a passkey. The owner configures customer sign-in, payment verification and recovery. The installation starts in `setup`; registration, funding and inference are closed to the public. | H02, H03, H05, H07, H08, H15–H17 |
-| SC-09 | **Turn a connection into an offer.** In [Connections](#from-connection-import-to-first-offer), the owner adds a supported account or API source directly, or confirms a Desktop transfer with its effective proxy. A new connection stays outside the pool until admitted in **Participants**. **Model rules** sets the enabled models, audience, display order and retail prices; **Models** shows what was published. The owner tests the offer with allowlisted identities in `qualification` and opens `live` only after the [launch checks](#delivery-and-acceptance) pass. | H03–H05, H07, H09, H12, H15; H16/H17 for public opening |
+| SC-01 | **Install and establish ownership.** [Local setup](#owner-setup-and-readiness) initializes PostgreSQL and the vault and enrolls the first owner with a passkey. The owner may then add [Google, Telegram and 2FA](#administrator-sign-in-and-recovery) for admin sign-in. Customer sign-in, payment verification and recovery are configured separately. The installation starts in `setup`; registration, funding and inference are closed to the public. | H02, H03, H05, H07, H08, H15–H17 |
+| SC-09 | **Turn a connection into an offer.** In [Connections](#from-connection-import-to-first-offer), the owner adds a supported account or API source directly, or confirms a Desktop transfer with its effective proxy. A new connection stays outside the pool until admitted in **Participants**. **Pool → Models** manages catalog order, tariffs, publication and source policy. The owner tests the offer with allowlisted identities in `qualification` and opens `live` only after the [launch checks](#delivery-and-acceptance) pass. | H03–H05, H07, H09, H12, H15; H16/H17 for public opening |
 | SC-02 | **Go from the landing page to a working client.** A visitor can inspect public prices without signing in. [Verified sign-in](#first-customer-request-walkthrough) creates or reopens one personal workspace and wallet. The customer chooses a granted model, tops up in **Balance** and issues a key in **Keys**; funding and issuance can happen in either order. Only a verified payment credits a top-up. The external client takes the inference base URL, Relay key and model ID; the cabinet does not send the generation. | H04, H06–H10, H12–H14 |
 | SC-03 | **Execute and account for a request.** [Admission](#request-lifecycle) authenticates the key, checks the route and reserves a bounded amount at the saved tariff. The shared core leases physical capacity and needs a server acknowledgement before each provider send. Accounting [settles or releases the hold once](#money-scenarios-and-worked-checks); a lost response does not authorize another generation. **Usage** groups the net charge and observed tokens by request start, while **Balance** shows when the journal entry posted. | H01, H04, H07–H10, H12, H14 |
 | SC-04 | **Explain a result or investigate a failure.** From **Overview**, a customer opens the matching **Usage** interval, inspects a request or exports the same filtered totals. The owner can use its [safe reference and attempt timeline](#errors-and-production-diagnostics) to distinguish a provider failure, missing evidence and pending settlement. Neither view can read prompts or replay the request. **Status** shows model observations, not a diagnosis of one charge. | H12, H14, H15, H16 |
-| SC-06 | **Change the offer.** The owner [publishes a new revision](#price-and-model-change-walkthrough) in Pool rules. Ordinary increases and planned removals follow the notice period; new admissions use the effective revision. Existing holds keep their saved tariff and historical requests are not repriced. | H04, H07, H09, H12, H14, H15 |
+| SC-06 | **Change the offer.** The owner [publishes a new revision](#price-and-model-change-walkthrough) in **Models**. Ordinary increases and planned removals follow the notice period; new admissions use the effective revision. Existing holds keep their saved tariff and historical requests are not repriced. | H04, H07, H09, H12, H14, H15 |
 | SC-05 | **Notify customers.** An owner may also draft a [service notice](#customer-notifications-and-delivery) in **Notifications**. Saving a draft sends nothing. Confirmed publication creates one in-app notice per eligible recipient; reading it changes only that customer's read state, not the tariff, balance or access. | H03, H06, H08, H12, H14–H16 |
 | SC-07 | **Maintain and recover.** In [maintenance](#maintenance-and-recovery-walkthrough), the server refuses new dispatches and funding intents but drains or reconciles accepted work and still handles payment callbacks. After an isolated restore, reconcile money and reapply revocations before reopening. Closing Desktop is not a server shutdown. | H03, H05, H08, H10, H15, H16 |
 | SC-08 | **Migrate or close the installation.** [Migration](#service-closure-and-migration-walkthrough) leaves only one host authorized to dispatch, renew credentials or act on money. Permanent closure stops sales, accounts for remaining funds and preserves scoped receipts, exports and support under the reviewed retention policy. Changing mode does not erase obligations. | H03, H04, H05, H08, H12, H15–H17 |
@@ -146,9 +147,9 @@ bundles, and a marketplace are not part of this first offer.
 - Provider/product permission, region, credential type, and supported billable
   usage must be reviewed before offering a shared paid route. Working personal
   subscriptions or BYOK keys are not permission to pool/resell them.
-- Relay owns its database, credentials and inventory. Neither Desktop's local
-  store nor the production Zenith Gateway/Control API is the Hosted backend or a
-  source of test customers, provider credentials or money.
+- Hosted owns its database, credentials and inventory independently of
+  Desktop's local store and any other service. Local qualification uses
+  synthetic customers and separate test credentials and funds.
 - No identity spoofing or sharing concealment.
 
 ## Service shape
@@ -214,7 +215,7 @@ Preserve Desktop Computer-mode application integrations and LAN access.
 | --- | --- |
 | Overview | Rolling platform statistics including posted customer charges; drill into Usage or a specific blocker. |
 | Connections | Accounts, API sources, proxies, authentication, observations and trash/recovery. Edit an API's purchase rates and selling prices together. Saving a source keeps it in inventory. |
-| Pool | Participants owns admission, member settings, active work and rotation. Model rules owns pool enablement, display order and offer publication; it uses the same price editor as Connections. |
+| Pool | Participants owns admission, member settings, active work and rotation. Models holds display order, tariff editing, offer publication and source policy. |
 | Models | Inspect the effective storefront catalog and prices; return to the corresponding rule to make changes. |
 | Usage | Investigate a logical request, attempts, timings and settlement. Physical expense is separate from the customer's charge. |
 | Notifications | Draft, review and publish an in-app service notice; inspect delivery. |
@@ -235,17 +236,19 @@ trash or restore without changing secret slots. A published offer retains its
 anchor and tariff and can route through other already admitted compatible
 supply. A hold pins binding IDs; fresh evidence and a separate admission can
 qualify a restored source only for new holds.
-Permanent removal requires drained trash and a fresh owner passkey. It
+Permanent removal requires drained trash and [owner confirmation](#owner-confirmation-by-action). It
 revokes both secret slots in the same transaction as the receipt, keeping
 historical references and existing settlement. Vault cleanup is separate;
 an older backup must remain fenced until removals are reapplied.
 
 Per-member model policy belongs to the saved source and exact model ID, not
-an inventory or tariff revision. A confirmed batch pins the qualification
-scope, source lifecycle and model-policy revision. Blocks survive rechecks
-and readmission; they filter fresh supply at reservation and again under the
-physical-source lock at dispatch. They do not alter price inputs or the receipt
-for a committed permit. Allowing the model again is not evidence of readiness.
+an inventory or tariff revision. Owners can edit current provider-listed models
+before admission as well as checked supply. A confirmed batch pins the
+qualification scope, source lifecycle and model-policy revision and revalidates
+its model IDs. Blocks survive catalog refresh, rechecks and readmission.
+They filter text supply at reservation and image offers at planning, with
+both checked again under the physical-source lock at dispatch. Price inputs
+and permits already committed stay unchanged.
 
 Active counts come from current runtime ownership, not requests started in the
 last minute. Display logical requests separately from physical attempts/queued
@@ -310,14 +313,17 @@ OS credential store and sends it only to the reviewed origin. The server
 checks installation, owner authority, expiry and the specific grant on each
 read. **Forget** is local; **Revoke** ends the grant on the server.
 
-Overview shows rolling request, execution-issue and measured token totals plus
-current queued/dispatched work and in-flight attempts. Usage exposes a bounded
+Overview shares the local summary and chart layout but reads only server data.
+The 24-hour, 7-day and 30-day periods end at the server's snapshot time, not
+midnight. Requests and measured input/output are grouped by request start;
+queued/dispatched work and in-flight attempts describe current activity, not a
+period total. Usage exposes a bounded
 history with safe request details, not the owner's diagnostic or financial DTO.
 Neither read contacts providers or extends the grant. The
 [pairing procedure](../../hosted/server/README.md#pair-a-desktop) also covers
 the separate owner-approved copy of a static API source. With the optional
 grant, Desktop [prepares one pool review](../../hosted/server/README.md#change-pool-membership-from-desktop)
-at a time. The web owner passkey confirms the reviewed device and source
+at a time. The web owner confirms the reviewed device and source
 snapshot. Inclusion admits only current exact-model checks; exclusion uses
 the existing park transition. Neither operation accesses provider secrets or
 changes prices or publication.
@@ -336,8 +342,9 @@ text chunks do not supply samples. A rolling window groups samples by
 terminal observation time, shows the sample count and leaves speed unavailable
 when none qualify. The last 30 days of samples contain only timings and counts,
 not text or customer identifiers in the Desktop response. Reading the snapshot
-does not claim capacity or send inference. `/device/overview/metrics` uses the
-same `overview.read` grant as the unchanged legacy `/device/overview`.
+does not claim capacity or send inference. `/device/overview/series` uses the
+same `overview.read` grant as `/device/overview/metrics` and `/device/overview`.
+Desktop shows only totals if the server lacks the series endpoint.
 
 ## Reference-derived implementation decisions
 
@@ -367,7 +374,7 @@ revision and its applicable notices before using any additional source.
    and billing history. Preserve one time/model/key filter context between charts,
    tables and bounded exports. Current wallet/active counts remain independent of
    historical filters; missing coverage, pending charge and empty data are distinct.
-   Use `/app/billing` for money and the account context for security. Implement this with
+   Use the Balance and Security sections of `/app/profile`. Implement this with
    the [original Relay design](#original-relay-design), not source page components.
 2. **Operational drill-down — Sub2API; H07/H12/H15.** Connect current model/account
    availability and concurrency to scoped error trends, request/attempt detail and
@@ -463,9 +470,8 @@ tokens, responsive layouts, screen passports and interaction acceptance. This
 architecture owns routes, permissions and data semantics.
 
 Design the Hosted website and operator web surfaces as Relay's own product.
-Adapt reusable first-party guides and Studio interactions to Relay's typography,
-spacing, navigation and interface copy. Preserve existing
-local-pool capabilities and meanings.
+Use Relay's typography, spacing, navigation and interface copy in the guides
+and Studio. Preserve existing local-pool capabilities and meanings.
 Do not redesign the existing Desktop application as part of this web work.
 
 Third-party reference projects inform functional requirements, failure scenarios and technical
@@ -521,11 +527,14 @@ specification below remains the acceptance baseline for the default distribution
 
 ### Neutral branding and configuration
 
-The community distribution uses neutral Relay presentation. Installation-specific
-branding and integration settings belong in documented, validated configuration:
+The stock site defaults to **Relay Hosted** and reads the operator's
+[name and logo](../../hosted/server/README.md#name-and-logo) from installation
+configuration. It uses the same identity in the browser tab,
+public pages and both cabinets. Other installation-specific presentation and
+integration settings belong in documented, validated configuration:
 
-- Product/display name, title, logo/favicon, theme tokens, default locale and
-  landing-page copy/assets; provide useful neutral defaults rather than an empty UI.
+- Theme tokens, default locale and landing-page copy/assets need useful neutral
+  defaults rather than an empty UI.
 - Public hostname/base paths and support, help, status, privacy and terms links;
   required commercial/legal details are completed by the operator before launch.
 - Presentation of available login/payment methods from backend capabilities;
@@ -550,26 +559,23 @@ reusing code; configurable branding does not remove those obligations.
 Hosted Relay is a public, self-hostable system. Operators can run an upstream
 release or fork the repository, change the web client or server, and build and
 run their own service under the [project license](../../LICENSE). A downstream
-change does not need an upstream merge to ship. The Zenith-branded service is
-one such installation, not a dependency of others.
+change does not need an upstream merge to ship.
 
 Each operator owns their domain, customer accounts, provider connections, payment
-integration and data. The public checkout must build without another site's source
-or private settings. A fresh installation starts with its own owner and stores;
-it does not sign in, process payments or route inference through Zenith.
+integration and data. A fresh installation starts with its own owner and stores,
+and uses only explicitly configured integrations. The public release builds
+and runs without any operator's private services, source or data.
 
 | Surface | What ships in public Relay | What belongs to the operator |
 | --- | --- | --- |
-| API connection guide (`/docs`) | Adapt the integration steps and examples from `zenith-site/apps/docs`: choose an offered protocol/model, create a Relay key in **Keys**, configure the external client, find the request in **Usage**. Examples use placeholders and this installation's inference URL. | Domain and support destination. A guide must not advertise the old site's models, protocols or prices as this installation's offer. |
-| Policies and support (`/legal`) | Reuse the document layout and navigation for privacy, terms, payments/refunds and support. These pages are readable before sign-in and checkout. | Publish reviewed text or links for the actual seller. The public template is not a policy; missing required disclosures block paid opening. |
-| Image Studio (`/studio`, when offered) | Adapt the image workflow from `zenith-site/apps/studio` as a customer client. Offer Generate only for an authorized, priced image operation; expose editing, uploads or masks only when supported. | Enable the qualified offer. Studio uses the same workspace, wallet, limits and Usage as external clients; it has no separate balance or merchant. |
+| API connection guide (`/docs`) | Explain how to choose an offered protocol/model, create a Relay key in **Keys**, configure the external client and find the request in **Usage**. Examples use placeholders and this installation's inference URL. | Domain and support destination. Advertise only this installation's models, protocols and prices. |
+| Policies and support (`/legal`) | Provide a document layout and navigation for privacy, terms, payments/refunds and support, readable before sign-in and checkout. | Publish reviewed text or links for the actual seller. The public template is not a policy; missing required disclosures block paid opening. |
+| Image Studio (`/studio`, when offered) | Provide an optional image client. Offer Generate only for an authorized, priced image operation; expose editing, uploads or masks only when supported. | Enable the qualified offer. Studio uses the same workspace, wallet, limits and Usage as external clients; it has no separate balance or merchant. |
 | Brand and payments | Neutral assets, [payment method builder](#payment-method-builder), server adapter contract and checkout. | Own branding, legal copy and merchant accounts. Credentials are write-only or supplied by deployment secret reference; never include them in source, API responses or public configuration. |
 
-Port reviewed, redistributable material, not the existing site's production
-login/payment services, `/web/` bridge, API hosts or customer data. No route
-falls back to Zenith production. Serving the new site does not migrate existing
-users, balances or receipts. Keep the current site and inbound links working
-until the operator verifies equivalent destinations and approves a separate cutover.
+Ship reusable, redistributable defaults. Keep private operator code, migration
+tools and cutover plans in a separate private codebase, not a branch of the
+public repository. Keep credentials, customer records and backups out of Git.
 
 ### Entering Studio with a Relay key
 
@@ -592,13 +598,12 @@ the same entry sequence:
    revoked, expired or foreign key cannot dispatch; never substitute another key.
    Public inference endpoints still require their normal inference credential.
 
-Studio is optional per installation; its inclusion at the Zenith-operated launch
-remains open. Before enabling it, qualify the Studio handler
-under HD-08, the image tariff and reservation bound under HD-06, and the receipt
-in Usage against the selected key. After a lost response, check execution and
-charges by request reference; do not promise to recover the image or generate it
-again automatically. Keep prompts, uploads and results out of browser persistence
-and diagnostics.
+Studio is optional per installation. Before enabling it, qualify the Studio
+handler under HD-08, the image tariff and reservation bound under HD-06, and
+the receipt in Usage against the selected key. After a lost response, check
+execution and charges by request reference; do not promise to recover the
+image or generate it again automatically. Keep prompts, uploads and results
+out of browser persistence and diagnostics.
 
 ### API compatibility and fast deployment
 
@@ -691,44 +696,47 @@ no upstream inventory and does not promise access beyond the customer's grants.
 After sign-in, return to the validated customer destination, or open Overview
 in the personal workspace if there was none.
 
-Public `/` explains the service and has a second screen at `/#faq` / `/#features`,
-whose answers are visible without expanding individual items; `/login` owns customer sign-in.
-The quiet Models and pricing link targets the **public browser page `/models`**
-in the paid product (the [current landing](../../hosted/web/src/features/landing/LandingPage.tsx)
-links to the preview `/app/models`). The planned public page reuses the read-only
-catalog layout, without the cabinet shell. It uses `GET /public/models`
-under the Hosted API prefix, never the authenticated customer model projection or
-frontend constants. Publish only deliberately public qualified model descriptors,
-supported operations/protocols and complete retail tariff/band revisions, including
-effective times. This public projection is bounded and read-only, exposes no
-customer grants, provider inventory, physical capacity or credentials, and is not
-a promise that a signed-in customer can use every listed model. Customer access
-and actual readiness remain separately checked. Missing/stale publication data
-is visibly unavailable, not a free or fabricated price. H07 owns its field contract.
+Public `/` is one document with an introduction, `/#pricing` and `/#connection`,
+followed by a footer linking `/docs` and `/legal`; `/login` owns customer sign-in.
+Pricing uses `GET /public/models` under the Hosted API prefix, not the
+authenticated catalog or browser fixtures. The [opt-in public read](../../hosted/server/README.md#public-model-prices)
+returns up to four active owner-published text models, exact retail input/output
+rates, publication revision and effective time. Recent successful usage ranks
+models when there is a sufficient aggregate signal; otherwise sort by descending
+input-plus-output rate. An official comparison needs matching operator-supplied
+reference rates, a source and an expiry; the server calculates savings per
+component. The projection exposes no usage totals, customer grants, provider
+inventory, capacity or credentials. Customer access and runtime readiness remain
+independent. Empty publication and read failure are distinct states.
 
 Planned browser routes:
 
 | Section | Target route | Content and primary actions |
 | --- | --- | --- |
-| Overview | `/app/overview` | Usage and posted spend for a rolling period; current activity and important notices. Balance and key shortcuts belong in the sidebar. |
+| Overview | `/app/overview` | Usage and posted spend for a rolling period; current activity and important notices. |
 | Usage | `/app/usage` | Filtered logical request history and aggregates, safe request detail, settlement state and bounded CSV export. |
 | Models and prices | `/app/models` | Read-only authorized catalog, supported protocols/capabilities and current published tariffs. |
 | Model status | `/app/status` | Authorized model rows and [observed history](#model-status-history); catalog presence is not a health observation. |
 | API keys | `/app/keys` | Create, label, restrict, rotate and revoke own keys; show masked metadata and last use, never a stored full secret. |
-| Balance and payments | `/app/billing` | Available/reserved funds, top-up, payment status/receipts, wallet journal and refund/support entrypoint. |
-| Account and security (account context, not a sidebar item) | `/app/overview?panel=account` | Verified sign-in methods, sessions, revocation and recovery once H06 is connected; language and theme stay in the shell. |
+| Profile | `/app/profile` | Balance: funds, holds, top-ups, wallet journal and refunds. Referrals: invite and attribution, pending and available rewards, API credit transfer and payout requests. Account & security: name, email linking, password recovery, authenticator and sign-out. Browser sessions and account-closure support follow. |
 
 Keep the six primary destinations and their order in the [web route registry](../../hosted/web/src/features/app/routes.ts).
+Existing `/app/billing?id=…` links still open the same wallet entry.
+`/app/overview?panel=account`, `/app/profile?tab=security` and
+`/app/profile#account` still jump to Account & security (`/app/profile#security`).
 The public guide, policies and optional Studio are [site destinations](#public-source-and-operator-installations),
 not more cabinet tabs.
-Keys and Billing already have preview screens, not working server mutations.
+The preview uses local key, balance and referral fixtures. The
+[customer profile contract](../../hosted/server/README.md#customer-profile)
+defines tier and refund accounting, payout prerequisites and manual owner settlement
+at `/admin/referrals`.
 Connection instructions belong at key issuance and support in context; `/app/help`
 is not a destination. Account recovery must remain reachable without restoring a Help or Settings sidebar entry.
 Browser route names do not rename the Hosted API's `/wallet` and `/account` resources.
 
-Use one desktop navigation and a compact mobile equivalent. Balance and Keys
-sit above the rail's footer divider; sign-out is below it. The header holds the
-page context, bell, language and theme, not another wallet or key action.
+Use one desktop navigation and a compact mobile equivalent. Profile sits at the
+bottom of navigation; sign-out stays in the profile panel. The header holds
+page context, Balance, bell, language and theme.
 Start with the personal workspace;
 do not advertise team management or organization switching before its permissions
 exist. Operator navigation stays separate and cannot be exposed by a customer-side
@@ -746,21 +754,22 @@ use this table instead of introducing competing route names.
 
 | Destination | Target browser route | Responsibility |
 | --- | --- | --- |
-| Owner sign-in | `/admin/login` | Existing-owner passkey ceremony and safe recovery guidance; no customer-provider buttons |
+| Owner sign-in | `/admin/login` | Passkey or an enabled Google/Telegram owner link, with a second step if the owner enabled 2FA; no public admin registration |
 | Overview | `/admin/overview` | Rolling statistics, posted customer charges and a link for an actionable setup, service or money issue |
 | Connections | `/admin/connections` | Accounts, API providers, proxies and trash; save inventory or start an explicit admission |
-| Pool | `/admin/pools` | Participants: membership, current work and rotation. Model rules: grouped state and order controls, the shared price editor and offer publication |
-| Models and tariffs | `/admin/models` | Read-only effective catalog, not another tariff editor; an owner edit link opens the relevant Pool rule |
+| Pool | `/admin/pools`, `/admin/pools?tab=models` | Participants: membership, current work and rotation. Models: catalog order, tariffs, templates, publication and source policy. Legacy `/admin/models` opens the Models tab. |
 | Usage / errors | `/admin/usage`, `/admin/usage/requests/{request_id}` | Logical request list, Errors tab, nested attempts and safe observed timeline |
 | Notifications | `/admin/notifications` | Owner drafts and confirms in-app service notices; publication is separate from saving or delivery |
+| Profile | `/admin/profile` | Owner passkeys, linked sign-in methods, authenticator and sign-out from the current browser |
 | Access (context) | `/admin/access` | Connections → Paired devices; authorized support case → restrict/revoke its affected key. No global key-issuance console |
 | Customer case (context) | `/admin/customers/{workspace_id}` | From request detail, an exact workspace filter in Usage, or a refund case. Inspect, suspend, reinstate or close that workspace; no directory or impersonation |
 | Payment case (context) | `/admin/payments` | Overview → refunds or payments needing attention, or exact payment reference from support. Reconcile, review a refund or record an audited adjustment |
 | Operations / setup (context) | `/admin/operations`, `/admin/operations/setup` | Overview → service mode/readiness, incident or recovery task; reachable even when there are no requests |
-| Settings (context) | `/admin/settings` | Setup step → corresponding configuration; signed-in owner context → security/recovery. No general preferences dashboard |
+| Settings (context) | `/admin/settings` | Setup step → corresponding configuration. No general preferences dashboard |
 | Audit (context) | `/admin/audit` | From the changed object, operation or incident; inspect attributable history, never edit it |
 
 Primary navigation stays Overview, Connections, Pool, Models, Usage, Notifications.
+Profile sits at the bottom of the sidebar.
 Other rows are protected task destinations for the paid service (e.g. setup,
 refund review or access recovery), not extra sidebar pages to scaffold now.
 Tabs/sheets use validated browser state and opaque authorized IDs; they do not
@@ -804,7 +813,7 @@ must still reconcile. Viewing or refreshing a chart never issues model requests.
 | Tokens | Server-normalized components with their completeness/overlap semantics. Never add cached input twice or reasoning again when already included in output; unknown is not zero. |
 | Usage cost | Net posted customer debits attributable to the selected logical requests, including request-linked compensating entries; exclude holds, top-ups, unrelated wallet adjustments and provider expense. |
 | Available / reserved | Authoritative current wallet snapshot. Reserved funds are temporarily unavailable, not an additional posted charge; pending top-ups are not available money. |
-| Latency | Server-computed observed timing with a named population and sample count. TTFT is separate from total duration; do not average per-bucket percentiles or invent unretained timing data. |
+| Latency | Report completion duration and first-token timing as distinct measurements, each with its sample count. Derive percentiles from the applicable recorded samples. |
 | Active / queued | Current tenant-scoped ownership snapshot with an observation time, not requests created during the last chart bucket. |
 
 Usage reports attribute requests, tokens and request-linked charges to logical
@@ -887,7 +896,7 @@ site; no privileged default-frontend shortcut is allowed.
 
 | Step | Customer action and server effect | Visible result and recovery |
 | --- | --- | --- |
-| 1. Visit `/` | Read the four FAQ answers or inspect anonymous prices at `/models`. Start/Open cabinet targets `/app/overview`; only a missing customer session requires `/login`. | Seeing a public price creates no account, grants no access and spends nothing. Empty publication, closed registration and service interruption have distinct explanations. |
+| 1. Visit `/` | Scroll to public prices and the API connection steps. The footer links to the guide and policies/support. Start/Open cabinet targets `/app/overview`; a missing session requires `/login`. | Seeing a public price creates no account, grants no access and spends nothing. Empty publication, closed registration and service interruption are distinct. |
 | 2. Sign in and choose | Use a configured login method. A verified callback creates or restores the personal workspace and wallet. In **Models**, compare the granted offers and copy the exact model ID/protocol. | Cancel returns safely; repeat callback returns the same account. With no usable offer, explain the restriction or point to Status/support; do not suggest topping up to unlock a missing grant. |
 | 3. Fund in **Balance** | Select amount/method, review the server quote, confirm once and complete the provider's checkout. Return to the same payment detail. | Pending is not spendable. A confirmed journal credit changes available funds once and supplies the receipt. A lost return can be recovered from payment history. |
 | 4. Create in **Keys** | Name the inference key; optionally narrow supported limits/expiry. Issue and explicitly copy/store the secret from the one-time result. | Only the masked record survives dismissal. Creation and funding can occur in either order; neither sends inference. Lost issuance is recovered by operation, not a second automatic key. |
@@ -933,10 +942,10 @@ URL, automatic marketing subscription or automatic support-data upload.
 | Reconciliation needs attention | Request owner, when the domain marks a delay/issue requiring action | Safe request reference and honest pending/settled state; no fabricated "free request" or resend button |
 | Account security change | Affected user, after identity link/unlink, recovery or session/key revocation | Safe action/time and link to own account controls; never the new credential, identity token or complete key |
 | Scheduled price/model/service change | Affected authorized workspaces, after approved publication | Exact effective time, affected public models and next step; unique announcement/revision, no private account inventory |
-| Owner service notice | Customers eligible when the owner confirms publication; recheck access before delivery | Bounded plain-text title/body in an approved template, once per recipient and published revision. In-app only; no external recipient, HTML or custom link. |
+| Owner service notice | Customers eligible when the owner confirms publication; recheck access before delivery | Bounded text in an approved template, once per recipient and published revision. The web UI renders inline bold and at most one link to an approved customer page. In-app only; no external recipient, HTML or arbitrary URL. |
 
 In `/admin/notifications`, saving a draft has no recipients or outbox effect.
-Publication uses owner proof, expected revision, operation ID and a server-side
+Publication uses the owner session, expected revision, operation ID and a server-side
 audience cutoff. Later registrations do not inherit that broadcast. Discard
 unpublished drafts freely; never rewrite a published message in place.
 The [qualification implementation](../../hosted/server/README.md#in-app-service-notices)
@@ -1050,10 +1059,11 @@ Additional methods are explicit adapters, not arbitrary scripts or a promise tha
 every identity service is compatible. Provider settings/secrets belong to the
 owner and vault, not to unauthenticated customer input.
 
-Keep the owner/admin [passkey-only sign-in](#passkey-only-administrator-access)
-separate. Enabling Google or Telegram for customers never grants an administrator
-session. Telegram sign-in is distinct from a Telegram bot; a bot uses the same
-account API and cannot maintain a second wallet or authenticate a raw user ID.
+Keep [administrator sign-in](#administrator-sign-in-and-recovery) separate.
+Enabling Google or Telegram for customers never enables the method for owners or
+grants an administrator session. Telegram sign-in is distinct from a Telegram
+bot; a bot uses the same account API and cannot maintain a second wallet or
+authenticate a raw user ID.
 
 Use each provider's verified server-side login contract. OIDC binds a short-lived,
 single-use authorization attempt to the configured issuer/client/redirect and
@@ -1089,19 +1099,24 @@ workspace owner's authorization epoch. A stale cookie or key cannot be reused
 after reinstatement. New sign-in, customer writes, request reservation and
 dispatch recheck the epoch under the customer lock. A reserved request that
 cannot dispatch releases its hold; a committed dispatch permit retains its
-settlement rules. The access receipt records the actor, confirming passkey,
-workspace, operation, expected epoch, reason and time. It neither modifies the
+settlement rules. The access receipt records the actor, workspace, operation,
+expected epoch, reason and time. It neither modifies the
 wallet nor initiates a refund.
 
-**First restricted sign-in.** The installation pins one public OIDC client, its
-issuer, and its authorization, token and signing-key endpoints. `/login` starts a
-three-minute code flow with PKCE S256, nonce, state and a browser-bound attempt.
+**First restricted sign-in.** The installation pins the configured OIDC clients,
+issuers and endpoints. Google and Telegram have separate customer callback paths
+and credentials, independent of owner sign-in. `/login` starts a three-minute
+code flow with PKCE S256, state, a browser-bound provider choice and nonce where
+the issuer supports it.
 In setup a verified subject receives only an opaque review ID (ten minutes).
 No name, email, login token, wallet or session is created from that ID. The
 tester gives the ID to the owner over a trusted channel. The owner confirms the
-exact IDs, revision and operation with a one-use passkey assertion and CSRF. This opens
+exact IDs, revision and operation with [owner confirmation](#owner-confirmation-by-action). This opens
 only the named customer-identity qualification scope for up to 24 hours; it is
-not readiness evidence for payments or inference. Pausing invalidates its sessions.
+not readiness evidence for payments or inference. Ordinary maintenance retains
+history access for already enrolled testers until that scope expires, but
+fences new paid work and key issuance. `/login?review=1` returns a review ID
+without a session. A new approval replaces the preceding scope.
 
 A second verified login against the current scope creates the user, workspace,
 empty wallet, external identity binding and session in one transaction, or reuses
@@ -1109,8 +1124,16 @@ the existing binding. Scope and user revocation, the provider configuration,
 installation epoch and deadlines are checked on session reads. Matching emails
 never identify a returning customer. Subject keys are versioned keyed digests
 of the registered authority and case-sensitive subject; do not replace the digest
-key to recover access. The first adapter accepts RS256, a single audience and
-same-origin endpoints. Other provider profiles require separate qualification.
+key to recover access. A custom OIDC issuer uses RS256, a single audience and
+same-origin endpoints. Named adapters use fixed endpoints and the provider's token
+authentication.
+
+An alternative sign-in proof links to the same canonical subject. Relay
+requires a recent session, a fresh proof from the chosen provider, and
+same-origin confirmation by the same session. Linking is allowed only in the
+current qualification; the transaction refuses reassignment, active reviews
+and parallel duplicates. Later sign-ins use the canonical subject's scope,
+workspace and 2FA policy.
 
 Implementation references: [Google OpenID Connect](https://developers.google.com/identity/openid-connect/openid-connect)
 and [Telegram Login/OIDC](https://core.telegram.org/bots/telegram-login).
@@ -1174,14 +1197,13 @@ cannot turn into a bypass for payment/webhook verification or mandatory settleme
 Missing security/authorization state fails closed for affected operations, while
 authenticated history and recovery remain available where their own checks pass.
 
-### Passkey-only administrator access
+### Administrator sign-in and recovery
 
-Human sign-in to the Hosted administration panel is passkey-only
-through WebAuthn/FIDO2. Google/OIDC login, passwords, email/SMS sign-in, Telegram
-authentication, and wallet signatures cannot authenticate administrators.
-This restriction does not exclude first-release customer federation above.
-A passkey stored in Google Password Manager is not Sign in with Google.
-Desktop retains its local authentication.
+Passkey sign-in remains the default. In restricted qualification, an existing
+owner can [require an authenticator app code](../../hosted/server/README.md#require-an-authenticator-code)
+after any first proof. [Linked Google and Telegram accounts](../../hosted/server/README.md#add-google-or-telegram-owner-sign-in)
+are alternative first proofs at `/admin/login`; both use the same second-factor policy.
+These options do not change customer or Desktop authentication.
 
 **First owner.** Provision the installation owner through an explicit server-local
 setup operation, not the first public registration. A short-lived, one-use setup
@@ -1193,7 +1215,7 @@ another owner or reopen completed setup. A passkey proves identity, not authorit
 server-side owner/admin roles authorize every management action; workspace ownership
 does not grant installation-wide administration.
 
-**Registration and sign-in.** Use a maintained server-side WebAuthn library, not
+**Passkeys.** Use a maintained server-side WebAuthn library, not
 custom signature verification. Configure a stable RP ID and an explicit HTTPS
 origin allowlist; never derive trusted origins from untrusted proxy headers.
 Use discoverable credentials for sign-in without an email/password. Server-issued
@@ -1204,25 +1226,55 @@ credential/user binding, signature, and user-presence/user-verification flags.
 Require user verification for administrator credentials and assertions; unsupported
 authenticators fail clearly rather than falling back to weaker authentication.
 
+**Google and Telegram.** Use their verified server-side OIDC flows with separate
+owner client registrations, callbacks and attempt state. Bind each short-lived
+attempt to the browser, provider and purpose (sign-in or link). Sign-in resolves
+only an active owner link for the verified issuer and subject, then rechecks the
+owner role and current policy; it cannot register an owner. Linking requires an
+existing owner session, CSRF, [owner confirmation](#owner-confirmation-by-action) and proof of the new
+identity. Neither a customer link nor a matching email or username counts.
+The callback verifies the code and redirects with an HttpOnly one-use finish
+cookie. A same-origin POST consumes it within 45 seconds (and before the
+attempt expires). The callback itself never issues an owner session. The
+server stores keyed registration and subject tags, not upstream tokens; an
+OIDC session is bound to its active link rather than to a passkey.
+
+**Optional 2FA.** Enabling requires a recent passkey sign-in and a code from the
+new authenticator. Replacement requires both codes; disabling requires a code
+from the current authenticator. Setup material is returned only during
+enrollment, with `no-store`. PostgreSQL holds the seed encrypted under a separate
+host key and bound to the origin, owner and factor. Losing that key cannot
+bypass the enrolled factor. No SMS, email or Telegram message fallback.
+
+When enabled, the first proof rotates the Secure, HttpOnly, SameSite=Strict
+attempt cookie for two minutes with no admin session. Check six digits in the
+current or adjacent 30-second steps, at most five checks per attempt and ten
+per active factor in a two-minute window persisted across restarts. The final
+transaction rechecks the installation and owner epochs, login revision, active
+passkey or owner link, active factor and expiry. It advances the accepted time
+step and issues the session together, so two attempts cannot both use the same
+step.
+
 **Storage and sessions.** Store credential IDs, public keys, opaque user handles,
 owner bindings, library-required counter/backup metadata, and revocation state in
 PostgreSQL. Relay never receives or stores a passkey's private key. Follow the
 library's synced-passkey and counter semantics; a zero or unchanged signature
-counter alone is not universal proof of replay. Successful verification creates
-a fresh bounded, server-revocable session with Secure/HttpOnly cookies, an explicit
-SameSite policy, and CSRF protection. Recheck authorization on each action. A
-customer inference key or provider secret cannot create an administrator session.
+counter alone is not universal proof of replay. Issue a new bounded, server-revocable
+session only after every required sign-in step, with Secure/HttpOnly cookies,
+an explicit SameSite policy and CSRF protection. Recheck authorization on each
+action. Changing owner identity links or 2FA invalidates existing
+owner browser sessions and pending sign-in attempts. An inference key or
+provider secret cannot create an administrator session.
 
-**Privileged changes and recovery.** Require fresh passkey user verification for
-adding/removing passkeys, changing administrators, exporting credentials, and
-changing payment/security settings. Offer a second passkey on the first
-signed-in Overview. Verify the new discoverable key before saving it. Revocation
-requires a different active passkey, ends sessions that used the revoked key and
-transactionally preserves at least one usable credential. If all passkeys are lost,
-recovery requires an audited server-local
-operator procedure, revokes existing sessions and lost credentials, and enrolls
-a replacement through a new bounded ceremony. No public reset endpoint, permanent
-master-key login, email/SMS bypass, or automatic trust in a matching email address.
+**Passkey management and recovery.** Adding a backup requires a recent passkey
+sign-in and verification of the new key. Revocation requires a recent sign-in
+with a different active passkey, ends sessions that used the revoked key and
+transactionally preserves at least one usable credential. Loss of all passkeys,
+the enrolled app or its storage key requires audited server-local recovery.
+Verifying a replacement passkey keeps the same owner, revokes previous
+passkeys, sessions and paired devices, invalidates pending attempts, and clears
+the factor and owner identity links. Relink explicitly after recovery. No
+public reset endpoint or permanent master-key login.
 Bound pre-authentication requests and retained challenges; audit credential and
 role changes without storing assertions, setup secrets, or session tokens.
 
@@ -1234,17 +1286,23 @@ Before exposing the panel, acceptance must establish:
   replayed challenges, and foreign/revoked credentials cannot establish a session.
 - Supported synced and device-bound passkeys work, including supported zero-counter
   behavior; key registration/revocation cannot cross users or elevate roles.
+- Both providers open only pre-linked owner accounts. Unlinked subjects, customer
+  callbacks, wrong issuer/audience and replay never create an admin session.
+- With 2FA enabled, no method issues a session before the code succeeds. Wrong,
+  expired or reused codes, including parallel submissions, cannot bypass it.
 - Session fixation, CSRF, revocation, stale privilege checks, and missing fresh
-  verification cannot bypass management boundaries. Recovery and loss of the last
-  credential preserve an accountable owner without enabling an alternate login.
+  verification cannot bypass management boundaries. Provider outages leave passkey
+  sign-in available under the same 2FA policy; recovery cannot revive revoked access.
 - Inference keys stay non-administrative, and diagnostics/backups expose no
   private auth material.
 
 Implementation references: [WebAuthn](https://www.w3.org/TR/webauthn-3/),
 [server-side registration](https://developers.google.com/identity/passkeys/developer-guides/server-registration),
-and [server-side authentication](https://developers.google.com/identity/passkeys/developer-guides/server-authentication).
-Recheck the selected library and applicable specification at implementation time;
-these references do not commit Relay to a JavaScript backend or a Google login.
+[server-side authentication](https://developers.google.com/identity/passkeys/developer-guides/server-authentication),
+[Google OIDC](https://developers.google.com/identity/openid-connect/openid-connect),
+[Telegram OIDC](https://core.telegram.org/bots/telegram-login) and
+[TOTP](https://www.rfc-editor.org/info/rfc6238/). Recheck supported libraries and
+provider contracts before enabling each method.
 
 ## Pools, connections, and model access
 
@@ -1280,8 +1338,9 @@ rules pass. Losing a grant removes the customer's row, including cached history.
 An open tab picks up changes on its next authorized refresh; an old tab cannot
 keep a revoked grant usable for dispatch.
 
-`GET /models/status` returns the Models order, one server UTC anchor and half-open
-rolling bins (48 × 30m or 28 × 6h). Initial qualification uses the same authorized
+`GET /models/status` returns models in catalog order with their publisher, one
+server UTC anchor and half-open rolling bins (48 × 30m or 28 × 6h).
+Initial qualification uses the same authorized
 listing projection for both routes. The publication epoch survives price changes,
 but a withdrawal and republication start a new epoch. Every read reauthorizes the
 session and catalog; the browser clears prior rows when it rechecks.
@@ -1308,7 +1367,8 @@ does not attest a slot. The collector only reads private loopback telemetry
 and cannot send inference. Live probes and alerts need deployment qualification.
 
 Requests are durable logical receipts started during the current publication
-and belonging to the caller. Before that coverage there is no count; within it
+and belonging to the caller. A validated on-time completion counts even without
+a latency measurement. Before receipt coverage there is no count; within it
 zero is meaningful. Cache uses observed cached/nonzero input pairs, taking
 accepted late usage over earlier evidence, and reports sample coverage. Latency
 is the mean observed time from post-reservation dispatch preparation to a
@@ -1340,6 +1400,23 @@ Many keys cannot multiply a workspace allowance, and healthy account rotation
 does not prove fair customer admission. Qualify both under H09 without duplicating
 the core scheduler.
 
+The restricted text worker separately bounds in-flight authentication checks
+to 32 per process and five seconds each. After authentication and before reading
+the body, it admits at most 32 requests per process and 20 per verified
+workspace in that process, including open streams. A full HTTP limit returns
+429 without creating a hold. Text JSON is limited to 4 MiB before and after
+normalization, including after WebSocket decompression. The SSE bridge retains
+at most 4 MiB of serialized history per socket, shared by up to eight lanes.
+PostgreSQL separately limits each workspace to
+20 open holds and two active dispatches across all workers. Unresolved sends
+retain their dispatch slots until reconciliation. Local rechecks rotate by
+workspace without counting busy rechecks as dispatches. Under the physical
+supplier lock, PostgreSQL orders authorized requests waiting for that same
+supplier across workers: by queue entry and last confirmed dispatch between
+workspaces, then by queue entry within each workspace. Waiters expire after
+one second without a refresh. This does not change supplier selection, pricing,
+or the retry fence.
+
 All strategies first preserve authorization, route compatibility, physical limits,
 [paid fallback consent](#paid-api-fallback-for-subscription-offers),
 [API purchase limits](#api-purchase-limits), provider waits, execution certainty
@@ -1349,6 +1426,12 @@ warm conversations. Expiring first prioritizes
 fresh deadlines for independent work; round-robin/request shares and primary/reserve
 retain their explicit user-selected meaning. Reuse the current core definitions
 in [PLANNING.md](../project/PLANNING.md#pool-and-execution), not another Hosted scoring formula.
+
+The restricted text worker pins the mode and member order on the hold.
+Round robin uses the core's reservation cursor per model in the process; holds
+with different policy revisions share that cursor but apply their pinned order.
+It advances on local selection, before the authoritative database claim. A
+restart resets it. This is not a global sequence or a guaranteed dispatch share.
 
 For paid API supply, Automatic chooses the lowest estimated purchase cost among
 stable, interchangeable routes for the requested offer. Hosted supplies approved
@@ -1364,11 +1447,12 @@ it; with none, use the existing bounded wait/unavailable path. A cost change
 cannot move a pinned turn, authorize a retry after an uncertain send, or change
 the customer's tariff. This API preference does not redefine account rotation.
 
-The restricted API pool supports **Automatic** (default) and **Primary & reserve**.
-The latter uses core `Failover` on ready bindings in the confirmed physical-source
-order, bypassing cost rank, not purchase caps, cooldowns, model blocks or permits.
+The restricted API pool supports **Automatic** (default), **Round robin**, and
+**Primary & reserve**. The last mode uses core `Failover` on ready bindings in the
+confirmed physical-source order, bypassing cost rank, not purchase caps,
+cooldowns, model blocks or permits.
 New members follow the saved order, sorted by source ID. An edit binds the current
-qualification scope, policy and member snapshot to one passkey and receipt.
+qualification scope, policy and member snapshot to one operation and receipt.
 Each hold pins the committed policy revision beside its existing supply IDs.
 Subsequent edits never change a held request's rank or a dispatched attempt.
 Parked sources cannot serve; a source readmitted under the same ID can retain
@@ -1385,15 +1469,14 @@ opt-in diagnostics, not continuous trace capture or a new mandatory UI panel.
 
 ### Paid API fallback for subscription offers
 
-**Off by default.** In **Pool → Model rules**, the seller may authorize named
-metered API connections as backup for one subscription-backed offer in that
-pool (model, operation, tier and context band). When enabling the offer, the
-seller confirms its primary supply class. Store it and the approved backup IDs
-in the offer's revisioned policy; an empty set means off. Import, discovery,
-member order, rotation presets and **No Relay limit** do not grant permission.
-A replacement source cannot inherit approval by reusing a label. An API-only offer uses
-its approved APIs directly. Losing the last subscription does not turn a
-subscription offer into an API-only one.
+**Off by default.** In **Admin → Models → Sources and backup**, the seller
+confirms the primary supply class and any named backup API connections.
+An empty backup list means off. Discovery, member order, rotation
+presets and **No Relay limit** do not grant permission. A replacement source
+cannot inherit approval by reusing a label. An API-only offer uses its approved
+APIs directly. A subscription offer without a current qualification for its
+exact offer revision is not listed; it does not become API-only. The owner can
+still remove backup approvals after qualification is lost.
 
 | Subscription state for a new request | Dispatch decision |
 | --- | --- |
@@ -1404,8 +1487,10 @@ subscription offer into an API-only one.
 Apply rotation **within** the permitted supply class. For a paid attempt, check
 the request's admitted source scope against the current owner policy and
 recheck exhaustion, grants, capabilities, region and [purchase limits](#api-purchase-limits)
-at the pre-send permit. Enabling fallback cannot add a paid route to already
-queued work; disabling it fences new permits, not an attempt already committed.
+at the pre-send permit. A backup needs a positive monthly purchase limit with
+enough remaining headroom, and no purchase component may exceed the request's
+held selling rate. Changing the supply policy fences older queued requests, not
+an attempt already committed.
 This switch does not authorize subscription overage, credit purchases or quota resets.
 
 A subscription rejection can lead to a paid send only with proven
@@ -1421,6 +1506,12 @@ Record the consent revision, exhaustion evidence reference and purchase cost
 basis on the paid attempt in owner Usage. Customers see their normal receipt
 or a capacity error, not the supplier's identity or a prompt to top up their
 own wallet because the seller ran out of funds.
+
+Hosted currently dispatches qualified API connections for standard text
+Responses. The backup gate is tested with synthetic subscription observations.
+Shared paid subscription execution requires a Hosted connector that supplies
+exact offer qualification and quota evidence, and [HD-01](#design-decisions-that-must-not-be-guessed)
+approval for the real route.
 
 ### Pool model controls and catalog order
 
@@ -1447,19 +1538,19 @@ Unresolved publisher metadata stays neutral rather than inventing an attribution
 
 The backend owns one revisioned `modelDisplayOrder` of complete company blocks.
 Owners can reorder whole groups and models within their own group; dragging cannot
-change a model's publisher. Preserve disabled models' positions, append newly
-discovered models within their group and reject stale writes without losing other
-settings. Owner, authorized-customer and public projections preserve the applicable
-relative order after visibility/grant filtering. Search, collapse and temporary
-filters do not rewrite it or create a second client-side ordering policy.
+change a model's publisher. Reset clears the saved layout and restores discovery
+order. Preserve disabled models' positions, append newly discovered models within
+their group and reject stale writes. The owner catalog, customer Models and Status,
+and `GET /v1/models` preserve the applicable relative order after access filtering.
+Search and collapse do not rewrite it.
 
 Show the model's readable name, effective state and prices with currency/per-million
 units; retain the exact ID for copying/details. Keep input, cache and output rates
 and applicable variants distinguishable. Blank/unknown is not free, and an enabled
-switch does not imply a runnable paid route. **Pool → Model rules** edits prices
-inline; **Connections → API providers → Edit → Models** opens the same pricing
-controls in source context. **Models** shows the effective offer and links back
-to its rule. H04 owns tariffs; H07 owns grants, order and activation.
+switch does not imply a runnable paid route. In **Pool → Models**, open a model
+to see its effective rates and edit its tariff. **Connections → API providers →
+Edit → Models** opens the pricing controls in source context. H04 owns tariffs;
+H07 owns grants, order and activation.
 
 For the standard shared offer the owner approves a revisioned audience policy
 once, not a list of individual customers to add to a pool. H07 applies it to eligible
@@ -1554,9 +1645,9 @@ to where the credentials already live; never ask for a customer's Relay key.
    silently nor resumes a paused member. Membership is not evidence of a runnable
    route. A blocked member shows the repair target, not a green activity light.
 5. **Offer.** Reconcile core discovery; an unseen model appears in the owner's
-   publisher group. In **Pool → Model rules**, validate enablement, the applicable
-   price components/bands and audience; review and explicitly publish. **Models**
-   shows the effective offer only after activation. Public listing, customer grant,
+   publisher group. In **Pool → Models**, open the model, validate the applicable
+   price components/bands and audience, then review and publish. The published
+   tariff changes on activation. Public listing, customer grant,
    key eligibility and [observed status](#model-status-history) are separate reads.
    A missing tariff or permission stops at the owner; no frontend model constant,
    made-up rate or backfilled green interval.
@@ -1566,10 +1657,11 @@ offer. Importing inventory must also be useful on its own: the owner can stop
 after step 3, sign out, and later find the parked connection without having sold
 anything.
 
-The implemented [Desktop copy path](../../hosted/server/README.md#copy-one-desktop-api-source)
-saves one native Responses source at a time. The pairing grant reads inventory;
+The implemented [Desktop copy path](../../hosted/server/README.md#copy-desktop-api-sources)
+previews up to eight native Responses sources for one destination and saves them
+one at a time. The pairing grant reads inventory;
 it cannot write. In **Connections → Desktop source copy**, the owner uses a
-one-use passkey assertion to approve a ten-minute grant for the exact installation,
+[one-use confirmation](#owner-confirmation-by-action) to approve a ten-minute grant for the exact installation,
 device revision, source, and reviewed route. Desktop confirms separately, checks the approval
 and re-reads the saved source. A change to the reviewed address, key or proxy
 requires a new review. A private transfer worker commits the connection and
@@ -1583,6 +1675,9 @@ membership are not part of this copy.
 
 Hosted registers an allowlist of method, path, operation and transport at the
 server, not the whole [Desktop/LAN router](../../crates/relay-core/src/gateway.rs).
+A qualified text offer pins one [native API](../../hosted/server/README.md#first-funded-text-request):
+Responses, Claude Messages or Gemini Generate Content. `GET /v1/models`
+identifies the method; supplier selection never switches the offer's protocol.
 A new core route, alias or WebSocket upgrade is closed until it has its own
 authorization, grant, finite bound and evidence contract. Catalog/status reads
 cannot cause inference. Do not translate customer credentials to a shared local
@@ -1603,6 +1698,27 @@ reservation. Recheck before send even on reused upstream sockets. Control frames
 do not create billable generations. Do not reuse a handshake idempotency key for
 multiple turns; leave paid client WebSocket closed until the exact client has a
 qualified turn correlation, duplicate/reconnect and status contract.
+
+The opt-in [Responses listener](../../hosted/server/README.md#responses-websocket)
+uses SSE upstream by default. It sizes the text replay before admission and
+pins the parent supplier. With the upstream transport opt-in, it forwards deltas
+on the same qualified socket and bounds inherited context from the parent's
+reservation and output cap. This transport retains only the latest parent.
+Neither transport restores history after reconnect or replays a possible send.
+
+Gemini [text continuation](../../hosted/server/README.md#gemini-text-continuation)
+binds a fingerprint of the provider token and original request to the key and
+qualified supplier in PostgreSQL for up to five minutes across workers.
+The terminal record and fingerprint are committed together. Each hop makes its own reservation;
+the output limit stays cumulative and prior output contributes to the input
+bound. A missing binding can recover an accepted operation's ID, not dispatch
+on another route. Stream reads and delivery stay within the saved close window.
+
+Cache writes use independent selling rates and purchase revisions. Each
+admission and send checks the exact supplier, workspace, transport, TTL
+combination and prewarm evidence. Reserve for a write or miss, never for an
+assumed hit. Zero-output operations have no output reserve. Settle ordinary
+input, reads and writes by TTL from provider usage, not the requested cache mode.
 
 ### Execution and reconciliation handoff
 
@@ -1788,13 +1904,13 @@ attempt retains separate expense/usage even when it fails.
 
 ### API source rates and the public tariff
 
-The API provider's **Edit → Models** editor puts **Purchase** and **Sale** side
-by side. Purchase belongs to the selected API: enter its USD rates per million
-ordinary input, output, cache-read and supported cache-write tokens (including
-distinct lifetimes). Version them by upstream model, operation, service tier and
-context band. A missing required cost disqualifies that source for that paid
-variant, not other sources. A catalog reference or subscription estimate cannot
-fill the gap.
+**Admin → Models** shows the published tariff separately from the selling
+draft. Purchase belongs to the selected API connection; its rates can also be
+edited in **Connections → Models**. The current standard text Responses meter
+uses USD per million ordinary input, cache-read and output tokens. Independent
+cache-write lifetimes and context bands need their own qualified usage meters.
+A missing required cost disqualifies that source for the variant, not other
+sources. A catalog reference or subscription estimate cannot fill the gap.
 
 Sale belongs to the seller. Set one optional default markup on the API, then
 choose how to price each public model/operation/tier/band in the same editor:
@@ -1804,6 +1920,22 @@ choose how to price each public model/operation/tier/band in the same editor:
 | Use API default | Apply each approved source's own default to its purchase rates. An unset default supplies no proposal; an explicit `0%` proposes selling at cost. |
 | Model markup | Use the seller's percentage for this offer **instead of** each API default. It is not a second markup and does not affect other offers. |
 | Fixed sale prices | Use the exact component prices entered by the seller for this offer, across every source. A blank required selling rate blocks publication; it never falls back to markup. |
+
+**Tariff templates** prepare fixed drafts. Each component uses the most specific
+configured value: variant → model → catalog publisher → installation default.
+Blank inherits; explicit zero does not. Applying a complete template copies
+its rates to the draft. Saving a template never changes a draft or tariff.
+
+**Calculate prices** previews fixed rates for a publisher. The server applies
+one discount separately to each admitted model's unexpired exact-ID official
+rates. An omitted official cache-read rate preserves the draft rate, then the
+published rate; without either, the model is skipped. **Save drafts** changes no
+live terms. **Publish prices** shows the eligible models and applies
+the exact reviewed batch in one transaction, retaining cache
+write and explicit storage rates on the same protocol. Prices that increase any
+component need [advance notice](#price-and-model-change-walkthrough) from the
+model editor. Models with pending changes or no qualified, priced supply are
+not included in immediate publication.
 
 Markup is a percentage **of purchase cost**: `sale = purchase × (1 + percent / 100)`
 for each component. Use exact decimal arithmetic and the [rate precision rules](#naming-value-types-and-schema-boundaries).
@@ -1824,6 +1956,9 @@ published selling rates. A reservation and its settlement use that one tariff
 even after a permitted fallback. The selected API and its purchase revision
 belong to the physical attempt: they inform [routing](#shared-rotation-and-hosted-admission)
 and expense estimates, not a customer surcharge or an official discount claim.
+For finalized API usage, owner Usage shows the charge net of credits minus
+valued purchase expense as an estimated margin, not an invoice or an allocation
+of fixed subscription costs.
 
 ### API purchase limits
 
@@ -1873,22 +2008,11 @@ form. The local check covers supported choices and amounts, not provider
 connectivity or payment qualification. A successful check applies to the exact
 saved revision for ten minutes. Live merchant setup below is gated by HD-02.
 
-The Store Bot reference is `zenith-store-bot` at `ec3e9b462de4`: `src/keyboards.ts`
-defines the visible choices, `src/payments/registry.ts` the external link adapters,
-and `src/handlers/payments.ts` the Stars flow and Platega method mapping. These
-are candidates for Hosted templates, not live merchant settings or proof that
-the same checkout works on the web.
-
-| Bot integration | Customer choices in the bot | What must be qualified for Hosted |
-| --- | --- | --- |
-| Platega | SBP (`2`), Russian bank card (`11`), Platega Crypto (`13`) | One merchant ID and secret, three independent choices. The bot supplies Telegram user metadata; do not invent a Telegram identity for a web customer. Qualify the payable total and currency for each method. |
-| CryptoBot | CryptoBot, under Cryptocurrency | Configure the operator's application token and accepted assets; bind a verified paid invoice to the accepted quote. |
-| Lolzteam | Lolzteam | Configure the operator's merchant ID, token and callback; verify the invoice with that merchant. The bot also checks availability before showing this choice. |
-| Telegram Stars | Telegram Stars (`XTR`) | Connect the operator's own bot. Use its native invoice and verified successful payment, not a browser redirect. Offer it from the web only with a qualified handoff for the same intent and wallet. |
-
-The bot groups CryptoBot and Platega Crypto under **Cryptocurrency**; that heading
-is not a seventh method. Its **From purchase balance** action spends existing
-funds, not an external top-up or a reason to add another Hosted wallet.
+One configured connection may publish multiple qualified methods, such as bank
+card or crypto. Display groups are not payment methods. A method that requires
+a bot or another channel needs a verified handoff tied to the same intent and
+wallet. A browser redirect is not payment evidence. Do not fabricate channel
+identities to enable unsupported methods.
 
 1. **Add a connection.** Choose a server-installed adapter; enter the operator's
    merchant details and environment once. Show only its required fields and the
@@ -2115,8 +2239,8 @@ pool-member views. Do not add an eighth customer navigation section or expose th
 operator table to customers. Background incidents do not become fake inference
 requests. Paired Desktop clients may read only safe request/error detail within
 their [Usage scope](#desktop-hosted-scope). Extended capture and its session
-administration remain web-owner-only; starting capture requires fresh passkey
-verification, not a broader Desktop grant.
+administration remain web-owner-only; starting capture requires
+[owner confirmation](#owner-confirmation-by-action).
 
 #### Normalized diagnostic record and evidence
 
@@ -2287,7 +2411,7 @@ operator receipt; resolution requires the defined recovery condition.
 Normal production diagnostics are always safe and bounded. Extended diagnostics
 add only approved timing/state/structural metadata, not customer content. They do
 not require a debug binary or a public developer console. Starting capture requires
-an owner session, CSRF protection, fresh passkey verification, an audited reason and
+an owner session, CSRF protection, one-use confirmation, an audited reason and
 one explicit request/job scope or allowlisted component/source combination.
 No arbitrary log query, filesystem read, all-headers mode or unrestricted global
 capture is exposed through the API.
@@ -2437,11 +2561,12 @@ closure uniqueness in accounting, turn versions/expiry before enabling resume).
 The [implementation map](#implementation-contract-map) names planned records and
 their owners; domain packages must still finish the full DDL/constraint dictionary.
 
-Start with one versioned API image, bounded workers, PostgreSQL, encrypted vault,
-and HTTPS; Docker Compose is the installation contract. Keep database and secrets
-off public ingress and out of committed images/configuration. Choose region from
-provider permission/availability, user latency, residency, payments, and operations;
-narrow the launch set instead of assuming one region supports every provider.
+Start with one versioned release, bounded workers, PostgreSQL, an encrypted
+vault and HTTPS. The [server guide](../../hosted/server/README.md#install-on-a-vps)
+covers Docker Compose and native Ubuntu installation. Keep the database and
+secrets off public ingress and out of committed images or configuration. Choose
+a region for provider permissions and availability, user latency, residency,
+payments and operations. Limit the launch to providers that work there.
 
 Back up consistent database/vault/key material and authorized continuation state.
 Restore in isolation, validate references/balances/revocation/expiry, reconcile
@@ -2463,10 +2588,10 @@ Plan for single-host outages, maintenance windows and recovery.
 | Durable database | PostgreSQL | Authoritative identities, grants, tariffs, wallets, journal, reservations, payments, durable jobs and usage; never replace this authority with a cache. |
 | Rust database access | SQLx with PostgreSQL, Tokio and TLS support | Explicit SQL, bounded connection pools, transactions and append-only migrations. This is a new Hosted dependency, not an existing SQLite migration. |
 | Default customer website | React, TypeScript and Vite in `zenith-relay/hosted/web/` | Separately built/deployed, configurable landing page/cabinet in the same repository, using the public Hosted customer API; replaceable by an operator's own site. No Tauri or backend dependency in the browser. |
-| Public edge | Caddy | HTTPS, compiled frontend assets and reverse proxy to registered API routes; qualify SSE, WebSocket, cancellation and reload behavior. |
+| Public edge | Caddy | HTTPS, compiled frontend assets and reverse proxy to registered API routes; qualify streaming, cancellation and reload for offered transports. |
 | Secrets | Relay's encrypted vault design | Protect upstream and identity-provider secrets; use versioned references and keep encryption/recovery keys outside PostgreSQL and images. No separate HashiCorp Vault service initially. |
 | Background processing | Bounded Tokio workers with PostgreSQL-backed job state | Renewal, payment reconciliation, settlement and retention; durable ownership and deduplication, not memory-only fire-and-forget jobs. |
-| Database recovery | pgBackRest with WAL archiving to an encrypted off-host S3-compatible repository | Database backups and point-in-time recovery; vault/configuration/recovery-key handling remains a separate coordinated procedure. |
+| Database recovery | pgBackRest with WAL archiving to an encrypted off-host S3-compatible repository | Recover database and authenticated vault frames to the same point; preserve compatible configuration and recover the keys independently. |
 | Observability | Prometheus, Grafana and Alertmanager | Private metrics, dashboards and actionable alerts. Export safe application/host/database metrics; financial truth remains in PostgreSQL. |
 | Logs | Redacted structured application logs with bounded rotation/retention | Start without a separate log-search cluster. Never capture request/response bodies, credentials or login assertions. |
 
@@ -2540,12 +2665,15 @@ reconcile external effects first. Persist payment event identity and processing
 state so duplicate delivery or lost acknowledgements cannot duplicate credit.
 Restart recovery must preserve the existing no-unsafe-retry and settlement rules.
 
-pgBackRest protects PostgreSQL, not arbitrary vault files or external keys. Record
-compatible database/vault restore points, durably archive vault changes and back
-up deployment configuration without embedding plaintext secrets. Keep the recovery
-key independently protected and available after total host loss. Monitor completed
-off-host WAL/archive delivery, not just successful job startup. Follow the retention,
-RPO/RTO and isolated-restore gates in the [operations contract](#initial-operations-contract).
+Vault workers publish protected local files before committing their slot references.
+The authenticated `ZHV1` frame commits in the same transaction as the reference,
+so PostgreSQL base backups and WAL cover both. The current database
+retires a frame after its last slot reference is removed; recovery history follows
+the backup and object-version retention policy. Older points still need the matching
+vault snapshot. Back up compatible configuration without plaintext secrets, keep
+keys independently recoverable, and monitor completed off-host WAL delivery.
+Follow the [backup guide](../../hosted/server/README.md#back-up-the-installation)
+and the retention and recovery gates in the [operations contract](#initial-operations-contract).
 
 Keep metrics labels bounded and non-identifying. Use existing redacted request
 identifiers for authorized diagnostics, not raw prompts or User-Agent metric labels.
@@ -2583,10 +2711,15 @@ SC-01 is exposed as an owner-only checklist in `/admin/operations/setup`. Each r
 shows what is missing, why it matters, an allowed next action and observed evidence;
 no technical knowledge of database tables is needed to understand the result.
 
+The qualification checklist verifies the installed schema, the owner session
+and the bound, unexpired test scope. Trial offers and sandbox methods remain
+pending for public launch. It can enter maintenance without capacity or
+recovery evidence.
+
 | Step | Owner action / implementation effect | Completion evidence and safe failure behavior |
 | --- | --- | --- |
 | 1. Installation | Install the pinned artifact pair; validate config, private storage and migrations | Correct schema/artifact pair and required stores usable; missing/invalid secrets fail startup, not a public setup wizard |
-| 2. Ownership | Complete the server-local owner ceremony and register recovery access | Verified owner/passkey and documented lost-access path; first public sign-in cannot claim ownership |
+| 2. Ownership | Complete the server-local owner ceremony and register recovery access; optionally configure owner sign-in methods and 2FA | Verified owner/passkey and documented lost-access path; qualify each optional method before enabling it |
 | 3. Public entry | Set HTTPS origin, trusted edge and enabled customer login methods | Correct origins and tested callbacks/cookies; no wildcard-origin workaround or exposed private ports |
 | 4. Capacity | Register an approved source, park/enable it and qualify a public model | Exact eligible source/model/protocol and current authorization; unknown availability is not a green check |
 | 5. Money | Publish complete tariffs and configure at least one method in the [payment builder](#payment-method-builder) | Approved pricing/rounding/reversal policy and verified merchant binding; no default invented prices or fake payment success |
@@ -2623,7 +2756,7 @@ policy and runtime health; frontend controls reflect that decision.
 | `setup` | Closed to public activity; only owner provisioning and non-paid configuration checks | Owner can correct setup; no customer money is manufactured for demos |
 | `qualification` | Only explicitly allowlisted verified test identities/workspaces, with normal auth, money and route limits | Authorized integration tests and their real settlement/reconciliation; no customer/admin role shortcut |
 | `live` | Open subject to all ordinary eligibility, capacity and money checks | Normal usage, history, billing, support and recovery |
-| `maintenance` | No new registration, payment intents or inference dispatch | Drain/reconcile existing work; authenticated history/status and approved refund handling remain available when their stores are healthy |
+| `maintenance` | No new registration, keys, quotes, payment intents or inference dispatch | Drain/reconcile existing work. A normal pause preserves enrolled testers' own history/status through the original approval expiry; isolated restore does not inherit that approval. |
 | `closing` | No new sales, registration, keys or inference dispatch | Resolve current work, return eligible unused funds, provide receipts/export and controlled support |
 | `closed` | Sales and inference remain disabled | Continue retention, reconciliation and published support/archive access; preserve records and process late payment events |
 
@@ -2635,7 +2768,7 @@ migration, not a hidden toggle. In qualification mode, identity allowlisting use
 verified provider subject bindings, not display names, email equality or a public
 query flag. It cannot relax production authentication, pricing or isolation checks.
 
-Mode changes require owner browser authority, CSRF, fresh passkey, expected revision,
+Mode changes require owner browser authority, CSRF, one-use confirmation, expected revision,
 durable operation ID, reason and audit. Commit mode/admission fencing together;
 queued not-yet-dispatched work rechecks the new fence and releases safely if blocked.
 The cutoff orders durable dispatch claims, not remote packet arrival: a claim
@@ -2667,28 +2800,36 @@ status microservice, and do not claim the backend can report its own total outag
 
 ### Price and model change walkthrough
 
-SC-06 separates draft, announced and effective configuration. Keep the current
-immutable tariff/hold rules; do not edit a published price row in place.
+SC-06 separates draft, announced and effective configuration. Restricted
+Responses offers use immutable commercial revisions by installation and exact
+model ID.
 
-1. Owner drafts a tariff or model-availability change, with affected public models,
-   effective UTC time, reason and expected current revision. Validate all components,
-   context/tier bounds and grants before it can be published.
-2. Preview affected eligible workspaces/keys, queued work and existing reservations
-   using authorized aggregate/count projections. Preview does not activate the model,
-   change balances, execute a probe or expose one customer's data to another.
-3. Publish an announcement and the scheduled revision together. Proposed launch
-   default: ordinary price increases and planned model removal give at least 24 hours'
-   notice; longer operator-published terms win. The notice period is a product default,
-   not a statement of legal sufficiency. HD-09 must review actual customer terms.
-4. At the effective time, activate once under revision checks. New admissions use
-   the effective tariff. Existing holds keep their saved tariff; if a queued request
-   can no longer execute under its reserved route/bounds, cancel/release with a clear
-   reason rather than silently reserve a higher price. A different API supplier
-   may serve the same qualified offer; price never justifies substituting another
-   model, capability or service tier.
-5. Show the new version/time in Models, retain the version on each request/receipt,
-   and deliver the deduplicated notice. If a change is cancelled/superseded, publish
-   that fact too; a stale notification cannot activate an obsolete draft.
+1. In **Pool → Models** or the admitted-model editor in **Connections**,
+   save/review the selling rates. Use **Schedule price increase** if any component
+   increases, or **Schedule model removal** to stop offering an enabled model.
+   Enter a UTC date/time and an internal reason.
+2. **Review change** shows the exact proposal and counts of eligible workspaces,
+   active keys, awaiting dispatch and open holds. The preview is read-only. A
+   changed commercial revision, tester scope or selling review requires a new
+   review. Confirm the exact command to announce it.
+3. The server commits one plan and its in-app announcement together, for at
+   least 24 hours after confirmation. The announcement captures the enrolled
+   eligible recipients at commit. Current Models shows the pending effective
+   time and changed rates alongside the current price. A later eligible tester
+   sees the pending terms without receiving the earlier inbox item. The 24-hour
+   minimum is for restricted qualification; HD-09 reviews launch terms.
+4. Before the deadline, **Cancel scheduled change** uses the same plan revision
+   and replaces the announcement for its original
+   recipients. **Check result** recovers the original receipt after a lost
+   acknowledgement without another confirmation or write. Ordinary publication
+   cannot replace a pending plan.
+5. The worker activates the plan once after the deadline. A price increase
+   changes terms for new admissions only; each existing hold keeps its saved
+   tariff. A planned removal stops new admissions and fences unsent work, which
+   releases its hold. Already sent work settles at its saved tariff. Models
+   displays the effective scheduled price revision and UTC time; request receipts
+   retain their own tariff IDs. A different API supplier may serve the same
+   qualified offer but cannot substitute another capability or tier.
 
 If activation is due but the required runtime revision cannot be applied, mark the
 affected route unavailable for new admissions until consistent; do not silently
@@ -2700,6 +2841,17 @@ Price decreases may take effect immediately after explicit publication. Emergenc
 access/capacity/security disable may also be immediate, with reason and notice as
 soon as possible; never keep a dangerous or unauthorized route running just to meet
 a notice window. Emergency disable cannot be used as an unannounced price increase.
+In the restricted pool, **Suspend model** requires a reason and an exact,
+rule revision. It commits the admission and dispatch fence, audit
+receipt and tester notice together, and supersedes any pending plan for that
+model. No recipients does not block suspension. Republication never revives
+pre-suspension permits.
+
+A new tester approval does not reset the last published prices.
+Republishing the same prices and request bounds under a new approval needs fresh
+supply, but does not change the publication revision.
+Activation can update terms while service is in maintenance or a model is
+disabled, but cannot re-enable it, extend tester approval or grant access.
 The existing key/workspace spend caps remain enforced; H09 fixes their exact units,
 windows and reservation treatment rather than treating a warning as a hard budget.
 
@@ -2728,7 +2880,9 @@ On an isolated copy, [restore-fence](../../hosted/server/README.md#fence-an-isol
 is stricter than ordinary maintenance. It prevents the restored server from
 starting and blocks new merchant claims and automatic credit replay until the
 missing interval can be reconciled. It does not affect callback handling on an
-untouched authority, and there is no supported reopening command yet.
+untouched authority. With the separate vault key, `restore-vault` reconstructs
+the protected files from the frames at the fenced database's recovery point.
+There is no supported reopening command yet.
 The [customer access replay procedure](../../hosted/server/README.md#reapply-customer-access-decisions)
 uses receipts kept independently of the database snapshot to reapply access
 changes on that exact fenced copy. It does not replace off-host backup and
@@ -2812,8 +2966,9 @@ and recovery contracts exist, not from a speculative server-price table.
 
 Use one region, one version-pinned API image and PostgreSQL with bounded workers;
 no Redis, Kubernetes or distributed scheduler is required for launch. HTTPS
-terminates at a documented reverse proxy that supports SSE and WebSocket upgrades
-without response buffering. Expose only public HTTPS; database, vault and internal
+terminates at a documented reverse proxy that passes SSE without buffering.
+Enable and qualify WebSocket upgrades only for explicitly offered routes.
+Expose only public HTTPS; database, vault and internal
 API ports stay on private/loopback networking. Keep owner management separately
 authorized even when it shares the origin. DNS/TLS, trusted proxy handling, secret
 injection and persistent-volume ownership are part of the installation guide.
@@ -2827,10 +2982,9 @@ Never put customer IDs, keys or arbitrary User-Agent values in metrics labels.
 
 Planning objectives, to prove in drills before claiming them: no more than
 15 minutes of durable-data loss (RPO) and recovery within 2 hours (RTO).
-Daily backups alone cannot satisfy that RPO: archive PostgreSQL WAL at least
-every 5 minutes and durably capture versioned vault changes with compatible
-restore points. If consistent recovery cannot be established, do not claim the
-objective or accept paid traffic. Keep encrypted off-host copies and an independent
+Daily backups alone cannot satisfy that RPO: archive PostgreSQL WAL, including
+the transactional vault frames, at least every 5 minutes. Do not claim the
+objective or accept paid traffic without proven recovery. Keep encrypted off-host copies and an independent
 recovery-key copy; test isolation/restoration monthly and before risky migrations.
 Restore with ingress closed, reconcile payments and requests, reapply revocations
 and expiries, then perform a controlled inference test before reopening.
@@ -2921,7 +3075,7 @@ modular backend, not a new service per module.
 | `hosted/server/src/vault.rs`, `jobs.rs`, `jobs/` | Versioned secret references, vault integration, durable bounded work and fencing |
 | `hosted/server/openapi.yaml` | Dedicated Hosted schema |
 | `hosted/server/tests/`, `tests/support/` | Real-PostgreSQL and synthetic integration/crash fixtures |
-| `hosted/server/README.md`, `hosted/deploy/` | Future operator guide and pinned Compose/Caddy/monitoring/backup artifacts |
+| `hosted/server/README.md`, `hosted/deploy/` | Operator guide and Compose, native installer, proxy, monitoring and backup artifacts |
 | `hosted/web/package.json`, `hosted/web/src/`, `hosted/web/tests/`, `hosted/web/README.md` | Independent website build, typed client, UI/tests and frontend guide |
 | `hosted/web/src/api/` (planned), existing `hosted/web/src/features/` and `hosted/web/src/i18n/` | Typed transport, role-specific UI and locale dictionaries; no database/vault access |
 
@@ -2986,9 +3140,9 @@ pagination and pending-work scans. Default to `RESTRICT` for referenced financia
 or security evidence; explicit jobs own tombstone/anonymization. A user deletion
 must not cascade into journal/settlement deletion.
 
-Use ordered SQL files under `hosted/server/migrations/`, beginning with
-`0001_installation.sql`; H02 freezes the remaining descriptive names/order before
-the first migration is committed. Applied migrations are immutable. One controlled
+Use ordered SQL files under `hosted/server/migrations/`, starting from the
+[first-release baseline](../../hosted/server/README.md#database-baseline).
+Applied migrations are immutable. One controlled
 runner holds database-level migration exclusion. Separate runtime, migrator and
 backup roles; the runtime cannot alter schema or rewrite protected journal rows.
 Authorization remains mandatory even if RLS is enabled; transaction-local scope
@@ -3001,11 +3155,14 @@ must be cleared before pooled connections are reused.
 | `installations` | `owner_user_id?`, `setup_state`, `authorization_epoch` | Singleton; owner set only by verified local provisioning |
 | `users` | `status`, `display_name?`, `authorization_epoch`, `deleted_at?` | Internal person, not email identity; suspension spans all login channels |
 | `workspaces` | `owner_user_id`, `kind`, `status`, `authorization_epoch` | One personal workspace per user; no implicit team access |
-| `identity_providers` | `kind`, `issuer`, `client_id`, `secret_ref?`, `enabled`, `configuration_version` | Installation-owned verified authority; secret rotation is not issuer replacement |
-| `external_identities` | `provider_id`, `subject`, `user_id`, `linked_at`, `revoked_at?` | Unique `(provider_id, subject)`; no email-based merge |
-| `auth_attempts` | `realm`, `purpose`, `provider_id?`, `user_id?`, `challenge_digest`, `secret_ref?`, `expires_at`, `consumed_at?` | One-use setup/login/link state; exchange secrets encrypted when required |
+| `identity_providers` | `realm`, `kind`, `issuer`, `client_id`, `secret_ref?`, `enabled`, `configuration_version` | Separate owner/customer registrations; secret rotation is not issuer replacement |
+| `external_identities` | `provider_id`, `subject`, `user_id`, `linked_at`, `revoked_at?` | Customer realm, unique `(provider_id, subject)`; no email-based merge |
+| `auth_attempts` | `realm`, `purpose`, `provider_id?`, `user_id?`, `challenge_digest`, `secret_ref?`, `expires_at`, `consumed_at?` | One-use setup/login/link or second-factor state with protected exchange secrets and no API access |
 | `admin_credentials` | `user_id`, `credential_id`, `public_key`, `user_handle`, `authenticator_metadata`, `revoked_at?` | Unique credential ID; library-required counter/backup state, no private key |
-| `admin_assignments` | `user_id`, `role`, `granted_by?`, `revoked_at?` | Installation owner only initially; workspace ownership cannot grant this |
+| `admin_identity_links` | `user_id`, `provider_id`, `subject`, `revoked_at?` | Unique `(provider_id, subject)` for owner-approved links to owner registrations; linking grants no role |
+| `owner_totp_factors` | `owner_id`, `id`, `sealed_seed`, `last_step`, `window_started_at`, `window_attempts` | One active factor per owner; protected seed, durable check budget and atomic replay fence |
+| `owner_totp_changes` | `owner_id`, `confirmed_by`, `action`, `at` | Append-only enrollment, replacement and removal audit, without setup material |
+| `admin_assignments` | `user_id`, `role`, `granted_by?`, `revoked_at?`, `login_revision` | Installation owner only initially; revision fences pending sign-ins after factor changes |
 | `sessions` | `realm`, `user_id`, `token_verifier`, `authorization_epoch`, `last_seen_at`, `expires_at`, `fresh_verified_at?`, `revoked_at?` | Customer/admin realms distinct; server revocation and idle/absolute expiry |
 | `management_devices` | `owner_user_id`, `device_label`, `credential_verifier`, `scope`, `expires_at`, `revoked_at?` | Explicit owner-approved pairing within the limited Desktop scope; no full owner grant or permanent master-token login |
 | `inference_keys` | `workspace_id`, `issue_operation_id`, `assigned_user_id?`, `public_prefix`, `secret_verifier`, `verifier_version`, `status`, `expires_at?`, `last_used_at?`, `authorization_epoch` | Unique workspace issuance operation; recover only the masked result. Secret shown once; does not authenticate customer/admin APIs |
@@ -3078,7 +3235,7 @@ ownership handoff, not two independent counters claiming the same physical slot.
 | `diagnostic_events` | `diagnostic_version`, `scope_kind`, `workspace_id?`, `request_id?`, `attempt_id?`, `job_id?`, `connection_id?`, `capture_session_id?`, `component`, `stage`, `origin?`, `code`, `category`, `severity`, `summary_key`, `safe_parameters`, `cause_status`, `safe_evidence`, `correlation_id`, `occurred_at`, `observed_at`, `sequence`, `expires_at` | Bounded non-authoritative observations; common `id` is DTO `event_id`; retries preserve event identity, no raw payload or copied current wallet/execution state |
 | `diagnostic_sessions` | `owner_id`, `authorization_epoch`, `operation_id`, `scope_kind`, `scope_refs`, `reason_code`, `state`, `started_at`, `expires_at`, `ended_at?`, `limits`, `consumed_events`, `consumed_bytes`, `fencing_token`, `stop_reason?` | Owner-only scoped temporary capture; unique start operation and serialized installation-wide active limit; original expiry never extended |
 | `deletion_tombstones` | `subject_kind`, `subject_id`, `workspace_id?`, `effective_at`, `retention_policy_version` | Restore reapplies removal/expiry without erasing required financial evidence |
-| `vault_generations` | `generation`, `manifest_digest`, `key_version`, `durable_at`, `archive_reference?` | Available encrypted generation; backup manifest binds compatible DB/vault state |
+| `vault_bindings`, `connection_secret_slots`, `vault_recovery_frames` | Installation binding, slot generation/revision, digest of authenticated ciphertext | Frame commits with its reference; the key stays outside PostgreSQL. Shared proxy references keep one frame until the last reference is removed. |
 
 Refund reservations use a distinct customer refund-reserved ledger account, not an
 inference request row. The public wallet projection returns total reserved plus
@@ -3288,15 +3445,20 @@ complete merely because this inventory names it. Below, paths omit the prefix.
 
 | Method and path | Authority / behavior owner |
 | --- | --- |
-| `GET /public/config` | Anonymous allowlisted branding, supported API version, enabled login methods and public site entries (including Studio when offered). Visibility is not an image grant; no prices/secrets/private config. |
+| `GET /public/config` | Anonymous allowlisted branding, supported API version, enabled customer login methods and public site entries (including Studio when offered). Visibility is not an image grant; no prices/secrets/private config. |
 | `GET /public/status` | Allowlisted public condition, observation/freshness and announcement/support link; no private capacity/customer detail and no active probe |
-| `GET /public/models` | Anonymous bounded public model/tariff publication, revisions/effective time and freshness; no customer grants, upstream inventory or credential/capacity disclosure; H07 owns explicit publication and fields |
+| `GET /public/models` | Opt-in anonymous read of up to four active published text tariffs, revision/effective time and optional sourced comparisons. No grants, usage counts or supply details. |
 | `POST /auth/customer/{provider_id}/begin` | Bounded login/link attempt; provider registration selected from server allowlist |
 | `GET /auth/customer/{provider_id}/callback` | Configured authorization-code callback, verified one-use attempt; provider-specific contract revalidated in H06 |
 | `POST /auth/customer/logout` | Customer session + CSRF; server revocation, browser state cleared |
-| `POST /auth/admin/sign-in/options`, `POST /auth/admin/sign-in/verify` | Bounded WebAuthn ceremony; verified owner role before admin session |
+| `GET /auth/admin/methods` | Enabled owner sign-in methods only; no linked accounts, factor state or secrets |
+| `POST /auth/admin/sign-in/options`, `POST /auth/admin/sign-in/verify` | Bounded WebAuthn ceremony; verified owner role and required second factor before admin session |
+| `POST /auth/admin/{provider_id}/begin`, `GET /auth/admin/{provider_id}/callback`, `POST /auth/admin/identity/finish` | Separate owner OIDC sign-in; same-origin finish consumes the callback proof and enforces active link, policy and the required second factor before admin session |
+| `POST /auth/admin/second-factor/verify`, `POST /auth/admin/second-factor/cancel` | Same-origin browser-bound attempt; one-use TOTP proof and current owner authorization before admin session, or cancel without access |
 | `POST /auth/admin/logout` | Separate admin session + CSRF; no customer-session substitution |
-| `GET /admin/overview` | Current closed service mode and session-bound CSRF token; never a combined preview snapshot |
+| `GET /admin/overview` | Current closed service mode, session-bound CSRF token and configured direct connection intake methods; never a combined preview snapshot |
+| `GET /admin/totp`, `POST /admin/totp/options`, `POST /admin/totp/{id}`, `DELETE /admin/totp/{id}` | Owner-only factor status, action-bound enrollment, required authenticator codes and explicit cancellation |
+| `GET /admin/identity-links`, `POST /admin/identity-links/options`, `POST /admin/identity-links/{id}/verify` | Owner-only method status and one-use confirmation; unlink or start proof of the new identity, then complete the link through the same-origin finish endpoint |
 | `GET /account` | Current user/workspace, session capabilities and account restrictions |
 | `GET /account/identities`, `DELETE /account/identities/{id}` | Own verified identity links; fresh proof and remaining-method guard for removal |
 | `GET /account/sessions`, `DELETE /account/sessions/{id}` | Own active customer sessions: opaque IDs, sign-in and activity times. Same-origin CSRF required to revoke; unknown, inactive and foreign targets are indistinguishable. No change to API keys, funds or owner access. |
@@ -3305,7 +3467,7 @@ complete merely because this inventory names it. Below, paths omit the prefix.
 | `POST /account/notification-recipient/begin`, `POST /account/notification-recipient/verify` | Optional qualified channel only; fresh customer proof + CSRF, bounded single-use verification and destination controls under HD-13 |
 | `GET /models` | Workspace-authorized model/pricing projection, revisions and evidence-backed availability |
 | `GET /models/status` | Customer session; bounded authorized [model history](#model-status-history). No private inventory, other workspace metrics or active checks |
-| `GET /keys`, `POST /keys`, `PATCH /keys/{id}`, `DELETE /keys/{id}` | Own masked keys, narrowing policies, one-time issue and revocation. Look up a lost issuance by `operation_id` in the scoped list; reissue is a new confirmed issuance referencing the owned original, not implicit revocation |
+| `GET /keys`, `POST /keys`, `PATCH /keys/{id}`, `DELETE /keys/{id}` | Own masked keys, one-time issue, pause/enable and revocation. Look up a lost issuance by `operation_id`. Reissue leaves the original unchanged. |
 | `GET /wallet`, `GET /wallet/entries` | Authoritative current balance and paginated posted history; holds distinguished from charges |
 | `GET /payments/methods` | Customer session: enabled, eligible methods in display order, with safe IDs, labels, effective credit limits, ordered quick amounts and custom-entry availability for this channel; no credentials, drafts or merchant diagnostics |
 | `POST /payments/quotes` | Own wallet and eligible method: validate the requested credit against the published amount rules and method limits. Return a bounded quote reference binding the amount-policy revision, method revision, merchant, payable amount/currency, wallet credit, applicable fees and expiry. Review does not open checkout, hold funds or post credit |
@@ -3320,13 +3482,13 @@ complete merely because this inventory names it. Below, paths omit the prefix.
 | `GET /requests/{id}/status` | Original workspace/key inference authority; safe duplicate/recovery status, no response replay |
 | `/admin/*` | Owner session; paired Desktop only for the explicit three-area operation allowlist, not wildcard admin authority; action matrix and fresh-proof requirements below |
 | `GET /admin/pools/activity` | Owner browser only: outstanding dispatches in the current pool grouped by serving source and model. No queue prediction, provider I/O or session renewal. |
-| `GET /admin/pools/members/{id}/models` | Owner browser only: exact admitted models and allow flags for one source, with scope and revision. POST to the same path looks up the exact receipt without applying a change. |
+| `GET /admin/pools/members/{id}/models` | Owner browser only: exact model IDs from the current provider catalog and checked supply for one source, with allow flags, scope and revisions. POST to the same path reads the exact receipt without applying a change. |
 | `POST /admin/connections/imports`, `GET /admin/connections/imports`, `GET /admin/connections/imports/{id}` | Owner or explicitly scoped device: prepare a bounded preview, find own recent operations after a tab closes, read safe per-item state. No provider check, admission or sale on status read |
 | `POST /admin/connections/imports/{id}/confirm`, `POST /admin/connections/imports/{id}/cancel` | Confirm reviewed item IDs and revision with one operation identity; cancel only uncommitted work. Reconcile ambiguous staged items before releasing a fence; a cancel cannot undo an acknowledged import |
 | `GET /admin/usage/requests`, `GET /admin/usage/errors` | Owner session: retained logical requests, exclusive cursor and rolling or exact UTC bounds. The Errors read uses canonical outcomes and independent accounting/evidence issues. Scoped Desktop requires its own reduced projection. |
 | `GET /admin/usage/requests/{id}` | Owner session: retained request timeline, physical attempts and live domain-derived accounting. Scoped Desktop must not receive customer-wallet/payment-management data. GET never probes/reexecutes. |
 | `GET /admin/customers/{workspace_id}`, `POST /admin/customers/{workspace_id}` | Owner browser only. Exact case state and latest receipt; POST with Origin and CSRF looks up the matching operation without applying it. No customer list. |
-| `POST /admin/customers/{workspace_id}/options`, `POST /admin/customers/confirmations/{id}/verify` | Owner browser + Origin and CSRF; one-use passkey for the reviewed workspace, revision, action and reason. Verification accepts the assertion only. |
+| `POST /admin/customers/{workspace_id}/options`, `POST /admin/customers/confirmations/{id}/verify` | Owner browser + Origin and CSRF; one-use confirmation for the reviewed workspace, revision, action and reason. |
 | `GET /admin/operations/status` | Owner current condition/coverage; scoped Desktop receives only the server/pool-health summary needed by Overview |
 | `GET /admin/operations/events` | Owner browser session, paginated retained job/component events; absence of events is not a health proof |
 | `GET /admin/operations/diagnostic-sessions`, `GET /admin/operations/diagnostic-sessions/{id}` | Owner browser session metadata: scope, original expiry, budget consumption, state and stop reason; no raw log download or paired Desktop access |
@@ -3334,11 +3496,11 @@ complete merely because this inventory names it. Below, paths omit the prefix.
 | `POST /admin/operations/diagnostic-sessions/options`, `POST /admin/operations/diagnostic-sessions/{id}/verify` | Prepare and confirm the exact start in the same owner session; audited reason, finite scope/budgets and an idempotent start operation |
 | `POST /admin/operations/diagnostic-sessions/{id}/stop` | Owner browser session + CSRF; idempotent stop, no capture extension or inference/payment effect; automatic expiry/revocation also enforced server-side |
 | `GET /admin/operations/readiness`, `GET /admin/operations/service` | Owner browser session current checklist/mode/revision and missing prerequisites; reads do not run qualification checks; Desktop uses its reduced Overview status projection instead |
-| `POST /admin/operations/readiness-checks` | Owner + fresh passkey + CSRF; named allowlisted check, scoped operation and explicit approval of any cost/external effect; no arbitrary command/URL |
-| `POST /admin/operations/service/transitions` | Owner + fresh passkey + CSRF; expected mode/revision, operation ID and reason; backend enforces readiness/admission fence and closure rules |
+| `POST /admin/operations/readiness-checks` (planned) | Owner + CSRF; named allowlisted check, scoped operation and explicit approval of any cost/external effect; no arbitrary command/URL |
+| `POST /admin/operations/service/transitions`, `POST /admin/operations/service/transitions/options`, `POST /admin/operations/service/transitions/{id}/verify` | Read the exact receipt or confirm the stored transition; revision, operation and admission fences remain in force |
 | `GET /admin/operations/announcements`, `POST /admin/operations/announcements` | Owner list/create a bounded in-app service notice or a staged change referencing a valid domain revision; create requires CSRF, no automatic publication |
 | `PATCH /admin/operations/announcements/{id}`, `DELETE /admin/operations/announcements/{id}` | Owner + CSRF and expected revision; edit/discard an unpublished draft only. Fanout reads the immutable published revision, never an editable draft |
-| `POST /admin/operations/announcements/{id}/publish`, `POST /admin/operations/announcements/{id}/cancel` | Owner + fresh proof + CSRF; revision/operation guards and notice-period checks, no generic rewrite of published tariffs |
+| `POST /admin/notifications/{id}` | Owner + CSRF; save, discard or publish the reviewed draft with revision and operation checks |
 | `GET /admin/settings/notifications`, `PUT /admin/settings/notifications` | Owner-only qualified channel policy, masked configuration and vault references; mutation requires fresh proof/CSRF/outbound-policy validation |
 | `GET /admin/settings/payments` | Owner-only adapter catalog, masked connections, method order, top-up amounts, open-invoice limit and readiness. H08/H15 own draft, check, publish, reorder and disable operations: revision-checked, CSRF-protected and audited, with fresh proof for merchant or publication changes. No checkout or account credit from a settings action. |
 
@@ -3379,60 +3541,64 @@ Revision, target, mode and idempotency checks still apply. All web-owner writes
 require the owner cookie, exact Origin and session CSRF. A paired Desktop
 device cannot authorize any row.
 
-| Action | Passkey requirement for a new effect |
+A verified local 2FA code or a passkey sign-in without 2FA covers five minutes
+in the same session. Recent verification does not slide on use. After it
+expires, verify a new authenticator code or sign in again with a passkey if
+2FA is off. Reauthentication never resubmits a command. An OIDC sign-in
+without local 2FA starts an owner session but is not recent verification.
+`/options` returns a stored command's `confirmation_id` and `method` or an
+existing receipt. Within three minutes, `/verify` takes `{}` for
+`recent_verification` or `{"code":"…"}` for `totp`, never a replacement command.
+
+| Action | Confirmation for a new effect |
 | --- | --- |
-| Approve or pause customer qualification | One-use confirmation of the exact transition, candidate IDs, operation and revision in the same owner session. PostgreSQL rechecks authority and records the confirming credential in the transition receipt. |
+| Approve or pause customer qualification | One-use confirmation of the exact transition, candidate IDs, operation and revision. PostgreSQL records the approval in the transition receipt. |
 | Suspend, reinstate or close a customer workspace | One-use confirmation of the exact workspace, revision, operation and reason in the same owner session. Closure requires a verified customer request and cannot be reversed. |
-| Add or revoke an owner passkey | One-use confirmation of that change in the same owner session. Adding proves the new key before commit; revoking requires a surviving key. |
+| Add or revoke an owner passkey | Recent passkey sign-in. Adding proves the new key before commit; revoking requires sign-in with a surviving key. |
+| Link or unlink Google or Telegram | One-use confirmation. Linking also verifies the new identity. |
+| Enable, replace or disable 2FA | Recent passkey sign-in and a new code for enabling; both codes for replacement; current code for disabling. |
 | Create, approve or revoke a Desktop pairing; approve a source copy | One-use confirmation of the exact command in the same owner session. Previewing a copy needs only the owner session and CSRF. |
 | Include or exclude a connection from the pool using a Desktop review | One-use confirmation of the exact device, connection, operation and reviewed revisions in the same owner session. Desktop can prepare the review, not apply it. |
-| Admit, publish or suspend a model rule; set or remove a purchase limit | One-use confirmation of the exact target, operation, revision and new limit (where applicable) in the same owner session. Saving prices and calculating a selling draft use the owner session without publishing. |
-| Pause or resume a static API source | One-use confirmation of the exact connection, serving revision and operation in the same owner session. Resume waits for accepted work to close. |
-| Change pool rotation | One-use confirmation of the exact scope, member order, mode, revision and operation in the same owner session. |
+| Model admission, suspension, prices, publication plans, supply policy, purchase limits and rotation | Owner session and revisioned command. |
+| Add an API source or run a model check | Owner session authorizes a short-lived permit for the exact upload or check. Workers recheck the session and applicable source revisions. |
+| Pause, resume, park, trash or restore an API source | Owner session and exact serving revision. Resume waits for accepted work to close. |
+| Delete an API source permanently | One-use confirmation of the exact drained source in trash. |
 | Publish or disable a checkout method; approve or decline a refund | One-use confirmation of the exact checkout revision or refund case and decision in the same owner session. Save or check a checkout draft with the owner session. |
-| Publish a service notice | One-use confirmation of the notice ID, draft revision and operation in the same owner session. Save or discard a draft with the owner session. |
+| Manage referral payouts and settings | One-use confirmation of the exact operation. |
+| Save, discard or send a service notice | Owner session and exact draft revision. |
 | Start diagnostic capture | One-use confirmation of the operation, request, reason, duration and effective limits in the same owner session. Stop capture with the owner session. |
 | Replace all lost owner passkeys | Separate local recovery, never a browser session or device grant. |
 
-For qualification, `POST /admin/operations/service/transitions/options` returns
-an intent-bound WebAuthn challenge (three-minute maximum lifetime), or the
-original result if that operation committed. The
-`POST /admin/operations/service/transitions/{id}/verify` operation consumes the challenge and
-accepts only its assertion, not another action payload. The unchanged
-`POST /admin/operations/service/transitions` can reconcile a matching receipt
-but cannot make a new change. No qualification action can open live service.
+For qualification, the base `POST /admin/operations/service/transitions`
+reconciles a matching receipt. `/options` and `/{id}/verify` prepare and apply
+the stored transition. No qualification action can open live service.
 
-Payments prepare at `POST /admin/payment-methods/options` or
-`POST /admin/payments/refunds/{id}/options`. Both return a challenge for
-`POST /admin/payments/confirmations/{id}/verify`, which takes only the assertion.
-Commit rechecks the owner, passkey, checkout check or refund state, and refund
-funds. The audit row identifies the confirming passkey. Retrying identical
-options after a commit returns the original receipt without a new prompt or effect.
+Payments prepare at `POST /admin/payment-methods/options`,
+`POST /admin/payments/refunds/{id}/options` or `POST /admin/referrals/options`
+and confirm at `POST /admin/payments/confirmations/{id}/verify`. Commit
+rechecks the owner, the reviewed operation and the applicable revision, state
+and funds. Retrying an already applied operation returns its original receipt.
 
-Supply controls prepare at `POST /admin/pools/model-rules/{id}/options`,
-`POST /admin/pools/members/{id}/models/options`, `POST /admin/pools/rotation/options`, or the connection's
-`purchase-limit/options` or `serving/options` route.
-`POST /admin/supply/confirmations/{id}/verify` takes only the assertion. Commit
-rechecks the affected revision and its conditions and records the confirming
-passkey. Retrying identical options returns the committed receipt; recent sign-in
-alone cannot admit, publish, withdraw, change the cap or change serving/rotation policy.
+For permanent source removal, `POST /admin/connections/{id}/serving/options`
+prepares the exact command for `POST /admin/supply/confirmations/{id}/verify`.
+Commit rechecks the revision, trash and drained
+state. The source lifecycle and publication `/receipt` endpoints only read
+the result of the original command.
 
 Desktop operations prepare at `POST /admin/devices/options`,
 `POST /admin/source-copy/options` or `POST /admin/desktop/pool/options`.
-`POST /admin/desktop/confirmations/{id}/verify` applies the stored command and
-records the confirming passkey. Repeating the exact command returns its receipt
+`POST /admin/desktop/confirmations/{id}/verify` applies the stored command.
+Repeating the exact command returns its receipt
 without renewing the grant or repeating the effect. Pool review rechecks device,
 source and pool revisions at commit. Source-copy commit rechecks pairing
 authority and both deadlines under the vault transaction.
 
-Service notices prepare at `POST /admin/notifications/{id}/options` and verify
-at `POST /admin/notifications/confirmations/{id}/verify`. Commit rechecks the
-draft revision, freezes the eligible audience and records the confirming passkey
-with the publication receipt. Diagnostic starts prepare at
+`POST /admin/notifications/{id}` checks the draft revision and records the
+eligible audience and publication receipt together. Diagnostic starts prepare at
 `POST /admin/operations/diagnostic-sessions/options` and verify at
 `POST /admin/operations/diagnostic-sessions/{id}/verify`. Commit rechecks the
-active request and capture bounds and records the confirming passkey. Preparing
-either action has no effect. Retrying an identical committed operation returns
+active request and capture bounds. Preparing
+a diagnostic capture has no effect. Retrying an identical committed operation returns
 its receipt, with the original capture ID and deadline where applicable.
 
 #### Control API wire rules
@@ -3538,7 +3704,7 @@ installation. Stage numbers refer to the [delivery stages](HOSTED_RELAY_ROADMAP.
 | --- | --- | --- | --- |
 | HD-01 | Installation operator | Document the basis for shared paid use of the exact credential class, provider/product, route and region; record review conditions. A working personal login is not evidence. | Assess feasibility at H00. Before H07 real paid qualification or any sale, exclude each unapproved scope. Changing the proposed first offer requires a product decision. |
 | HD-02 | Operator responsible for payments | Select the installation's merchant accounts; verify quote/currency, payment evidence, idempotency, refund/dispute and receipt behavior for each offered method, environment and channel. | Before implementing a real H08 adapter; before public funding, demonstrate funding and refund for its offered scope. A bot template or merchant credential alone does not qualify it. |
-| HD-03 | Identity/security lead | Select maintained WebAuthn/identity libraries. Specify RP/origin, cookie/CSRF, recovery and supported authenticators; verify issuer, subject and callback contract for each login method. | Stage 2 H05 needs the owner ceremony; stage 3 H06 needs its fixture identity contract. A real login method stays disabled until separately verified. |
+| HD-03 | Identity/security lead | Select maintained WebAuthn/OIDC/TOTP libraries. Specify RP/origin, cookie/CSRF, second-factor replay protection and recovery; verify issuer, subject and callback contract for each login method and realm. | Stage 2 H05 needs the owner ceremony; stage 3 H06 needs its fixture identity contract. Optional owner methods and 2FA can follow in stage 4; enable only after separate qualification. |
 | HD-04 | Persistence lead; finance owner approves postings | For each new migration specify fields, tenant keys, uniqueness, indexes, deletion and upgrade. For each money operation specify balanced postings and recovery; decide how spent-fund reversals become obligations. | Stage 2 H02 needs only its own schema. H06 registration needs the H04 empty-wallet transaction; H04/H08 must resolve the affected postings before money moves. Unresolved reversals block real funding, not bootstrap. |
 | HD-05 | Security/storage lead | Verify the Desktop vault primitive or its extraction against protected generations, commit cut points, key/digest rotation and a compatible recovery manifest. | Before H03 writes protected material. H16 must recover it on an isolated host before launch; an unavailable key cannot enable dispatch. |
 | HD-06 | Accounting lead; core lead supplies sizing evidence | For the exact offered operation/band prove post-expansion input and finite output bounds, disjoint usage components, pricing vectors and disclosed missing-usage/estimate policy. | Stage 3 H09/H10 uses known fixture bounds and tariff. No real paid variant until its bounds and settlement are proven; an unqualified media/tool path stays closed. |

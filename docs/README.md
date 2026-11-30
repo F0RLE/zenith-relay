@@ -1,7 +1,7 @@
 # Zenith Relay documentation
 
-Relay ships a local-first Desktop application. The independent Hosted server
-currently supports a closed installation, not public paid service.
+Use Desktop on your own computer. The separate Hosted server supports closed
+installations only; it is not open to paying customers.
 
 ## Find the right document
 
@@ -55,6 +55,7 @@ zenith-relay/
 |-- .github/                    CI, dependency updates, ownership and security reporting
 |-- crates/relay-core/           Shared Rust runtime and its tests
 |   `-- catalog/                Bundled model policies and export schemas
+|-- shared/frontend/            Common UI styles and pure presentation helpers
 |-- desktop/                    Downloadable, independently built local application
 |   |-- frontend/               React UI, tests, assets and locked dependencies
 |   `-- src-tauri/              Native Rust package, permissions, icons and installers
@@ -79,22 +80,19 @@ zenith-relay/
     `-- screenshots/            Committed product screenshots
 ```
 
-Desktop is distributed as release binaries/installers or built from source. Its
-build does not require Hosted. The web preview builds without Tauri; it reuses
-pure presentation helpers and styles, not Desktop IPC or credentials.
-The existing server crate is under `hosted/server/`; deployment artifacts are planned.
-Shared runtime code stays in `crates/relay-core/`. See the
-[Hosted roadmap](hosted/HOSTED_RELAY_ROADMAP.md) for service delivery.
+Desktop and Hosted build independently. Both use `shared/frontend/` for
+presentation and `crates/relay-core/` for the Rust runtime. Build a matching
+Hosted server and site with the [server guide](../hosted/server/README.md#build-a-deployment-bundle).
 
 ## Local artifacts and private data
 
 | Local paths | Treatment |
 | --- | --- |
-| `desktop/src-tauri/target/`, `crates/relay-core/target/` | Rust build outputs. Cleanup also removes the locally built executable. |
+| `desktop/src-tauri/target/`, `crates/relay-core/target/`, `hosted/server/target/` | Rust build outputs. Full cleanup also removes the locally built executables. |
 | `desktop/frontend/node_modules/`, `hosted/web/node_modules/` | Installed frontend dependencies. |
 | `desktop/frontend/.build/`, `desktop/frontend/dist/`, `hosted/web/dist/` | Frontend build outputs. |
 | Test reports and browser captures | Generated verification artifacts. |
-| `.build/desktop/` | Desktop build log and MSBuild temporary files; included in full cleanup. |
+| `.build/desktop/`, `.build/rust/msbuild-temp/` | Desktop build diagnostics and Rust/Windows temporary files; included in full cleanup. |
 | `.build/output/` | Local exports and saved outputs; preserved by cleanup. |
 | Other root `.build/` contents | Local build worktrees and tool caches; preserved by cleanup. |
 | `.dev-data/` | Private profile data, used only when explicitly configured. |
