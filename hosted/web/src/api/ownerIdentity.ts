@@ -31,18 +31,19 @@ export async function readOwnerLinks(signal: AbortSignal) {
   });
 }
 
-function authorizationUrl(method: OwnerMethod, value: unknown) {
+export function ownerAuthorizationUrl(method: OwnerMethod, value: unknown) {
   if (typeof value !== "string" || value.length > 8192) return;
-  const url = new URL(value);
   const provider = method === "google" ? "https://accounts.google.com/o/oauth2/v2/auth" : "https://oauth.telegram.org/auth";
-  if (!url.username && !url.password && !url.hash && url.origin + url.pathname === provider) return url.href;
+  const url = URL.parse(value);
+  if (url && url.protocol === "https:" && !url.username && !url.password && !url.hash
+    && url.origin + url.pathname === provider) return provider + url.search;
 }
 
 export async function beginOwnerIdentity(method: OwnerMethod, search: string) {
   const target = ownerSignInDestination(search);
   const query = target === "/admin/overview" ? "" : "?" + new URLSearchParams({ return: target });
   const data = await control(`auth/admin/${method}/begin${query}`, { method: "POST" });
-  const url = authorizationUrl(method, data.authorization_url);
+  const url = ownerAuthorizationUrl(method, data.authorization_url);
   if (!url) throw new Error("Owner sign-in not started");
   return url;
 }
@@ -50,7 +51,7 @@ export async function beginOwnerIdentity(method: OwnerMethod, search: string) {
 export function changeOwnerLink(csrf: string, provider: OwnerMethod, action: "link" | "unlink") {
   const path = "admin/identity-links";
   return confirmWithOwner(path, csrf, { provider, action }, path, data =>
-    action === "link" ? authorizationUrl(provider, data.authorization_url) : data.applied === true ? true : undefined);
+    action === "link" ? ownerAuthorizationUrl(provider, data.authorization_url) : data.applied === true ? true : undefined);
 }
 
 export async function finishOwnerIdentity(csrf?: string) {

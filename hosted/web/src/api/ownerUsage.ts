@@ -113,7 +113,8 @@ export function ownerSignInDestination(query: string, reauth = false) {
   if (reauth && params.getAll("reauth").length === 1 && params.get("reauth") === "passkey")
     params.delete("reauth");
   const target = params.get("return");
-  return params.size === 1 && target && ownerReturnTarget(target, reauth) ? target : "/admin/overview";
+  if (params.size !== 1 || !target?.startsWith("/admin/") || !ownerReturnTarget(target, reauth)) return "/admin/overview";
+  return "/admin/" + target.slice("/admin/".length);
 }
 
 function issues(v: unknown, execution: string, accounting: Accounting) {

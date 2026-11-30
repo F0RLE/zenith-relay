@@ -1,16 +1,26 @@
 // Run after building. Intercept all traffic, including the synthetic installation domains.
 import { chromium, expect } from "@playwright/test";
-import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { readFile, readdir } from "node:fs/promises";
+import { extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
 const meta = { api_version: "1", request_id: "aec1d95e-748c-4c09-9d76-844e521adb0d" };
 const types = { js: "text/javascript", css: "text/css", svg: "image/svg+xml", ttf: "font/ttf", woff2: "font/woff2", yaml: "application/yaml" };
 const dist = process.env.RELAY_HOSTED_TEST_WEB ?? fileURLToPath(new URL("../dist", import.meta.url));
 const logoPath = "/api/hosted/v1/public/logo?v=71e234ff747da31a33029708aa3ddbadc4c6eef4c530e94be0a59f87b3ce03b1";
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAADAAAAAgCAYAAABU1PscAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAADJSURBVFhH1c4xDsJADAVRjp4LciGaIIptZhKwjRPJxWtGWu9/PLZtH01hGoVpFKZRmEZhGoVpFIr21/NvvBmiUMQxFbwZolDAIRW8GaZQwDFZvJeikMQxWbyXppDAMRW8maaQwDFZvFeiEMQxWbxXphDEQVfgn4cUAvjRFfjnKYVGHBXBGz8pNOK4b/g2TKERR57huxSFJhx5hG9KFJpwbPvwRaEJR7cPXxQacPhl4z8UGtwyfFFocMvwRWEahWkUplGYRmEahWHebbGvCAQBfNwAAAAASUVORK5CYII=", "base64");
 const inferenceContract = await readFile(new URL("../../server/inference.openapi.yaml", import.meta.url), "utf8");
+const assets = new Map();
+for (const directory of ["assets", "fonts"]) {
+  const root = resolve(dist, directory);
+  for (const file of await readdir(root, { withFileTypes: true })) {
+    const type = types[extname(file.name).slice(1)];
+    if (file.isFile() && typeof type === "string") {
+      assets.set(`/${directory}/${file.name}`, { path: resolve(root, file.name), type });
+    }
+  }
+}
+const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
 
 async function assertBrand(page, selector, name, logo) {
   const brand = page.locator(selector);
@@ -81,11 +91,11 @@ try {
         model: "fixture", revision: "1", effective_at_s: 1780000000,
         rates: { input: "1.000000000000", output: "2.000000000000" }, official: null,
       }] } } });
-      const asset = /^\/(?:assets|fonts)\/[\w./-]+\.(js|css|svg|ttf|woff2|yaml)$/.exec(url.pathname);
+      const asset = assets.get(url.pathname);
       const html = ["/", "/docs", "/legal", "/login", "/setup/owner", "/setup/recovery", "/admin/login", "/admin/profile", "/app/profile"].includes(url.pathname);
       if (!asset && !html) return route.fulfill({ status: 404 });
-      return route.fulfill({ body: await readFile(resolve(dist, html ? "index.html" : url.pathname.slice(1))),
-        contentType: html ? "text/html" : types[asset[1]] });
+      return route.fulfill({ body: await readFile(html ? resolve(dist, "index.html") : asset.path),
+        contentType: html ? "text/html" : asset.type });
     });
     await page.goto(`${origin}/?client=relay`);
     await expect(page.locator("html")).toHaveAttribute("lang", locale);
