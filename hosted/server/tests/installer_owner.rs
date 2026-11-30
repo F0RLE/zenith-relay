@@ -3,7 +3,13 @@ mod support;
 use fixture_files::{FixturePath, executable, operator_path};
 use reqwest::{Certificate, Client, StatusCode};
 use sqlx::PgPool;
-use std::{fs, net::TcpListener, path::Path, process::Command, time::Duration};
+use std::{
+    fs,
+    net::TcpListener,
+    path::Path,
+    process::{Command, Stdio},
+    time::Duration,
+};
 use support::{Cluster, Process, fixture_files, port, ready};
 use zenith_relay_hosted::{config::Config, db, setup};
 
@@ -153,7 +159,6 @@ async fn install_owner_enters_admin_without_a_second_sign_in() {
     let edge_storage = root.join("tls");
     let ca_path = edge_storage.join("pki/authorities/local/root.crt");
     let cert_path = root.join("edge-cert.pem");
-    let caddy_log = root.join("caddy.log");
     drop(reserved);
     let mut edge = Process(
         Command::new(caddy)
@@ -171,17 +176,15 @@ async fn install_owner_enters_admin_without_a_second_sign_in() {
                 routes.to_string_lossy().replace('\\', "/"),
             )
             .env("XDG_CONFIG_HOME", root)
-            .stderr(fs::File::create(&caddy_log).unwrap())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap(),
     );
     let https = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            assert!(
-                edge.0.try_wait().unwrap().is_none(),
-                "edge startup failed: {:?}",
-                fs::read_to_string(&caddy_log).unwrap_or_default()
-            );
+            if let Some(status) = edge.0.try_wait().unwrap() {
+                panic!("Caddy exited before the owner fixture was ready ({status})");
+            }
             if let Ok(pem) = fs::read(&ca_path)
                 && let Ok(cert) = Certificate::from_pem(&pem)
             {
@@ -209,7 +212,7 @@ async fn install_owner_enters_admin_without_a_second_sign_in() {
         }
     })
     .await
-    .unwrap();
+    .expect("the owner fixture did not become ready over HTTPS");
     for path in [
         "/setup/owner",
         "/setup/recovery",

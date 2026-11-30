@@ -102,11 +102,7 @@ impl Edge {
         let (http1, http2) = timeout(Duration::from_secs(12), async {
             loop {
                 if let Some(status) = child.0.try_wait().unwrap() {
-                    let detail = fs::read_to_string(&log).unwrap_or_default();
-                    panic!(
-                        "Caddy exited during startup ({status}): {:?}",
-                        detail.lines().take(12).collect::<Vec<_>>()
-                    );
+                    panic!("Caddy exited before the edge fixture was ready ({status})");
                 }
                 if let Ok(bytes) = fs::read(&ca)
                     && let Ok(root_pem) = Certificate::from_pem(&bytes)

@@ -499,10 +499,7 @@ async fn recover(#[allow(unused_mut)] mut archive: Archive) {
     restored.start();
     let admin = PgPool::connect(&restored.dsn("fixture_boot"))
         .await
-        .unwrap_or_else(|error| {
-            let log = fs::read_to_string(restored.temp.path().join("pg.log")).unwrap_or_default();
-            panic!("isolated recovery connection failed: {error}; PostgreSQL log: {log:?}");
-        });
+        .expect("connect to the recovered PostgreSQL fixture");
     assert!(
         sqlx::query_scalar::<_, bool>(
             "SELECT NOT pg_is_in_recovery() AND pg_last_wal_replay_lsn() = $1::pg_lsn",
