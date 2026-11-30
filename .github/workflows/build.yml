@@ -306,22 +306,24 @@ jobs:
           cargo clippy --locked --manifest-path hosted/server/Cargo.toml --features caddy-tests --all-targets -- -D warnings
           cargo test --locked --manifest-path hosted/server/Cargo.toml -p zenith-relay-vault-envelope
           # Keep independent load fixtures from contending for the same runner.
-          isolated=(
-            edge_proxy_cases::websocket_load::hosted_websocket_capacity_1000_with_caddy
+          socket_load=edge_proxy_cases::websocket_load::hosted_websocket_capacity_1000_with_caddy
+          workspace_load=(
             workspace_dispatch_cases::two_text_workers_share_workspace_limits_and_idempotency
             workspace_dispatch_cases::two_text_workers_serve_small_workspaces_under_continuous_shared_supply_load
           )
           cases=$(cargo test --locked --manifest-path hosted/server/Cargo.toml --features caddy-tests \
             --test request_selection -- --ignored --list)
           skip=()
-          for name in "${isolated[@]}"; do
+          for name in "$socket_load" "${workspace_load[@]}"; do
             grep -Fxq "$name: test" <<< "$cases"
             skip+=(--skip "$name")
           done
+          cargo test --locked --manifest-path hosted/server/Cargo.toml --features caddy-tests \
+            --test request_selection -- --ignored --exact --test-threads=1 --show-output "${workspace_load[@]}"
           cargo test --locked --manifest-path hosted/server/Cargo.toml --features caddy-tests --no-fail-fast \
             -- --include-ignored --test-threads=2 "${skip[@]}"
           cargo test --locked --manifest-path hosted/server/Cargo.toml --features caddy-tests \
-            --test request_selection -- --ignored --exact --test-threads=1 "${isolated[@]}"
+            --test request_selection -- --ignored --exact --test-threads=1 "$socket_load"
           test ! -e desktop
 
   build:

@@ -548,7 +548,7 @@ async fn only_live_authorized_waiters_can_precede_a_claim() {
     assert_eq!(attempts, 1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
 async fn two_text_workers_serve_small_workspaces_under_continuous_shared_supply_load() {
     use text_stream_fixture::{StreamWriter, delta, qualifier, qualify, response_event, usage};
@@ -596,6 +596,7 @@ async fn two_text_workers_serve_small_workspaces_under_continuous_shared_supply_
     let mut traffic = JoinSet::new();
     for lane in 0..LANES {
         let http = f.http.clone();
+        let db = f.admin.clone();
         let url = workers[lane % 2].1.clone();
         let key = keys[lane % keys.len()].clone();
         let stop = stop.clone();
@@ -603,7 +604,7 @@ async fn two_text_workers_serve_small_workspaces_under_continuous_shared_supply_
             let mut completed = 0;
             while !stop.load(SeqCst) {
                 let op = format!("load-lane-{lane}-{completed}");
-                load_response(&http, &url, &key, &op).await;
+                load_response(&http, &db, &url, &key, &op).await;
                 completed += 1;
             }
             completed
@@ -626,8 +627,14 @@ async fn two_text_workers_serve_small_workspaces_under_continuous_shared_supply_
             let a = format!("load-quiet-a-{round}");
             let b = format!("load-quiet-b-{round}");
             let (left, right) = tokio::join!(
-                load_response(&f.http, &workers[round % 2].1, &quiet[0], &a),
-                load_response(&f.http, &workers[(round + 1) % 2].1, &quiet[1], &b),
+                load_response(&f.http, &f.admin, &workers[round % 2].1, &quiet[0], &a),
+                load_response(
+                    &f.http,
+                    &f.admin,
+                    &workers[(round + 1) % 2].1,
+                    &quiet[1],
+                    &b
+                ),
             );
             delays.extend([left.1, right.1]);
             for receipt in [left.0, right.0] {
@@ -689,15 +696,30 @@ async fn two_text_workers_serve_small_workspaces_under_continuous_shared_supply_
 
 async fn load_response(
     http: &reqwest::Client,
+    db: &PgPool,
     url: &str,
     bearer: &str,
     op: &str,
 ) -> (Uuid, Duration) {
     let start = tokio::time::Instant::now();
-    let response = submit_text(http, url, bearer, op, false)
-        .send()
-        .await
-        .unwrap_or_else(|error| panic!("{op} after {:?}: {error}", start.elapsed()));
+    let response = match submit_text(http, url, bearer, op, false).send().await {
+        Ok(response) => response,
+        Err(error) => {
+            let elapsed = start.elapsed();
+            let counts = sqlx::query_as::<_, (String, i64, i64)>(
+                "SELECT execution, count(*), count(*) FILTER (WHERE dispatch_wait_until>now())
+                 FROM relay_hosted.text_requests WHERE closed_at IS NULL GROUP BY execution",
+            )
+            .fetch_all(db);
+            let open = tokio::time::timeout(Duration::from_millis(250), counts)
+                .await
+                .ok()
+                .and_then(Result::ok);
+            panic!(
+                "{op} after {elapsed:?}: {error:?}; open requests (state, total, waiting): {open:?}"
+            );
+        }
+    };
     assert_eq!(response.status(), 200, "{op}");
     let id = request_id(&response);
     assert_eq!(

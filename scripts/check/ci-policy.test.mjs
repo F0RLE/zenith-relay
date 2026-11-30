@@ -69,9 +69,11 @@ test("Hosted capacity and shared-worker scenarios still run as required checks",
   expect(server.run).toContain("edge_proxy_cases::websocket_load::hosted_websocket_capacity_1000_with_caddy");
   expect(server.run).toContain("workspace_dispatch_cases::two_text_workers_share_workspace_limits_and_idempotency");
   expect(server.run).toContain("workspace_dispatch_cases::two_text_workers_serve_small_workspaces_under_continuous_shared_supply_load");
+  expect(server.run).toContain('for name in "$socket_load" "${workspace_load[@]}"; do');
   expect(server.run).toContain('grep -Fxq "$name: test" <<< "$cases"');
   expect(server.run).toContain('skip+=(--skip "$name")');
-  expect(server.run).toContain('--test request_selection -- --ignored --exact --test-threads=1 "${isolated[@]}"');
+  expect(server.run).toContain('--test request_selection -- --ignored --exact --test-threads=1 --show-output "${workspace_load[@]}"');
+  expect(server.run).toContain('--test request_selection -- --ignored --exact --test-threads=1 "$socket_load"');
 });
 
 test("Hosted HTTPS checks verify the documented Caddy archive before running it", () => {
