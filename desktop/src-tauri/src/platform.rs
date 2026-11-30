@@ -28,6 +28,7 @@ pub fn default_codex_home() -> PathBuf {
     resolve_codex_home().unwrap_or_else(|error| panic!("{error}"))
 }
 
+/// Same-user launch settings select the local OpenCode profile; IPC carries no path override.
 pub fn default_opencode_config_path() -> PathBuf {
     opencode_config_path(
         env::var_os("OPENCODE_CONFIG"),

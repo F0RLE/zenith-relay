@@ -14,7 +14,7 @@ use crate::{
     CandidateHealth, CandidateKind, CandidateQuota, CandidateScope, Error, ModelRegistry,
     ModelRules, PoolScheduler, Result, RuntimeCandidate, RuntimeMixedLocalKey, SourceConnector,
 };
-use sha2::{Digest, Sha256};
+use ring::{hmac, rand::SystemRandom};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
@@ -265,7 +265,10 @@ impl GatewayRuntime {
             .clone()
             .unwrap_or_else(|| scheduler.migrated_pool_routing());
         scheduler.set_pool_routing(policy)?;
-        let key_parts = build_keys(keys)?;
+        // The verifier and its key never leave this runtime; clients keep the same tokens.
+        let key_mac = hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
+            .map_err(|_| Error::Validation("could not initialize gateway authentication".into()))?;
+        let key_parts = build_keys(keys, &key_mac)?;
         validate_reachability(
             reachability_requirement,
             &source_state,
@@ -350,6 +353,7 @@ impl GatewayRuntime {
                 team_breaker_callback: Arc::new(Mutex::new(Arc::new(|_| {}))),
                 passive_quotas: Mutex::new(account_parts.passive_quotas),
             },
+            key_mac,
             keys: key_parts.runtime_keys,
             model_state,
             scheduler: Arc::new(Mutex::new(scheduler)),

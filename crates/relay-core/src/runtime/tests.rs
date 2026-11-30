@@ -24,6 +24,38 @@ mod policy;
 mod rotation_debug;
 mod usage_observations;
 
+#[test]
+fn local_gateway_authentication_does_not_reuse_verifiers_across_runtimes() {
+    let make_runtime = || {
+        GatewayRuntime::from_pool(
+            vec![RuntimeSource::unrestricted(source(
+                "source-1",
+                "synthetic-source-secret",
+                &["gpt-test"],
+            ))],
+            vec![RuntimeLocalKey::unrestricted(key("key-1", "local-secret"))],
+            GatewayRuntimeOptions::default(),
+            Arc::new(|_| {}),
+        )
+        .unwrap()
+    };
+    let first = make_runtime();
+    let second = make_runtime();
+
+    assert_ne!(
+        first.keys[0].secret_tag.as_ref(),
+        second.keys[0].secret_tag.as_ref()
+    );
+    for runtime in [first, second] {
+        assert_eq!(
+            runtime.authenticate_secret("local-secret").unwrap().id,
+            "key-1"
+        );
+        assert!(runtime.authenticate_secret("wrong-secret").is_none());
+        assert!(runtime.authenticate_secret("").is_none());
+    }
+}
+
 fn usage_revision(runtime: &GatewayRuntime) -> crate::accounts::TokenDispatchRevision {
     use futures_util::FutureExt;
     let authority = &runtime.account_state.executors["account-1"].token_authority;

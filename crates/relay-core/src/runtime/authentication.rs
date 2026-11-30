@@ -48,10 +48,12 @@ impl GatewayRuntime {
         if secret.is_empty() || secret.len() > 4_096 {
             return None;
         }
-        let candidate: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
+        let candidate = hmac::sign(&self.key_mac, secret.as_bytes());
         self.keys
             .iter()
-            .find(|key| key.enabled && bool::from(candidate.ct_eq(&key.secret_hash)))
+            .find(|key| {
+                key.enabled && bool::from(candidate.as_ref().ct_eq(key.secret_tag.as_ref()))
+            })
             .map(|key| self.authenticated_key(key))
     }
 

@@ -203,6 +203,7 @@ async fn read_proxy_check_body(
     // Only the chosen proxy receives its credentials; no account/API key is used.
     let client = proxy
         .apply(reqwest::Client::builder().no_proxy())
+        .https_only(!cfg!(test))
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(timeout.min(Duration::from_secs(6)))
         .timeout(timeout)
@@ -308,8 +309,8 @@ mod tests {
             "synthetic".into(),
             &proxy,
             1,
-            "http://unreachable.invalid/trace",
-            "http://unreachable.invalid/unavailable/",
+            "http://127.0.0.1:1/trace",
+            "http://127.0.0.1:1/unavailable/",
             None,
         )
         .await;
@@ -344,8 +345,8 @@ mod tests {
             "synthetic".into(),
             &proxy,
             1,
-            "http://unreachable.invalid/trace",
-            "http://unreachable.invalid/",
+            "http://127.0.0.1:1/trace",
+            "http://127.0.0.1:1/",
             None,
         )
         .await;
@@ -408,7 +409,7 @@ mod tests {
                 get(|| async {
                     (
                         StatusCode::FOUND,
-                        [("location", "http://unreachable.invalid/trace")],
+                        [("location", "http://127.0.0.1:1/trace")],
                     )
                 }),
             )
@@ -442,7 +443,7 @@ mod tests {
         let mut timing = ProxyCheckTiming::default();
         let check_result = proxy_check_request(
             &proxy,
-            "http://unreachable.invalid/trace",
+            "http://127.0.0.1:1/trace",
             Duration::from_secs(2),
             Instant::now(),
             &mut timing,
@@ -462,7 +463,7 @@ mod tests {
             assert_eq!(
                 proxy_check_request(
                     &proxy,
-                    &format!("http://unreachable.invalid/{path}"),
+                    &format!("http://127.0.0.1:1/{path}"),
                     Duration::from_millis(100),
                     Instant::now(),
                     &mut ProxyCheckTiming::default(),

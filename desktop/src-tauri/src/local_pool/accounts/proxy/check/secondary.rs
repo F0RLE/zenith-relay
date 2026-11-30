@@ -73,12 +73,9 @@ mod tests {
             "synthetic".into(),
             &proxy,
             1,
-            "http://unreachable.invalid/trace",
-            "http://unreachable.invalid/",
-            Some((
-                "http://unreachable.invalid/invalid",
-                "http://unreachable.invalid/ipv6",
-            )),
+            "http://127.0.0.1:1/trace",
+            "http://127.0.0.1:1/",
+            Some(("http://127.0.0.1:1/invalid", "http://127.0.0.1:1/ipv6")),
         )
         .await;
         assert_eq!(result.ipv4.unwrap().to_string(), "203.0.113.9");
@@ -93,12 +90,9 @@ mod tests {
             "synthetic".into(),
             &proxy,
             2,
-            "http://unreachable.invalid/trace",
-            "http://unreachable.invalid/",
-            Some((
-                "http://unreachable.invalid/invalid",
-                "http://unreachable.invalid/invalid",
-            )),
+            "http://127.0.0.1:1/trace",
+            "http://127.0.0.1:1/",
+            Some(("http://127.0.0.1:1/invalid", "http://127.0.0.1:1/invalid")),
         )
         .await;
         assert!(unavailable.error_code.is_none());

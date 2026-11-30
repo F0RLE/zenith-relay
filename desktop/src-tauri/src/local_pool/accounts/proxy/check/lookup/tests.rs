@@ -70,7 +70,7 @@ async fn enrichment_uses_the_selected_proxy_and_the_explicit_observed_ip() {
         &proxy,
         "203.0.113.9".parse().unwrap(),
         Some("NL"),
-        "http://unreachable.invalid/",
+        "http://127.0.0.1:1/",
         Duration::from_secs(1),
     )
     .await
@@ -81,7 +81,7 @@ async fn enrichment_uses_the_selected_proxy_and_the_explicit_observed_ip() {
             &proxy,
             "203.0.113.10".parse().unwrap(),
             Some("NL"),
-            "http://unreachable.invalid/",
+            "http://127.0.0.1:1/",
             Duration::from_secs(1)
         )
         .await

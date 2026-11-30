@@ -17,19 +17,16 @@ pub fn cleanup_expired_previews(state_root: &Path) -> Result<usize, String> {
         if !file_type.is_file() || file_type.is_symlink() {
             continue;
         }
-        let path = directory_entry.path();
-        let Some(session_id) = path.file_stem().and_then(|file_stem| file_stem.to_str()) else {
+        let name = directory_entry.file_name();
+        let Some(session_id) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
             continue;
         };
-        if path
-            .extension()
-            .and_then(|file_extension| file_extension.to_str())
-            != Some("json")
-            || validate_id(session_id, "repair_").is_err()
+        if validate_id(session_id, "repair_").is_err()
             || directory_entry.metadata().map_err(io_error)?.len() > MAX_REPAIR_MANIFEST_BYTES
         {
             continue;
         }
+        let path = directory.join(&name);
         let Ok(snapshot) =
             crate::files::read_regular_file_bounded(&path, MAX_REPAIR_MANIFEST_BYTES)
                 .map_err(io_error)
@@ -74,11 +71,12 @@ pub(super) fn cleanup_history_repair_backups_preserving(
         if validate_id(&name, "history_repair_").is_err() {
             continue;
         }
-        let Some(created_at_ms) = backup_created_at_ms(&directory_entry.path()) else {
+        let path = backup_root.join(&name);
+        let Some(created_at_ms) = backup_created_at_ms(&path) else {
             // Preserve backups without a completed-creation record.
             continue;
         };
-        backups.push((created_at_ms, name, directory_entry.path()));
+        backups.push((created_at_ms, name, path));
     }
     backups.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
     let mut keep = HashSet::new();

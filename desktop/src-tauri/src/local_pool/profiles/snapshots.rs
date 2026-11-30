@@ -56,20 +56,21 @@ fn list_with(backup_root: &Path, secrets: &impl SecretBackend) -> Result<Profile
     let mut invalid_count = 0;
     for directory_entry in fs::read_dir(&root).map_err(io::io_error)? {
         let directory_entry = directory_entry.map_err(io::io_error)?;
-        if !directory_entry.file_type().map_err(io::io_error)?.is_file()
-            || directory_entry
-                .path()
-                .extension()
-                .and_then(|file_extension| file_extension.to_str())
-                != Some("json")
-        {
+        if !directory_entry.file_type().map_err(io::io_error)?.is_file() {
             continue;
         }
-        let path = directory_entry.path();
-        let stem = path
+        let name = directory_entry.file_name();
+        if Path::new(&name).extension() != Some(std::ffi::OsStr::new("json")) {
+            continue;
+        }
+        let stem = Path::new(&name)
             .file_stem()
-            .and_then(|file_stem| file_stem.to_str())
+            .and_then(std::ffi::OsStr::to_str)
             .unwrap_or_default();
+        let Ok(path) = io::metadata_path(backup_root, stem) else {
+            invalid_count += 1;
+            continue;
+        };
         let snapshot_record = read_record(&path).and_then(|(snapshot_record, _)| {
             validate_record(&snapshot_record, stem)?;
             let snapshot_payload = load_payload(&snapshot_record, secrets)?;

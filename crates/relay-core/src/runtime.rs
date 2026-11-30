@@ -24,6 +24,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 #[cfg(test)]
 use reqwest::StatusCode;
+use ring::hmac;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -126,6 +127,7 @@ pub struct GatewayRuntime {
     http_recovery: http_recovery::HttpRecovery,
     source_state: RuntimeSourceState,
     account_state: RuntimeAccountState,
+    key_mac: hmac::Key,
     keys: Vec<RuntimeKey>,
     model_state: RuntimeModelState,
     scheduler: Arc<Mutex<PoolScheduler>>,
@@ -360,7 +362,7 @@ struct RuntimeKey {
     id: String,
     upstream_protocol: RwLock<UpstreamProtocolPolicy>,
     enabled: bool,
-    secret_hash: [u8; 32],
+    secret_tag: hmac::Tag,
     scope: Arc<RwLock<CandidateScope>>,
     scope_revision: Arc<AtomicU64>,
     model_rules: ModelRules,

@@ -1,5 +1,6 @@
 # Public account endpoints exclude URL credentials/query/fragment and remote
-# plaintext HTTP. Diagnostic roots are explicit local CLI operator selections.
+# plaintext HTTP. Diagnostic roots and Desktop OpenCode configuration paths
+# are explicit same-user selections, not request inputs.
 name: f0rle/zenith-relay-boundaries
 version: 0.0.1
 library: true

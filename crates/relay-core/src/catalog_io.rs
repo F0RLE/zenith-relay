@@ -36,15 +36,21 @@ pub(crate) fn read_json<T: DeserializeOwned>(
 
 pub(crate) fn read_bytes(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, CatalogIoError> {
     let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    let metadata = match fs::metadata(path) {
+    let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(CatalogIoError::Io),
     };
+    if !metadata.is_file() {
+        return Err(CatalogIoError::Io);
+    }
     if metadata.len() > limit {
         return Err(CatalogIoError::TooLarge);
     }
     let file = File::open(path).map_err(|_| CatalogIoError::Io)?;
+    if !file.metadata().map_err(|_| CatalogIoError::Io)?.is_file() {
+        return Err(CatalogIoError::Io);
+    }
     let mut bytes = Vec::with_capacity(max_bytes.min(64 * 1024));
     bounded_read::read_to_end(file, limit, &mut bytes).map_err(|error| match error {
         bounded_read::Error::TooLarge => CatalogIoError::TooLarge,
@@ -80,13 +86,17 @@ pub(crate) fn write_json_if_changed<T: Serialize>(
 }
 
 fn existing_bytes_equal(path: &Path, expected: &[u8], max_bytes: usize) -> bool {
+    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
     let Ok(file) = File::open(path) else {
         return false;
     };
     let Ok(metadata) = file.metadata() else {
         return false;
     };
-    if metadata.len() != expected.len() as u64
+    if !metadata.is_file()
+        || metadata.len() != expected.len() as u64
         || metadata.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX)
     {
         return false;
@@ -172,6 +182,21 @@ mod tests {
         assert!(write_json_if_changed(&path, &catalog, 64).unwrap());
         assert!(!write_json_if_changed(&path, &catalog, 64).unwrap());
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_reads_do_not_follow_links_and_publish_replaces_only_the_cache_leaf() {
+        let root = TestDirectory::new();
+        let target = root.path("target.json");
+        let cache = root.path("catalog.json");
+        fs::write(&target, b"true").unwrap();
+        std::os::unix::fs::symlink(&target, &cache).unwrap();
+
+        assert_eq!(read_bytes(&cache, 16), Err(CatalogIoError::Io));
+        assert!(write_json_if_changed(&cache, &true, 16).unwrap());
+        assert!(cache.symlink_metadata().unwrap().is_file());
+        assert_eq!(fs::read(target).unwrap(), b"true");
     }
 
     #[test]

@@ -1,7 +1,10 @@
 use super::*;
 use crate::UpstreamProtocolPolicy;
 
-pub(super) fn build_keys(keys: Vec<RuntimeMixedLocalKey>) -> Result<KeyRuntimeParts> {
+pub(super) fn build_keys(
+    keys: Vec<RuntimeMixedLocalKey>,
+    key_mac: &hmac::Key,
+) -> Result<KeyRuntimeParts> {
     let mut runtime_keys = Vec::new();
     let mut configured_rules = Vec::new();
     let mut key_ids = HashSet::new();
@@ -44,7 +47,7 @@ pub(super) fn build_keys(keys: Vec<RuntimeMixedLocalKey>) -> Result<KeyRuntimePa
             id: key.key.id,
             upstream_protocol: RwLock::new(UpstreamProtocolPolicy::Auto),
             enabled: key.enabled,
-            secret_hash: Sha256::digest(key.key.secret.as_bytes()).into(),
+            secret_tag: hmac::sign(key_mac, key.key.secret.as_bytes()),
             scope: Arc::new(RwLock::new(scope)),
             scope_revision: Arc::new(AtomicU64::new(0)),
             model_rules: base_model_rules,

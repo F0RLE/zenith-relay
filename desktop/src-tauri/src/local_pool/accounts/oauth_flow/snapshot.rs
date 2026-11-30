@@ -18,18 +18,26 @@ pub(super) fn load_snapshots(root: &Path) -> Result<Vec<PendingSnapshot>, OAuthF
     let mut snapshots = Vec::new();
     for directory_entry in fs::read_dir(&directory).map_err(|_| snapshot_io())? {
         let directory_entry = directory_entry.map_err(|_| snapshot_io())?;
-        let path = directory_entry.path();
-        if path.extension().and_then(|extension| extension.to_str()) == Some("tmp") {
-            remove_snapshot(&path).map_err(|_| recovery_required())?;
+        let name = directory_entry.file_name();
+        let name = name.to_str().ok_or_else(recovery_required)?;
+        if let Some(stem) = name.strip_suffix(".tmp") {
+            let name = if let Some(nonce) = stem.strip_prefix(".relay-write-") {
+                let uuid = Uuid::try_parse(nonce).map_err(|_| recovery_required())?;
+                if uuid.simple().to_string() != nonce {
+                    return Err(recovery_required());
+                }
+                format!(".relay-write-{}.tmp", uuid.simple())
+            } else {
+                let login_id = validate_login_id(stem).map_err(|_| recovery_required())?;
+                if login_id != stem {
+                    return Err(recovery_required());
+                }
+                format!("{login_id}.tmp")
+            };
+            remove_snapshot(&directory.join(name)).map_err(|_| recovery_required())?;
             continue;
         }
-        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
-            return Err(recovery_required());
-        }
-        let login_id = path
-            .file_stem()
-            .and_then(|file_stem| file_stem.to_str())
-            .ok_or_else(recovery_required)?;
+        let login_id = name.strip_suffix(".json").ok_or_else(recovery_required)?;
         let login_id = validate_login_id(login_id).map_err(|_| recovery_required())?;
         snapshots.push(read_snapshot(root, &login_id)?);
     }
@@ -213,4 +221,29 @@ fn recovery_required() -> OAuthFlowError {
         OAuthFlowErrorCode::RecoveryRequired,
         "OAuth pending state requires recovery",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_removes_only_known_staging_files() {
+        let root = crate::files::test_temp_root("oauth-pending-cleanup");
+        let directory = pending_directory(&root);
+        ensure_pending_directory(&directory).unwrap();
+        for name in [
+            "49ed8f83-b772-4dfd-b436-db8eb9416754.tmp",
+            ".relay-write-49ed8f83b7724dfdb436db8eb9416754.tmp",
+        ] {
+            fs::write(directory.join(name), b"staged").unwrap();
+        }
+        assert!(load_snapshots(&root).unwrap().is_empty());
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        let unrelated = directory.join("unrelated.tmp");
+        fs::write(&unrelated, b"keep").unwrap();
+        assert!(load_snapshots(&root).is_err());
+        assert_eq!(fs::read(unrelated).unwrap(), b"keep");
+        fs::remove_dir_all(root).unwrap();
+    }
 }
