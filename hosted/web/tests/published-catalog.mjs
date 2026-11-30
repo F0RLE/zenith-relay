@@ -31,11 +31,9 @@ export async function checkPublishedCatalog({ a,b,owner,origin,api,ownerRead,iss
   await expect(owner.getByRole("heading",{name:"Connections"})).toBeVisible();
   const tab = name => owner.getByRole("group", { name: "Connections sections" }).getByRole("button", { name, exact: true });
   await expect(tab("Accounts")).toHaveAttribute("aria-pressed", "true");
-  await owner.getByRole("button", { name: "Sign in", exact: true }).click();
-  const signIn = owner.getByRole("dialog", { name: "Provider sign-in", exact: true });
-  await expect(signIn).toContainText("No provider account sign-in methods are available on this server.");
-  await signIn.getByRole("button", { name: "Open API sources", exact: true }).click();
-  await expect(tab("API sources")).toBeFocused();
+  const signIn = owner.getByRole("button", { name: "Sign in", exact: true });
+  await expect(signIn).toBeDisabled();
+  await expect(signIn).toHaveAccessibleDescription("Provider account sign-in and import are unavailable.");
   await tab("Proxies").click();
   await expect(owner.getByRole("article", { name: "Test connection", exact: true })).toContainText("Proxy assigned");
   await tab("API sources").click();
