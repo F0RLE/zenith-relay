@@ -100,7 +100,7 @@ pub(crate) async fn forget_hosted_device(
     let _copy = copy::COPYING.lock().await;
     let state = state.inner().clone();
     local(&window, move || {
-        if crate::local_pool::hosted_copy::load(&state)?.is_some() {
+        if !crate::local_pool::hosted_copy::load(&state)?.is_empty() {
             return Err("copy_review_pending");
         }
         forget(&invitation)

@@ -439,6 +439,24 @@ fn symlinked_library_is_never_modified() {
     assert!(!fixture.profile().exists());
 }
 
+#[cfg(windows)]
+#[test]
+fn junction_linked_library_is_never_modified() {
+    let fixture = Fixture::new();
+    fixture.write_meta(Some("other"));
+    let link = fixture.root.join("linked-library");
+    let metadata = fixture.library.join("_meta.json");
+    let before = fs::read(&metadata).unwrap();
+    junction::create(&fixture.library, &link).unwrap();
+    let result = apply(&link, &fixture.recovery, &config("pool/model"), true);
+    junction::delete(&link).unwrap();
+
+    assert_eq!(result.unwrap_err().code, ErrorCode::ProfileRestoreBlocked);
+    assert_eq!(fs::read(metadata).unwrap(), before);
+    assert!(!fixture.profile().exists());
+    assert!(!fixture.recovery.exists());
+}
+
 #[test]
 fn metadata_rejects_duplicate_or_unsafe_ids() {
     let fixture = Fixture::new();

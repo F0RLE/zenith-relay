@@ -52,34 +52,17 @@ impl ProcessAccountLocks {
         &self,
         local_account_id: &str,
     ) -> Result<ProcessAccountGuard, ProcessLockError> {
-        validate_local_account_id(local_account_id)?;
-        let lock_dir = self.root.join("locks");
-        ensure_lock_dir(&lock_dir)?;
-        let path = lock_path(&lock_dir, local_account_id);
+        let path = self.account_lock_path(local_account_id)?;
         let deadline = Instant::now() + Duration::from_millis(self.config.wait_timeout_ms);
         loop {
-            let owner = LockOwner {
-                owner_token: Uuid::new_v4().hyphenated().to_string(),
-                created_at_ms: now_ms(),
-                process_id: std::process::id(),
-            };
-            match create_lock(&path, &owner) {
-                Ok(()) => {
-                    return Ok(ProcessAccountGuard {
-                        path,
-                        owner_token: owner.owner_token,
-                    });
-                }
-                Err(CreateLockError::Exists) => {
-                    let _ = recover_stale_lock(&path, self.config.stale_after_ms);
-                    if Instant::now() >= deadline {
-                        return Err(ProcessLockError::Timeout);
-                    }
-                    sleep(Duration::from_millis(self.config.poll_interval_ms)).await;
-                }
-                Err(CreateLockError::Unsafe) => return Err(ProcessLockError::UnsafePath),
-                Err(CreateLockError::Io) => return Err(ProcessLockError::Io),
+            if let Some(owner_token) = try_create_lock(&path)? {
+                return Ok(ProcessAccountGuard { path, owner_token });
             }
+            let _ = recover_stale_lock(&path, self.config.stale_after_ms);
+            if Instant::now() >= deadline {
+                return Err(ProcessLockError::Timeout);
+            }
+            sleep(Duration::from_millis(self.config.poll_interval_ms)).await;
         }
     }
 
@@ -92,33 +75,23 @@ impl ProcessAccountLocks {
         &self,
         local_account_id: &str,
     ) -> Result<Option<ProcessAccountGuard>, ProcessLockError> {
-        validate_local_account_id(local_account_id)?;
-        let lock_dir = self.root.join("locks");
-        ensure_lock_dir(&lock_dir)?;
-        let path = lock_path(&lock_dir, local_account_id);
+        let path = self.account_lock_path(local_account_id)?;
         for _ in 0..2 {
-            let owner = LockOwner {
-                owner_token: Uuid::new_v4().hyphenated().to_string(),
-                created_at_ms: now_ms(),
-                process_id: std::process::id(),
-            };
-            match create_lock(&path, &owner) {
-                Ok(()) => {
-                    return Ok(Some(ProcessAccountGuard {
-                        path,
-                        owner_token: owner.owner_token,
-                    }));
-                }
-                Err(CreateLockError::Exists) => {
-                    if !recover_stale_lock(&path, self.config.stale_after_ms)? {
-                        return Ok(None);
-                    }
-                }
-                Err(CreateLockError::Unsafe) => return Err(ProcessLockError::UnsafePath),
-                Err(CreateLockError::Io) => return Err(ProcessLockError::Io),
+            if let Some(owner_token) = try_create_lock(&path)? {
+                return Ok(Some(ProcessAccountGuard { path, owner_token }));
+            }
+            if !recover_stale_lock(&path, self.config.stale_after_ms)? {
+                break;
             }
         }
         Ok(None)
+    }
+
+    fn account_lock_path(&self, local_account_id: &str) -> Result<PathBuf, ProcessLockError> {
+        validate_local_account_id(local_account_id)?;
+        let lock_dir = self.root.join("locks");
+        ensure_lock_dir(&lock_dir)?;
+        Ok(lock_path(&lock_dir, local_account_id))
     }
 }
 
@@ -158,16 +131,15 @@ pub(super) struct LockOwner {
     pub(super) process_id: u32,
 }
 
-enum CreateLockError {
-    Exists,
-    Io,
-    Unsafe,
-}
-
-fn create_lock(path: &Path, owner: &LockOwner) -> Result<(), CreateLockError> {
-    let bytes = serde_json::to_vec(owner).map_err(|_| CreateLockError::Io)?;
+fn try_create_lock(path: &Path) -> Result<Option<String>, ProcessLockError> {
+    let owner = LockOwner {
+        owner_token: Uuid::new_v4().hyphenated().to_string(),
+        created_at_ms: now_ms(),
+        process_id: std::process::id(),
+    };
+    let bytes = serde_json::to_vec(&owner).map_err(|_| ProcessLockError::Io)?;
     if bytes.len() as u64 > MAX_LOCK_BYTES {
-        return Err(CreateLockError::Io);
+        return Err(ProcessLockError::Io);
     }
     let mut file = match fs::OpenOptions::new()
         .write(true)
@@ -184,20 +156,20 @@ fn create_lock(path: &Path, owner: &LockOwner) -> Result<(), CreateLockError> {
                 Ok(metadata)
                     if metadata.file_type().is_file() && !metadata.file_type().is_symlink() =>
                 {
-                    Err(CreateLockError::Exists)
+                    Ok(None)
                 }
-                Ok(_) => Err(CreateLockError::Unsafe),
-                Err(_) if retry_if_missing => Err(CreateLockError::Exists),
-                Err(_) => Err(CreateLockError::Io),
+                Ok(_) => Err(ProcessLockError::UnsafePath),
+                Err(_) if retry_if_missing => Ok(None),
+                Err(_) => Err(ProcessLockError::Io),
             };
         }
     };
     if file.write_all(&bytes).is_err() || file.sync_all().is_err() {
         drop(file);
         let _ = fs::remove_file(path);
-        return Err(CreateLockError::Io);
+        return Err(ProcessLockError::Io);
     }
-    Ok(())
+    Ok(Some(owner.owner_token))
 }
 
 fn recover_stale_lock(path: &Path, stale_after_ms: u64) -> Result<bool, ProcessLockError> {

@@ -4,6 +4,7 @@ use super::credentials::{CredentialStore, StoredCodexCredentials, totp_code};
 use super::exports::normalize_one_account_id;
 use super::import_orchestrator::credential_local_error;
 use crate::local_pool::error::{CommandError, ErrorCode, LocalPoolError};
+use crate::local_pool::models::GatewaySettings;
 use crate::local_pool::runtime::current_time_ms;
 use crate::local_pool::state::DesktopState;
 use serde::{Deserialize, Serialize};
@@ -147,8 +148,14 @@ fn login_note_account_id(account_id: &str, state: &DesktopState) -> Result<Strin
             "account was not found",
         ));
     }
-    Ok(store
-        .gateway()
+    Ok(login_notes_owner_id(store.gateway(), account_id).to_owned())
+}
+
+pub(super) fn login_notes_owner_id<'a>(
+    gateway: &'a GatewaySettings,
+    account_id: &'a str,
+) -> &'a str {
+    gateway
         .account_route_group(account_id)
         .and_then(|group| {
             group
@@ -156,9 +163,7 @@ fn login_note_account_id(account_id: &str, state: &DesktopState) -> Result<Strin
                 .as_ref()
                 .or_else(|| group.account_ids.first())
         })
-        .map(String::as_str)
-        .unwrap_or(account_id)
-        .to_string())
+        .map_or(account_id, String::as_str)
 }
 
 pub(in crate::local_pool) fn shared_login_credentials(

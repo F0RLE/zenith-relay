@@ -1,3 +1,4 @@
+use super::settings::Application;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::time::Duration;
 use std::{
@@ -9,10 +10,7 @@ mod version;
 pub(crate) use version::{model_identity_support, native_connection_support};
 
 pub(crate) fn is_claude_desktop_running() -> Result<bool, String> {
-    Ok(super::process::codex_process_system()?
-        .processes()
-        .values()
-        .any(super::process::is_claude_desktop_process))
+    super::process::is_application_running(Application::ClaudeDesktop)
 }
 
 pub(super) fn is_desktop_executable(path: &Path) -> bool {
@@ -77,11 +75,8 @@ fn desktop_version(path: &Path) -> Option<(Vec<u64>, bool, String)> {
 
 fn desktop_executable() -> Option<PathBuf> {
     desktop_candidates().into_iter().find_map(|path| {
-        let path = super::settings::validate_path(
-            super::settings::Application::ClaudeDesktop,
-            path.to_str()?,
-        )
-        .ok()?;
+        let path =
+            super::settings::validate_path(Application::ClaudeDesktop, path.to_str()?).ok()?;
         std::fs::canonicalize(path).ok()
     })
 }
@@ -110,7 +105,7 @@ fn packaged_launch_target() -> Result<String, String> {
     let target = packaged_target(&output_text).ok_or_else(|| {
         "Claude Desktop was not found. Install Claude Desktop, not the Claude Code CLI".to_string()
     })?;
-    Ok(format!("shell:AppsFolder\\{target}"))
+    Ok(super::process::windows_packaged_launch_target(target))
 }
 
 #[cfg(target_os = "windows")]
@@ -125,12 +120,8 @@ fn start_packaged_desktop(target: &str) -> Result<(), String> {
 #[cfg(any(target_os = "windows", test))]
 fn packaged_target(output: &str) -> Option<&str> {
     output.lines().map(str::trim).find(|id| {
-        id.len() <= 256
-            && (id.starts_with("AnthropicPBC.Claude_") || id.starts_with("Anthropic.Claude_"))
-            && id.contains('!')
-            && id.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'!')
-            })
+        (id.starts_with("AnthropicPBC.Claude_") || id.starts_with("Anthropic.Claude_"))
+            && super::process::is_safe_windows_app_id(id)
     })
 }
 
@@ -141,7 +132,6 @@ pub(crate) fn launch_claude_desktop(_restart: bool) -> Result<(), String> {
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn launch_claude_desktop(restart: bool) -> Result<(), String> {
-    use super::settings::Application;
     let executable =
         super::settings::configured_path(Application::ClaudeDesktop)?.or_else(desktop_executable);
     // Resolve and validate the launch target before stopping an existing client.
@@ -160,7 +150,7 @@ pub(crate) fn launch_claude_desktop(restart: bool) -> Result<(), String> {
         .ok_or("Invalid Claude Desktop application path")?
         .to_path_buf();
     if restart {
-        super::process::stop_claude_desktop_and_wait()?;
+        super::stop_claude_desktop_and_wait()?;
     }
     if let Some(executable) = executable {
         #[cfg(target_os = "macos")]
@@ -191,7 +181,7 @@ pub(crate) fn launch_claude_desktop(restart: bool) -> Result<(), String> {
     super::process::wait_for_application_start(
         is_claude_desktop_running,
         Duration::from_secs(10),
-        "Claude Desktop",
+        Application::ClaudeDesktop,
     )
 }
 

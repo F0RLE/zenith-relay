@@ -2,10 +2,13 @@ use crate::{
     files::{atomic_write, atomic_write_bytes, read_regular_file_bounded},
     local_pool::{
         error::{ErrorCode, LocalPoolError},
+        profiles::MAX_SNAPSHOT_NAME_CHARS,
         state::DesktopState,
     },
 };
 use serde_json::{Map, Value};
+
+use super::{LEGACY_PROVIDERS_KEY, PROVIDERS_KEY, protocols};
 
 mod order;
 mod recovery;
@@ -18,7 +21,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_SNAPSHOT_NAME_CHARS: usize = 80;
 const MAX_SNAPSHOT_NAME_BYTES: u64 = MAX_SNAPSHOT_NAME_CHARS as u64 * 4;
 const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
 const MISSING_CONFIG_MARKER: &[u8] = b"original config did not exist\n";
@@ -39,26 +41,14 @@ pub(super) fn backup_name_path(state: &DesktopState) -> PathBuf {
     backup_root(state).join("original-opencode.name")
 }
 
-pub(super) fn normalize_snapshot_name(snapshot_name: &str) -> Result<String, LocalPoolError> {
-    let normalized_name = snapshot_name.trim();
-    if normalized_name.is_empty()
-        || normalized_name.chars().count() > MAX_SNAPSHOT_NAME_CHARS
-        || normalized_name.chars().any(char::is_control)
-    {
-        return Err(LocalPoolError::new(
-            ErrorCode::InvalidState,
-            "OpenCode snapshot name is invalid",
-        ));
-    }
-    Ok(normalized_name.to_string())
+fn normalize_snapshot_name(snapshot_name: &str) -> Result<&str, LocalPoolError> {
+    super::super::normalize_snapshot_name(snapshot_name, "OpenCode snapshot name is invalid")
 }
 
 pub(super) fn backup_name(state: &DesktopState) -> Option<String> {
-    read_optional_bytes(&backup_name_path(state), MAX_SNAPSHOT_NAME_BYTES)
-        .ok()
-        .flatten()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|stored_name| normalize_snapshot_name(&stored_name).ok())
+    let bytes = read_optional_bytes(&backup_name_path(state), MAX_SNAPSHOT_NAME_BYTES).ok()??;
+    let stored_name = std::str::from_utf8(&bytes).ok()?;
+    normalize_snapshot_name(stored_name).ok().map(str::to_owned)
 }
 
 pub(super) fn backup_created_at_ms(state: &DesktopState) -> Option<u64> {
@@ -79,27 +69,49 @@ pub(super) fn backup_created_at_ms(state: &DesktopState) -> Option<u64> {
 }
 
 pub(super) fn read_config(path: &Path) -> Result<Map<String, Value>, LocalPoolError> {
-    let Some(bytes) = read_optional_bytes(path, MAX_CONFIG_BYTES)? else {
+    let Some(bytes) = read_config_bytes(path)? else {
         return Ok(Map::new());
     };
-    let content = std::str::from_utf8(&bytes).map_err(|_| {
-        LocalPoolError::new(ErrorCode::Io, "OpenCode configuration is not valid UTF-8")
-    })?;
+    parse_config_document(&bytes)
+}
+
+pub(super) fn read_config_bytes(path: &Path) -> Result<Option<Vec<u8>>, LocalPoolError> {
+    read_optional_bytes(path, MAX_CONFIG_BYTES)
+}
+
+pub(super) fn parse_config_document(bytes: &[u8]) -> Result<Map<String, Value>, LocalPoolError> {
+    decode_config_document(bytes)
+        .map(Option::unwrap_or_default)
+        .map_err(|error| match error {
+            ConfigDecodeError::Encoding => {
+                LocalPoolError::new(ErrorCode::Io, "OpenCode configuration is not valid UTF-8")
+            }
+            ConfigDecodeError::Jsonc(error) => LocalPoolError::new(
+                ErrorCode::InvalidState,
+                format!("OpenCode config is not valid JSON: {error}"),
+            ),
+            ConfigDecodeError::Root => LocalPoolError::new(
+                ErrorCode::InvalidState,
+                "OpenCode config root must be a JSON object",
+            ),
+        })
+}
+
+enum ConfigDecodeError {
+    Encoding,
+    Jsonc(serde_json::Error),
+    Root,
+}
+
+fn decode_config_document(bytes: &[u8]) -> Result<Option<Map<String, Value>>, ConfigDecodeError> {
+    let content = std::str::from_utf8(bytes).map_err(|_| ConfigDecodeError::Encoding)?;
     if content.trim().is_empty() {
-        return Ok(Map::new());
+        return Ok(None);
     }
-    let parsed_config: Value = parse_jsonc(content).map_err(|error| {
-        LocalPoolError::new(
-            ErrorCode::InvalidState,
-            format!("OpenCode config is not valid JSON: {error}"),
-        )
-    })?;
-    parsed_config.as_object().cloned().ok_or_else(|| {
-        LocalPoolError::new(
-            ErrorCode::InvalidState,
-            "OpenCode config root must be a JSON object",
-        )
-    })
+    match parse_jsonc(content).map_err(ConfigDecodeError::Jsonc)? {
+        Value::Object(config) => Ok(Some(config)),
+        _ => Err(ConfigDecodeError::Root),
+    }
 }
 
 pub(super) fn write_config_with_model_order(
@@ -125,33 +137,26 @@ pub(super) fn write_config_with_model_order(
 }
 
 pub(super) fn remove_managed_configuration(config: &mut Map<String, Value>) -> bool {
-    let (provider_removed, providers_empty) = config
-        .get_mut("provider")
-        .and_then(Value::as_object_mut)
-        .map_or((false, false), |providers| {
-            (
-                super::protocols::GROUPS
-                    .iter()
-                    .fold(false, |removed, (_, provider_id, _)| {
-                        providers.remove(*provider_id).is_some() || removed
-                    }),
-                providers.is_empty(),
-            )
-        });
-    if providers_empty {
-        config.remove("provider");
-    }
-    let model_removed = if config
-        .get("model")
-        .and_then(Value::as_str)
-        .is_some_and(super::protocols::managed_model)
-    {
+    let native = remove_managed_providers(config, PROVIDERS_KEY);
+    let legacy = remove_managed_providers(config, LEGACY_PROVIDERS_KEY);
+    let model_removed = config.get("model").is_some_and(protocols::managed_model);
+    if model_removed {
         config.remove("model");
-        true
-    } else {
-        false
+    }
+    native || legacy || model_removed
+}
+
+pub(super) fn remove_managed_providers(config: &mut Map<String, Value>, key: &str) -> bool {
+    let Some(providers) = config.get_mut(key).and_then(Value::as_object_mut) else {
+        return false;
     };
-    provider_removed || model_removed
+    let before = providers.len();
+    providers.retain(|id, _| !protocols::managed_id(id));
+    let removed = providers.len() != before;
+    if removed && providers.is_empty() {
+        config.remove(key);
+    }
+    removed
 }
 
 /// OpenCode accepts JSONC. Strip comments and trailing commas without
@@ -262,6 +267,7 @@ pub(super) fn backup_original_config(
     path: &Path,
     snapshot_name: Option<&str>,
 ) -> Result<bool, LocalPoolError> {
+    let snapshot_name = snapshot_name.map(normalize_snapshot_name).transpose()?;
     let backup = backup_path(state);
     let missing = missing_marker_path(state);
     if read_optional_bytes(&backup, MAX_CONFIG_BYTES)?.is_some()
@@ -270,11 +276,10 @@ pub(super) fn backup_original_config(
         return Ok(false);
     }
     let original = read_optional_bytes(path, MAX_CONFIG_BYTES)?;
-    let snapshot_name = snapshot_name.map(normalize_snapshot_name).transpose()?;
     fs::create_dir_all(backup_root(state))
         .map_err(|error| LocalPoolError::new(ErrorCode::Io, error.to_string()))?;
     if let Some(snapshot_name) = snapshot_name {
-        atomic_write(&backup_name_path(state), &snapshot_name)
+        atomic_write(&backup_name_path(state), snapshot_name)
             .map_err(|error| LocalPoolError::new(ErrorCode::Io, error))?;
     }
     if let Some(original) = original {

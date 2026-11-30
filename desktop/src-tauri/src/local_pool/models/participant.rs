@@ -2,11 +2,11 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use zenith_relay_core::{
-    ApiModelPriceOverride, PoolAccess, PoolParticipant, SourceProtocolBinding,
-    SourceProtocolConfig, SourceProtocolResolution, WireApi,
-    accounts::AccountRecord,
+    AccountPoolCatalog, ApiModelPriceOverride, PoolAccess, PoolParticipant, ProviderSource,
+    SourceProtocolBinding, SourceProtocolConfig, SourceProtocolResolution, WireApi,
+    accounts::{AccountProxyHint, AccountRecord},
     automations::{WakeAutomationState, WakeTask},
-    normalize_model_price_overrides,
+    usage::{normalize_model_price_keys, validate_model_price_overrides},
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -79,6 +79,8 @@ pub struct LocalAccountRecord {
     /// Non-secret issuing-client identity survives credential loss.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_client_kind: Option<zenith_relay_core::providers::chatgpt::OAuthClientKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_network: Option<SignInNetwork>,
     /// Images access requires its own explicit local opt-in.
     #[serde(default)]
     pub image_pool_enabled: bool,
@@ -122,6 +124,13 @@ pub struct LocalAccountRecord {
     pub last_client_login_redirect_at_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInNetwork {
+    pub from_file: bool,
+    pub hint: AccountProxyHint,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrashedLocalAccount {
@@ -130,53 +139,18 @@ pub struct TrashedLocalAccount {
 }
 
 impl LocalAccountRecord {
-    pub fn pool_models(&self, codex_text_models_enabled: bool) -> impl Iterator<Item = &String> {
-        static IMAGE_MODELS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
-            zenith_relay_core::CODEX_IMAGE_MODELS
-                .iter()
-                .map(|model| (*model).to_owned())
-                .collect()
-        });
-        static BPS_IMAGE_MODELS: std::sync::LazyLock<Vec<String>> =
-            std::sync::LazyLock::new(|| {
-                zenith_relay_core::account_image_models(
-                    zenith_relay_core::providers::chatgpt::OAuthClientKind::ExcelBps,
-                )
-                .map(str::to_owned)
-                .collect()
-            });
-        let bps = self.oauth_client_kind
-            == Some(zenith_relay_core::providers::chatgpt::OAuthClientKind::ExcelBps);
-        let kind = self.oauth_client_kind.unwrap_or_default();
-        let images_available = zenith_relay_core::account_images_available(
-            kind,
+    pub(crate) fn can_monitor_quota(&self) -> bool {
+        self.recovery.is_none() && self.account.is_automatic_quota_monitoring_eligible()
+    }
+
+    pub fn pool_models(&self, codex_text_models_enabled: bool) -> impl Iterator<Item = &str> {
+        AccountPoolCatalog::new(
+            self.effective_models(),
+            self.oauth_client_kind.unwrap_or_default(),
             self.account.subscription.plan_type.as_deref(),
-        );
-        let image_models = if bps {
-            &*BPS_IMAGE_MODELS
-        } else {
-            &*IMAGE_MODELS
-        };
-        let text_enabled = kind != zenith_relay_core::providers::chatgpt::OAuthClientKind::Codex
-            || codex_text_models_enabled;
-        let models = self.effective_models();
-        models
-            .iter()
-            .filter(move |model| {
-                text_enabled
-                    && zenith_relay_core::account_model_enabled(
-                        self.oauth_client_kind.unwrap_or_default(),
-                        model,
-                        self.account.subscription.plan_type.as_deref(),
-                    )
-            })
-            .chain(image_models.iter().filter(move |image_model| {
-                images_available
-                    && (!text_enabled
-                        || !models
-                            .iter()
-                            .any(|model| model.eq_ignore_ascii_case(image_model)))
-            }))
+            codex_text_models_enabled,
+        )
+        .model_ids()
     }
 
     pub fn has_pool_models(&self, settings: &super::GatewaySettings) -> bool {
@@ -318,6 +292,26 @@ pub(crate) fn synthetic_responses_source() -> ProviderSourceRecord {
 }
 
 impl ProviderSourceRecord {
+    pub(in crate::local_pool) fn has_manual_catalog(&self) -> bool {
+        self.last_test_status.as_deref() == Some("manual")
+    }
+
+    pub(in crate::local_pool) fn to_provider_source(
+        &self,
+        api_key: String,
+        proxy_url: Option<String>,
+    ) -> ProviderSource {
+        ProviderSource {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            base_url: self.base_url.clone(),
+            api_key,
+            wire_api: self.wire_api,
+            models: self.models.clone(),
+            proxy_url,
+        }
+    }
+
     pub fn normalize(&mut self) {
         self.name = self.name.trim().to_string();
         self.base_url = self.base_url.trim().to_string();
@@ -334,16 +328,10 @@ impl ProviderSourceRecord {
         self.models = normalized_values(std::mem::take(&mut self.models));
         self.allowed_models = normalized_values(std::mem::take(&mut self.allowed_models));
         self.excluded_models = normalized_values(std::mem::take(&mut self.excluded_models));
-        self.model_price_overrides = self
-            .model_price_overrides
-            .iter()
-            .map(|(model, price)| (zenith_relay_core::model_id_key(model), *price))
-            .collect();
-        self.detected_model_prices = self
-            .detected_model_prices
-            .iter()
-            .map(|(model, price)| (zenith_relay_core::model_id_key(model), *price))
-            .collect();
+        self.model_price_overrides =
+            normalize_model_price_keys(std::mem::take(&mut self.model_price_overrides));
+        self.detected_model_prices =
+            normalize_model_price_keys(std::mem::take(&mut self.detected_model_prices));
         self.weight = self.weight.max(1);
     }
 
@@ -373,12 +361,6 @@ impl ProviderSourceRecord {
 }
 
 zenith_relay_core::impl_stored_source_record!(ProviderSourceRecord);
-
-pub(super) fn validate_model_price_overrides(
-    overrides: &BTreeMap<String, ApiModelPriceOverride>,
-) -> Result<(), &'static str> {
-    normalize_model_price_overrides(overrides.clone()).map(drop)
-}
 
 fn default_weight() -> u32 {
     1

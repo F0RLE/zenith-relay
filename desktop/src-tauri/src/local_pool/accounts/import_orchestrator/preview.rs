@@ -1,9 +1,9 @@
 use super::{
     ImportSessionResponse, StartAccountImportInput, account_import_proxy,
-    build_import_credential_material, existing_identity_index, find_existing_account,
+    build_import_credential_material, existing_identity_keys, find_existing_account,
     find_existing_source, import_item_command_error, import_proxy, import_session_error,
-    masked_account_identity, normalize_import_input, parse_subscription_timestamp_ms,
-    parsed_item_json, parsed_item_json_with_material, provider_identity_key, timestamp_from_ms,
+    masked_account_identity, normalize_import_input, parsed_item_json,
+    parsed_item_json_with_material, provider_identity_key, timestamp_from_ms,
 };
 use crate::local_pool::accounts::NativeSecretBackend;
 use crate::local_pool::accounts::credentials::CredentialStore;
@@ -23,9 +23,25 @@ use zenith_relay_core::error_codes;
 use zenith_relay_core::providers::chatgpt::CodexQuotaClient;
 
 mod prepare;
-pub(super) use prepare::prepare_import_preview;
+use prepare::prepare_import_preview;
 
 type CommandResult<T> = std::result::Result<T, CommandError>;
+
+pub(super) async fn prepare_import_session(
+    state: &DesktopState,
+    credentials: &CredentialStore<NativeSecretBackend>,
+    sessions: &ImportSessionStore<NativeSecretBackend>,
+    session: ImportSession,
+    existing: &[String],
+    probe_quota: bool,
+) -> CommandResult<ImportSession> {
+    let session_id = session.session_id.clone();
+    let (content, preview) =
+        prepare_import_preview(state, credentials, session, probe_quota).await?;
+    sessions
+        .prepare(&session_id, content.as_deref(), preview, existing)
+        .map_err(import_session_error)
+}
 
 pub(super) async fn preview_account_import_documents(
     documents: Vec<String>,
@@ -46,30 +62,15 @@ pub(super) async fn preview_account_import_documents(
             source_file: None,
         })?;
         let credentials = CredentialStore::from_backend(NativeSecretBackend);
-        let existing = existing_identity_index(state, &credentials)?;
+        let existing = existing_identity_keys(state, &credentials)?;
         let sessions = ImportSessionStore::new(state.transient_root(), NativeSecretBackend);
         let session = sessions
-            .start(
-                &content,
-                None,
-                &existing.keys().cloned().collect::<Vec<_>>(),
-            )
+            .start(&content, None, &existing)
             .map_err(import_session_error)?;
         let session_id = session.session_id.clone();
         let session_hash = crate::diagnostics::hash_identifier(&session_id);
-        let prepared = async {
-            let (content, preview) =
-                prepare_import_preview(state, &credentials, session, false).await?;
-            sessions
-                .prepare(
-                    &session_id,
-                    content.as_deref(),
-                    preview,
-                    &existing.keys().cloned().collect::<Vec<_>>(),
-                )
-                .map_err(import_session_error)
-        }
-        .await;
+        let prepared =
+            prepare_import_session(state, &credentials, &sessions, session, &existing, false).await;
         match prepared {
             Ok(session) => Ok((session.into(), session_hash)),
             Err(error) => {

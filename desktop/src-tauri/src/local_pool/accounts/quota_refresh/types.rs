@@ -1,4 +1,5 @@
 use super::*;
+use serde::ser::SerializeStruct;
 use zenith_relay_core::accounts::TokenDispatchRevision;
 
 pub(in crate::local_pool::accounts) use zenith_relay_core::accounts::TOKEN_REFRESH_SKEW_MS;
@@ -19,7 +20,7 @@ pub(in crate::local_pool::accounts) const MANAGED_PROFILE_OBSERVATION_LOCK: Proc
         stale_after_ms: 120_000,
     };
 
-pub use zenith_relay_core::providers::chatgpt::connector::observations::QuotaReadOutcome as AccountQuotaOutcome;
+pub use zenith_relay_core::accounts::AccountQuotaOutcome;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +29,8 @@ pub struct ImportItemResult {
     pub status: ImportItemStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<LocalAccountRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<ProviderSourceRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -39,15 +42,17 @@ pub struct ImportItemResult {
 impl ImportItemResult {
     pub(in crate::local_pool::accounts) fn account_success(
         item_id: String,
-        account: LocalAccountRecord,
-        quota: AccountQuotaOutcome,
+        imported: zenith_relay_core::providers::chatgpt::connector::import::ImportedAccount<
+            LocalAccountRecord,
+        >,
     ) -> Self {
         Self {
             item_id,
             status: ImportItemStatus::Succeeded,
-            account: Some(account),
+            account: Some(imported.account),
+            created: Some(imported.created),
             source: None,
-            quota: Some(quota),
+            quota: Some(imported.quota),
             error: None,
         }
     }
@@ -61,6 +66,7 @@ impl ImportItemResult {
             status: ImportItemStatus::Succeeded,
             account: None,
             source: Some(source),
+            created: None,
             quota: None,
             error: None,
         }
@@ -77,6 +83,7 @@ impl ImportItemResult {
             source: None,
             quota: None,
             error: Some(error),
+            created: None,
         }
     }
 }
@@ -86,15 +93,30 @@ impl ImportItemResult {
 pub struct ConfirmAccountImportResponse {
     pub session_id: String,
     pub results: Vec<ImportItemResult>,
+    pub unlinked_groups: usize,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub struct AccountQuotaRefreshResponse {
     pub account: LocalAccountRecord,
     pub quota: AccountQuotaOutcome,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub exhaustion_transitions: Vec<QuotaTransition>,
+}
+
+impl Serialize for AccountQuotaRefreshResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let exhaustion = self.quota.exhaustion_transitions();
+        let mut fields = serializer.serialize_struct(
+            "AccountQuotaRefreshResponse",
+            2 + usize::from(!exhaustion.is_empty()),
+        )?;
+        fields.serialize_field("account", &self.account)?;
+        fields.serialize_field("quota", &self.quota)?;
+        // Keep the old IPC field without storing a second copy in Rust.
+        if !exhaustion.is_empty() {
+            fields.serialize_field("exhaustionTransitions", exhaustion)?;
+        }
+        fields.end()
+    }
 }
 
 pub(crate) struct PreparedAccountCredentials {

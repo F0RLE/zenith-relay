@@ -12,9 +12,11 @@ pub(crate) mod profiles;
 mod refresh;
 mod response_affinity;
 mod runtime;
+mod source_connection;
 mod state;
 mod store;
 mod usage_writer;
+mod weekly_capacity;
 
 use std::{fs, path::Path, time::Instant};
 

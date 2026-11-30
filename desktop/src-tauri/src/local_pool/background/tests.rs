@@ -136,6 +136,7 @@ pub(super) fn account_record() -> LocalAccountRecord {
         consecutive_failures: 0,
         client_auth_status: None,
         last_client_login_redirect_at_ms: None,
+        sign_in_network: None,
     }
 }
 
@@ -192,6 +193,5 @@ fn quota_response(after: QuotaWindow) -> AccountQuotaRefreshResponse {
             transitions: Vec::new(),
             exhaustion_transitions: Vec::new(),
         },
-        exhaustion_transitions: Vec::new(),
     }
 }

@@ -13,13 +13,14 @@ mod process;
 
 pub(crate) use process::is_codex_process;
 use process::launch_codex_checked;
+use settings::Application;
 
 #[tauri::command]
-pub(crate) async fn launch_application(application: settings::Application) -> Result<(), String> {
+pub(crate) async fn launch_application(application: Application) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || match application {
-        settings::Application::Chatgpt => launch_codex_checked(),
-        settings::Application::ClaudeDesktop => launch_claude_desktop(false),
-        settings::Application::Opencode => opencode_desktop::launch_opencode(false),
+        Application::Chatgpt => launch_codex_checked(),
+        Application::ClaudeDesktop => launch_claude_desktop(false),
+        Application::Opencode => opencode_desktop::launch_opencode(false),
     })
     .await
     .map_err(|_| "Application launch was interrupted".to_string())?
@@ -37,14 +38,15 @@ pub fn restart_opencode() -> Result<(), String> {
 }
 
 pub fn is_codex_running() -> Result<bool, String> {
-    process::is_codex_running()
+    process::is_application_running(Application::Chatgpt)
 }
 
 pub fn stop_codex_and_wait() -> Result<bool, String> {
-    process::stop_codex_and_wait()
+    process::stop_application_and_wait(Application::Chatgpt)
 }
+
 pub fn stop_claude_desktop_and_wait() -> Result<bool, String> {
-    process::stop_claude_desktop_and_wait()
+    process::stop_application_and_wait(Application::ClaudeDesktop)
 }
 #[cfg(test)]
 mod tests;

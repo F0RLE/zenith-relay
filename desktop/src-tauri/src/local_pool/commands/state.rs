@@ -7,13 +7,11 @@ use zenith_relay_core::protocol::RuntimeStateSnapshot;
 use zenith_relay_core::protocol::{DesktopCapabilities, GatewaySummary};
 mod snapshot;
 
-#[cfg(test)]
-use snapshot::oauth_account_runtime_available;
 pub(crate) use snapshot::{build_local_runtime_state, build_streaming_client_state};
 
 use zenith_relay_core::CandidateRuntimeSnapshot;
 #[cfg(test)]
-use zenith_relay_core::{CandidateKind, PricingMetadata};
+use zenith_relay_core::PricingMetadata;
 
 #[tauri::command]
 pub async fn get_local_runtime_state(
@@ -144,78 +142,6 @@ mod parity_tests {
                 .as_array()
                 .unwrap()
                 .is_empty()
-        );
-    }
-
-    #[test]
-    fn runtime_account_presence_is_bound_to_the_oauth_candidate() {
-        let candidate = CandidateRuntimeSnapshot {
-            candidate_id: "account_plus".into(),
-            kind: CandidateKind::OAuthAccount,
-            available: true,
-            quota_wait: false,
-            capacity_wait: false,
-            next_for_new_request: false,
-            selection_rank: None,
-            resource_headroom: None,
-            activity_revision: 0,
-            runtime_id: 0,
-            in_flight: 0,
-            active_request_count: 0,
-            active_models: Vec::new(),
-            model_retries: Vec::new(),
-            last_used_at_ms: None,
-            next_retry_at_ms: None,
-            half_open: false,
-            dispatches: 0,
-        };
-        assert_eq!(
-            oauth_account_runtime_available(std::slice::from_ref(&candidate), "account_plus"),
-            Some(true)
-        );
-        let mut busy_image = candidate.clone();
-        busy_image.available = false;
-        busy_image.capacity_wait = true;
-        busy_image.active_request_count = 1;
-        assert_eq!(
-            oauth_account_runtime_available(std::slice::from_ref(&busy_image), "account_plus"),
-            Some(true)
-        );
-        busy_image.capacity_wait = false;
-        assert_eq!(
-            oauth_account_runtime_available(&[busy_image], "account_plus"),
-            Some(false)
-        );
-        let unavailable = CandidateRuntimeSnapshot {
-            candidate_id: "account_unavailable".into(),
-            kind: CandidateKind::OAuthAccount,
-            available: false,
-            quota_wait: false,
-            capacity_wait: false,
-            next_for_new_request: false,
-            selection_rank: None,
-            resource_headroom: None,
-            activity_revision: 0,
-            runtime_id: 0,
-            in_flight: 0,
-            active_request_count: 0,
-            active_models: Vec::new(),
-            model_retries: Vec::new(),
-            last_used_at_ms: None,
-            next_retry_at_ms: None,
-            half_open: false,
-            dispatches: 0,
-        };
-        assert_eq!(
-            oauth_account_runtime_available(
-                std::slice::from_ref(&unavailable),
-                "account_unavailable"
-            ),
-            Some(false)
-        );
-        assert_eq!(
-            oauth_account_runtime_available(&[candidate], "missing"),
-            None
         );
     }
 }

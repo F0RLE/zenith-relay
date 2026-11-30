@@ -163,3 +163,82 @@ async fn siwc_prepare_accepts_a_valid_authorized_grant_without_refreshing() {
     assert_eq!(cached.as_ref(), Some(&prepared.tokens));
     assert!(unchanged);
 }
+
+#[tokio::test]
+async fn linked_quota_refresh_recognizes_an_expired_native_session_without_touching_siwc() {
+    use crate::local_pool::models::AccountRouteGroup;
+    use zenith_relay_core::accounts::ReauthReason;
+
+    for kind in [OAuthClientKind::ExcelBps, OAuthClientKind::Codex] {
+        let now = current_time_ms();
+        let fixture = Fixture::new(&["resource.invoke", "chatgpt.tokens.use.direct"], now);
+        let siwc_id = fixture.saved.local_account_id();
+        let reader_id = format!("quota_reader_{}", uuid::Uuid::new_v4().simple());
+        let reader = StoredCodexCredentials::new(
+            &reader_id,
+            "synthetic-native-access".into(),
+            None,
+            None,
+            Some(now - 1),
+            now - 10_000,
+            1,
+            None,
+            Some("synthetic-native-account".into()),
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap()
+        .with_oauth_client_kind(kind);
+        fixture.store.save(&reader).unwrap();
+        let selected = {
+            let mut store = fixture.state.store().unwrap();
+            let selected = store.account(siwc_id).unwrap().clone();
+            let native = records::new_account_record(
+                &reader,
+                AccountAuthMode::ImportedToken,
+                vec![],
+                0,
+                now,
+            )
+            .unwrap();
+            let mut settings = store.gateway().clone();
+            settings.account_routes = vec![AccountRouteGroup {
+                account_ids: vec![siwc_id.into(), reader_id.clone()],
+                selected_account_id: siwc_id.into(),
+                notes_account_id: None,
+            }];
+            let automations = store.automations().clone();
+            store
+                .replace_account_routes(vec![selected.clone(), native], settings, automations)
+                .unwrap();
+            selected
+        };
+
+        // There is no refresh grant, so preparing this expired reader cannot
+        // call a provider. The ordinary authority should require a new login.
+        let result = refresh_manual_account_quota(&fixture.state, siwc_id).await;
+        {
+            let store = fixture.state.store().unwrap();
+            assert!(result.is_err());
+            assert_eq!(
+                store.account(&reader_id).unwrap().account.auth_state,
+                AccountAuthState::RequiresReauth(ReauthReason::AccessTokenExpired),
+            );
+            assert_eq!(store.account(siwc_id).unwrap(), &selected);
+            assert!(store.gateway().account_route_is_selected(siwc_id));
+        }
+        assert!(
+            fixture
+                .store
+                .require(siwc_id)
+                .unwrap()
+                .matches_snapshot(&fixture.saved)
+        );
+
+        fixture.state.refresh.shutdown().await;
+        fixture.store.delete(&reader_id).unwrap();
+        fixture.close();
+    }
+}

@@ -76,10 +76,11 @@ pub(super) fn restore_snapshot_if_unchanged(
     expected_current: &Option<Vec<u8>>,
     previous_file_contents: &Option<Vec<u8>>,
 ) -> Result<()> {
-    match snapshot_text(previous_file_contents, path)? {
-        Some(content) => replace_if_unchanged(path, expected_current, content),
-        None => remove_if_unchanged(path, expected_current),
-    }
+    replace_with_snapshot(
+        path,
+        expected_current,
+        snapshot_text(previous_file_contents, path)?,
+    )
 }
 
 pub(super) fn replace_with_snapshot(

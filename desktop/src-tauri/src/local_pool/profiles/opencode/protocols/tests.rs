@@ -4,56 +4,7 @@ use zenith_relay_core::protocol::ModelProtocolRoute;
 mod pooled_capabilities;
 
 #[test]
-fn application_protocol_projects_sdk_and_models_without_touching_images() {
-    use crate::local_pool::profiles::application_protocol::filter_models;
-    use zenith_relay_core::UpstreamProtocolPolicy;
-
-    let mut dual = model("synthetic-dual", WireApi::Responses);
-    dual.protocol_routes
-        .extend(model("synthetic-dual", WireApi::Messages).protocol_routes);
-    let image = model("gpt-image-2", WireApi::Responses);
-    let image_routes = image.protocol_routes.clone();
-    let mut models = vec![
-        dual,
-        model("synthetic-chat", WireApi::ChatCompletions),
-        image,
-    ];
-    filter_models(&mut models, UpstreamProtocolPolicy::Messages);
-    assert_eq!(models.len(), 2);
-    assert_eq!(models[0].id, "synthetic-dual");
-    assert!(
-        models[0]
-            .protocol_routes
-            .iter()
-            .all(|route| { route.upstream_wire_api == WireApi::Messages })
-    );
-    assert_eq!(models[1].protocol_routes, image_routes);
-    let mut config = Map::new();
-    apply(
-        &mut config,
-        "http://127.0.0.1:14998/v1",
-        "synthetic",
-        &models[..1],
-    )
-    .unwrap();
-    assert_eq!(
-        config["provider"]["zenith-relay-messages"]["npm"],
-        "@ai-sdk/anthropic"
-    );
-    assert!(
-        config["provider"]["zenith-relay-messages"]["models"]
-            .get("synthetic-dual")
-            .is_some()
-    );
-    assert!(
-        config["provider"][PROVIDER_ID]["models"]
-            .get("synthetic-dual")
-            .is_none()
-    );
-}
-
-#[test]
-fn sdk_selection_and_refresh_omit_nonstreaming_and_interactions_only_models() {
+fn pooled_sdk_selection_accepts_streaming_adapters_to_interactions() {
     let mut buffered = model("buffered-only", WireApi::Responses);
     for route in &mut buffered.protocol_routes {
         route.features.insert(
@@ -61,35 +12,41 @@ fn sdk_selection_and_refresh_omit_nonstreaming_and_interactions_only_models() {
             zenith_relay_core::CapabilityStatus::Unsupported,
         );
     }
-    let interactions = model("interactions-only", WireApi::GeminiInteractions);
+    let interactions = model("interactions-bridged", WireApi::GeminiInteractions);
+    let mut native_only = model("interactions-native-only", WireApi::GeminiInteractions);
+    native_only.protocol_routes = vec![ModelProtocolRoute {
+        client_wire_api: WireApi::GeminiInteractions,
+        upstream_wire_api: WireApi::GeminiInteractions,
+        features: BTreeMap::new(),
+        reasoning_efforts: Vec::new(),
+        token_limits: Default::default(),
+    }];
     let supported = model("supported", WireApi::Messages);
-    let models = [buffered, interactions, supported];
-    let selected = super::super::model_ids(&models);
-    assert_eq!(
-        selected
-            .iter()
-            .map(|model| model.id.as_str())
-            .collect::<Vec<_>>(),
-        ["supported"]
-    );
+    let models = [buffered, native_only, interactions, supported];
     let mut config = Map::new();
-    apply(
+    let selected = apply(
         &mut config,
         "http://127.0.0.1:14998/v1",
         "synthetic",
         &models,
     )
     .unwrap();
+    assert_eq!(selected, ["interactions-bridged", "supported"]);
     for (_, id, _) in GROUPS {
-        let Some(provider) = config["provider"].get(id) else {
+        let Some(provider) = config["providers"].get(id) else {
             continue;
         };
         let configured = provider["models"].as_object().unwrap();
         assert!(!configured.contains_key("buffered-only"));
-        assert!(!configured.contains_key("interactions-only"));
+        assert!(!configured.contains_key("interactions-native-only"));
     }
     assert!(
-        config["provider"]["zenith-relay-messages"]["models"]
+        config["providers"][PROVIDER_ID]["models"]
+            .get("interactions-bridged")
+            .is_some()
+    );
+    assert!(
+        config["providers"]["zenith-relay-messages"]["models"]
             .get("supported")
             .is_some()
     );
@@ -119,14 +76,15 @@ fn direct_connection_chooses_a_streaming_native_protocol_and_rejects_an_empty_se
     })
     .to_vec();
     let mut config = Map::new();
-    apply_source(&mut config, &source, "synthetic", &metadata, true).unwrap();
+    let exported = apply_source(&mut config, &source, "synthetic", &metadata, true).unwrap();
+    assert_eq!(exported, ["opaque-model"]);
     assert!(
-        config["provider"][PROVIDER_ID]["models"]
+        config["providers"][PROVIDER_ID]["models"]
             .get("opaque-model")
             .is_none()
     );
     assert!(
-        config["provider"]["zenith-relay-messages"]["models"]
+        config["providers"]["zenith-relay-messages"]["models"]
             .get("opaque-model")
             .is_some()
     );
@@ -188,20 +146,18 @@ fn direct_profile_variants_follow_exact_endpoint_denials_and_effort_intersection
         )];
         let mut config = Map::new();
         apply_source(&mut config, &source, "synthetic", &metadata, false).unwrap();
-        let models = &config["provider"][provider_id]["models"];
-        assert_eq!(models["opaque-model"]["tool_call"], false);
-        assert_eq!(models["opaque-model"]["reasoning"], true);
-        assert_eq!(models["opaque-model"]["variants"]["low"]["disabled"], true);
-        assert!(
-            models["opaque-model"]["variants"]["high"]
-                .get("disabled")
-                .is_none()
+        let models = &config["providers"][provider_id]["models"];
+        let opaque = &models["opaque-model"]["capabilities"];
+        assert_eq!(opaque["tools"], false);
+        assert_eq!(
+            opaque["reasoning"],
+            json!({"supported":true,"effort":["high"]})
         );
-        assert_eq!(models["other-model"]["tool_call"], true);
-        assert!(
-            models["other-model"]["variants"]["low"]
-                .get("disabled")
-                .is_none()
+        let other = &models["other-model"]["capabilities"];
+        assert_eq!(other["tools"], true);
+        assert_eq!(
+            other["reasoning"],
+            json!({"supported":true,"effort":["low","high"]})
         );
 
         source.protocol_config.capabilities = vec![endpoint(
@@ -209,10 +165,13 @@ fn direct_profile_variants_follow_exact_endpoint_denials_and_effort_intersection
             json!(["high"]),
         )];
         apply_source(&mut config, &source, "synthetic", &metadata, false).unwrap();
-        let model = &config["provider"][provider_id]["models"]["opaque-model"];
-        assert_eq!(model["tool_call"], true);
-        assert_eq!(model["reasoning"], false);
-        assert_eq!(model["variants"]["high"]["disabled"], true);
+        let model = &config["providers"][provider_id]["models"]["opaque-model"];
+        assert_eq!(model["capabilities"]["tools"], true);
+        assert_eq!(
+            model["capabilities"]["reasoning"],
+            json!({"supported":false})
+        );
+        assert!(model.get("variants").is_none());
         assert_eq!(
             metadata.capabilities_for("opaque-model").reasoning,
             Some(true)
@@ -270,7 +229,7 @@ fn direct_profiles_keep_numeric_limits_scoped_to_the_selected_source_endpoint() 
             .1;
         let mut config = Map::new();
         apply_source(&mut config, &source, "synthetic", &metadata, false).unwrap();
-        let models = &config["provider"][provider_id]["models"];
+        let models = &config["providers"][provider_id]["models"];
         let restricted = json!({"context":32000,"input":24000,"output":8000});
         let reference = json!({"context":128000,"input":96000,"output":32000});
         assert_eq!(models["opaque-model"]["limit"], restricted);
@@ -278,8 +237,11 @@ fn direct_profiles_keep_numeric_limits_scoped_to_the_selected_source_endpoint() 
             models["other-model"]["limit"],
             json!({"context":64000,"input":48000,"output":16000})
         );
-        assert_eq!(models["opaque-model"]["reasoning"], true);
-        assert_eq!(models["opaque-model"]["tool_call"], true);
+        assert_eq!(
+            models["opaque-model"]["capabilities"]["reasoning"]["supported"],
+            true
+        );
+        assert_eq!(models["opaque-model"]["capabilities"]["tools"], true);
         assert_eq!(
             metadata.capabilities_for("opaque-model").context_limit,
             Some(128000)
@@ -292,13 +254,13 @@ fn direct_profiles_keep_numeric_limits_scoped_to_the_selected_source_endpoint() 
         apply_source(&mut config, &source, "synthetic", &metadata, false).unwrap();
         // Fresh profiles use the current ceiling; existing windows stay editable.
         assert_eq!(
-            config["provider"][provider_id]["models"]["opaque-model"]["limit"],
+            config["providers"][provider_id]["models"]["opaque-model"]["limit"],
             restricted
         );
         let mut fresh = Map::new();
         apply_source(&mut fresh, &source, "synthetic", &metadata, false).unwrap();
         assert_eq!(
-            fresh["provider"][provider_id]["models"]["opaque-model"]["limit"],
+            fresh["providers"][provider_id]["models"]["opaque-model"]["limit"],
             reference
         );
 
@@ -306,7 +268,7 @@ fn direct_profiles_keep_numeric_limits_scoped_to_the_selected_source_endpoint() 
         fresh.clear();
         apply_source(&mut fresh, &source, "synthetic", &metadata, false).unwrap();
         assert_eq!(
-            fresh["provider"][provider_id]["models"]["opaque-model"]["limit"],
+            fresh["providers"][provider_id]["models"]["opaque-model"]["limit"],
             reference
         );
     }
@@ -321,21 +283,18 @@ fn direct_interactions_sources_require_an_sdk_supported_native_route() {
         SourceProtocolBinding::legacy(WireApi::Responses, &["supported".into()]),
     ]);
     source.models = vec!["interactions-only".into(), "supported".into()];
-    assert_eq!(
-        super::super::source_opencode_models(&source).unwrap(),
-        vec!["supported"]
-    );
     let mut config = Map::new();
     let metadata = ModelMetadataCatalog::empty();
-    apply_source(&mut config, &source, "synthetic", &metadata, false).unwrap();
+    let exported = apply_source(&mut config, &source, "synthetic", &metadata, false).unwrap();
+    assert_eq!(exported, ["supported"]);
     assert!(
-        config["provider"][PROVIDER_ID]["models"]
+        config["providers"][PROVIDER_ID]["models"]
             .get("supported")
             .is_some()
     );
     for (_, provider_id, _) in GROUPS {
         assert!(
-            config["provider"][provider_id]["models"]
+            config["providers"][provider_id]["models"]
                 .get("interactions-only")
                 .is_none()
         );
@@ -344,11 +303,12 @@ fn direct_interactions_sources_require_an_sdk_supported_native_route() {
     source.models = vec!["interactions-only".into()];
     source.protocol_bindings.truncate(1);
     config.insert("model".into(), format!("{PROVIDER_ID}/supported").into());
-    assert!(super::super::source_opencode_models(&source).is_err());
-    apply_source(&mut config, &source, "synthetic", &metadata, false).unwrap();
+    assert!(apply_source(&mut config, &source, "synthetic", &metadata, true).is_err());
+    let exported = apply_source(&mut config, &source, "synthetic", &metadata, false).unwrap();
+    assert!(exported.is_empty());
     assert!(!config.contains_key("model"));
     for (_, provider_id, _) in GROUPS {
-        assert!(config["provider"].get(provider_id).is_none_or(|provider| {
+        assert!(config["providers"].get(provider_id).is_none_or(|provider| {
             provider["models"]
                 .as_object()
                 .is_some_and(|models| models.is_empty())
@@ -357,23 +317,7 @@ fn direct_interactions_sources_require_an_sdk_supported_native_route() {
 }
 
 #[test]
-fn interactions_only_models_are_not_advertised_to_an_unsupported_sdk() {
-    let mut native = model("native-interactions", WireApi::GeminiInteractions);
-    native.protocol_routes = vec![ModelProtocolRoute {
-        client_wire_api: WireApi::GeminiInteractions,
-        upstream_wire_api: WireApi::GeminiInteractions,
-        features: BTreeMap::new(),
-        reasoning_efforts: Vec::new(),
-        token_limits: Default::default(),
-    }];
-    let supported = model("supported", WireApi::Gemini);
-    let selected = super::super::models::model_ids(&[native, supported]);
-    assert_eq!(selected.len(), 1);
-    assert_eq!(selected[0].id, "supported");
-}
-
-#[test]
-fn groups_new_models_by_native_sdk_and_preserves_existing_selection_and_options() {
+fn groups_new_models_by_native_package_and_preserves_selection_and_settings() {
     let models = [
         model("open", WireApi::Responses),
         model("chat", WireApi::ChatCompletions),
@@ -388,28 +332,28 @@ fn groups_new_models_by_native_sdk_and_preserves_existing_selection_and_options(
         &models,
     )
     .unwrap();
-    for (_, id, npm) in GROUPS {
-        assert_eq!(config["provider"][id]["npm"], npm);
+    for (_, id, package) in GROUPS {
+        assert_eq!(config["providers"][id]["package"], package);
         assert_eq!(
-            config["provider"][id]["models"].as_object().unwrap().len(),
+            config["providers"][id]["models"].as_object().unwrap().len(),
             1
         );
     }
     assert_eq!(
-        config["provider"]["zenith-relay-gemini"]["options"]["baseURL"],
+        config["providers"]["zenith-relay-gemini"]["settings"]["baseURL"],
         "http://127.0.0.1:14998/v1beta"
     );
     // A previous Relay version pinned the native Messages model to the
     // Responses SDK. It must move to its native group and keep user edits.
-    let providers = config.get_mut("provider").unwrap();
+    let providers = config.get_mut("providers").unwrap();
     providers["zenith-relay-messages"]["models"]
         .as_object_mut()
         .unwrap()
         .remove("claude");
     providers["zenith-relay"]["models"]["claude"] =
-        json!({"name":"My model","options":{"custom":true}});
-    providers["zenith-relay"]["options"]["timeout"] = 45000.into();
-    config.insert("model".into(), "zenith-relay/claude".into());
+        json!({"name":"My model","settings":{"custom":true}});
+    providers["zenith-relay"]["settings"]["timeout"] = 45000.into();
+    config.insert("model".into(), "zenith-relay/claude#high".into());
     apply(
         &mut config,
         "http://127.0.0.1:14998/v1",
@@ -417,17 +361,17 @@ fn groups_new_models_by_native_sdk_and_preserves_existing_selection_and_options(
         &models,
     )
     .unwrap();
-    assert_eq!(config["model"], "zenith-relay-messages/claude");
+    assert_eq!(config["model"], "zenith-relay-messages/claude#high");
     assert!(
-        config["provider"]["zenith-relay"]["models"]
+        config["providers"]["zenith-relay"]["models"]
             .get("claude")
             .is_none()
     );
-    let moved = &config["provider"]["zenith-relay-messages"]["models"]["claude"];
+    let moved = &config["providers"]["zenith-relay-messages"]["models"]["claude"];
     assert_eq!(moved["name"], "My model");
-    assert_eq!(moved["options"]["custom"], true);
+    assert_eq!(moved["settings"]["custom"], true);
     assert_eq!(
-        config["provider"]["zenith-relay"]["options"]["timeout"],
+        config["providers"]["zenith-relay"]["settings"]["timeout"],
         45000
     );
 }
@@ -439,7 +383,7 @@ fn converted_only_models_keep_their_existing_provider() {
         .protocol_routes
         .retain(|route| route.client_wire_api != WireApi::Messages);
     let mut config = Map::from_iter([(
-        "provider".into(),
+        "providers".into(),
         json!({"zenith-relay-chat":{"models":{"bridged":{}}}}),
     )]);
     apply(
@@ -450,88 +394,46 @@ fn converted_only_models_keep_their_existing_provider() {
     )
     .unwrap();
     assert!(
-        config["provider"]["zenith-relay-chat"]["models"]
+        config["providers"]["zenith-relay-chat"]["models"]
             .get("bridged")
             .is_some()
     );
     assert!(
-        config["provider"]["zenith-relay"]["models"]
+        config["providers"]["zenith-relay"]["models"]
             .get("bridged")
             .is_none()
     );
 }
 
 #[test]
-fn sdk_reasoning_denial_cannot_retain_or_reintroduce_generated_efforts() {
-    for protocol in [WireApi::Responses, WireApi::Messages, WireApi::Gemini] {
-        for mut configured in [
-            json!({"reasoning":false}),
-            json!({"reasoning":false,"variants":{"high":{"reasoningEffort":"high"}}}),
-        ] {
-            set_variants(&mut configured, protocol);
-            for effort in [
-                "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-            ] {
-                assert_eq!(configured["variants"][effort], json!({"disabled":true}));
-            }
-            let stable = configured.clone();
-            set_variants(&mut configured, protocol);
-            assert_eq!(configured, stable);
-        }
-    }
-}
-
-#[test]
-fn sdk_defaults_cannot_reintroduce_unsupported_reasoning_variants() {
-    for protocol in WireApi::ALL {
-        let mut configured = json!({"reasoning":true,"variants":{"high":{}}});
-        set_variants(&mut configured, protocol);
-        assert_eq!(
-            configured["variants"]["medium"]["disabled"], true,
-            "{protocol:?}"
-        );
-        assert!(configured["variants"]["high"].get("disabled").is_none());
-        let snapshot = configured.clone();
-        set_variants(&mut configured, protocol);
-        assert_eq!(configured, snapshot);
-        let previous = json!({"models":{"model":configured}});
-        let mut refreshed = json!({"reasoning":true,"variants":{"medium":{}}});
-        set_variants(&mut refreshed, protocol);
-        let merged = merge_provider(Some(&previous), json!({"models":{"model":refreshed}}));
-        let variants = &merged["models"]["model"]["variants"];
-        assert!(variants["medium"].get("disabled").is_none(), "{protocol:?}");
-        assert_eq!(variants["high"]["disabled"], true, "{protocol:?}");
-        let mut default_only = json!({"reasoning":true});
-        set_variants(&mut default_only, protocol);
-        assert_eq!(default_only["variants"]["medium"]["disabled"], true);
-    }
-}
-
-#[test]
-fn sdk_variants_disable_thinking_without_forwarding_invalid_effort_names() {
-    for (protocol, mut expected) in [
+fn native_reasoning_describes_only_levels_the_protocol_can_send() {
+    for (protocol, levels, expected) in [
         (
             WireApi::Messages,
-            json!({"none":{"thinking":{"type":"disabled"}},"high":{"thinking":{"type":"adaptive"},"effort":"high"},"max":{"thinking":{"type":"adaptive"},"effort":"max"}}),
+            vec!["none", "minimal", "high", "xhigh", "max", "ultra"],
+            json!({"supported":true,"effort":["none","high","xhigh","max"]}),
         ),
         (
             WireApi::Gemini,
-            json!({"none":{"thinkingConfig":{"thinkingBudget":0}},"minimal":{"thinkingConfig":{"thinkingLevel":"minimal"}},"high":{"thinkingConfig":{"thinkingLevel":"high"}}}),
+            vec!["none", "minimal", "high", "max", "ultra"],
+            json!({"supported":true,"toggle":true,"effort":["minimal","high"]}),
+        ),
+        (
+            WireApi::Gemini,
+            vec!["none"],
+            json!({"supported":true,"toggle":true,"effort":[]}),
         ),
     ] {
-        for effort in [
-            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-        ] {
-            if expected.get(effort).is_none() {
-                expected[effort] = json!({"disabled":true});
-            }
+        let mut model = model("synthetic-model", protocol);
+        for route in &mut model.protocol_routes {
+            route.reasoning_efforts = levels.iter().map(|effort| (*effort).to_owned()).collect();
         }
-        let mut value = json!({"variants":{"none":{},"minimal":{},"high":{},"max":{},"ultra":{}}});
-        set_variants(&mut value, protocol);
-        assert_eq!(value["variants"], expected);
-        let previous = json!({"models":{"model":{"variants":{"none":{"thinking":{"type":"adaptive"},"effort":"none"}}}}});
-        let merged = merge_provider(Some(&previous), json!({"models":{"model":value}}));
-        assert_eq!(merged["models"]["model"]["variants"], expected);
+        let generated = model_config_for_protocol(&[model], protocol);
+        assert_eq!(
+            generated["synthetic-model"]["capabilities"]["reasoning"],
+            expected
+        );
+        assert!(generated["synthetic-model"].get("variants").is_none());
     }
 }
 
@@ -566,33 +468,25 @@ fn direct_refresh_preserves_selection_and_narrows_reference_capabilities() {
     let metadata = ModelMetadataCatalog::from_models_dev_json(r#"{
         "test/claude":{"reasoning":true,"reasoning_effort_levels":["none","low","high","ultra"],"tool_call":true}
     }"#).unwrap();
+    let selected = json!({"providerID":"user-provider","model":"selected","variant":"fast"});
     let mut config = Map::from_iter([
-        ("model".into(), "user-provider/selected".into()),
+        ("model".into(), selected.clone()),
         (
-            "provider".into(),
+            "providers".into(),
             json!({"zenith-relay-messages":{"models":{"claude":{},"gpt-test":{}}}}),
         ),
     ]);
     apply_source(&mut config, &source, "synthetic", &metadata, false).unwrap();
-    assert_eq!(config["model"], "user-provider/selected");
-    let models = &config["provider"]["zenith-relay-messages"]["models"];
+    assert_eq!(config["model"], selected);
+    let models = &config["providers"]["zenith-relay-messages"]["models"];
     // Refresh keeps the user's selection, while moving GPT to its native SDK.
     assert!(models.get("gpt-test").is_none());
-    assert_eq!(models["claude"]["tool_call"], false);
+    assert_eq!(models["claude"]["capabilities"]["tools"], false);
     assert_eq!(
-        models["claude"]["variants"],
-        json!({
-            "none":{"thinking":{"type":"disabled"}},
-            "minimal":{"disabled":true},
-            "low":{"disabled":true},
-            "medium":{"disabled":true},
-            "high":{"thinking":{"type":"adaptive"},"effort":"high"},
-            "xhigh":{"disabled":true},
-            "max":{"disabled":true},
-            "ultra":{"disabled":true}
-        })
+        models["claude"]["capabilities"]["reasoning"],
+        json!({"supported":true,"effort":["none","high"]})
     );
-    let fallback_models = config["provider"]["zenith-relay"]["models"]
+    let fallback_models = config["providers"]["zenith-relay"]["models"]
         .as_object()
         .unwrap();
     assert_eq!(fallback_models.len(), 3);
@@ -602,16 +496,26 @@ fn direct_refresh_preserves_selection_and_narrows_reference_capabilities() {
 }
 
 #[test]
-fn unavailable_models_and_obsolete_generated_reasoning_variants_are_removed() {
+fn refresh_replaces_effort_list_and_keeps_manual_variants() {
     let mut supported = model("claude", WireApi::Messages);
     supported.catalog_provider = Some("anthropic".into());
     supported.catalog_reasoning = Some(true);
     supported.catalog_reasoning_effort_levels = vec!["high".into(), "ultra".into()];
     let mut unknown = model("unknown", WireApi::Responses);
     unknown.protocol_routes.clear();
+    let variants = json!([
+        {"id":"custom","settings":{"temperature":0.2}},
+        {"id":"deliberate","settings":{"thinking":{"type":"enabled","budgetTokens":4096}}}
+    ]);
     let mut config = Map::from_iter([(
-        "provider".into(),
-        json!({"zenith-relay-messages":{"models":{"claude":{"variants":{"ultra":{"effort":"ultra"},"custom":{"temperature":0.2},"deliberate":{"thinking":{"type":"enabled","budgetTokens":4096}}}}}}}),
+        "providers".into(),
+        json!({"zenith-relay-messages":{"models":{
+            "claude": {
+                "capabilities":{"reasoning":{"supported":true,"effort":["low"]}},
+                "variants":variants,
+            },
+            "unknown": {},
+        }}}),
     )]);
     apply(
         &mut config,
@@ -620,15 +524,13 @@ fn unavailable_models_and_obsolete_generated_reasoning_variants_are_removed() {
         &[supported, unknown],
     )
     .unwrap();
-    let models = &config["provider"]["zenith-relay-messages"]["models"];
-    assert_eq!(models["claude"]["variants"]["high"]["effort"], "high");
-    assert_eq!(models["claude"]["variants"]["ultra"]["disabled"], true);
-    assert_eq!(models["claude"]["variants"]["custom"]["temperature"], 0.2);
+    let models = &config["providers"]["zenith-relay-messages"]["models"];
     assert_eq!(
-        models["claude"]["variants"]["deliberate"]["thinking"]["budgetTokens"],
-        4096
+        models["claude"]["capabilities"]["reasoning"],
+        json!({"supported":true,"effort":["high"]})
     );
-    assert!(!config["provider"].to_string().contains("unknown"));
+    assert_eq!(models["claude"]["variants"], variants);
+    assert!(models.get("unknown").is_none());
 }
 
 #[test]
@@ -638,11 +540,14 @@ fn native_model_migration_tolerates_malformed_managed_provider_fields() {
         json!({"models": "invalid", "name": "Custom"}),
     ] {
         let mut config = Map::from_iter([
-            ("model".into(), "zenith-relay/claude".into()),
             (
-                "provider".into(),
+                "model".into(),
+                json!({"providerID":"zenith-relay","model":"claude","variant":"high"}),
+            ),
+            (
+                "providers".into(),
                 json!({
-                    "zenith-relay": {"models": {"claude": {"name": "My Claude", "options": {"custom": true}}}},
+                    "zenith-relay": {"models": {"claude": {"name": "My Claude", "settings": {"custom": true}}}},
                     "zenith-relay-messages": target_provider.clone(),
                     "user-provider": {"models": {"user-model": {"name": "Untouched"}}}
                 }),
@@ -655,17 +560,20 @@ fn native_model_migration_tolerates_malformed_managed_provider_fields() {
             &[model("claude", WireApi::Messages)],
         )
         .unwrap();
-        assert_eq!(config["model"], "zenith-relay-messages/claude");
-        let migrated = &config["provider"]["zenith-relay-messages"]["models"]["claude"];
-        assert_eq!(migrated["name"], "My Claude");
-        assert_eq!(migrated["options"]["custom"], true);
         assert_eq!(
-            config["provider"]["user-provider"]["models"]["user-model"]["name"],
+            config["model"],
+            json!({"providerID":"zenith-relay-messages","model":"claude","variant":"high"})
+        );
+        let migrated = &config["providers"]["zenith-relay-messages"]["models"]["claude"];
+        assert_eq!(migrated["name"], "My Claude");
+        assert_eq!(migrated["settings"]["custom"], true);
+        assert_eq!(
+            config["providers"]["user-provider"]["models"]["user-model"]["name"],
             "Untouched"
         );
         if target_provider.is_object() {
             assert_eq!(
-                config["provider"]["zenith-relay-messages"]["name"],
+                config["providers"]["zenith-relay-messages"]["name"],
                 "Custom"
             );
         }

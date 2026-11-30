@@ -89,7 +89,7 @@ impl ManagedBindingSnapshot {
         let document = parse_config(restored.config.as_deref().unwrap_or_default())?;
         let auth = restored.auth.as_ref().map(|auth| auth.as_bytes().to_vec());
         let auth_path = home.join(AUTH_FILE);
-        let save = |payload: &Option<String>| {
+        let save = |payload: &Option<String>| -> Result<Option<String>> {
             payload
                 .as_ref()
                 .map(|payload| {

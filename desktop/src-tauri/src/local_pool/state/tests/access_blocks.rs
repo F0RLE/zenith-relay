@@ -345,7 +345,6 @@ fn account_results_update_health_without_persisting_cooldowns() {
         100,
         None,
         None,
-        false,
     ));
 
     let mut late_success = account_success_event("account-race");
@@ -356,7 +355,6 @@ fn account_results_update_health_without_persisting_cooldowns() {
         200,
         None,
         Some(AccountAuthState::Active),
-        false,
     ));
     let older_failure = account_status_event("account-race", 429, Some("*"), Some(300), 1);
     assert!(apply_account_usage_state(
@@ -365,7 +363,6 @@ fn account_results_update_health_without_persisting_cooldowns() {
         250,
         None,
         None,
-        false,
     ));
 
     assert!(account.cooldowns.is_empty());
@@ -389,7 +386,6 @@ fn neutral_request_failure_does_not_degrade_the_account() {
         100,
         None,
         None,
-        false,
     ));
     assert_eq!(account.account.health, AccountHealthState::Healthy);
     assert_eq!(account.account.last_error_code, None);
@@ -426,26 +422,8 @@ fn route_failures_preserve_account_health_but_explicit_account_failures_do_not()
             100,
             None,
             None,
-            false,
         ));
         assert_eq!(account.account.health, expected_health);
         assert_eq!(account.account.last_error_code.as_deref(), expected_error);
     }
-}
-#[test]
-fn canonical_account_credential_controls_availability() {
-    let mut account = account_record("account_credential");
-    account.account.secret_refs.clear();
-
-    assert!(!account_secret_available(&account, &MemorySecrets(HashMap::new())).unwrap());
-    assert!(
-        account_secret_available(
-            &account,
-            &MemorySecrets(HashMap::from([(
-                "account:codex:account_credential".into(),
-                "credential".into(),
-            )]))
-        )
-        .unwrap()
-    );
 }

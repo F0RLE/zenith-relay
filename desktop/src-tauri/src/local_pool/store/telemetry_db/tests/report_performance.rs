@@ -184,6 +184,8 @@ fn populate_report_history(database: &TelemetryDb) {
 #[test]
 #[ignore = "large local report timing probe; synthetic history only, no live accounts"]
 fn measure_usage_large_reports() {
+    use std::sync::atomic::Ordering;
+
     let root = crate::files::test_temp_root("relay-report-timing");
     let database = TelemetryDb::open(&root.join("usage.sqlite")).unwrap();
     populate_report_history(&database);
@@ -200,7 +202,15 @@ fn measure_usage_large_reports() {
         include_filter_options: true,
         ..UsageQuery::default()
     };
+    let overview = UsageQuery {
+        bucket_ms: Some(86_400_000),
+        include_models: Some(false),
+        include_pool_members: Some(false),
+        include_filter_options: false,
+        ..report.clone()
+    };
     for (name, query, expected) in [
+        ("overview", overview.clone(), ROWS_PER_MEMBER * MEMBERS),
         ("requests", requests, ROWS_PER_MEMBER * MEMBERS),
         ("report", report.clone(), ROWS_PER_MEMBER * MEMBERS),
         (
@@ -238,54 +248,58 @@ fn measure_usage_large_reports() {
             }
         }
     }
-    // Stage timings isolate repeat scans from page decoding/catalog work.
+    // Revisit the first scope after reading three other summaries.
+    let builds = || database.usage_report_builds.load(Ordering::Relaxed);
+    let previous_builds = builds();
+    let started = Instant::now();
+    let revisited = database.usage_page(&overview).unwrap();
+    println!(
+        "usage_large_report case=overview_revisit phase=retained elapsed_ms={:.2}",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    assert_eq!(builds(), previous_builds);
+    database.usage_report_cache.lock().unwrap().clear();
+    let started = Instant::now();
+    let rebuilt = database.usage_page(&overview).unwrap();
+    println!(
+        "usage_large_report case=overview_revisit phase=evicted elapsed_ms={:.2}",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    assert_eq!(builds(), previous_builds + 1);
+    assert_eq!(revisited.totals, rebuilt.totals);
+    assert_eq!(revisited.buckets, rebuilt.buckets);
+
+    database.clear_cached_usage_totals().unwrap();
+    let started = Instant::now();
+    let all_time = database
+        .usage_page(&UsageQuery {
+            include_events: Some(false),
+            ..UsageQuery::default()
+        })
+        .unwrap();
+    println!(
+        "usage_large_report case=all_time_groups phase=cold rows={} elapsed_ms={:.2}",
+        all_time.total,
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    assert_eq!(all_time.total, ROWS_PER_MEMBER * MEMBERS);
+    assert_eq!(
+        all_time.totals.total_tokens,
+        ROWS_PER_MEMBER * MEMBERS * 110
+    );
+    assert_eq!(all_time.models.len(), 4);
+    assert_eq!(all_time.pool_members.len(), MEMBERS as usize);
+
+    // Measure the summary scan separately from page decoding.
     let catalog = test_pricing_catalog();
     let context = test_pricing_context(&BTreeMap::new(), &BTreeMap::new());
     let resolver = CatalogPriceResolver::new(&catalog, &context);
     let connection = database.connection.lock().unwrap();
-    let (where_sql, parameters) = usage_filter(&report);
+    let filter = usage_filter(&report);
     let started = Instant::now();
-    let reference = super::performance::reference_full_view_groups(
-        &connection,
-        &report,
-        "COALESCE(resolved_model, requested_model, '')",
-    );
+    usage::scoped_report_summary(&connection, &report, &filter, &resolver).unwrap();
     println!(
-        "usage_large_report stage=legacy_models elapsed_ms={:.2}",
-        started.elapsed().as_secs_f64() * 1000.0
-    );
-    let started = Instant::now();
-    let groups = usage_groups(
-        &connection,
-        &where_sql,
-        &parameters,
-        "COALESCE(resolved_model, requested_model, '')",
-    )
-    .unwrap();
-    println!(
-        "usage_large_report stage=models elapsed_ms={:.2}",
-        started.elapsed().as_secs_f64() * 1000.0
-    );
-    assert_eq!(
-        serde_json::to_value(
-            groups
-                .into_iter()
-                .map(|group| (group.key, group.totals))
-                .collect::<BTreeMap<_, _>>()
-        )
-        .unwrap(),
-        serde_json::to_value(reference).unwrap()
-    );
-    let started = Instant::now();
-    usage_model_equivalents(&connection, &where_sql, &parameters, &resolver, false).unwrap();
-    println!(
-        "usage_large_report stage=pricing elapsed_ms={:.2}",
-        started.elapsed().as_secs_f64() * 1000.0
-    );
-    let started = Instant::now();
-    usage_buckets(&connection, &where_sql, &parameters, &report, &resolver).unwrap();
-    println!(
-        "usage_large_report stage=buckets elapsed_ms={:.2}",
+        "usage_large_report stage=summary_and_buckets elapsed_ms={:.2}",
         started.elapsed().as_secs_f64() * 1000.0
     );
     drop(connection);

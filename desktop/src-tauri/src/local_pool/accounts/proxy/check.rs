@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 use zenith_relay_core::scheduler::refresh::http::{HttpClass, management_http_gate};
-use zenith_relay_core::{ProxyConfig, error_codes};
+use zenith_relay_core::{Error, ProxyConfig, collect_limited, error_codes};
 
 const CHECK_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 const MAX_RESPONSE_BYTES: usize = 4_096;
@@ -40,6 +40,19 @@ pub struct ProxyCheckResult {
     #[serde(default)]
     pub location_error_code: Option<String>,
     pub error_code: Option<String>,
+}
+
+impl ProxyCheckResult {
+    pub(crate) fn has_exit_observation(&self) -> bool {
+        self.error_code.is_none() && self.ip.is_some()
+    }
+
+    pub(super) fn has_location_conflict(&self) -> bool {
+        matches!(
+            self.location_error_code.as_deref(),
+            Some("proxy_location_conflict" | "proxy_location_mismatch")
+        )
+    }
 }
 
 /// Probe offsets start after the check queue; total includes queue and optional
@@ -91,12 +104,7 @@ async fn check_at(
     };
     let budget = Duration::from_secs(12);
     // Measure only the bounded HTTPS exit-IP probe, never optional geolocation.
-    let probe = tokio::time::timeout(
-        budget,
-        proxy_check_request(proxy, check_url, budget, started, &mut timing),
-    )
-    .await
-    .unwrap_or(Err(error_codes::PROXY_CHECK_TIMEOUT));
+    let probe = proxy_check_request(proxy, check_url, budget, started, &mut timing).await;
     let elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
     let mut result = ProxyCheckResult {
         proxy_id,
@@ -170,23 +178,26 @@ async fn proxy_check_request(
     started: Instant,
     timing: &mut ProxyCheckTiming,
 ) -> Result<(IpAddr, Option<String>), &'static str> {
-    parse_trace(&proxy_check_body_observed(proxy, url, timeout, started, Some(timing)).await?)
+    parse_trace(&proxy_check_body(proxy, url, timeout, Some((started, timing))).await?)
 }
 
 async fn proxy_check_body(
     proxy: &ProxyConfig,
     url: &str,
     timeout: Duration,
+    timing: Option<(Instant, &mut ProxyCheckTiming)>,
 ) -> Result<Vec<u8>, &'static str> {
-    proxy_check_body_observed(proxy, url, timeout, Instant::now(), None).await
+    // The request timeout alone does not cover waiting for the shared HTTP gate.
+    tokio::time::timeout(timeout, read_proxy_check_body(proxy, url, timeout, timing))
+        .await
+        .unwrap_or(Err(error_codes::PROXY_CHECK_TIMEOUT))
 }
 
-async fn proxy_check_body_observed(
+async fn read_proxy_check_body(
     proxy: &ProxyConfig,
     url: &str,
     timeout: Duration,
-    started: Instant,
-    mut timing: Option<&mut ProxyCheckTiming>,
+    mut timing: Option<(Instant, &mut ProxyCheckTiming)>,
 ) -> Result<Vec<u8>, &'static str> {
     // Do not inherit environment proxies, follow redirects, or retry directly.
     // Only the chosen proxy receives its credentials; no account/API key is used.
@@ -197,17 +208,11 @@ async fn proxy_check_body_observed(
         .timeout(timeout)
         .build()
         .map_err(|_| error_codes::PROXY_CHECK_CONNECTION_FAILED)?;
-    let (mut proxy_check_response, permit) = management_http_gate()
+    let (proxy_check_response, permit) = management_http_gate()
         .send(&client, client.get(url), HttpClass::Ordinary)
         .await
-        .map_err(|error| {
-            if error.is_timeout() {
-                error_codes::PROXY_CHECK_TIMEOUT
-            } else {
-                error_codes::PROXY_CHECK_CONNECTION_FAILED
-            }
-        })?;
-    if let Some(timing) = timing.as_mut() {
+        .map_err(|error| proxy_transport_error(error.is_timeout()))?;
+    if let Some((started, timing)) = timing.as_mut() {
         timing.response_headers_ms =
             Some(started.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
     }
@@ -217,29 +222,23 @@ async fn proxy_check_body_observed(
     if !proxy_check_response.status().is_success() {
         return Err(error_codes::PROXY_CHECK_REJECTED);
     }
-    if proxy_check_response
-        .content_length()
-        .is_some_and(|size| size > MAX_RESPONSE_BYTES as u64)
-    {
-        return Err(error_codes::PROXY_CHECK_INVALID_RESPONSE);
-    }
-    let mut response_bytes = Vec::new();
-    while let Some(chunk) = proxy_check_response.chunk().await.map_err(classify_error)? {
-        if response_bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
-            return Err(error_codes::PROXY_CHECK_INVALID_RESPONSE);
-        }
-        response_bytes.extend_from_slice(&chunk);
-    }
+    let response_bytes = collect_limited(proxy_check_response, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|error| match error {
+            Error::UpstreamBodyTooLarge => error_codes::PROXY_CHECK_INVALID_RESPONSE,
+            Error::Upstream(error) => proxy_transport_error(error.is_timeout()),
+            _ => error_codes::PROXY_CHECK_CONNECTION_FAILED,
+        })?;
     drop(permit);
-    if let Some(timing) = timing {
+    if let Some((started, timing)) = timing {
         timing.response_complete_ms =
             Some(started.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
     }
     Ok(response_bytes)
 }
 
-fn classify_error(error: reqwest::Error) -> &'static str {
-    if error.is_timeout() {
+fn proxy_transport_error(timed_out: bool) -> &'static str {
+    if timed_out {
         error_codes::PROXY_CHECK_TIMEOUT
     } else {
         error_codes::PROXY_CHECK_CONNECTION_FAILED

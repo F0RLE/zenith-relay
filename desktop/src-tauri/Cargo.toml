@@ -29,9 +29,8 @@ experimental-bps-images = ["zenith-relay-core/experimental-bps-images"]
 tauri-build = { version = "2.7.6", features = [] }
 
 [dependencies]
-# age 0.12 requires crypto-bigint 0.5 via HPKE/P-256 (RUSTSEC-2026-0387).
-# Keep the parallel security release until a fixed stable 0.12 successor exists.
-age = { version = "0.11.5", default-features = false }
+# Upstream migrates both X25519 and HPKE/P-256 off the affected versions.
+age = { git = "https://github.com/str4d/rage", rev = "11c93ccd835302b94cacda33c480dc0327ac40b6", default-features = false }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.23.1"
 chrono = "0.4.45"
@@ -87,6 +86,7 @@ apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 windows-native-keyring-store = "1.1.0"
 wry = { version = "0.57.3", default-features = false }
+zenith-relay-webview2 = { path = "../../crates/relay-webview2" }
 
 [target.'cfg(windows)'.dev-dependencies]
 junction = "2.1.0"
@@ -94,8 +94,6 @@ junction = "2.1.0"
 [patch.crates-io]
 # Upstream replaces basic-toml with the maintained TOML parser.
 i18n-config = { git = "https://github.com/kellpossible/cargo-i18n", rev = "2ce7b1dfe9a8cc224288bf50cbc2a67a6de863c4" }
-# Upstream PR #14 fixes the private proc_macro re-export; remove after release.
-proc-macro-error2 = { git = "https://github.com/GnomedDev/proc-macro-error-2", rev = "53ff94b61c678593158db1a3d50269c6f0de0db7" }
 # Upstream PR #3759 migrates the Linux single-instance transport to zbus 6.
 tauri-plugin-single-instance = { git = "https://github.com/tauri-apps/plugins-workspace", rev = "1dba01713786ffbfd960745e73486541ffe93f33" }
 

@@ -1,3 +1,4 @@
+use super::super::usage::PRICED_AGGREGATE_WIDTH;
 use super::*;
 use zenith_relay_core::{
     ApiEquivalentUsage, CatalogPriceResolver, ObservedUsageSums,
@@ -49,6 +50,8 @@ pub(super) fn measure(
     catalog: &PricingCatalog,
     pricing: &PricingContext,
 ) -> Result<Option<PricedWorkload>> {
+    const TOKENS_OFFSET: usize = 4;
+    const ROW_COUNT_OFFSET: usize = TOKENS_OFFSET + PRICED_AGGREGATE_WIDTH;
     let sql = format!(
         "SELECT COALESCE(resolved_model, requested_model, ''), {class}, {context},
          COALESCE(effective_reasoning_effort, ''), {columns}, COUNT(*),
@@ -74,27 +77,27 @@ pub(super) fn measure(
                 let class: String = row.get(1)?;
                 let context: String = row.get(2)?;
                 let effort: String = row.get(3)?;
-                let usage = ApiEquivalentUsage::from_observed_sums(
-                    ObservedUsageSums::from_priced_aggregate(
-                        |index| row.get(4 + index),
-                        |index| row.get(4 + index),
-                    )?,
-                )
-                .with_aggregate_rates(&class, &context);
-                let rows: i64 = row.get(17)?;
+                let sums = ObservedUsageSums::from_priced_aggregate(
+                    |index| row.get(TOKENS_OFFSET + index),
+                    |index| row.get(TOKENS_OFFSET + index),
+                )?;
+                let usage = ApiEquivalentUsage::from_observed_sums(sums)
+                    .with_aggregate_rates(&class, &context);
+                let rows: i64 = row.get(ROW_COUNT_OFFSET)?;
                 // Image prices do not establish which provider quota was
                 // consumed. Reject the whole interval: excluding only image
                 // costs would still assign their possible quota use to text.
-                let complete = row.get::<_, i64>(18)? == 0
-                    && [12, 13, 15]
-                        .into_iter()
-                        .all(|index| row.get::<_, i64>(index).ok() == Some(rows));
+                let complete = row.get::<_, i64>(ROW_COUNT_OFFSET + 1)? == 0
+                    && u64::try_from(rows).is_ok_and(|rows| {
+                        [sums.input_samples, sums.cached_samples, sums.output_samples]
+                            .into_iter()
+                            .all(|samples| samples == rows)
+                    });
                 Ok((model, class, context, effort, usage, complete, rows))
             })
             .map_err(db_error)?;
         for row in rows {
             let (model, class, context, effort, usage, complete, rows) = row.map_err(db_error)?;
-            let value = resolver.estimate("account", account, Some(&model), usage);
             if !complete || model.is_empty() || usage.cached_input_tokens > usage.input_tokens {
                 return Ok(None);
             }
@@ -126,6 +129,7 @@ pub(super) fn measure(
             if tokens == 0 {
                 continue;
             }
+            let value = resolver.estimate("account", account, Some(&model), usage);
             cost = cost.saturating_add(value.micro_usd);
             priced_tokens = priced_tokens.saturating_add(value.priced_tokens);
             unpriced_tokens = unpriced_tokens.saturating_add(value.unpriced_tokens);

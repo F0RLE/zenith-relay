@@ -1,4 +1,5 @@
 use super::super::*;
+use backup::account_backups;
 
 pub(crate) fn managed_account_token_update(
     codex_home: &Path,
@@ -10,30 +11,19 @@ pub(crate) fn managed_account_token_update(
     let _profile_guard = lock_codex_profile();
     let mut update = None;
 
-    if backup_root.exists() {
-        for directory_entry in fs::read_dir(backup_root).map_err(io_error)? {
-            let directory_entry = directory_entry.map_err(io_error)?;
-            let backup_file_name = directory_entry.file_name();
-            let backup_file_name = backup_file_name.to_string_lossy();
-            if !backup_file_name.starts_with(ACCOUNT_BACKUP_PREFIX)
-                || !backup_file_name.ends_with(".json")
-            {
-                continue;
-            }
-            let backup_path = directory_entry.path();
-            let backup = read_account_backup(&backup_path)?;
-            if backup.managed_account_id != account_id {
-                continue;
-            }
-            merge_managed_token_update(
-                &mut update,
-                read_managed_account_token_update(
-                    Path::new(&backup.profile_dir),
-                    current_tokens,
-                    provider_account_id,
-                )?,
-            )?;
+    for backup in account_backups(backup_root)? {
+        let backup = backup?;
+        if backup.managed_account_id != account_id {
+            continue;
         }
+        merge_managed_token_update(
+            &mut update,
+            read_managed_account_token_update(
+                Path::new(&backup.profile_dir),
+                current_tokens,
+                provider_account_id,
+            )?,
+        )?;
     }
 
     if let Some(backup) = local_backup(codex_home, backup_root)?

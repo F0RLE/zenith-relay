@@ -94,17 +94,13 @@ fn restore_local_profile_locked(
         backup_bytes = Some(pending_backup.into_bytes());
     }
 
-    let model_catalog = backup.previous_model_catalog_json.clone();
-    let current_model_reasoning_effort = root_model_reasoning_effort(&document);
-    restore_local_config(
-        &mut document,
-        &backup,
-        model_catalog.as_deref(),
-        current_model_reasoning_effort.as_deref(),
-    );
     let restored = projection::restore_from_backup(
         backup.projection_secret_ref.as_deref(),
-        &document,
+        || {
+            let current_effort = root_model_reasoning_effort(&document);
+            restore_local_config(&mut document, &backup, current_effort.as_deref());
+            document.to_string()
+        },
         (&config_path, &original_config_bytes),
         (&auth_path, &original_auth_bytes),
         auth_matches_managed,

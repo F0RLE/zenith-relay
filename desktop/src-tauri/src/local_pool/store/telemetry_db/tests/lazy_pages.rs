@@ -10,30 +10,51 @@ fn sends(database: &TelemetryDb, query: &UsageQuery) -> Result<LocalUsagePage> {
 
 #[test]
 fn report_cache_memory_budget_counts_groups_labels_buckets_and_scope() {
-    let database = TelemetryDb::open(Path::new(":memory:")).unwrap();
-    let mut page = database.usage_page(&UsageQuery::default()).unwrap();
-    assert!(CachedUsageReport::fits_cache("scope", "revision", &page));
-    assert!(!CachedUsageReport::fits_cache(
-        &"x".repeat(MAX_USAGE_REPORT_CACHE_BYTES),
-        "revision",
-        &page
-    ));
-    page.models.push(UsageGroup {
+    let mut summary = ReportSummary::default();
+    let bytes = |key: &str, summary: &ReportSummary| {
+        CachedUsageReport::retained_bytes(key, "revision", summary)
+    };
+    let limit = MAX_USAGE_REPORT_CACHE_BYTES;
+    assert!(bytes("scope", &summary) <= limit);
+    assert!(bytes(&"x".repeat(limit), &summary) > limit);
+    summary.models.push(UsageGroup {
         key: "model".into(),
         label: Some("x".repeat(MAX_USAGE_REPORT_CACHE_BYTES)),
         ..Default::default()
     });
-    assert!(!CachedUsageReport::fits_cache("scope", "revision", &page));
-    page.models.clear();
-    page.buckets = vec![
+    assert!(bytes("scope", &summary) > limit);
+    summary.models.clear();
+    summary.buckets = vec![
         UsageBucket::default();
         MAX_USAGE_REPORT_CACHE_BYTES / std::mem::size_of::<UsageBucket>() + 1
     ];
-    assert!(!CachedUsageReport::fits_cache("scope", "revision", &page));
-    assert!(
-        !page.buckets.is_empty(),
-        "Uncacheable reports remain complete"
-    );
+    assert!(bytes("scope", &summary) > limit);
+}
+
+#[test]
+fn report_cache_evicts_the_least_recent_scope_under_both_limits() {
+    let mut summary = ReportSummary::default();
+    let mut cache = UsageReportCache::default();
+    for index in 0..=MAX_CACHED_USAGE_REPORTS {
+        cache.remember(index.to_string(), 1, "pricing".into(), &summary);
+    }
+    assert_eq!(cache.entries.len(), MAX_CACHED_USAGE_REPORTS);
+    assert!(cache.get("0", 1, "pricing").is_none());
+
+    cache.clear();
+    summary.models.push(UsageGroup {
+        key: "model".into(),
+        label: Some("x".repeat(MAX_USAGE_REPORT_CACHE_BYTES / 3)),
+        ..Default::default()
+    });
+    cache.remember("first".into(), 1, "pricing".into(), &summary);
+    cache.remember("second".into(), 1, "pricing".into(), &summary);
+    assert!(cache.get("first", 1, "pricing").is_some());
+    cache.remember("third".into(), 1, "pricing".into(), &summary);
+    assert_eq!(cache.entries.len(), 2);
+    assert!(cache.get("second", 1, "pricing").is_none());
+    assert!(cache.get("first", 1, "pricing").is_some());
+    assert!(cache.get("third", 1, "pricing").is_some());
 }
 
 #[test]
@@ -65,7 +86,8 @@ fn oversized_report_is_returned_without_retaining_a_duplicate_summary() {
     assert_eq!(report.models.len(), 1);
     assert_eq!(report.models[0].key, model);
     assert_eq!(report.totals.requests, 1);
-    assert!(database.usage_report_cache.lock().unwrap().is_none());
+    let cached = database.usage_report_cache.lock().unwrap();
+    assert!(cached.entries.is_empty());
 }
 
 #[test]
@@ -89,9 +111,17 @@ fn full_report_reuses_summary_but_reads_each_selected_page_and_invalidates_histo
         include_pool_members: Some(false),
         ..Default::default()
     };
-    let first = database.usage_page(&query).unwrap();
-    assert_eq!(first.events.len(), 50);
-    for (page, size, count) in [(2, 50, 50), (3, 50, 25), (2, 10, 10)] {
+    let first = database
+        .usage_page(&UsageQuery {
+            include_events: Some(false),
+            include_filter_options: true,
+            ..query.clone()
+        })
+        .unwrap();
+    assert!(first.events.is_empty());
+    assert!(first.filter_options.is_some());
+    assert_eq!(first.total, 125);
+    for (page, size, count) in [(1, 50, 50), (2, 50, 50), (3, 50, 25), (2, 10, 10)] {
         let result = database
             .usage_page(&UsageQuery {
                 page,
@@ -104,12 +134,14 @@ fn full_report_reuses_summary_but_reads_each_selected_page_and_invalidates_histo
         assert_eq!(result.totals, first.totals);
         assert_eq!(result.page, page);
         assert_eq!(result.page_size, size);
+        assert_eq!(result.total_pages, UsageQuery::page_count(125, size));
+        assert!(result.filter_options.is_none());
+        assert!(result.has_more.is_none());
     }
     assert_eq!(database.usage_report_builds.load(Ordering::Relaxed), 1);
     {
         let cached = database.usage_report_cache.lock().unwrap();
-        assert!(cached.as_ref().unwrap().page.events.is_empty());
-        assert!(cached.as_ref().unwrap().page.filter_options.is_none());
+        assert_eq!(cached.entries.front().unwrap().summary.sends, first.total);
     }
     let filtered = database
         .usage_page(&UsageQuery {
@@ -118,9 +150,16 @@ fn full_report_reuses_summary_but_reads_each_selected_page_and_invalidates_histo
         })
         .unwrap();
     assert_eq!(filtered.total, 0);
+    let revisited = database.usage_page(&query).unwrap();
+    assert_eq!(revisited.totals, first.totals);
+    assert_eq!(database.usage_report_builds.load(Ordering::Relaxed), 2);
     database
         .record(&aggregate_test_event("report-new", 1, 200, 0, None, 20))
         .unwrap();
+    {
+        let cached = database.usage_report_cache.lock().unwrap();
+        assert!(cached.entries.is_empty());
+    }
     let added = database.usage_page(&query).unwrap();
     assert_eq!(added.total, 126);
     database
@@ -199,10 +238,13 @@ fn selected_send_pages_preserve_order_filters_prices_and_legacy_rows() {
             ..Default::default()
         },
     ] {
-        let (where_sql, mut parameters) = usage_filter(&query);
+        let filter = usage_filter(&query);
+        let where_sql = filter.where_sql();
         let (page, size) = query.normalized_page();
-        parameters.push(SqlValue::Integer(i64::from(size)));
-        parameters.push(SqlValue::Integer(i64::from(page - 1) * i64::from(size)));
+        let pagination = [
+            SqlValue::Integer(i64::from(size)),
+            SqlValue::Integer(i64::from(page - 1) * i64::from(size)),
+        ];
         let reference = {
             let connection = database.connection.lock().unwrap();
             connection
@@ -211,9 +253,10 @@ fn selected_send_pages_preserve_order_filters_prices_and_legacy_rows() {
                  ORDER BY created_at DESC, ABS(id) DESC LIMIT ? OFFSET ?",
                 ))
                 .unwrap()
-                .query_map(params_from_iter(parameters.iter()), |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, u16>(1)?))
-                })
+                .query_map(
+                    params_from_iter(filter.parameters().iter().chain(&pagination)),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, u16>(1)?)),
+                )
                 .unwrap()
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .unwrap()

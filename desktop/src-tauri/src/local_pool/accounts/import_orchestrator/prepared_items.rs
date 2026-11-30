@@ -1,28 +1,17 @@
 use super::{ImportedCredentialMaterial, timestamp_from_ms};
+use serde_json::{Map, Value};
 use zenith_relay_core::accounts::{ImportAuthMode, ParsedImportItem};
 
 pub(super) fn parsed_item_json(
     import_item: &ParsedImportItem,
     auth_mode: ImportAuthMode,
-) -> serde_json::Value {
-    let mut item_json = serde_json::Map::new();
+) -> Map<String, Value> {
+    let mut item_json = Map::new();
     item_json.insert(
         "label".into(),
         serde_json::Value::String(import_item.label.clone()),
     );
-    item_json.insert(
-        "auth_mode".into(),
-        serde_json::Value::String(
-            match auth_mode {
-                ImportAuthMode::OAuth => "oauth",
-                ImportAuthMode::AgentIdentity => "agent_identity",
-                ImportAuthMode::ApiKey => "api_key",
-                ImportAuthMode::ImportedToken => "imported_token",
-                ImportAuthMode::Unknown => "unknown",
-            }
-            .into(),
-        ),
-    );
+    item_json.insert("auth_mode".into(), Value::String(auth_mode.as_str().into()));
     insert_optional_string(
         &mut item_json,
         "account_id",
@@ -104,16 +93,15 @@ pub(super) fn parsed_item_json(
         secrets.agent_runtime_id(),
     );
     insert_optional_string(&mut item_json, "task_id", secrets.agent_task_id());
-    serde_json::Value::Object(item_json)
+    item_json
 }
 
 pub(super) fn parsed_item_json_with_material(
-    original_json: serde_json::Value,
+    mut original_json: Map<String, Value>,
     material: &ImportedCredentialMaterial,
-) -> serde_json::Value {
-    let mut item_json = original_json.as_object().cloned().unwrap_or_default();
-    apply_material(&mut item_json, material);
-    serde_json::Value::Object(item_json)
+) -> Value {
+    apply_material(&mut original_json, material);
+    Value::Object(original_json)
 }
 
 fn apply_material(

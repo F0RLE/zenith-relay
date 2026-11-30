@@ -390,6 +390,15 @@ fn successful_logical_timing_keeps_send_timings_and_cached_totals_consistent() {
         (6_000, Some(1_000))
     );
     assert_cache_matches_scan(&database);
+
+    event.routing = Some(timed_routing(15_000, true, "completed"));
+    database.record(&event).unwrap();
+    let page = database.usage_page(&UsageQuery::default()).unwrap();
+    assert_eq!(page.totals.latency_ms, 15_000);
+    assert_eq!(page.totals.ttft_samples, 0);
+    assert_eq!(page.totals.total_tokens, 110);
+    assert_eq!(page.events[0].ttft_ms, Some(1_000));
+    assert_cache_matches_scan(&database);
 }
 
 #[test]

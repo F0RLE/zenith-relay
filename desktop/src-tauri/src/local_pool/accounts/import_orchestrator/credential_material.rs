@@ -9,7 +9,9 @@ use zenith_relay_core::ProxyConfig;
 use zenith_relay_core::accounts::{ImportSecretMaterial, ParsedImportItem};
 use zenith_relay_core::error_codes;
 use zenith_relay_core::providers::chatgpt::{
-    AgentIdentityCredential, BasisPointsCapturedHeaders, push_account_id_hint,
+    AgentIdentityCredential, BasisPointsCapturedHeaders,
+    connector::import::{ImportedIdentity, imported_identity},
+    push_account_id_hint,
 };
 use zenith_relay_core::{is_http_endpoint, url_has_userinfo};
 
@@ -32,7 +34,7 @@ struct ImportDocumentIdentity<'a> {
     item_account_is_fedramp: bool,
     basis_points_headers: Option<BasisPointsCapturedHeaders>,
     oauth_client_kind: OAuthClientKind,
-    imported_identity: super::claims::ImportedIdentity,
+    imported_identity: ImportedIdentity,
     account_id_hints: Vec<String>,
 }
 
@@ -84,12 +86,7 @@ impl ImportedCredentialMaterial {
                 )
             });
         }
-        bearer_authorization(&self.access_token).map_err(|_| {
-            ImportItemError::new(
-                error_codes::ACCESS_TOKEN_REJECTED,
-                "imported access token is invalid",
-            )
-        })
+        imported_bearer(&self.access_token)
     }
 
     pub(in crate::local_pool::accounts) fn subscription_authorization(
@@ -98,14 +95,7 @@ impl ImportedCredentialMaterial {
         if self.access_token.is_empty() {
             return Ok(None);
         }
-        bearer_authorization(&self.access_token)
-            .map(Some)
-            .map_err(|_| {
-                ImportItemError::new(
-                    error_codes::ACCESS_TOKEN_REJECTED,
-                    "imported access token is invalid",
-                )
-            })
+        imported_bearer(&self.access_token).map(Some)
     }
 
     pub(in crate::local_pool::accounts) fn into_stored(
@@ -122,21 +112,51 @@ impl ImportedCredentialMaterial {
                 "Excel OAuth requires its own access token and cannot use Agent Identity",
             ));
         }
-        let phone = self.phone.clone();
-        let password = self.password.clone();
-        let totp_secret = self.totp_secret.clone();
-        let basis_points_headers = self.basis_points_headers.clone();
         let oauth_client_kind = self.oauth_client_kind;
-        if self.access_token.is_empty() {
-            let agent_identity = self.agent_identity.ok_or_else(|| {
-                ImportItemError::new(
-                    error_codes::ACCESS_TOKEN_MISSING,
-                    "ChatGPT account import has no authorization method",
+        let stored = if self.access_token.is_empty() {
+            if let Some(registration) = self.siwc_registration {
+                let id_token = self.id_token.ok_or_else(|| {
+                    ImportItemError::new(
+                        error_codes::INVALID_IDENTITY_TOKEN,
+                        "SIWC identity-only import requires an ID token",
+                    )
+                })?;
+                StoredCodexCredentials::new_siwc_identity(
+                    local_account_id,
+                    registration,
+                    id_token,
+                    self.email,
+                    issued_at_ms,
+                    generation,
                 )
-            })?;
-            return StoredCodexCredentials::new_agent_identity(
+            } else {
+                let agent_identity = self.agent_identity.ok_or_else(|| {
+                    ImportItemError::new(
+                        error_codes::ACCESS_TOKEN_MISSING,
+                        "ChatGPT account import has no authorization method",
+                    )
+                })?;
+                StoredCodexCredentials::new_agent_identity(
+                    local_account_id,
+                    agent_identity,
+                    issued_at_ms,
+                    generation,
+                    self.email,
+                    self.provider_account_id,
+                    self.provider_user_id,
+                    self.organization_id,
+                    self.plan_type,
+                    self.account_is_fedramp,
+                )
+                .map(|stored| stored.with_oauth_client_kind(oauth_client_kind))
+            }
+        } else {
+            let mut stored = StoredCodexCredentials::new(
                 local_account_id,
-                agent_identity,
+                self.access_token,
+                self.refresh_token,
+                self.id_token,
+                self.expires_at_ms,
                 issued_at_ms,
                 generation,
                 self.email,
@@ -146,43 +166,20 @@ impl ImportedCredentialMaterial {
                 self.plan_type,
                 self.account_is_fedramp,
             )
-            .map(|stored| {
-                stored
-                    .with_oauth_client_kind(oauth_client_kind)
-                    .apply_stored_login_material(phone, password, totp_secret)
-            })
-            .map_err(credential_item_error);
+            .map_err(credential_item_error)?
+            .with_oauth_client_kind(oauth_client_kind);
+            if let Some(agent_identity) = self.agent_identity {
+                stored = stored.with_agent_identity(agent_identity);
+            }
+            if let Some(headers) = self.basis_points_headers {
+                stored = stored
+                    .with_basis_points_headers(Some(headers))
+                    .map_err(credential_item_error)?;
+            }
+            stored.with_siwc_registration(self.siwc_registration)
         }
-        let agent_identity = self.agent_identity;
-        let mut stored = StoredCodexCredentials::new(
-            local_account_id,
-            self.access_token,
-            self.refresh_token,
-            self.id_token,
-            self.expires_at_ms,
-            issued_at_ms,
-            generation,
-            self.email,
-            self.provider_account_id,
-            self.provider_user_id,
-            self.organization_id,
-            self.plan_type,
-            self.account_is_fedramp,
-        )
         .map_err(credential_item_error)?;
-        stored = stored.with_oauth_client_kind(oauth_client_kind);
-        if let Some(agent_identity) = agent_identity {
-            stored = stored.with_agent_identity(agent_identity);
-        }
-        if let Some(headers) = basis_points_headers {
-            stored = stored
-                .with_basis_points_headers(Some(headers))
-                .map_err(credential_item_error)?;
-        }
-        stored = stored
-            .with_siwc_registration(self.siwc_registration)
-            .map_err(credential_item_error)?;
-        Ok(stored.apply_stored_login_material(phone, password, totp_secret))
+        Ok(stored.apply_stored_login_material(self.phone, self.password, self.totp_secret))
     }
 
     /// Identity from the import document and its JWTs.
@@ -229,6 +226,15 @@ impl ImportedCredentialMaterial {
     }
 }
 
+fn imported_bearer(access_token: &str) -> ItemResult<HeaderValue> {
+    bearer_authorization(access_token).map_err(|_| {
+        ImportItemError::new(
+            error_codes::ACCESS_TOKEN_REJECTED,
+            "imported access token is invalid",
+        )
+    })
+}
+
 pub(in crate::local_pool::accounts) async fn build_import_credential_material(
     import_item: ParsedImportItem,
     issued_at_ms: u64,
@@ -270,15 +276,7 @@ pub(in crate::local_pool::accounts) async fn build_import_credential_material(
             provider_account_id: Some(registration.identity_key()),
             provider_user_id: Some(registration.subject.clone()),
             siwc_registration: Some(registration),
-            access_token: secrets
-                .access_token()
-                .ok_or_else(|| {
-                    ImportItemError::new(
-                        error_codes::ACCESS_TOKEN_MISSING,
-                        "SIWC import requires an access token",
-                    )
-                })?
-                .to_string(),
+            access_token: secrets.access_token().unwrap_or_default().to_owned(),
             refresh_token: original_refresh,
             id_token: secrets.id_token().map(str::to_string),
             expires_at_ms: None,
@@ -296,7 +294,7 @@ pub(in crate::local_pool::accounts) async fn build_import_credential_material(
             oauth_client_kind: OAuthClientKind::Siwc,
         });
     }
-    let imported_identity = super::imported_identity(secrets.id_token(), secrets.access_token());
+    let imported_identity = imported_identity(secrets.id_token(), secrets.access_token());
     let account_id_hints = account_id_hints(item_account_id, &imported_identity)?;
     let agent_identity = imported_agent_identity(&secrets)?;
     let access_token = secrets.access_token().map(str::to_string);
@@ -386,13 +384,12 @@ fn imported_agent_identity(
     }
 }
 
-/// OAuth claims from a refresh exchange outrank the import document and its JWTs.
 async fn material_from_refresh_token(
     refresh_token: String,
     agent_identity: Option<AgentIdentityCredential>,
     issued_at_ms: u64,
     proxy: Option<&ProxyConfig>,
-    document: ImportDocumentIdentity<'_>,
+    mut document: ImportDocumentIdentity<'_>,
 ) -> ItemResult<ImportedCredentialMaterial> {
     let oauth = CodexOAuthClient::new_with_proxy_for_kind(document.oauth_client_kind, proxy)
         .map_err(|_| {
@@ -405,78 +402,38 @@ async fn material_from_refresh_token(
         .exchange_refresh_token(&refresh_token, issued_at_ms)
         .await
         .map_err(|failure| ImportItemError::new(&failure.code, "refresh-token exchange failed"))?;
-    let oauth_claims = tokens.identity_claims().map_err(|_| {
+    if let Some(claims) = tokens.identity_claims().map_err(|_| {
         ImportItemError::new(
             error_codes::INVALID_IDENTITY_TOKEN,
             "refreshed identity token is invalid",
         )
-    })?;
-    let oauth_email = oauth_claims
-        .as_ref()
-        .and_then(|claims| claims.email().map(str::to_string));
-    let oauth_account_id = oauth_claims
-        .as_ref()
-        .and_then(|claims| claims.account_id().map(str::to_string));
-    let oauth_user_id = oauth_claims
-        .as_ref()
-        .and_then(|claims| claims.user_id().map(str::to_string));
-    let oauth_plan = oauth_claims
-        .as_ref()
-        .and_then(|claims| claims.plan_type().map(str::to_string));
-    let oauth_subscription_active_until_ms = oauth_claims
-        .as_ref()
-        .and_then(|claims| claims.subscription_active_until_ms());
-    let account_is_fedramp = oauth_claims
-        .as_ref()
-        .is_some_and(|claims| claims.account_is_fedramp());
-    let (access_token, rotated_refresh, id_token, expires_at_ms) = tokens.into_secret_parts();
-    let ImportDocumentIdentity {
-        email,
-        phone,
-        password,
-        totp_secret,
-        item_user_id,
-        organization_id,
-        plan_hint,
-        subscription_active_until_hint,
-        item_account_is_fedramp,
-        basis_points_headers,
-        oauth_client_kind,
-        imported_identity,
-        mut account_id_hints,
-    } = document;
-    if let Some(account_id) = oauth_account_id {
-        push_account_id_hint(&mut account_id_hints, account_id);
+    })? {
+        if let Some(account_id) = claims.account_id() {
+            push_account_id_hint(&mut document.account_id_hints, account_id.to_owned());
+        }
+        let identity = &mut document.imported_identity;
+        identity.email = claims.email().map(str::to_owned).or(identity.email.take());
+        identity.provider_user_id = claims
+            .user_id()
+            .map(str::to_owned)
+            .or(identity.provider_user_id.take());
+        identity.plan_type = claims
+            .plan_type()
+            .map(str::to_owned)
+            .or(identity.plan_type.take());
+        identity.subscription_active_until_ms = identity
+            .subscription_active_until_ms
+            .or(claims.subscription_active_until_ms());
+        identity.account_is_fedramp |= claims.account_is_fedramp();
     }
-    ensure_account_id_hints_are_consistent(&account_id_hints)?;
-    Ok(ImportedCredentialMaterial {
-        siwc_registration: None,
+    ensure_account_id_hints_are_consistent(&document.account_id_hints)?;
+    let (access_token, rotated_refresh, id_token, expires_at_ms) = tokens.into_secret_parts();
+    Ok(ImportedCredentialMaterial::from_import_document(
         access_token,
         agent_identity,
-        refresh_token: rotated_refresh.or(Some(refresh_token)),
+        rotated_refresh.or(Some(refresh_token)),
         id_token,
         expires_at_ms,
-        email: email.or(oauth_email).or(imported_identity.email),
-        phone,
-        password,
-        totp_secret,
-        provider_account_id: account_id_hints.first().cloned(),
-        account_id_hints,
-        provider_user_id: oauth_user_id
-            .or(imported_identity.provider_user_id)
-            .or(item_user_id),
-        organization_id,
-        plan_type: oauth_plan
-            .or(imported_identity.plan_type)
-            .or_else(|| plan_hint.map(str::to_string)),
-        subscription_active_until_ms: imported_identity
-            .subscription_active_until_ms
-            .or(oauth_subscription_active_until_ms)
-            .or(subscription_active_until_hint),
-        account_is_fedramp: item_account_is_fedramp
-            || account_is_fedramp
-            || imported_identity.account_is_fedramp,
-        basis_points_headers,
-        oauth_client_kind,
-    })
+        document,
+    ))
 }

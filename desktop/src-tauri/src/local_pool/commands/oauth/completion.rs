@@ -5,30 +5,28 @@ use crate::local_pool::{
         credentials::{
             CredentialStore, StoredCodexCredentials, credential_local_error as credential_error,
         },
+        mutations::rollback::{AccountRecordCommit, AccountWriteRollback},
         oauth_flow::{OAuthFlowFailureReason, OAuthFlowProgress, OAuthFlowStage},
         proxy::{effective_proxy_config, ensure_account_proxy},
         quota_refresh::{
-            AccountQuotaOutcome, AccountQuotaRefreshResponse, register_active_authority,
-            sync_account_profile_bindings,
+            AccountQuotaOutcome, register_active_authority, sync_account_profile_bindings,
         },
-        quota_service::{apply_quota_failure, apply_quota_success},
         records::new_account_record,
     },
     error::{ErrorCode, LocalPoolError, Result as LocalResult},
-    models::LocalAccountRecord,
+    models::{LocalAccountRecord, SignInNetwork},
     state::DesktopState,
 };
 use reqwest::redirect::Policy;
 
 use uuid::Uuid;
-use zenith_relay_core::error_codes;
 use zenith_relay_core::{
     ProxyConfig,
     accounts::AccountAuthMode,
     providers::chatgpt::{
         AccountModelsClient, AgentIdentityCredential, CodexQuotaClient, OAuthClientKind,
+        connector::observations,
     },
-    quota::QuotaRefreshFailure,
 };
 
 use super::account::{
@@ -139,20 +137,10 @@ async fn prepare_oauth_completion(
             .ok_or_else(|| {
                 LocalPoolError::new(ErrorCode::NotFound, "OAuth target account was not found")
             })?;
-        if target.recovery.is_some() {
-            return Err(LocalPoolError::new(
-                ErrorCode::Conflict,
-                "OAuth target account requires local recovery before use",
-            ));
-        }
         let target_credentials = credential_store
             .load(target_account_id)
             .map_err(credential_error)?;
-        let same_connection = target_credentials.as_ref().map_or_else(
-            || target.account.identity.identity_hash == checkpoint.identity_hash(),
-            |credentials| checkpoint.matches_connection(credentials),
-        );
-        if !same_connection {
+        if !checkpoint.matches_saved_account(target, target_credentials.as_ref()) {
             return Err(LocalPoolError::new(
                 ErrorCode::Conflict,
                 "OAuth account does not match the selected local account",
@@ -160,12 +148,16 @@ async fn prepare_oauth_completion(
         }
         Some(target)
     } else {
-        find_existing_account(
-            &old_accounts,
-            &credential_store,
-            &checkpoint.identity_hash(),
-        )?
+        find_existing_account(&old_accounts, &checkpoint, |id| {
+            credential_store.load(id).map_err(credential_error)
+        })?
     };
+    if existing.is_some_and(|record| record.recovery.is_some()) {
+        return Err(LocalPoolError::new(
+            ErrorCode::Conflict,
+            "OAuth target account requires local recovery before use",
+        ));
+    }
     let local_account_id = existing
         .map(|account| account.account.id.clone())
         .unwrap_or_else(|| format!("account_{}", Uuid::new_v4().simple()));
@@ -209,6 +201,15 @@ async fn prepare_oauth_completion(
         existing.map_or(0, |account| account.priority),
         now_ms,
     )?;
+    account_record.account.identity.identity_hash = checkpoint.identity_hash();
+    account_record.sign_in_network =
+        flow.callback_proxy_hint(login_id)
+            .ok()
+            .flatten()
+            .map(|hint| SignInNetwork {
+                from_file: false,
+                hint,
+            });
     if let Some(active_until_ms) = checkpoint.subscription_active_until_ms {
         account_record.account.subscription = zenith_relay_core::quota::Subscription::normalize(
             zenith_relay_core::quota::SubscriptionInput {
@@ -272,11 +273,8 @@ async fn prepare_oauth_completion(
         apply_initial_model_issue(&mut account_record, issue);
     }
     let quota_reset_delay = crate::local_pool::refresh::reset_due_delay(
-        &AccountQuotaRefreshResponse {
-            account: account_record.clone(),
-            quota: quota_outcome,
-            exhaustion_transitions: Vec::new(),
-        },
+        &account_record.account,
+        &quota_outcome,
         now_ms,
     );
     let had_existing = existing.is_some();
@@ -398,29 +396,7 @@ async fn refresh_sign_in_quota(
         }
         Err(error) => Err(error),
     };
-    match quota_result {
-        Ok(data) => match apply_quota_success(account_record, data) {
-            Ok(applied) => AccountQuotaOutcome::Updated {
-                transitions: applied.transitions,
-                exhaustion_transitions: applied.exhaustion_transitions,
-            },
-            Err(_) => {
-                let failure = QuotaRefreshFailure::new(error_codes::QUOTA_INVALID_RESPONSE, false);
-                apply_quota_failure(account_record, &failure, now_ms);
-                AccountQuotaOutcome::Failed {
-                    code: failure.code,
-                    retryable: failure.retryable,
-                }
-            }
-        },
-        Err(failure) => {
-            apply_quota_failure(account_record, &failure, now_ms);
-            AccountQuotaOutcome::Failed {
-                code: failure.code,
-                retryable: failure.retryable,
-            }
-        }
-    }
+    observations::apply_quota_result(&mut account_record.account, quota_result, now_ms)
 }
 
 async fn commit_oauth_completion(
@@ -466,27 +442,15 @@ async fn commit_oauth_completion(
     let commit_previous_credentials = credential_store
         .load(&local_account_id)
         .map_err(credential_error)?;
-    if commit_previous_credentials
-        .as_ref()
-        .is_some_and(|credentials| !checkpoint.matches_connection(credentials))
-    {
-        return Err(LocalPoolError::new(
-            ErrorCode::Conflict,
-            "OAuth account changed while completing sign-in",
-        ));
-    }
     let commit_previous_account = state.store()?.account(&local_account_id).cloned();
-    if commit_previous_credentials.is_none()
-        && commit_previous_account.as_ref().is_some_and(|account| {
-            account.account.identity.identity_hash != checkpoint.identity_hash()
-        })
-    {
-        return Err(LocalPoolError::new(
-            ErrorCode::Conflict,
-            "OAuth account identity changed while completing sign-in",
-        ));
-    }
-    if had_existing && commit_previous_account.is_none() {
+    let identity_changed = match commit_previous_account.as_ref() {
+        Some(account) => {
+            account.recovery.is_some()
+                || !checkpoint.matches_saved_account(account, commit_previous_credentials.as_ref())
+        }
+        None => had_existing || commit_previous_credentials.is_some(),
+    };
+    if identity_changed {
         return Err(LocalPoolError::new(
             ErrorCode::Conflict,
             "OAuth target account changed while completing sign-in",
@@ -541,19 +505,23 @@ async fn commit_oauth_completion(
         "credentials_committed",
         &[("account", account_hash.clone())],
     );
-    let account_write = state.store()?.upsert_account(account_record.clone());
+    let rollback = AccountWriteRollback {
+        previous_credentials: commit_previous_credentials.as_ref(),
+        previous_record: commit_previous_account.as_ref(),
+        attempted_credentials: &committed_credentials,
+        attempted_record: &account_record,
+    };
+    let account_write = state
+        .store()
+        .and_then(|mut store| store.upsert_account(account_record.clone()));
     if let Err(error) = account_write {
-        let rollback = rollback_completion_before_authority(
+        let restored = rollback.restore_if_current(
             state,
             &credential_store,
-            &local_account_id,
-            commit_previous_credentials.as_ref(),
-            commit_previous_account.as_ref(),
-            &committed_credentials,
-            &account_record,
+            AccountRecordCommit::PossiblyPartial,
         );
         drop(commit_guard);
-        return Err(match rollback {
+        return Err(match restored {
             Ok(true) => error,
             Ok(false) => {
                 super::super::fail_closed(
@@ -600,17 +568,10 @@ async fn commit_oauth_completion(
             // A newly created account has no managed profile binding yet.
             None => true,
         };
-        let rollback = rollback_completion_before_authority(
-            state,
-            &credential_store,
-            &local_account_id,
-            commit_previous_credentials.as_ref(),
-            commit_previous_account.as_ref(),
-            &committed_credentials,
-            &account_record,
-        );
+        let restored =
+            rollback.restore_if_current(state, &credential_store, AccountRecordCommit::Committed);
         drop(commit_guard);
-        return Err(match (profiles_restored, rollback) {
+        return Err(match (profiles_restored, restored) {
             (true, Ok(true)) => error,
             _ => {
                 super::super::fail_closed(
@@ -700,10 +661,7 @@ fn inherit_session_material(
             "OAuth client does not match the existing account",
         ));
     }
-    // Login notes belong to the local account, not to the OAuth token. Keep
-    // them when a re-authentication replaces the token snapshot; otherwise
-    // completing sign-in silently leaves only the provider email behind.
-    credentials = credentials.fill_missing_login_from(template);
+    credentials = credentials.inherit_login_notes_from(template);
     credentials = credentials
         .with_proxy_route(
             template.proxy_url().map(str::to_string),
@@ -733,14 +691,8 @@ fn with_sign_in_proxy(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-mod rollback;
+mod saved_state;
 
-#[cfg(test)]
-pub(super) use rollback::{
-    completion_rollback_owns_state, restore_attempted_completion_credentials_if_current,
-};
-pub(super) use rollback::{
+pub(super) use saved_state::{
     current_accounts, next_completion_generation, reconcile_completion_authority,
-    rollback_completion_before_authority,
 };

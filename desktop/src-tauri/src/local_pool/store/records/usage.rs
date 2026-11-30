@@ -60,7 +60,7 @@ impl LocalPoolStore {
         account: LocalAccountRecord,
         key_id: &str,
         at: &str,
-        automations: AutomationRecords,
+        wake_state: Option<&WakeAutomationState>,
     ) -> Result<()> {
         let index = self
             .accounts
@@ -90,20 +90,15 @@ impl LocalPoolStore {
         if let Some((index, key)) = &key {
             items.push((STATE_KEYS, *index, persistence::serialize_state(key)?));
         }
-        let entries = if automations != self.automations {
-            vec![(
-                STATE_AUTOMATIONS,
-                persistence::serialize_state(&automations)?,
-            )]
-        } else {
-            Vec::new()
-        };
+        let automations = wake_state.and_then(|state| self.updated_wake_records(state, None));
+        let mut entries = Vec::new();
+        stage_entry(&mut entries, STATE_AUTOMATIONS, automations.as_ref())?;
         self.database.replace_state_items(&items, &entries)?;
         self.accounts[index] = account;
         if let Some((index, key)) = key {
             self.keys[index] = key;
         }
-        self.automations = automations;
+        publish(&mut self.automations, automations);
         if eligibility_changed {
             self.notify_refresh_changed();
         }

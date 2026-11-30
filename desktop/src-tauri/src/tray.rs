@@ -253,6 +253,12 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow<tauri:
         .title_bar_style(tauri::TitleBarStyle::Overlay)
         .hidden_title(true);
     let window = builder.build()?;
+    #[cfg(windows)]
+    window.with_webview(|webview| {
+        if zenith_relay_webview2::enable_controller_edit_menu(&webview.controller()).is_err() {
+            crate::diagnostics::breadcrumb("desktop", "native_edit_menu_unavailable", &[]);
+        }
+    })?;
     if let Some(desktop_state) = app.try_state::<DesktopState>() {
         desktop_state.set_background_session_active(true);
     }

@@ -1,9 +1,9 @@
+use crate::files::stage_private_write;
 use crate::storage_paths::StoragePaths;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
@@ -41,11 +41,7 @@ impl Application {
     fn is_desktop_path(self, path: &Path) -> bool {
         match self {
             Self::Chatgpt => path.file_name().is_some_and(|name| {
-                super::process::is_codex_process_identity(
-                    &name.to_string_lossy(),
-                    Some(path),
-                    &[] as &[&str],
-                )
+                self.matches_process_identity(name, Some(path), &[] as &[&str])
             }),
             Self::ClaudeDesktop => super::claude_desktop::is_desktop_executable(path),
             Self::Opencode => super::opencode_desktop::is_opencode_desktop_path(path),
@@ -262,26 +258,9 @@ impl PreferenceStore {
         }
         let parent = self.path.parent().ok_or_else(settings_io_error)?;
         crate::platform::ensure_real_directory(parent).map_err(|_| settings_io_error())?;
-        let temporary = parent.join(format!(".application-launch-{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&temporary)?;
-            file.write_all(&content)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temporary, &self.path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-            return Err(settings_io_error());
-        }
-        Ok(())
+        stage_private_write(&self.path, &content)
+            .and_then(|staged| staged.commit())
+            .map_err(|_| settings_io_error())
     }
 }
 

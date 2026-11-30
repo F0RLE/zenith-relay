@@ -1,60 +1,39 @@
-use super::super::{LocalPoolStore, STATE_GATEWAY, STATE_REFRESH_REVISIONS, persistence};
+use super::{LocalPoolStore, RecordUpdate};
 use crate::local_pool::{
-    error::{ErrorCode, LocalPoolError, Result},
-    models::{AutomationRecords, GatewaySettings},
+    error::{LocalPoolError, Result},
+    models::{AutomationRecords, GatewaySettings, LocalAccountRecord, ProviderSourceRecord},
 };
-use zenith_relay_core::normalize_image_base_model;
+use zenith_relay_core::{
+    normalize_image_base_model, normalize_model_context_policies, normalize_model_ids,
+    normalize_model_reasoning_allowed_levels, normalize_model_service_tier_overrides,
+    usage::normalize_model_price_keys,
+};
 
 impl LocalPoolStore {
-    pub fn replace_gateway(&mut self, mut gateway: GatewaySettings) -> Result<()> {
-        gateway.hidden_models = crate::local_pool::models::normalized_values(gateway.hidden_models);
-        gateway.model_price_overrides = gateway
-            .model_price_overrides
-            .into_iter()
-            .map(|(model, price)| (zenith_relay_core::model_id_key(&model), price))
-            .collect();
-        gateway.model_reasoning_allowed_levels =
-            zenith_relay_core::normalize_model_reasoning_allowed_levels(
-                gateway.model_reasoning_allowed_levels,
-            )
-            .map_err(|message| LocalPoolError::new(ErrorCode::InvalidState, message))?;
-        gateway.model_service_tier_overrides =
-            zenith_relay_core::normalize_model_service_tier_overrides(
-                gateway.model_service_tier_overrides,
-            )
-            .map_err(|message| LocalPoolError::new(ErrorCode::InvalidState, message))?;
-        gateway.model_context_policies =
-            zenith_relay_core::normalize_model_context_policies(gateway.model_context_policies)
-                .map_err(|message| LocalPoolError::new(ErrorCode::InvalidState, message))?;
-        gateway.model_display_order =
-            zenith_relay_core::normalize_model_ids(gateway.model_display_order);
-        gateway.image_base_model = normalize_image_base_model(gateway.image_base_model)
-            .map_err(LocalPoolError::invalid_state)?;
+    pub fn replace_gateway(&mut self, gateway: GatewaySettings) -> Result<()> {
+        let gateway = normalize_gateway_settings(gateway)?;
         if gateway == self.gateway {
             return Ok(());
         }
-        gateway
-            .validate()
-            .map_err(|message| LocalPoolError::new(ErrorCode::InvalidState, message))?;
-        let revisions = self
-            .refresh_revisions
-            .with_gateway(&self.gateway, &gateway)?;
-        let mut state_entries = vec![(STATE_GATEWAY, persistence::serialize_state(&gateway)?)];
-        if revisions != self.refresh_revisions {
-            state_entries.push((
-                STATE_REFRESH_REVISIONS,
-                persistence::serialize_state(&revisions)?,
-            ));
-        }
-        self.database.replace_state_json(&state_entries)?;
-        let refresh_changed = revisions != self.refresh_revisions
-            || gateway.account_routes != self.gateway.account_routes;
-        self.gateway = gateway;
-        self.refresh_revisions = revisions;
-        if refresh_changed {
-            self.notify_refresh_changed();
-        }
-        Ok(())
+        gateway.validate().map_err(LocalPoolError::invalid_state)?;
+        self.commit_record_update(RecordUpdate {
+            gateway: Some(gateway),
+            ..Default::default()
+        })
+    }
+
+    pub fn replace_pool_configuration(
+        &mut self,
+        gateway: GatewaySettings,
+        sources: Vec<ProviderSourceRecord>,
+        accounts: Vec<LocalAccountRecord>,
+    ) -> Result<()> {
+        self.replace_inventory(RecordUpdate {
+            gateway: Some(normalize_gateway_settings(gateway)?),
+            sources: Some(sources),
+            accounts: Some(accounts),
+            ..Default::default()
+        })
     }
 
     pub fn set_gateway_enabled(&mut self, enabled: bool) -> Result<()> {
@@ -72,12 +51,31 @@ impl LocalPoolStore {
         if !trashed_ids.is_empty() {
             self.purge_trashed_accounts(&trashed_ids)?;
         }
-        self.replace_gateway(GatewaySettings::default())?;
-        self.replace_all_records(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            AutomationRecords::default(),
-        )
+        self.replace_inventory(RecordUpdate {
+            gateway: Some(GatewaySettings::default()),
+            sources: Some(Vec::new()),
+            accounts: Some(Vec::new()),
+            keys: Some(Vec::new()),
+            automations: Some(AutomationRecords::default()),
+            ..Default::default()
+        })
     }
+}
+
+fn normalize_gateway_settings(mut gateway: GatewaySettings) -> Result<GatewaySettings> {
+    gateway.hidden_models = normalize_model_ids(gateway.hidden_models);
+    gateway.model_price_overrides = normalize_model_price_keys(gateway.model_price_overrides);
+    gateway.model_reasoning_allowed_levels =
+        normalize_model_reasoning_allowed_levels(gateway.model_reasoning_allowed_levels)
+            .map_err(LocalPoolError::invalid_state)?;
+    gateway.model_service_tier_overrides =
+        normalize_model_service_tier_overrides(gateway.model_service_tier_overrides)
+            .map_err(LocalPoolError::invalid_state)?;
+    gateway.model_context_policies =
+        normalize_model_context_policies(gateway.model_context_policies)
+            .map_err(LocalPoolError::invalid_state)?;
+    gateway.model_display_order = normalize_model_ids(gateway.model_display_order);
+    gateway.image_base_model = normalize_image_base_model(gateway.image_base_model)
+        .map_err(LocalPoolError::invalid_state)?;
+    Ok(gateway)
 }

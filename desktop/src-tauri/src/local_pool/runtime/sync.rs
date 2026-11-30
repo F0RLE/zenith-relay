@@ -1,14 +1,15 @@
 use super::assemble::runtime_from_store;
-use super::{current_time_ms, runtime_account_operational_state};
+use super::{current_time_ms, runtime_account_enabled, runtime_account_operational_state};
 use crate::local_pool::{
+    accounts::records::stored_pool_credentials_allow_use,
     error::{ErrorCode, ErrorDiagnostics, LocalPoolError, Result},
-    models::{GatewaySettings, LocalAccountRecord, LocalGatewayKeyRecord, ProviderSourceRecord},
+    models::{GatewaySettings, LocalAccountRecord},
     profiles,
     state::DesktopState,
     store::secret_store,
 };
 use tauri::{AppHandle, Manager};
-use zenith_relay_core::{GatewayRuntime, protocol::account_candidate_enabled};
+use zenith_relay_core::{GatewayRuntime, protocol::AccountOperationalState};
 
 pub(in crate::local_pool) fn refresh_active_codex_catalog_in_background(app: AppHandle) {
     queue_active_client_catalog_refresh(&app.state::<DesktopState>());
@@ -44,31 +45,6 @@ pub(in crate::local_pool) fn queue_active_client_catalog_refresh(state: &Desktop
     });
 }
 
-pub(in crate::local_pool) async fn sync_records_or_rollback(
-    state: &DesktopState,
-    old_sources: Vec<ProviderSourceRecord>,
-    old_keys: Vec<LocalGatewayKeyRecord>,
-) -> Result<()> {
-    restart_or_rollback(state, || {
-        state.store()?.replace_records(old_sources, old_keys)
-    })
-    .await
-}
-
-pub(in crate::local_pool) async fn sync_account_or_rollback(
-    state: &DesktopState,
-    previous_account: LocalAccountRecord,
-    attempted_account: LocalAccountRecord,
-) -> Result<()> {
-    restart_or_rollback(state, move || {
-        state
-            .store()?
-            .restore_account_if_current(&previous_account, &attempted_account)
-            .map(|_| ())
-    })
-    .await
-}
-
 /// Reconciles account policy and quota snapshots that may have changed while
 /// the startup runtime was being constructed. Automatic quota refreshes run
 /// independently of Gateway startup, so a refresh can finish before the
@@ -79,7 +55,7 @@ pub(in crate::local_pool) async fn sync_running_account_states(state: &DesktopSt
     };
     let accounts = {
         let store = state.store()?;
-        super::quota_references::sync_account_quota_references(state, &runtime, &store)?;
+        super::sync_account_scheduling_resources(state, &runtime, &store)?;
         store
             .accounts()
             .iter()
@@ -110,7 +86,7 @@ pub(in crate::local_pool) async fn sync_refreshed_account_or_rollback(
     };
     let account = {
         let store = state.store()?;
-        super::quota_references::sync_account_quota_references(state, &runtime, &store)?;
+        super::sync_account_scheduling_resources(state, &runtime, &store)?;
         if !store.gateway().account_route_is_selected(&account_id) {
             return Ok(());
         }
@@ -120,20 +96,27 @@ pub(in crate::local_pool) async fn sync_refreshed_account_or_rollback(
             .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "account not found"))?
     };
     let observed_at_ms = current_time_ms();
-    let health_changed =
-        runtime_account_operational_state(&previous_account.account, observed_at_ms).health
-            != runtime_account_operational_state(&account.account, observed_at_ms).health;
+    let operational = runtime_account_operational_state(&account.account, observed_at_ms);
+    let previous_health =
+        runtime_account_operational_state(&previous_account.account, observed_at_ms).health;
     if (!models_changed || runtime.update_account_models(&account_id, account.effective_models()))
-        && sync_runtime_account_state_with_live_block(
+        && publish_runtime_account_state(
             &runtime,
             &account,
+            operational,
             observed_at_ms,
-            !health_changed,
+            previous_health == operational.health,
         )
     {
         return Ok(());
     }
-    sync_account_or_rollback(state, previous_account, attempted_account).await
+    restart_or_rollback(state, move || {
+        state
+            .store()?
+            .restore_account_if_current(Some(&previous_account), &attempted_account)
+            .map(|_| ())
+    })
+    .await
 }
 
 pub(in crate::local_pool) fn sync_runtime_account_state(
@@ -141,16 +124,22 @@ pub(in crate::local_pool) fn sync_runtime_account_state(
     account: &LocalAccountRecord,
     observed_at_ms: u64,
 ) -> bool {
-    sync_runtime_account_state_with_live_block(runtime, account, observed_at_ms, false)
+    publish_runtime_account_state(
+        runtime,
+        account,
+        runtime_account_operational_state(&account.account, observed_at_ms),
+        observed_at_ms,
+        false,
+    )
 }
 
-fn sync_runtime_account_state_with_live_block(
+fn publish_runtime_account_state(
     runtime: &GatewayRuntime,
     account: &LocalAccountRecord,
+    operational: AccountOperationalState,
     observed_at_ms: u64,
     preserve_live_block: bool,
 ) -> bool {
-    let operational = runtime_account_operational_state(&account.account, observed_at_ms);
     if !operational.health.is_eligible() || !account.account.enabled || account.recovery.is_some() {
         runtime.invalidate_account_quota_reference_source(&account.account.id);
     }
@@ -161,26 +150,20 @@ fn sync_runtime_account_state_with_live_block(
         return false;
     }
     let enabled =
-        account_candidate_enabled(account.account.enabled, operational.routing_block_reason)
-            && crate::local_pool::accounts::records::can_account_join_pool(account)
-                .unwrap_or(false);
-    if preserve_live_block {
-        runtime.sync_account_refresh_availability_with_quota(
-            &account.account.id,
-            enabled,
-            operational.health,
-            &account.account.quota,
-            observed_at_ms,
-        )
+        runtime_account_enabled(account, operational) && stored_pool_credentials_allow_use(account);
+    let sync_availability = if preserve_live_block {
+        GatewayRuntime::sync_account_refresh_availability_with_quota
     } else {
-        runtime.sync_account_availability_with_quota(
-            &account.account.id,
-            enabled,
-            operational.health,
-            &account.account.quota,
-            observed_at_ms,
-        )
-    }
+        GatewayRuntime::sync_account_availability_with_quota
+    };
+    sync_availability(
+        runtime,
+        &account.account.id,
+        enabled,
+        operational.health,
+        &account.account.quota,
+        observed_at_ms,
+    )
 }
 
 pub(in crate::local_pool) async fn sync_gateway_or_rollback(
@@ -207,162 +190,93 @@ pub(in crate::local_pool) async fn restart_or_rollback(
         crate::diagnostics::breadcrumb("gateway-runtime", "restart_skipped", &[]);
         return Ok(());
     };
-    let next_port = state.store()?.gateway().port;
-    let next_scope = state.store()?.gateway().bind_scope;
-    let mut rollback = Some(rollback);
-    let runtime = match runtime_from_store(state).await {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            crate::diagnostics::record_error(
+    let error = match install_saved_gateway(state, None).await {
+        Ok(activation) => {
+            queue_active_client_catalog_refresh(state);
+            crate::diagnostics::record_operation(
                 "gateway-runtime",
-                Some("runtime_rebuild_failed"),
-                &error.message,
+                match activation {
+                    GatewayActivation::Replaced => "runtime_replaced",
+                    GatewayActivation::Started => "restart_completed",
+                },
                 &[],
             );
-            let Some(rollback) = rollback.take() else {
-                return Err(fail_closed(
-                    state,
-                    format!("{error}; gateway rollback callback was consumed unexpectedly"),
-                )
-                .await);
-            };
-            apply_rollback(state, rollback).await?;
-            // A caller may already have hot-applied one member before it fell
-            // back to a full rebuild. Restoring only the durable records
-            // would leave that old runtime with newer permissions once its
-            // dispatch fences are released.
-            let restored = match runtime_from_store(state).await {
-                Ok(runtime) => runtime,
-                Err(restore) => {
-                    return Err(fail_closed(
-                        state,
-                        format!("{error}; failed to rebuild restored gateway: {restore}"),
-                    )
-                    .await);
-                }
-            };
-            let restored_scope = state.store()?.gateway().bind_scope;
-            if state
-                .gateway
-                .replace_runtime_with_scope(restored.clone(), address.port(), restored_scope)
-                .await
-            {
-                return Err(error);
-            }
-            if let Some(previous_runtime) = state.gateway.runtime().await {
-                previous_runtime.retire_for_replacement();
-            }
-            state.gateway.stop().await;
-            let scope = state.store()?.gateway().bind_scope;
-            if let Err(restart) = state
-                .gateway
-                .start_with_scope(restored, address.port(), scope)
-                .await
-            {
-                return Err(fail_closed(
-                    state,
-                    format!("{error}; failed to restart restored gateway: {restart}"),
-                )
-                .await);
-            }
-            return Err(error);
+            return Ok(());
         }
+        Err(error) => error,
     };
-
-    if state
-        .gateway
-        .replace_runtime_with_scope(runtime.clone(), next_port, next_scope)
-        .await
-    {
-        queue_active_client_catalog_refresh(state);
-        crate::diagnostics::record_operation("gateway-runtime", "runtime_replaced", &[]);
-        return Ok(());
-    }
-
-    crate::diagnostics::breadcrumb(
-        "gateway-runtime",
-        "gateway_stop_started",
-        &[("port", address.port().to_string())],
-    );
-    // A delayed request may still hold the old Arc after the listener stops.
-    // Failed activation rebuilds a fresh runtime from restored storage.
-    if let Some(previous_runtime) = state.gateway.runtime().await {
-        previous_runtime.retire_for_replacement();
-    }
-    state.gateway.stop().await;
-    crate::diagnostics::breadcrumb(
-        "gateway-runtime",
-        "gateway_start_started",
-        &[("port", next_port.to_string())],
-    );
-    let restart_error = state
-        .gateway
-        .start_with_scope(runtime, next_port, next_scope)
-        .await
-        .err();
-    if let Some(error) = restart_error {
-        crate::diagnostics::record_error(
-            "gateway-runtime",
-            Some("gateway_restart_failed"),
-            &error.to_string(),
-            &[],
-        );
-        state.gateway.stop().await;
-        let Some(rollback) = rollback.take() else {
-            return Err(fail_closed(
-                state,
-                format!("{error}; gateway rollback callback was consumed unexpectedly"),
-            )
-            .await);
-        };
-        apply_rollback(state, rollback).await?;
-        let old_runtime = match runtime_from_store(state).await {
-            Ok(runtime) => runtime,
-            Err(restore) => {
-                return Err(fail_closed(
-                    state,
-                    format!("{error}; failed to rebuild previous gateway: {restore}"),
-                )
-                .await);
-            }
-        };
-        let scope = state.store()?.gateway().bind_scope;
-        if let Err(restart) = state
-            .gateway
-            .start_with_scope(old_runtime, address.port(), scope)
-            .await
-        {
-            return Err(fail_closed(
-                state,
-                format!("{error}; failed to restart previous gateway: {restart}"),
-            )
-            .await);
-        }
-        return Err(error);
-    }
-    crate::diagnostics::breadcrumb(
-        "gateway-runtime",
-        "gateway_started",
-        &[("port", next_port.to_string())],
-    );
-    queue_active_client_catalog_refresh(state);
-    crate::diagnostics::record_operation("gateway-runtime", "restart_completed", &[]);
-    Ok(())
-}
-
-async fn apply_rollback(state: &DesktopState, rollback: impl FnOnce() -> Result<()>) -> Result<()> {
-    if let Err(error) = rollback() {
+    if let Err(restore) = rollback() {
         return Err(fail_closed(
             state,
-            format!("failed to restore previous gateway state: {error}"),
+            format!("{error}; failed to restore previous gateway state: {restore}"),
         )
         .await);
     }
-    Ok(())
+    // Earlier hot edits may already have changed the old runtime. Publish
+    // restored permissions before their dispatch fences are released.
+    if let Err(restore) = install_saved_gateway(state, Some(address.port())).await {
+        return Err(fail_closed(
+            state,
+            format!("{error}; failed to restore local gateway: {restore}"),
+        )
+        .await);
+    }
+    Err(error)
 }
 
-fn disable_gateway(state: &DesktopState) -> Result<()> {
-    state.store()?.set_gateway_enabled(false)
+enum GatewayActivation {
+    Replaced,
+    Started,
+}
+
+async fn install_saved_gateway(
+    state: &DesktopState,
+    port_override: Option<u16>,
+) -> Result<GatewayActivation> {
+    let (port, scope) = {
+        let store = state.store()?;
+        let settings = store.gateway();
+        (port_override.unwrap_or(settings.port), settings.bind_scope)
+    };
+    let runtime = runtime_from_store(state).await.inspect_err(|error| {
+        crate::diagnostics::record_error(
+            "gateway-runtime",
+            Some("runtime_rebuild_failed"),
+            &error.message,
+            &[],
+        );
+    })?;
+    if state
+        .gateway
+        .replace_runtime_with_scope(runtime.clone(), port, scope)
+        .await
+    {
+        return Ok(GatewayActivation::Replaced);
+    }
+    if let Some(address) = state.gateway.address().await {
+        crate::diagnostics::breadcrumb(
+            "gateway-runtime",
+            "gateway_stop_started",
+            &[("port", address.port().to_string())],
+        );
+    }
+    state.gateway.retire_and_stop().await;
+    let details = [("port", port.to_string())];
+    crate::diagnostics::breadcrumb("gateway-runtime", "gateway_start_started", &details);
+    state
+        .gateway
+        .start_with_scope(runtime, port, scope)
+        .await
+        .inspect_err(|error| {
+            crate::diagnostics::record_error(
+                "gateway-runtime",
+                Some("gateway_restart_failed"),
+                &error.message,
+                &details,
+            );
+        })?;
+    crate::diagnostics::breadcrumb("gateway-runtime", "gateway_started", &details);
+    Ok(GatewayActivation::Started)
 }
 
 pub(in crate::local_pool) async fn fail_closed(
@@ -370,11 +284,11 @@ pub(in crate::local_pool) async fn fail_closed(
     message: String,
 ) -> LocalPoolError {
     crate::diagnostics::record_error("gateway-runtime", Some("fail_closed"), &message, &[]);
-    if let Some(runtime) = state.gateway.runtime().await {
-        runtime.retire_for_replacement();
-    }
-    state.gateway.stop().await;
-    match disable_gateway(state) {
+    state.gateway.retire_and_stop().await;
+    match state
+        .store()
+        .and_then(|mut store| store.set_gateway_enabled(false))
+    {
         Ok(()) => LocalPoolError::new(ErrorCode::RecoveryRequired, message),
         Err(error) => LocalPoolError::new(
             ErrorCode::RecoveryRequired,

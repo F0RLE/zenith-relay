@@ -35,6 +35,7 @@ fn observe(database: &TelemetryDb, catalog: &PricingCatalog, quota: &QuotaWindow
                 window: quota,
                 pricing_revision: &pricing.revision_key(catalog),
                 now_ms: now,
+                relay_only_since_ms: 0,
             },
             catalog,
             &pricing,
@@ -56,6 +57,7 @@ fn projected(
             window: quota,
             pricing_revision: &PricingContext::default().revision_key(catalog),
             now_ms: now,
+            relay_only_since_ms: 0,
         }])
         .unwrap()
         .remove("a")
@@ -89,7 +91,12 @@ fn unpaired_quota_drop_retires_current_calibration_but_keeps_history() {
     assert!(database.weekly_capacity_revision() > revision);
     assert!(projected(&database, &catalog, &next, next.observed_at_ms).is_none());
     let history = database
-        .weekly_capacity_report(WeeklyCapacityQuery::default(), next.observed_at_ms, &[])
+        .weekly_capacity_report(
+            WeeklyCapacityQuery::default(),
+            next.observed_at_ms,
+            &[],
+            &WeeklyCapacityCoverage::default(),
+        )
         .unwrap();
     assert_eq!(history.summaries[0].points[0].median_micro_usd, 5600);
 
@@ -193,6 +200,7 @@ fn relevant_prices_revalue_the_same_interval_without_refreshing_its_age_or_histo
         window: &quota,
         pricing_revision: &PricingContext::default().revision_key(&doubled),
         now_ms: now,
+        relay_only_since_ms: 0,
     };
     let report = |from, to| {
         database
@@ -205,6 +213,7 @@ fn relevant_prices_revalue_the_same_interval_without_refreshing_its_age_or_histo
                 },
                 now,
                 std::slice::from_ref(&observation),
+                &WeeklyCapacityCoverage::default(),
             )
             .unwrap()
     };
@@ -427,6 +436,7 @@ fn simultaneous_price_and_quota_changes_preserve_structural_fences() {
                     window: &current,
                     pricing_revision: &pricing.revision_key(&changed),
                     now_ms: NOW + 120_000,
+                    relay_only_since_ms: 0,
                 },
                 &changed,
                 &pricing,

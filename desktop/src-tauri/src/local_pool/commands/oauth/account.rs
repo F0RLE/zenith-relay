@@ -1,12 +1,10 @@
 use crate::local_pool::{
-    accounts::{
-        NativeSecretBackend,
-        credentials::{CredentialStore, credential_local_error as credential_error},
-        records,
-    },
+    accounts::{credentials::StoredCodexCredentials, records},
     error::{ErrorCode, LocalPoolError, Result as LocalResult},
     models::LocalAccountRecord,
 };
+
+use super::checkpoint::OAuthCompletionCheckpoint;
 
 use zenith_relay_core::{
     accounts::apply_model_discovery_failure,
@@ -22,23 +20,27 @@ pub(super) struct InitialModelIssue {
 
 pub(super) fn find_existing_account<'a>(
     accounts: &'a [LocalAccountRecord],
-    credentials: &CredentialStore<NativeSecretBackend>,
-    identity_hash: &str,
+    checkpoint: &OAuthCompletionCheckpoint,
+    mut load: impl FnMut(&str) -> LocalResult<Option<StoredCodexCredentials>>,
 ) -> LocalResult<Option<&'a LocalAccountRecord>> {
-    records::find_codex_account(
-        accounts,
-        identity_hash,
-        |account| {
-            records::codex_credentials_match(credentials, account, identity_hash)
-                .map_err(credential_error)
-        },
-        || {
-            LocalPoolError::new(
+    let mut existing = None;
+    for account in accounts.iter().filter(|account| {
+        account.account.source_id == records::CODEX_SOURCE_ID
+            && account
+                .oauth_client_kind
+                .is_none_or(|kind| kind == checkpoint.client_kind)
+    }) {
+        let credentials = load(&account.account.id)?;
+        if checkpoint.matches_saved_account(account, credentials.as_ref())
+            && existing.replace(account).is_some()
+        {
+            return Err(LocalPoolError::new(
                 ErrorCode::RecoveryRequired,
-                "multiple local accounts have the same ChatGPT identity",
-            )
-        },
-    )
+                "Multiple local connections match this sign-in. Sign in again from the original account card.",
+            ));
+        }
+    }
+    Ok(existing)
 }
 
 pub(super) fn preserve_existing_settings(

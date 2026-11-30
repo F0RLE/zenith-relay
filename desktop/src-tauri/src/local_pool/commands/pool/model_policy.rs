@@ -2,6 +2,7 @@ use crate::local_pool::{
     error::{ErrorCode, LocalPoolError, Result as LocalResult},
     models::{LocalAccountRecord, ProviderSourceRecord},
     state::DesktopState,
+    store::LocalPoolStore,
 };
 use zenith_relay_core::protocol::{
     ModelPolicyError, canonical_pool_model_id, configured_source_model_ids,
@@ -12,16 +13,22 @@ use zenith_relay_core::protocol::{
 /// native accounts remain a fallback for personal ChatGPT capacity.
 pub(crate) fn canonical_pool_model(state: &DesktopState, model_id: &str) -> LocalResult<String> {
     let store = state.store()?;
-    canonical_pool_model_id(
-        configured_pool_model_ids(
-            store.sources(),
-            store.accounts(),
-            store.gateway().codex_text_models_enabled,
-        ),
-        model_id,
+    canonical_configured_model(&store, model_id).map(str::to_owned)
+}
+
+pub(super) fn canonical_configured_model<'a>(
+    store: &'a LocalPoolStore,
+    model_id: &str,
+) -> LocalResult<&'a str> {
+    canonical_pool_model_id(store_model_ids(store), model_id).map_err(model_policy_error)
+}
+
+pub(super) fn store_model_ids(store: &LocalPoolStore) -> impl Iterator<Item = &str> {
+    configured_pool_model_ids(
+        store.sources(),
+        store.accounts(),
+        store.gateway().codex_text_models_enabled,
     )
-    .map(str::to_owned)
-    .map_err(model_policy_error)
 }
 
 /// Model edits use complete configured membership, including unavailable models
@@ -30,7 +37,7 @@ pub(super) fn configured_pool_model_ids<'a>(
     sources: &'a [ProviderSourceRecord],
     accounts: &'a [LocalAccountRecord],
     codex_text_models_enabled: bool,
-) -> impl Iterator<Item = &'a String> {
+) -> impl Iterator<Item = &'a str> {
     let source_models = sources
         .iter()
         .filter(|source| source.in_pool)

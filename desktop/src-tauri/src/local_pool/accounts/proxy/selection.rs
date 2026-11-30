@@ -5,7 +5,49 @@ use crate::local_pool::{
     models::GatewaySettings,
     store::secret_store,
 };
-use zenith_relay_core::{ProxyConfig, protocol::ProxyMode};
+use zenith_relay_core::{ProxyConfig, protocol::ProxyMode, request_timezone::ProxyTimezone};
+
+enum SelectedProxy<T> {
+    Account(T),
+    Common,
+    Direct,
+}
+
+fn select_proxy<T>(
+    account: Option<T>,
+    bypass_common: bool,
+    common_configured: bool,
+) -> SelectedProxy<T> {
+    match account {
+        Some(proxy) => SelectedProxy::Account(proxy),
+        None if !bypass_common && common_configured => SelectedProxy::Common,
+        None => SelectedProxy::Direct,
+    }
+}
+
+pub(crate) struct ResolvedProxy {
+    canonical_url: String,
+    pub(crate) config: ProxyConfig,
+}
+
+impl ResolvedProxy {
+    fn parse(url: &str, error: &'static str) -> Result<Self> {
+        let (canonical_url, config) = ProxyConfig::parse_with_normalized_url(url)
+            .map_err(|_| LocalPoolError::invalid_state(error))?;
+        Ok(Self {
+            canonical_url,
+            config,
+        })
+    }
+
+    fn pool_id(&self, pool: &ProxyPool) -> Option<String> {
+        pool.id_for_canonical_url(&self.canonical_url)
+    }
+
+    pub(crate) fn timezone(&self, pool: &ProxyPool) -> Option<ProxyTimezone> {
+        pool.timezone_for_canonical_url(&self.canonical_url)
+    }
+}
 
 pub fn effective_proxy_url(
     settings: &GatewaySettings,
@@ -24,7 +66,7 @@ pub(crate) fn saved_account_proxy_url(
         credentials.proxy_url(),
         credentials.bypass_common_proxy(),
         settings.common_proxy_configured,
-        || secret_store::load(COMMON_PROXY_SECRET_REF),
+        load_common_secret,
     )
 }
 
@@ -32,43 +74,57 @@ pub fn effective_proxy_config(
     settings: &GatewaySettings,
     credentials: &StoredCodexCredentials,
 ) -> Result<Option<ProxyConfig>> {
+    Ok(resolve_effective_proxy(settings, credentials)?.map(|proxy| proxy.config))
+}
+
+pub(crate) fn resolve_effective_proxy(
+    settings: &GatewaySettings,
+    credentials: &StoredCodexCredentials,
+) -> Result<Option<ResolvedProxy>> {
     effective_proxy_url(settings, credentials)?
-        .map(|proxy_url| {
-            ProxyConfig::parse(&proxy_url).map_err(|_| {
-                LocalPoolError::new(
-                    ErrorCode::InvalidState,
-                    "stored account proxy URL is invalid",
-                )
-            })
-        })
+        .map(|proxy_url| ResolvedProxy::parse(&proxy_url, "stored account proxy URL is invalid"))
         .transpose()
 }
 
-pub fn common_proxy_url(settings: &GatewaySettings) -> Result<Option<String>> {
-    if !settings.common_proxy_configured {
-        return Ok(None);
-    }
-    let proxy_url = secret_store::load(COMMON_PROXY_SECRET_REF)?.ok_or_else(|| {
+fn load_common_secret() -> Result<Option<String>> {
+    secret_store::load(COMMON_PROXY_SECRET_REF)
+}
+
+fn require_common_url(load: impl FnOnce() -> Result<Option<String>>) -> Result<String> {
+    load()?.ok_or_else(|| {
         LocalPoolError::new(
             ErrorCode::SecretStoreUnavailable,
             "common account proxy is configured but its secret is unavailable",
         )
-    })?;
-    ProxyConfig::parse(&proxy_url).map_err(|_| {
-        LocalPoolError::new(
-            ErrorCode::InvalidState,
-            "stored common proxy URL is invalid",
-        )
-    })?;
-    Ok(Some(proxy_url))
+    })
 }
 
-/// Stored-proxy id behind the common proxy, when the pool holds the same URL.
-pub(crate) fn common_proxy_pool_id(settings: &GatewaySettings, pool: &ProxyPool) -> Option<String> {
-    common_proxy_url(settings)
+fn resolve_common_proxy(
+    configured: bool,
+    load: impl FnOnce() -> Result<Option<String>>,
+) -> Result<Option<ResolvedProxy>> {
+    if !configured {
+        return Ok(None);
+    }
+    let url = require_common_url(load)?;
+    ResolvedProxy::parse(&url, "stored common proxy URL is invalid").map(Some)
+}
+
+pub fn common_proxy_url(settings: &GatewaySettings) -> Result<Option<String>> {
+    Ok(
+        resolve_common_proxy(settings.common_proxy_configured, load_common_secret)?
+            .map(|proxy| proxy.canonical_url),
+    )
+}
+
+pub(crate) fn common_proxy_summary(
+    settings: &GatewaySettings,
+    pool: &ProxyPool,
+) -> (bool, Option<String>) {
+    resolve_common_proxy(settings.common_proxy_configured, load_common_secret)
         .ok()
         .flatten()
-        .and_then(|proxy_url| pool.id_for_url(&proxy_url))
+        .map_or((false, None), |proxy| (true, proxy.pool_id(pool)))
 }
 
 /// Resolve the actual credential route; the pool's assignment index may be
@@ -78,25 +134,22 @@ pub(crate) fn account_proxy_pool_id(
     credentials: &StoredCodexCredentials,
     common_proxy_id: Option<&str>,
 ) -> Option<String> {
-    if let Some(proxy_url) = credentials.proxy_url() {
-        return pool.id_for_url(proxy_url);
+    match select_proxy(
+        credentials.proxy_url(),
+        credentials.bypass_common_proxy(),
+        common_proxy_id.is_some(),
+    ) {
+        SelectedProxy::Account(url) => pool.id_for_canonical_url(url),
+        SelectedProxy::Common => common_proxy_id.map(str::to_owned),
+        SelectedProxy::Direct => None,
     }
-    (!credentials.bypass_common_proxy())
-        .then(|| common_proxy_id.map(str::to_owned))
-        .flatten()
 }
 
 pub fn common_proxy_config(settings: &GatewaySettings) -> Result<Option<ProxyConfig>> {
-    common_proxy_url(settings)?
-        .map(|proxy_url| {
-            ProxyConfig::parse(&proxy_url).map_err(|_| {
-                LocalPoolError::new(
-                    ErrorCode::InvalidState,
-                    "stored common proxy URL is invalid",
-                )
-            })
-        })
-        .transpose()
+    Ok(
+        resolve_common_proxy(settings.common_proxy_configured, load_common_secret)?
+            .map(|proxy| proxy.config),
+    )
 }
 
 /// The proxy choice already known without reading the common-proxy secret.
@@ -133,16 +186,15 @@ pub fn proxy_route_status(
     route: ProxyRoute,
     common_available: bool,
 ) -> (ProxyMode, bool) {
-    if route.has_account_proxy {
-        return (ProxyMode::Account, route.account_proxy_valid);
+    match select_proxy(
+        route.has_account_proxy.then_some(route.account_proxy_valid),
+        route.bypass_common_proxy,
+        settings.common_proxy_configured,
+    ) {
+        SelectedProxy::Account(valid) => (ProxyMode::Account, valid),
+        SelectedProxy::Common => (ProxyMode::Common, common_available),
+        SelectedProxy::Direct => (ProxyMode::Direct, !settings.account_proxy_required),
     }
-    if route.bypass_common_proxy {
-        return (ProxyMode::Direct, !settings.account_proxy_required);
-    }
-    if settings.common_proxy_configured {
-        return (ProxyMode::Common, common_available);
-    }
-    (ProxyMode::Direct, !settings.account_proxy_required)
 }
 
 pub fn proxy_route_is_usable(
@@ -163,33 +215,69 @@ pub fn ensure_account_proxy<T>(settings: &GatewaySettings, proxy: Option<T>) -> 
     Ok(())
 }
 
-pub fn common_proxy_available(settings: &GatewaySettings) -> bool {
-    settings.common_proxy_configured
-        && secret_store::load(COMMON_PROXY_SECRET_REF)
-            .ok()
-            .flatten()
-            .is_some_and(|proxy_url| ProxyConfig::parse(&proxy_url).is_ok())
-}
-
 pub(super) fn choose_proxy_url(
     account_proxy: Option<&str>,
     bypass_common_proxy: bool,
     common_configured: bool,
     load_common: impl FnOnce() -> Result<Option<String>>,
 ) -> Result<Option<String>> {
-    if let Some(account_proxy_url) = account_proxy {
-        return Ok(Some(account_proxy_url.to_string()));
+    match select_proxy(account_proxy, bypass_common_proxy, common_configured) {
+        SelectedProxy::Account(url) => Ok(Some(url.to_owned())),
+        SelectedProxy::Common => require_common_url(load_common).map(Some),
+        SelectedProxy::Direct => Ok(None),
     }
-    if bypass_common_proxy {
-        return Ok(None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local_pool::accounts::proxy::check::ProxyCheckResult;
+
+    #[test]
+    fn configured_common_proxy_requires_a_valid_secret() {
+        assert!(
+            resolve_common_proxy(false, || Err(LocalPoolError::invalid_state(
+                "must not load"
+            )))
+            .unwrap()
+            .is_none()
+        );
+        let missing = resolve_common_proxy(true, || Ok(None)).err().unwrap();
+        assert_eq!(missing.code, ErrorCode::SecretStoreUnavailable);
+        let invalid = resolve_common_proxy(true, || Ok(Some("not-a-proxy".into())))
+            .err()
+            .unwrap();
+        assert_eq!(invalid.code, ErrorCode::InvalidState);
     }
-    if !common_configured {
-        return Ok(None);
+
+    #[test]
+    fn one_resolved_proxy_supplies_both_transport_and_exact_pool_observation() {
+        let raw = "proxy.example.test:8080:demo:pass";
+        let resolved = resolve_common_proxy(true, || Ok(Some(raw.into())))
+            .unwrap()
+            .unwrap();
+        let mut pool = ProxyPool::default();
+        assert!(resolved.pool_id(&pool).is_none());
+        assert!(resolved.timezone(&pool).is_none());
+
+        pool.import(&[raw.into()], 1).unwrap();
+        let id = resolved.pool_id(&pool).unwrap();
+        assert!(pool.record_check(
+            &resolved.canonical_url,
+            ProxyCheckResult {
+                proxy_id: id.clone(),
+                ip: Some("203.0.113.9".parse().unwrap()),
+                timezone: Some("Europe/Warsaw".into()),
+                checked_at_ms: 2,
+                ..ProxyCheckResult::default()
+            },
+        ));
+        assert_eq!(resolved.timezone(&pool).unwrap().timezone, "Europe/Warsaw");
+
+        let other = resolve_common_proxy(true, || Ok(Some(raw.replace("pass", "other"))))
+            .unwrap()
+            .unwrap();
+        assert!(other.timezone(&pool).is_none());
+        assert!(other.pool_id(&pool).is_none());
     }
-    load_common()?.map(Some).ok_or_else(|| {
-        LocalPoolError::new(
-            ErrorCode::SecretStoreUnavailable,
-            "common account proxy is configured but its secret is unavailable",
-        )
-    })
 }

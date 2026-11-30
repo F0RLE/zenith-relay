@@ -3,7 +3,7 @@ use super::*;
 fn current_scope(store: &LocalPoolStore) -> AccountRefreshScope {
     let (initial_account, fence) = store.account_refresh_scope("test-account").unwrap();
     AccountRefreshScope {
-        initial_account,
+        initial_account: initial_account.clone(),
         fence,
         started_at_ms: 200,
     }

@@ -1,9 +1,7 @@
 use serde::Serialize;
 use std::{fmt, fs, path::PathBuf};
 use uuid::Uuid;
-use zenith_relay_core::accounts::{
-    ImportError, ImportErrorCode, ImportPreview, ParsedImportItem, parse_import,
-};
+use zenith_relay_core::accounts::{ImportError, ImportErrorCode, ImportPreview, ParsedImportItem};
 use zenith_relay_core::unix_time_ms;
 
 const IMPORT_SESSION_TTL_MS: u64 = 24 * 60 * 60 * 1_000;

@@ -2,42 +2,49 @@ use super::*;
 use crate::local_pool::models::AutomationRecords;
 
 use zenith_relay_core::automations::reset_resources::{
-    PENDING_SUFFIX as PENDING, THRESHOLD_PREFIX as PREFIX,
+    PENDING_SUFFIX as PENDING, THRESHOLD_PREFIX as PREFIX, threshold_window,
 };
 
-pub(super) fn has_matching_rule(
+fn current_threshold_deadline(
     state: &DesktopState,
     response: &AccountQuotaRefreshResponse,
-) -> Result<bool> {
-    let store = state.store()?;
-    let credentials = state.cached_account_credential_facts(store.accounts())?;
-    let Some(selected) = weekly_reset_member(
-        store.gateway(),
-        store.accounts(),
-        &response.account,
-        &credentials,
-    ) else {
-        return Ok(false);
-    };
-    Ok(store.automations().tasks.iter().any(|task| {
-        weekly_reset_rule_matches(task, &response.account, selected)
-            && task.weekly_reset_remaining_basis_points.is_some()
-    }))
-}
-
-fn due_window<'a>(
-    response: &'a AccountQuotaRefreshResponse,
-    records: &AutomationRecords,
-    selected: &crate::local_pool::models::LocalAccountRecord,
+    fence: &AccountRefreshFence,
+    member_fence: &AccountRefreshFence,
     now_ms: u64,
-) -> Option<&'a QuotaWindow> {
-    zenith_relay_core::automations::reset_resources::threshold_window(
-        &response.account,
+) -> Result<Option<u64>> {
+    let store = state.store()?;
+    store.ensure_account_refresh_current(fence)?;
+    store.ensure_account_refresh_current(member_fence)?;
+    let credentials = linked_credential_facts(state, &store, [fence.account_id.as_str()])?;
+    let Some(ResetTarget { reader, selected }) =
+        current_weekly_reset_target(&store, response, &fence.account_id, &credentials)
+    else {
+        return Ok(None);
+    };
+    if selected.account.id != member_fence.account_id {
+        return Ok(None);
+    }
+    let records = store.automations();
+    let Some(deadline) = threshold_window(
+        reader,
         selected,
         &records.tasks,
         matches!(response.quota, AccountQuotaOutcome::Updated { .. }),
         now_ms,
     )
+    .and_then(|window| window.reset_at_ms) else {
+        return Ok(None);
+    };
+    if has_pending_confirmation(
+        records,
+        store.accounts(),
+        store.gateway(),
+        &fence.account_id,
+    ) || already_attempted(records, store.gateway(), &fence.account_id, now_ms)
+    {
+        return Ok(None);
+    }
+    Ok(Some(deadline))
 }
 
 #[cfg(test)]
@@ -120,47 +127,15 @@ pub(super) async fn evaluate(
     state: &DesktopState,
     response: &AccountQuotaRefreshResponse,
     fence: &AccountRefreshFence,
+    member_fence: &AccountRefreshFence,
 ) -> Result<Option<AccountQuotaRefreshResponse>> {
     let _reset = state.reset_redemption_guard().await;
-    let now_ms = current_time_ms();
-    let (fingerprint, member_fence) = {
-        let store = state.store()?;
-        store.ensure_account_refresh_current(fence)?;
-        let credentials = state.cached_account_credential_facts(store.accounts())?;
-        let Some(selected) = weekly_reset_member(
-            store.gateway(),
-            store.accounts(),
-            &response.account,
-            &credentials,
-        ) else {
-            return Ok(None);
-        };
-        let Some(window) = due_window(response, store.automations(), selected, now_ms) else {
-            return Ok(None);
-        };
-        if has_pending_confirmation(
-            store.automations(),
-            store.accounts(),
-            store.gateway(),
-            &fence.account_id,
-        ) || already_attempted(
-            store.automations(),
-            store.gateway(),
-            &fence.account_id,
-            now_ms,
-        ) {
-            return Ok(None);
-        }
-        let (_, member_fence) = store.account_refresh_scope(&selected.account.id)?;
-        (
-            format!(
-                "{PREFIX}{}{PENDING}",
-                window.reset_at_ms.expect("due window has a deadline")
-            ),
-            member_fence,
-        )
+    let Some(deadline) =
+        current_threshold_deadline(state, response, fence, member_fence, current_time_ms())?
+    else {
+        return Ok(None);
     };
-    let member_fence = &member_fence;
+    let fingerprint = format!("{PREFIX}{deadline}{PENDING}");
     let attempt = ResetAttempt::new(ResetOrigin::WeeklyThreshold(
         &response.account.account.quota,
     ));
@@ -170,45 +145,14 @@ pub(super) async fn evaluate(
         Some(&fingerprint),
         &attempt,
         |expiry| async move {
-            if expiry.is_some_and(|expiry| expiry <= current_time_ms()) {
+            let now_ms = current_time_ms();
+            if expiry.is_some_and(|expiry| expiry <= now_ms) {
                 return Ok(false);
             }
-            let store = state.store()?;
-            store.ensure_account_refresh_current(fence)?;
-            store.ensure_account_refresh_current(member_fence)?;
-            let Some(account) = store.account(&fence.account_id) else {
-                return Ok(false);
-            };
-            let current = account.account.quota == response.account.account.quota;
-            let credentials = state.cached_account_credential_facts(store.accounts())?;
-            let Some(selected) =
-                weekly_reset_member(store.gateway(), store.accounts(), account, &credentials)
-            else {
-                return Ok(false);
-            };
-            let mut current_response = response.clone();
-            current_response.account = account.clone();
-            Ok(current
-                && selected.account.id == member_fence.account_id
-                && !has_pending_confirmation(
-                    store.automations(),
-                    store.accounts(),
-                    store.gateway(),
-                    &fence.account_id,
-                )
-                && !already_attempted(
-                    store.automations(),
-                    store.gateway(),
-                    &fence.account_id,
-                    current_time_ms(),
-                )
-                && due_window(
-                    &current_response,
-                    store.automations(),
-                    selected,
-                    current_time_ms(),
-                )
-                .is_some())
+            Ok(
+                current_threshold_deadline(state, response, fence, member_fence, now_ms)?
+                    == Some(deadline),
+            )
         },
     )
     .await;

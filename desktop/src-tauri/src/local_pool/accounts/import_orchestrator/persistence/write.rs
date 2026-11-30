@@ -4,6 +4,7 @@ use crate::local_pool::accounts::{
     NativeSecretBackend,
     authority::{ProcessAccountLocks, ProcessLockConfig},
     credentials::{CredentialStore, StoredCodexCredentials},
+    mutations::rollback::restore_credentials_if_current,
 };
 use crate::local_pool::error::{ErrorCode, LocalPoolError};
 use crate::local_pool::models::LocalAccountRecord;
@@ -104,12 +105,13 @@ pub(in crate::local_pool::accounts) async fn persist_imported_account(
         .and_then(|mut store| store.upsert_account(attempted_account.clone()))
         .is_err()
     {
-        let restored = super::rollback::restore_import_credentials_if_current(
+        let restored = restore_credentials_if_current(
             credential_store,
             &account_id,
-            &previous_credentials,
-            credentials,
-        )?;
+            Some(credentials),
+            previous_credentials.as_ref(),
+        )
+        .map_err(super::rollback::account_rollback_item_error)?;
         return Err(if restored {
             ImportItemError::new(
                 error_codes::ACCOUNT_STORE_FAILED,
@@ -155,7 +157,11 @@ pub(in crate::local_pool::accounts) async fn persist_imported_account(
         account_import_event("runtime_sync_skipped", &account_hash);
     }
 
-    if credentials.has_oauth() {
+    if credentials.has_oauth()
+        && !credentials
+            .siwc_registration()
+            .is_some_and(|registration| registration.requires_reauthentication)
+    {
         let attempted_tokens = credentials.to_token_set().map_err(credential_item_error)?;
         let registered = match state
             .token_authority()

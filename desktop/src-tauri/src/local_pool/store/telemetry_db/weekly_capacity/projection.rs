@@ -76,6 +76,7 @@ pub(super) fn calibrated_samples<'a>(
 fn valid_window(value: &CapacityObservation<'_>) -> bool {
     !value.ledger.is_empty()
         && !value.account_ids.is_empty()
+        && value.window.observed_at_ms > value.relay_only_since_ms
         && CapacityObservation::usable_weekly_source(value.plan, value.window, value.now_ms)
 }
 
@@ -108,6 +109,7 @@ fn compatible_sample(
         return false;
     }
     sample.at_ms <= anchor.window.observed_at_ms
+        && sample.from_ms > current.relay_only_since_ms
         && compatible_measurement(sample, &next, current.ledger, current.now_ms)
 }
 
@@ -247,7 +249,9 @@ fn project(
     }
     let mut result = BTreeMap::new();
     for observation in observations {
-        if !valid_window(observation) {
+        if !valid_window(observation)
+            || (observation.relay_only_since_ms != 0 && !samples.contains_key(observation.ledger))
+        {
             continue;
         }
         let Some(calibration) = calibrations.get(&cohort(observation)) else {

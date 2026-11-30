@@ -57,7 +57,7 @@ async fn incomplete_delete_rollback_closes_the_old_gateway() {
         previous_proxy_pool: None,
     };
     let cause = LocalPoolError::new(ErrorCode::Io, "injected deletion failure");
-    let rollback = rollback_prepared_delete(
+    let rollback = rollback_deleted_account_side_effects(
         &state,
         &CredentialStore::from_backend(NativeSecretBackend),
         &deleted,
@@ -106,4 +106,81 @@ async fn delete_waits_for_the_same_credential_lock_as_refresh() {
     drop(guards);
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn shared_removal_fences_old_refreshes_and_only_delete_erases_credentials() {
+    use crate::local_pool::{
+        accounts::records,
+        refresh::tests::{cleanup, state},
+    };
+    use zenith_relay_core::accounts::AccountAuthMode;
+
+    let state = state();
+    let account_id = format!("account_removal_{}", uuid::Uuid::new_v4().simple());
+    let ids = std::slice::from_ref(&account_id);
+    let login = StoredCodexCredentials::new(
+        &account_id,
+        "synthetic-removal-access".into(),
+        None,
+        None,
+        None,
+        1,
+        0,
+        None,
+        Some("synthetic-removal-workspace".into()),
+        None,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let credentials = CredentialStore::from_backend(NativeSecretBackend);
+    credentials.save(&login).unwrap();
+    let record = records::new_account_record(&login, AccountAuthMode::OAuth, vec![], 0, 1).unwrap();
+    let original_refresh = {
+        let mut store = state.store().unwrap();
+        store.upsert_account(record).unwrap();
+        store.account_refresh_scope(&account_id).unwrap().1
+    };
+
+    let mutation = state.setup_guard().await;
+    remove_local_account_batch(&state, ids, RemovalMode::Trash)
+        .await
+        .unwrap();
+    assert_eq!(
+        credentials.require(&account_id).unwrap().access_token(),
+        login.access_token()
+    );
+    {
+        let mut store = state.store().unwrap();
+        assert!(store.account(&account_id).is_none());
+        assert_eq!(store.account_trash()[0].record.account.id, account_id);
+        assert!(
+            store
+                .ensure_account_refresh_current(&original_refresh)
+                .is_err()
+        );
+        store.restore_trashed_accounts(ids).unwrap();
+        let restored = store.account(&account_id).unwrap();
+        assert!(!restored.account.enabled);
+        assert!(!restored.account.in_pool);
+    }
+
+    remove_local_account_batch(&state, ids, RemovalMode::Delete)
+        .await
+        .unwrap();
+    assert!(credentials.load(&account_id).unwrap().is_none());
+    {
+        let store = state.store().unwrap();
+        assert!(store.account(&account_id).is_none());
+        assert!(store.account_trash().is_empty());
+        assert!(
+            store
+                .ensure_account_refresh_current(&original_refresh)
+                .is_err()
+        );
+    }
+    drop(mutation);
+    cleanup(state).await;
 }

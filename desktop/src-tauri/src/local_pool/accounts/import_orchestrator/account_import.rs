@@ -10,12 +10,14 @@ use crate::local_pool::{
         quota_refresh::AccountQuotaOutcome,
         records,
     },
-    models::{GatewaySettings, LocalAccountRecord},
+    models::{GatewaySettings, LocalAccountRecord, SignInNetwork},
     runtime::current_time_ms,
     state::DesktopState,
 };
 use zenith_relay_core::{
-    accounts::{AccountAuthMode, ParsedImportItem},
+    accounts::{
+        AccountAuthMode, AccountAuthState, AccountProxyHint, ParsedImportItem, ReauthReason,
+    },
     error_codes,
     providers::chatgpt::{
         AccountModelsClient,
@@ -37,7 +39,7 @@ pub(super) async fn import_account_item(
     context: &ImportRowContext,
     options: AccountImportOptions<'_>,
     account_check_endpoint: &url::Url,
-) -> ItemResult<(LocalAccountRecord, AccountQuotaOutcome)> {
+) -> ItemResult<shared::ImportedAccount<LocalAccountRecord>> {
     let settings = state
         .store()
         .map_err(|_| {
@@ -49,6 +51,7 @@ pub(super) async fn import_account_item(
         .gateway()
         .clone();
     let item_hash = crate::diagnostics::hash_identifier(&import_item.item_id);
+    let proxy_hint = import_item.bundle_proxy_hint.clone();
     crate::diagnostics::breadcrumb(
         "account-import",
         "item_processing_started",
@@ -61,6 +64,7 @@ pub(super) async fn import_account_item(
             context,
             settings,
             account_check_endpoint,
+            proxy_hint,
         },
         import_item,
         context.auth_mode,
@@ -81,6 +85,7 @@ struct DesktopImport<'a> {
     context: &'a ImportRowContext,
     settings: GatewaySettings,
     account_check_endpoint: &'a url::Url,
+    proxy_hint: Option<AccountProxyHint>,
 }
 
 impl ImportRecord for LocalAccountRecord {
@@ -99,6 +104,7 @@ impl ImportRecord for LocalAccountRecord {
         self.excluded_models = previous.excluded_models.clone();
         self.priority = previous.priority;
         self.weight = previous.weight;
+        self.sign_in_network = previous.sign_in_network.clone();
     }
     fn normalize(&mut self) {
         LocalAccountRecord::normalize(self);
@@ -140,6 +146,7 @@ impl ImportHost for DesktopImport<'_> {
             issued_at_ms,
             material,
             bundle_proxy_url,
+            self.context.zenith_account,
         )
     }
 
@@ -191,14 +198,26 @@ impl ImportHost for DesktopImport<'_> {
         priority: i32,
         issued_at_ms: u64,
     ) -> ItemResult<Self::Account> {
-        records::new_account_record(credentials, auth, models, priority, issued_at_ms).map_err(
-            |_| {
-                ImportItemError::new(
-                    error_codes::INVALID_ACCOUNT,
-                    "imported account record is invalid",
-                )
-            },
-        )
+        let mut record =
+            records::new_account_record(credentials, auth, models, priority, issued_at_ms)
+                .map_err(|_| {
+                    ImportItemError::new(
+                        error_codes::INVALID_ACCOUNT,
+                        "imported account record is invalid",
+                    )
+                })?;
+        if credentials
+            .siwc_registration()
+            .is_some_and(|registration| registration.requires_reauthentication)
+        {
+            record.account.auth_state =
+                AccountAuthState::RequiresReauth(ReauthReason::ImportedConnection);
+        }
+        record.sign_in_network = self.proxy_hint.clone().map(|hint| SignInNetwork {
+            from_file: true,
+            hint,
+        });
+        Ok(record)
     }
 
     async fn probe_quota(

@@ -93,11 +93,11 @@ async fn check_routing_modes_with_inventory(stored_policy: bool) {
             }))
             .unwrap()
         };
-        let result = update_local_routing_at(input(), &state, &codex_home)
+        update_local_routing_at(input(), &state, &codex_home)
             .await
             .unwrap();
-        assert_eq!(result.gateway.pool_routing, Some(updated_policy.clone()));
         let saved_gateway = state.store().unwrap().gateway().clone();
+        assert_eq!(saved_gateway.pool_routing.as_ref(), Some(&updated_policy));
         assert_eq!(saved_gateway.max_retry_candidates, 3);
         let refreshed = super::super::state::build_local_runtime_state(&state)
             .await
@@ -162,17 +162,18 @@ async fn routing_intents_validate_conflicts_and_preserve_unrelated_settings() {
         { "type": "preset", "preset": "even" },
         { "type": "member", "member": "source:first", "field": "maxConcurrency", "value": 3 }
     ]);
-    let saved = update_local_routing_at(input(&original, edits.clone()), &state, &codex_home)
+    update_local_routing_at(input(&original, edits.clone()), &state, &codex_home)
         .await
         .unwrap();
-    let saved_policy = saved.gateway.pool_routing.unwrap();
+    let saved = state.store().unwrap().gateway().clone();
+    let saved_policy = saved.pool_routing.unwrap();
     assert_eq!(
         saved_policy.mode,
         zenith_relay_core::PoolRoutingMode::RoundRobin
     );
     assert_eq!(saved_policy.members[0].max_concurrency, 3);
-    assert_eq!(saved.gateway.max_retry_candidates, 5);
-    assert_eq!(saved.gateway.default_service_tier, DefaultServiceTier::Fast);
+    assert_eq!(saved.max_retry_candidates, 5);
+    assert_eq!(saved.default_service_tier, DefaultServiceTier::Fast);
     let error = update_local_routing_at(input(&original, edits), &state, &codex_home)
         .await
         .unwrap_err();
@@ -187,6 +188,28 @@ async fn routing_intents_validate_conflicts_and_preserve_unrelated_settings() {
         state.store().unwrap().gateway().pool_routing,
         Some(saved_policy)
     );
+}
+
+#[tokio::test]
+async fn routing_save_does_not_read_unrelated_source_secrets() {
+    let root = crate::files::test_temp_root("routing-save");
+    let state = DesktopState::open(root.join("relay")).unwrap();
+    let mut outside = source("outside", false, WireApi::Responses);
+    outside.secret_ref = "invalid secret reference".into();
+    state.store().unwrap().upsert_source(outside).unwrap();
+    assert!(matches!(
+        state.snapshot_inputs().await,
+        Err(error) if error.code == ErrorCode::InvalidState
+    ));
+
+    let input = serde_json::from_value(serde_json::json!({"maxRetryCandidates": 5})).unwrap();
+    update_local_routing_at(input, &state, &root.join("codex"))
+        .await
+        .unwrap();
+    assert_eq!(state.store().unwrap().gateway().max_retry_candidates, 5);
+
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -233,22 +256,17 @@ fn source_preset_policy_preserves_source_identity() {
 }
 
 #[test]
-fn local_pool_member_ids_include_native_messages_through_the_runtime_bridge() {
-    let (source_ids, account_ids) = local_pool_member_ids(
-        &[
-            source("responses", true, WireApi::Responses),
-            source("messages", true, WireApi::Messages),
-            source("outside", false, WireApi::Responses),
-        ],
-        &[],
-    )
-    .unwrap();
+fn local_pool_source_ids_include_native_messages_through_the_runtime_bridge() {
+    let source_ids = local_pool_source_ids(&[
+        source("responses", true, WireApi::Responses),
+        source("messages", true, WireApi::Messages),
+        source("outside", false, WireApi::Responses),
+    ]);
 
     assert_eq!(
         source_ids,
         BTreeSet::from(["messages".to_string(), "responses".to_string()])
     );
-    assert!(account_ids.is_empty());
 }
 
 #[test]
@@ -277,9 +295,7 @@ fn pool_model_inventory_includes_ids_only_present_on_source_bindings() {
     )];
 
     let sources = [binding_only];
-    let current = configured_pool_model_ids(&sources, &[], false)
-        .map(String::as_str)
-        .collect::<Vec<_>>();
+    let current = configured_pool_model_ids(&sources, &[], false).collect::<Vec<_>>();
     assert_eq!(current, ["binding-model"]);
 }
 

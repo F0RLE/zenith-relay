@@ -27,8 +27,24 @@ pub(in crate::local_pool::profiles::codex) fn read_account_backup(
     parse_account_backup(content, path)
 }
 
-pub(in crate::local_pool::profiles::codex) fn attach_account_config(document: &mut DocumentMut) {
-    clear_account_routing_overrides(document);
+pub(in crate::local_pool::profiles::codex) fn account_backups(
+    backup_root: &Path,
+) -> Result<impl Iterator<Item = Result<AccountProfileBackup>>> {
+    let entries = if backup_root.exists() {
+        Some(fs::read_dir(backup_root).map_err(io_error)?)
+    } else {
+        None
+    };
+    Ok(entries.into_iter().flatten().filter_map(|entry| {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return Some(Err(io_error(error))),
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        (name.starts_with(ACCOUNT_BACKUP_PREFIX) && name.ends_with(".json"))
+            .then(|| read_account_backup(&entry.path()))
+    }))
 }
 
 pub(in crate::local_pool::profiles::codex) fn restore_account_config(
@@ -36,32 +52,9 @@ pub(in crate::local_pool::profiles::codex) fn restore_account_config(
     backup: &AccountProfileBackup,
 ) {
     remove_relay_provider_tables(document);
-    restore_root_string(
-        document,
-        "model_provider",
-        backup.previous_model_provider.as_deref(),
-    );
-    restore_root_string(
-        document,
-        "model_catalog_json",
-        backup.previous_model_catalog_json.as_deref(),
-    );
-    restore_root_string(document, "model", backup.previous_model.as_deref());
-    restore_root_string(
-        document,
-        "review_model",
-        backup.previous_review_model.as_deref(),
-    );
-    restore_root_string(
-        document,
-        "chatgpt_base_url",
-        backup.previous_chatgpt_base_url.as_deref(),
-    );
-    restore_root_string(
-        document,
-        "openai_base_url",
-        backup.previous_openai_base_url.as_deref(),
-    );
+    backup
+        .routing
+        .restore(document, backup.previous_model_catalog_json.as_deref());
     restore_root_string(
         document,
         "model_reasoning_effort",
@@ -103,44 +96,19 @@ pub(in crate::local_pool::profiles::codex) fn account_managed_config_matches(
             })
 }
 
-pub(in crate::local_pool::profiles::codex) fn fill_missing_account_config(
-    backup: &mut AccountProfileBackup,
-    document: &DocumentMut,
-    secrets: &impl SecretBackend,
-) -> Result<()> {
-    let previous_config = match backup.projection_secret_ref.as_deref() {
-        Some(secret_ref) => projection::config_before(secret_ref, secrets)?
-            .as_deref()
-            .map(parse_config)
-            .transpose()?,
-        None if !document_has_provider(document) => Some(document.clone()),
-        _ => None,
-    };
-    let Some(previous_config) = previous_config else {
-        return Ok(());
-    };
-    if backup.previous_model_provider.is_none() {
-        backup.previous_model_provider = root_model_provider(&previous_config);
+impl AccountProfileBackup {
+    pub(in crate::local_pool::profiles::codex) fn fill_missing_config(
+        &mut self,
+        previous_config: &DocumentMut,
+    ) {
+        self.routing.fill_missing_config(previous_config);
+        if self.previous_model_catalog_json.is_none() {
+            self.previous_model_catalog_json = root_model_catalog_json(previous_config);
+        }
+        if self.previous_model_reasoning_effort.is_none() {
+            self.previous_model_reasoning_effort = root_model_reasoning_effort(previous_config);
+        }
     }
-    if backup.previous_model_catalog_json.is_none() {
-        backup.previous_model_catalog_json = root_model_catalog_json(&previous_config);
-    }
-    if backup.previous_model.is_none() {
-        backup.previous_model = root_model(&previous_config);
-    }
-    if backup.previous_review_model.is_none() {
-        backup.previous_review_model = root_review_model(&previous_config);
-    }
-    if backup.previous_chatgpt_base_url.is_none() {
-        backup.previous_chatgpt_base_url = root_chatgpt_base_url(&previous_config);
-    }
-    if backup.previous_openai_base_url.is_none() {
-        backup.previous_openai_base_url = root_openai_base_url(&previous_config);
-    }
-    if backup.previous_model_reasoning_effort.is_none() {
-        backup.previous_model_reasoning_effort = root_model_reasoning_effort(&previous_config);
-    }
-    Ok(())
 }
 
 pub(in crate::local_pool::profiles::codex) fn account_auth_content(

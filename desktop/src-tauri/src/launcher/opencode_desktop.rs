@@ -6,8 +6,10 @@ use std::process::Command;
 #[cfg(target_os = "windows")]
 use super::process::windows_hidden_command;
 use super::process::{
-    find_commands_on_path, is_opencode_running, stop_opencode_and_wait, wait_for_application_start,
+    find_commands_on_path, is_application_running, stop_application_and_wait,
+    wait_for_application_start,
 };
+use super::settings::Application;
 
 #[cfg(target_os = "windows")]
 fn spawn_opencode_windows(executable: &Path) -> Result<(), String> {
@@ -315,15 +317,15 @@ pub(super) fn is_linux_opencode_desktop_path(path: &Path) -> bool {
 }
 
 pub(super) fn launch_opencode(restart: bool) -> Result<(), String> {
-    let executable = super::settings::configured_path(super::settings::Application::Opencode)?
+    let executable = super::settings::configured_path(Application::Opencode)?
         .or_else(resolve_opencode_desktop_command).ok_or_else(|| {
         "OpenCode desktop was not found. Install the desktop app or open it manually; Relay does not launch the terminal CLI without a terminal".to_string()
     })?;
 
     // Resolve the executable before stopping the current instance. A broken
     // installation must not leave a working OpenCode session closed.
-    if restart && is_opencode_running()? {
-        stop_opencode_and_wait()?;
+    if restart {
+        stop_application_and_wait(Application::Opencode)?;
     }
 
     #[cfg(target_os = "windows")]
@@ -362,8 +364,8 @@ pub(super) fn launch_opencode(restart: bool) -> Result<(), String> {
         }
     }
     wait_for_application_start(
-        is_opencode_running,
+        || is_application_running(Application::Opencode),
         std::time::Duration::from_secs(10),
-        "OpenCode",
+        Application::Opencode,
     )
 }

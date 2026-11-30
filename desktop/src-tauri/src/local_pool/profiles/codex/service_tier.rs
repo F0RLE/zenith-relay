@@ -13,49 +13,21 @@ pub fn sync_default_service_tier(
 
     let mut document =
         parse_config(snapshot_text(&original_config, &config_path)?.unwrap_or_default())?;
-    let (desktop_service_tier, top_level_service_tier) = match default_service_tier {
-        DefaultServiceTier::Standard => {
-            if let Some(desktop) = document.get_mut("desktop") {
-                desktop
-                    .as_table_mut()
-                    .ok_or_else(|| {
-                        LocalPoolError::new(
-                            ErrorCode::InvalidState,
-                            "ChatGPT desktop settings must be a table",
-                        )
-                    })?
-                    .remove(DESKTOP_DEFAULT_SERVICE_TIER_KEY);
-            }
-            (None, "default")
+    let desktop_service_tier = default_service_tier.openai_speed_override();
+    if desktop_service_tier.is_some() && document.get("desktop").is_none() {
+        document["desktop"] = Item::Table(Table::new());
+    }
+    if let Some(desktop) = document.get_mut("desktop") {
+        let desktop = desktop.as_table_mut().ok_or_else(|| {
+            LocalPoolError::invalid_state("ChatGPT desktop settings must be a table")
+        })?;
+        if let Some(tier) = desktop_service_tier {
+            desktop[DESKTOP_DEFAULT_SERVICE_TIER_KEY] = value(tier);
+        } else {
+            desktop.remove(DESKTOP_DEFAULT_SERVICE_TIER_KEY);
         }
-        DefaultServiceTier::Fast => {
-            if document.get("desktop").is_none() {
-                document["desktop"] = Item::Table(Table::new());
-            }
-            let desktop = document["desktop"].as_table_mut().ok_or_else(|| {
-                LocalPoolError::new(
-                    ErrorCode::InvalidState,
-                    "ChatGPT desktop settings must be a table",
-                )
-            })?;
-            desktop[DESKTOP_DEFAULT_SERVICE_TIER_KEY] = value("priority");
-            (Some("priority"), "priority")
-        }
-        DefaultServiceTier::Ultrafast => {
-            if document.get("desktop").is_none() {
-                document["desktop"] = Item::Table(Table::new());
-            }
-            let desktop = document["desktop"].as_table_mut().ok_or_else(|| {
-                LocalPoolError::new(
-                    ErrorCode::InvalidState,
-                    "ChatGPT desktop settings must be a table",
-                )
-            })?;
-            desktop[DESKTOP_DEFAULT_SERVICE_TIER_KEY] = value("ultrafast");
-            (Some("ultrafast"), "ultrafast")
-        }
-    };
-    document[TOP_LEVEL_SERVICE_TIER_KEY] = value(top_level_service_tier);
+    }
+    document[TOP_LEVEL_SERVICE_TIER_KEY] = value(default_service_tier.as_openai_value());
     let next_config = document.to_string();
 
     let mut global_state_document = match snapshot_text(&original_state, &state_path)? {

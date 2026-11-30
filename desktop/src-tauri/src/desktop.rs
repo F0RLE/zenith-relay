@@ -198,6 +198,7 @@ fn desktop_commands() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send 
         crate::launcher::hosted_device::read_hosted_usage,
         crate::launcher::hosted_device::copy::list_hosted_copy_sources,
         crate::launcher::hosted_device::copy::get_hosted_copy,
+        crate::launcher::hosted_device::copy::save_hosted_copy_review,
         crate::launcher::hosted_device::copy::prepare_hosted_copy,
         crate::launcher::hosted_device::copy::hosted_copy_status,
         crate::launcher::hosted_device::copy::confirm_hosted_copy,
@@ -239,6 +240,8 @@ fn desktop_commands() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send 
         local_pool::commands::proxies::test_local_stored_proxy_speed,
         local_pool::commands::proxies::rename_local_stored_proxy,
         local_pool::commands::proxies::import_local_proxy_pool,
+        local_pool::commands::proxies::export_local_proxy_pool,
+        local_pool::commands::proxies::export_local_proxy_pool_text,
         local_pool::commands::proxies::delete_local_stored_proxy,
         local_pool::commands::proxies::delete_local_stored_proxies,
         local_pool::commands::proxies::assign_local_stored_proxy,
@@ -261,8 +264,6 @@ fn desktop_commands() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send 
         local_pool::commands::oauth::resume_codex_oauth,
         #[cfg(windows)]
         local_pool::commands::oauth::update_codex_oauth_view,
-        #[cfg(windows)]
-        local_pool::commands::oauth::edit_codex_oauth_view,
         local_pool::commands::oauth::cancel_codex_oauth,
         local_pool::commands::oauth::complete_codex_oauth,
         local_pool::commands::automations::create_quota_wake_automation,
@@ -300,6 +301,7 @@ fn desktop_commands() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send 
         local_pool::profiles::application_protocol::set_application_upstream_protocol,
         local_pool::commands::usage::get_local_usage_page,
         local_pool::commands::usage::get_local_weekly_capacity,
+        local_pool::commands::usage::coverage::set_local_weekly_capacity_coverage,
         local_pool::commands::usage::get_local_cache_sessions,
         local_pool::commands::usage::clear_local_usage,
         local_pool::commands::profiles::gateway::update_chatgpt_interface_quota_reserve,

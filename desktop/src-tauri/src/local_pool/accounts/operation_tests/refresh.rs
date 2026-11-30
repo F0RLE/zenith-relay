@@ -1,4 +1,18 @@
 use super::*;
+use zenith_relay_core::providers::chatgpt::{OAuthClientKind, connector::observations};
+
+fn apply_model_discovery(
+    account: &mut LocalAccountRecord,
+    models: Result<Vec<String>, ModelDiscoveryFailure>,
+) -> bool {
+    let previous = account.effective_models().to_vec();
+    super::super::refresh_observations::apply_model_discovery(
+        account,
+        OAuthClientKind::Codex,
+        models,
+    );
+    account.effective_models() != previous
+}
 
 #[tokio::test]
 async fn bulk_quota_refresh_keeps_a_small_future_and_reports_every_failed_account() {
@@ -47,7 +61,11 @@ fn quota_refresh_preserves_a_failure_observed_while_it_was_in_flight() {
     latest_account.consecutive_failures = 2;
     let mut refreshed = before_refresh.clone();
 
-    preserve_newer_account_state(&mut refreshed, &before_refresh, &latest_account);
+    observations::preserve_newer_account_state(
+        &mut refreshed.account,
+        &before_refresh.account,
+        &latest_account.account,
+    );
 
     assert!(refreshed.cooldowns.is_empty());
     assert_eq!(refreshed.consecutive_failures, 0);
@@ -68,7 +86,11 @@ fn quota_refresh_merges_auth_and_probe_state_independently() {
     refreshed.account.health = AccountHealthState::Unhealthy;
     refreshed.account.last_error_code = Some("token_invalidated".into());
 
-    preserve_newer_account_state(&mut refreshed, &before_refresh, &latest_account);
+    observations::preserve_newer_account_state(
+        &mut refreshed.account,
+        &before_refresh.account,
+        &latest_account.account,
+    );
 
     assert!(matches!(
         refreshed.account.auth_state,
@@ -115,8 +137,8 @@ fn failed_quota_refresh_still_applies_fetched_subscription() {
         observed_at_ms: 123,
     });
 
-    let outcome = apply_quota_outcome(
-        &mut account,
+    let outcome = observations::apply_quota_outcome(
+        &mut account.account,
         QuotaRefreshOutcome::Failed {
             failure: QuotaRefreshFailure::new("quota_transport", true),
             subscription,

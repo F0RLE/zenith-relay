@@ -1,12 +1,15 @@
-use super::current_time_ms;
 use crate::local_pool::state::AccountCredentialFacts;
 use crate::local_pool::{
-    accounts::pool_resources::{weekly_reset_member, weekly_reset_rule_matches},
-    models::{AutomationRecords, GatewaySettings, LocalAccountRecord},
+    accounts::pool_resources::weekly_reset_targets,
+    models::{GatewaySettings, LocalAccountRecord},
 };
 use std::collections::{BTreeMap, HashMap};
 use zenith_relay_core::{
     CandidateQuotaReference,
+    automations::{
+        WakeTask,
+        reset_resources::{ResetTarget, rule_matches},
+    },
     providers::chatgpt::SUBSCRIPTION_REFRESH_INTERVAL_MS,
     quota::{QuotaSpendDeadline, QuotaSpendResets, SubscriptionStatus},
 };
@@ -74,18 +77,17 @@ pub(super) fn apply_reset_budgets(
     deadlines: &mut BTreeMap<String, QuotaSpendDeadline>,
     settings: &GatewaySettings,
     accounts: &[LocalAccountRecord],
-    automations: &AutomationRecords,
+    wake_tasks: &[WakeTask],
     credentials: &HashMap<String, Option<AccountCredentialFacts>>,
     now_ms: u64,
 ) {
-    for reader in accounts {
-        let Some(selected) = weekly_reset_member(settings, accounts, reader, credentials) else {
-            continue;
-        };
-        if !automations
-            .tasks
+    if wake_tasks.is_empty() || deadlines.is_empty() {
+        return;
+    }
+    for ResetTarget { reader, selected } in weekly_reset_targets(settings, accounts, credentials) {
+        if !wake_tasks
             .iter()
-            .any(|task| weekly_reset_rule_matches(task, reader, selected))
+            .any(|task| rule_matches(task, reader, selected))
         {
             continue;
         }
@@ -100,31 +102,12 @@ pub(super) fn apply_reset_budgets(
     }
 }
 
-pub(super) fn sync_spend_deadlines(
-    runtime: &zenith_relay_core::GatewayRuntime,
-    store: &crate::local_pool::store::LocalPoolStore,
-    references: &BTreeMap<String, CandidateQuotaReference>,
-    credentials: &HashMap<String, Option<AccountCredentialFacts>>,
-) {
-    let mut deadlines = account_spend_deadlines(store.accounts(), current_time_ms());
-    inherit_linked_deadlines(&mut deadlines, store.accounts(), references);
-    apply_reset_budgets(
-        &mut deadlines,
-        store.gateway(),
-        store.accounts(),
-        store.automations(),
-        credentials,
-        current_time_ms(),
-    );
-    runtime.set_account_spend_deadlines(deadlines);
-}
-
 pub(in crate::local_pool) async fn refresh_spending_policy(
     state: &crate::local_pool::state::DesktopState,
 ) -> crate::local_pool::error::Result<()> {
     if let Some(runtime) = state.gateway.runtime().await {
         let store = state.store()?;
-        super::sync_account_quota_references(state, &runtime, &store)?;
+        super::sync_account_scheduling_resources(state, &runtime, &store)?;
     }
     Ok(())
 }

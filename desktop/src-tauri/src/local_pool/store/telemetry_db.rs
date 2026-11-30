@@ -4,7 +4,7 @@ use serde::Serialize;
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::Path,
     sync::{Mutex, atomic::AtomicU64},
     time::Instant,
@@ -33,17 +33,16 @@ mod support;
 mod usage;
 mod weekly_capacity;
 
+#[cfg(test)]
+pub(in crate::local_pool) use tests::record_test_weekly_send;
 pub(crate) use weekly_capacity::{CapacityObservation, WeeklyCapacityQuery, WeeklyCapacityReport};
 
 use migrations::*;
 pub(crate) use performance::PerformanceSample;
-use usage::{
-    apply_usage_totals_delta, is_unfiltered_all_time, sql_u64, usage_buckets, usage_filter,
-    usage_log_from_row, usage_totals,
-};
+use usage::{ReportSummary, apply_usage_totals_delta, sql_u64, usage_filter, usage_log_from_row};
 
 #[cfg(test)]
-pub type SourcePriceOverrides = zenith_relay_core::SourceModelPriceOverrides;
+type SourcePriceOverrides = BTreeMap<String, BTreeMap<String, ApiModelPriceOverride>>;
 
 pub struct TelemetryDb {
     connection: Mutex<Connection>,
@@ -54,7 +53,7 @@ pub struct TelemetryDb {
     #[cfg(test)]
     usage_filter_option_reads: AtomicU64,
     usage_totals_cache: Mutex<Option<UsageTotals>>,
-    usage_report_cache: Mutex<Option<CachedUsageReport>>,
+    usage_report_cache: Mutex<UsageReportCache>,
     #[cfg(test)]
     usage_report_builds: AtomicU64,
     open_duration_ms: f64,
@@ -62,45 +61,102 @@ pub struct TelemetryDb {
     capacity_revision: AtomicU64,
 }
 
-#[derive(Clone)]
 struct CachedUsageReport {
     query_key: String,
     usage_revision: u64,
     pricing_revision: String,
-    // Only summary projections; no events, diagnostics or filter inventories.
-    page: LocalUsagePage,
+    bytes: usize,
+    summary: ReportSummary,
 }
 
 const MAX_USAGE_REPORT_CACHE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CACHED_USAGE_REPORTS: usize = 4;
 
 impl CachedUsageReport {
-    fn fits_cache(query_key: &str, pricing_revision: &str, page: &LocalUsagePage) -> bool {
+    fn matches(&self, query_key: &str, usage_revision: u64, pricing_revision: &str) -> bool {
+        self.query_key == query_key
+            && self.usage_revision == usage_revision
+            && self.pricing_revision == pricing_revision
+    }
+
+    fn retained_bytes(query_key: &str, pricing_revision: &str, summary: &ReportSummary) -> usize {
         // Bound the extra retained copy, not the report returned to the caller.
         // Cloning these vectors allocates their length, not spare capacity.
         let mut bytes = std::mem::size_of::<Self>()
             .saturating_add(query_key.len())
             .saturating_add(pricing_revision.len())
             .saturating_add(
-                page.pricing
-                    .catalog_revision
-                    .as_ref()
-                    .map_or(0, String::len),
-            )
-            .saturating_add(
-                page.buckets
+                summary
+                    .buckets
                     .len()
                     .saturating_mul(std::mem::size_of::<UsageBucket>()),
             );
-        for group in page.models.iter().chain(&page.pool_members) {
+        for group in summary.models.iter().chain(&summary.members) {
             bytes = bytes
                 .saturating_add(std::mem::size_of::<UsageGroup>())
                 .saturating_add(group.key.len())
                 .saturating_add(group.label.as_ref().map_or(0, String::len));
             if bytes > MAX_USAGE_REPORT_CACHE_BYTES {
-                return false;
+                break;
             }
         }
-        bytes <= MAX_USAGE_REPORT_CACHE_BYTES
+        bytes
+    }
+}
+
+#[derive(Default)]
+struct UsageReportCache {
+    entries: VecDeque<CachedUsageReport>,
+}
+
+impl UsageReportCache {
+    fn get(
+        &mut self,
+        query_key: &str,
+        usage_revision: u64,
+        pricing_revision: &str,
+    ) -> Option<ReportSummary> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.matches(query_key, usage_revision, pricing_revision))?;
+        let entry = self.entries.remove(index)?;
+        let summary = entry.summary.clone();
+        self.entries.push_back(entry);
+        Some(summary)
+    }
+
+    fn remember(
+        &mut self,
+        query_key: String,
+        usage_revision: u64,
+        pricing_revision: String,
+        summary: &ReportSummary,
+    ) {
+        let bytes = CachedUsageReport::retained_bytes(&query_key, &pricing_revision, summary);
+        if bytes > MAX_USAGE_REPORT_CACHE_BYTES {
+            return;
+        }
+        self.entries
+            .retain(|entry| !entry.matches(&query_key, usage_revision, &pricing_revision));
+        let mut total = bytes + self.entries.iter().map(|entry| entry.bytes).sum::<usize>();
+        while (self.entries.len() >= MAX_CACHED_USAGE_REPORTS
+            || total > MAX_USAGE_REPORT_CACHE_BYTES)
+            && let Some(evicted) = self.entries.pop_front()
+        {
+            total -= evicted.bytes;
+        }
+        self.entries.push_back(CachedUsageReport {
+            query_key,
+            usage_revision,
+            pricing_revision,
+            bytes,
+            summary: summary.clone(),
+        });
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
     }
 }
 
@@ -244,7 +300,12 @@ fn test_pricing_context(
     price_overrides: &BTreeMap<String, ApiModelPriceOverride>,
     source_price_overrides: &SourcePriceOverrides,
 ) -> PricingContext {
-    PricingContext::from_price_overrides(price_overrides, source_price_overrides)
+    let mut context = PricingContext::from_global_manual_prices(price_overrides);
+    let no_discovered_prices = BTreeMap::new();
+    for (source_id, manual_prices) in source_price_overrides {
+        context.insert_source_model_prices(source_id.clone(), &no_discovered_prices, manual_prices);
+    }
+    context
 }
 
 fn valid_performance_name(metric_name: &str) -> bool {
@@ -281,7 +342,9 @@ fn lock_error<T>(_: std::sync::PoisonError<T>) -> LocalPoolError {
 }
 
 fn db_error(error: rusqlite::Error) -> LocalPoolError {
-    LocalPoolError::new(ErrorCode::Io, format!("local database error: {error}"))
+    let mut local = LocalPoolError::new(ErrorCode::Io, format!("local database error: {error}"));
+    local.sqlite_code = error.sqlite_error().map(|error| error.extended_code);
+    local
 }
 
 fn io_error(error: std::io::Error) -> LocalPoolError {

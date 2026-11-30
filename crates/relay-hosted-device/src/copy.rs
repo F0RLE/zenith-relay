@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 const INVALID: &str = "invalid_copy_review";
 const NETWORK: &str = "copy_result_unconfirmed";
 pub const MAX_REVIEW_CODE: usize = 4096;
+pub const MAX_COPY_BATCH: usize = 8;
 pub const COPY_STATUS_PATH: &str = "/api/hosted/v1/transfer/status";
 pub const COPY_COMMIT_PATH: &str = "/api/hosted/v1/transfer/commit";
 
@@ -36,6 +37,8 @@ pub struct CopyPlan {
 pub struct CopyProxy {
     pub endpoint: String,
     pub authenticated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_id: Option<Uuid>,
 }
 
 impl CopyProxy {
@@ -60,13 +63,19 @@ impl CopyProxy {
         Some(Self {
             endpoint,
             authenticated,
+            binding_id: None,
         })
     }
 
     fn valid(&self) -> bool {
         self.endpoint.len() <= 300
+            && self.binding_id.is_none_or(|id| !id.is_nil())
             && Self::from_route(&format!("{}/", self.endpoint))
                 .is_some_and(|p| p.endpoint == self.endpoint)
+    }
+
+    fn route(&self) -> (&str, bool) {
+        (&self.endpoint, self.authenticated)
     }
 }
 
@@ -149,6 +158,34 @@ impl CopyReview {
     }
 }
 
+/// Check the batch scope of individually validated plans.
+pub fn valid_copy_plans<'a>(plans: impl IntoIterator<Item = &'a CopyPlan>) -> bool {
+    use std::collections::{HashMap, HashSet};
+    let mut plans = plans.into_iter().peekable();
+    let Some(first) = plans.peek().copied() else {
+        return false;
+    };
+    let mut sources = HashSet::new();
+    let mut operations = HashSet::new();
+    let mut bindings = HashMap::new();
+    plans.all(|p| {
+        sources.len() < MAX_COPY_BATCH
+            && (p.origin.as_str(), p.installation_id, p.device_id)
+                == (
+                    first.origin.as_str(),
+                    first.installation_id,
+                    first.device_id,
+                )
+            && sources.insert(p.source_id)
+            && operations.insert(p.operation_id)
+            && p.proxy.as_ref().is_none_or(|proxy| {
+                proxy.binding_id.is_none_or(|id| {
+                    *bindings.entry(id).or_insert_with(|| proxy.route()) == proxy.route()
+                })
+            })
+    })
+}
+
 pub struct CopyProof {
     pub installation_id: Uuid,
     pub device_id: Uuid,
@@ -202,7 +239,7 @@ impl CopyProof {
             || self.operation_id != plan.operation_id
             || !(1..=1024).contains(&provider.len())
             || !provider.bytes().all(|b| b.is_ascii_graphic())
-            || route != plan.proxy
+            || route.as_ref().map(CopyProxy::route) != plan.proxy.as_ref().map(CopyProxy::route)
         {
             return None;
         }
@@ -313,7 +350,9 @@ impl CopyKey {
     }
 
     pub async fn status(&self) -> Result<CopyState, &'static str> {
-        self.request(&transport()?, COPY_STATUS_PATH, None).await
+        self.request(&transport()?, COPY_STATUS_PATH, None)
+            .await
+            .map(|(state, _)| state)
     }
 
     /// The caller already confirmed locally. Re-read the protected source after
@@ -326,18 +365,22 @@ impl CopyKey {
         self.commit_after(
             self.request(&client, COPY_STATUS_PATH, None),
             read_source,
-            async |body| self.request(&client, COPY_COMMIT_PATH, Some(body)).await,
+            async |body| {
+                self.request(&client, COPY_COMMIT_PATH, Some(body))
+                    .await
+                    .map(|(state, _)| state)
+            },
         )
         .await
     }
 
     async fn commit_after(
         &self,
-        approval: impl Future<Output = Result<CopyState, &'static str>>,
+        approval: impl Future<Output = Result<(CopyState, bool), &'static str>>,
         read_source: impl AsyncFnOnce() -> Result<CopyInput, &'static str>,
         send: impl AsyncFnOnce(Vec<u8>) -> Result<CopyState, &'static str>,
     ) -> Result<CopyState, &'static str> {
-        let state = approval.await?;
+        let (state, reuse_proxy) = approval.await?;
         if state != CopyState::Approved {
             return Ok(state);
         }
@@ -357,6 +400,7 @@ impl CopyKey {
         {
             return Err("copy_source_changed");
         }
+        let proxy = if reuse_proxy { None } else { proxy };
         let mut body = Vec::with_capacity(provider.len() + 1 + proxy.map_or(0, str::len));
         body.extend_from_slice(provider.as_bytes());
         body.push(b'\n');
@@ -377,7 +421,7 @@ impl CopyKey {
         client: &Client,
         path: &str,
         body: Option<Vec<u8>>,
-    ) -> Result<CopyState, &'static str> {
+    ) -> Result<(CopyState, bool), &'static str> {
         let plan = &self.review.plan;
         let url = format!("{}{path}", plan.origin);
         let request = if let Some(body) = body {
@@ -427,7 +471,7 @@ fn transport() -> Result<Client, &'static str> {
         .map_err(|_| NETWORK)
 }
 
-fn parse_reply(plan: &CopyPlan, raw: &[u8]) -> Result<CopyState, &'static str> {
+fn parse_reply(plan: &CopyPlan, raw: &[u8]) -> Result<(CopyState, bool), &'static str> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Envelope {
@@ -441,6 +485,8 @@ fn parse_reply(plan: &CopyPlan, raw: &[u8]) -> Result<CopyState, &'static str> {
         device_id: Uuid,
         operation_id: Uuid,
         state: CopyState,
+        #[serde(default)]
+        reuse_proxy: bool,
     }
     let r: Envelope = serde_json::from_slice(raw).map_err(|_| RESPONSE)?;
     if r.meta.api_version != "1"
@@ -450,10 +496,13 @@ fn parse_reply(plan: &CopyPlan, raw: &[u8]) -> Result<CopyState, &'static str> {
             r.data.device_id,
             r.data.operation_id,
         ) != (plan.installation_id, plan.device_id, plan.operation_id)
+        || r.data.reuse_proxy
+            && (r.data.state != CopyState::Approved
+                || plan.proxy.as_ref().and_then(|p| p.binding_id).is_none())
     {
         return Err(RESPONSE);
     }
-    Ok(r.data.state)
+    Ok((r.data.state, r.data.reuse_proxy))
 }
 
 #[cfg(test)]

@@ -14,64 +14,77 @@ use zenith_relay_core::{
     accounts::{
         AccountAuthMode, AccountAuthState, AccountHealthState, AccountIdentity, AccountRecord,
     },
+    providers::chatgpt::connector::credentials as credential_policy,
     quota::{QuotaSnapshot, Subscription, SubscriptionInput},
 };
 
 pub const CODEX_SOURCE_ID: &str = "openai_codex";
 pub const CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 
-pub(in crate::local_pool) fn require_pool_account(account: &LocalAccountRecord) -> Result<()> {
-    let credentials = CredentialStore::from_backend(NativeSecretBackend)
-        .require(&account.account.id)
-        .map_err(credential_error)?;
-    validate_pool_account(&credentials, account.image_pool_enabled)
-}
-
-pub(in crate::local_pool) fn can_account_join_pool(account: &LocalAccountRecord) -> Result<bool> {
-    let credentials = CredentialStore::from_backend(NativeSecretBackend)
-        .require(&account.account.id)
-        .map_err(credential_error)?;
-    Ok(validate_pool_account(&credentials, account.image_pool_enabled).is_ok())
+pub(in crate::local_pool) fn stored_pool_credentials_allow_use(
+    account: &LocalAccountRecord,
+) -> bool {
+    CredentialStore::from_backend(NativeSecretBackend)
+        .load(&account.account.id)
+        .ok()
+        .flatten()
+        .is_some_and(|credentials| {
+            credential_policy::validate_pool_account(&credentials, account.image_pool_enabled)
+                .is_ok()
+        })
 }
 
 pub(in crate::local_pool) fn validate_pool_account(
     credentials: &StoredCodexCredentials,
     image_pool_enabled: bool,
 ) -> Result<()> {
-    zenith_relay_core::providers::chatgpt::connector::credentials::validate_pool_account(
-        credentials,
-        image_pool_enabled,
-    )
-    .map_err(LocalPoolError::invalid_state)
+    credential_policy::validate_pool_account(credentials, image_pool_enabled)
+        .map_err(LocalPoolError::invalid_state)
 }
 
-/// Only an explicit membership action grants the native Images opt-in.
-pub(in crate::local_pool) fn set_pool_membership(
-    account: &mut LocalAccountRecord,
-    in_pool: bool,
-) -> Result<()> {
-    if in_pool {
-        let credentials = CredentialStore::from_backend(NativeSecretBackend)
-            .require(&account.account.id)
-            .map_err(credential_error)?;
-        let images_only = credentials.oauth_client_kind()
-            == zenith_relay_core::providers::chatgpt::OAuthClientKind::Codex;
-        validate_pool_account(&credentials, images_only)?;
-        account.image_pool_enabled = images_only;
-    } else {
-        account.image_pool_enabled = false;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::local_pool) struct AccountPoolMembership {
+    pub in_pool: bool,
+    pub image_pool_enabled: bool,
+}
+
+impl AccountPoolMembership {
+    /// Only an explicit membership action grants the native Images opt-in.
+    pub(in crate::local_pool) fn requested(account_id: &str, in_pool: bool) -> Result<Self> {
+        let image_pool_enabled = if in_pool {
+            let credentials = CredentialStore::from_backend(NativeSecretBackend)
+                .require(account_id)
+                .map_err(credential_error)?;
+            let images_only = credentials.oauth_client_kind()
+                == zenith_relay_core::providers::chatgpt::OAuthClientKind::Codex;
+            validate_pool_account(&credentials, images_only)?;
+            images_only
+        } else {
+            false
+        };
+        Ok(Self {
+            in_pool,
+            image_pool_enabled,
+        })
     }
-    account.account.in_pool = in_pool;
-    Ok(())
+
+    pub(in crate::local_pool) fn from_record(account: &LocalAccountRecord) -> Self {
+        Self {
+            in_pool: account.account.in_pool,
+            image_pool_enabled: account.image_pool_enabled,
+        }
+    }
+
+    pub(in crate::local_pool) fn apply_to(self, account: &mut LocalAccountRecord) {
+        account.account.in_pool = self.in_pool;
+        account.image_pool_enabled = self.image_pool_enabled;
+    }
 }
 
 pub(in crate::local_pool) fn require_plan_permission(
     credentials: &StoredCodexCredentials,
 ) -> Result<()> {
-    zenith_relay_core::providers::chatgpt::connector::credentials::require_plan_permission(
-        credentials,
-    )
-    .map_err(LocalPoolError::invalid_state)
+    credential_policy::require_plan_permission(credentials).map_err(LocalPoolError::invalid_state)
 }
 
 pub fn new_account_record(
@@ -162,6 +175,7 @@ pub fn new_account_record(
             last_error_code: None,
         },
         oauth_client_kind: Some(credentials.oauth_client_kind()),
+        sign_in_network: None,
         image_pool_enabled: false,
         provider_family: Some("openai".to_string()),
         purchase_cost_micro_usd: None,
@@ -357,6 +371,14 @@ mod tests {
             assert!(validate_pool_account(&bps, false).is_ok());
             assert!(validate_pool_account(&bps, true).is_ok());
         }
+    }
+
+    #[test]
+    fn pool_admission_requires_saved_credentials() {
+        let id = format!("synthetic-missing-{}", uuid::Uuid::new_v4().simple());
+        let error = AccountPoolMembership::requested(&id, true).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidState);
+        assert_eq!(error.message, "stored ChatGPT credentials are missing");
     }
 
     #[test]

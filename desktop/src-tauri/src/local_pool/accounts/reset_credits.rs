@@ -255,7 +255,6 @@ mod tests {
             reset_verification_result(Ok(AccountQuotaRefreshResponse {
                 account: crate::local_pool::refresh::tests::account(),
                 quota,
-                exhaustion_transitions: Vec::new(),
             }))
         };
         let failed = response(AccountQuotaOutcome::Failed {

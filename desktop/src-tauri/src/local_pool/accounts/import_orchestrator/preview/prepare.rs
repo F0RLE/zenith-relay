@@ -1,3 +1,4 @@
+use super::super::bundle_notes::{BundleNoteTargets, missing_bundle_notes};
 use super::*;
 
 mod account;
@@ -30,6 +31,13 @@ pub(in crate::local_pool::accounts::import_orchestrator) async fn prepare_import
     let mut credentials_changed = false;
     let now_ms = current_time_ms();
     let settings = state.store()?.gateway().clone();
+    let note_targets = preview
+        .rows
+        .iter()
+        .any(|row| row.source_name == "zenith" && row.auth_mode != ImportAuthMode::ApiKey)
+        .then(|| BundleNoteTargets::load(state, credentials))
+        .transpose()
+        .map_err(import_item_command_error)?;
     let session_hash = crate::diagnostics::hash_identifier(&session.session_id);
     crate::diagnostics::breadcrumb(
         "account-import",
@@ -59,12 +67,34 @@ pub(in crate::local_pool::accounts::import_orchestrator) async fn prepare_import
             ],
         );
         let mut original_json = parsed_item_json(&import_item, row.auth_mode);
+        let zenith_account = row.source_name == "zenith" && row.auth_mode != ImportAuthMode::ApiKey;
+        let saved = note_targets
+            .as_ref()
+            .filter(|_| zenith_account)
+            .map(|targets| targets.find(&import_item))
+            .transpose()
+            .map_err(import_item_command_error)?
+            .flatten();
+        if let Some((_, notes_id)) = saved {
+            row.mark_existing();
+            row.restore_notes = missing_bundle_notes(credentials, notes_id, &import_item)
+                .map_err(import_item_command_error)?
+                .then_some(true);
+            row.default_selected = row.restore_notes == Some(true);
+        }
         if let Some(url) = import_item.bundle_proxy_url() {
             // Neither a file-supplied proxy nor a fallback route is approved at preview time.
-            original_json["proxyIndex"] = 0.into();
+            original_json.insert("proxyIndex".into(), 0.into());
+            if let Some(hint) = import_item.bundle_proxy_hint.as_ref() {
+                original_json.insert("proxyHint".into(), serde_json::json!(hint));
+            }
             prepared_items.push(serde_json::json!({
                 "format": "zenith", "version": 2, "proxies": [url], "accounts": [original_json]
             }));
+            continue;
+        }
+        if saved.is_some() {
+            prepared_items.push(serde_json::Value::Object(original_json));
             continue;
         }
         if row.auth_mode == ImportAuthMode::ApiKey {
@@ -77,7 +107,7 @@ pub(in crate::local_pool::accounts::import_orchestrator) async fn prepare_import
             {
                 row.mark_existing();
             }
-            prepared_items.push(original_json);
+            prepared_items.push(serde_json::Value::Object(original_json));
             crate::diagnostics::breadcrumb(
                 "account-import",
                 "prepare_item_completed",

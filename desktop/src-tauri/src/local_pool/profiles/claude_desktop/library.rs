@@ -1,17 +1,16 @@
+use super::config_file;
+use crate::files::stage_private_write;
 use crate::local_pool::error::{ErrorCode, LocalPoolError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    fs,
-    io::Write,
+    fs, io,
     path::{Path, PathBuf},
 };
 
 // Desktop's bootstrap ignores appliedId unless it is a lowercase UUID-shaped ID.
 const PROFILE_ID: &str = "d8e70c16-32ea-47c8-923a-6c1a7cf195d4";
-const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
-const CONNECTION_FIELDS: [&str; 2] = ["egressProxyUrl", "egressProxyPacUrl"];
 
 mod payloads;
 mod snapshot;
@@ -74,26 +73,16 @@ fn io_error(_: impl std::fmt::Display) -> LocalPoolError {
     )
 }
 
-fn check_path(path: &Path) -> Result<()> {
-    for ancestor in path.ancestors() {
-        match fs::symlink_metadata(ancestor) {
-            Ok(metadata) if metadata.file_type().is_symlink() => return Err(invalid()),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_error(error)),
-        }
+fn file_error(error: io::Error) -> LocalPoolError {
+    if error.kind() == io::ErrorKind::InvalidData {
+        invalid()
+    } else {
+        io_error(error)
     }
-    Ok(())
 }
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {
-    check_path(path)?;
-    match crate::files::read_regular_file_bounded(path, MAX_CONFIG_BYTES) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Err(invalid()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(io_error(error)),
-    }
+    config_file::read(path).map_err(file_error)
 }
 
 fn parse(bytes: &[u8]) -> Result<Value> {
@@ -130,27 +119,12 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
-    check_path(path)?;
+    config_file::check_path(path).map_err(file_error)?;
     let parent = path.parent().ok_or_else(invalid)?;
     fs::create_dir_all(parent).map_err(io_error)?;
-    let temporary = parent.join(format!(".relay-{}.tmp", uuid::Uuid::new_v4()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let result = (|| {
-        let mut file = options.open(&temporary).map_err(io_error)?;
-        file.write_all(bytes).map_err(io_error)?;
-        file.sync_all().map_err(io_error)?;
-        fs::rename(&temporary, path).map_err(io_error)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    stage_private_write(path, bytes)
+        .and_then(|staged| staged.commit())
+        .map_err(io_error)
 }
 
 fn metadata(bytes: Option<&[u8]>) -> Result<Value> {
@@ -243,9 +217,7 @@ pub(crate) fn record_native_connection_update(
     let without_connection = |bytes: &[u8]| -> Result<Value> {
         let mut value = parse(bytes)?;
         let fields = value.as_object_mut().ok_or_else(invalid_config)?;
-        for key in CONNECTION_FIELDS {
-            fields.remove(key);
-        }
+        config_file::clear_proxy_fields(fields);
         Ok(value)
     };
     if without_connection(before)? != without_connection(after)? {
@@ -263,7 +235,7 @@ fn has_connection_settings(profile: Option<&[u8]>) -> bool {
     profile
         .and_then(|bytes| parse(bytes).ok())
         .is_some_and(|value| {
-            CONNECTION_FIELDS
+            config_file::PROXY_FIELDS
                 .iter()
                 .any(|key| value.get(*key).is_some())
         })

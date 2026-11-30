@@ -1056,3 +1056,33 @@ fn sync_default_service_tier_preserves_codex_profile_state() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn sync_default_service_tier_creates_desktop_table_only_for_speed_override() {
+    let (root, home, _) = profile_dirs("service-tier-desktop");
+    let config_path = home.join(CONFIG_FILE);
+    let read_config = || {
+        fs::read_to_string(&config_path)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap()
+    };
+
+    sync_default_service_tier(&home, DefaultServiceTier::Standard).unwrap();
+    let config = read_config();
+    assert!(config.get("desktop").is_none());
+    assert_eq!(config[TOP_LEVEL_SERVICE_TIER_KEY].as_str(), Some("default"));
+
+    sync_default_service_tier(&home, DefaultServiceTier::Ultrafast).unwrap();
+    let config = read_config();
+    assert_eq!(
+        config["desktop"][DESKTOP_DEFAULT_SERVICE_TIER_KEY].as_str(),
+        Some("ultrafast")
+    );
+    assert_eq!(
+        config[TOP_LEVEL_SERVICE_TIER_KEY].as_str(),
+        Some("ultrafast")
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}

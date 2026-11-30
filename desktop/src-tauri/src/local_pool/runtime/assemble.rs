@@ -1,5 +1,9 @@
 use super::sync::core_error;
-use super::{current_time_ms, local_pool_member_ids, runtime_account_operational_state};
+use super::{
+    current_time_ms, is_configured_pool_account, local_pool_source_ids, runtime_account_enabled,
+    runtime_account_operational_state,
+};
+use crate::launcher::settings::Application;
 use crate::local_pool::{
     accounts::{
         NativeSecretBackend,
@@ -8,28 +12,26 @@ use crate::local_pool::{
             CredentialStore, StoredCodexCredentials,
             credential_invalid_state_error as account_credential_error,
         },
-        proxy::{
-            ProxyPool, ProxyRefreshClient, account_proxy_pool_id, common_proxy_pool_id,
-            effective_proxy_config,
-        },
+        proxy::{ProxyPool, ProxyRefreshClient, resolve_effective_proxy},
         records::CODEX_RESPONSES_URL,
     },
     error::{ErrorCode, LocalPoolError, Result},
     models::{GatewaySettings, LocalAccountRecord, ProviderSourceRecord},
     profiles::codex,
-    state::{DesktopState, LocalRuntimeInputs},
-    store::gateway_keys,
+    state::{CachedAccountCredential, DesktopState, LocalRuntimeInputs},
+    store::gateway_keys::LoadedGatewayKey,
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 use zenith_relay_core::error_codes;
 use zenith_relay_core::{
-    GatewayRuntime, GatewayRuntimeOptions, LocalGatewayKey, ProviderSource, ProxyConfig,
+    GatewayRuntime, GatewayRuntimeOptions, LocalGatewayKey, PoolParticipant, ProxyConfig,
     QUOTA_STALE_AFTER_MS, RuntimeChatGptAccount, RuntimeChatGptAuth, RuntimeMixedLocalKey,
-    RuntimeSource, SourceTransportRecord, accounts::TokenAuthority,
-    protocol::account_candidate_enabled, providers::chatgpt::AgentIdentityCredential,
+    RuntimeSource, SourceTransportRecord,
+    accounts::TokenAuthority,
+    providers::chatgpt::{AgentIdentityCredential, connector::credentials::validate_pool_account},
 };
 
 /// A malformed source record must not make an otherwise usable local pool
@@ -42,80 +44,34 @@ pub(in crate::local_pool) async fn runtime_from_store(
     state: &DesktopState,
 ) -> Result<Arc<GatewayRuntime>> {
     crate::diagnostics::breadcrumb("gateway-runtime", "build_started", &[]);
-    let system_key = gateway_keys::ensure_system_gateway_key(state)?;
-    let application_keys = crate::launcher::settings::Application::ALL
-        .into_iter()
-        .map(|application| {
-            gateway_keys::ensure_application_gateway_key(state, application)
-                .map(|key| (application, key))
-        })
-        .collect::<Result<Vec<_>>>()?;
     let codex_home = crate::platform::default_codex_home();
     let protected_account_id =
         managed_chatgpt_account_id_for_reserve(&codex_home, &state.profile_backup_root());
     let LocalRuntimeInputs {
         gateway: settings,
+        gateway_keys,
         sources: source_records,
         accounts: account_records,
+        wake_tasks,
         source_api_keys,
         account_credentials,
-    } = state.runtime_inputs().await?;
+    } = state.runtime_inputs()?;
     let pool_routing = settings.pool_routing_for(&source_records, &account_records);
-    let mut spend_deadlines =
-        super::spending::account_spend_deadlines(&account_records, current_time_ms());
     let credential_facts = account_credentials
         .iter()
-        .map(|(id, credentials)| {
-            (
-                id.clone(),
-                credentials
-                    .as_ref()
-                    .map(crate::local_pool::state::AccountCredentialFacts::from_stored),
-            )
-        })
+        .map(|(id, credential)| (id.clone(), credential.as_ref().map(|row| row.facts)))
         .collect();
-    let quota_references = super::quota_references::account_quota_references(
+    let account_resources = super::account_resources::project_account_scheduling_resources(
         &settings,
         &account_records,
-        &credential_facts,
+        &wake_tasks,
+        Some(&credential_facts),
         current_time_ms(),
     );
     let quota_stale_after_ms = QUOTA_STALE_AFTER_MS;
-    super::spending::inherit_linked_deadlines(
-        &mut spend_deadlines,
-        &account_records,
-        &quota_references,
-    );
-    super::spending::apply_reset_budgets(
-        &mut spend_deadlines,
-        &settings,
-        &account_records,
-        state.store()?.automations(),
-        &credential_facts,
-        current_time_ms(),
-    );
     // The managed profile can expose every verified source protocol. Requests
     // still select only the protocol they actually use at the gateway edge.
-    let (mut pool_source_ids, mut pool_account_ids) =
-        local_pool_member_ids(&source_records, &account_records)?;
-    pool_account_ids.retain(|account_id| {
-        account_credentials
-            .get(account_id)
-            .and_then(Option::as_ref)
-            .is_some_and(|credential| {
-                let Some(account) = account_records
-                    .iter()
-                    .find(|account| &account.account.id == account_id)
-                else {
-                    return false;
-                };
-                crate::local_pool::accounts::records::validate_pool_account(
-                    credential,
-                    account.image_pool_enabled,
-                )
-                .is_ok()
-            })
-    });
+    let mut pool_source_ids = local_pool_source_ids(&source_records);
     let proxy_pool = ProxyPool::load().unwrap_or_default();
     let (sources, source_ids) =
         admit_runtime_sources(state, source_records, &source_api_keys, &proxy_pool);
@@ -127,6 +83,7 @@ pub(in crate::local_pool) async fn runtime_from_store(
     let authority = state.token_authority();
     let AdmittedAccounts {
         accounts,
+        pool_account_ids,
         refresh_proxies,
         agent_identities,
     } = admit_runtime_accounts(
@@ -136,37 +93,25 @@ pub(in crate::local_pool) async fn runtime_from_store(
         &account_credentials,
         &proxy_pool,
     )?;
-    let secret = gateway_keys::ensure_local_gateway_key_secret(&system_key)?;
-    let mut keys = vec![RuntimeMixedLocalKey {
-        key: LocalGatewayKey {
-            id: system_key.id,
-            secret,
-        },
-        enabled: system_key.enabled,
-        source_ids: Some(pool_source_ids.into_iter().collect()),
-        account_ids: Some(pool_account_ids.into_iter().collect()),
-        allowed_models: Vec::new(),
-        excluded_models: Vec::new(),
-        model_prefix: None,
-        wire_apis: Some(zenith_relay_core::protocol::local_gateway_client_wire_apis()),
-    }];
-    if settings.bind_scope == crate::local_pool::models::BindScope::Lan {
-        let lan = gateway_keys::ensure_lan_gateway_key(state)?;
-        let mut network_key = keys[0].clone();
-        let secret = gateway_keys::ensure_local_gateway_key_secret(&lan)?;
-        network_key.key = LocalGatewayKey { id: lan.id, secret };
-        network_key.enabled = lan.enabled;
-        keys.push(network_key);
-    }
-    for (_, key) in &application_keys {
-        let mut application_key = keys[0].clone();
-        application_key.key = LocalGatewayKey {
-            id: key.id.clone(),
-            secret: gateway_keys::ensure_local_gateway_key_secret(key)?,
-        };
-        application_key.enabled = key.enabled;
-        keys.push(application_key);
-    }
+    let pool_source_ids = pool_source_ids.into_iter().collect::<Vec<_>>();
+    let pool_account_ids = pool_account_ids.into_iter().collect::<Vec<_>>();
+    let wire_apis = zenith_relay_core::protocol::local_gateway_client_wire_apis();
+    let keys = gateway_keys
+        .into_iter()
+        .map(|LoadedGatewayKey { record, secret }| RuntimeMixedLocalKey {
+            key: LocalGatewayKey {
+                id: record.id,
+                secret,
+            },
+            enabled: record.enabled,
+            source_ids: Some(pool_source_ids.clone()),
+            account_ids: Some(pool_account_ids.clone()),
+            allowed_models: Vec::new(),
+            excluded_models: Vec::new(),
+            model_prefix: None,
+            wire_apis: Some(wire_apis.clone()),
+        })
+        .collect();
     let oauth = Arc::new(ProxyRefreshClient::new(refresh_proxies)?);
     let refresh = Arc::new(
         default_refresh_adapter(
@@ -206,7 +151,9 @@ pub(in crate::local_pool) async fn runtime_from_store(
         native_codex_images_only: !settings.codex_text_models_enabled,
         model_metadata_catalog: Some(state.model_metadata_loader().catalog_handle()),
         model_reasoning_allowed_levels: settings.model_reasoning_allowed_levels,
-        model_context_policies: settings.model_context_policies.clone(),
+        model_context_policies: settings.model_context_policies,
+        model_service_tier_overrides: settings.model_service_tier_overrides,
+        model_display_order: settings.model_display_order,
         response_affinity_store: Some(state.response_affinity_store()),
         continuation_state: Some(state.continuation_state.clone()),
     };
@@ -235,32 +182,24 @@ pub(in crate::local_pool) async fn runtime_from_store(
     })?;
     runtime.set_activity_callback(state.runtime_activity_callback());
     runtime.set_codex_catalog_hint_callback(state.runtime_model_catalog_callback());
-    runtime.set_account_quota_references(quota_references);
-    runtime.set_account_spend_deadlines(spend_deadlines);
+    runtime.set_account_scheduling_resources(account_resources);
     runtime.set_chatgpt_team_breaker_callback(state.runtime_team_breaker_callback());
     runtime.set_codex_background_tasks_enabled(settings.codex_background_tasks_enabled);
     runtime.set_codex_memory_extraction_enabled(settings.codex_memory_extraction_enabled);
     runtime.set_codex_memory_consolidation_enabled(settings.codex_memory_consolidation_enabled);
     runtime.set_codex_websockets_enabled(settings.codex_websockets_enabled);
-    for (application, key) in &application_keys {
+    for application in Application::ALL {
         runtime.set_key_upstream_protocol(
-            &key.id,
+            application.pool_key_id(),
             settings
                 .application_protocols
-                .get(application)
+                .get(&application)
                 .copied()
                 .unwrap_or_default(),
         );
     }
     runtime.set_route_recovery_enabled(settings.chatgpt_retry_until_available);
     runtime.set_block_degraded_routes_enabled(settings.block_degraded_routes_enabled);
-    runtime
-        .set_model_service_tier_overrides(settings.model_service_tier_overrides)
-        .map_err(core_error)?;
-    runtime
-        .set_model_context_policies(settings.model_context_policies)
-        .map_err(core_error)?;
-    runtime.set_model_display_order(settings.model_display_order);
     runtime.set_official_codex_ultra_models(
         crate::local_pool::profiles::codex::official_codex_ultra_models()
             .into_iter()
@@ -300,15 +239,7 @@ fn admit_runtime_sources(
                 continue;
             }
         };
-        let runtime_source = ProviderSource {
-            id: source.id.clone(),
-            name: source.name.clone(),
-            base_url: source.base_url.clone(),
-            api_key,
-            wire_api: source.wire_api,
-            models: source.models.clone(),
-            proxy_url,
-        };
+        let runtime_source = source.to_provider_source(api_key, proxy_url);
         if runtime_source.validate().is_err()
             || source.weight == 0
             || source.recovery_delay_seconds > zenith_relay_core::MAX_SOURCE_RECOVERY_DELAY_SECONDS
@@ -340,6 +271,7 @@ fn admit_runtime_sources(
 
 struct AdmittedAccounts {
     accounts: Vec<RuntimeChatGptAccount>,
+    pool_account_ids: BTreeSet<String>,
     refresh_proxies: Vec<(String, Option<ProxyConfig>)>,
     agent_identities: HashMap<String, AgentIdentityCredential>,
 }
@@ -354,24 +286,42 @@ fn admit_runtime_accounts(
     authority: &TokenAuthority,
     settings: &GatewaySettings,
     account_records: Vec<LocalAccountRecord>,
-    account_credentials: &HashMap<String, Option<StoredCodexCredentials>>,
+    account_credentials: &HashMap<String, Option<Arc<CachedAccountCredential>>>,
     proxy_pool: &ProxyPool,
 ) -> Result<AdmittedAccounts> {
     let mut accounts = Vec::new();
+    let mut pool_account_ids = BTreeSet::new();
     let mut refresh_proxies = Vec::new();
     let mut agent_identities = HashMap::new();
     for account in account_records {
-        if !settings.account_route_is_selected(&account.account.id) {
+        let in_pool = is_configured_pool_account(&account);
+        let selected = settings.account_route_is_selected(&account.account.id);
+        if !in_pool && !selected {
             continue;
         }
-        let Some(secret) = account_credentials
+        let Some(credential) = account_credentials
             .get(&account.account.id)
-            .and_then(Option::as_ref)
+            .and_then(Option::as_deref)
         else {
             continue;
         };
-        let Some(admitted) =
-            admit_runtime_account(authority, settings, account, secret, proxy_pool)?
+        let permits_pool =
+            validate_pool_account(&credential.stored, account.image_pool_enabled).is_ok();
+        // The key scope is independent of executor selection and live health.
+        if in_pool && permits_pool {
+            pool_account_ids.insert(account.account.id.clone());
+        }
+        if !selected {
+            continue;
+        }
+        let Some(admitted) = build_runtime_account(
+            authority,
+            settings,
+            account,
+            &credential.stored,
+            permits_pool,
+            proxy_pool,
+        )?
         else {
             continue;
         };
@@ -385,32 +335,31 @@ fn admit_runtime_accounts(
     }
     Ok(AdmittedAccounts {
         accounts,
+        pool_account_ids,
         refresh_proxies,
         agent_identities,
     })
 }
 
-fn admit_runtime_account(
+fn build_runtime_account(
     authority: &TokenAuthority,
     settings: &GatewaySettings,
     account: LocalAccountRecord,
     secret: &StoredCodexCredentials,
+    permits_pool: bool,
     proxy_pool: &ProxyPool,
 ) -> Result<Option<AdmittedRuntimeAccount>> {
     let Some(chatgpt_account_id) = secret.provider_account_id() else {
         return Ok(None);
     };
-    let Ok(proxy) = effective_proxy_config(settings, secret) else {
+    let Ok(resolved_proxy) = resolve_effective_proxy(settings, secret) else {
         return Ok(None);
     };
     let account_id = account.account.id.clone();
-    let common_proxy_id = if secret.proxy_url().is_none() && !secret.bypass_common_proxy() {
-        common_proxy_pool_id(settings, proxy_pool)
-    } else {
-        None
-    };
-    let proxy_timezone = account_proxy_pool_id(proxy_pool, secret, common_proxy_id.as_deref())
-        .and_then(|proxy_id| proxy_pool.timezone_observation(&proxy_id).ok().flatten());
+    let (proxy, proxy_timezone) = resolved_proxy.map_or((None, None), |proxy| {
+        let timezone = proxy.timezone(proxy_pool);
+        (Some(proxy.config), timezone)
+    });
     let agent_identity = secret
         .agent_identity()
         .map(|agent| (account_id.clone(), agent.clone()));
@@ -428,19 +377,7 @@ fn admit_runtime_account(
             .map_err(LocalPoolError::invalid_state)?;
     }
     let operational = runtime_account_operational_state(&account.account, current_time_ms());
-    // Candidate `enabled` represents base configuration availability.
-    // Quota remains a separate scheduler decision for every request and
-    // model-list response. Do not fold a temporary exhausted quota into
-    // this flag: doing so makes a healthy pool look structurally invalid
-    // until a later refresh happens to repair it.
-    let candidate_enabled = account_candidate_enabled(
-        account.account.enabled && account.recovery.is_none(),
-        operational.routing_block_reason,
-    ) && crate::local_pool::accounts::records::validate_pool_account(
-        secret,
-        account.image_pool_enabled,
-    )
-    .is_ok();
+    let candidate_enabled = permits_pool && runtime_account_enabled(&account, operational);
     let refresh_proxy = secret
         .has_oauth()
         .then(|| (account_id.clone(), proxy.clone()));
@@ -495,21 +432,7 @@ fn quarantine_source_runtime_error(
         &[("source", source_hash.clone())],
     );
 
-    let persisted = (|| -> Result<()> {
-        let mut store = state.store()?;
-        let Some(stored_source) = store.source(&source.id).cloned() else {
-            return Ok(());
-        };
-        if !same_source_runtime_configuration(&stored_source, source)
-            || stored_source.last_error.as_deref() == Some(code)
-        {
-            return Ok(());
-        }
-        let mut updated_source = stored_source;
-        updated_source.last_error = Some(code.to_string());
-        store.upsert_source(updated_source)
-    })();
-    if persisted.is_err() {
+    if persist_source_runtime_error(state, source, Some(code)).is_err() {
         crate::diagnostics::record_error(
             "gateway-runtime",
             Some("source_runtime_error_persist_failed"),
@@ -523,22 +446,7 @@ fn quarantine_source_runtime_error(
 /// belong to their own operation and must not be erased by an unrelated
 /// runtime rebuild.
 fn clear_source_runtime_error(state: &DesktopState, source: &ProviderSourceRecord) {
-    let persisted = (|| -> Result<()> {
-        let mut store = state.store()?;
-        let Some(stored_source) = store.source(&source.id).cloned() else {
-            return Ok(());
-        };
-        let runtime_error = stored_source.last_error.as_deref().is_some_and(|error| {
-            error == SOURCE_PROTOCOL_INVALID_CODE || error == SOURCE_RUNTIME_INVALID_CODE
-        });
-        if !same_source_runtime_configuration(&stored_source, source) || !runtime_error {
-            return Ok(());
-        }
-        let mut updated_source = stored_source;
-        updated_source.last_error = None;
-        store.upsert_source(updated_source)
-    })();
-    if persisted.is_err() {
+    if persist_source_runtime_error(state, source, None).is_err() {
         crate::diagnostics::record_error(
             "gateway-runtime",
             Some("source_runtime_error_clear_failed"),
@@ -546,6 +454,31 @@ fn clear_source_runtime_error(state: &DesktopState, source: &ProviderSourceRecor
             &[("source", crate::diagnostics::hash_identifier(&source.id))],
         );
     }
+}
+
+fn persist_source_runtime_error(
+    state: &DesktopState,
+    source: &ProviderSourceRecord,
+    code: Option<&str>,
+) -> Result<()> {
+    let mut store = state.store()?;
+    let Some(stored_source) = store.source(&source.id) else {
+        return Ok(());
+    };
+    let current_error = stored_source.last_error.as_deref();
+    let is_runtime_error = matches!(
+        current_error,
+        Some(SOURCE_PROTOCOL_INVALID_CODE | SOURCE_RUNTIME_INVALID_CODE)
+    );
+    if current_error == code
+        || (code.is_none() && !is_runtime_error)
+        || !same_source_runtime_configuration(stored_source, source)
+    {
+        return Ok(());
+    }
+    let mut updated_source = stored_source.clone();
+    updated_source.last_error = code.map(str::to_owned);
+    store.upsert_source(updated_source)
 }
 
 fn same_source_runtime_configuration(
@@ -556,11 +489,7 @@ fn same_source_runtime_configuration(
     // receive an admission error captured for the previous evidence.
     stored_source.transport_identity() == expected_source.transport_identity()
         && stored_source.name == expected_source.name
-        && stored_source.enabled == expected_source.enabled
-        && stored_source.in_pool == expected_source.in_pool
-        && stored_source.draining == expected_source.draining
-        && stored_source.allowed_models == expected_source.allowed_models
-        && stored_source.excluded_models == expected_source.excluded_models
+        && stored_source.pool_access() == expected_source.pool_access()
         && stored_source.priority == expected_source.priority
         && stored_source.weight == expected_source.weight
         && stored_source.recovery_delay_seconds == expected_source.recovery_delay_seconds
@@ -590,26 +519,47 @@ pub(super) fn timestamp_ms(timestamp_text: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::same_source_runtime_configuration;
-    use crate::local_pool::models::ProviderSourceRecord;
-
-    fn source() -> ProviderSourceRecord {
-        crate::local_pool::models::synthetic_responses_source()
-    }
+    use super::*;
+    use crate::local_pool::models::synthetic_responses_source;
 
     #[test]
-    fn catalog_evidence_changes_the_admitted_source_configuration() {
-        let source_snapshot = source();
-        let mut catalog = source_snapshot.clone();
-        catalog.protocol_config.revision = 1;
+    fn runtime_errors_only_update_the_matching_source_configuration() {
+        let root = crate::files::test_temp_root("runtime-source-error");
+        let state = DesktopState::open(root.clone()).unwrap();
+        let mut source = synthetic_responses_source();
+        source.last_error = Some("catalog_probe_failed".into());
+        state
+            .store()
+            .unwrap()
+            .upsert_source(source.clone())
+            .unwrap();
+        let last_error = || {
+            state
+                .store()
+                .unwrap()
+                .source(&source.id)
+                .unwrap()
+                .last_error
+                .clone()
+        };
 
-        assert!(same_source_runtime_configuration(
-            &source_snapshot,
-            &source_snapshot
-        ));
-        assert!(!same_source_runtime_configuration(
-            &source_snapshot,
-            &catalog
-        ));
+        persist_source_runtime_error(&state, &source, None).unwrap();
+        assert_eq!(last_error().as_deref(), Some("catalog_probe_failed"));
+
+        let mut outdated = source.clone();
+        outdated.protocol_config.revision += 1;
+        persist_source_runtime_error(&state, &outdated, Some(SOURCE_PROTOCOL_INVALID_CODE))
+            .unwrap();
+        assert_eq!(last_error().as_deref(), Some("catalog_probe_failed"));
+
+        persist_source_runtime_error(&state, &source, Some(SOURCE_PROTOCOL_INVALID_CODE)).unwrap();
+        assert_eq!(last_error().as_deref(), Some(SOURCE_PROTOCOL_INVALID_CODE));
+        persist_source_runtime_error(&state, &outdated, None).unwrap();
+        assert_eq!(last_error().as_deref(), Some(SOURCE_PROTOCOL_INVALID_CODE));
+        persist_source_runtime_error(&state, &source, None).unwrap();
+        assert_eq!(last_error(), None);
+
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

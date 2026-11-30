@@ -36,6 +36,7 @@ async fn startup_removes_codex_membership_without_deleting_login_or_quota() {
     account.account.in_pool = true;
     account.account.label = "Saved Codex account".into();
     account.account.quota.updated_at_ms = Some(now_ms);
+    account.oauth_client_kind = None;
     state
         .store()
         .unwrap()
@@ -45,6 +46,10 @@ async fn startup_removes_codex_membership_without_deleting_login_or_quota() {
     let state = DesktopState::open(root.clone()).unwrap();
     let saved = state.store().unwrap().accounts()[0].clone();
     assert!(!saved.account.in_pool);
+    assert_eq!(
+        saved.oauth_client_kind,
+        Some(credentials.oauth_client_kind())
+    );
     assert!(saved.account.enabled);
     assert_eq!(saved.account.label, account.account.label);
     assert_eq!(saved.account.quota, account.account.quota);

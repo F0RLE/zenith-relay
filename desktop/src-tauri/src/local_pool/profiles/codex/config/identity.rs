@@ -40,7 +40,7 @@ pub(in crate::local_pool::profiles::codex) fn previous_config_matches(
     document: &DocumentMut,
     backup: &ProfileBackup,
 ) -> bool {
-    root_model_provider(document) == backup.previous_model_provider
+    backup.routing.matches_provider(document)
         && root_model_catalog_json(document) == backup.previous_model_catalog_json
 }
 

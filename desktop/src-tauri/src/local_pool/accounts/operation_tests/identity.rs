@@ -1,5 +1,7 @@
 use super::*;
-use zenith_relay_core::providers::chatgpt::connector::import::merge_existing_account;
+use zenith_relay_core::providers::chatgpt::connector::import::{
+    imported_identity, merge_existing_account,
+};
 
 #[test]
 fn reauthentication_preserves_only_existing_explicit_image_membership() {
@@ -135,10 +137,7 @@ fn imported_jwt_claims_supply_account_identity_without_serializing_token() {
     );
     let token = format!("header.{payload}.signature");
     let identity = imported_identity(Some(&token), Some(&token));
-    assert_eq!(
-        identity.provider_account_id.as_deref(),
-        Some("account-private")
-    );
+    assert_eq!(identity.provider_account_id(), Some("account-private"));
     assert_eq!(identity.provider_user_id.as_deref(), Some("user-private"));
     assert_eq!(identity.plan_type.as_deref(), Some("pro"));
     assert_eq!(
@@ -183,10 +182,7 @@ fn imported_identity_prefers_the_access_token_workspace() {
         Some(&token("workspace-old")),
         Some(&token("workspace-live")),
     );
-    assert_eq!(
-        identity.provider_account_id.as_deref(),
-        Some("workspace-live")
-    );
+    assert_eq!(identity.provider_account_id(), Some("workspace-live"));
 }
 
 #[tokio::test]

@@ -31,9 +31,9 @@ pub(super) fn attach_account_locked(
     let original_config_bytes = read_optional_bytes(&config_path)?;
     let original_auth_bytes = snapshot_credentials::read_profile_auth(&profile_dir)?;
     let original_backup_bytes = read_optional_bytes(&backup_path)?;
-    let original_config = snapshot_text(&original_config_bytes, &config_path)?.unwrap_or_default();
+    let original_config = snapshot_text(&original_config_bytes, &config_path)?;
     let original_auth = snapshot_text(&original_auth_bytes, &auth_path)?;
-    let mut document = parse_config(original_config)?;
+    let mut document = parse_config(original_config.unwrap_or_default())?;
     validate_config_shape(&document)?;
     let existing_backup = parse_account_backup_snapshot(&original_backup_bytes, &backup_path)?;
 
@@ -55,38 +55,30 @@ pub(super) fn attach_account_locked(
     invalidate_models_cache(&profile_dir)?;
 
     let created_backup = existing_backup.is_none();
-    let mut backup = existing_backup.unwrap_or(AccountProfileBackup {
+    let previous_config = (!orphaned_managed_provider).then_some(&document);
+    let mut backup = existing_backup.unwrap_or_else(|| AccountProfileBackup {
         version: 1,
         projection_secret_ref: None,
         profile_dir: profile_dir.to_string_lossy().into_owned(),
-        previous_model_provider: (!orphaned_managed_provider)
-            .then(|| root_model_provider(&document))
-            .flatten(),
-        previous_model_catalog_json: (!orphaned_managed_provider)
-            .then(|| root_model_catalog_json(&document))
-            .flatten(),
-        previous_model: (!orphaned_managed_provider)
-            .then(|| root_model(&document))
-            .flatten(),
-        previous_review_model: (!orphaned_managed_provider)
-            .then(|| root_review_model(&document))
-            .flatten(),
-        previous_chatgpt_base_url: (!orphaned_managed_provider)
-            .then(|| root_chatgpt_base_url(&document))
-            .flatten(),
-        previous_openai_base_url: (!orphaned_managed_provider)
-            .then(|| root_openai_base_url(&document))
-            .flatten(),
-        previous_model_reasoning_effort: (!orphaned_managed_provider)
-            .then(|| root_model_reasoning_effort(&document))
-            .flatten(),
+        routing: RoutingBackup::capture(previous_config),
+        previous_model_catalog_json: previous_config.and_then(root_model_catalog_json),
+        previous_model_reasoning_effort: previous_config.and_then(root_model_reasoning_effort),
         previous_auth_secret_ref: None,
         managed_account_id: String::new(),
         managed_access_hash: String::new(),
     });
-    // Older backups may not have the newer root fields. Read the encrypted
-    // before-snapshot once and fill only missing fields from that source.
-    fill_missing_account_config(&mut backup, &document, secrets)?;
+    let old_projection_secret_ref = backup.projection_secret_ref.clone();
+    let existing_projection = old_projection_secret_ref
+        .as_deref()
+        .map(|secret_ref| projection::load(secret_ref, secrets).map(|saved| (secret_ref, saved)))
+        .transpose()?;
+    if let Some((_, saved)) = &existing_projection {
+        if let Some(previous_config) = saved.previous_config()? {
+            backup.fill_missing_config(&previous_config);
+        }
+    } else if !created_backup && !document_has_provider(&document) {
+        backup.fill_missing_config(&document);
+    }
     if created_backup && let Some(previous_auth) = zenith_relay_core::omit_blank(original_auth) {
         let secret_ref = account_backup_secret_ref(&profile_dir);
         secrets.save(&secret_ref, previous_auth)?;
@@ -94,36 +86,17 @@ pub(super) fn attach_account_locked(
     }
     backup.managed_account_id = account_id.to_string();
     backup.managed_access_hash = key_hash(tokens.access_token());
-    attach_account_config(&mut document);
+    clear_account_routing_overrides(&mut document);
     let managed_config = document.to_string();
     let credential = account_auth_content(tokens, provider_account_id)?;
     let managed_auth = projection::merge_auth(original_auth, Some(&credential))?
         .expect("an attached credential is present");
-    let old_projection_secret_ref = backup.projection_secret_ref.clone();
     let mut created_projection_secret = false;
-    let projection_result = (|| -> Result<String> {
-        match old_projection_secret_ref.as_deref() {
-            Some(secret_ref) => {
-                // Upgrade an older Relay projection in place semantically: keep
-                // its original user config, but teach the undo record that these
-                // catalog/provider leaves are cleared while ChatGPT OAuth is
-                // active. Fork the secret so a failed file update can roll back.
-                let projected_after = projection::config_after(secret_ref, secrets)?;
-                let mut projected_document = parse_config(&projected_after)?;
-                attach_account_config(&mut projected_document);
-                let cleaned_projection = projected_document.to_string();
-                if cleaned_projection == projected_after {
-                    Ok(secret_ref.to_owned())
-                } else {
-                    let next_ref = projection::fork_with_config_after(
-                        secret_ref,
-                        &cleaned_projection,
-                        secrets,
-                    )?;
-                    created_projection_secret = true;
-                    Ok(next_ref)
-                }
-            }
+    let backup_content = (|| -> Result<String> {
+        let secret_ref = match existing_projection {
+            Some((secret_ref, saved)) => saved
+                .fork_for_native_account(secrets)?
+                .unwrap_or_else(|| secret_ref.to_owned()),
             None => {
                 let previous_auth = if created_backup {
                     original_auth.map(ToOwned::to_owned)
@@ -137,45 +110,23 @@ pub(super) fn attach_account_locked(
                 } else {
                     None
                 };
-                let next_ref = projection::save(
-                    snapshot_text(&original_config_bytes, &config_path)?,
+                projection::save(
+                    original_config,
                     &managed_config,
                     previous_auth.as_deref(),
                     secrets,
-                )?;
-                created_projection_secret = true;
-                Ok(next_ref)
+                )?
             }
-        }
-    })();
-    let projection_secret_ref = match projection_result {
-        Ok(secret_ref) => secret_ref,
-        Err(error) => {
-            let cleanup = cleanup_account_attach_secrets(
-                created_backup,
-                created_projection_secret,
-                &backup,
-                secrets,
-            );
-            return Err(with_rollback(error, cleanup));
-        }
-    };
-    backup.projection_secret_ref = Some(projection_secret_ref);
-    let backup_content = match serialize_account_backup(&backup) {
-        Ok(content) => content,
-        Err(error) => {
-            let cleanup = cleanup_account_attach_secrets(
-                created_backup,
-                created_projection_secret,
-                &backup,
-                secrets,
-            );
-            return Err(with_rollback(error, cleanup));
-        }
-    };
-    if let Err(error) = replace_if_unchanged(&backup_path, &original_backup_bytes, &backup_content)
-    {
-        return Err(with_rollback(
+        };
+        created_projection_secret =
+            old_projection_secret_ref.as_deref() != Some(secret_ref.as_str());
+        backup.projection_secret_ref = Some(secret_ref);
+        let content = serialize_account_backup(&backup)?;
+        replace_if_unchanged(&backup_path, &original_backup_bytes, &content)?;
+        Ok(content)
+    })()
+    .map_err(|error| {
+        with_rollback(
             error,
             cleanup_account_attach_secrets(
                 created_backup,
@@ -183,8 +134,8 @@ pub(super) fn attach_account_locked(
                 &backup,
                 secrets,
             ),
-        ));
-    }
+        )
+    })?;
 
     if let Err(error) = replace_if_unchanged(&config_path, &original_config_bytes, &managed_config)
     {
@@ -277,10 +228,12 @@ pub(super) fn restore_account_locked(
         })?),
         _ => None,
     };
-    restore_account_config(&mut document, &backup);
     let restored = projection::restore_from_backup(
         backup.projection_secret_ref.as_deref(),
-        &document,
+        || {
+            restore_account_config(&mut document, &backup);
+            document.to_string()
+        },
         (&config_path, &original_config_bytes),
         (&auth_path, &original_auth_bytes),
         auth_matches_managed,
@@ -290,89 +243,43 @@ pub(super) fn restore_account_locked(
     if read_optional_bytes(&backup_path)? != backup_bytes {
         return Err(profile_changed_at(&backup_path));
     }
-    let restored_config_bytes = restored
-        .config
-        .as_ref()
-        .map(|text| text.as_bytes().to_vec());
     replace_with_snapshot(
         &config_path,
         &original_config_bytes,
         restored.config.as_deref(),
     )?;
 
-    let restored_auth_bytes = if auth_matches_managed {
-        restored
-            .auth
-            .as_ref()
-            .map(|content| content.as_bytes().to_vec())
-    } else {
-        original_auth_bytes.clone()
+    let rollback_config = || {
+        let restored_config_bytes = restored.config.map(String::into_bytes);
+        restore_snapshot_if_unchanged(&config_path, &restored_config_bytes, &original_config_bytes)
     };
-    let auth_result = if auth_matches_managed {
-        snapshot_credentials::update_auth(
+    if auth_matches_managed
+        && let Err(error) = snapshot_credentials::update_auth(
             &profile_dir,
             &original_auth_bytes,
             restored.auth.as_deref(),
         )
-    } else {
-        Ok(())
-    };
-    if let Err(error) = auth_result {
-        return Err(with_rollback(
-            error,
-            restore_snapshot_if_unchanged(
-                &config_path,
-                &restored_config_bytes,
-                &original_config_bytes,
-            ),
-        ));
+    {
+        return Err(with_rollback(error, rollback_config()));
     }
-    if let Err(error) = remove_if_unchanged(&backup_path, &backup_bytes) {
-        let auth_rollback = if auth_matches_managed {
-            snapshot_credentials::update_auth(
-                &profile_dir,
-                &restored_auth_bytes,
-                snapshot_text(&original_auth_bytes, &auth_path)?,
-            )
-        } else {
-            Ok(())
-        };
-        let config_rollback = restore_snapshot_if_unchanged(
-            &config_path,
-            &restored_config_bytes,
-            &original_config_bytes,
-        );
-        return Err(with_rollback(
-            error,
-            merge_rollbacks(auth_rollback, config_rollback),
-        ));
-    }
-    if let Err(error) = delete_backup_secrets(
+    if let Err(error) = discard_backup(
+        &backup_path,
+        &backup_bytes,
         backup.previous_auth_secret_ref.as_deref(),
         backup.projection_secret_ref.as_deref(),
         secrets,
     ) {
-        let backup_rollback = restore_snapshot_if_unchanged(&backup_path, &None, &backup_bytes);
         let auth_rollback = if auth_matches_managed {
-            snapshot_credentials::update_auth(
-                &profile_dir,
-                &restored_auth_bytes,
-                snapshot_text(&original_auth_bytes, &auth_path)?,
-            )
+            let restored_auth_bytes = restored.auth.map(String::into_bytes);
+            snapshot_text(&original_auth_bytes, &auth_path).and_then(|original| {
+                snapshot_credentials::update_auth(&profile_dir, &restored_auth_bytes, original)
+            })
         } else {
             Ok(())
         };
-        let config_rollback = restore_snapshot_if_unchanged(
-            &config_path,
-            &restored_config_bytes,
-            &original_config_bytes,
-        );
         return Err(with_rollback(
             error,
-            merge_rollbacks(
-                backup_rollback,
-                merge_rollbacks(auth_rollback, config_rollback),
-            ),
+            merge_rollbacks(auth_rollback, rollback_config()),
         ));
     }
     Ok(Some(binding_from_backup(&backup, auth_matches_managed)))

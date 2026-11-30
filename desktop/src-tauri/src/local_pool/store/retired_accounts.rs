@@ -161,6 +161,6 @@ impl LocalPoolStore {
             account.account.last_error_code = None;
         }
         // Recovery never enables or dispatches the account.
-        self.replace_accounts_and_keys(accounts, self.keys.clone())
+        self.replace_accounts(accounts)
     }
 }

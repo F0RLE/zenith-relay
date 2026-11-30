@@ -54,8 +54,7 @@ impl ProxyPool {
                                 .last_check
                                 .as_ref()
                                 .filter(|check| {
-                                    check.error_code.is_none()
-                                        && check.ip.is_some()
+                                    check.has_exit_observation()
                                         && check.timezone.as_deref() == timezone.as_deref()
                                         && timezone.is_some()
                                 })

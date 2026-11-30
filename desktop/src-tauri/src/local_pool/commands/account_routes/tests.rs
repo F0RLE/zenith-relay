@@ -1,10 +1,12 @@
 use super::*;
 use crate::local_pool::{accounts::records::new_account_record, store::LocalPoolStore};
 use base64::Engine;
+use std::cell::RefCell;
 use zenith_relay_core::{
     PoolMemberKind, PoolRoutingMember,
     accounts::AccountAuthMode,
     automations::{AccountSelector, WakeExecutionPolicy, WakeModelPolicy, WakeTrigger},
+    providers::chatgpt::SiwcRegistration,
     quota::QuotaWindowKind,
 };
 
@@ -82,7 +84,7 @@ async fn linked_route_switch_recovers_without_the_previous_credentials() {
     }
     assert!(credentials.load(&current_id).unwrap().is_none());
     // A stale renderer may still request attachment of an already linked route.
-    select_account_route(&state, current_id.clone(), next_id.clone(), true)
+    select_account_route(&state, current_id.clone(), next_id.clone(), true, false)
         .await
         .unwrap();
     let selected = state
@@ -102,34 +104,96 @@ async fn linked_route_switch_recovers_without_the_previous_credentials() {
     cleanup(state).await;
 }
 
+#[tokio::test]
+async fn quota_attachment_keeps_siwc_selected_and_refuses_an_independent_pool_member() {
+    use crate::local_pool::refresh::tests::{cleanup, state};
+    let state = state();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let current_id = format!("account_siwc_{suffix}");
+    let reader_id = format!("account_quota_{suffix}");
+    let (mut current, current_grant) = connection(
+        &current_id,
+        OAuthClientKind::Siwc,
+        "workspace",
+        "user",
+        "owner@example.test",
+    );
+    let (mut reader, reader_grant) = connection(
+        &reader_id,
+        OAuthClientKind::ExcelBps,
+        "workspace",
+        "user",
+        "owner@example.test",
+    );
+    current.account.in_pool = true;
+    current.weight = 7;
+    reader.account.in_pool = true;
+    let credentials = CredentialStore::from_backend(NativeSecretBackend);
+    credentials.save(&current_grant).unwrap();
+    credentials.save(&reader_grant).unwrap();
+    let save = |reader: &LocalAccountRecord| {
+        let mut store = state.store().unwrap();
+        let gateway = store.gateway().clone();
+        let automations = store.automations().clone();
+        store
+            .replace_account_routes(vec![current.clone(), reader.clone()], gateway, automations)
+            .unwrap();
+    };
+    save(&reader);
+    let rejected = select_account_route(&state, current_id.clone(), reader_id.clone(), true, true)
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code, ErrorCode::Conflict);
+    assert!(state.store().unwrap().gateway().account_routes.is_empty());
+
+    reader.account.in_pool = false;
+    save(&reader);
+    select_account_route(&state, current_id.clone(), reader_id.clone(), true, true)
+        .await
+        .unwrap();
+    {
+        let store = state.store().unwrap();
+        let group = store.gateway().account_route_group(&reader_id).unwrap();
+        assert_eq!(group.selected_account_id, current_id);
+        assert_eq!(group.notes_account_id.as_deref(), Some(current_id.as_str()));
+        let siwc = store
+            .accounts()
+            .iter()
+            .find(|record| record.account.id == current_id)
+            .unwrap();
+        assert!(siwc.account.in_pool);
+        assert_eq!(siwc.weight, 7);
+        assert!(
+            store
+                .accounts()
+                .iter()
+                .any(|record| record.account.id == reader_id && !record.account.in_pool)
+        );
+    }
+    credentials.delete(&current_id).unwrap();
+    credentials.delete(&reader_id).unwrap();
+    cleanup(state).await;
+}
+
 #[test]
 fn saved_route_candidates_filter_by_method_and_reject_ambiguous_matches() {
-    let candidates = vec![
-        ("synthetic-codex".into(), OAuthClientKind::Codex),
-        ("synthetic-siwc".into(), OAuthClientKind::Siwc),
-    ];
-    assert_eq!(
-        filter_route_candidates(candidates.clone(), None)
-            .unwrap()
-            .len(),
-        2
+    let (accounts, grants) = RouteGrantReads::fixture(
+        [
+            ("source", OAuthClientKind::Codex),
+            ("excel", OAuthClientKind::ExcelBps),
+            ("siwc-one", OAuthClientKind::Siwc),
+            ("siwc-two", OAuthClientKind::Siwc),
+        ]
+        .map(|(id, kind)| connection(id, kind, "workspace", "user", "owner@example.test")),
     );
+    let gateway = GatewaySettings::default();
+    let scan =
+        |kind| saved_route_candidates(&accounts, &gateway, "source", kind, |id| grants.require(id));
+    assert_eq!(scan(None).unwrap(), ["excel", "siwc-one", "siwc-two"]);
+    assert_eq!(scan(Some(OAuthClientKind::ExcelBps)).unwrap(), ["excel"]);
+    assert!(scan(Some(OAuthClientKind::Codex)).unwrap().is_empty());
     assert_eq!(
-        filter_route_candidates(candidates.clone(), Some(OAuthClientKind::Siwc)).unwrap(),
-        ["synthetic-siwc"]
-    );
-    assert!(
-        filter_route_candidates(candidates.clone(), Some(OAuthClientKind::ExcelBps))
-            .unwrap()
-            .is_empty()
-    );
-    let duplicated = candidates
-        .into_iter()
-        .chain([("another-siwc".into(), OAuthClientKind::Siwc)]);
-    assert_eq!(
-        filter_route_candidates(duplicated, Some(OAuthClientKind::Siwc))
-            .unwrap_err()
-            .code,
+        scan(Some(OAuthClientKind::Siwc)).unwrap_err().code,
         ErrorCode::Conflict
     );
 }
@@ -166,6 +230,18 @@ fn connection(
 ) -> (LocalAccountRecord, StoredCodexCredentials) {
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(serde_json::json!({"email": email}).to_string());
+    let registration = (kind == OAuthClientKind::Siwc).then(|| SiwcRegistration {
+        client_id: "oaiapp_synthetic_route".into(),
+        host_id: "urn:uuid:synthetic-route".into(),
+        issuer: "https://auth.openai.com".into(),
+        subject: user.into(),
+        scopes: vec!["resource.invoke".into(), "chatgpt.tokens.use.direct".into()],
+        earliest_refresh_at_ms: None,
+        requires_reauthentication: false,
+    });
+    let provider_account_id = registration
+        .as_ref()
+        .map_or_else(|| workspace.into(), SiwcRegistration::identity_key);
     let credentials = StoredCodexCredentials::new(
         id,
         "synthetic-access".into(),
@@ -175,14 +251,16 @@ fn connection(
         1,
         1,
         Some(email.into()),
-        Some(workspace.into()),
+        Some(provider_account_id),
         Some(user.into()),
         None,
         Some("plus".into()),
         false,
     )
     .unwrap()
-    .with_oauth_client_kind(kind);
+    .with_oauth_client_kind(kind)
+    .with_siwc_registration(registration)
+    .unwrap();
     let mut account = new_account_record(
         &credentials,
         AccountAuthMode::OAuth,
@@ -216,6 +294,86 @@ fn records() -> Vec<LocalAccountRecord> {
     ]
 }
 
+#[derive(Default)]
+struct RouteGrantReads {
+    grants: BTreeMap<String, StoredCodexCredentials>,
+    reads: RefCell<BTreeMap<String, usize>>,
+}
+
+impl RouteGrantReads {
+    fn fixture(
+        connections: impl IntoIterator<Item = (LocalAccountRecord, StoredCodexCredentials)>,
+    ) -> (Vec<LocalAccountRecord>, Self) {
+        let (accounts, grants) = connections
+            .into_iter()
+            .map(|(record, grant)| {
+                let id = record.account.id.clone();
+                (record, (id, grant))
+            })
+            .unzip();
+        (
+            accounts,
+            Self {
+                grants,
+                ..Self::default()
+            },
+        )
+    }
+
+    fn require(&self, id: &str) -> Result<StoredCodexCredentials> {
+        *self.reads.borrow_mut().entry(id.to_owned()).or_default() += 1;
+        self.grants
+            .get(id)
+            .cloned()
+            .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "Missing synthetic grant"))
+    }
+
+    fn assert_read_once(&self, ids: &[&str]) {
+        let expected = ids.iter().map(|id| ((*id).to_owned(), 1)).collect();
+        assert_eq!(self.reads.take(), expected);
+    }
+}
+
+#[test]
+fn attaching_routes_reuses_grants_for_identity_and_pool_validation() {
+    let (accounts, grants) = RouteGrantReads::fixture(
+        [
+            ("source", OAuthClientKind::ExcelBps),
+            ("native", OAuthClientKind::Codex),
+            ("destination", OAuthClientKind::Siwc),
+        ]
+        .map(|(id, kind)| connection(id, kind, "workspace", "user", "owner@example.test")),
+    );
+    let gateway = GatewaySettings {
+        account_routes: vec![AccountRouteGroup {
+            account_ids: vec!["source".into(), "native".into()],
+            selected_account_id: "source".into(),
+            notes_account_id: Some("native".into()),
+        }],
+        ..Default::default()
+    };
+    let prepared = prepare_account_route(
+        &accounts,
+        gateway,
+        "source",
+        "destination",
+        true,
+        false,
+        |id| grants.require(id),
+    )
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(
+        prepared.group.account_ids,
+        ["source", "native", "destination"]
+    );
+    assert_eq!(prepared.group.selected_account_id, "destination");
+    assert_eq!(prepared.group.notes_account_id.as_deref(), Some("native"));
+    assert_eq!(prepared.selected_kind, OAuthClientKind::Siwc);
+    grants.assert_read_once(&["source", "native", "destination"]);
+}
+
 #[test]
 fn route_rollback_preserves_new_quota_generation_and_unrelated_accounts() {
     let mut previous = records();
@@ -234,6 +392,55 @@ fn route_rollback_preserves_new_quota_generation_and_unrelated_accounts() {
     assert_eq!(current[0].account.token_generation, 77);
     assert_eq!(current[1].weight, 42);
     assert!(restore_route_records(&mut [], &previous[..1]).is_err());
+}
+
+#[test]
+fn rollback_does_not_partially_restore_a_group_with_a_replaced_connection() {
+    let mut previous = records();
+    previous[0].account.in_pool = true;
+    previous[0].image_pool_enabled = true;
+    let mut current = previous.clone();
+    current[0].account.in_pool = false;
+    current[0].image_pool_enabled = false;
+    current[1].account.identity.identity_hash = "replacement".into();
+    let before = current.clone();
+
+    let error = restore_route_records(&mut current, &previous).unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::RecoveryRequired);
+    assert_eq!(current, before);
+}
+
+#[test]
+fn route_selection_leaves_all_settings_unchanged_if_a_group_member_is_missing() {
+    let mut accounts = records();
+    accounts[0].account.in_pool = true;
+    accounts[0].image_pool_enabled = true;
+    let mut gateway = GatewaySettings::default();
+    let original_accounts = accounts.clone();
+    let original_gateway = gateway.clone();
+    let group = AccountRouteGroup {
+        account_ids: vec![
+            "account_codex".into(),
+            "account_excel".into(),
+            "absent".into(),
+        ],
+        selected_account_id: "account_excel".into(),
+        notes_account_id: None,
+    };
+
+    let error = select_group_records(
+        &mut accounts,
+        &mut gateway,
+        "account_codex",
+        OAuthClientKind::ExcelBps,
+        group,
+    )
+    .unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(accounts, original_accounts);
+    assert_eq!(gateway, original_gateway);
 }
 
 #[test]
@@ -312,6 +519,50 @@ fn siwc_association_uses_original_identity_not_editable_login_notes() {
     .unwrap()
     .with_oauth_client_kind(OAuthClientKind::Siwc);
     assert!(!same_route_owner(&record, &native, &other_record, &other));
+}
+
+#[test]
+fn route_association_after_email_change_reuses_the_original_record() {
+    let (original, old_grant) = connection(
+        "account_original",
+        OAuthClientKind::Siwc,
+        "registration",
+        "subject",
+        "old@example.test",
+    );
+    let (renewed, new_grant) = connection(
+        "account_original",
+        OAuthClientKind::Siwc,
+        "registration",
+        "subject",
+        "new@example.test",
+    );
+    let (reader, reader_grant) = connection(
+        "account_quota",
+        OAuthClientKind::ExcelBps,
+        "workspace",
+        "user",
+        "new@example.test",
+    );
+    let gateway = GatewaySettings::default();
+    let plan = |record: &LocalAccountRecord, credentials: &StoredCodexCredentials| {
+        let accounts = [record.clone(), reader.clone()];
+        let identities = RouteIdentityReads::new(&accounts, |saved| {
+            let grant = if saved.account.id == reader.account.id {
+                &reader_grant
+            } else {
+                credentials
+            };
+            Ok(route_identity(saved, grant))
+        });
+        identities.associate(&gateway, "account_original", "account_quota")
+    };
+    assert_eq!(
+        plan(&original, &old_grant).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    let group = plan(&renewed, &new_grant).unwrap();
+    assert_eq!(group.account_ids, ["account_original", "account_quota"]);
 }
 
 #[test]
@@ -683,15 +934,16 @@ fn matching_siwc_registration_duplicates_join_the_existing_excel_group_without_l
             max_concurrency: 3,
         },
     ];
-    let group = route_association_plan(
-        &gateway,
-        "siwc_expired",
-        "account_excel",
-        connections
+    let identities = RouteIdentityReads::new(&accounts, |record| {
+        let (_, grant) = connections
             .iter()
-            .map(|(record, credentials)| (record, credentials)),
-    )
-    .unwrap();
+            .find(|(saved, _)| saved.account.id == record.account.id)
+            .unwrap();
+        Ok(route_identity(record, grant))
+    });
+    let group = identities
+        .associate(&gateway, "siwc_expired", "account_excel")
+        .unwrap();
     select_group_records(
         &mut accounts,
         &mut gateway,
@@ -748,30 +1000,62 @@ fn matching_siwc_registration_duplicates_join_the_existing_excel_group_without_l
 }
 
 #[test]
-fn duplicate_client_candidates_prefer_a_usable_grant_only_within_the_same_group() {
-    let candidates = preferred_route_candidates([
-        SavedRouteCandidate {
-            id: "expired".into(),
-            kind: OAuthClientKind::Siwc,
-            group_id: "group".into(),
-            usable: false,
-        },
-        SavedRouteCandidate {
-            id: "active".into(),
-            kind: OAuthClientKind::Siwc,
-            group_id: "group".into(),
-            usable: true,
-        },
-        SavedRouteCandidate {
-            id: "another".into(),
-            kind: OAuthClientKind::Siwc,
-            group_id: "another-group".into(),
-            usable: true,
-        },
-    ]);
-    assert_eq!(candidates[0].0, "active");
-    assert_eq!(candidates[1].0, "another");
-    assert!(filter_route_candidates(candidates, Some(OAuthClientKind::Siwc)).is_err());
+fn candidate_scan_reads_each_grant_once_and_checks_the_whole_group() {
+    let (mut accounts, mut grants) = RouteGrantReads::fixture(
+        [
+            ("source", OAuthClientKind::Codex, "user"),
+            ("expired", OAuthClientKind::Siwc, "original-subject"),
+            ("active", OAuthClientKind::Siwc, "new-subject"),
+            ("peer", OAuthClientKind::ExcelBps, "user"),
+        ]
+        .map(|(id, kind, user)| connection(id, kind, "workspace", user, "owner@example.test")),
+    );
+    accounts[1].account.auth_state = zenith_relay_core::accounts::AccountAuthState::RequiresReauth(
+        zenith_relay_core::accounts::ReauthReason::InvalidGrant,
+    );
+    let gateway = GatewaySettings {
+        account_routes: vec![AccountRouteGroup {
+            account_ids: vec!["expired".into(), "active".into(), "peer".into()],
+            selected_account_id: "expired".into(),
+            notes_account_id: None,
+        }],
+        ..Default::default()
+    };
+    let scan = |accounts: &[LocalAccountRecord], grants: &RouteGrantReads| {
+        saved_route_candidates(
+            accounts,
+            &gateway,
+            "source",
+            Some(OAuthClientKind::Siwc),
+            |id| grants.require(id),
+        )
+    };
+    let expected_reads = ["source", "expired", "active", "peer"];
+    assert_eq!(scan(&accounts, &grants).unwrap(), ["active"]);
+    grants.assert_read_once(&expected_reads);
+
+    assert!(grants.grants.remove("peer").is_some());
+    assert!(scan(&accounts, &grants).unwrap().is_empty());
+    grants.assert_read_once(&expected_reads);
+
+    let (peer, grant) = connection(
+        "peer",
+        OAuthClientKind::ExcelBps,
+        "other-workspace",
+        "user",
+        "owner@example.test",
+    );
+    accounts[3] = peer;
+    grants.grants.insert("peer".into(), grant);
+    assert!(scan(&accounts, &grants).unwrap().is_empty());
+    grants.assert_read_once(&expected_reads);
+
+    assert!(grants.grants.remove("source").is_some());
+    assert_eq!(
+        scan(&accounts, &grants).unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    grants.assert_read_once(&["source"]);
 }
 
 #[test]

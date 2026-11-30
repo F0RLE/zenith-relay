@@ -1,4 +1,3 @@
-use super::usage::{usage_groups, usage_model_equivalents};
 use super::*;
 use zenith_relay_core::{
     ErrorOrigin, SelectionReason, TerminalOutputKind, ToolChoiceMode, WireApi,
@@ -26,6 +25,22 @@ mod support;
 mod unknown_tiers;
 mod workloads;
 mod write_path;
+
+// Reference join for scans that read both field sets from each table.
+fn reference_merged_totals(mut requests: UsageTotals, sends: UsageTotals) -> UsageTotals {
+    requests.input_tokens = sends.input_tokens;
+    requests.cached_input_tokens = sends.cached_input_tokens;
+    requests.cached_input_samples = sends.cached_input_samples;
+    requests.cache_rate_input_tokens = sends.cache_rate_input_tokens;
+    requests.cache_rate_cached_input_tokens = sends.cache_rate_cached_input_tokens;
+    requests.cache_write_input_tokens = sends.cache_write_input_tokens;
+    requests.cache_write_input_samples = sends.cache_write_input_samples;
+    requests.reasoning_tokens = sends.reasoning_tokens;
+    requests.output_tokens = sends.output_tokens;
+    requests.total_tokens = sends.total_tokens;
+    requests.api_equivalent = sends.api_equivalent;
+    requests
+}
 
 pub(super) fn aggregate_test_event(
     request_id: &str,
@@ -74,6 +89,29 @@ pub(super) fn aggregate_test_event(
         upstream_error: None,
         quota_snapshot: None,
         image_usage: None,
+    }
+}
+
+pub(in crate::local_pool) fn record_test_weekly_send(
+    database: &TelemetryDb,
+    id: &str,
+    account: &str,
+    at: u64,
+    cached: Option<u64>,
+) {
+    let mut event = aggregate_test_event(id, 1, 100, 0, None, 20);
+    event.account_id = Some(account.into());
+    event.cached_input_tokens = cached;
+    event.applied_service_tier = Some("default".into());
+    database.record(&event).unwrap();
+    let connection = database.lock_connection().unwrap();
+    for table in ["request_logs", "request_attempts"] {
+        connection
+            .execute(
+                &format!("UPDATE {table} SET created_at = datetime(?1 / 1000, 'unixepoch') WHERE request_id = ?2"),
+                params![sql_u64(at), id],
+            )
+            .unwrap();
     }
 }
 

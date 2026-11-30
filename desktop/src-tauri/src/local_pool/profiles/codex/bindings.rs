@@ -1,4 +1,6 @@
 use super::*;
+use backup::account_backups;
+use catalog_state::{LocalBackupSnapshot, local_backup_snapshot};
 
 pub fn credential_kind(
     codex_home: &Path,
@@ -25,26 +27,10 @@ pub(crate) fn active_managed_account_id(
 pub fn profile_bindings(codex_home: &Path, backup_root: &Path) -> Result<Vec<ProfileBinding>> {
     let _profile_guard = lock_codex_profile();
     ensure_single_profile_backup(codex_home, backup_root)?;
-    let mut bindings = account_bindings(backup_root)?;
-    for binding in &mut bindings {
-        let profile_dir = Path::new(&binding.profile_dir);
-        let backup_path = account_backup_path(backup_root, profile_dir);
-        let backup = read_account_backup(&backup_path)?;
-        let config_path = profile_dir.join(CONFIG_FILE);
-        let config_bytes = read_optional_bytes(&config_path)?;
-        let document =
-            parse_config(snapshot_text(&config_bytes, &config_path)?.unwrap_or_default())?;
-        let auth_path = profile_dir.join(AUTH_FILE);
-        let auth_bytes = snapshot_credentials::read_profile_auth(profile_dir)?;
-        binding.active = snapshot::account_connection_matches(&document)
-            && account_auth_matches_snapshot(&auth_bytes, &auth_path, &backup.managed_access_hash)?;
-    }
+    let mut bindings = collect_account_bindings(backup_root, true)?;
     if let Some(backup) = local_backup(codex_home, backup_root)? {
         let profile_dir = canonical_profile_dir(codex_home)?;
-        let config_path = profile_dir.join(CONFIG_FILE);
-        let config_bytes = read_optional_bytes(&config_path)?;
-        let document =
-            parse_config(snapshot_text(&config_bytes, &config_path)?.unwrap_or_default())?;
+        let document = read_profile_config(&profile_dir)?;
         let auth_path = profile_dir.join(AUTH_FILE);
         let auth_bytes = snapshot_credentials::read_profile_auth(&profile_dir)?;
         let active = managed_config_matches(&document, &backup)
@@ -62,10 +48,7 @@ pub fn profile_bindings(codex_home: &Path, backup_root: &Path) -> Result<Vec<Pro
         });
     } else if codex_home.exists() {
         let profile_dir = canonical_profile_dir(codex_home)?;
-        let config_path = profile_dir.join(CONFIG_FILE);
-        let config_bytes = read_optional_bytes(&config_path)?;
-        let document =
-            parse_config(snapshot_text(&config_bytes, &config_path)?.unwrap_or_default())?;
+        let document = read_profile_config(&profile_dir)?;
         if document_has_provider(&document) {
             bindings.push(ProfileBinding {
                 profile_dir: profile_dir.to_string_lossy().into_owned(),
@@ -81,25 +64,41 @@ pub fn profile_bindings(codex_home: &Path, backup_root: &Path) -> Result<Vec<Pro
 }
 
 pub fn account_bindings(backup_root: &Path) -> Result<Vec<ProfileBinding>> {
-    if !backup_root.exists() {
-        return Ok(Vec::new());
-    }
-    let mut bindings = Vec::new();
-    for directory_entry in fs::read_dir(backup_root).map_err(io_error)? {
-        let directory_entry = directory_entry.map_err(io_error)?;
-        let backup_file_name = directory_entry.file_name();
-        let backup_file_name = backup_file_name.to_string_lossy();
-        if !backup_file_name.starts_with(ACCOUNT_BACKUP_PREFIX)
-            || !backup_file_name.ends_with(".json")
-        {
-            continue;
-        }
-        let backup_path = directory_entry.path();
-        let backup = read_account_backup(&backup_path)?;
-        bindings.push(binding_from_backup(&backup, false));
-    }
+    let mut bindings = collect_account_bindings(backup_root, false)?;
     bindings.sort_by(|left, right| left.profile_dir.cmp(&right.profile_dir));
     Ok(bindings)
+}
+
+fn collect_account_bindings(
+    backup_root: &Path,
+    check_activity: bool,
+) -> Result<Vec<ProfileBinding>> {
+    let mut bindings = Vec::new();
+    for backup in account_backups(backup_root)? {
+        let backup = backup?;
+        let active = if check_activity {
+            let profile_dir = Path::new(&backup.profile_dir);
+            let config = read_profile_config(profile_dir)?;
+            let auth_path = profile_dir.join(AUTH_FILE);
+            let auth_bytes = snapshot_credentials::read_profile_auth(profile_dir)?;
+            snapshot::account_connection_matches(&config)
+                && account_auth_matches_snapshot(
+                    &auth_bytes,
+                    &auth_path,
+                    &backup.managed_access_hash,
+                )?
+        } else {
+            false
+        };
+        bindings.push(binding_from_backup(&backup, active));
+    }
+    Ok(bindings)
+}
+
+fn read_profile_config(profile_dir: &Path) -> Result<DocumentMut> {
+    let config_path = profile_dir.join(CONFIG_FILE);
+    let config_bytes = read_optional_bytes(&config_path)?;
+    parse_config(snapshot_text(&config_bytes, &config_path)?.unwrap_or_default())
 }
 
 mod tokens;
@@ -140,10 +139,12 @@ pub fn sync_local_gateway_binding(
     provider_account_id: &str,
 ) -> Result<bool> {
     let _profile_guard = lock_codex_profile();
-    let _ = local_backup(codex_home, backup_root)?;
-    let backup_path = backup_path(backup_root);
-    let backup_bytes = read_optional_bytes(&backup_path)?;
-    let Some(mut backup) = parse_backup_snapshot(&backup_bytes, &backup_path)? else {
+    let Some(LocalBackupSnapshot {
+        path: backup_path,
+        bytes: backup_bytes,
+        mut backup,
+    }) = local_backup_snapshot(codex_home, backup_root)?
+    else {
         return Ok(false);
     };
     if backup.bound_oauth_account_id.as_deref() != Some(account_id) {
@@ -155,11 +156,9 @@ pub fn sync_local_gateway_binding(
     let next_hash = key_hash(tokens.access_token());
 
     let profile_dir = canonical_profile_dir(codex_home)?;
-    let config_path = profile_dir.join(CONFIG_FILE);
     let auth_path = profile_dir.join(AUTH_FILE);
-    let config_bytes = read_optional_bytes(&config_path)?;
     let auth_bytes = snapshot_credentials::read_profile_auth(&profile_dir)?;
-    let document = parse_config(snapshot_text(&config_bytes, &config_path)?.unwrap_or_default())?;
+    let document = read_profile_config(&profile_dir)?;
     let auth_matches_previous = managed_auth_matches_snapshot(&auth_bytes, &auth_path, &backup)?;
     let auth_matches_next =
         account_auth_matches_tokens(&auth_bytes, &auth_path, tokens, provider_account_id)?;
@@ -194,10 +193,12 @@ pub(crate) fn refresh_managed_model_catalog(
     expected_binding: Option<&ProfileBinding>,
 ) -> Result<bool> {
     let _profile_guard = lock_codex_profile();
-    let _ = local_backup(codex_home, backup_root)?;
-    let backup_path = backup_path(backup_root);
-    let mut backup_bytes = read_optional_bytes(&backup_path)?;
-    let Some(mut backup) = parse_backup_snapshot(&backup_bytes, &backup_path)? else {
+    let Some(LocalBackupSnapshot {
+        path: backup_path,
+        bytes: mut backup_bytes,
+        mut backup,
+    }) = local_backup_snapshot(codex_home, backup_root)?
+    else {
         return Ok(false);
     };
     if expected_binding.is_some_and(|binding| {
@@ -222,11 +223,9 @@ pub(crate) fn refresh_managed_model_catalog(
     }
 
     let profile_dir = canonical_profile_dir(codex_home)?;
-    let config_path = profile_dir.join(CONFIG_FILE);
     let auth_path = profile_dir.join(AUTH_FILE);
-    let config_bytes = read_optional_bytes(&config_path)?;
     let auth_bytes = snapshot_credentials::read_profile_auth(&profile_dir)?;
-    let document = parse_config(snapshot_text(&config_bytes, &config_path)?.unwrap_or_default())?;
+    let document = read_profile_config(&profile_dir)?;
     if !managed_config_matches(&document, &backup)
         || !managed_auth_matches_snapshot(&auth_bytes, &auth_path, &backup)?
     {
@@ -243,24 +242,26 @@ pub(crate) fn refresh_managed_model_catalog(
         return Ok(false);
     }
 
-    let original_backup_bytes = backup_bytes.clone();
     backup.managed_model_catalog_pending_hash = Some(key_hash(&catalog));
     backup.managed_model_catalog_pending_remove = false;
     let pending_backup = serialize_backup(&backup)?;
     replace_if_unchanged(&backup_path, &backup_bytes, &pending_backup)?;
-    backup_bytes = Some(pending_backup.as_bytes().to_vec());
     if let Err(error) =
         apply_model_catalog_change(&catalog_path, &catalog_bytes, Some(&catalog), true)
     {
         return Err(with_rollback(
             error,
-            rollback_file(&backup_path, &pending_backup, &original_backup_bytes),
+            rollback_file(&backup_path, &pending_backup, &backup_bytes),
         ));
     }
     backup.managed_model_catalog_hash = backup.managed_model_catalog_pending_hash.take();
     backup.managed_model_catalog_pending_remove = false;
     let committed_backup = serialize_backup(&backup)?;
-    replace_if_unchanged(&backup_path, &backup_bytes, &committed_backup)?;
+    replace_if_unchanged(
+        &backup_path,
+        &Some(pending_backup.into_bytes()),
+        &committed_backup,
+    )?;
     let _ = invalidate_models_cache(codex_home);
     Ok(true)
 }

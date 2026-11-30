@@ -107,9 +107,7 @@ impl DesktopState {
             let Ok((account, fence)) = store.account_refresh_scope(&account_id) else {
                 return false;
             };
-            if account.recovery.is_some()
-                || !account.account.is_automatic_quota_monitoring_eligible()
-            {
+            if !account.can_monitor_quota() {
                 return false;
             }
             owner.refresh.schedule_after(

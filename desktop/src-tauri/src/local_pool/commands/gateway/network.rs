@@ -2,6 +2,7 @@ use crate::local_pool::{
     error::{CommandError, ErrorCode, LocalPoolError, Result},
     models::BindScope,
     state::DesktopState,
+    store::gateway_keys::ManagedGatewayKey,
 };
 use serde::Serialize;
 use std::net::IpAddr;
@@ -96,7 +97,7 @@ pub(super) async fn update(
     }
     if enabled != expected_enabled {
         if enabled {
-            super::super::pool::ensure_lan_gateway_key(state)?;
+            ManagedGatewayKey::Lan.ensure(state)?;
         }
         let mut settings = old.clone();
         settings.bind_scope = if enabled {

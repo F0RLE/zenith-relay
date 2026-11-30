@@ -17,42 +17,6 @@ pub(in crate::local_pool::accounts) fn ensure_accounts_exist(
     Ok(())
 }
 
-pub(super) async fn delete_local_account_inner(
-    account_id: &str,
-    state: &DesktopState,
-) -> CommandResult<()> {
-    let runtime = state.gateway.runtime().await;
-    let _dispatch_fences =
-        fence_runtime_candidates(runtime.as_deref(), &[account_id.to_string()], &[]);
-    let _credential_guards = acquire_delete_credential_guards(state, &[account_id]).await?;
-    let credentials = CredentialStore::from_backend(NativeSecretBackend);
-    let (old_accounts, old_keys, old_automations) = current_account_state(state)?;
-    let deleted = prepare_delete_local_account(account_id, state, &credentials).await?;
-    let accounts = old_accounts
-        .iter()
-        .filter(|account| account.account.id != account_id)
-        .cloned()
-        .collect::<Vec<_>>();
-    let automations = prune_account_task_selectors(old_automations, account_id);
-    let delete_result = state.store().and_then(|mut store| {
-        store.delete_account_state(account_id, accounts, old_keys, automations)
-    });
-    if let Err(error) = delete_result {
-        ensure_delete_rollback_or_fail_closed(
-            state,
-            rollback_prepared_delete(state, &credentials, &deleted, &error),
-        )
-        .await?;
-        return Err(error.into());
-    }
-    if let Some(runtime) = state.gateway.runtime().await {
-        runtime.remove_candidate(account_id);
-    }
-    state.token_authority().remove(account_id);
-    let _ = state.remove_quota_account_lock(account_id);
-    Ok(())
-}
-
 /// A token refresh owns this process lock until its secret write finishes.
 /// Acquire it before any delete side effects and keep it through rollback or
 /// authority retirement, so an old refresh cannot recreate a deleted secret.
@@ -249,19 +213,10 @@ async fn rollback_failed_delete_step(
 ) -> LocalResult<PreparedAccountDelete> {
     ensure_delete_rollback_or_fail_closed(
         state,
-        rollback_prepared_delete(state, credentials, prepared, &error),
+        rollback_deleted_account_side_effects(state, credentials, prepared, &error),
     )
     .await?;
     Err(error)
-}
-
-pub(super) fn rollback_prepared_delete(
-    state: &DesktopState,
-    credentials: &CredentialStore<NativeSecretBackend>,
-    deleted: &PreparedAccountDelete,
-    cause: &LocalPoolError,
-) -> LocalResult<()> {
-    rollback_deleted_account_side_effects(state, credentials, deleted, cause)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -302,19 +257,4 @@ pub(super) fn release_account_proxy(account_id: &str) -> LocalResult<Option<Prox
     }
     updated_proxy_pool.save()?;
     Ok(Some(previous_proxy_pool))
-}
-
-pub(super) fn current_account_state(
-    state: &DesktopState,
-) -> LocalResult<(
-    Vec<LocalAccountRecord>,
-    Vec<LocalGatewayKeyRecord>,
-    AutomationRecords,
-)> {
-    let store = state.store()?;
-    Ok((
-        store.accounts().to_vec(),
-        store.keys().to_vec(),
-        store.automations().clone(),
-    ))
 }

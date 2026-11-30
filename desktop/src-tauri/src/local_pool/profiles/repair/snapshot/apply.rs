@@ -1,4 +1,5 @@
 use super::*;
+use zenith_relay_core::atomic_file::{StagedWrite, StagingMode};
 
 pub(in crate::local_pool::profiles::repair) fn create_backup(
     directory: &Path,
@@ -266,20 +267,15 @@ pub(in crate::local_pool::profiles::repair) fn restore_manifest(
     let directory = fs::canonicalize(directory).map_err(io_error)?;
     let mut restored = 0;
     for backup_entry in &manifest.entries {
-        let relative = Path::new(&backup_entry.backup_path);
-        if relative.is_absolute()
-            || relative
-                .components()
-                .any(|component| !matches!(component, std::path::Component::Normal(_)))
-        {
-            return Err("repair backup path is invalid".to_string());
-        }
-        let backup = canonical_child(&directory, &directory.join(relative))?;
-        let bytes = fs::read(backup).map_err(io_error)?;
-        replace_file(
+        let backup = resolve_backup_file(&directory, &backup_entry.backup_path)?;
+        let mut input = File::open(backup).map_err(io_error)?;
+        replace_file_with(
             Path::new(&backup_entry.original_path),
-            &bytes,
             backup_entry.sqlite,
+            move |output| {
+                std::io::copy(&mut input, output).map_err(io_error)?;
+                Ok(())
+            },
         )?;
         restored += 1;
     }
@@ -301,24 +297,25 @@ pub(in crate::local_pool::profiles::repair) fn validate_manifest_paths(
         if !roots.iter().any(|root| original.starts_with(root)) {
             return Err("repair manifest path escaped its profile".to_string());
         }
-        let relative = Path::new(&backup_entry.backup_path);
-        if relative.is_absolute()
-            || relative
-                .components()
-                .any(|component| !matches!(component, std::path::Component::Normal(_)))
-        {
-            return Err("repair backup path is invalid".to_string());
-        }
-        let backup = canonical_child(&directory, &directory.join(relative))?;
-        if !backup.is_file() {
-            return Err("repair backup file is missing".to_string());
-        }
+        resolve_backup_file(&directory, &backup_entry.backup_path)?;
     }
     Ok(())
 }
 
-fn replace_file(path: &Path, bytes: &[u8], sqlite: bool) -> Result<(), String> {
-    replace_file_with(path, sqlite, |file| file.write_all(bytes).map_err(io_error))
+fn resolve_backup_file(directory: &Path, relative: &str) -> Result<PathBuf, String> {
+    let relative = Path::new(relative);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err("repair backup path is invalid".to_string());
+    }
+    let backup = canonical_child(directory, &directory.join(relative))?;
+    if !backup.is_file() {
+        return Err("repair backup file is missing".to_string());
+    }
+    Ok(backup)
 }
 
 fn replace_file_with(
@@ -326,25 +323,11 @@ fn replace_file_with(
     sqlite: bool,
     write: impl FnOnce(&mut File) -> Result<(), String>,
 ) -> Result<(), String> {
-    let temporary = sibling_path(
-        path,
-        &format!(".repair-{}.tmp", uuid::Uuid::new_v4().simple()),
-    );
+    let staged = StagedWrite::prepare(path, StagingMode::Default, write, io_error)?;
     let previous_repair_path = sibling_path(path, ".repair-previous");
     if previous_repair_path.exists() {
         fs::remove_file(&previous_repair_path).map_err(io_error)?;
     }
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temporary)
-        .map_err(io_error)?;
-    if let Err(error) = write(&mut file).and_then(|_| file.sync_all().map_err(io_error)) {
-        drop(file);
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
-    drop(file);
     fs::rename(path, &previous_repair_path).map_err(io_error)?;
     if sqlite {
         for suffix in ["-wal", "-shm"] {
@@ -353,14 +336,12 @@ fn replace_file_with(
                 && let Err(error) = fs::remove_file(sidecar)
             {
                 let _ = fs::rename(&previous_repair_path, path);
-                let _ = fs::remove_file(&temporary);
                 return Err(io_error(error));
             }
         }
     }
-    if let Err(error) = fs::rename(&temporary, path) {
+    if let Err(error) = staged.commit() {
         let _ = fs::rename(&previous_repair_path, path);
-        let _ = fs::remove_file(&temporary);
         return Err(io_error(error));
     }
     fs::remove_file(previous_repair_path).map_err(io_error)

@@ -31,6 +31,7 @@ fn diagnostic_report_separates_post_policy_catalog_from_prompt_embedded_contract
         "clientToolCount": 312, "forwardedToolCount": 312, "forwardedSchemaBytes": 389861,
         "toolCallCount": 0, "textOutput": true, "policyMode": "pass_through",
         "upstreamContext": {"bodyBytes": 8000, "instructionBytes": 6000, "conversationBytes": 1000, "toolCatalogBytes": 0,
+            "instructionPlacement":{"leadingBytes":5600,"trailingBytes":400},
             "conversation": {"messageBytes":400,"toolCallBytes":200,"toolResultBytes":250,
                 "reasoningBytes":100,"attachmentBytes":40,"otherBytes":10,"itemCount":5,"attachmentCount":1}},
         "basisPointsCatalog": {"mode": "discovery", "fullSchemaBytes": 300000,
@@ -44,6 +45,10 @@ fn diagnostic_report_separates_post_policy_catalog_from_prompt_embedded_contract
     assert!(tools.get("forwardedToolCount").is_none());
     assert!(tools.get("forwardedSchemaBytes").is_none());
     assert_eq!(tools["upstreamContext"]["toolCatalogBytes"], 0);
+    assert_eq!(
+        tools["upstreamContext"]["instructionPlacement"],
+        json!({"leadingBytes":5600,"trailingBytes":400})
+    );
     assert_eq!(tools["catalog"]["loadedToolCount"], 4);
     assert_eq!(tools["catalog"]["renderedSchemaBytes"], 2075);
     assert_eq!(tools["catalog"]["selectionReason"], "automatic_discovery");

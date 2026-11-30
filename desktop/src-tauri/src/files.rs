@@ -1,4 +1,9 @@
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+};
+use zenith_relay_core::atomic_file::{StagedWrite, StagingMode};
 
 mod reads;
 pub(crate) use reads::read_regular_file_bounded;
@@ -12,6 +17,18 @@ pub(crate) use test_support::temp_root as test_temp_root;
 #[cfg(test)]
 pub(crate) use tests::fail_next_atomic_write;
 
+pub(crate) fn is_link_or_reparse_point(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
 /// Replace a caller-authorized file using exclusive, owner-private staging.
 pub fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     atomic_write_bytes(path, content.as_bytes())
@@ -23,34 +40,26 @@ pub(crate) fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), Stri
         .ok_or_else(|| format!("Invalid path: {}", path.display()))?;
     fs::create_dir_all(parent)
         .map_err(|err| format!("Could not create {}: {err}", parent.display()))?;
-    // Reserve a private staging file for each writer, including .tmp destinations.
-    let temporary_path = parent.join(format!(".relay-write-{}.tmp", uuid::Uuid::new_v4()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    // An open failure must not remove a file that this writer did not create.
-    let mut file = options
-        .open(&temporary_path)
-        .map_err(|err| format!("Could not write {}: {err}", temporary_path.display()))?;
-    let written = (|| {
-        #[cfg(test)]
-        tests::check_injected_write_failure(path)?;
-        file.write_all(content)?;
-        file.sync_all()
-    })();
-    drop(file);
-    written.map_err(|err| {
-        let _ = fs::remove_file(&temporary_path);
-        format!("Could not write {}: {err}", temporary_path.display())
-    })?;
-    fs::rename(&temporary_path, path).map_err(|err| {
-        let _ = fs::remove_file(&temporary_path);
-        format!("Could not replace {}: {err}", path.display())
-    })
+    stage_private_write(path, content)
+        .map_err(|err| format!("Could not stage {}: {err}", path.display()))?
+        .commit()
+        .map_err(|err| format!("Could not replace {}: {err}", path.display()))
+}
+
+pub(crate) fn stage_private_write<'a>(
+    destination: &'a Path,
+    content: &[u8],
+) -> io::Result<StagedWrite<'a>> {
+    StagedWrite::prepare(
+        destination,
+        StagingMode::OwnerOnly,
+        |file| {
+            #[cfg(test)]
+            tests::check_injected_write_failure(destination)?;
+            file.write_all(content)
+        },
+        std::convert::identity,
+    )
 }
 
 /// Removes one regular file. A missing path is success. A symlink or any other

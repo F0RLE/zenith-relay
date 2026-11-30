@@ -4,7 +4,7 @@ use super::{
         authority::{ProcessAccountLocks, ProcessLockConfig},
         credentials::CredentialStore,
     },
-    state::DesktopOAuthEvents,
+    state::{DesktopOAuthEvents, commit_wake_update},
     store::{LocalPoolStore, telemetry_db::TelemetryDb},
 };
 use std::path::PathBuf;
@@ -16,7 +16,7 @@ use tokio::sync::Notify;
 use zenith_relay_core::{
     UsageEvent,
     accounts::{AccountAccessState, AccountAuthState},
-    automations::WakeCoordinator,
+    automations::{WakeAutomationState, WakeCoordinator},
     providers::chatgpt::subscription_refresh_due,
     scheduler::refresh::{
         RefreshIdentity, RefreshKind, passive_quota_age_ms, quota_verification_delay,
@@ -228,27 +228,22 @@ fn persist_usage_observation(
         ignore_account_observation,
     } = observation;
     store.lock().map_err(|_| ()).and_then(|mut store| {
-        let Some(account_id) = account_id else {
+        let account = account_id
+            .map(|id| store.account(id).map(|account| (id, account)).ok_or(()))
+            .transpose()?;
+        // Late results stay in telemetry; they must not update a newer login or its wake cycles.
+        let Some((account_id, account)) = account.filter(|(_, account)| {
+            !ignore_account_observation
+                && event
+                    .account_token_generation
+                    .is_none_or(|generation| generation == account.account.token_generation)
+        }) else {
             store
                 .touch_usage(&event.local_key_id, &event.source_id, observed_at)
                 .map_err(|_| ())?;
             return Ok((0, None, false));
         };
-
-        let mut account = store.account(account_id).cloned().ok_or(())?;
-        // Every dispatched result is bound to its credential generation, not
-        // just 401s. Keep late success, quota and failure data in telemetry but
-        // never apply it to a replacement login or complete its wake cycles.
-        let ignore_account_observation = ignore_account_observation
-            || event
-                .account_token_generation
-                .is_some_and(|generation| generation != account.account.token_generation);
-        if ignore_account_observation {
-            store
-                .touch_usage(&event.local_key_id, &event.source_id, observed_at)
-                .map_err(|_| ())?;
-            return Ok((0, None, false));
-        }
+        let mut account = account.clone();
         let visible_state = (
             account.account.quota.clone(),
             account.account.auth_state,
@@ -261,11 +256,8 @@ fn persist_usage_observation(
             observed_at_ms,
             access_expiry,
             successful_auth_state,
-            ignore_account_observation,
-        ) && account.account.is_automatic_quota_monitoring_eligible()
-            && account.recovery.is_none();
+        ) && account.can_monitor_quota();
         let new_passive = event.success
-            && !ignore_account_observation
             && event.quota_snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot != &visible_state.0
                     && snapshot.updated_at_ms.is_some()
@@ -296,20 +288,22 @@ fn persist_usage_observation(
                 account.account.health,
                 account.account.last_error_code.clone(),
             );
-        let mut coordinator = wake.lock().map_err(|_| ())?;
-        let mut updated_coordinator = coordinator.clone();
-        let mut automations = store.automations().clone();
-        let natural_use = if event.is_natural_account_use() && !ignore_account_observation {
-            updated_coordinator.mark_natural_use_for_account(account_id, observed_at_ms)
+        let persist = |store: &mut LocalPoolStore, wake_state: Option<&WakeAutomationState>| {
+            store.persist_account_usage(account, &event.local_key_id, observed_at, wake_state)
+        };
+        let natural_use = if event.is_natural_account_use() {
+            commit_wake_update(
+                &mut store,
+                wake,
+                |coordinator| coordinator.mark_natural_use_for_account(account_id, observed_at_ms),
+                |store, state| persist(store, Some(state)),
+            )
+            .map_err(|_| ())?
         } else {
+            persist(&mut store, None).map_err(|_| ())?;
             0
         };
-        automations.state = updated_coordinator.state().clone();
-        store
-            .persist_account_usage(account, &event.local_key_id, observed_at, automations)
-            .map_err(|_| ())?;
-        *coordinator = updated_coordinator;
-        let (_, fence) = store.account_refresh_scope(account_id).map_err(|_| ())?;
+        let fence = store.account_refresh_fence(account_id).map_err(|_| ())?;
         Ok((
             natural_use,
             Some(AccountRefreshHint {

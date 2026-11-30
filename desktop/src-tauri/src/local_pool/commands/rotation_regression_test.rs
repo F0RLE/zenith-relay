@@ -152,14 +152,16 @@ async fn desktop_membership_batch_keeps_the_live_runtime_and_rejects_missing_mem
             .in_pool
     );
 
-    let (removed, hot, _) =
+    let removed =
         super::pool::apply_local_pool_membership(membership(pool.ids.to_vec(), false), &pool.state)
             .await
             .unwrap();
-    assert!(hot);
+    assert!(removed.updated_in_place);
     assert!(
-        removed
-            .accounts
+        pool.state
+            .store()
+            .unwrap()
+            .accounts()
             .iter()
             .all(|account| !account.account.in_pool)
     );
@@ -169,19 +171,22 @@ async fn desktop_membership_batch_keeps_the_live_runtime_and_rejects_missing_mem
         &pool.state.gateway.runtime().await.unwrap()
     ));
 
-    let (joined, hot, refresh_ids) = super::pool::apply_local_pool_membership(
+    let joined = super::pool::apply_local_pool_membership(
         membership(vec![pool.ids[0].clone()], true),
         &pool.state,
     )
     .await
     .unwrap();
-    assert!(hot);
-    assert_eq!(refresh_ids, vec![pool.ids[0].clone()]);
+    assert!(joined.updated_in_place);
+    assert_eq!(joined.model_refresh_account_ids, vec![pool.ids[0].clone()]);
     assert!(
-        joined
-            .accounts
-            .iter()
-            .any(|account| account.account.id == pool.ids[0] && account.account.in_pool)
+        pool.state
+            .store()
+            .unwrap()
+            .account(&pool.ids[0])
+            .unwrap()
+            .account
+            .in_pool
     );
     assert_eq!(pool.models().await, ["gpt-review"]);
     assert!(Arc::ptr_eq(
@@ -346,6 +351,57 @@ async fn mixed_pool_keeps_healthy_account_visible() {
     let models = pool.models().await;
     pool.close().await;
     assert_eq!(models, ["gpt-review"]);
+}
+
+#[tokio::test]
+async fn startup_and_live_sync_keep_credential_and_recovery_blocks() {
+    let pool = ReviewPool::new().await;
+    let [revoked_id, recovery_id] = &pool.ids;
+    let available = |runtime: &GatewayRuntime, id: &str| {
+        runtime
+            .candidate_runtime_order()
+            .into_iter()
+            .find(|candidate| candidate.candidate_id == id)
+            .expect("configured account candidate")
+            .available
+    };
+    assert!(available(&pool.runtime, revoked_id));
+    assert!(available(&pool.runtime, recovery_id));
+
+    let credentials = CredentialStore::from_backend(NativeSecretBackend);
+    let secret = credentials.require(revoked_id).unwrap();
+    let mut registration = secret.siwc_registration().unwrap().clone();
+    registration.requires_reauthentication = true;
+    credentials
+        .save(&secret.with_siwc_registration(Some(registration)).unwrap())
+        .unwrap();
+    {
+        let mut store = pool.state.store().unwrap();
+        let mut account = store.account(recovery_id).unwrap().clone();
+        account.recovery = Some(serde_json::json!({ "reason": "retired_server" }));
+        store.upsert_account(account).unwrap();
+    }
+
+    for id in &pool.ids {
+        assert!(sync_account_state_if_running(&pool.state, id).await);
+    }
+    let rebuilt = runtime_from_store(&pool.state).await.unwrap();
+    let revocation_blocked =
+        !available(&pool.runtime, revoked_id) && !available(&rebuilt, revoked_id);
+    let recovery_blocked =
+        !available(&pool.runtime, recovery_id) && !available(&rebuilt, recovery_id);
+    let membership_preserved = pool
+        .state
+        .store()
+        .unwrap()
+        .accounts()
+        .iter()
+        .all(|account| account.account.in_pool);
+    drop(rebuilt);
+    pool.close().await;
+    assert!(revocation_blocked);
+    assert!(recovery_blocked);
+    assert!(membership_preserved);
 }
 
 #[tokio::test]

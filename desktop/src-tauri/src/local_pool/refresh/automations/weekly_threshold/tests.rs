@@ -9,12 +9,42 @@ fn due_window<'a>(
     records: &AutomationRecords,
     now_ms: u64,
 ) -> Option<&'a QuotaWindow> {
-    super::due_window(response, records, &response.account, now_ms)
+    threshold_window(
+        &response.account,
+        &response.account,
+        &records.tasks,
+        matches!(response.quota, AccountQuotaOutcome::Updated { .. }),
+        now_ms,
+    )
 }
 use crate::local_pool::refresh::{
     automations::reserve_tests::exhausted_response,
     tests::{cleanup, state},
 };
+
+#[tokio::test]
+async fn threshold_rechecks_the_current_rule_and_observation() {
+    let state = state();
+    let response = exhausted_response(&state);
+    let now_ms = current_time_ms();
+    let id = &response.account.account.id;
+    let fence = state.store().unwrap().account_refresh_fence(id).unwrap();
+    let deadline =
+        || current_threshold_deadline(&state, &response, &fence, &fence, now_ms).unwrap();
+    assert_eq!(deadline(), None);
+
+    let mut records = state.store().unwrap().automations().clone();
+    records.tasks[0].weekly_reset_remaining_basis_points = Some(0);
+    state.store().unwrap().replace_automations(records).unwrap();
+    let window = response.account.account.quota.secondary.as_ref().unwrap();
+    assert_eq!(deadline(), window.reset_at_ms);
+
+    let mut latest = response.account.clone();
+    latest.account.quota.secondary.as_mut().unwrap().reset_at_ms = Some(now_ms + 60_000);
+    state.store().unwrap().upsert_account(latest).unwrap();
+    assert_eq!(deadline(), None);
+    cleanup(state).await;
+}
 
 #[tokio::test]
 async fn threshold_keeps_quota_and_rule_guards_for_route_degraded_members() {

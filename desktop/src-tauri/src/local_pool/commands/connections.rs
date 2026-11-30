@@ -1,23 +1,22 @@
 use super::{
-    apply_source_policies_if_running, apply_source_policy_if_running, cleanup_created_secret,
-    core_error, fence_runtime_candidates, refresh_active_codex_catalog_in_background,
-    refresh_local_gateway_key_scope_if_running, sync_records_or_rollback,
+    apply_source_policies_if_running, core_error, queue_active_client_catalog_refresh,
+    refresh_local_gateway_key_scope_if_running, restart_or_rollback,
 };
 use crate::local_pool::{
     error::{CommandError, ErrorCode, LocalPoolError, Result as LocalResult},
-    models::{LocalPoolSnapshot, ProviderSourceRecord},
+    models::ProviderSourceRecord,
+    source_connection,
     state::DesktopState,
-    store::secret_store,
 };
 use chrono::Utc;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use tauri::{AppHandle, State};
+use tauri::State;
 use uuid::Uuid;
 use zenith_relay_core::{
     ApiModelPriceOverride, ProviderSource, SourceDiscovery, SourceProtocolBinding,
     SourceProtocolConfig, SourceProviderStats, WireApi, discover_source_with_protocol_config,
-    normalize_model_ids, normalize_source_protocol_bindings, source_points_to_gateway,
+    normalize_model_ids, normalize_source_protocol_bindings,
 };
 #[cfg(test)]
 use zenith_relay_core::{MessagesReasoningMode, SourceAdapter};
@@ -25,19 +24,11 @@ use zenith_relay_core::{MessagesReasoningMode, SourceAdapter};
 pub(crate) mod edit;
 pub(crate) mod inspect;
 mod support;
-use support::apply_source_priorities;
-use support::current_records;
+use support::SourceEditEffects;
 use support::default_weight;
-use support::detected_prices_for_upstream;
 use support::empty_source_discovery;
-pub(in crate::local_pool) use support::ensure_not_gateway_self_source;
 use support::normalize_pricing_identity;
 use support::responses_wire_api;
-use support::source_catalog_visibility_changed;
-use support::source_dispatch_configuration_changed;
-use support::source_runtime_policy_compatible;
-use support::validated_source_proxy_id;
-pub(crate) use support::{source_proxy_url, validate_source_record};
 
 type CommandResult<T> = std::result::Result<T, CommandError>;
 
@@ -100,8 +91,6 @@ pub struct UpdateSourceInput {
     #[serde(default)]
     protocol_bindings: Option<Vec<SourceProtocolBinding>>,
     models: Vec<String>,
-    #[serde(default)]
-    in_pool: Option<bool>,
     #[serde(default)]
     draining: bool,
     #[serde(default)]

@@ -1,7 +1,7 @@
 use super::snapshot::{prepared_secret_ref, prepared_snapshot_path, secret_ref, snapshot_path};
 use super::*;
 use serde_json::Value;
-use zenith_relay_core::accounts::MAX_IMPORT_ITEMS;
+use zenith_relay_core::accounts::{MAX_IMPORT_ITEMS, parse_import};
 
 use std::{
     collections::HashMap,
@@ -139,6 +139,38 @@ fn restart_resume_reparses_secret_and_updates_existing_state() {
     assert!(!resumed.preview.rows[0].default_selected);
 
     reopened.cancel(&session_id).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn inventory_changes_only_the_matching_selectable_row() {
+    use zenith_relay_core::accounts::ImportPreviewStatus;
+
+    let root = temp_root("existing-rows");
+    let store = ImportSessionStore::new(root.clone(), MemorySecrets::default());
+    let content = r#"[
+        {"access_token":"synthetic-new"},
+        {"access_token":"synthetic-new"},
+        {"label":"unsupported"},
+        {"email":"saved@example.test","access_token":"synthetic-saved"}
+    ]"#;
+    let known = parse_import(content, None, &[]).unwrap();
+    let existing = [format!(" {} ", known.items[1].identity_key.to_uppercase())];
+    let started = store.start(content, None, &existing).unwrap();
+    assert_eq!(started.preview.rows[0], known.preview.rows[0]);
+    assert_eq!(started.preview.rows[1..3], known.preview.rows[1..3]);
+    assert_eq!(started.preview.rows[3].item_id, known.items[1].item_id);
+    assert_eq!(
+        started.preview.rows[3].status,
+        ImportPreviewStatus::Existing
+    );
+    assert!(!started.preview.rows[3].default_selected);
+
+    let refreshed = store.resume(&started.session_id, &[]).unwrap();
+    assert_eq!(refreshed.preview, known.preview);
+    let existing_again = store.resume(&started.session_id, &existing).unwrap();
+    assert_eq!(existing_again.preview, started.preview);
+    store.cancel(&started.session_id).unwrap();
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -440,6 +472,34 @@ fn secret_save_failure_never_creates_snapshot() {
         .unwrap_err();
     assert_eq!(error.code, ImportSessionErrorCode::SecretStoreUnavailable);
     assert!(!snapshot_path(&root, FIXED_ID).unwrap().exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn prepared_save_failure_leaves_original_session_resumable() {
+    let root = temp_root("prepared-save-failure");
+    let secrets = MemorySecrets::default();
+    let store = ImportSessionStore::new(root.clone(), secrets.clone());
+    let started = store.start(&fixture(), None, &[]).unwrap();
+    secrets.state().fail_save = true;
+    let error = store
+        .prepare(
+            &started.session_id,
+            Some(r#"{"access_token":"synthetic-prepared-access"}"#),
+            started.preview.clone(),
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ImportSessionErrorCode::SecretStoreUnavailable);
+    assert!(
+        !prepared_snapshot_path(&root, &started.session_id)
+            .unwrap()
+            .exists()
+    );
+    let resumed = store.resume(&started.session_id, &[]).unwrap();
+    assert!(!resumed.prepared);
+    assert_eq!(resumed.items[0].secrets().api_key(), Some(API_KEY));
+    store.cancel(&started.session_id).unwrap();
     fs::remove_dir_all(root).unwrap();
 }
 

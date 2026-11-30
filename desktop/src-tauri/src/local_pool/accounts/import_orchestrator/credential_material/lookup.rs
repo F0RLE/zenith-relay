@@ -1,6 +1,5 @@
 use super::super::MAX_ACCOUNT_PROFILE_RESPONSE_BYTES;
-use super::super::claims::ImportedIdentity;
-use super::ImportedCredentialMaterial;
+use super::{ImportedCredentialMaterial, ImportedIdentity, imported_bearer};
 use crate::local_pool::accounts::import_orchestrator::{ImportItemError, ItemResult};
 use crate::local_pool::accounts::{LimitedBodyError, collect_limited};
 use reqwest::header::{ACCEPT, AUTHORIZATION};
@@ -74,15 +73,7 @@ async fn lookup_import_account_id_with_hints(
     proxy: Option<&ProxyConfig>,
     timeout: Duration,
 ) -> ItemResult<(String, CodexSubscriptionMetadata)> {
-    let authorization = crate::local_pool::accounts::credentials::bearer_authorization(
-        access_token,
-    )
-    .map_err(|_| {
-        ImportItemError::new(
-            error_codes::ACCESS_TOKEN_REJECTED,
-            "imported access token is invalid",
-        )
-    })?;
+    let authorization = imported_bearer(access_token)?;
     let builder = reqwest::Client::builder()
         .redirect(Policy::none())
         .timeout(timeout)

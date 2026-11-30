@@ -1,45 +1,139 @@
 use super::*;
+use crate::local_pool::{
+    accounts::records::AccountPoolMembership,
+    error::Result as LocalResult,
+    store::{LocalPoolStore, PoolMembershipPatch},
+};
 use std::collections::BTreeSet;
+use zenith_relay_core::accounts::management::{
+    MembershipError, PoolMembershipEvidence, validate_pool_membership,
+};
+
+#[derive(Default)]
+pub(in crate::local_pool) struct MembershipUpdate {
+    pub updated_in_place: bool,
+    pub model_refresh_account_ids: Vec<String>,
+}
 
 /// Caller holds setup_guard. Split from the Tauri event wrapper so the
 /// durable membership and live routing transaction can be exercised locally.
 pub(in crate::local_pool) async fn apply_local_pool_membership(
     input: PoolMembershipInput,
     state: &DesktopState,
-) -> CommandResult<(LocalPoolSnapshot, bool, Vec<String>)> {
+) -> CommandResult<MembershipUpdate> {
     let account_ids = input.account_ids.into_iter().collect::<BTreeSet<_>>();
     let source_ids = input.source_ids.into_iter().collect::<BTreeSet<_>>();
-    let (old_sources, old_accounts, old_keys) = {
+    let mut previous = {
         let store = state.store()?;
-        (
-            store.sources().to_vec(),
-            store.accounts().to_vec(),
-            store.keys().to_vec(),
-        )
+        validate_membership(&store, &account_ids, &source_ids, input.in_pool)?;
+        PoolMembershipPatch {
+            accounts: store
+                .accounts()
+                .iter()
+                .filter(|account| account_ids.contains(&account.account.id))
+                .map(|account| {
+                    (
+                        account.account.id.clone(),
+                        AccountPoolMembership::from_record(account),
+                    )
+                })
+                .collect(),
+            sources: store
+                .sources()
+                .iter()
+                .filter(|source| source_ids.contains(&source.id) && source.in_pool != input.in_pool)
+                .map(|source| (source.id.clone(), source.in_pool))
+                .collect(),
+        }
     };
-    let known_sources = old_sources
+    let mut target = PoolMembershipPatch {
+        sources: previous
+            .sources
+            .keys()
+            .map(|id| (id.clone(), input.in_pool))
+            .collect(),
+        ..Default::default()
+    };
+    let mut model_refresh_account_ids = Vec::new();
+    for (id, saved) in &previous.accounts {
+        let membership = AccountPoolMembership::requested(id, input.in_pool)?;
+        if membership != *saved {
+            target.accounts.insert(id.clone(), membership);
+            if input.in_pool && !saved.in_pool {
+                model_refresh_account_ids.push(id.clone());
+            }
+        }
+    }
+    previous
+        .accounts
+        .retain(|id, _| target.accounts.contains_key(id));
+    if target.accounts.is_empty() && target.sources.is_empty() {
+        return Ok(MembershipUpdate::default());
+    }
+
+    let fenced_accounts = target.accounts.keys().cloned().collect::<Vec<_>>();
+    let fenced_sources = target.sources.keys().cloned().collect::<Vec<_>>();
+    let runtime = state.gateway.runtime().await;
+    let _dispatch_fences =
+        fence_runtime_candidates(runtime.as_deref(), &fenced_accounts, &fenced_sources);
+    state.store()?.write_pool_membership(&target)?;
+    let now_ms = super::super::current_time_ms();
+    let updated_in_place = runtime.as_deref().is_some_and(|runtime| {
+        let policies_applied = state.store().is_ok_and(|store| {
+            store
+                .accounts()
+                .iter()
+                .filter(|account| target.accounts.contains_key(&account.account.id))
+                .all(|account| {
+                    runtime.update_account_policy(
+                        &account.account.id,
+                        runtime_account_policy(account, now_ms),
+                    )
+                })
+        });
+        policies_applied
+            && super::super::apply_local_gateway_key_scope(state, runtime).unwrap_or(false)
+    });
+    if !updated_in_place {
+        restart_or_rollback(state, || state.store()?.write_pool_membership(&previous)).await?;
+    }
+    for account_id in account_ids {
+        state.sync_account_quota_refresh(&account_id, now_ms)?;
+    }
+    Ok(MembershipUpdate {
+        updated_in_place,
+        model_refresh_account_ids,
+    })
+}
+
+fn validate_membership(
+    store: &LocalPoolStore,
+    account_ids: &BTreeSet<String>,
+    source_ids: &BTreeSet<String>,
+    in_pool: bool,
+) -> LocalResult<()> {
+    let known_sources = store
+        .sources()
         .iter()
         .map(|source| source.id.as_str())
         .collect::<Vec<_>>();
-    let verified_sources = old_sources
+    let verified_sources = store
+        .sources()
         .iter()
-        .filter(|source| input.in_pool && source_ids.contains(&source.id))
+        .filter(|source| in_pool && source_ids.contains(&source.id))
         .filter(|source| source.supports_any_wire_api().unwrap_or(false))
         .map(|source| source.id.as_str())
         .collect::<Vec<_>>();
-    let routes = state.store()?.gateway().account_routes.clone();
-    use zenith_relay_core::accounts::management::{
-        MembershipError, PoolMembershipEvidence, validate_pool_membership,
-    };
+    let settings = store.gateway();
     validate_pool_membership(
-        &old_accounts,
+        store.accounts(),
         &PoolMembershipEvidence {
-            requested_accounts: &account_ids,
-            requested_sources: &source_ids,
+            requested_accounts: account_ids,
+            requested_sources: source_ids,
             known_source_ids: &known_sources,
             verified_source_ids: &verified_sources,
-            routes: &routes,
-            in_pool: input.in_pool,
+            routes: &settings.account_routes,
+            in_pool,
         },
     )
     .map_err(|error| {
@@ -65,96 +159,21 @@ pub(in crate::local_pool) async fn apply_local_pool_membership(
         LocalPoolError::new(code, message)
     })?;
 
-    if input.in_pool {
-        let settings = state.store()?.gateway().clone();
-        if let Some(account) = old_accounts.iter().find(|account| {
-            account_ids.contains(&account.account.id) && !account.has_pool_models(&settings)
-        }) {
-            let message = if zenith_relay_core::account_image_restriction(
-                account.oauth_client_kind.unwrap_or_default(),
-                account.account.subscription.plan_type.as_deref(),
-            ) == Some(
-                zenith_relay_core::ImageGenerationRestriction::ProviderFreePlan,
-            ) {
-                "OpenAI provider restriction: Images are unavailable for this Free account and no text models are enabled for the pool"
-            } else {
-                "Account has no models available for the pool"
-            };
-            return Err(LocalPoolError::new(ErrorCode::Conflict, message).into());
-        }
-    }
-
-    let mut sources = old_sources.clone();
-    let mut accounts = old_accounts.clone();
-    let model_refresh_account_ids = if input.in_pool {
-        old_accounts
-            .iter()
-            .filter(|account| account_ids.contains(&account.account.id) && !account.account.in_pool)
-            .map(|account| account.account.id.clone())
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    for source in &mut sources {
-        if source_ids.contains(&source.id) {
-            source.in_pool = input.in_pool;
-        }
-    }
-    for account in &mut accounts {
-        if account_ids.contains(&account.account.id) {
-            crate::local_pool::accounts::records::set_pool_membership(account, input.in_pool)?;
-        }
-    }
-    if sources == old_sources && accounts == old_accounts {
-        return Ok((state.snapshot().await?, false, Vec::new()));
-    }
-
-    let changed_accounts = accounts
-        .iter()
-        .filter(|account| account_ids.contains(&account.account.id))
-        .cloned()
-        .collect::<Vec<_>>();
-    let fenced_accounts = old_accounts
-        .iter()
-        .filter(|account| {
-            account_ids.contains(&account.account.id) && account.account.in_pool != input.in_pool
+    if in_pool
+        && let Some(account) = store.accounts().iter().find(|account| {
+            account_ids.contains(&account.account.id) && !account.has_pool_models(settings)
         })
-        .map(|account| account.account.id.clone())
-        .collect::<Vec<_>>();
-    let fenced_sources = old_sources
-        .iter()
-        .filter(|source| source_ids.contains(&source.id) && source.in_pool != input.in_pool)
-        .map(|source| source.id.clone())
-        .collect::<Vec<_>>();
-    let runtime = state.gateway.runtime().await;
-    let _dispatch_fences =
-        fence_runtime_candidates(runtime.as_deref(), &fenced_accounts, &fenced_sources);
-    state
-        .store()?
-        .replace_pool_records(sources, accounts, old_keys.clone())?;
-    let policy_now_ms = super::super::current_time_ms();
-    let updated_in_place = if let Some(runtime) = state.gateway.runtime().await {
-        changed_accounts.iter().all(|account| {
-            runtime.update_account_policy(
-                &account.account.id,
-                runtime_account_policy(account, policy_now_ms),
-            )
-        }) && super::super::apply_local_gateway_key_scope(state, &runtime).unwrap_or(false)
-    } else {
-        false
-    };
-    if !updated_in_place {
-        restart_or_rollback(state, || {
-            state
-                .store()?
-                .replace_pool_records(old_sources, old_accounts, old_keys)
-        })
-        .await?;
+    {
+        let message = if zenith_relay_core::account_image_restriction(
+            account.oauth_client_kind.unwrap_or_default(),
+            account.account.subscription.plan_type.as_deref(),
+        ) == Some(zenith_relay_core::ImageGenerationRestriction::ProviderFreePlan)
+        {
+            "OpenAI provider restriction: Images are unavailable for this Free account and no text models are enabled for the pool"
+        } else {
+            "Account has no models available for the pool"
+        };
+        return Err(LocalPoolError::new(ErrorCode::Conflict, message));
     }
-    let now_ms = policy_now_ms;
-    for account_id in account_ids {
-        state.sync_account_quota_refresh(&account_id, now_ms)?;
-    }
-    let snapshot = state.snapshot().await?;
-    Ok((snapshot, updated_in_place, model_refresh_account_ids))
+    Ok(())
 }

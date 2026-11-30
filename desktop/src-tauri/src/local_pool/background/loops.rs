@@ -39,18 +39,24 @@ pub(super) async fn usage_maintenance_loop(app: AppHandle) {
         let revision = state.telemetry.maintenance_revision();
         let database_due =
             observed_revision != Some(revision) || std::time::Instant::now() >= next_database_run;
-        match tauri::async_runtime::spawn_blocking(move || {
+        let details = match tauri::async_runtime::spawn_blocking(move || {
             zenith_relay_core::gateway::release_expired_cache_entries();
             if !database_due {
                 return Ok(None);
             }
-            let removed = state.telemetry.maintain_usage()?;
+            let removed = state
+                .telemetry
+                .maintain_usage()
+                .map_err(|error| ("retention", error))?;
             let delay = if removed > 0 {
                 std::time::Duration::from_secs(60)
             } else {
-                state.telemetry.next_maintenance_delay()?
+                state
+                    .telemetry
+                    .next_maintenance_delay()
+                    .map_err(|error| ("schedule", error))?
             };
-            Ok::<_, super::super::error::LocalPoolError>(Some((removed, delay)))
+            Ok::<_, (&str, super::super::error::LocalPoolError)>(Some((removed, delay)))
         })
         .await
         {
@@ -61,15 +67,27 @@ pub(super) async fn usage_maintenance_loop(app: AppHandle) {
                     let _ = app.emit("zenith-usage-recorded", ());
                     let _ = app.emit("zenith-state-changed", ());
                 }
+                continue;
             }
-            Ok(Ok(_)) => {}
-            _ => crate::diagnostics::record_error(
-                "usage-maintenance",
-                Some("retention_failed"),
-                "Usage history maintenance did not complete",
-                &[],
-            ),
-        }
+            Ok(Ok(None)) => continue,
+            Ok(Err((stage, error))) => {
+                let mut details = vec![
+                    ("stage", stage.into()),
+                    ("error_code", format!("{:?}", error.code)),
+                ];
+                if let Some(code) = error.sqlite_code {
+                    details.push(("sqlite_code", code.to_string()));
+                }
+                details
+            }
+            Err(_) => vec![("stage", "worker".into())],
+        };
+        crate::diagnostics::record_error(
+            "usage-maintenance",
+            Some("retention_failed"),
+            "Usage history maintenance did not complete",
+            &details,
+        );
     }
 }
 

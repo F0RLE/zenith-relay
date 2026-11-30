@@ -599,7 +599,7 @@ async fn source_import_rebuilds_legacy_protocol_routes_automatically() {
     let updated = result.unwrap();
     assert_eq!(updated.id, source.id);
     let routes = updated.effective_protocol_bindings().unwrap();
-    assert_eq!(routes.len(), WireApi::ALL.len());
+    assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());
     assert!(routes.iter().all(|route| route.model_ids == ["gpt-test"]));
     assert_eq!(state.store().unwrap().source(&source.id), Some(&source));
 

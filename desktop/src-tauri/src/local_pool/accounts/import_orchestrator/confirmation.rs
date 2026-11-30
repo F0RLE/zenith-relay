@@ -1,8 +1,10 @@
+use super::bundle_notes::{BundleNoteTargets, restore_bundle_notes};
+use super::bundle_routes::BundleRoutePlan;
 use super::{
     ACCOUNT_IMPORT_PROGRESS_EVENT, AccountImportOptions, AccountImportProgressEvent,
     ConfirmAccountImportInput, ImportItemError, ImportItemStatus, ImportRowContext,
-    existing_identity_index, import_account_item, import_session_error, import_source_item,
-    normalize_models, normalize_selected_item_ids, parse_subscription_timestamp_ms,
+    existing_identity_keys, import_account_item, import_session_error, import_source_item,
+    normalize_models, normalize_selected_item_ids,
 };
 use crate::local_pool::accounts::NativeSecretBackend;
 use crate::local_pool::accounts::credentials::CredentialStore;
@@ -12,8 +14,11 @@ use crate::local_pool::error::{CommandError, ErrorCode, LocalPoolError};
 use crate::local_pool::state::DesktopState;
 use std::collections::{HashMap, HashSet};
 use tauri::{AppHandle, Emitter};
-use zenith_relay_core::accounts::{ImportAuthMode, ImportQuotaStatus, ParsedImportItem};
+use zenith_relay_core::accounts::{
+    ImportAuthMode, ImportPreviewRow, ImportQuotaStatus, ParsedImportItem,
+};
 use zenith_relay_core::error_codes;
+use zenith_relay_core::providers::chatgpt::parse_subscription_timestamp_text;
 
 type CommandResult<T> = std::result::Result<T, CommandError>;
 
@@ -26,13 +31,10 @@ pub(in crate::local_pool::accounts) async fn confirm_local_account_import_inner(
     let session_hash = crate::diagnostics::hash_identifier(&input.session_id);
     let configured_models = normalize_models(input.models.clone())?;
     let credentials = CredentialStore::from_backend(NativeSecretBackend);
-    let existing = existing_identity_index(state, &credentials)?;
+    let existing = existing_identity_keys(state, &credentials)?;
     let sessions = ImportSessionStore::new(state.transient_root(), NativeSecretBackend);
     let session = sessions
-        .resume(
-            &input.session_id,
-            &existing.keys().cloned().collect::<Vec<_>>(),
-        )
+        .resume(&input.session_id, &existing)
         .map_err(import_session_error)?;
     crate::diagnostics::breadcrumb(
         "account-import",
@@ -46,9 +48,24 @@ pub(in crate::local_pool::accounts) async fn confirm_local_account_import_inner(
         .iter()
         .map(String::as_str)
         .collect::<HashSet<_>>();
+    let notes_only = session
+        .preview
+        .rows
+        .iter()
+        .filter(|row| row.restore_notes == Some(true))
+        .map(|row| row.item_id.as_str())
+        .collect::<HashSet<_>>();
+    let new_attempts = session
+        .preview
+        .rows
+        .iter()
+        .filter(|row| can_confirm_row(row) && row.restore_notes != Some(true))
+        .map(|row| row.item_id.as_str())
+        .filter(|id| selected.contains(id))
+        .collect::<HashSet<_>>();
     if input.use_bundle_proxies.is_none()
         && session.items.iter().any(|item| {
-            selected.contains(item.item_id.as_str()) && item.bundle_proxy_url().is_some()
+            new_attempts.contains(item.item_id.as_str()) && item.bundle_proxy_url().is_some()
         })
     {
         return Err(LocalPoolError::new(
@@ -59,7 +76,7 @@ pub(in crate::local_pool::accounts) async fn confirm_local_account_import_inner(
     }
     let refresh_exchange_required = !session.prepared
         && session.items.iter().any(|import_item| {
-            selected.contains(import_item.item_id.as_str())
+            new_attempts.contains(import_item.item_id.as_str())
                 && import_item.secrets().access_token().is_none()
                 && import_item.secrets().refresh_token().is_some()
         });
@@ -86,12 +103,15 @@ pub(in crate::local_pool::accounts) async fn confirm_local_account_import_inner(
                 ImportRowContext {
                     label: row.label.clone(),
                     auth_mode: row.auth_mode,
-                    selectable: row.selectable,
+                    selectable: can_confirm_row(row),
+                    zenith_account: row.source_name == "zenith"
+                        && row.auth_mode != ImportAuthMode::ApiKey,
+                    restore_notes: row.restore_notes == Some(true),
                     plan: row.plan.clone(),
                     subscription_active_until_ms: row
                         .subscription_expires_at
                         .as_deref()
-                        .and_then(parse_subscription_timestamp_ms),
+                        .and_then(parse_subscription_timestamp_text),
                 },
             )
         })
@@ -107,6 +127,33 @@ pub(in crate::local_pool::accounts) async fn confirm_local_account_import_inner(
         })
         .collect::<HashMap<_, _>>();
     let mut results = Vec::with_capacity(selected_item_ids.len());
+    let routes = BundleRoutePlan::new(&session.preview.rows);
+    let restore_notes = notes_only.iter().any(|id| selected.contains(id));
+    let has_bundle_methods = new_attempts.iter().any(|id| routes.contains(id));
+    let note_targets = if restore_notes {
+        Some(
+            BundleNoteTargets::load(state, &credentials)
+                .map_err(super::import_item_command_error)?,
+        )
+    } else if has_bundle_methods {
+        BundleNoteTargets::load(state, &credentials).ok()
+    } else {
+        None
+    };
+    // Include methods saved in an earlier attempt in the completion summary.
+    let previously_saved = note_targets
+        .as_ref()
+        .filter(|_| has_bundle_methods)
+        .into_iter()
+        .flat_map(|targets| {
+            import_items_by_id
+                .iter()
+                .filter(|&(id, item)| {
+                    routes.contains(id) && targets.find(item).is_ok_and(|matched| matched.is_some())
+                })
+                .map(|(id, _)| id.clone())
+        })
+        .collect();
     let total = selected_item_ids.len();
     let mut succeeded = 0usize;
     let mut failed = 0usize;
@@ -115,8 +162,8 @@ pub(in crate::local_pool::accounts) async fn confirm_local_account_import_inner(
     let mut batch = ConfirmImport {
         state,
         credentials: &credentials,
+        note_targets: note_targets.as_ref(),
         pending_items: &mut import_items_by_id,
-        add_to_pool: input.add_to_pool,
         discover_models: input.discover_models,
         probe_quota,
         configured_models: &configured_models,
@@ -147,7 +194,9 @@ pub(in crate::local_pool::accounts) async fn confirm_local_account_import_inner(
             Some(label),
         );
         let row_context = row_context.get(&item_id);
-        let import_result = import_confirmed_item(&mut batch, item_id, row_context).await;
+        let add_to_pool = input.add_to_pool && routes.allows_pool(&item_id);
+        let import_result =
+            import_confirmed_item(&mut batch, item_id, row_context, add_to_pool).await;
         match import_result.status {
             ImportItemStatus::Succeeded => succeeded += 1,
             ImportItemStatus::Failed => {
@@ -188,6 +237,7 @@ pub(in crate::local_pool::accounts) async fn confirm_local_account_import_inner(
         );
     }
 
+    let unlinked_groups = routes.unlinked_groups(&results, &previously_saved);
     if failed == 0 {
         sessions
             .complete(&input.session_id)
@@ -201,14 +251,23 @@ pub(in crate::local_pool::accounts) async fn confirm_local_account_import_inner(
     Ok(ConfirmAccountImportResponse {
         session_id: input.session_id,
         results,
+        unlinked_groups,
     })
+}
+
+fn can_confirm_row(row: &ImportPreviewRow) -> bool {
+    row.selectable
+        && (row.source_name != "zenith"
+            || row.auth_mode == ImportAuthMode::ApiKey
+            || !row.existing
+            || row.restore_notes == Some(true))
 }
 
 struct ConfirmImport<'a> {
     state: &'a DesktopState,
     credentials: &'a CredentialStore<NativeSecretBackend>,
+    note_targets: Option<&'a BundleNoteTargets>,
     pending_items: &'a mut HashMap<String, ParsedImportItem>,
-    add_to_pool: bool,
     discover_models: bool,
     probe_quota: bool,
     configured_models: &'a [String],
@@ -218,6 +277,7 @@ async fn import_confirmed_item(
     batch: &mut ConfirmImport<'_>,
     item_id: String,
     context: Option<&ImportRowContext>,
+    add_to_pool: bool,
 ) -> ImportItemResult {
     let Some(context) = context else {
         return ImportItemResult::failure(
@@ -243,11 +303,19 @@ async fn import_confirmed_item(
             ),
         );
     };
+    if let Some(targets) = batch.note_targets.filter(|_| context.restore_notes) {
+        return match restore_bundle_notes(batch.state, batch.credentials, &import_item, targets)
+            .await
+        {
+            Ok(imported) => ImportItemResult::account_success(item_id, imported),
+            Err(error) => ImportItemResult::failure(item_id, error),
+        };
+    }
     if context.auth_mode == ImportAuthMode::ApiKey {
         return match import_source_item(
             batch.state,
             import_item,
-            batch.add_to_pool,
+            add_to_pool,
             batch.discover_models,
             batch.configured_models,
         )
@@ -263,7 +331,7 @@ async fn import_confirmed_item(
         import_item,
         context,
         AccountImportOptions {
-            add_to_pool: batch.add_to_pool,
+            add_to_pool,
             discover_models: batch.discover_models,
             probe_quota: batch.probe_quota,
             configured_models: batch.configured_models,
@@ -272,7 +340,7 @@ async fn import_confirmed_item(
     )
     .await
     {
-        Ok((account, quota)) => ImportItemResult::account_success(item_id, account, quota),
+        Ok(imported) => ImportItemResult::account_success(item_id, imported),
         Err(error) => ImportItemResult::failure(item_id, error),
     }
 }

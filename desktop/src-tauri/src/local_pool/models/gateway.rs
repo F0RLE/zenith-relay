@@ -1,4 +1,3 @@
-use super::participant::validate_model_price_overrides;
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -6,7 +5,7 @@ use zenith_relay_core::{
     ApiModelPriceOverride, DefaultServiceTier, ModelContextPolicy,
     deserialize_model_reasoning_allowed_levels, normalize_model_context_policies,
     normalize_model_ids, normalize_model_reasoning_allowed_levels,
-    normalize_model_service_tier_overrides,
+    normalize_model_service_tier_overrides, usage::validate_model_price_overrides,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -25,6 +24,8 @@ pub struct GatewaySettings {
     /// Explicit UI associations; each connection retains its own credential authority.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub account_routes: Vec<AccountRouteGroup>,
+    #[serde(default, skip_serializing_if = "WeeklyCapacityCoverage::is_empty")]
+    pub(crate) weekly_capacity_coverage: WeeklyCapacityCoverage,
     #[serde(default)]
     pub tool_policy: zenith_relay_core::ToolPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,6 +95,7 @@ impl Default for GatewaySettings {
         Self {
             application_protocols: BTreeMap::new(),
             account_routes: Vec::new(),
+            weekly_capacity_coverage: WeeklyCapacityCoverage::default(),
             tool_policy: Default::default(),
             enabled: false,
             bind_scope: BindScope::Localhost,
@@ -129,6 +131,10 @@ impl Default for GatewaySettings {
 }
 
 impl GatewaySettings {
+    pub(in crate::local_pool) fn client_base_url(&self) -> String {
+        format!("http://{}:{}/v1", self.client_host, self.port)
+    }
+
     pub fn account_route_group(&self, account_id: &str) -> Option<&AccountRouteGroup> {
         self.account_routes
             .iter()

@@ -5,7 +5,8 @@ pub(in crate::local_pool::profiles::opencode) fn apply(
     base: &str,
     secret: &str,
     models: &[ModelSummary],
-) -> Result<(), LocalPoolError> {
+) -> Result<Vec<String>, LocalPoolError> {
+    let mut model_order = Vec::new();
     let mut groups = BTreeMap::<WireApi, Vec<ModelSummary>>::new();
     for model in models.iter().filter(|model| {
         model.enabled
@@ -28,6 +29,7 @@ pub(in crate::local_pool::profiles::opencode) fn apply(
                 supports(model, protocol)
             }
         });
+        model_order.push(model.id.clone());
         groups
             .entry(previous_protocol.unwrap_or_else(|| preferred(model)))
             .or_default()
@@ -44,7 +46,8 @@ pub(in crate::local_pool::profiles::opencode) fn apply(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    merge_groups(config, groups, false)
+    merge_groups(config, groups, false)?;
+    Ok(model_order)
 }
 
 pub(in crate::local_pool::profiles::opencode) fn apply_source(
@@ -53,7 +56,7 @@ pub(in crate::local_pool::profiles::opencode) fn apply_source(
     secret: &str,
     metadata: &ModelMetadataCatalog,
     select_connection: bool,
-) -> Result<(), LocalPoolError> {
+) -> Result<Vec<String>, LocalPoolError> {
     let routes =
         zenith_relay_core::SourceProtocolResolution::resolved_protocol_bindings_with_catalog(
             source,
@@ -113,17 +116,14 @@ pub(in crate::local_pool::profiles::opencode) fn apply_source(
             })?;
         groups.entry(protocol).or_default().push(model);
     }
+    let model_order = metadata.order_model_ids(groups.values().flatten());
     let mut generated_groups = Vec::new();
     for (protocol, _, _) in GROUPS {
         let models = groups.remove(&protocol).unwrap_or_default();
-        let mut configured = model_config_ids(&models, metadata, protocol, &endpoint_capabilities);
-        // Direct connections cannot execute Relay translations. The SDK must
-        // speak the exact native protocol declared by this source.
-        for provider_model_config in configured.values_mut() {
-            set_variants(provider_model_config, protocol);
-        }
+        let configured = model_config_ids(&models, metadata, protocol, &endpoint_capabilities);
         let generated = provider_with_models(&source.base_url, secret, configured, protocol)?;
         generated_groups.push(generated);
     }
-    merge_groups(config, generated_groups, select_connection)
+    merge_groups(config, generated_groups, select_connection)?;
+    Ok(model_order)
 }

@@ -74,6 +74,8 @@ pub(in crate::local_pool::accounts) struct ImportRowContext {
     pub(in crate::local_pool::accounts) label: String,
     pub(in crate::local_pool::accounts) auth_mode: ImportAuthMode,
     pub(in crate::local_pool::accounts) selectable: bool,
+    pub(in crate::local_pool::accounts) zenith_account: bool,
+    pub(in crate::local_pool::accounts) restore_notes: bool,
     pub(in crate::local_pool::accounts) plan: Option<String>,
     pub(in crate::local_pool::accounts) subscription_active_until_ms: Option<u64>,
 }

@@ -11,8 +11,8 @@ use zenith_relay_core::accounts::ImportAuthMode;
 
 mod account_import;
 mod account_lookup;
-mod account_policy;
-mod claims;
+mod bundle_notes;
+mod bundle_routes;
 mod confirmation;
 mod credential_material;
 mod documents;
@@ -22,19 +22,13 @@ mod persistence;
 mod policy;
 mod prepared_items;
 mod preview;
-mod refresh_state;
 mod sources;
 
 use account_import::{
     AccountImportOptions, account_import_proxy, import_account_item, import_proxy,
 };
-pub(in crate::local_pool::accounts) use account_lookup::{
-    existing_identity_index, find_existing_account,
-};
-pub(in crate::local_pool::accounts) use account_policy::{
-    apply_account_patch, validate_account_record,
-};
-pub(super) use claims::{imported_identity, parse_subscription_timestamp_ms};
+use account_lookup::existing_identity_keys;
+pub(in crate::local_pool::accounts) use account_lookup::find_existing_account;
 pub(super) use confirmation::confirm_local_account_import_inner;
 #[cfg(test)]
 pub(super) use credential_material::lookup_import_account_id;
@@ -43,11 +37,11 @@ pub(in crate::local_pool::accounts) use credential_material::{
 };
 pub use documents::StartAccountImportInput;
 pub(super) use documents::normalize_import_input;
-pub(crate) use documents::{pick_account_import_documents, read_import_documents};
+#[cfg(test)]
+pub(crate) use documents::read_import_documents;
 pub(in crate::local_pool::accounts) use errors::{
     ImportItemError, ItemResult, credential_item_error, credential_local_error,
-    import_item_command_error, import_session_error, model_failure_code, model_item_error,
-    proxy_item_error,
+    import_item_command_error, import_session_error, model_item_error, proxy_item_error,
 };
 #[cfg(test)]
 pub(super) use identity::account_id_from_check_response;
@@ -57,13 +51,10 @@ pub(super) use identity::{masked_account_identity, provider_identity_key, timest
 pub(in crate::local_pool::accounts) use persistence::persist_imported_account;
 pub(super) use policy::{
     account_model_state_is_valid, normalize_models, normalize_selected_item_ids,
-    preserve_newer_account_state, should_probe_import_quota, validate_label,
+    should_probe_import_quota, validate_label,
 };
 use prepared_items::{parsed_item_json, parsed_item_json_with_material};
-use preview::{prepare_import_preview, preview_account_import_documents};
-pub(in crate::local_pool::accounts) use refresh_state::{
-    apply_model_discovery, apply_model_discovery_failure, apply_quota_outcome,
-};
+use preview::{prepare_import_session, preview_account_import_documents};
 
 pub(super) use sources::*;
 
@@ -115,13 +106,9 @@ pub async fn start_local_account_import(
     let import_result = async {
         let (content, source_file) = normalize_import_input(input)?;
         let credentials = CredentialStore::from_backend(NativeSecretBackend);
-        let existing = existing_identity_index(&state, &credentials)?;
+        let existing = existing_identity_keys(&state, &credentials)?;
         let session = ImportSessionStore::new(state.transient_root(), NativeSecretBackend)
-            .start(
-                &content,
-                source_file.as_deref(),
-                &existing.keys().cloned().collect::<Vec<_>>(),
-            )
+            .start(&content, source_file.as_deref(), &existing)
             .map_err(import_session_error)?;
         Ok::<ImportSessionResponse, CommandError>(session.into())
     }
@@ -132,25 +119,54 @@ pub async fn start_local_account_import(
 #[tauri::command]
 pub async fn preview_local_account_import_files(
     paths: Option<Vec<PathBuf>>,
+    file_password: Option<String>,
     app: AppHandle,
     state: State<'_, DesktopState>,
-) -> CommandResult<Option<ImportSessionResponse>> {
+) -> CommandResult<Option<AccountFileReview>> {
     let started = Instant::now();
     crate::diagnostics::breadcrumb("account-import", "preview_files", &[]);
     let preview_result = async {
-        let documents = match paths {
-            Some(paths) => Some(read_import_documents(paths)?),
-            None => pick_account_import_documents(&app)?,
+        let paths = match paths {
+            Some(paths) => paths,
+            None => {
+                let selected = crate::local_pool::commands::run_blocking(move || {
+                    documents::pick_account_import_paths(&app)
+                })
+                .await?;
+                let Some(paths) = selected else {
+                    return Ok(None);
+                };
+                paths
+            }
         };
-        let Some(documents) = documents else {
-            return Ok::<Option<ImportSessionResponse>, CommandError>(None);
-        };
+        if file_password.is_none()
+            && let [path] = paths.as_slice()
+            && documents::encrypted_path(path)
+        {
+            return Ok(Some(AccountFileReview::Password {
+                password_file: path.clone(),
+            }));
+        }
+        let documents = crate::local_pool::commands::run_blocking(move || {
+            documents::read_with_password(paths, file_password)
+        })
+        .await?;
         preview_account_import_documents(documents, &state)
             .await
-            .map(Some)
+            .map(|session| Some(AccountFileReview::Session(Box::new(session))))
     }
     .await;
     record_import_command_result("preview_files_completed", started, preview_result)
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub enum AccountFileReview {
+    Password {
+        #[serde(rename = "passwordFile")]
+        password_file: PathBuf,
+    },
+    Session(Box<ImportSessionResponse>),
 }
 
 #[tauri::command]
@@ -168,26 +184,22 @@ pub async fn prepare_local_account_import(
     );
     let prepare_result = async {
         let credentials = CredentialStore::from_backend(NativeSecretBackend);
-        let existing = existing_identity_index(&state, &credentials)?;
+        let existing = existing_identity_keys(&state, &credentials)?;
         let sessions = ImportSessionStore::new(state.transient_root(), NativeSecretBackend);
         let session = sessions
-            .resume(
-                &input.session_id,
-                &existing.keys().cloned().collect::<Vec<_>>(),
-            )
+            .resume(&input.session_id, &existing)
             .map_err(import_session_error)?;
         let candidate_count = session.preview.rows.len();
         let probe_quota = should_probe_import_quota(input.probe_quota, candidate_count);
-        let (content, preview) =
-            prepare_import_preview(&state, &credentials, session, probe_quota).await?;
-        let session = sessions
-            .prepare(
-                &input.session_id,
-                content.as_deref(),
-                preview,
-                &existing.keys().cloned().collect::<Vec<_>>(),
-            )
-            .map_err(import_session_error)?;
+        let session = prepare_import_session(
+            &state,
+            &credentials,
+            &sessions,
+            session,
+            &existing,
+            probe_quota,
+        )
+        .await?;
         Ok::<_, CommandError>((session, candidate_count))
     }
     .await;

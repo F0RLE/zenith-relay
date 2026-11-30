@@ -294,7 +294,6 @@ pub fn rollback(backup_root: &Path, backup_id: &str) -> Result<RollbackResult, S
     if manifest.version != SNAPSHOT_VERSION || manifest.backup_id != backup_id {
         return Err("repair backup manifest is invalid".to_string());
     }
-    snapshot::validate_manifest_paths(&manifest, &directory)?;
     let files_restored = snapshot::restore_manifest(&manifest, &directory)?;
     Ok(RollbackResult {
         backup_id: backup_id.to_string(),

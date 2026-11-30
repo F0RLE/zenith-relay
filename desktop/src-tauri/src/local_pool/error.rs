@@ -41,6 +41,7 @@ pub struct LocalPoolError {
     pub code: ErrorCode,
     pub message: String,
     pub diagnostic: Option<Box<ErrorDiagnostics>>,
+    pub(super) sqlite_code: Option<i32>,
 }
 
 impl LocalPoolError {
@@ -49,6 +50,7 @@ impl LocalPoolError {
             code,
             message: message.into(),
             diagnostic: None,
+            sqlite_code: None,
         }
     }
 

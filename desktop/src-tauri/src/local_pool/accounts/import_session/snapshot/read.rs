@@ -11,10 +11,8 @@ use zenith_relay_core::accounts::{ImportPreview, MAX_IMPORT_ITEMS, ParsedImport,
 pub(in crate::local_pool::accounts::import_session) fn parse_stable(
     content: &str,
     source_file: Option<&str>,
-    existing_identity_keys: &[String],
 ) -> Result<(ParsedImport, Option<String>), ImportSessionError> {
-    let first = parse_import(content, source_file, existing_identity_keys)
-        .map_err(ImportSessionError::from_import)?;
+    let first = parse_import(content, source_file, &[]).map_err(ImportSessionError::from_import)?;
     let stable_source_file = first
         .preview
         .rows
@@ -23,13 +21,9 @@ pub(in crate::local_pool::accounts::import_session) fn parse_stable(
     if stable_source_file.as_deref() == source_file || source_file.is_none() {
         Ok((first, stable_source_file))
     } else {
-        parse_import(
-            content,
-            stable_source_file.as_deref(),
-            existing_identity_keys,
-        )
-        .map(|parsed| (parsed, stable_source_file))
-        .map_err(ImportSessionError::from_import)
+        parse_import(content, stable_source_file.as_deref(), &[])
+            .map(|parsed| (parsed, stable_source_file))
+            .map_err(ImportSessionError::from_import)
     }
 }
 

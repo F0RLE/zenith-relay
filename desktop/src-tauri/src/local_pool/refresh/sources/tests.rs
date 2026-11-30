@@ -3,7 +3,10 @@ use super::*;
 use crate::local_pool::store::secret_store;
 use axum::{Json, Router, http::StatusCode, routing::get};
 use serde_json::json;
-use std::{sync::atomic::AtomicUsize, time::Duration};
+use std::{
+    sync::{Arc, atomic::AtomicUsize},
+    time::Duration,
+};
 use tokio::sync::{Notify, mpsc};
 use zenith_relay_core::{
     CapabilityOrigin, CapabilityStatus, ProtocolFeature, SourceStatsStatus, WireApi,
@@ -167,11 +170,9 @@ async fn stats_readers_join_cache_and_project_without_a_second_provider_poll() {
     );
     assert_eq!(reads.load(Ordering::SeqCst), 2);
 
-    state
-        .store()
-        .unwrap()
-        .invalidate_source_refresh(&source.id)
-        .unwrap();
+    let mut moved = source.clone();
+    moved.proxy_id = Some("new-synthetic-proxy".into());
+    state.store().unwrap().upsert_source(moved).unwrap();
     let fresh_inputs = state.snapshot_inputs().await.unwrap();
     assert!(
         fresh_inputs.source_refresh[&source.id].revision
@@ -182,6 +183,43 @@ async fn stats_readers_join_cache_and_project_without_a_second_provider_poll() {
         fresh_inputs.source_refresh[&source.id].state.balance,
         RefreshStatus::Unknown
     );
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    secret_store::delete(&source.secret_ref).unwrap();
+    server.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn model_and_balance_reads_do_not_bypass_a_missing_source_proxy() {
+    let state = state();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen = reads.clone();
+    let (base_url, server) = serve(Router::new().fallback(move || {
+        let seen = seen.clone();
+        async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            StatusCode::NOT_FOUND
+        }
+    }))
+    .await;
+    let mut source = source(&base_url);
+    source.proxy_id = Some(format!("proxy_missing_{}", uuid::Uuid::new_v4().simple()));
+    state
+        .store()
+        .unwrap()
+        .upsert_source(source.clone())
+        .unwrap();
+    secret_store::save(&source.secret_ref, "synthetic-key").unwrap();
+
+    for error in [
+        request_models(&state, &source.id, true).await.unwrap_err(),
+        request_stats(&state, &source.id, true).await.unwrap_err(),
+    ] {
+        assert_eq!(error.code, ErrorCode::InvalidState);
+        assert_eq!(error.message, "source proxy is not available");
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
     secret_store::delete(&source.secret_ref).unwrap();
     server.abort();
     cleanup(state).await;
@@ -245,16 +283,23 @@ async fn missing_credentials_do_not_erase_a_same_scope_cached_observation() {
             .code,
         ErrorCode::NotFound
     );
-    let cached = cached_stats(&state, &fence, &source.base_url).unwrap();
+    let cached = cached_stats(&state, &fence.identity(), &source.base_url).unwrap();
     assert_eq!(cached.as_of_ms, empty_stats.as_of_ms);
     assert!(cached.stale);
     cleanup(state).await;
 }
 
 #[tokio::test]
-async fn late_reads_do_not_cross_key_address_deletion_or_normalization_boundaries() {
+async fn late_source_reads_cannot_commit_after_connection_or_catalog_changes() {
     for kind in [RefreshKind::Models, RefreshKind::Balance] {
-        for mutation in ["key", "address", "delete-readd", "normalized", "manual"] {
+        for mutation in [
+            "key",
+            "address",
+            "proxy",
+            "delete-readd",
+            "normalized",
+            "manual",
+        ] {
             let state = state();
             let release = Arc::new(Notify::new());
             let unblock = release.clone();
@@ -324,10 +369,15 @@ async fn late_reads_do_not_cross_key_address_deletion_or_normalization_boundarie
                         source.last_test_status = Some("manual".into());
                         store.upsert_source(source.clone()).unwrap();
                     }
-                    _ => {
+                    "proxy" => {
+                        source.proxy_id = Some("synthetic-proxy".into());
+                        store.upsert_source(source.clone()).unwrap();
+                    }
+                    "address" => {
                         source.base_url.push_str("/changed");
                         store.upsert_source(source.clone()).unwrap();
                     }
+                    _ => unreachable!(),
                 }
             }
             release.notify_one();
@@ -467,6 +517,72 @@ async fn partial_catalog_refresh_preserves_failed_history_and_recovers_on_a_vali
     assert_eq!(state.store().unwrap().source(&source.id), Some(&recovered));
     secret_store::delete(&source.secret_ref).unwrap();
     server.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn failed_catalog_publication_restores_the_saved_source_and_live_models() {
+    let state = state();
+    let (base_url, upstream) = serve(Router::new().route(
+        "/v1/models",
+        get(|| async {
+            Json(
+                json!({"data": [{"id": "replacement", "supported_endpoint_types": ["responses"]}]}),
+            )
+        }),
+    ))
+    .await;
+    let mut source = source(&base_url);
+    source.enabled = true;
+    source.in_pool = true;
+    secret_store::save(&source.secret_ref, "synthetic-key").unwrap();
+    let fence = {
+        let mut store = state.store().unwrap();
+        store.upsert_source(source.clone()).unwrap();
+        store.source_refresh_fence(&source.id).unwrap()
+    };
+    let runtime = crate::local_pool::runtime::runtime_from_store(&state)
+        .await
+        .unwrap();
+    let key = crate::local_pool::store::gateway_keys::ManagedGatewayKey::Pool
+        .ensure(&state)
+        .unwrap();
+    let address = state.gateway.start(runtime, 0).await.unwrap();
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    {
+        let mut store = state.store().unwrap();
+        let mut settings = store.gateway().clone();
+        settings.port = occupied.local_addr().unwrap().port();
+        store.replace_gateway(settings).unwrap();
+    }
+
+    let error = execute::execute(&state, &fence, RefreshKind::Models, true)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::GatewayUnavailable);
+    assert_eq!(state.gateway.address().await, Some(address));
+    let runtime = state.gateway.runtime().await.unwrap();
+    assert_eq!(
+        runtime.visible_models_for_secret(
+            &key.secret,
+            &[WireApi::Responses],
+            super::super::current_time_ms()
+        ),
+        source.models
+    );
+    {
+        let store = state.store().unwrap();
+        assert_eq!(store.source(&source.id), Some(&source));
+        assert!(store.ensure_source_refresh_current(&fence).is_err());
+    }
+
+    drop(runtime);
+    state.gateway.stop().await;
+    for key in state.store().unwrap().keys() {
+        secret_store::delete(&key.secret_ref).unwrap();
+    }
+    secret_store::delete(&source.secret_ref).unwrap();
+    upstream.abort();
     cleanup(state).await;
 }
 

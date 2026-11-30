@@ -3,6 +3,7 @@ pub(in crate::local_pool) mod gateway_keys;
 mod persistence;
 mod records;
 mod refresh;
+mod refresh_revisions;
 mod retired_accounts;
 mod source_refresh;
 pub(crate) use source_refresh::SourceRefreshFence;
@@ -24,6 +25,7 @@ use crate::{
 };
 pub(crate) use persistence::migrate_database_layout;
 use persistence::serialize_state;
+pub(in crate::local_pool) use records::PoolMembershipPatch;
 pub(crate) use refresh::{AccountRefreshFence, AppliedAccountRefresh};
 use refresh::{RefreshRevisions, STATE_REFRESH_REVISIONS};
 use std::{path::PathBuf, sync::Arc};

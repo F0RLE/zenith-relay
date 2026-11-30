@@ -8,6 +8,7 @@ mod direct_capabilities;
 mod installed_wire;
 mod memory_model;
 mod model_catalog;
+mod projection_attach;
 mod reasoning;
 mod recovery;
 mod snapshots;
@@ -41,9 +42,17 @@ struct FailingDeleteSecrets(MemorySecrets);
 #[derive(Default)]
 struct SwitchFaultSecrets {
     memory: MemorySecrets,
+    loads: Mutex<HashMap<String, usize>>,
     fail_projection_save: Mutex<bool>,
     fail_delete_at: Mutex<Option<usize>>,
     external_config: Mutex<Option<PathBuf>>,
+}
+
+impl SwitchFaultSecrets {
+    fn loads_of(&self, secret_ref: &str) -> usize {
+        let loads = self.loads.lock().unwrap();
+        loads.get(secret_ref).copied().unwrap_or(0)
+    }
 }
 
 impl SecretBackend for SwitchFaultSecrets {
@@ -63,6 +72,12 @@ impl SecretBackend for SwitchFaultSecrets {
     }
 
     fn load(&self, secret_ref: &str) -> Result<Option<String>> {
+        *self
+            .loads
+            .lock()
+            .unwrap()
+            .entry(secret_ref.to_owned())
+            .or_default() += 1;
         self.memory.load(secret_ref)
     }
 

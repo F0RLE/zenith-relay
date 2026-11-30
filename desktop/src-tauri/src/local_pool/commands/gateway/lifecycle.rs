@@ -4,9 +4,11 @@ use super::super::{
 };
 use crate::local_pool::{
     error::{CommandError, ErrorCode, LocalPoolError},
-    models::LocalPoolSnapshot,
     state::DesktopState,
-    store::secret_store,
+    store::{
+        gateway_keys::{LoadedGatewayKey, ManagedGatewayKey, new_local_gateway_api_key},
+        secret_store,
+    },
 };
 use tauri::{AppHandle, State};
 
@@ -14,7 +16,7 @@ use tauri::{AppHandle, State};
 pub async fn start_local_gateway(
     app: AppHandle,
     state: State<'_, DesktopState>,
-) -> Result<LocalPoolSnapshot, CommandError> {
+) -> Result<(), CommandError> {
     let start_result = async {
         let _mutation = state.setup_guard().await;
         let runtime = runtime_from_store(&state).await?;
@@ -29,7 +31,7 @@ pub async fn start_local_gateway(
             return Err(error.into());
         }
         super::super::queue_active_client_catalog_refresh(&state);
-        state.snapshot().await.map_err(Into::into)
+        Ok(())
     }
     .await;
     crate::tray::refresh_tray(&app).await;
@@ -40,12 +42,12 @@ pub async fn start_local_gateway(
 pub async fn stop_local_gateway(
     app: AppHandle,
     state: State<'_, DesktopState>,
-) -> Result<LocalPoolSnapshot, CommandError> {
+) -> Result<(), CommandError> {
     let stop_result = async {
         let _mutation = state.setup_guard().await;
         state.store()?.set_gateway_enabled(false)?;
         state.gateway.stop().await;
-        state.snapshot().await.map_err(Into::into)
+        Ok(())
     }
     .await;
     crate::tray::refresh_tray(&app).await;
@@ -53,33 +55,31 @@ pub async fn stop_local_gateway(
 }
 
 #[tauri::command]
-pub async fn restart_local_gateway(
-    state: State<'_, DesktopState>,
-) -> Result<LocalPoolSnapshot, CommandError> {
+pub async fn restart_local_gateway(state: State<'_, DesktopState>) -> Result<(), CommandError> {
     let _mutation = state.setup_guard().await;
     if state.gateway.address().await.is_none() {
         return Err(gateway_not_running().into());
     }
     let gateway = state.store()?.gateway().clone();
     sync_gateway_or_rollback(&state, gateway).await?;
-    state.snapshot().await.map_err(Into::into)
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn update_local_gateway_port(
     port: u16,
     state: State<'_, DesktopState>,
-) -> Result<LocalPoolSnapshot, CommandError> {
+) -> Result<(), CommandError> {
     let _mutation = state.setup_guard().await;
     let old_gateway = state.store()?.gateway().clone();
     if old_gateway.port == port {
-        return state.snapshot().await.map_err(Into::into);
+        return Ok(());
     }
     let mut gateway = old_gateway.clone();
     gateway.port = port;
     state.store()?.replace_gateway(gateway)?;
     sync_gateway_or_rollback(&state, old_gateway).await?;
-    state.snapshot().await.map_err(Into::into)
+    Ok(())
 }
 
 #[tauri::command]
@@ -88,12 +88,7 @@ pub async fn reveal_local_gateway_api_key(
     state: State<'_, DesktopState>,
 ) -> Result<String, CommandError> {
     let _mutation = state.setup_guard().await;
-    let key = if network.unwrap_or(false) {
-        super::super::pool::ensure_lan_gateway_key(&state)?
-    } else {
-        super::super::pool::ensure_system_gateway_key(&state)?
-    };
-    Ok(super::super::pool::ensure_local_gateway_key_secret(&key)?)
+    Ok(requested_gateway_key(network).ensure(&state)?.secret)
 }
 
 #[tauri::command]
@@ -102,29 +97,28 @@ pub async fn rotate_local_gateway_api_key(
     state: State<'_, DesktopState>,
 ) -> Result<String, CommandError> {
     let _mutation = state.setup_guard().await;
-    rotate_gateway_api_key(&state, network.unwrap_or(false))
+    rotate_gateway_api_key(&state, requested_gateway_key(network))
         .await
         .map_err(Into::into)
 }
 
-#[cfg(test)]
-async fn rotate_system_gateway_api_key(
-    state: &DesktopState,
-) -> crate::local_pool::error::Result<String> {
-    rotate_gateway_api_key(state, false).await
+fn requested_gateway_key(network: Option<bool>) -> ManagedGatewayKey {
+    if network.unwrap_or(false) {
+        ManagedGatewayKey::Lan
+    } else {
+        ManagedGatewayKey::Pool
+    }
 }
 
 async fn rotate_gateway_api_key(
     state: &DesktopState,
-    network: bool,
+    kind: ManagedGatewayKey,
 ) -> crate::local_pool::error::Result<String> {
-    let key = if network {
-        super::super::pool::ensure_lan_gateway_key(state)?
-    } else {
-        super::super::pool::ensure_system_gateway_key(state)?
-    };
-    let old_secret = super::super::pool::ensure_local_gateway_key_secret(&key)?;
-    let new_secret = super::super::pool::new_local_gateway_api_key();
+    let LoadedGatewayKey {
+        record,
+        secret: old_secret,
+    } = kind.ensure(state)?;
+    let new_secret = new_local_gateway_api_key();
     // The principal changes before the replacement listener starts. Do not
     // let requests authenticated with the old secret dispatch in that gap.
     let (account_ids, source_ids) = {
@@ -144,8 +138,8 @@ async fn rotate_gateway_api_key(
     };
     let runtime = state.gateway.runtime().await;
     let _dispatch_fences = fence_runtime_candidates(runtime.as_deref(), &account_ids, &source_ids);
-    secret_store::save(&key.secret_ref, &new_secret)?;
-    restart_after_secret_change(state, &key.secret_ref, &old_secret).await?;
+    secret_store::save(&record.secret_ref, &new_secret)?;
+    restart_after_secret_change(state, &record.secret_ref, &old_secret).await?;
     Ok(new_secret)
 }
 
@@ -212,21 +206,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rotating_the_local_gateway_key_replaces_the_stored_secret() {
+    async fn rotating_the_local_gateway_key_revokes_the_old_secret_on_the_same_listener() {
+        use crate::launcher::settings::Application;
+        use reqwest::StatusCode;
+
         let root = crate::files::test_temp_root("key-rotation");
         let state = DesktopState::open(root.clone()).unwrap();
-        let key = super::super::super::pool::ensure_system_gateway_key(&state).unwrap();
-        let old_secret = super::super::super::pool::ensure_local_gateway_key_secret(&key).unwrap();
+        let runtime = runtime_from_store(&state).await.unwrap();
+        let address = state.gateway.start(runtime, 0).await.unwrap();
+        let mut settings = state.store().unwrap().gateway().clone();
+        settings.port = address.port();
+        state.store().unwrap().replace_gateway(settings).unwrap();
+        let key = ManagedGatewayKey::Pool.ensure(&state).unwrap();
+        let app = ManagedGatewayKey::Application(Application::Chatgpt)
+            .ensure(&state)
+            .unwrap();
+        let client = reqwest::Client::new();
+        let url = format!("http://{address}/v1/models");
+        let request = |secret: &str| client.get(&url).bearer_auth(secret);
+        let before = request(&key.secret).send().await.unwrap();
+        assert_eq!(before.status(), StatusCode::OK);
+        before.bytes().await.unwrap();
 
-        let new_secret = rotate_system_gateway_api_key(&state).await.unwrap();
+        let new_secret = rotate_gateway_api_key(&state, ManagedGatewayKey::Pool)
+            .await
+            .unwrap();
 
-        assert_ne!(new_secret, old_secret);
+        assert_eq!(state.gateway.address().await, Some(address));
+        assert_ne!(new_secret, key.secret);
         assert_eq!(
-            secret_store::load(&key.secret_ref).unwrap().as_deref(),
+            secret_store::load(&key.record.secret_ref)
+                .unwrap()
+                .as_deref(),
             Some(new_secret.as_str())
         );
+        for (secret, status) in [
+            (&key.secret, StatusCode::UNAUTHORIZED),
+            (&new_secret, StatusCode::OK),
+            (&app.secret, StatusCode::OK),
+        ] {
+            let response = request(secret).send().await.unwrap();
+            assert_eq!(response.status(), status);
+            response.bytes().await.unwrap();
+        }
 
-        secret_store::delete(&key.secret_ref).unwrap();
+        drop(client);
+        state.gateway.stop().await;
+        for key in state.store().unwrap().keys() {
+            secret_store::delete(&key.secret_ref).unwrap();
+        }
         drop(state);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -235,24 +263,22 @@ mod tests {
     async fn rotating_network_key_preserves_local_application_key() {
         let root = crate::files::test_temp_root("network-key");
         let state = DesktopState::open(root.clone()).unwrap();
-        let pool = super::super::super::pool::ensure_system_gateway_key(&state).unwrap();
-        let local_secret =
-            super::super::super::pool::ensure_local_gateway_key_secret(&pool).unwrap();
-        let network = super::super::super::pool::ensure_lan_gateway_key(&state).unwrap();
-        let old_secret =
-            super::super::super::pool::ensure_local_gateway_key_secret(&network).unwrap();
-        let new_secret = rotate_gateway_api_key(&state, true).await.unwrap();
-        assert_ne!(old_secret, new_secret);
+        let pool = ManagedGatewayKey::Pool.ensure(&state).unwrap();
+        let network = ManagedGatewayKey::Lan.ensure(&state).unwrap();
+        let new_secret = rotate_gateway_api_key(&state, ManagedGatewayKey::Lan)
+            .await
+            .unwrap();
+        assert_ne!(network.secret, new_secret);
         assert_eq!(
-            secret_store::load(&network.secret_ref).unwrap(),
+            secret_store::load(&network.record.secret_ref).unwrap(),
             Some(new_secret)
         );
         assert_eq!(
-            secret_store::load(&pool.secret_ref).unwrap(),
-            Some(local_secret)
+            secret_store::load(&pool.record.secret_ref).unwrap(),
+            Some(pool.secret)
         );
-        secret_store::delete(&pool.secret_ref).unwrap();
-        secret_store::delete(&network.secret_ref).unwrap();
+        secret_store::delete(&pool.record.secret_ref).unwrap();
+        secret_store::delete(&network.record.secret_ref).unwrap();
         drop(state);
         std::fs::remove_dir_all(root).unwrap();
     }

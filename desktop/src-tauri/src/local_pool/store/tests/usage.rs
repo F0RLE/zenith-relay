@@ -1,4 +1,5 @@
 use super::*;
+use crate::local_pool::accounts::records::AccountPoolMembership;
 
 fn seeded() -> (PathBuf, LocalPoolStore, rusqlite::Connection) {
     let root = temp_root();
@@ -25,6 +26,127 @@ fn seeded() -> (PathBuf, LocalPoolStore, rusqlite::Connection) {
 }
 
 #[test]
+fn mixed_membership_is_atomic_and_rollback_keeps_new_usage() {
+    let (root, mut store, connection) = seeded();
+    let mut member = store.account("a").unwrap().clone();
+    member.image_pool_enabled = true;
+    store.upsert_account(member.clone()).unwrap();
+    let source = store.sources()[0].clone();
+    let previous = PoolMembershipPatch {
+        accounts: BTreeMap::from([("a".into(), AccountPoolMembership::from_record(&member))]),
+        sources: BTreeMap::from([(source.id.clone(), source.in_pool)]),
+    };
+    let removal = PoolMembershipPatch {
+        accounts: BTreeMap::from([(
+            "a".into(),
+            AccountPoolMembership::requested("a", false).unwrap(),
+        )]),
+        sources: BTreeMap::from([(source.id.clone(), false)]),
+    };
+
+    let previous_rows = store.database().state_json_entries().unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_membership_write BEFORE UPDATE ON app_state
+             WHEN NEW.key = 'accounts'
+             BEGIN SELECT RAISE(ABORT, 'synthetic membership write failure'); END;",
+        )
+        .unwrap();
+    let error = store.write_pool_membership(&removal).unwrap_err();
+    assert!(error.message.contains("synthetic membership write failure"));
+    assert_eq!(store.account("a"), Some(&member));
+    assert_eq!(store.sources(), std::slice::from_ref(&source));
+    assert_eq!(
+        store.database().state_json_entries().unwrap(),
+        previous_rows
+    );
+    connection
+        .execute_batch("DROP TRIGGER reject_membership_write")
+        .unwrap();
+
+    store.write_pool_membership(&removal).unwrap();
+    let mut observed = store.account("a").unwrap().clone();
+    assert!(!observed.account.in_pool);
+    assert!(!observed.image_pool_enabled);
+    assert!(!store.source(&source.id).unwrap().in_pool);
+    let mut other = store.account("b").unwrap().clone();
+    observed.account.last_used_at_ms = Some(123);
+    observed.account.quota.updated_at_ms = Some(123);
+    other.account.last_used_at_ms = Some(456);
+    for account in [observed.clone(), other.clone()] {
+        store
+            .persist_account_usage(account, "key", "2026-10-25T00:00:01Z", None)
+            .unwrap();
+    }
+    let seen_at = "2026-10-25T00:00:02Z";
+    store.touch_usage("key", &source.id, seen_at).unwrap();
+    store.write_pool_membership(&previous).unwrap();
+    drop(connection);
+    drop(store);
+
+    let reopened = LocalPoolStore::open(root.clone()).unwrap();
+    observed.account.in_pool = true;
+    observed.image_pool_enabled = true;
+    assert_eq!(reopened.account("a"), Some(&observed));
+    assert_eq!(reopened.account("b"), Some(&other));
+    assert!(reopened.source(&source.id).unwrap().in_pool);
+    for last_used_at in [
+        &reopened.source(&source.id).unwrap().last_used_at,
+        &reopened.key("key").unwrap().last_used_at,
+    ] {
+        assert_eq!(last_used_at.as_deref(), Some(seen_at));
+    }
+    drop(reopened);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn key_and_automation_writes_keep_other_inventory_in_place() {
+    let (root, mut store, connection) = seeded();
+    let source_id = store.sources()[0].id.clone();
+    let seen_at = "2026-10-25T00:00:01Z";
+    store.touch_usage("key", &source_id, seen_at).unwrap();
+    let (_, source_fence) = store.source_refresh_scope(&source_id).unwrap();
+    let (_, account_fence) = store.account_refresh_scope("a").unwrap();
+    let accounts = store.accounts().as_ptr();
+    let sources = store.sources().as_ptr();
+    let changes = store.refresh_changes();
+
+    let mut key = store.keys()[0].clone();
+    key.label = "Updated".into();
+    store.upsert_key(key.clone()).unwrap();
+    assert_eq!(store.accounts().as_ptr(), accounts);
+    assert_eq!(store.sources().as_ptr(), sources);
+    let keys = store.keys().as_ptr();
+
+    let mut automations = store.automations().clone();
+    automations.weekly_reset_fingerprints = BTreeMap::from([("synthetic".into(), "reset".into())]);
+    store.replace_automations(automations.clone()).unwrap();
+    assert_eq!(store.accounts().as_ptr(), accounts);
+    assert_eq!(store.sources().as_ptr(), sources);
+    assert_eq!(store.keys().as_ptr(), keys);
+    assert!(!changes.has_changed().unwrap());
+    drop(store);
+
+    let reopened = LocalPoolStore::open(root.clone()).unwrap();
+    assert_eq!(reopened.key("key"), Some(&key));
+    assert_eq!(reopened.automations(), &automations);
+    assert_eq!(
+        reopened.source(&source_id).unwrap().last_used_at.as_deref(),
+        Some(seen_at)
+    );
+    reopened
+        .ensure_account_refresh_current(&account_fence)
+        .unwrap();
+    reopened
+        .ensure_source_refresh_current(&source_fence)
+        .unwrap();
+    drop(reopened);
+    drop(connection);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn usage_items_survive_restart_without_rewriting_inventory_or_refresh_identity() {
     let (root, mut store, connection) = seeded();
     let base: String = connection
@@ -35,16 +157,12 @@ fn usage_items_survive_restart_without_rewriting_inventory_or_refresh_identity()
         )
         .unwrap();
     let changes = store.refresh_changes();
-    let (mut account, fence) = store.account_refresh_scope("a").unwrap();
+    let (account, fence) = store.account_refresh_scope("a").unwrap();
+    let mut account = account.clone();
     account.account.last_used_at_ms = Some(123);
     account.account.quota.updated_at_ms = Some(123);
     store
-        .persist_account_usage(
-            account.clone(),
-            "key",
-            "2026-10-25T00:00:01Z",
-            store.automations().clone(),
-        )
+        .persist_account_usage(account.clone(), "key", "2026-10-25T00:00:01Z", None)
         .unwrap();
     assert!(!changes.has_changed().unwrap());
     store.ensure_account_refresh_current(&fence).unwrap();
@@ -61,12 +179,7 @@ fn usage_items_survive_restart_without_rewriting_inventory_or_refresh_identity()
     let mut b = store.account("b").unwrap().clone();
     b.account.last_used_at_ms = Some(456);
     store
-        .persist_account_usage(
-            b.clone(),
-            "key",
-            "2026-10-25T00:00:02Z",
-            store.automations().clone(),
-        )
+        .persist_account_usage(b.clone(), "key", "2026-10-25T00:00:02Z", None)
         .unwrap();
     let source_id = store.sources()[0].id.clone();
     store
@@ -119,12 +232,7 @@ fn delayed_usage_preserves_latest_key_and_source_times_across_restart() {
     for older in ["2026-10-25T00:00:01Z", "2026-10-25T01:00:02+01:00"] {
         store.touch_usage("key", &source_id, older).unwrap();
         store
-            .persist_account_usage(
-                store.account("a").unwrap().clone(),
-                "key",
-                older,
-                store.automations().clone(),
-            )
+            .persist_account_usage(store.account("a").unwrap().clone(), "key", older, None)
             .unwrap();
         assert_eq!(store.keys()[0].last_used_at.as_deref(), Some(latest));
         assert_eq!(store.sources()[0].last_used_at.as_deref(), Some(latest));
@@ -159,12 +267,7 @@ fn failed_usage_item_commit_preserves_memory_and_all_persisted_items() {
     next.account.last_used_at_ms = Some(123);
     assert!(
         store
-            .persist_account_usage(
-                next,
-                "key",
-                "2026-10-25T00:00:01Z",
-                store.automations().clone()
-            )
+            .persist_account_usage(next, "key", "2026-10-25T00:00:01Z", None)
             .is_err()
     );
     assert_eq!(store.account("a"), Some(&original));
@@ -183,12 +286,7 @@ fn failed_usage_item_commit_preserves_memory_and_all_persisted_items() {
     next.account.enabled = !next.account.enabled;
     assert!(
         store
-            .persist_account_usage(
-                next,
-                "key",
-                "2026-10-25T00:00:01Z",
-                store.automations().clone()
-            )
+            .persist_account_usage(next, "key", "2026-10-25T00:00:01Z", None)
             .is_err()
     );
     let mut next = original;
@@ -196,12 +294,7 @@ fn failed_usage_item_commit_preserves_memory_and_all_persisted_items() {
         AccountAuthState::RequiresReauth(zenith_relay_core::accounts::ReauthReason::InvalidGrant);
     let changes = store.refresh_changes();
     store
-        .persist_account_usage(
-            next,
-            "key",
-            "2026-10-25T00:00:02Z",
-            store.automations().clone(),
-        )
+        .persist_account_usage(next, "key", "2026-10-25T00:00:02Z", None)
         .unwrap();
     assert!(changes.has_changed().unwrap());
     drop(store);
@@ -267,12 +360,7 @@ fn measure_usage_inventory_writes() {
                 account.account.last_used_at_ms = Some(sequence);
                 if mode == "single_item" {
                     store
-                        .persist_account_usage(
-                            account,
-                            "unused-key",
-                            "2026-10-25T00:00:00Z",
-                            store.automations().clone(),
-                        )
+                        .persist_account_usage(account, "unused-key", "2026-10-25T00:00:00Z", None)
                         .unwrap();
                 } else {
                     let mut accounts = store.accounts().to_vec();

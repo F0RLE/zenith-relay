@@ -170,7 +170,20 @@ pub(super) fn backup_path(backup_root: &Path) -> PathBuf {
     backup_root.join("codex-default.json")
 }
 
+pub(super) struct LocalBackupSnapshot {
+    pub(super) path: PathBuf,
+    pub(super) bytes: Option<Vec<u8>>,
+    pub(super) backup: ProfileBackup,
+}
+
 pub(super) fn local_backup(codex_home: &Path, backup_root: &Path) -> Result<Option<ProfileBackup>> {
+    Ok(local_backup_snapshot(codex_home, backup_root)?.map(|snapshot| snapshot.backup))
+}
+
+pub(super) fn local_backup_snapshot(
+    codex_home: &Path,
+    backup_root: &Path,
+) -> Result<Option<LocalBackupSnapshot>> {
     let backup_path = backup_path(backup_root);
     let mut backup_snapshot = read_optional_bytes(&backup_path)?;
     let Some(mut backup) = parse_backup_snapshot(&backup_snapshot, &backup_path)? else {
@@ -232,7 +245,11 @@ pub(super) fn local_backup(codex_home: &Path, backup_root: &Path) -> Result<Opti
             format!("ChatGPT local gateway profile backup cannot be restored: {reason}"),
         ));
     }
-    Ok(Some(backup))
+    Ok(Some(LocalBackupSnapshot {
+        path: backup_path,
+        bytes: backup_snapshot,
+        backup,
+    }))
 }
 
 fn migrate_legacy_managed_catalog_metadata(

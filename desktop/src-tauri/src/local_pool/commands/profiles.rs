@@ -12,7 +12,6 @@ use crate::{
             records::{candidate_health, candidate_quota_with_stale_after},
         },
         error::{CommandError, ErrorCode, LocalPoolError, Result as LocalResult},
-        models::LocalPoolSnapshot,
         profiles::{catalog, codex, snapshots},
         state::DesktopState,
         store::secret_store,

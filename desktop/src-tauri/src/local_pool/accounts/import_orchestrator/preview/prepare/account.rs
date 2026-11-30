@@ -1,13 +1,15 @@
 use super::super::super::ImportedCredentialMaterial;
 use super::super::*;
 use super::{PreviewItemFailure, mark_preview_quota_failed, reject_preview_item};
+use serde_json::{Map, Value};
+use zenith_relay_core::providers::chatgpt::parse_subscription_timestamp_text;
 
 pub(super) enum AccountPreviewStep {
     Skipped {
         credentials_changed: bool,
     },
     Prepared {
-        prepared_json: serde_json::Value,
+        prepared_json: Value,
         credentials_changed: bool,
     },
 }
@@ -23,7 +25,7 @@ pub(super) struct AccountPreviewInput<'a> {
     pub(super) index: usize,
     pub(super) row: &'a mut zenith_relay_core::accounts::ImportPreviewRow,
     pub(super) import_item: zenith_relay_core::accounts::ParsedImportItem,
-    pub(super) original_json: serde_json::Value,
+    pub(super) original_json: Map<String, Value>,
     pub(super) prepared_identity_keys: &'a mut HashSet<String>,
 }
 
@@ -82,7 +84,7 @@ pub(super) async fn prepare_account_preview_item(
         plan_hint.as_deref(),
         row.subscription_expires_at
             .as_deref()
-            .and_then(parse_subscription_timestamp_ms),
+            .and_then(parse_subscription_timestamp_text),
         import_proxy,
         settings.quota_request_timeout_seconds,
         state.account_check_url(),

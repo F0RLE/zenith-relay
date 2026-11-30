@@ -18,7 +18,7 @@ pub(in crate::local_pool::profiles::codex) fn restore(
 /// when present; older backups merge only the managed auth and config leaves.
 pub(in crate::local_pool::profiles::codex) fn restore_from_backup(
     secret_ref: Option<&str>,
-    document: &DocumentMut,
+    legacy_config: impl FnOnce() -> String,
     config: (&Path, &Option<Vec<u8>>),
     auth: (&Path, &Option<Vec<u8>>),
     auth_matches_managed: bool,
@@ -37,7 +37,7 @@ pub(in crate::local_pool::profiles::codex) fn restore_from_backup(
             secrets,
         ),
         None => Ok(UserProfileSnapshot {
-            config: Some(document.to_string()),
+            config: Some(legacy_config()),
             auth: if auth_matches_managed {
                 super::auth::merge_auth(snapshot_text(auth.1, auth.0)?, previous_auth)?
             } else {

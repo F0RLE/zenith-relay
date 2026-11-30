@@ -1,4 +1,3 @@
-use crate::local_pool::error::LocalPoolError;
 use serde_json::{Map, Value, json};
 use zenith_relay_core::{
     CapabilityStatus, ModelEndpointCapability, ProtocolFeature, WireApi,
@@ -6,37 +5,30 @@ use zenith_relay_core::{
     protocol::{ModelProtocolRoute, ModelSummary},
 };
 
-/// Use the canonical management projection consumed by the UI. It already
-/// applies pool membership, model rules, hidden models and display order, so
-/// integrations cannot drift from Relay's own model catalog.
-pub(super) fn model_ids(models: &[ModelSummary]) -> Vec<ModelSummary> {
-    models
-        .iter()
-        .filter(|model| {
-            model.enabled
-                && model.protocol_routes.iter().any(|route| {
-                    super::protocols::supports_sdk(route.client_wire_api)
-                        && super::protocols::supports_streaming(route)
-                })
-        })
-        .cloned()
-        .collect()
-}
-
-pub(super) fn capability_config(
+fn capability_config(
     id: &str,
     capabilities: &ModelCapabilities,
     levels: &[String],
+    protocol: WireApi,
+    route_allows_images: bool,
 ) -> Value {
+    let images = route_allows_images && capabilities.attachment != Some(false);
+    let input = capabilities
+        .input_modalities
+        .iter()
+        .filter(|mode| images || !mode.eq_ignore_ascii_case("image"))
+        .collect::<Vec<_>>();
     let mut capability_json = json!({
         "name": id,
-        "attachment": capabilities.attachment.unwrap_or_else(|| capabilities.input_modalities.iter().any(|mode| mode != "text")),
-        "reasoning": capabilities.reasoning == Some(true),
-        "tool_call": capabilities.tool_call == Some(true),
-        "modalities": {"input": capabilities.input_modalities, "output": capabilities.output_modalities}
+        "capabilities": {
+            "reasoning": reasoning_config(capabilities.reasoning == Some(true), levels, protocol),
+            "tools": capabilities.tool_call == Some(true),
+            "input": input,
+            "output": capabilities.output_modalities,
+        },
     });
     if let Some(temperature) = capabilities.temperature {
-        capability_json["temperature"] = json!(temperature);
+        capability_json["capabilities"]["temperature"] = temperature.into();
     }
     if let (Some(context_limit), Some(output_limit)) =
         (capabilities.context_limit, capabilities.output_limit)
@@ -47,73 +39,40 @@ pub(super) fn capability_config(
             capability_json["limit"]["input"] = json!(input.min(context_limit));
         }
     }
-    if capabilities.reasoning == Some(true) && !levels.is_empty() {
-        capability_json["variants"] = Value::Object(
-            levels
-                .iter()
-                .map(|level| (level.clone(), json!({"reasoningEffort": level})))
-                .collect(),
-        );
-    }
-    if capabilities.attachment == Some(false) {
-        restrict_image_input(&mut capability_json);
-    }
     capability_json
 }
 
-pub(super) fn restrict_capability_config(
-    configured: &mut Value,
-    unsupported: impl Fn(ProtocolFeature) -> bool,
-) {
-    for (field, feature) in [
-        ("tool_call", ProtocolFeature::FunctionTools),
-        ("reasoning", ProtocolFeature::Reasoning),
-    ] {
-        if unsupported(feature) {
-            configured[field] = false.into();
-        }
+fn reasoning_config(supported: bool, levels: &[String], protocol: WireApi) -> Value {
+    let mut reasoning = json!({"supported": supported});
+    if !supported {
+        return reasoning;
     }
-    if unsupported(ProtocolFeature::Images) {
-        restrict_image_input(configured);
+    let efforts = levels
+        .iter()
+        .filter(|level| match protocol {
+            WireApi::Messages => matches!(
+                level.as_str(),
+                "none" | "low" | "medium" | "high" | "xhigh" | "max"
+            ),
+            WireApi::Gemini => matches!(level.as_str(), "minimal" | "low" | "medium" | "high"),
+            _ => level.as_str() != "default",
+        })
+        .collect::<Vec<_>>();
+    // Gemini's "none" uses a zero budget, not a thinking level. An explicit
+    // empty effort list keeps the toggle from also generating "thinking".
+    let gemini_off = protocol == WireApi::Gemini && levels.iter().any(|level| level == "none");
+    if gemini_off {
+        reasoning["toggle"] = true.into();
     }
-}
-
-fn restrict_image_input(configured: &mut Value) {
-    let Some(input) = configured
-        .pointer_mut("/modalities/input")
-        .and_then(Value::as_array_mut)
-    else {
-        return;
-    };
-    input.retain(|mode| {
-        !mode
-            .as_str()
-            .is_some_and(|mode| mode.eq_ignore_ascii_case("image"))
-    });
-    let text_only = input.iter().all(|mode| {
-        mode.as_str()
-            .is_some_and(|mode| mode.eq_ignore_ascii_case("text"))
-    });
-    if text_only {
-        configured["attachment"] = false.into();
+    if gemini_off || !efforts.is_empty() {
+        reasoning["effort"] = json!(efforts);
     }
-}
-
-#[cfg(test)]
-pub(super) fn model_config(models: &[ModelSummary]) -> Map<String, Value> {
-    model_config_for_scope(models, None)
+    reasoning
 }
 
 pub(super) fn model_config_for_protocol(
     models: &[ModelSummary],
     protocol: WireApi,
-) -> Map<String, Value> {
-    model_config_for_scope(models, Some(protocol))
-}
-
-fn model_config_for_scope(
-    models: &[ModelSummary],
-    protocol: Option<WireApi>,
 ) -> Map<String, Value> {
     models
         .iter()
@@ -147,30 +106,28 @@ fn model_config_for_scope(
                             .map_or(capabilities.context_limit, |windows| windows.maximum_tokens),
                     );
             }
-            if let Some(protocol) = protocol {
-                capabilities = ModelProtocolRoute::capabilities_for_client(
-                    &model.protocol_routes,
-                    protocol,
-                    &capabilities,
-                )?;
-            }
-            let supported_levels = if protocol.is_some() {
-                &capabilities.reasoning_effort_levels
-            } else if model.reasoning_supported_levels.is_empty() {
-                &model.catalog_reasoning_effort_levels
-            } else {
-                &model.reasoning_supported_levels
-            };
-            let levels = supported_levels
+            let capabilities = ModelProtocolRoute::capabilities_for_client(
+                &model.protocol_routes,
+                protocol,
+                &capabilities,
+            )?;
+            let levels = capabilities
+                .reasoning_effort_levels
                 .iter()
                 .filter(|level| {
                     !model.reasoning_configurable || model.reasoning_allowed_levels.contains(level)
                 })
                 .cloned()
                 .collect::<Vec<_>>();
+            let images = model.protocol_routes.iter().any(|route| {
+                route.client_wire_api == protocol
+                    && super::protocols::supports_streaming(route)
+                    && route.features.get(&ProtocolFeature::Images)
+                        != Some(&CapabilityStatus::Unsupported)
+            });
             Some((
                 model.id.clone(),
-                capability_config(&model.id, &capabilities, &levels),
+                capability_config(&model.id, &capabilities, &levels, protocol, images),
             ))
         })
         .collect()
@@ -191,12 +148,17 @@ pub(super) fn model_config_ids(
             if capabilities.streaming == Some(false) {
                 return None;
             }
-            let features = capabilities.protocol_features_for_route(endpoint);
-            let mut configured =
-                capability_config(model, &capabilities, &capabilities.reasoning_effort_levels);
-            restrict_capability_config(&mut configured, |feature| {
-                features.get(&feature) == Some(&CapabilityStatus::Unsupported)
-            });
+            let images = capabilities
+                .protocol_features_for_route(endpoint)
+                .get(&ProtocolFeature::Images)
+                != Some(&CapabilityStatus::Unsupported);
+            let configured = capability_config(
+                model,
+                &capabilities,
+                &capabilities.reasoning_effort_levels,
+                protocol,
+                images,
+            );
             Some((model.clone(), configured))
         })
         .collect()
@@ -212,26 +174,4 @@ pub(super) fn source_model_endpoint<'a>(
         endpoint.upstream_wire_api == protocol
             && zenith_relay_core::model_id_key(&endpoint.model_id) == model
     })
-}
-
-#[cfg(test)]
-pub(super) fn managed_provider(base_url: &str, secret: &str, models: &[ModelSummary]) -> Value {
-    json!({
-        "npm": super::PROVIDER_NPM,
-        "name": "Zenith Relay",
-        "options": {
-            "baseURL": base_url,
-            "apiKey": secret,
-        },
-        "models": model_config(models),
-    })
-}
-
-pub(super) fn apply_managed_provider(
-    config: &mut Map<String, Value>,
-    base_url: &str,
-    secret: &str,
-    models: &[ModelSummary],
-) -> Result<(), LocalPoolError> {
-    super::protocols::apply(config, base_url, secret, models)
 }

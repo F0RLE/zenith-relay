@@ -3,6 +3,7 @@
 use super::UsageLog;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use zenith_relay_core::usage::TransportMode;
 
 const MAX_REPORT_BYTES: usize = 256 * 1024;
 pub(super) mod reasoning;
@@ -90,11 +91,12 @@ pub(super) fn document_with_comparison(
             "consumption": "Each retained send is counted once; the final projection is used only if its send is missing. Unknown counters stay null. complete measures observation coverage.",
             "timestamps": "observedAt is the database update time in UTC, with second precision.",
             "timings": "Milliseconds. preAttemptMs ends at the first observed executor start. priorAttemptsMs is wall time from the first to the latest executor start, including gaps; discovery rounds can share a clock. Older retry records have only legacyPreFinalAttemptMs. preAttemptUnattributedMs excludes measured first-attempt preparation. bpsAccessRefreshMs measures the ingress access check, not token renewal alone. SIWC handshakeMs and sessionWaitMs are within the attempt clock. postAttemptMs starts at the latest attempt's latency milestone; afterClientReadyMs starts at readiness, not receipt. Output excludes lifecycle events. schemaValidationMs is within bodyMs.",
+            "timingCoverage": "Coverage describes retained request phases, not the current debug setting. recordedTtftMs is the saved request TTFT. latestAttempt timings use the retained send's clock. outsideLatestAttemptMs is total minus that send's latency, not retry time. The summary's upstreamToolFirstCompleteMs is relative to ingress for the latest send; it does not measure client tool readiness.",
             "codexServerTiming": "Provider-reported WebSocket metrics for the active response are not additive. A missing event is not observed on WebSocket and unsupported on HTTP. Late or uncorrelated events cannot be used.",
             "sessionWait": "sessionWaitMs measures local SIWC lane acquisition before dispatch, separately from provider TTFT; do not add overlapping clocks. session_wait_timeout means the retained lane stayed busy; session_capacity_exceeded means no retained slot was available. Historical session_unavailable combines these causes.",
-            "tools": "clientWebSearchDeclared checks the incoming Responses request; requestPayload.webSearchDeclared checks the written SIWC frame, not inherited history or tool execution. policyCatalog is after client policy and before encoding. BPS schemas are prompt text, so upstreamContext.toolCatalogBytes can be zero. loadedToolCount counts contracts; renderedSchemaBytes counts parameter schemas only. upstreamToolCallCount counts native calls; toolCallCount counts translated client calls, including batch expansion.",
+            "tools": "clientWebSearchDeclared checks the incoming Responses request; requestPayload.webSearchDeclared checks the written SIWC frame, not inherited history or tool execution. policyCatalog is after client policy and before encoding. BPS schemas are prompt text, so upstreamContext.toolCatalogBytes can be zero. instructionPlacement measures system/developer JSON bytes at either end of BPS input, not cached tokens. loadedToolCount counts contracts; renderedSchemaBytes counts parameter schemas only. upstreamToolCallCount counts native calls; toolCallCount counts translated client calls, including batch expansion.",
             "history": "clientHistory and upstreamHistory compare with the prior completed request. relayHistory compares the two sides of one request. leadingContextAlignment skips leading developer/system messages and proven Relay catalog wrappers; the literal prefix stays separate.",
-            "cache": "cachedInputTokens and cacheWriteInputTokens are subsets of inputTokens; reasoningTokens are a subset of outputTokens. History alignment measures structure; cache usage comes from provider counters.",
+            "cache": "cachedInputTokens and cacheWriteInputTokens are subsets of inputTokens; reasoningTokens are a subset of outputTokens. BPS inputCacheAccounting subtracts reported read and write from input for each send. It cannot identify the source of the remainder or explain a cache miss. History alignment measures structure, not provider cache usage.",
             "providerBackoff": "Observed provider deadline and scope, with Unix-millisecond times and report-local model references. Missing evidence stays null. Runtime readiness, credential ownership and admission are evaluated separately.",
             "reasoningLatency": "protocol.requestedReasoningEffort and effectiveReasoningEffort are requested and Relay-mapped settings. TTFT measures first output. reasoningLatencyComparison summarizes retained same-route observations; provider-internal reasoning duration is unknown.",
             "payload": "jsonBytes measures JSON; bodyBytes measures encoded payload, excluding framing/TLS, and is not an acknowledgement. socketOutputReconciled marks allowlisted replay normalization. authorizationMs covers credential/access preparation; httpDispatchPreparationMs covers subsequent setup, including compressionUs (legacy compressionMs) and blocking-pool scheduling. httpSendToHeadersMs starts at HTTP execute; all three phases overlap responseHeadersMs/TTFT. connectionReused is native WebSocket only.",
@@ -167,6 +169,24 @@ fn projection_details(observed: Value) -> serde_json::Map<String, Value> {
     detail
 }
 
+fn bps_input_cache_accounting(row: &UsageLog) -> Value {
+    let (status, remainder) = match (
+        row.input_tokens,
+        row.cached_input_tokens,
+        row.cache_write_input_tokens,
+    ) {
+        (Some(input), Some(read), Some(write)) => match input
+            .checked_sub(read)
+            .and_then(|unread| unread.checked_sub(write))
+        {
+            Some(remainder) => ("derived", Some(remainder)),
+            None => ("inconsistent_counters", None),
+        },
+        _ => ("missing_counters", None),
+    };
+    json!({"status": status, "outsideReportedCacheTokens": remainder})
+}
+
 fn observation(row: &UsageLog, salt: &str) -> Value {
     let request_origin = row
         .success
@@ -197,13 +217,22 @@ fn observation(row: &UsageLog, salt: &str) -> Value {
         "requestedReasoningEffort": row.requested_reasoning_effort.as_deref().and_then(zenith_relay_core::normalize_reasoning_effort),
         "effectiveReasoningEffort": row.effective_reasoning_effort.as_deref().and_then(zenith_relay_core::normalize_reasoning_effort),
     });
-    let usage = json!({
+    let mut usage = json!({
         "inputTokens": row.input_tokens, "cachedInputTokens": row.cached_input_tokens,
         "cacheWriteInputTokens": row.cache_write_input_tokens, "reasoningTokens": row.reasoning_tokens,
         "outputTokens": row.output_tokens, "totalTokens": row.total_tokens,
         "imageUsage": row.image_usage,
         "cacheWriteTtl": row.cache_write_ttl.as_deref().and_then(zenith_relay_core::usage::normalize_reported_cache_ttls),
     });
+    if row.attempt > 0
+        && row
+            .routing
+            .as_ref()
+            .and_then(|routing| routing.transport.as_ref())
+            .is_some_and(|transport| transport.mode == TransportMode::BasisPoints)
+    {
+        usage["inputCacheAccounting"] = bps_input_cache_accounting(row);
+    }
     let routing = row.routing.as_ref().map(|routing| {
         json!({
             "reason": routing.reason, "eligibleCandidates": routing.eligible_candidates,

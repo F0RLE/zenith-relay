@@ -175,6 +175,32 @@ async fn loopback_callback_validates_state_and_stores_only_secret_material() {
     remove_root(&root);
 }
 
+#[tokio::test]
+async fn codex_loopback_uses_only_the_matching_proxied_window_navigation() {
+    let _port_guard = TEST_OAUTH_PORT_LOCK.lock().await;
+    let root = test_root("callback-proxy-hint");
+    let manager = OAuthFlowManager::new(root.clone(), MemorySecrets::default(), Events::default());
+    let oauth = CodexOAuthClient::new().unwrap();
+    for observed_code in ["synthetic-browser", "synthetic-accepted"] {
+        let start = manager.start_for_account(&oauth, None, None).await.unwrap();
+        let hint = AccountProxyHint::LastSignIn {
+            country_code: Some("DE".into()),
+        };
+        let observed = callback_url_for(&start, observed_code, None);
+        manager.observe_window_callback(&start.login_id, observed.as_str(), hint.clone());
+        let callback = callback_url_for(&start, "synthetic-accepted", None);
+        let response = send_callback(&start.redirect_uri, &request_target(&callback)).await;
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert_eq!(
+            manager.callback_proxy_hint(&start.login_id).unwrap(),
+            (observed == callback).then_some(hint)
+        );
+        assert!(lock(&manager.inner.window_callback).is_none());
+        manager.complete(&start.login_id).await.unwrap();
+    }
+    remove_root(&root);
+}
+
 #[test]
 fn callback_success_page_has_an_independent_english_fallback() {
     let html = render_callback_success_html(None);
@@ -246,7 +272,7 @@ async fn siwc_start_resume_and_loopback_callback_preserve_the_issuing_client() {
     foreign_host.set_host(Some("localhost")).unwrap();
     assert_eq!(
         second
-            .submit_manual_callback(&start.login_id, foreign_host.as_str())
+            .submit_window_callback(&start.login_id, foreign_host.as_str(), None)
             .await
             .unwrap_err()
             .code,
@@ -287,7 +313,7 @@ async fn siwc_webview_callback_keeps_state_validation_and_cancellation_fences() 
         let wrong_state = callback_url_for(&start, "synthetic-code", Some("wrong-state"));
         assert_eq!(
             manager
-                .submit_manual_callback(&start.login_id, wrong_state.as_str())
+                .submit_window_callback(&start.login_id, wrong_state.as_str(), None)
                 .await
                 .unwrap_err()
                 .code,
@@ -302,14 +328,14 @@ async fn siwc_webview_callback_keeps_state_validation_and_cancellation_fences() 
             manager.cancel(&start.login_id).await.unwrap();
             assert!(
                 manager
-                    .submit_manual_callback(&start.login_id, callback.as_str())
+                    .submit_window_callback(&start.login_id, callback.as_str(), None)
                     .await
                     .is_err()
             );
             assert!(!secrets.contains(&callback_secret_ref(&start.login_id)));
         } else {
             manager
-                .submit_manual_callback(&start.login_id, callback.as_str())
+                .submit_window_callback(&start.login_id, callback.as_str(), None)
                 .await
                 .unwrap();
             assert!(events.has(&start.login_id, OAuthFlowStatus::CallbackReceived));
@@ -320,7 +346,7 @@ async fn siwc_webview_callback_keeps_state_validation_and_cancellation_fences() 
             assert_eq!(pending.client_kind(), OAuthClientKind::Siwc);
             assert!(
                 manager
-                    .submit_manual_callback(&start.login_id, callback.as_str())
+                    .submit_window_callback(&start.login_id, callback.as_str(), None)
                     .await
                     .is_err()
             );
@@ -375,7 +401,7 @@ async fn manual_callback_and_restart_resume_use_the_known_pending_session() {
     assert_eq!(resumed.redirect_uri, start.redirect_uri);
     let callback = callback_url_for(&resumed, "manual-code", None);
     second
-        .submit_manual_callback(&resumed.login_id, callback.as_str())
+        .submit_window_callback(&resumed.login_id, callback.as_str(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -485,6 +511,7 @@ fn persisted_authorization_url_is_strictly_validated() {
         target_account_id: None,
         notes_account_id: None,
         sign_in_proxy_id: None,
+        callback_proxy_hint: None,
         pending,
     };
     validate_snapshot(&snapshot, &login_id).unwrap();
@@ -556,7 +583,7 @@ async fn exchange_material_requires_received_callback_and_redacts_all_secrets() 
     );
     let callback = callback_url_for(&start, "exchange-secret", None);
     manager
-        .submit_manual_callback(&start.login_id, callback.as_str())
+        .submit_window_callback(&start.login_id, callback.as_str(), None)
         .await
         .unwrap();
 
@@ -606,7 +633,7 @@ async fn pending_sign_in_proxy_can_change_until_the_callback_arrives() {
 
     let callback = callback_url_for(&start, "proxy-code", None);
     manager
-        .submit_manual_callback(&start.login_id, callback.as_str())
+        .submit_window_callback(&start.login_id, callback.as_str(), None)
         .await
         .unwrap();
     let locked = manager

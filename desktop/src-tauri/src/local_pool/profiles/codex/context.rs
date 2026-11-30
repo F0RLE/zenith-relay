@@ -1,7 +1,6 @@
 use super::*;
 
 const CONTEXT_UNDO_FILE: &str = "codex-context-overrides.json";
-const KEYS: [&str; 2] = ["model_context_window", "model_auto_compact_token_limit"];
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -67,7 +66,7 @@ pub(crate) fn sync_context_policy(
     backup_root: &Path,
 ) -> Result<ContextConfigChange> {
     let _guard = lock_codex_profile();
-    sync_context_keys_locked(codex_home, backup_root, [true, true])
+    sync_context_overrides_locked(codex_home, backup_root, true)
 }
 
 pub(super) fn sync_context_overrides_locked(
@@ -75,19 +74,11 @@ pub(super) fn sync_context_overrides_locked(
     backup_root: &Path,
     enabled: bool,
 ) -> Result<ContextConfigChange> {
-    sync_context_keys_locked(codex_home, backup_root, [enabled; 2])
-}
-
-fn sync_context_keys_locked(
-    codex_home: &Path,
-    backup_root: &Path,
-    enabled: [bool; 2],
-) -> Result<ContextConfigChange> {
     let config_path = codex_home.join(CONFIG_FILE);
     let undo_path = backup_root.join(CONTEXT_UNDO_FILE);
     let before = read_optional_bytes(&config_path)?;
     let undo_before = read_optional_bytes(&undo_path)?;
-    if !enabled.iter().any(|value| *value) && undo_before.is_none() {
+    if !enabled && undo_before.is_none() {
         return Ok(ContextConfigChange {
             config_path,
             after: before.clone(),
@@ -114,7 +105,7 @@ fn sync_context_keys_locked(
         profile_dir,
         scopes: Vec::new(),
     });
-    if enabled.iter().any(|value| *value) {
+    if enabled {
         // A named profile can override root config. Record only the app's active profile.
         let active_profile = document
             .get("profile")
@@ -135,23 +126,23 @@ fn sync_context_keys_locked(
         }
     }
     for scope in &mut undo.scopes {
-        if let Some(table) = context_table(&mut document, scope.profile.as_deref()) {
-            for (index, (saved, managed)) in [
-                (&mut scope.window, &mut scope.window_managed),
-                (&mut scope.compact, &mut scope.compact_managed),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if !enabled[index] {
-                    continue;
-                }
-                let key = KEYS[index];
-                if *managed && table.contains_key(key) {
-                    // A newer client override is user-owned, not a failed Relay operation.
-                    continue;
-                }
-                if !*managed {
+        let Some(table) = context_table(&mut document, scope.profile.as_deref()) else {
+            continue;
+        };
+        for (key, saved, managed) in [
+            (
+                "model_context_window",
+                &mut scope.window,
+                &mut scope.window_managed,
+            ),
+            (
+                "model_auto_compact_token_limit",
+                &mut scope.compact,
+                &mut scope.compact_managed,
+            ),
+        ] {
+            match (enabled, *managed) {
+                (true, false) => {
                     *saved = table
                         .get(key)
                         .map(|item| {
@@ -163,34 +154,25 @@ fn sync_context_keys_locked(
                     *managed = true;
                     table.remove(key);
                 }
+                (false, true) => {
+                    if let Some(number) = saved.take()
+                        && !table.contains_key(key)
+                    {
+                        table.insert(key, value(number));
+                    }
+                    *managed = false;
+                }
+                // Once managed, a newly present override belongs to the user.
+                _ => {}
             }
         }
     }
-    // Keep both newly acquired and released keys recoverable until config is durable.
-    let recovery = serde_json::to_vec(&undo).map_err(LocalPoolError::invalid_state)?;
-    for scope in &mut undo.scopes {
-        if let Some(table) = context_table(&mut document, scope.profile.as_deref()) {
-            for (index, (saved, managed)) in [
-                (&mut scope.window, &mut scope.window_managed),
-                (&mut scope.compact, &mut scope.compact_managed),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if enabled[index] || !*managed {
-                    continue;
-                }
-                let key = KEYS[index];
-                if !table.contains_key(key)
-                    && let Some(number) = *saved
-                {
-                    table.insert(key, value(number));
-                }
-                *managed = false;
-                *saved = None;
-            }
-        }
-    }
+    // The undo record must cover the config write in either direction.
+    let intermediate = if enabled {
+        Some(serde_json::to_vec(&undo).map_err(LocalPoolError::invalid_state)?)
+    } else {
+        undo_before.clone()
+    };
     undo.scopes
         .retain(|scope| scope.window_managed || scope.compact_managed);
     let undo_after = if undo.scopes.is_empty() {
@@ -198,17 +180,9 @@ fn sync_context_keys_locked(
     } else {
         Some(serde_json::to_vec(&undo).map_err(LocalPoolError::invalid_state)?)
     };
-    let acquiring = enabled.iter().any(|value| *value);
-    let intermediate = if acquiring {
-        Some(recovery)
-    } else {
-        undo_before.clone()
-    };
-    if acquiring {
+    if enabled {
         fs::create_dir_all(backup_root).map_err(io_error)?;
-        let text = std::str::from_utf8(intermediate.as_deref().unwrap_or_default())
-            .map_err(LocalPoolError::invalid_state)?;
-        replace_if_unchanged(&undo_path, &undo_before, text)?;
+        restore_snapshot_if_unchanged(&undo_path, &undo_before, &intermediate)?;
     }
     let after = document.to_string();
     if before.as_deref() != Some(after.as_bytes())
@@ -219,13 +193,7 @@ fn sync_context_keys_locked(
             restore_snapshot_if_unchanged(&undo_path, &intermediate, &undo_before),
         ));
     }
-    let write_final = if let Some(content) = &undo_after {
-        let text = std::str::from_utf8(content).map_err(LocalPoolError::invalid_state)?;
-        replace_if_unchanged(&undo_path, &intermediate, text)
-    } else {
-        remove_if_unchanged(&undo_path, &intermediate)
-    };
-    if let Err(error) = write_final {
+    if let Err(error) = restore_snapshot_if_unchanged(&undo_path, &intermediate, &undo_after) {
         let config_rollback = rollback_file(&config_path, &after, &before);
         let undo_rollback = restore_snapshot_if_unchanged(&undo_path, &intermediate, &undo_before);
         return Err(with_rollback(

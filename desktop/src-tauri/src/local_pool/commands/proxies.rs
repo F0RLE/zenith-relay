@@ -1,15 +1,18 @@
-use super::{current_time_ms, fence_runtime_candidates, restart_or_rollback};
+use super::{
+    current_time_ms, fence_runtime_candidates, pick_export_path, restart_or_rollback, run_blocking,
+};
+use crate::files::atomic_write;
 use crate::local_pool::{
     accounts::{
         NativeSecretBackend,
         credentials::CredentialStore,
         proxy::{ProxyPool, ProxyPoolSummary},
     },
-    error::CommandError,
+    error::{CommandError, ErrorCode, LocalPoolError},
     state::DesktopState,
 };
 use std::collections::HashSet;
-use tauri::State;
+use tauri::{AppHandle, State};
 
 mod apply;
 mod types;
@@ -74,6 +77,38 @@ pub async fn import_local_proxy_pool(
             .collect(),
         pool: summary,
     })
+}
+
+#[tauri::command]
+pub async fn export_local_proxy_pool(
+    proxy_ids: Vec<String>,
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> std::result::Result<bool, CommandError> {
+    let content = export_local_proxy_pool_text(proxy_ids, state).await?;
+    run_blocking(move || {
+        let filename = format!(
+            "zenith-relay-proxies-{}.txt",
+            chrono::Utc::now().format("%Y%m%d-%H%M%S")
+        );
+        let Some(path) = pick_export_path(&app, filename, "TXT", "txt")? else {
+            return Ok(false);
+        };
+        atomic_write(&path, &content)
+            .map_err(|_| LocalPoolError::new(ErrorCode::Io, "could not save proxy export"))?;
+        Ok(true)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn export_local_proxy_pool_text(
+    proxy_ids: Vec<String>,
+    state: State<'_, DesktopState>,
+) -> std::result::Result<String, CommandError> {
+    let _mutation = state.setup_guard().await;
+    Ok(ProxyPool::load()?.export_text(&proxy_ids)?)
 }
 
 #[tauri::command]

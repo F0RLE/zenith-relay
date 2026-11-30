@@ -1,5 +1,4 @@
 use super::*;
-use crate::local_pool::models::LocalAccountRecord;
 use std::collections::BTreeMap;
 use zenith_relay_core::{
     WireApi,
@@ -110,11 +109,14 @@ fn explicit_model_must_be_available_for_every_selected_account() {
     selected.account_selector =
         AccountSelector::AccountIds(BTreeSet::from(["account-1".to_string()]));
     let task = build_task("wake_test".into(), selected, 10, 20).unwrap();
-    validate_automation_targets(&task, &state).unwrap();
-    assert_eq!(
-        selected_automation_accounts(&task, &state).unwrap().len(),
-        1
-    );
+    {
+        let store = state.store().unwrap();
+        validate_automation_targets(&task, &store).unwrap();
+        assert_eq!(
+            selected_automation_accounts(&task, &store).unwrap().len(),
+            1
+        );
+    }
 
     state
         .store()
@@ -133,7 +135,7 @@ fn explicit_model_must_be_available_for_every_selected_account() {
         "account-2".to_string(),
     ]));
     let unsupported = build_task("wake_missing".into(), unsupported, 10, 20).unwrap();
-    assert!(validate_automation_targets(&unsupported, &state).is_err());
+    assert!(validate_automation_targets(&unsupported, &state.store().unwrap()).is_err());
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -267,5 +269,6 @@ fn account(id: &str, models: &[&str]) -> LocalAccountRecord {
         consecutive_failures: 0,
         client_auth_status: None,
         last_client_login_redirect_at_ms: None,
+        sign_in_network: None,
     }
 }

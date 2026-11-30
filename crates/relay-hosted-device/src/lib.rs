@@ -6,13 +6,13 @@ mod pool;
 mod request;
 pub use copy::{
     COPY_COMMIT_PATH, COPY_STATUS_PATH, CopyInput, CopyKey, CopyPlan, CopyProof, CopyProxy,
-    CopyReview, CopyState, MAX_REVIEW_CODE,
+    CopyReview, CopyState, MAX_COPY_BATCH, MAX_REVIEW_CODE, valid_copy_plans,
 };
 pub use inventory::{DevicePage, SavedSource};
 pub use observations::{
     DeviceAccess, DeviceOverview, DeviceRead, DeviceUsage, Execution, GenerationRate, Overview,
-    OverviewMetrics, PoolCapacity, ReadScope, UsageFilter, UsagePage, UsageRow, valid_hours,
-    valid_read_scopes,
+    OverviewBucket, OverviewMetrics, PoolCapacity, ReadScope, UsageFilter, UsagePage, UsageRow,
+    valid_hours, valid_read_scopes,
 };
 pub use pool::{PoolAction, PoolChange, PoolMembership, PoolReview, PoolState};
 use ring::{

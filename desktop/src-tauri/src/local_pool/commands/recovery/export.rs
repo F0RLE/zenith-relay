@@ -1,9 +1,11 @@
 use super::{MAX_EXPORT_TEXT, UsageExportRow};
 use crate::files::atomic_write;
-use crate::local_pool::error::{CommandError, ErrorCode, LocalPoolError};
+use crate::local_pool::{
+    commands::pick_export_path,
+    error::{CommandError, ErrorCode, LocalPoolError},
+};
 use serde::Serialize;
 use tauri::AppHandle;
-use tauri_plugin_dialog::DialogExt;
 use zenith_relay_core::accounts::AccountExportDocument;
 
 pub(super) fn write_export(
@@ -15,18 +17,9 @@ pub(super) fn write_export(
         "{prefix}-{}.json",
         chrono::Utc::now().format("%Y%m%d-%H%M%S")
     );
-    let Some(path) = app
-        .dialog()
-        .file()
-        .add_filter("JSON", &["json"])
-        .set_file_name(filename)
-        .blocking_save_file()
-    else {
+    let Some(path) = pick_export_path(app, filename, "JSON", "json")? else {
         return Ok(None);
     };
-    let path = path.into_path().map_err(|_| {
-        LocalPoolError::new(ErrorCode::InvalidState, "selected export path is invalid")
-    })?;
     let content = serde_json::to_string_pretty(export_document).map_err(|error| {
         LocalPoolError::new(
             ErrorCode::InvalidState,
@@ -39,6 +32,7 @@ pub(super) fn write_export(
 
 pub(crate) fn write_account_export(
     document: &AccountExportDocument,
+    password: Option<age::secrecy::SecretString>,
     app: &AppHandle,
 ) -> Result<Option<String>, CommandError> {
     document.validate().map_err(LocalPoolError::invalid_state)?;
@@ -52,19 +46,23 @@ pub(crate) fn write_account_export(
         document.format.slug(),
         chrono::Utc::now().format("%Y%m%d-%H%M%S-%f")
     );
-    let Some(path) = app
-        .dialog()
-        .file()
-        .add_filter("JSON", &["json"])
-        .set_file_name(filename)
-        .blocking_save_file()
-    else {
+    let (filename, label, extension) = if password.is_some() {
+        (format!("{filename}.age"), "age", "age")
+    } else {
+        (filename, "JSON", "json")
+    };
+    let Some(path) = pick_export_path(app, filename, label, extension)? else {
         return Ok(None);
     };
-    let path = path.into_path().map_err(|_| {
-        LocalPoolError::new(ErrorCode::InvalidState, "selected export path is invalid")
-    })?;
-    atomic_write(&path, &document.content).map_err(super::io_error)?;
+    if let Some(password) = password {
+        let bytes = crate::local_pool::accounts::protected_transfer::encrypt(
+            document.content.as_bytes(),
+            password,
+        )?;
+        crate::files::atomic_write_bytes(&path, &bytes).map_err(super::io_error)?;
+    } else {
+        atomic_write(&path, &document.content).map_err(super::io_error)?;
+    }
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 

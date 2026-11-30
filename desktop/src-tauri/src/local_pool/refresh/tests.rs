@@ -2,6 +2,7 @@ use super::account::{execute, prepare_authorization, reconcile};
 use super::*;
 use crate::local_pool::accounts::quota_refresh::AccountQuotaOutcome;
 use crate::local_pool::accounts::{credentials::StoredCodexCredentials, records};
+use crate::local_pool::models::LocalAccountRecord;
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
 use zenith_relay_core::protocol::RefreshStatus;
@@ -71,16 +72,16 @@ fn enabled_local_accounts_are_monitored_outside_pool_but_not_after_logout_or_tra
     let mut account = account();
     assert!(!account.account.in_pool);
     account.account.draining = true;
-    assert!(automatic_eligible(&account));
+    assert!(account.can_monitor_quota());
     account.account.enabled = false;
-    assert!(!automatic_eligible(&account));
+    assert!(!account.can_monitor_quota());
     account.account.enabled = true;
     account.account.auth_state = AccountAuthState::RequiresReauth(ReauthReason::InvalidGrant);
-    assert!(!automatic_eligible(&account));
+    assert!(!account.can_monitor_quota());
     account.account.auth_state = AccountAuthState::DegradedAccessOnly;
-    assert!(automatic_eligible(&account));
+    assert!(account.can_monitor_quota());
     account.recovery = Some(serde_json::json!({ "reason": "recovery_required" }));
-    assert!(!automatic_eligible(&account));
+    assert!(!account.can_monitor_quota());
 }
 
 #[test]
@@ -264,13 +265,26 @@ async fn reset_authorization_keeps_the_caller_fence_and_never_reads_a_replaced_l
 async fn registrations_do_not_keep_the_desktop_owner_alive() {
     let state = state();
     let account = account();
+    let id = account.account.id.clone();
     state.store().unwrap().upsert_account(account).unwrap();
     reconcile(&state).await.unwrap(); // automatic work is not started
+    let identity = state
+        .store()
+        .unwrap()
+        .account_refresh_fence(&id)
+        .unwrap()
+        .identity();
     let weak = Arc::downgrade(&state.owner);
     let root = state.root.clone();
     let service = state.refresh.clone();
     drop(state);
     assert!(weak.upgrade().is_none());
+    let result = service.request(&identity, RefreshKind::Auth).await.unwrap();
+    assert_eq!(
+        result.as_ref().as_ref().unwrap_err().code,
+        ErrorCode::InvalidState
+    );
+    assert!(service.cached(&identity, RefreshKind::Auth).is_none());
     service.shutdown().await;
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -362,8 +376,8 @@ async fn reconciliation_waits_for_setup_transaction_and_uses_latest_persisted_ac
 
 #[test]
 fn reset_due_uses_reported_future_window_and_bounded_stable_jitter() {
-    let mut account = account();
-    account.account.quota.primary = Some(QuotaWindow {
+    let mut account = account().account;
+    account.quota.primary = Some(QuotaWindow {
         kind: QuotaWindowKind::Primary,
         provider_cycle_id: None,
         window_start_ms: None,
@@ -375,37 +389,31 @@ fn reset_due_uses_reported_future_window_and_bounded_stable_jitter() {
         full_transition_fingerprint: None,
         exhaustion_transition_fingerprint: None,
     });
-    let mut response = AccountQuotaRefreshResponse {
-        account,
-        quota: AccountQuotaOutcome::Updated {
-            transitions: vec![],
-            exhaustion_transitions: vec![],
-        },
+    let updated = AccountQuotaOutcome::Updated {
+        transitions: vec![],
         exhaustion_transitions: vec![],
     };
-    let delay = reset_due_delay(&response, 90_000).unwrap();
+    let delay = reset_due_delay(&account, &updated, 90_000).unwrap();
     assert!((15_000..25_000).contains(&delay));
-    assert_eq!(reset_due_delay(&response, 90_000), Some(delay));
-    assert_eq!(reset_due_delay(&response, 100_000), Some(delay - 10_000));
-    assert_eq!(reset_due_delay(&response, 120_000), Some(0));
-    response
-        .account
-        .account
-        .quota
-        .primary
-        .as_mut()
-        .unwrap()
-        .observed_at_ms = 120_000;
-    assert_eq!(reset_due_delay(&response, 120_000), Some(30_000));
-    assert_eq!(reset_due_delay(&response, 400_000), None);
-    response.quota = AccountQuotaOutcome::Skipped;
-    assert_eq!(reset_due_delay(&response, 90_000), None);
+    assert_eq!(reset_due_delay(&account, &updated, 90_000), Some(delay));
+    assert_eq!(
+        reset_due_delay(&account, &updated, 100_000),
+        Some(delay - 10_000)
+    );
+    assert_eq!(reset_due_delay(&account, &updated, 120_000), Some(0));
+    account.quota.primary.as_mut().unwrap().observed_at_ms = 120_000;
+    assert_eq!(reset_due_delay(&account, &updated, 120_000), Some(30_000));
+    assert_eq!(reset_due_delay(&account, &updated, 400_000), None);
+    assert_eq!(
+        reset_due_delay(&account, &AccountQuotaOutcome::Skipped, 90_000),
+        None
+    );
 }
 
 #[test]
 fn near_exhausted_quota_gets_bounded_automatic_verification() {
-    let mut account = account();
-    account.account.quota.primary = Some(QuotaWindow {
+    let mut account = account().account;
+    account.quota.primary = Some(QuotaWindow {
         kind: QuotaWindowKind::Primary,
         provider_cycle_id: None,
         window_start_ms: None,
@@ -417,19 +425,13 @@ fn near_exhausted_quota_gets_bounded_automatic_verification() {
         full_transition_fingerprint: None,
         exhaustion_transition_fingerprint: None,
     });
-    let mut response = AccountQuotaRefreshResponse {
-        account,
-        quota: AccountQuotaOutcome::Updated {
-            transitions: vec![],
-            exhaustion_transitions: vec![],
-        },
+    let updated = AccountQuotaOutcome::Updated {
+        transitions: vec![],
         exhaustion_transitions: vec![],
     };
-    assert_eq!(reset_due_delay(&response, 100_000), Some(60_000));
+    assert_eq!(reset_due_delay(&account, &updated, 100_000), Some(60_000));
     assert_eq!(
-        response
-            .account
-            .account
+        account
             .quota
             .primary
             .as_ref()
@@ -437,6 +439,8 @@ fn near_exhausted_quota_gets_bounded_automatic_verification() {
             .available_basis_points,
         Some(100)
     );
-    response.quota = AccountQuotaOutcome::Skipped;
-    assert_eq!(reset_due_delay(&response, 100_000), None);
+    assert_eq!(
+        reset_due_delay(&account, &AccountQuotaOutcome::Skipped, 100_000),
+        None
+    );
 }

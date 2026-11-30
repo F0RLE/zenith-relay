@@ -1,16 +1,19 @@
 use super::ConnectionError;
+use crate::local_pool::profiles::claude_desktop::{self, config_file};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use url::{Host, Url};
 
-const MAX_BYTES: u64 = 2 * 1024 * 1024;
-const KEYS: [&str; 2] = ["egressProxyUrl", "egressProxyPacUrl"];
 type Fields = Map<String, Value>;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum RecordState {
+    Applied,
+    PendingWrite,
+    Changed,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -30,11 +33,20 @@ impl Record {
             .as_deref()
             .is_none_or(crate::local_pool::accounts::proxy::is_proxy_id)
             && self.library.is_absolute()
-            && uuid::Uuid::parse_str(&self.profile_id)
-                .is_ok_and(|id| id.to_string() == self.profile_id)
+            && is_native_profile_id(&self.profile_id)
             && [&self.original, &self.previous, &self.applied]
                 .into_iter()
                 .all(valid_fields)
+    }
+
+    fn state_for(&self, fields: &Fields) -> RecordState {
+        if fields == &self.applied {
+            RecordState::Applied
+        } else if self.pending && fields == &self.previous {
+            RecordState::PendingWrite
+        } else {
+            RecordState::Changed
+        }
     }
 }
 
@@ -77,36 +89,13 @@ pub(super) fn resolve() -> Result<Option<Config>, ConnectionError> {
     {
         return Ok(None);
     }
-    let library = crate::local_pool::profiles::claude_desktop::paths::config_library()
-        .map_err(|_| ConnectionError::Unavailable)?;
+    let library =
+        claude_desktop::paths::config_library().map_err(|_| ConnectionError::Unavailable)?;
     Config::load(&library)
 }
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>, ConnectionError> {
-    for ancestor in path.ancestors() {
-        match fs::symlink_metadata(ancestor) {
-            Ok(meta) => {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-                    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                        return Err(ConnectionError::Unavailable);
-                    }
-                }
-                if meta.file_type().is_symlink() {
-                    return Err(ConnectionError::Unavailable);
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(ConnectionError::Unavailable),
-        }
-    }
-    match crate::files::read_regular_file_bounded(path, MAX_BYTES) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(ConnectionError::Unavailable),
-    }
+    config_file::read(path).map_err(|_| ConnectionError::Unavailable)
 }
 
 fn parse(bytes: &[u8]) -> Result<Value, ConnectionError> {
@@ -118,9 +107,13 @@ fn parse(bytes: &[u8]) -> Result<Value, ConnectionError> {
     Ok(value)
 }
 
+fn is_native_profile_id(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
+}
+
 fn valid_fields(fields: &Fields) -> bool {
     fields.iter().all(|(key, value)| {
-        KEYS.contains(&key.as_str())
+        config_file::PROXY_FIELDS.contains(&key.as_str())
             && (value.is_null()
                 || value.as_str().is_some_and(|raw| {
                     raw.len() <= 2048
@@ -151,10 +144,7 @@ impl Config {
         let Some(id) = metadata["appliedId"].as_str() else {
             return Ok(None);
         };
-        let Ok(uuid) = uuid::Uuid::parse_str(id) else {
-            return Err(ConnectionError::Unavailable);
-        };
-        if uuid.to_string() != id {
+        if !is_native_profile_id(id) {
             return Err(ConnectionError::Unavailable);
         }
         let Some(bytes) = read(&library.join(format!("{id}.json")))? else {
@@ -176,24 +166,21 @@ impl Config {
         }))
     }
 
-    pub(super) fn fields(&self) -> Fields {
-        KEYS.iter()
-            .filter_map(|key| {
-                self.value
-                    .get(key)
-                    .map(|value| ((*key).into(), value.clone()))
-            })
-            .collect()
+    fn fields(&self) -> Fields {
+        config_file::copy_proxy_fields(&self.value).collect()
     }
 
-    pub(super) fn matches_target(&self, record: &Record) -> bool {
+    fn matches_target(&self, record: &Record) -> bool {
         self.library == record.library && self.profile_id == record.profile_id
     }
 
-    pub(super) fn externally_changed(&self, record: &Record) -> bool {
+    pub(super) fn record_state(&self, record: &Record) -> Option<RecordState> {
         self.matches_target(record)
-            && self.fields() != record.applied
-            && (!record.pending || self.fields() != record.previous)
+            .then(|| record.state_for(&self.fields()))
+    }
+
+    pub(super) fn externally_changed(&self, record: &Record) -> bool {
+        self.record_state(record) == Some(RecordState::Changed)
     }
 
     pub(super) fn hash_into(&self, hash: &mut Sha256) {
@@ -215,14 +202,14 @@ impl Config {
         if let Some(record) = record
             && (!record.valid()
                 || !self.matches_target(record)
-                || (fields != record.applied && (!record.pending || fields != record.previous)))
+                || record.state_for(&fields) == RecordState::Changed)
         {
             return Err(ConnectionError::Changed);
         }
         let original = record.map_or_else(|| fields.clone(), |record| record.original.clone());
         let applied = endpoint.map_or_else(
             || original.clone(),
-            |url| Map::from_iter([(KEYS[0].into(), Value::String(url))]),
+            |url| Map::from_iter([(config_file::PROXY_URL_FIELD.into(), Value::String(url))]),
         );
         Ok(Record {
             proxy_id,
@@ -235,28 +222,27 @@ impl Config {
         })
     }
 
+    fn ensure_unchanged(&self, meta: &Path, path: &Path) -> Result<(), ConnectionError> {
+        if read(meta)?.as_ref() != Some(&self.meta) || read(path)?.as_ref() != Some(&self.bytes) {
+            return Err(ConnectionError::Changed);
+        }
+        Ok(())
+    }
+
     pub(super) fn apply(
         &mut self,
         record: &Record,
         recovery_path: &Path,
     ) -> Result<(), ConnectionError> {
+        let meta = self.library.join("_meta.json");
         let path = self.library.join(format!("{}.json", self.profile_id));
-        if read(&self.library.join("_meta.json"))?.as_ref() != Some(&self.meta)
-            || read(&path)?.as_ref() != Some(&self.bytes)
-        {
-            return Err(ConnectionError::Changed);
-        }
+        self.ensure_unchanged(&meta, &path)?;
         let mut value = self.value.clone();
         let object = value.as_object_mut().ok_or(ConnectionError::Unavailable)?;
-        for key in KEYS {
-            object.remove(key);
-        }
+        config_file::clear_proxy_fields(object);
         object.extend(record.applied.clone());
-        let bytes = serde_json::to_vec_pretty(&value).map_err(|_| ConnectionError::Unavailable)?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(ConnectionError::Unavailable);
-        }
-        crate::local_pool::profiles::claude_desktop::record_native_connection_update(
+        let bytes = config_file::serialize(&value).map_err(|_| ConnectionError::Unavailable)?;
+        claude_desktop::record_native_connection_update(
             &self.library,
             recovery_path,
             &self.profile_id,
@@ -264,16 +250,10 @@ impl Config {
             &bytes,
         )
         .map_err(|_| ConnectionError::Unavailable)?;
-        if read(&self.library.join("_meta.json"))?.as_ref() != Some(&self.meta)
-            || read(&path)?.as_ref() != Some(&self.bytes)
-        {
-            return Err(ConnectionError::Changed);
-        }
+        self.ensure_unchanged(&meta, &path)?;
         crate::files::atomic_write_bytes(&path, &bytes)
             .map_err(|_| ConnectionError::Unavailable)?;
-        if read(&path)?.as_ref() != Some(&bytes)
-            || read(&self.library.join("_meta.json"))?.as_ref() != Some(&self.meta)
-        {
+        if read(&path)?.as_ref() != Some(&bytes) || read(&meta)?.as_ref() != Some(&self.meta) {
             return Err(ConnectionError::Changed);
         }
         self.bytes = bytes;

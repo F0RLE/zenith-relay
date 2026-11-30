@@ -45,10 +45,12 @@ fn private_webviews_start_clean_while_another_private_window_stays_open() {
             let result = result.clone();
             let root = test_root.clone();
             tauri::async_runtime::spawn(async move {
-                let checked = tokio::time::timeout(Duration::from_secs(40), check(&app, &root))
-                    .await
-                    .map_err(|_| "native private-window check timed out".to_owned())
-                    .and_then(|value| value);
+                let timeout = if check_native_menu() { 180 } else { 40 };
+                let checked =
+                    tokio::time::timeout(Duration::from_secs(timeout), check(&app, &root))
+                        .await
+                        .map_err(|_| "native private-window check timed out".to_owned())
+                        .and_then(|value| value);
                 *result.lock().unwrap() = Some(checked);
                 app.exit(0);
             });
@@ -68,7 +70,10 @@ async fn check(app: &AppHandle, root: &Path) -> Result<(), String> {
     let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     let router = axum::Router::new().fallback(|| async {
         axum::response::Html(
-            "<!doctype html><meta charset=utf-8><title>Private window test</title>",
+            concat!(
+                "<!doctype html><meta charset=utf-8><title>Private window test</title>",
+                "<p>WebView2 sign-in field</p><input aria-label='Synthetic sign-in' value='synthetic sign-in'>",
+            ),
         )
     });
     tokio::select! {
@@ -133,13 +138,30 @@ async fn exercise(app: &AppHandle, root: &Path, url: Url) -> Result<(), String> 
     Ok(())
 }
 
+fn check_native_menu() -> bool {
+    // Opt in to a real right-click and Select all on the synthetic field.
+    std::env::var_os("RELAY_TEST_NATIVE_SIGN_IN_MENU").is_some()
+}
+
 async fn exercise_embedded(app: &AppHandle, root: &Path, url: Url) -> Result<(), String> {
+    let interactive_menu = check_native_menu();
     let parent_profile = PrivateProfile::create(root).map_err(|error| error.to_string())?;
     let parent = open(app, url.clone(), &parent_profile, Some("main")).await?;
     parent_profile.attach(&parent);
+    let (menu_result, configured) = oneshot::channel();
+    parent
+        .with_webview(move |webview| {
+            let result = zenith_relay_webview2::enable_controller_edit_menu(&webview.controller());
+            let _ = menu_result.send(result.map_err(|error| error.to_string()));
+        })
+        .map_err(|error| error.to_string())?;
+    configured.await.map_err(|error| error.to_string())??;
     evaluate(
         &parent,
-        "localStorage.setItem('relay-isolation', 'main'); true",
+        "localStorage.setItem('relay-isolation', 'main'); \
+         const notes = document.querySelector('input'); notes.id = 'notes'; \
+         notes.value = 'synthetic notes'; notes.setAttribute('aria-label', 'Relay notes'); \
+         document.body.replaceChildren(notes); true",
     )
     .await?;
     let profile = PrivateProfile::create(root).map_err(|error| error.to_string())?;
@@ -147,7 +169,7 @@ async fn exercise_embedded(app: &AppHandle, root: &Path, url: Url) -> Result<(),
     let (sender, receiver) = oneshot::channel();
     app.run_on_main_thread(move || {
         let result: Result<(), String> = (|| {
-            let view = embedded::build(&native_parent, profile.path(), url, None, |_| true, |_| {})
+            let view = embedded::build(&native_parent, profile.path(), url, None, |_| true)
                 .map_err(|error| format!("{error:?}"))?;
             let bounds = wry::Rect {
                 position: PhysicalPosition::new(120, 80).into(),
@@ -174,22 +196,47 @@ async fn exercise_embedded(app: &AppHandle, root: &Path, url: Url) -> Result<(),
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        if observed["tauri"] != "undefined" || observed["storage"] != serde_json::Value::Null {
+        if observed["tauri"] != "undefined"
+            || observed["ipc"] != "undefined"
+            || observed["storage"] != serde_json::Value::Null
+        {
             return Err(
-                "embedded provider page inherits Tauri commands or renderer storage".into(),
+                "embedded provider page inherits Relay commands or renderer storage".into(),
             );
-        }
-        if observed["editMenu"] != "function" {
-            return Err("embedded sign-in edit-menu driver was not initialized".into());
         }
         if app.get_webview_window("main").is_none() {
             return Err("embedded sign-in replaced the main Tauri webview".into());
         }
+        if interactive_menu {
+            parent
+                .set_title("Relay native sign-in menu test")
+                .map_err(|error| error.to_string())?;
+            parent.show().map_err(|error| error.to_string())?;
+            parent.center().map_err(|error| error.to_string())?;
+            parent.set_focus().map_err(|error| error.to_string())?;
+            eprintln!("Right-click both fields and choose Select all in each");
+            loop {
+                let observed = evaluate_child(app).await?;
+                let notes = evaluate(
+                    &parent,
+                    "(() => { const input = document.getElementById('notes'); \
+                     return input.value.slice(input.selectionStart, input.selectionEnd); })()",
+                )
+                .await?;
+                if observed["selection"] == "synthetic sign-in" && notes == "synthetic notes" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
         Ok(())
     };
-    let checked = tokio::time::timeout(Duration::from_secs(8), checked)
-        .await
-        .unwrap_or_else(|_| Err("embedded sign-in pane did not load the synthetic page".into()));
+    let checked = tokio::time::timeout(
+        Duration::from_secs(if interactive_menu { 150 } else { 8 }),
+        checked,
+    )
+    .await
+    .unwrap_or_else(|_| Err("embedded sign-in pane verification timed out".into()));
     let (sender, receiver) = oneshot::channel();
     app.run_on_main_thread(move || {
         let child = CHILD.with(|slot| slot.take());
@@ -212,7 +259,16 @@ async fn evaluate_child(app: &AppHandle) -> Result<Value, String> {
             if let Some((view, _)) = slot.as_ref() {
                 let sender = Mutex::new(Some(sender));
                 let _ = view.evaluate_script_with_callback(
-                    "({title:document.title,tauri:typeof window.__TAURI_INTERNALS__,editMenu:typeof window.__relaySignInEdit,storage:location.protocol==='http:'?localStorage.getItem('relay-isolation'):null})",
+                    r#"(() => {
+                        const field = document.querySelector('input');
+                        return {
+                            title: document.title,
+                            tauri: typeof window.__TAURI_INTERNALS__,
+                            ipc: typeof window.ipc,
+                            storage: location.protocol === 'http:' ? localStorage.getItem('relay-isolation') : null,
+                            selection: field?.value.slice(field.selectionStart, field.selectionEnd)
+                        };
+                    })()"#,
                     move |value| {
                         if let Some(sender) = sender.lock().unwrap().take() {
                             let _ = sender.send(value);

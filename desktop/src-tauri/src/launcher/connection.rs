@@ -67,21 +67,13 @@ fn inspect(preferences: &Preferences, config: Option<&native::Config>) -> Connec
         .as_ref()
         .map_or_else(|| legacy.clone(), |record| record.proxy_id.clone());
     let status = match record {
-        Some(record) => match config {
-            Some(config) if config.matches_target(record) => {
-                if config.fields() == record.applied {
-                    if record.proxy_id.is_some() {
-                        ConnectionStatus::Saved
-                    } else {
-                        ConnectionStatus::Default
-                    }
-                } else if record.pending && config.fields() == record.previous {
-                    ConnectionStatus::NotSaved
-                } else {
-                    ConnectionStatus::Changed
-                }
+        Some(record) => match config.and_then(|config| config.record_state(record)) {
+            Some(native::RecordState::Applied) if record.proxy_id.is_some() => {
+                ConnectionStatus::Saved
             }
-            _ => ConnectionStatus::Changed,
+            Some(native::RecordState::Applied) => ConnectionStatus::Default,
+            Some(native::RecordState::PendingWrite) => ConnectionStatus::NotSaved,
+            Some(native::RecordState::Changed) | None => ConnectionStatus::Changed,
         },
         None if legacy.is_some() => ConnectionStatus::Legacy,
         None if config.is_some() => ConnectionStatus::Default,

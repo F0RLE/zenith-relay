@@ -25,76 +25,52 @@ impl ProxyPool {
                 duplicates += 1;
                 continue;
             }
-            if self.entries.len() >= MAX_PROXY_POOL_ENTRIES {
-                return Err(LocalPoolError::new(
-                    ErrorCode::InvalidState,
-                    "proxy pool limit of 1000 entries is reached",
-                ));
-            }
-            self.entries.push(StoredProxy {
-                id: format!("proxy_{}", uuid::Uuid::new_v4().simple()),
-                url,
-                assigned_account_ids: Vec::new(),
-                created_at_ms: now_ms,
-                label: None,
-                timezone: None,
-                timezone_observed_at_ms: None,
-                last_check: None,
-            });
+            self.add_proxy(url, now_ms).ok_or_else(pool_full)?;
             added += 1;
         }
         Ok((added, duplicates))
     }
 
+    /// Account routes were normalized when their credentials were loaded.
     pub(crate) fn reconcile(
         &mut self,
         account_proxies: &[(String, Option<String>)],
         now_ms: u64,
     ) -> bool {
-        let previous_entries = self.entries.clone();
-        let account_proxy_by_id = account_proxies
+        let mut remaining = account_proxies
             .iter()
             .map(|(account_id, proxy)| (account_id.as_str(), proxy.as_deref()))
             .collect::<HashMap<_, _>>();
+        let mut changed = false;
         for stored_proxy in &mut self.entries {
+            let previous_count = stored_proxy.assigned_account_ids.len();
             stored_proxy.assigned_account_ids.retain(|account_id| {
-                account_proxy_by_id
-                    .get(account_id.as_str())
-                    .copied()
-                    .flatten()
-                    == Some(stored_proxy.url.as_str())
+                let keep = remaining.get(account_id.as_str()).copied().flatten()
+                    == Some(stored_proxy.url.as_str());
+                if keep {
+                    remaining.remove(account_id.as_str());
+                }
+                keep
             });
+            changed |= previous_count != stored_proxy.assigned_account_ids.len();
         }
         for (account_id, proxy_url) in account_proxies {
             let Some(proxy_url) = proxy_url else { continue };
-            if self.entries.iter().any(|stored_proxy| {
-                stored_proxy
-                    .assigned_account_ids
-                    .iter()
-                    .any(|assigned_account_id| assigned_account_id == account_id)
-            }) {
+            if !remaining.contains_key(account_id.as_str()) {
                 continue;
             }
-            if let Some(stored_proxy) = self
-                .entries
-                .iter_mut()
-                .find(|stored_proxy| stored_proxy.url == *proxy_url)
+            if let Some(index) = self
+                .index_for_canonical_url(proxy_url)
+                .or_else(|| self.add_proxy(proxy_url.as_str(), now_ms))
             {
-                stored_proxy.assigned_account_ids.push(account_id.clone());
-            } else if self.entries.len() < MAX_PROXY_POOL_ENTRIES {
-                self.entries.push(StoredProxy {
-                    id: format!("proxy_{}", uuid::Uuid::new_v4().simple()),
-                    url: proxy_url.clone(),
-                    assigned_account_ids: vec![account_id.clone()],
-                    created_at_ms: now_ms,
-                    label: None,
-                    timezone: None,
-                    timezone_observed_at_ms: None,
-                    last_check: None,
-                });
+                self.entries[index]
+                    .assigned_account_ids
+                    .push(account_id.clone());
+                remaining.remove(account_id.as_str());
+                changed = true;
             }
         }
-        self.entries != previous_entries
+        changed
     }
 
     pub(crate) fn assign_automatic(&mut self, account_id: &str) -> Option<String> {
@@ -133,32 +109,10 @@ impl ProxyPool {
     ) -> Result<String> {
         let url = zenith_relay_core::normalize_proxy_url(proxy_url_text)
             .map_err(|message| LocalPoolError::new(ErrorCode::InvalidState, message))?;
-        let index = match self
-            .entries
-            .iter()
-            .position(|stored_proxy| stored_proxy.url == url)
-        {
-            Some(index) => index,
-            None if self.entries.len() < MAX_PROXY_POOL_ENTRIES => {
-                self.entries.push(StoredProxy {
-                    id: format!("proxy_{}", uuid::Uuid::new_v4().simple()),
-                    url,
-                    assigned_account_ids: Vec::new(),
-                    created_at_ms: now_ms,
-                    label: None,
-                    timezone: None,
-                    timezone_observed_at_ms: None,
-                    last_check: None,
-                });
-                self.entries.len() - 1
-            }
-            None => {
-                return Err(LocalPoolError::new(
-                    ErrorCode::InvalidState,
-                    "proxy pool limit of 1000 entries is reached",
-                ));
-            }
-        };
+        let index = self
+            .index_for_canonical_url(&url)
+            .or_else(|| self.add_proxy(url, now_ms))
+            .ok_or_else(pool_full)?;
         Ok(self
             .assign_index(index, account_id)
             .expect("stored proxy URL was validated"))
@@ -201,6 +155,24 @@ impl ProxyPool {
         Ok(())
     }
 
+    fn add_proxy(&mut self, canonical_url: impl Into<String>, now_ms: u64) -> Option<usize> {
+        let index = self.entries.len();
+        if index >= MAX_PROXY_POOL_ENTRIES {
+            return None;
+        }
+        self.entries.push(StoredProxy {
+            id: format!("proxy_{}", uuid::Uuid::new_v4().simple()),
+            url: canonical_url.into(),
+            assigned_account_ids: Vec::new(),
+            created_at_ms: now_ms,
+            label: None,
+            timezone: None,
+            timezone_observed_at_ms: None,
+            last_check: None,
+        });
+        Some(index)
+    }
+
     fn assign_index(&mut self, index: usize, account_id: &str) -> Option<String> {
         let url = self.entries.get(index)?.url.clone();
         self.release(account_id);
@@ -209,4 +181,10 @@ impl ProxyPool {
             .push(account_id.to_string());
         Some(url)
     }
+}
+
+fn pool_full() -> LocalPoolError {
+    LocalPoolError::invalid_state(format!(
+        "proxy pool limit of {MAX_PROXY_POOL_ENTRIES} entries is reached"
+    ))
 }

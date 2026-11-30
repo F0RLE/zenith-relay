@@ -254,7 +254,7 @@ fn usage_aggregate_replaces_each_send_without_losing_earlier_usage() {
             2,
             20,
             7,
-            Some("1h".to_string()),
+            Some(" 1H ".to_string()),
             8,
         ))
         .unwrap();
@@ -464,36 +464,8 @@ fn usage_v26_migration_merges_current_logs_into_existing_rollups() {
     let root = crate::files::test_temp_root("zenith-relay-usage-v26");
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("usage.sqlite");
-    let connection = Connection::open(&path).unwrap();
-    for migration in [
-        MIGRATION_001,
-        MIGRATION_002,
-        MIGRATION_003,
-        MIGRATION_004,
-        MIGRATION_005,
-        MIGRATION_006,
-        MIGRATION_007,
-        MIGRATION_008,
-        MIGRATION_009,
-        MIGRATION_010,
-        MIGRATION_011,
-        MIGRATION_012,
-        MIGRATION_013,
-        MIGRATION_014,
-        MIGRATION_015,
-        MIGRATION_016,
-        MIGRATION_017,
-        MIGRATION_018,
-        MIGRATION_019,
-        MIGRATION_020,
-        MIGRATION_021,
-        MIGRATION_022,
-        MIGRATION_023,
-        MIGRATION_024,
-        MIGRATION_025,
-    ] {
-        connection.execute_batch(migration).unwrap();
-    }
+    let mut connection = Connection::open(&path).unwrap();
+    prepare_schema_fixture(&mut connection, 25);
     connection
         .execute(
             "INSERT INTO usage_candidate_rollups(
@@ -654,8 +626,8 @@ fn usage_v1_migrates_existing_rows_to_attempt_one() {
     let root = crate::files::test_temp_root("zenith-relay-usage-v1");
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("usage.sqlite");
-    let connection = Connection::open(&path).unwrap();
-    connection.execute_batch(MIGRATION_001).unwrap();
+    let mut connection = Connection::open(&path).unwrap();
+    prepare_schema_fixture(&mut connection, 1);
     connection
         .execute(
             "INSERT INTO request_logs (
@@ -687,25 +659,8 @@ fn usage_v14_migration_keeps_the_latest_attempt_per_request() {
     let root = crate::files::test_temp_root("zenith-relay-usage-v14");
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("usage.sqlite");
-    let connection = Connection::open(&path).unwrap();
-    for migration in [
-        MIGRATION_001,
-        MIGRATION_002,
-        MIGRATION_003,
-        MIGRATION_004,
-        MIGRATION_005,
-        MIGRATION_006,
-        MIGRATION_007,
-        MIGRATION_008,
-        MIGRATION_009,
-        MIGRATION_010,
-        MIGRATION_011,
-        MIGRATION_012,
-        MIGRATION_013,
-        MIGRATION_014,
-    ] {
-        connection.execute_batch(migration).unwrap();
-    }
+    let mut connection = Connection::open(&path).unwrap();
+    prepare_schema_fixture(&mut connection, 14);
     connection
         .execute(
             "INSERT INTO request_logs (

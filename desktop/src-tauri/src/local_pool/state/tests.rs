@@ -2,7 +2,7 @@ use super::*;
 use crate::local_pool::accounts::credentials::{CredentialStore, StoredCodexCredentials};
 use crate::local_pool::models::{LocalAccountRecord, LocalGatewayKeyRecord, ProviderSourceRecord};
 use crate::local_pool::usage_writer::apply_account_usage_state;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use zenith_relay_core::{
     UsageEvent, WireApi,
@@ -23,14 +23,6 @@ mod access_blocks;
 mod catalog_warning;
 mod desktop_runtime;
 mod wake_cycles;
-
-struct MemorySecrets(HashMap<String, String>);
-
-impl SecretLookup for MemorySecrets {
-    fn load(&self, secret_ref: &str) -> Result<Option<String>> {
-        Ok(self.0.get(secret_ref).cloned())
-    }
-}
 
 fn key_record(id: &str) -> LocalGatewayKeyRecord {
     LocalGatewayKeyRecord {
@@ -103,10 +95,14 @@ async fn startup_persists_client_kind_before_credentials_disappear() {
         )
         .unwrap();
         record.oauth_client_kind = None;
+        record.account.secret_refs.clear();
         let mut store = LocalPoolStore::open(root.clone()).unwrap();
         store.upsert_account(record).unwrap();
         drop(store);
         let state = DesktopState::open(root.clone()).unwrap();
+        let snapshot = state.snapshot_inputs().await.unwrap();
+        assert!(snapshot.accounts[0].account.secret_refs.is_empty());
+        assert!(snapshot.account_facts[&id].is_some());
         assert_eq!(
             state
                 .store()
@@ -120,6 +116,11 @@ async fn startup_persists_client_kind_before_credentials_disappear() {
         drop(state);
         credentials.delete(&id).unwrap();
         let state = DesktopState::open(root).unwrap();
+        let snapshot = state.snapshot_inputs().await.unwrap();
+        assert!(snapshot.account_facts[&id].is_none());
+        assert!(snapshot.warnings.iter().any(|warning| {
+            warning.starts_with(zenith_relay_core::error_codes::ACCOUNT_SECRET_MISSING)
+        }));
         assert_eq!(
             state
                 .store()
@@ -194,6 +195,7 @@ fn account_record(id: &str) -> LocalAccountRecord {
         consecutive_failures: 0,
         client_auth_status: None,
         last_client_login_redirect_at_ms: None,
+        sign_in_network: None,
     }
 }
 

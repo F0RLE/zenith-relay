@@ -14,6 +14,29 @@ fn checked(proxy_id: &str, time: u64, ip: &str, timezone: Option<&str>) -> Proxy
 }
 
 #[test]
+fn proxy_hint_uses_the_checked_country_of_the_exact_route() {
+    let mut pool = ProxyPool::default();
+    let url = "http://login-country-us:secret@proxy.example.test:8123/";
+    pool.import(&[url.into()], 1).unwrap();
+    let id = pool.id_for_url(url).unwrap();
+    assert_eq!(pool.checked_country_for_url(url), None);
+
+    let mut observed = checked(&id, 2, "203.0.113.9", None);
+    observed.location_source = Some("cloudflare".into());
+    assert!(pool.record_check(url, observed.clone()));
+    assert_eq!(pool.checked_country_for_url(url).as_deref(), Some("NL"));
+    assert_eq!(
+        pool.checked_country_for_url(&url.replace("secret", "other")),
+        None
+    );
+
+    observed.checked_at_ms = 3;
+    observed.location_error_code = Some("proxy_location_mismatch".into());
+    assert!(pool.record_check(url, observed));
+    assert_eq!(pool.checked_country_for_url(url), None);
+}
+
+#[test]
 fn conflicting_dual_stack_geography_clears_the_previous_zone_for_the_same_exit() {
     let mut pool = ProxyPool::default();
     pool.import(&["http://proxy.example:8080".into()], 1)
@@ -119,11 +142,18 @@ fn failed_geolocation_does_not_extend_timezone_evidence_and_legacy_preferences_a
     pool.record_check(&url, unavailable);
     let evidence = pool.timezone_observation(&id).unwrap().unwrap();
     assert_eq!(evidence.observed_at_ms, 10);
-    assert_eq!(evidence.current(20), Some("Europe/Amsterdam"));
-    assert_eq!(
-        evidence.current(10 + zenith_relay_core::request_timezone::PROXY_TIMEZONE_MAX_AGE_MS),
-        None
-    );
+    let expires = 10 + zenith_relay_core::request_timezone::PROXY_TIMEZONE_MAX_AGE_MS;
+    for (now, expected) in [
+        (9, None),
+        (expires - 1, Some("Europe/Amsterdam")),
+        (expires, None),
+    ] {
+        assert_eq!(evidence.current(now), expected);
+        assert_eq!(
+            pool.summary_at(now).entries[0].timezone.as_deref(),
+            expected
+        );
+    }
     let mut serialized = serde_json::to_value(&pool).unwrap();
     serialized["entries"][0]
         .as_object_mut()

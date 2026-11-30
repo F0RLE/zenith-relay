@@ -30,57 +30,7 @@ pub async fn trash_local_accounts(
 ) -> CommandResult<()> {
     let account_ids = normalize_account_ids(account_ids)?;
     let mutation = state.setup_guard().await;
-    ensure_accounts_exist(state.store()?.accounts(), &account_ids)?;
-    let runtime = state.gateway.runtime().await;
-    let _dispatch_fences = fence_runtime_candidates(runtime.as_deref(), &account_ids, &[]);
-    let account_id_refs = account_ids.iter().map(String::as_str).collect::<Vec<_>>();
-    let _credential_guards = acquire_delete_credential_guards(&state, &account_id_refs).await?;
-    let credentials = CredentialStore::from_backend(NativeSecretBackend);
-    let initial_wake = state.wake_snapshot()?;
-    let initial_automations = state.store()?.automations().clone();
-    let initial_proxy_pool = ProxyPool::load()?;
-    let mut automations = initial_automations.clone();
-    for account_id in &account_ids {
-        automations = prune_account_task_selectors(automations, account_id);
-    }
-    let mut prepared = Vec::with_capacity(account_ids.len());
-    let removal_result = async {
-        for account_id in &account_ids {
-            prepared.push(
-                prepare::prepare_trash_local_account(account_id, &state, &credentials).await?,
-            );
-        }
-        state.store()?.trash_accounts(
-            &account_ids,
-            automations,
-            crate::local_pool::runtime::current_time_ms(),
-        )
-    }
-    .await;
-    if let Err(error) = removal_result {
-        ensure_delete_rollback_or_fail_closed(
-            &state,
-            rollback_batch_delete(
-                &state,
-                &credentials,
-                &prepared,
-                initial_wake,
-                initial_automations,
-                &initial_proxy_pool,
-                &error,
-            ),
-        )
-        .await?;
-        return Err(error.into());
-    }
-    for account_id in &account_ids {
-        if let Some(runtime) = &runtime {
-            runtime.remove_candidate(account_id);
-        }
-        state.token_authority().remove(account_id);
-        state.remove_account_refresh(account_id);
-        let _ = state.remove_quota_account_lock(account_id);
-    }
+    remove_local_account_batch(&state, &account_ids, RemovalMode::Trash).await?;
     drop(mutation);
     refresh_active_codex_catalog_in_background(app);
     Ok(())

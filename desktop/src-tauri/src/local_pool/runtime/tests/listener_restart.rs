@@ -314,6 +314,60 @@ async fn invalid_source_start_keeps_the_remaining_pool_route_available() {
 }
 
 #[tokio::test]
+async fn failed_runtime_build_restores_the_listener_or_fails_closed() {
+    let root = crate::files::test_temp_root("runtime-build-rollback");
+    let state = DesktopState::open(root.clone()).unwrap();
+    state.store().unwrap().set_gateway_enabled(true).unwrap();
+    let previous = runtime_from_store(&state).await.unwrap();
+    let address = state.gateway.start(previous.clone(), 0).await.unwrap();
+    let (key, secret_refs) = {
+        let store = state.store().unwrap();
+        let keys = store.keys();
+        (
+            keys.iter()
+                .find(|key| key.id == crate::local_pool::store::gateway_keys::SYSTEM_GATEWAY_KEY_ID)
+                .unwrap()
+                .clone(),
+            keys.iter()
+                .map(|key| key.secret_ref.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let mut broken = key.clone();
+    broken.secret_ref = "invalid secret reference".into();
+    state.store().unwrap().upsert_key(broken.clone()).unwrap();
+
+    let error = restart_or_rollback(&state, || state.store()?.upsert_key(key))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        crate::local_pool::error::ErrorCode::InvalidState
+    );
+    assert_eq!(state.gateway.address().await, Some(address));
+    assert!(!std::sync::Arc::ptr_eq(
+        &state.gateway.runtime().await.unwrap(),
+        &previous,
+    ));
+
+    state.store().unwrap().upsert_key(broken).unwrap();
+    let error = restart_or_rollback(&state, || Ok(())).await.unwrap_err();
+    assert_eq!(
+        error.code,
+        crate::local_pool::error::ErrorCode::RecoveryRequired
+    );
+    assert!(state.gateway.address().await.is_none());
+    assert!(!state.store().unwrap().gateway().enabled);
+
+    for secret_ref in secret_refs {
+        secret_store::delete(&secret_ref).unwrap();
+    }
+    drop(previous);
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn occupied_new_port_restores_settings_and_previous_listener() {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let root = crate::files::test_temp_root("runtime-port-rollback");
@@ -366,11 +420,14 @@ async fn occupied_new_port_restores_settings_and_previous_listener() {
             last_used_at: None,
         })
         .unwrap();
-    let address = state
-        .gateway
-        .start(runtime_from_store(&state).await.unwrap(), 0)
-        .await
-        .unwrap();
+    let previous = runtime_from_store(&state).await.unwrap();
+    let address = state.gateway.start(previous.clone(), 0).await.unwrap();
+    assert!(
+        previous
+            .candidate_runtime_order()
+            .iter()
+            .any(|candidate| candidate.available)
+    );
     let mut old_gateway = state.store().unwrap().gateway().clone();
     old_gateway.port = address.port();
     state
@@ -387,16 +444,35 @@ async fn occupied_new_port_restores_settings_and_previous_listener() {
         .replace_gateway(next_gateway)
         .unwrap();
 
-    assert!(
-        sync_gateway_or_rollback(&state, old_gateway.clone())
-            .await
-            .is_err()
+    let error = sync_gateway_or_rollback(&state, old_gateway.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        crate::local_pool::error::ErrorCode::GatewayUnavailable
     );
     assert_eq!(state.store().unwrap().gateway().port, old_gateway.port);
     assert_eq!(state.gateway.address().await, Some(address));
+    assert!(
+        previous
+            .candidate_runtime_order()
+            .iter()
+            .all(|candidate| !candidate.available)
+    );
+    assert!(
+        state
+            .gateway
+            .runtime()
+            .await
+            .unwrap()
+            .candidate_runtime_order()
+            .iter()
+            .any(|candidate| candidate.available)
+    );
 
     drop(occupied);
     state.gateway.stop().await;
+    drop(previous);
     secret_store::delete(&source_secret_ref).unwrap();
     secret_store::delete(&key_secret_ref).unwrap();
     drop(state);

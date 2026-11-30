@@ -5,6 +5,7 @@ use std::path::Path;
 
 mod account_trash;
 mod fixture_ownership;
+mod pool_configuration;
 mod refresh;
 mod retired_accounts;
 mod rotation_upgrade;
@@ -628,6 +629,7 @@ fn account_record(id: &str) -> LocalAccountRecord {
         consecutive_failures: 0,
         client_auth_status: None,
         last_client_login_redirect_at_ms: None,
+        sign_in_network: None,
     }
 }
 
@@ -696,7 +698,7 @@ fn conditional_account_rollback_keeps_other_account_changes_and_watchdog_state()
 
     assert!(
         store
-            .restore_account_if_current(&previous, &attempted)
+            .restore_account_if_current(Some(&previous), &attempted)
             .unwrap()
     );
     let restored = store.account("rollback-target").unwrap();
@@ -713,7 +715,7 @@ fn conditional_account_rollback_keeps_other_account_changes_and_watchdog_state()
     store.upsert_account(newer.clone()).unwrap();
     assert!(
         !store
-            .restore_account_if_current(&previous, &attempted)
+            .restore_account_if_current(Some(&previous), &attempted)
             .unwrap()
     );
     assert_eq!(store.account("rollback-target"), Some(&newer));

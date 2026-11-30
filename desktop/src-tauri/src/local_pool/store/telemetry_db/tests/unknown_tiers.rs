@@ -5,30 +5,40 @@ use zenith_relay_core::usage::{USAGE_PRICE_CLASS_SQL, UsagePriceClass};
 fn observed_tier_sql_matches_rust_without_a_standard_fallback_for_new_names() {
     let connection = Connection::open_in_memory().unwrap();
     let sql = format!("SELECT {USAGE_PRICE_CLASS_SQL} FROM (SELECT ?1 AS applied_service_tier)");
-    for tier in [
-        None,
-        Some(""),
-        Some("default"),
-        Some(" Standard "),
-        Some("flex"),
-        Some("fast"),
-        Some("priority"),
-        Some(" ULTRAFAST "),
-        Some("auto"),
-        Some("premium_v2"),
-        Some("batch"),
-        Some("scale"),
-        Some("unknown"),
+    for (tier, expected_label) in [
+        (None, "standard"),
+        (Some(""), "standard"),
+        (Some("default"), "standard"),
+        (Some(" Standard "), "standard"),
+        (Some("flex"), "flex"),
+        (Some("fast"), "priority"),
+        (Some("priority"), "priority"),
+        (Some(" ULTRAFAST "), "ultrafast"),
+        (Some("auto"), "auto"),
+        (Some(" Premium_V2 "), "premium_v2"),
+        (Some("batch"), "batch"),
+        (Some("scale"), "scale"),
+        (Some("unknown"), "unknown"),
     ] {
         let class: String = connection
             .query_row(&sql, [tier], |row| row.get(0))
             .unwrap();
-        assert_eq!(class, UsagePriceClass::observed_label(tier), "{tier:?}");
+        assert_eq!(class, expected_label, "{tier:?}");
+        assert_eq!(
+            UsagePriceClass::observed_label(tier),
+            expected_label,
+            "{tier:?}"
+        );
         assert_eq!(
             UsagePriceClass::from_label(&class),
             UsagePriceClass::from_observed(tier)
         );
     }
+    // SQLite trim removes spaces, not the tabs accepted by Rust's trim.
+    let tabbed: String = connection
+        .query_row(&sql, [" \tFAST\t "], |row| row.get(0))
+        .unwrap();
+    assert_eq!(tabbed, "\tfast\t");
 }
 
 #[test]

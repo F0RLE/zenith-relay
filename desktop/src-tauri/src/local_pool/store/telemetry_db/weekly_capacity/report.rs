@@ -1,4 +1,5 @@
 use super::*;
+use crate::local_pool::models::WeeklyCapacityCoverage;
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,11 +86,13 @@ impl TelemetryDb {
         query: WeeklyCapacityQuery,
         now_ms: u64,
         observations: &[CapacityObservation<'_>],
+        coverage: &WeeklyCapacityCoverage,
     ) -> Result<WeeklyCapacityReport> {
+        let retained_since = now_ms.saturating_sub(HISTORY_RETENTION_MS);
         let from = query
             .from_ms
-            .unwrap_or(now_ms.saturating_sub(30 * DAY_MS))
-            .clamp(now_ms.saturating_sub(30 * DAY_MS), now_ms);
+            .unwrap_or(retained_since)
+            .clamp(retained_since, now_ms);
         let to = query.to_ms.unwrap_or(now_ms).clamp(from, now_ms);
         let bucket = if query.bucket_ms == Some(DAY_MS) {
             DAY_MS
@@ -114,7 +117,11 @@ impl TelemetryDb {
             for row in rows {
                 let value: Measurement =
                     serde_json::from_str(&row.map_err(db_error)?).map_err(json_error)?;
-                if query.includes_account(&value.account_ids) {
+                if query.includes_account(&value.account_ids)
+                    && coverage
+                        .relay_only_since(&value.ledger)
+                        .is_some_and(|since| value.from_ms > since)
+                {
                     values.push(value);
                 }
             }

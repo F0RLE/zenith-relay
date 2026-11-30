@@ -2,6 +2,7 @@ use super::*;
 
 mod metrics;
 mod reasoning;
+mod timing;
 
 #[test]
 fn successful_background_origin_is_not_exported_as_an_error() {
@@ -264,6 +265,54 @@ fn diagnostic_rows() -> Vec<UsageLog> {
 }
 
 #[test]
+fn diagnostic_report_explains_bps_cache_remainder_per_send() {
+    let mut row = diagnostic_rows().pop().unwrap();
+    row.routing.as_mut().unwrap().transport =
+        Some(serde_json::from_value(serde_json::json!({"upstream":"http","mode":"bps"})).unwrap());
+    for (input, read, write, status, remainder) in [
+        (Some(21_000), Some(0), Some(7_784), "derived", Some(13_216)),
+        (Some(21_000), Some(7_784), Some(0), "derived", Some(13_216)),
+        (Some(100), Some(100), Some(0), "derived", Some(0)),
+        (Some(100), None, Some(0), "missing_counters", None),
+        (Some(100), Some(100), None, "missing_counters", None),
+        (None, Some(0), Some(0), "missing_counters", None),
+        (Some(100), Some(99), Some(2), "inconsistent_counters", None),
+    ] {
+        row.input_tokens = input;
+        row.cached_input_tokens = read;
+        row.cache_write_input_tokens = write;
+        let report = super::super::support::document(Some(&row), std::slice::from_ref(&row), false);
+        let usage = &report["attempts"][0]["usage"];
+        assert_eq!(usage["inputTokens"], serde_json::json!(input));
+        assert_eq!(usage["cachedInputTokens"], serde_json::json!(read));
+        assert_eq!(usage["cacheWriteInputTokens"], serde_json::json!(write));
+        assert_eq!(usage["inputCacheAccounting"]["status"], status);
+        assert_eq!(
+            usage["inputCacheAccounting"]["outsideReportedCacheTokens"],
+            serde_json::json!(remainder)
+        );
+        assert!(
+            report["finalRequest"]["usage"]
+                .get("inputCacheAccounting")
+                .is_none()
+        );
+    }
+    row.routing
+        .as_mut()
+        .unwrap()
+        .transport
+        .as_mut()
+        .unwrap()
+        .mode = zenith_relay_core::usage::TransportMode::Native;
+    let report = super::super::support::document(Some(&row), std::slice::from_ref(&row), false);
+    assert!(
+        report["attempts"][0]["usage"]
+            .get("inputCacheAccounting")
+            .is_none()
+    );
+}
+
+#[test]
 fn diagnostic_report_distinguishes_discovery_from_failure_and_counts_every_send_once() {
     let rows = diagnostic_rows();
     let report = super::super::support::document(rows.last(), &rows, false);
@@ -327,6 +376,16 @@ fn diagnostic_report_marks_partial_history_and_never_invents_unknown_tokens() {
     assert_eq!(legacy["availability"]["attemptHistoryMissing"], true);
     assert_eq!(legacy["finalRequest"]["latestAttempt"], 2);
     assert_eq!(legacy["attempts"][0]["fromFinalProjection"], true);
+    for field in [
+        "latestAttemptLatencyMs",
+        "latestAttemptTtftMs",
+        "outsideLatestAttemptMs",
+    ] {
+        assert!(
+            legacy["summary"]["reportedTiming"][field].is_null(),
+            "{field}"
+        );
+    }
     assert_eq!(legacy["summary"]["includedSends"], 1);
     assert_eq!(legacy["summary"]["finalSendAddedFromProjection"], true);
     assert_eq!(
@@ -340,6 +399,10 @@ fn diagnostic_report_marks_partial_history_and_never_invents_unknown_tokens() {
     let missing = super::super::support::document(None, &rows[..1], false);
     assert!(missing["summary"]["outcome"].is_null());
     assert!(missing["summary"]["reportedTiming"]["durationMs"].is_null());
+    assert_eq!(
+        missing["summary"]["reportedTiming"]["coverage"],
+        "unavailable"
+    );
     rows[0].input_tokens = Some(u64::MAX);
     let overflow = super::super::support::document(rows.last(), &rows, false);
     assert!(overflow["summary"]["consumption"]["inputTokens"]["observedTotal"].is_null());
@@ -494,7 +557,8 @@ fn v4_places_detail_once_and_preserves_only_the_projection_difference() {
     send.routing.as_mut().unwrap().transport = Some(
         serde_json::from_value(serde_json::json!({
             "mode":"native", "upstream":"websocket", "connectionReused":false,
-            "requestPreparationMs":9, "handshakeMs":70
+            "requestPreparationMs":9, "handshakeMs":70,
+            "streamResponse":{"upstreamOutputFirstMs":90,"upstreamToolFirstCompleteMs":319}
         }))
         .unwrap(),
     );
@@ -529,8 +593,14 @@ fn v4_places_detail_once_and_preserves_only_the_projection_difference() {
     assert_eq!(attempt["routing"]["transport"]["handshakeMs"], 70);
     assert!(attempt.get("finalObservation").is_none());
     let timing = &report["summary"]["reportedTiming"];
+    assert_eq!(timing["coverage"], "detailed");
     assert_eq!(timing["upstreamTtftMs"], 130);
+    assert_eq!(timing["upstreamToolFirstCompleteMs"], 359);
     assert_eq!(timing["clientFirstOutputMs"], 360);
+    assert_eq!(timing["recordedTtftMs"], 130);
+    assert_eq!(timing["latestAttemptLatencyMs"], 500);
+    assert_eq!(timing["latestAttemptTtftMs"], 90);
+    assert_eq!(timing["outsideLatestAttemptMs"], 80);
     assert_eq!(timing["preAttemptMs"], 40);
     assert_eq!(timing["postAttemptMs"], 40);
     assert_eq!(timing["afterClientReadyMs"], 20);
@@ -551,6 +621,7 @@ fn v4_places_detail_once_and_preserves_only_the_projection_difference() {
     assert_eq!(legacy["summary"]["reportedTiming"]["legacyTtftMs"], 90);
     assert!(legacy["summary"]["reportedTiming"]["upstreamTtftMs"].is_null());
     assert!(legacy["summary"]["reportedTiming"]["clientFirstOutputMs"].is_null());
+    assert!(legacy["summary"]["reportedTiming"]["upstreamToolFirstCompleteMs"].is_null());
     assert!(legacy["summary"]["reportedTiming"]["requestPreparationMs"].is_null());
     assert!(legacy["summary"]["reportedTiming"]["bpsAccessRefreshMs"].is_null());
     assert!(legacy["summary"]["reportedTiming"]["preAttemptUnattributedMs"].is_null());
@@ -578,7 +649,8 @@ fn v4_separates_prior_executors_from_first_attempt_preparation() {
     let routing = send.routing.as_mut().unwrap();
     routing.transport = Some(
         serde_json::from_value(serde_json::json!({
-            "mode":"native","upstream":"websocket","requestPreparationMs":14
+            "mode":"native","upstream":"websocket","requestPreparationMs":14,
+            "streamResponse":{"upstreamToolFirstCompleteMs":58915}
         }))
         .unwrap(),
     );
@@ -608,7 +680,9 @@ fn v4_separates_prior_executors_from_first_attempt_preparation() {
     assert_eq!(timing["preAttemptUnattributedMs"], 5);
     assert_eq!(timing["postAttemptMs"], 68);
     assert_eq!(timing["upstreamTtftMs"], 19_271);
+    assert_eq!(timing["upstreamToolFirstCompleteMs"], 70_339);
     assert_eq!(timing["clientFirstOutputMs"], 70_528);
+    assert_eq!(timing["outsideLatestAttemptMs"], 11_492);
     assert!(timing["legacyPreFinalAttemptMs"].is_null());
 
     projection.routing.as_mut().unwrap().request_timing = Some(timing_from(serde_json::json!({
@@ -625,6 +699,10 @@ fn v4_separates_prior_executors_from_first_attempt_preparation() {
     }
     assert_eq!(timing["legacyPreFinalAttemptMs"], 11_424);
     assert_eq!(timing["bpsAccessRefreshMs"], 790);
+    assert_eq!(timing["upstreamToolFirstCompleteMs"], 70_339);
+
+    projection.latency_ms = 70_338;
+    assert!(summarize(&projection)["upstreamToolFirstCompleteMs"].is_null());
 }
 
 #[test]

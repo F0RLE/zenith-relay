@@ -1,8 +1,6 @@
-use super::codex::{self, UserProfileSnapshot};
-use super::io::{self, SnapshotSecrets};
 use super::{
-    MAX_METADATA_BYTES, MAX_NAME_CHARS, MAX_PROFILE_FILE_BYTES, PAYLOAD_VERSION,
-    ProfileSnapshotSummary, SNAPSHOT_VERSION,
+    MAX_METADATA_BYTES, MAX_PROFILE_FILE_BYTES, PAYLOAD_VERSION, ProfileSnapshotSummary,
+    SNAPSHOT_VERSION, SecretBackend, codex, io,
 };
 use crate::local_pool::error::{ErrorCode, LocalPoolError, Result};
 use serde::{Deserialize, Serialize};
@@ -37,7 +35,7 @@ pub(super) struct SnapshotPayload {
 
 pub(super) fn load_payload(
     snapshot_record: &SnapshotRecord,
-    secrets: &impl SnapshotSecrets,
+    secrets: &impl SecretBackend,
 ) -> Result<SnapshotPayload> {
     let content = secrets
         .load(&snapshot_record.payload_secret_ref)?
@@ -55,25 +53,26 @@ pub(super) fn load_payload(
             "ChatGPT snapshot payload uses an unsupported version",
         ));
     }
-    validate_profile_content(&UserProfileSnapshot {
-        config: snapshot_payload.config.clone(),
-        auth: snapshot_payload.auth.clone(),
-    })?;
+    validate_profile_content(
+        snapshot_payload.config.as_deref(),
+        snapshot_payload.auth.as_deref(),
+    )?;
     if let Some(catalog) = &snapshot_payload.managed_model_catalog {
         codex::validate_snapshot_catalog(catalog)?;
     }
     Ok(snapshot_payload)
 }
 
-pub(super) fn read_record(path: &Path) -> Result<SnapshotRecord> {
+pub(super) fn read_record(path: &Path) -> Result<(SnapshotRecord, String)> {
     let bytes = io::read_bounded(path, MAX_METADATA_BYTES)?;
-    let content = std::str::from_utf8(&bytes).map_err(|_| {
+    let content = String::from_utf8(bytes).map_err(|_| {
         LocalPoolError::new(
             ErrorCode::RecoveryRequired,
             "ChatGPT snapshot metadata is not UTF-8",
         )
     })?;
-    serde_json::from_str(content).map_err(io::invalid_data)
+    let record = serde_json::from_str(&content).map_err(io::invalid_data)?;
+    Ok((record, content))
 }
 
 pub(super) fn validate_record(snapshot_record: &SnapshotRecord, expected_id: &str) -> Result<()> {
@@ -95,15 +94,11 @@ pub(super) fn validate_record(snapshot_record: &SnapshotRecord, expected_id: &st
     Ok(())
 }
 
-pub(super) fn validate_profile_content(snapshot: &UserProfileSnapshot) -> Result<()> {
-    if snapshot
-        .config
-        .as_ref()
-        .is_some_and(|profile_content| profile_content.len() > MAX_PROFILE_FILE_BYTES)
-        || snapshot
-            .auth
-            .as_ref()
-            .is_some_and(|profile_content| profile_content.len() > MAX_PROFILE_FILE_BYTES)
+pub(super) fn validate_profile_content(config: Option<&str>, auth: Option<&str>) -> Result<()> {
+    if [config, auth]
+        .into_iter()
+        .flatten()
+        .any(|content| content.len() > MAX_PROFILE_FILE_BYTES)
     {
         return Err(LocalPoolError::new(
             ErrorCode::InvalidState,
@@ -113,18 +108,8 @@ pub(super) fn validate_profile_content(snapshot: &UserProfileSnapshot) -> Result
     Ok(())
 }
 
-pub(super) fn normalize_name(snapshot_name: &str) -> Result<String> {
-    let snapshot_name = snapshot_name.trim();
-    if snapshot_name.is_empty()
-        || snapshot_name.chars().count() > MAX_NAME_CHARS
-        || snapshot_name.chars().any(char::is_control)
-    {
-        return Err(LocalPoolError::new(
-            ErrorCode::InvalidState,
-            "ChatGPT snapshot name is invalid",
-        ));
-    }
-    Ok(snapshot_name.to_string())
+pub(super) fn normalize_name(snapshot_name: &str) -> Result<&str> {
+    super::super::normalize_snapshot_name(snapshot_name, "ChatGPT snapshot name is invalid")
 }
 
 pub(super) fn summary(snapshot_record: &SnapshotRecord) -> ProfileSnapshotSummary {

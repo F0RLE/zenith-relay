@@ -76,10 +76,7 @@ impl ProcessObserver {
         let system = self.system.as_mut()?;
         system.refresh_processes(ProcessesToUpdate::All, true);
         unique_remote_debugging_port(system.processes().values().filter_map(|process| {
-            // Reuse the launcher identity guard so the observer does not
-            // attach to a similarly named CLI, a renderer/helper process, or
-            // Relay itself. In particular, current packaged builds may be
-            // named `OpenAI.Codex.exe`, which the old name-only check missed.
+            // The launcher guard excludes CLI binaries, helpers, and Relay.
             if !is_codex_process(process) {
                 return None;
             }
@@ -88,9 +85,6 @@ impl ProcessObserver {
                 .iter()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect::<Vec<_>>();
-            if args.iter().any(|arg| arg.starts_with("--type=")) {
-                return None;
-            }
             parse_debug_port(&args)
         }))
     }
@@ -134,24 +128,14 @@ pub(super) async fn query_targets(client: &Client, port: u16) -> Vec<CdpTarget> 
     let Ok(response) = client.get(url).send().await else {
         return Vec::new();
     };
-    if !response.status().is_success()
-        || response
-            .content_length()
-            .is_some_and(|size| size > MAX_CDP_RESPONSE_BYTES as u64)
-    {
+    if !response.status().is_success() {
         return Vec::new();
     }
-    let mut response_bytes = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let Ok(chunk) = chunk else {
-            return Vec::new();
-        };
-        if chunk.len() > MAX_CDP_RESPONSE_BYTES.saturating_sub(response_bytes.len()) {
-            return Vec::new();
-        }
-        response_bytes.extend_from_slice(&chunk);
-    }
+    let Ok(response_bytes) =
+        zenith_relay_core::collect_limited(response, MAX_CDP_RESPONSE_BYTES).await
+    else {
+        return Vec::new();
+    };
     parse_cdp_targets_body(&response_bytes)
 }
 

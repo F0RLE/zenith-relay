@@ -1,11 +1,7 @@
 use super::*;
 
 pub(super) fn serialize(value: &impl Serialize) -> Result<Vec<u8>> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(io_error)?;
-    if bytes.len() as u64 > MAX_CONFIG_BYTES {
-        return Err(invalid());
-    }
-    Ok(bytes)
+    config_file::serialize(value).map_err(file_error)
 }
 
 pub(super) fn profile_is_current(meta: &Value, profile: Option<&[u8]>, bytes: &[u8]) -> bool {
@@ -23,11 +19,7 @@ pub(super) fn attached_profile(
         let mut config = config.clone();
         if let Some(profile) = profile.map(parse).transpose()? {
             let fields = config.as_object_mut().ok_or_else(invalid_config)?;
-            for key in CONNECTION_FIELDS {
-                if let Some(value) = profile.get(key) {
-                    fields.insert(key.into(), value.clone());
-                }
-            }
+            fields.extend(config_file::copy_proxy_fields(&profile));
         }
         return serialize(&config).map(|bytes| (bytes, false));
     }

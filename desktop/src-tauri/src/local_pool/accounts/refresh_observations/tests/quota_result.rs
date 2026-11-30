@@ -1,66 +1,41 @@
-use crate::local_pool::models::LocalAccountRecord;
-pub use zenith_relay_core::providers::chatgpt::connector::observations::AppliedQuota;
-use zenith_relay_core::quota::{QuotaRefreshFailure, QuotaRefreshResult};
-
-pub fn apply_quota_success(
-    account: &mut LocalAccountRecord,
-    quota_result: QuotaRefreshResult,
-) -> Result<AppliedQuota, &'static str> {
-    zenith_relay_core::providers::chatgpt::connector::observations::apply_quota_success(
-        &mut account.account,
-        quota_result,
-    )
-}
-
-pub fn apply_quota_failure(
-    account: &mut LocalAccountRecord,
-    failure: &QuotaRefreshFailure,
-    now_ms: u64,
-) {
-    zenith_relay_core::providers::chatgpt::connector::observations::apply_quota_failure(
-        &mut account.account,
-        failure,
-        now_ms,
-    );
-}
-
-#[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::local_pool::accounts::{credentials::StoredCodexCredentials, records};
+    use super::super::{LocalAccountRecord, account};
     use zenith_relay_core::{
-        accounts::{AccountAuthMode, AccountAuthState, AccountHealthState},
+        accounts::{AccountAuthState, AccountHealthState, AccountQuotaOutcome},
+        error_codes,
+        providers::chatgpt::connector::observations::apply_quota_result,
         quota::{
-            QuotaRefreshData, QuotaWindowInput, QuotaWindowKind, ResetTime, SubscriptionInput,
-            SubscriptionStatus,
+            QuotaRefreshData, QuotaRefreshFailure, QuotaRefreshResult, QuotaTransition,
+            QuotaWindowInput, QuotaWindowKind, ResetTime, SubscriptionInput, SubscriptionStatus,
         },
     };
 
-    fn account() -> LocalAccountRecord {
-        let credentials = StoredCodexCredentials::new(
-            "account_local",
-            "access".into(),
-            Some("refresh".into()),
-            Some("id".into()),
-            Some(60_000),
-            1,
-            0,
-            None,
-            Some("provider-account".into()),
-            None,
-            None,
-            Some("plus".into()),
-            false,
-        )
-        .unwrap();
-        records::new_account_record(
-            &credentials,
-            AccountAuthMode::OAuth,
-            vec!["gpt-test".into()],
-            0,
-            1,
-        )
-        .unwrap()
+    fn apply_quota_success(
+        account: &mut LocalAccountRecord,
+        result: QuotaRefreshResult,
+    ) -> Vec<QuotaTransition> {
+        let now_ms = result.quota.observed_at_ms;
+        let AccountQuotaOutcome::Updated { transitions, .. } =
+            apply_quota_result(&mut account.account, Ok(result), now_ms)
+        else {
+            panic!("expected quota update");
+        };
+        transitions
+    }
+
+    fn apply_quota_failure(
+        account: &mut LocalAccountRecord,
+        failure: QuotaRefreshFailure,
+        now_ms: u64,
+    ) {
+        let expected = AccountQuotaOutcome::Failed {
+            code: failure.code.clone(),
+            retryable: failure.retryable,
+        };
+        assert_eq!(
+            apply_quota_result(&mut account.account, Err(failure), now_ms),
+            expected
+        );
     }
 
     fn refresh(percent: f64, observed_at_ms: u64) -> QuotaRefreshResult {
@@ -100,31 +75,26 @@ mod tests {
     fn full_transition_is_emitted_once_and_subscription_is_kept() {
         let mut account = account();
         account.account.subscription.active_until_ms = Some(2_000);
-        apply_quota_success(&mut account, refresh(20.0, 10)).unwrap();
-        let applied = apply_quota_success(&mut account, refresh(100.0, 20)).unwrap();
-        assert_eq!(applied.transitions.len(), 1);
+        apply_quota_success(&mut account, refresh(20.0, 10));
+        let transitions = apply_quota_success(&mut account, refresh(100.0, 20));
+        assert_eq!(transitions.len(), 1);
         assert_eq!(
             account.account.subscription.status,
             SubscriptionStatus::Active
         );
         assert_eq!(account.account.subscription.active_until_ms, Some(2_000));
-        assert!(
-            apply_quota_success(&mut account, refresh(100.0, 30))
-                .unwrap()
-                .transitions
-                .is_empty()
-        );
+        assert!(apply_quota_success(&mut account, refresh(100.0, 30)).is_empty());
     }
 
     #[test]
     fn failure_preserves_quota_and_subscription_but_records_safe_error() {
         let mut account = account();
-        apply_quota_success(&mut account, refresh(40.0, 10)).unwrap();
+        apply_quota_success(&mut account, refresh(40.0, 10));
         let previous_quota = account.account.quota.clone();
         let previous_subscription = account.account.subscription.clone();
         apply_quota_failure(
             &mut account,
-            &QuotaRefreshFailure::new("quota_transport", true),
+            QuotaRefreshFailure::new("quota_transport", true),
             20,
         );
         assert_eq!(account.account.quota.primary, previous_quota.primary);
@@ -146,7 +116,7 @@ mod tests {
 
         apply_quota_failure(
             &mut account,
-            &QuotaRefreshFailure::new("quota_transport", true),
+            QuotaRefreshFailure::new("quota_transport", true),
             20,
         );
 
@@ -165,9 +135,9 @@ mod tests {
     fn terminal_quota_probe_failure_does_not_disable_a_working_account() {
         for code in ["quota_forbidden", "quota_unauthorized"] {
             let mut account = account();
-            apply_quota_success(&mut account, refresh(40.0, 10)).unwrap();
+            apply_quota_success(&mut account, refresh(40.0, 10));
 
-            apply_quota_failure(&mut account, &QuotaRefreshFailure::new(code, false), 20);
+            apply_quota_failure(&mut account, QuotaRefreshFailure::new(code, false), 20);
 
             assert_eq!(account.account.auth_state, AccountAuthState::Active);
             assert_eq!(account.account.health, AccountHealthState::Healthy);
@@ -181,7 +151,7 @@ mod tests {
         let mut invalidated = account();
         apply_quota_failure(
             &mut invalidated,
-            &QuotaRefreshFailure::new("token_invalidated", false),
+            QuotaRefreshFailure::new("token_invalidated", false),
             20,
         );
         assert_eq!(invalidated.account.auth_state, AccountAuthState::Active);
@@ -190,7 +160,7 @@ mod tests {
         let mut deactivated = account();
         apply_quota_failure(
             &mut deactivated,
-            &QuotaRefreshFailure::new("deactivated_workspace", false),
+            QuotaRefreshFailure::new("deactivated_workspace", false),
             20,
         );
         assert_eq!(deactivated.account.health, AccountHealthState::Blocked);
@@ -198,7 +168,7 @@ mod tests {
         let mut future_unauthorized = account();
         apply_quota_failure(
             &mut future_unauthorized,
-            &zenith_relay_core::quota::classify_quota_http_failure(
+            zenith_relay_core::quota::classify_quota_http_failure(
                 401,
                 br#"{"detail":{"code":"future_auth_error"}}"#,
             ),
@@ -220,7 +190,7 @@ mod tests {
         let mut quota_refresh = refresh(95.0, 10);
         quota_refresh.allowed = Some(false);
         quota_refresh.reported_limit_reached = Some(false);
-        apply_quota_success(&mut account, quota_refresh).unwrap();
+        apply_quota_success(&mut account, quota_refresh);
         assert_eq!(account.account.health, AccountHealthState::Blocked);
         assert_eq!(
             account
@@ -243,7 +213,7 @@ mod tests {
         account.cooldowns.insert("gpt-test".into(), 30_000);
         account.consecutive_failures = 3;
 
-        apply_quota_success(&mut account, refresh(40.0, 10)).unwrap();
+        apply_quota_success(&mut account, refresh(40.0, 10));
 
         assert_eq!(account.cooldowns.get("*"), Some(&60_000));
         assert_eq!(account.cooldowns.get("gpt-test"), Some(&30_000));
@@ -270,7 +240,7 @@ mod tests {
             provider_cycle_id: None,
             observed_at_ms: 10,
         });
-        apply_quota_success(&mut account, quota_refresh).unwrap();
+        apply_quota_success(&mut account, quota_refresh);
 
         assert_eq!(
             account
@@ -283,5 +253,25 @@ mod tests {
             Some(0)
         );
         assert!(account.cooldowns.is_empty());
+    }
+
+    #[test]
+    fn invalid_quota_result_preserves_the_last_good_observation() {
+        let mut account = account();
+        apply_quota_success(&mut account, refresh(40.0, 10));
+        let previous = account.account.clone();
+        let result = apply_quota_result(&mut account.account, Ok(refresh(f64::NAN, 20)), 19);
+        assert_eq!(
+            result,
+            AccountQuotaOutcome::Failed {
+                code: error_codes::QUOTA_INVALID_RESPONSE.into(),
+                retryable: false,
+            }
+        );
+        assert_eq!(account.account.quota.primary, previous.quota.primary);
+        assert_eq!(account.account.subscription, previous.subscription);
+        let error = account.account.quota.error.unwrap();
+        assert_eq!(error.code, error_codes::QUOTA_INVALID_RESPONSE);
+        assert_eq!(error.occurred_at_ms, 19);
     }
 }

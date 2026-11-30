@@ -4,18 +4,6 @@ use crate::local_pool::models::LocalAccountRecord;
 use zenith_relay_core::providers::chatgpt::connector::import as shared;
 use zenith_relay_core::{ModelIdListError, normalize_bounded_model_ids};
 
-pub(in crate::local_pool::accounts) fn preserve_newer_account_state(
-    account: &mut LocalAccountRecord,
-    before_refresh: &LocalAccountRecord,
-    latest_account: &LocalAccountRecord,
-) {
-    zenith_relay_core::providers::chatgpt::connector::observations::preserve_newer_account_state(
-        &mut account.account,
-        &before_refresh.account,
-        &latest_account.account,
-    );
-}
-
 pub(in crate::local_pool::accounts) fn account_model_state_is_valid(
     account: &LocalAccountRecord,
 ) -> bool {

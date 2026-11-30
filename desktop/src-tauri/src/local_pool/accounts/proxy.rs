@@ -35,15 +35,80 @@ use selection::choose_proxy_url;
 #[cfg(test)]
 pub use selection::proxy_status;
 pub use selection::{
-    ProxyRoute, common_proxy_available, common_proxy_config, common_proxy_url,
-    effective_proxy_config, effective_proxy_url, ensure_account_proxy, proxy_route_is_usable,
-    proxy_route_status,
+    ProxyRoute, common_proxy_config, common_proxy_url, effective_proxy_config, effective_proxy_url,
+    ensure_account_proxy, proxy_route_is_usable, proxy_route_status,
 };
-pub(crate) use selection::{account_proxy_pool_id, common_proxy_pool_id, saved_account_proxy_url};
+pub(crate) use selection::{
+    common_proxy_summary, resolve_effective_proxy, saved_account_proxy_url,
+};
 
 #[cfg(test)]
 mod tests {
+    use super::selection::account_proxy_pool_id;
     use super::*;
+
+    #[test]
+    fn proxy_export_round_trips_addresses_and_credentials_without_assignments() {
+        let urls = [
+            "http://demo-user:p%40ss@[2001:db8::1]:8080/",
+            "https://backup.example.test:4443/",
+        ];
+        let mut pool = ProxyPool::default();
+        pool.import(&urls.map(str::to_owned), 1).unwrap();
+        let ids = pool
+            .summary()
+            .entries
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>();
+        pool.assign_id(&ids[0], "synthetic-account").unwrap();
+        pool.rename(&ids[0], "Work proxy").unwrap();
+        let before = pool.summary();
+
+        let content = pool.export_text(&ids).unwrap();
+        assert_eq!(content, format!("{}\n", urls.join("\n")));
+        assert_eq!(
+            pool.export_text(&ids[1..]).unwrap(),
+            format!("{}\n", urls[1])
+        );
+        assert_eq!(pool.summary(), before);
+
+        let mut restored = ProxyPool::default();
+        let lines = content.lines().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(restored.import(&lines, 2).unwrap(), (2, 0));
+        for (entry, url) in restored.summary().entries.iter().zip(urls) {
+            assert_eq!(restored.stored_url(&entry.id).unwrap(), url);
+            assert!(entry.assigned_account_ids.is_empty());
+            assert!(entry.label.is_none());
+        }
+        assert_eq!(pool.import(&lines, 3).unwrap(), (0, 2));
+    }
+
+    #[test]
+    fn proxy_export_rejects_empty_duplicate_oversized_and_stale_selections() {
+        let mut pool = ProxyPool::default();
+        assert_eq!(
+            pool.export_text(&[]).unwrap_err().code,
+            ErrorCode::InvalidState
+        );
+        pool.import(&["proxy.example.test:8080".into()], 1).unwrap();
+        let id = &pool.summary().entries[0].id;
+        for ids in [
+            vec![id.clone(), id.clone()],
+            vec![id.clone(); MAX_PROXY_POOL_ENTRIES + 1],
+        ] {
+            assert_eq!(
+                pool.export_text(&ids).unwrap_err().code,
+                ErrorCode::InvalidState
+            );
+        }
+        assert_eq!(
+            pool.export_text(&[id.clone(), "proxy_removed".into()])
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+    }
 
     #[test]
     fn proxy_names_round_trip_without_changing_routes_and_can_be_cleared() {
@@ -205,6 +270,81 @@ mod tests {
             pool.summary().entries[0].assigned_account_ids,
             ["account-b"]
         );
+    }
+
+    #[test]
+    fn reconciliation_keeps_proxy_identity_and_reports_only_assignment_changes() {
+        let mut pool = ProxyPool::default();
+        let first = pool
+            .assign_url("first.example.test:8080", "kept", 1)
+            .unwrap();
+        pool.assign_url(&first, "moved", 1).unwrap();
+        pool.assign_url(&first, "released", 1).unwrap();
+        let id = pool.id_for_url(&first).unwrap();
+        pool.rename(&id, "Original").unwrap();
+        let initial = pool.summary();
+        let mut routes = [
+            ("kept".into(), Some(first.clone())),
+            ("moved".into(), Some(first)),
+            ("released".into(), None),
+        ];
+
+        assert!(pool.reconcile(&routes, 2));
+        let after_release = pool.summary();
+        assert_eq!(
+            after_release.entries[0].assigned_account_ids,
+            ["kept", "moved"]
+        );
+        assert!(!pool.reconcile(&routes, 3));
+        assert_eq!(pool.summary(), after_release);
+
+        let new_proxy = "http://new.example.test:8080/";
+        routes[1].1 = Some(new_proxy.into());
+        routes[2].1 = Some(new_proxy.into());
+        assert!(pool.reconcile(&routes, 4));
+        assert!(!pool.reconcile(&routes, 5));
+        let updated = pool.summary();
+        assert_eq!(updated.entries.len(), 2);
+        let original = &updated.entries[0];
+        let added = &updated.entries[1];
+        assert_eq!(original.id, initial.entries[0].id);
+        assert_eq!(original.label.as_deref(), Some("Original"));
+        assert_eq!(original.created_at_ms, 1);
+        assert_eq!(original.assigned_account_ids, ["kept"]);
+        assert_eq!(added.created_at_ms, 4);
+        assert_eq!(added.assigned_account_ids, ["moved", "released"]);
+        assert_eq!(pool.assign_url(new_proxy, "moved", 6).unwrap(), new_proxy);
+        assert_eq!(pool.summary().total, 2);
+    }
+
+    #[test]
+    fn a_full_pool_can_reconcile_a_saved_route_but_cannot_add_another_proxy() {
+        let mut pool = ProxyPool::default();
+        let urls = (0..MAX_PROXY_POOL_ENTRIES)
+            .map(|index| format!("http://proxy.example.test:{}/", 8_000 + index))
+            .collect::<Vec<_>>();
+        assert_eq!(pool.import(&urls, 1).unwrap(), (MAX_PROXY_POOL_ENTRIES, 0));
+        let existing = urls.last().unwrap();
+        let missing = "http://missing.example.test:8080/";
+        let routes = [
+            ("unregistered".into(), Some(missing.into())),
+            ("saved".into(), Some(existing.clone())),
+        ];
+
+        assert!(pool.reconcile(&routes, 2));
+        assert!(!pool.reconcile(&routes, 3));
+        assert_eq!(
+            pool.proxy_id_for_account("saved"),
+            pool.id_for_url(existing)
+        );
+        assert!(pool.proxy_id_for_account("unregistered").is_none());
+        assert_eq!(
+            pool.assign_url(missing, "unregistered", 4)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidState
+        );
+        assert_eq!(pool.summary().total, MAX_PROXY_POOL_ENTRIES);
     }
 
     #[test]

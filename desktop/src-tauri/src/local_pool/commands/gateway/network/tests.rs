@@ -1,5 +1,5 @@
 use super::*;
-use crate::local_pool::{commands::pool, store::secret_store};
+use crate::local_pool::store::secret_store;
 
 #[test]
 fn network_addresses_preserve_lan_alongside_vpn_and_ignore_unusable_interfaces() {
@@ -53,31 +53,29 @@ async fn network_access_is_opt_in_revision_checked_and_keeps_independent_keys() 
     let root = crate::files::test_temp_root("network");
     let state = DesktopState::open(root.clone()).unwrap();
     assert!(!snapshot(&state).await.unwrap().enabled);
-    let local = pool::ensure_system_gateway_key(&state).unwrap();
-    let local_secret = pool::ensure_local_gateway_key_secret(&local).unwrap();
+    let local = ManagedGatewayKey::Pool.ensure(&state).unwrap();
     assert!(update(&state, true, false).await.unwrap().enabled);
     assert!(state.gateway.address().await.is_none());
     assert!(update(&state, false, false).await.is_err());
-    let network = pool::ensure_lan_gateway_key(&state).unwrap();
-    let network_secret = pool::ensure_local_gateway_key_secret(&network).unwrap();
-    assert_ne!(local_secret, network_secret);
-    assert_ne!(local.id, network.id);
+    let network = ManagedGatewayKey::Lan.ensure(&state).unwrap();
+    assert_ne!(local.secret, network.secret);
+    assert_ne!(local.record.id, network.record.id);
     crate::local_pool::store::gateway_keys::retire_user_gateway_keys(&state).unwrap();
     assert_eq!(state.store().unwrap().keys().len(), 2);
     assert_eq!(
-        secret_store::load(&local.secret_ref).unwrap(),
-        Some(local_secret)
+        secret_store::load(&local.record.secret_ref).unwrap(),
+        Some(local.secret)
     );
     assert_eq!(
-        secret_store::load(&network.secret_ref).unwrap(),
-        Some(network_secret)
+        secret_store::load(&network.record.secret_ref).unwrap(),
+        Some(network.secret)
     );
     let persisted = state.store().unwrap().gateway().clone();
     assert_eq!(persisted.bind_scope, BindScope::Lan);
     assert_eq!(persisted.client_host, "127.0.0.1");
     assert!(!update(&state, false, true).await.unwrap().enabled);
-    secret_store::delete(&local.secret_ref).unwrap();
-    secret_store::delete(&network.secret_ref).unwrap();
+    secret_store::delete(&local.record.secret_ref).unwrap();
+    secret_store::delete(&network.record.secret_ref).unwrap();
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -92,8 +90,7 @@ async fn network_scope_restarts_same_pool_without_changing_local_address_or_key(
     let mut settings = state.store().unwrap().gateway().clone();
     settings.port = port;
     state.store().unwrap().replace_gateway(settings).unwrap();
-    let local = pool::ensure_system_gateway_key(&state).unwrap();
-    let local_secret = pool::ensure_local_gateway_key_secret(&local).unwrap();
+    let local = ManagedGatewayKey::Pool.ensure(&state).unwrap();
     let runtime = super::super::super::runtime_from_store(&state)
         .await
         .unwrap();
@@ -101,15 +98,14 @@ async fn network_scope_restarts_same_pool_without_changing_local_address_or_key(
 
     update(&state, true, false).await.unwrap();
     assert_eq!(state.gateway.address().await, Some(original));
-    let network = pool::ensure_lan_gateway_key(&state).unwrap();
-    let network_secret = pool::ensure_local_gateway_key_secret(&network).unwrap();
+    let network = ManagedGatewayKey::Lan.ensure(&state).unwrap();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
         // A scope restart closes old sockets; each assertion probes the new listener.
         .pool_max_idle_per_host(0)
         .build()
         .unwrap();
-    for secret in [&local_secret, &network_secret] {
+    for secret in [&local.secret, &network.secret] {
         let response = client
             .get(format!("http://{original}/v1/models"))
             .bearer_auth(secret)
@@ -123,8 +119,8 @@ async fn network_scope_restarts_same_pool_without_changing_local_address_or_key(
     update(&state, false, true).await.unwrap();
     assert_eq!(state.gateway.address().await, Some(original));
     for (secret, status) in [
-        (&local_secret, reqwest::StatusCode::OK),
-        (&network_secret, reqwest::StatusCode::UNAUTHORIZED),
+        (&local.secret, reqwest::StatusCode::OK),
+        (&network.secret, reqwest::StatusCode::UNAUTHORIZED),
     ] {
         let response = client
             .get(format!("http://{original}/v1/models"))
@@ -137,8 +133,8 @@ async fn network_scope_restarts_same_pool_without_changing_local_address_or_key(
     }
     drop(client);
     state.gateway.stop().await;
-    secret_store::delete(&local.secret_ref).unwrap();
-    secret_store::delete(&network.secret_ref).unwrap();
+    secret_store::delete(&local.record.secret_ref).unwrap();
+    secret_store::delete(&network.record.secret_ref).unwrap();
     let telemetry = std::sync::Arc::downgrade(&state.telemetry);
     drop(state);
     assert_eq!(

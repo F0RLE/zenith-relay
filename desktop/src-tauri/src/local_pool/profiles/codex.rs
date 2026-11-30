@@ -1,10 +1,8 @@
+use super::secrets::{OsSecretBackend, SecretBackend};
 use crate::{
     codex_config::lock_codex_profile,
     files::{atomic_write, escape_json_string},
-    local_pool::{
-        error::{ErrorCode, LocalPoolError, Result},
-        store::secret_store,
-    },
+    local_pool::error::{ErrorCode, LocalPoolError, Result},
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -65,15 +63,14 @@ mod switch_flow;
 pub use account_ops::{attach_account, attach_account_explicit, restore_account_profile};
 pub(super) use account_ops::{capture_user_profile_snapshot, restore_full_user_profile_snapshot};
 use backup::{
-    account_auth_content, account_auth_matches_snapshot, account_auth_matches_tokens,
-    account_backup_for_profile, account_backup_path, account_backup_secret_ref,
-    account_managed_config_matches, attach_account_config, auth_credential_kind,
+    RoutingBackup, account_auth_content, account_auth_matches_snapshot,
+    account_auth_matches_tokens, account_backup_for_profile, account_backup_path,
+    account_backup_secret_ref, account_managed_config_matches, auth_credential_kind,
     auth_snapshot_json, binding_from_backup, canonical_profile_dir, cleanup_account_attach_secrets,
-    cleanup_created_backup_secret, credential_kind_locked, delete_backup_secrets, discard_backup,
-    discard_managed_binding_locked, ensure_single_profile_backup, fill_missing_account_config,
-    parse_account_backup_snapshot, parse_backup_snapshot, read_account_backup,
-    restore_account_config, restore_secret_snapshot, rollback_account_backup, rollback_backup,
-    serialize_account_backup, serialize_backup,
+    cleanup_created_backup_secret, credential_kind_locked, discard_backup,
+    discard_managed_binding_locked, ensure_single_profile_backup, parse_account_backup_snapshot,
+    parse_backup_snapshot, read_account_backup, restore_account_config, restore_secret_snapshot,
+    rollback_account_backup, rollback_backup, serialize_account_backup, serialize_backup,
 };
 use bindings::managed_token;
 pub use bindings::{
@@ -172,17 +169,10 @@ struct ProfileBackup {
     managed_provider_id: String,
     #[serde(default)]
     projection_secret_ref: Option<String>,
-    previous_model_provider: Option<String>,
+    #[serde(flatten)]
+    routing: RoutingBackup,
     #[serde(default)]
     previous_model_catalog_json: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous_review_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous_chatgpt_base_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous_openai_base_url: Option<String>,
     #[serde(default)]
     previous_model_reasoning_effort: Option<String>,
     #[serde(default)]
@@ -232,21 +222,14 @@ struct AccountProfileBackup {
     #[serde(default)]
     projection_secret_ref: Option<String>,
     profile_dir: String,
-    previous_model_provider: Option<String>,
+    #[serde(flatten)]
+    routing: RoutingBackup,
     /// The native Codex catalog must not be kept active while an OAuth
     /// account profile is attached. Older backups did not record this leaf;
     /// the projection secret remains the authoritative restore source for
     /// newly-created backups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_model_catalog_json: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous_review_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous_chatgpt_base_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous_openai_base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_model_reasoning_effort: Option<String>,
     previous_auth_secret_ref: Option<String>,
@@ -326,28 +309,6 @@ pub(crate) struct OAuthAttachOptions<'a> {
     pub catalog_json: &'a str,
     pub bound_oauth: BoundOAuthProfile<'a>,
     pub supports_websockets: bool,
-}
-
-pub(super) trait SecretBackend {
-    fn save(&self, secret_ref: &str, secret_value: &str) -> Result<()>;
-    fn load(&self, secret_ref: &str) -> Result<Option<String>>;
-    fn delete(&self, secret_ref: &str) -> Result<()>;
-}
-
-struct OsSecretBackend;
-
-impl SecretBackend for OsSecretBackend {
-    fn save(&self, secret_ref: &str, secret_value: &str) -> Result<()> {
-        secret_store::save(secret_ref, secret_value)
-    }
-
-    fn load(&self, secret_ref: &str) -> Result<Option<String>> {
-        secret_store::load(secret_ref)
-    }
-
-    fn delete(&self, secret_ref: &str) -> Result<()> {
-        secret_store::delete(secret_ref)
-    }
 }
 
 #[cfg(test)]

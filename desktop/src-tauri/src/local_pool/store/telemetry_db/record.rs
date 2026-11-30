@@ -1,16 +1,16 @@
-use super::usage::{
-    UsageTotalsSample, apply_usage_totals_delta, consumption_totals, request_totals,
-    usage_totals_from_event, usage_totals_from_sample,
-};
+use super::usage::{CANDIDATE_USAGE_KEYS_SQL, UsageTotalsSample, combine_totals, rust_u64};
 use super::{
-    ARCHIVE_USAGE_SQL, ErrorCode, LocalPoolError, Result, TelemetryDb, UsageEvent, db_error,
-    lock_error, sql_u64,
+    ErrorCode, LocalPoolError, Result, TelemetryDb, UsageEvent, UsageTotals, db_error, lock_error,
+    sql_u64,
 };
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use std::sync::{LazyLock, atomic::Ordering};
 
 mod aggregate;
-pub(super) use aggregate::{UsageAggregate, apply_aggregate_delta};
+pub(super) use aggregate::{
+    CANDIDATE_ROLLUP_TOKEN_OFFSET, UsageAggregate, apply_aggregate_delta,
+    candidate_rollup_select_sql, candidate_rollup_upsert_sql,
+};
 #[cfg(test)]
 mod tests;
 
@@ -20,6 +20,13 @@ enum UsageRecordKind {
 }
 
 impl UsageRecordKind {
+    fn table_name(&self) -> &'static str {
+        match self {
+            Self::FinalRequest => "request_logs",
+            Self::AttemptHistory => "request_attempts",
+        }
+    }
+
     fn upsert_sql(&self) -> &'static str {
         static REQUEST: LazyLock<String> =
             LazyLock::new(|| UsageRecordKind::FinalRequest.build_upsert_sql());
@@ -32,28 +39,36 @@ impl UsageRecordKind {
     }
 
     fn previous_sql(&self) -> &'static str {
-        const COLUMNS: &str = "SELECT attempt,
-            usage_aggregate_recorded,
-            CASE WHEN account_id IS NULL THEN 'source' ELSE 'account' END,
-            COALESCE(account_id, source_id), COALESCE(resolved_model, requested_model, ''),
-            input_tokens, cached_input_tokens, cache_write_input_tokens, cache_write_ttl,
-            output_tokens, total_tokens, applied_service_tier, success, latency_ms, ttft_ms,
-            generation_ms, reasoning_tokens, image_usage_json";
         static REQUEST: LazyLock<String> =
-            LazyLock::new(|| format!("{COLUMNS} FROM request_logs WHERE request_id = ?1"));
-        static ATTEMPT: LazyLock<String> = LazyLock::new(|| {
-            format!("{COLUMNS} FROM request_attempts WHERE request_id = ?1 AND attempt = ?2")
-        });
+            LazyLock::new(|| UsageRecordKind::FinalRequest.build_previous_sql());
+        static ATTEMPT: LazyLock<String> =
+            LazyLock::new(|| UsageRecordKind::AttemptHistory.build_previous_sql());
         match self {
             Self::FinalRequest => &REQUEST,
             Self::AttemptHistory => &ATTEMPT,
         }
     }
 
+    fn build_previous_sql(&self) -> String {
+        let table_name = self.table_name();
+        let attempt_filter = match self {
+            Self::FinalRequest => "",
+            Self::AttemptHistory => " AND attempt = ?2",
+        };
+        format!(
+            "SELECT attempt, usage_aggregate_recorded, {CANDIDATE_USAGE_KEYS_SQL},
+                input_tokens, cached_input_tokens, cache_write_input_tokens, cache_write_ttl,
+                output_tokens, total_tokens, applied_service_tier, success, latency_ms, ttft_ms,
+                generation_ms, reasoning_tokens, image_usage_json
+             FROM {table_name} WHERE request_id = ?1{attempt_filter}"
+        )
+    }
+
     fn build_upsert_sql(&self) -> String {
-        let (table_name, conflict_columns) = match self {
-            Self::FinalRequest => ("request_logs", "request_id"),
-            Self::AttemptHistory => ("request_attempts", "request_id, attempt"),
+        let table_name = self.table_name();
+        let conflict_columns = match self {
+            Self::FinalRequest => "request_id",
+            Self::AttemptHistory => "request_id, attempt",
         };
         format!(
             "INSERT INTO {table_name} (
@@ -171,6 +186,10 @@ impl TelemetryDb {
             .effective_reasoning_effort
             .as_deref()
             .and_then(zenith_relay_core::normalize_reasoning_effort);
+        let cache_write_ttl = event
+            .cache_write_ttl
+            .as_deref()
+            .and_then(zenith_relay_core::usage::normalize_reported_cache_ttls);
         let mut connection = self.lock_connection()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -189,92 +208,82 @@ impl TelemetryDb {
             .routing
             .as_ref()
             .and_then(|routing| routing.request_timing.as_ref());
-        let request_latency_ms =
-            request_timing.map_or(event.latency_ms, |timing| timing.duration_ms);
-        let request_ttft_ms = request_timing.map_or(event.ttft_ms, |timing| timing.ttft_ms);
-        let sql_request_latency_ms = sql_u64(request_latency_ms);
-        let sql_request_ttft_ms = request_ttft_ms.map(sql_u64);
-        let previous_attempt = if record_send {
-            previous_usage_log(&transaction, &event.request_id, Some(event.attempt))?.or_else(
-                || {
-                    previous_usage
-                        .as_ref()
-                        .filter(|old| old.attempt == i64::from(event.attempt))
-                        .cloned()
-                },
-            )
+        let send = UsageTotalsSample::from(event);
+        let request = UsageTotalsSample {
+            latency_ms: request_timing.map_or(send.latency_ms, |timing| timing.duration_ms),
+            ttft_ms: request_timing.map_or(send.ttft_ms, |timing| timing.ttft_ms),
+            ..send
+        };
+        let stored_attempt = if record_send {
+            previous_usage_log(&transaction, &event.request_id, Some(event.attempt))?
         } else {
             None
         };
+        let previous_attempt = stored_attempt.as_ref().or_else(|| {
+            previous_usage
+                .as_ref()
+                .filter(|old| record_send && old.attempt == i64::from(event.attempt))
+        });
         let is_latest_attempt = previous_usage
             .as_ref()
             .is_none_or(|previous_usage| i64::from(event.attempt) >= previous_usage.attempt);
         let routing_id = super::diagnostics::store_json(&transaction, routing_json.as_deref())?;
         let tool_id = super::diagnostics::store_json(&transaction, tool_use_json.as_deref())?;
-        let usage_parameters = params![
-            event.request_id,
-            event.attempt,
-            event.local_key_id,
-            event.source_id,
-            event.candidate_id,
-            event.account_id,
-            event.requested_model,
-            event.resolved_model,
-            event.wire_api.as_str(),
-            event.transport.as_str(),
-            event.success,
-            event.http_status,
-            event.error_category,
-            sql_u64(event.latency_ms),
-            event.ttft_ms.map(sql_u64),
-            event.generation_ms.map(sql_u64),
-            event.input_tokens.map(sql_u64),
-            event.cached_input_tokens.map(sql_u64),
-            event.cache_write_input_tokens.map(sql_u64),
-            event.reasoning_tokens.map(sql_u64),
-            event.output_tokens.map(sql_u64),
-            event.total_tokens.map(sql_u64),
-            event.service_tier.as_str(),
-            event.applied_service_tier.as_deref(),
-            Option::<&str>::None,
-            Option::<&str>::None,
-            event.error_origin().map(|origin| origin.as_str()),
-            requested_reasoning_effort,
-            effective_reasoning_effort,
-            event
-                .cache_write_ttl
-                .as_deref()
-                .and_then(zenith_relay_core::usage::normalize_reported_cache_ttls,),
-            event.client_context_id,
-            upstream_error_json,
-            image_usage_json,
-            routing_id,
-            tool_id,
-        ];
-        if record_send {
+        let upsert = |kind: UsageRecordKind, sample: &UsageTotalsSample| {
             transaction
-                .prepare_cached(UsageRecordKind::AttemptHistory.upsert_sql())
+                .prepare_cached(kind.upsert_sql())
                 .map_err(db_error)?
-                .execute(usage_parameters)
-                .map_err(db_error)?;
+                .execute(params![
+                    event.request_id,
+                    event.attempt,
+                    event.local_key_id,
+                    event.source_id,
+                    event.candidate_id,
+                    event.account_id,
+                    event.requested_model,
+                    event.resolved_model,
+                    event.wire_api.as_str(),
+                    event.transport.as_str(),
+                    sample.success,
+                    event.http_status,
+                    event.error_category,
+                    sql_u64(sample.latency_ms),
+                    sample.ttft_ms.map(sql_u64),
+                    sample.generation_ms.map(sql_u64),
+                    sample.tokens.input.map(sql_u64),
+                    sample.tokens.cached_input.map(sql_u64),
+                    sample.tokens.cache_write_input.map(sql_u64),
+                    sample.reasoning_tokens.map(sql_u64),
+                    sample.tokens.output.map(sql_u64),
+                    sample.tokens.total.map(sql_u64),
+                    event.service_tier.as_str(),
+                    event.applied_service_tier.as_deref(),
+                    Option::<&str>::None,
+                    Option::<&str>::None,
+                    event.error_origin().map(|origin| origin.as_str()),
+                    requested_reasoning_effort,
+                    effective_reasoning_effort,
+                    cache_write_ttl,
+                    event.client_context_id,
+                    upstream_error_json,
+                    image_usage_json,
+                    routing_id,
+                    tool_id,
+                ])
+                .map_err(db_error)
+        };
+        if record_send {
+            upsert(UsageRecordKind::AttemptHistory, &send)?;
         }
-        let mut request_parameters = usage_parameters.to_vec();
-        request_parameters[13] = &sql_request_latency_ms;
-        request_parameters[14] = &sql_request_ttft_ms;
-        let final_request_changed = is_latest_attempt
-            && transaction
-                .prepare_cached(UsageRecordKind::FinalRequest.upsert_sql())
-                .map_err(db_error)?
-                .execute(request_parameters.as_slice())
-                .map_err(db_error)?
-                > 0;
+        let final_request_changed =
+            is_latest_attempt && upsert(UsageRecordKind::FinalRequest, &request)? > 0;
         super::diagnostics::discard_unreferenced(&transaction, routing_id, tool_id)?;
         // Usage belongs to the physical send, not to whichever send completed last.
         // A correction to an older send must update its own model/member bucket.
         if record_send {
-            let aggregate = UsageAggregate::from_event(event);
+            let aggregate =
+                UsageAggregate::from_event(event, send.tokens, cache_write_ttl.as_deref());
             let previous_aggregate = previous_attempt
-                .as_ref()
                 .filter(|old| old.aggregated)
                 .map(|old| &old.aggregate);
             if previous_aggregate != Some(&aggregate) {
@@ -292,52 +301,25 @@ impl TelemetryDb {
             && final_request_changed
             && transaction.last_insert_rowid() % 256 == 0;
         if retention_applied {
-            transaction
-                .execute_batch(ARCHIVE_USAGE_SQL)
-                .map_err(db_error)?;
+            super::maintenance::archive_usage(&transaction)?;
         }
         transaction.commit().map_err(db_error)?;
         if retention_applied {
             self.clear_cached_usage_totals()?;
         } else {
-            let mut previous_totals = previous_attempt
-                .as_ref()
-                .filter(|_| record_send)
-                .map(|old| consumption_totals(usage_totals_from_sample(old.totals)))
-                .unwrap_or_default();
-            let mut incoming_totals = if record_send {
-                consumption_totals(usage_totals_from_event(event))
-            } else {
-                Default::default()
-            };
-            if final_request_changed {
-                if let Some(old) = previous_usage.as_ref() {
-                    apply_usage_totals_delta(
-                        &mut previous_totals,
-                        request_totals(usage_totals_from_sample(old.totals)),
-                        true,
-                    );
-                }
-                let logical_totals = usage_totals_from_sample(UsageTotalsSample {
-                    success: event.success,
-                    is_image: event.image_usage.is_some(),
-                    latency_ms: request_latency_ms,
-                    ttft_ms: request_ttft_ms,
-                    generation_ms: event.generation_ms,
-                    input_tokens: event.input_tokens,
-                    cached_input_tokens: event.cached_input_tokens,
-                    cache_write_input_tokens: event.cache_write_input_tokens,
-                    reasoning_tokens: event.reasoning_tokens,
-                    output_tokens: event.output_tokens,
-                    total_tokens: event.total_tokens,
-                });
-                apply_usage_totals_delta(
-                    &mut incoming_totals,
-                    request_totals(logical_totals),
-                    true,
-                );
-            }
-            self.update_cached_usage_totals(Some(previous_totals), incoming_totals)?;
+            self.update_cached_usage_totals(|| {
+                let previous_request = previous_usage
+                    .as_ref()
+                    .filter(|_| final_request_changed)
+                    .map(|old| old.totals);
+                (
+                    recorded_totals(previous_request, previous_attempt.map(|old| old.totals)),
+                    recorded_totals(
+                        final_request_changed.then_some(request),
+                        record_send.then_some(send),
+                    ),
+                )
+            })?;
         }
         self.invalidate_usage_cache();
         drop(connection);
@@ -361,12 +343,24 @@ impl TelemetryDb {
     pub(super) fn invalidate_usage_cache(&self) {
         self.usage_revision.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut cached) = self.usage_report_cache.lock() {
-            *cached = None;
+            cached.clear();
         }
         if let Ok(mut cached) = self.api_equivalent_cache.lock() {
             *cached = None;
         }
     }
+}
+
+fn recorded_totals(
+    request: Option<UsageTotalsSample>,
+    send: Option<UsageTotalsSample>,
+) -> UsageTotals {
+    combine_totals(
+        request
+            .map(UsageTotalsSample::request_totals)
+            .unwrap_or_default(),
+        send.map(UsageTotalsSample::send_totals).unwrap_or_default(),
+    )
 }
 
 fn is_local_pre_dispatch_rejection(event: &UsageEvent) -> bool {
@@ -395,7 +389,6 @@ fn is_local_pre_dispatch_rejection(event: &UsageEvent) -> bool {
         && event.quota_snapshot.is_none()
 }
 
-#[derive(Clone)]
 struct PreviousUsageLog {
     attempt: i64,
     aggregated: bool,
@@ -423,32 +416,25 @@ fn previous_usage_log(
         .prepare_cached(kind.previous_sql())
         .map_err(db_error)?
         .query_row(parameters, |row| {
+            let (aggregate, tokens) = UsageAggregate::from_row_with_tokens(row, 2)?;
             let image_json = row.get::<_, Option<String>>(17)?;
             let is_image = image_json.is_some();
             Ok(PreviousUsageLog {
                 attempt: row.get(0)?,
                 aggregated: row.get(1)?,
-                aggregate: UsageAggregate::from_row_current(row, 2)?
+                aggregate: aggregate
                     .with_image(image_json.and_then(|json| serde_json::from_str(&json).ok())),
                 totals: UsageTotalsSample {
                     success: row.get(12)?,
                     is_image,
-                    latency_ms: non_negative_i64(row.get(13)?),
-                    ttft_ms: row.get::<_, Option<i64>>(14)?.map(non_negative_i64),
-                    generation_ms: row.get::<_, Option<i64>>(15)?.map(non_negative_i64),
-                    reasoning_tokens: row.get::<_, Option<i64>>(16)?.map(non_negative_i64),
-                    input_tokens: row.get::<_, Option<i64>>(5)?.map(non_negative_i64),
-                    cached_input_tokens: row.get::<_, Option<i64>>(6)?.map(non_negative_i64),
-                    cache_write_input_tokens: row.get::<_, Option<i64>>(7)?.map(non_negative_i64),
-                    output_tokens: row.get::<_, Option<i64>>(9)?.map(non_negative_i64),
-                    total_tokens: row.get::<_, Option<i64>>(10)?.map(non_negative_i64),
+                    latency_ms: rust_u64(row.get(13)?),
+                    ttft_ms: row.get::<_, Option<i64>>(14)?.map(rust_u64),
+                    generation_ms: row.get::<_, Option<i64>>(15)?.map(rust_u64),
+                    reasoning_tokens: row.get::<_, Option<i64>>(16)?.map(rust_u64),
+                    tokens,
                 },
             })
         })
         .optional()
         .map_err(db_error)
-}
-
-fn non_negative_i64(signed_count: i64) -> u64 {
-    signed_count.max(0) as u64
 }

@@ -1,23 +1,7 @@
 use super::super::UsageLog;
 use zenith_relay_core::{
-    ApiEquivalentSummary, ApiEquivalentUsage, DefaultServiceTier, UsageTransport, WireApi,
-    protocol::UsageTotals,
+    ApiEquivalentSummary, DefaultServiceTier, UsageTransport, WireApi, protocol::UsageTotals,
 };
-
-pub(super) fn usage_pricing_usage_from_row(
-    row: &rusqlite::Row<'_>,
-    offset: usize,
-) -> rusqlite::Result<ApiEquivalentUsage> {
-    let price_class: String = row.get(offset - 2)?;
-    let context_band: String = row.get(offset - 1)?;
-    Ok(ApiEquivalentUsage::from_observed_sums(
-        zenith_relay_core::ObservedUsageSums::from_priced_aggregate(
-            |column| row.get(offset + column),
-            |column| row.get(offset + column),
-        )?,
-    )
-    .with_aggregate_rates(&price_class, &context_band))
-}
 
 pub(super) fn usage_totals_from_row(
     row: &rusqlite::Row<'_>,

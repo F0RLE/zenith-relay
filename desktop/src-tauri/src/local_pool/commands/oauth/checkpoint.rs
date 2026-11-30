@@ -12,6 +12,7 @@ use crate::local_pool::{
         records::{self},
     },
     error::{ErrorCode, LocalPoolError, Result as LocalResult},
+    models::LocalAccountRecord,
 };
 
 use serde::{Deserialize, Serialize};
@@ -170,19 +171,34 @@ impl OAuthCompletionCheckpoint {
         )
     }
 
-    pub(super) fn matches_connection(&self, credentials: &StoredCodexCredentials) -> bool {
-        credentials.oauth_client_kind() == self.client_kind
-            && credentials
-                .provider_account_id()
-                .is_none_or(|account_id| account_id == self.provider_account_id)
-            && match credentials.provider_user_id() {
-                Some(user_id) => Some(user_id) == self.provider_user_id.as_deref(),
-                None => credentials.email().is_some_and(|email| {
-                    self.email
-                        .as_deref()
-                        .is_some_and(|other| email.eq_ignore_ascii_case(other))
-                }),
+    pub(super) fn matches_saved_account(
+        &self,
+        record: &LocalAccountRecord,
+        credentials: Option<&StoredCodexCredentials>,
+    ) -> bool {
+        if record.account.source_id != records::CODEX_SOURCE_ID
+            || record
+                .oauth_client_kind
+                .is_some_and(|kind| kind != self.client_kind)
+        {
+            return false;
+        }
+        if let Some(credentials) = credentials {
+            if credentials.oauth_client_kind() != self.client_kind
+                || credentials.provider_account_id() != Some(self.provider_account_id.as_str())
+            {
+                return false;
             }
+            // For SIWC the account key also binds the verified issuer, client and subject.
+            if let Some(user_id) = credentials.provider_user_id() {
+                return self.provider_user_id.as_deref() == Some(user_id);
+            }
+        }
+        // Legacy records can use their saved identity; editable login notes are not evidence.
+        self.email
+            .as_ref()
+            .is_some_and(|email| !email.trim().is_empty())
+            && record.account.identity.identity_hash == self.identity_hash()
     }
 }
 

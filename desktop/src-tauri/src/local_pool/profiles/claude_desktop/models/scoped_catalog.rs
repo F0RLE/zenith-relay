@@ -4,22 +4,25 @@ use zenith_relay_core::model_metadata::ModelCapabilities;
 use zenith_relay_core::{CapabilityStatus, ProtocolFeature, WireApi};
 
 #[test]
-fn desktop_catalog_omits_buffered_and_impossible_messages_routes() {
+fn desktop_catalog_omits_nonstreaming_routes_and_includes_interactions_conversion() {
     let mut buffered = model("buffered", true, WireApi::Messages);
     buffered.protocol_routes[0]
         .features
         .insert(ProtocolFeature::Streaming, CapabilityStatus::Unsupported);
-    let mut impossible = model("impossible", true, WireApi::Messages);
-    impossible.protocol_routes[0].upstream_wire_api = WireApi::GeminiInteractions;
+    let mut converted = model("converted", true, WireApi::Messages);
+    converted.protocol_routes[0].upstream_wire_api = WireApi::GeminiInteractions;
     let mut reference_denied = model("reference-denied", true, WireApi::Messages);
     reference_denied.catalog_capabilities = Some(ModelCapabilities {
         streaming: Some(false),
         ..ModelCapabilities::unknown_model()
     });
     let usable = model("usable", true, WireApi::Messages);
-    let entries = inference_models(&[buffered, impossible, reference_denied, usable]).unwrap();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0]["labelOverride"], "usable");
+    let entries = inference_models(&[buffered, converted, reference_denied, usable]).unwrap();
+    let labels = entries
+        .iter()
+        .filter_map(|entry| entry["labelOverride"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(labels, ["converted", "usable"]);
 }
 
 #[test]

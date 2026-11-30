@@ -11,17 +11,21 @@ pub(crate) mod state;
 pub(crate) mod usage;
 
 #[cfg(test)]
+mod pricing_context_tests;
+#[cfg(test)]
 mod rotation_regression_test;
 use super::runtime;
 
 use crate::local_pool::{
     error::{ErrorCode, LocalPoolError, Result as LocalResult},
-    models::{GatewaySettings, LocalAccountRecord, ProviderSourceRecord},
+    models::{LocalAccountRecord, ProviderSourceRecord},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
+use tauri::AppHandle;
+use tauri_plugin_dialog::DialogExt;
 use zenith_relay_core::{
-    PriceEvidence, PricingContext, SourcePricingMetadata, SourceProtocolResolution, TokenPrice,
-    cache_write_model_ids, model_id_key, model_metadata::ModelMetadataCatalog,
+    ApiModelPriceOverride, PricingContext, SourcePricingMetadata, SourceProtocolBinding,
+    SourceProtocolResolution, cache_write_model_ids, model_metadata::ModelMetadataCatalog,
 };
 
 /// Move owned local I/O off both the window thread and async executor. Await
@@ -34,77 +38,90 @@ pub(in crate::local_pool) async fn run_blocking<T: Send + 'static>(
         .map_err(|_| LocalPoolError::new(ErrorCode::Io, "Local operation was interrupted"))?
 }
 
-pub(super) use super::store::secret_store::cleanup_created_secret;
+pub(crate) fn pick_export_path(
+    app: &AppHandle,
+    filename: impl Into<String>,
+    filter: &str,
+    extension: &str,
+) -> LocalResult<Option<PathBuf>> {
+    app.dialog()
+        .file()
+        .add_filter(filter, &[extension])
+        .set_file_name(filename)
+        .blocking_save_file()
+        .map(|path| {
+            path.into_path()
+                .map_err(|_| LocalPoolError::invalid_state("selected export path is invalid"))
+        })
+        .transpose()
+}
 
-/// Builds the immutable pricing identity used by all desktop projections.
-/// Storage records contain only redacted/local identifiers and explicit
-/// provider metadata; no pricing provider is inferred from a label or URL.
-pub(super) fn pricing_context(
-    gateway: &GatewaySettings,
-    sources: &[ProviderSourceRecord],
+pub(super) fn account_pricing_families(
     accounts: &[LocalAccountRecord],
+) -> impl ExactSizeIterator<Item = (String, String)> {
+    accounts.iter().map(|account| {
+        (
+            account.account.id.clone(),
+            account
+                .provider_family
+                .clone()
+                .unwrap_or_else(|| "openai".to_owned()),
+        )
+    })
+}
+
+pub(super) fn account_pricing_context(
+    model_price_overrides: &BTreeMap<String, ApiModelPriceOverride>,
+    families: impl IntoIterator<Item = (String, String)>,
+) -> PricingContext {
+    let mut context = PricingContext::from_global_manual_prices(model_price_overrides);
+    context.account_provider_families = families.into_iter().collect();
+    context
+}
+
+pub(super) fn insert_source_pricing(
+    context: &mut PricingContext,
+    source: &ProviderSourceRecord,
+    bindings: &[SourceProtocolBinding],
+) {
+    context.source_metadata.insert(
+        source.id.clone(),
+        SourcePricingMetadata {
+            pricing_provider: source.pricing_provider.clone(),
+            official_provider_family: source.official_provider_family.clone(),
+            cache_write_models: cache_write_model_ids(bindings),
+        },
+    );
+    context.insert_source_model_prices(
+        source.id.clone(),
+        &source.detected_model_prices,
+        &source.model_price_overrides,
+    );
+}
+
+/// Build pricing for usage reads that do not already have projected sources.
+pub(super) fn pricing_context(
+    model_price_overrides: &BTreeMap<String, ApiModelPriceOverride>,
+    sources: &[ProviderSourceRecord],
+    account_pricing_families: impl IntoIterator<Item = (String, String)>,
     reference_catalog: &ModelMetadataCatalog,
 ) -> PricingContext {
-    let account_provider_families = accounts
-        .iter()
-        .map(|account| {
-            (
-                account.account.id.clone(),
-                account
-                    .provider_family
-                    .clone()
-                    .unwrap_or_else(|| "openai".to_string()),
-            )
-        })
-        .collect();
-    let mut source_metadata = BTreeMap::new();
-    let mut source_evidence = BTreeMap::new();
+    let mut context = account_pricing_context(model_price_overrides, account_pricing_families);
     for source in sources {
-        source_metadata.insert(
-            source.id.clone(),
-            SourcePricingMetadata {
-                pricing_provider: source.pricing_provider.clone(),
-                official_provider_family: source.official_provider_family.clone(),
-                cache_write_models: cache_write_model_ids(
-                    SourceProtocolResolution::resolved_protocol_bindings_with_catalog(
-                        source,
-                        Some(reference_catalog),
-                    )
-                    .unwrap_or_default(),
-                ),
-            },
-        );
-        let mut evidence = BTreeMap::<String, PriceEvidence>::new();
-        for (model, price) in &source.detected_model_prices {
-            evidence.entry(model_id_key(model)).or_default().provider =
-                Some(TokenPrice::from(*price));
-        }
-        for (model, price) in &source.model_price_overrides {
-            evidence.entry(model_id_key(model)).or_default().manual =
-                Some(TokenPrice::from(*price));
-        }
-        source_evidence.insert(source.id.clone(), evidence);
+        let bindings = source
+            .resolved_protocol_bindings_with_catalog(Some(reference_catalog))
+            .unwrap_or_default();
+        insert_source_pricing(&mut context, source, &bindings);
     }
-    let global_manual_prices = gateway
-        .model_price_overrides
-        .iter()
-        .map(|(model, price)| (model_id_key(model), TokenPrice::from(*price)))
-        .collect();
-    PricingContext {
-        account_provider_families,
-        source_metadata,
-        source_evidence,
-        global_manual_prices,
-    }
+    context
 }
 
 pub(in crate::local_pool) use runtime::{
-    apply_local_gateway_key_scope, apply_source_policies_if_running,
-    apply_source_policy_if_running, core_error, current_time_ms, fail_closed,
-    fence_runtime_candidates, queue_active_client_catalog_refresh, record_catalog_refresh_result,
-    refresh_active_codex_catalog_in_background, refresh_local_gateway_key_scope_if_running,
+    apply_local_gateway_key_scope, apply_source_policies_if_running, core_error, current_time_ms,
+    fail_closed, fence_runtime_candidates, queue_active_client_catalog_refresh,
+    record_catalog_refresh_result, refresh_local_gateway_key_scope_if_running,
     restart_after_secret_change, restart_or_rollback, runtime_account_policy, runtime_from_store,
-    sync_gateway_or_rollback, sync_records_or_rollback, sync_running_account_states,
+    sync_gateway_or_rollback, sync_running_account_states,
 };
 
 #[cfg(test)]

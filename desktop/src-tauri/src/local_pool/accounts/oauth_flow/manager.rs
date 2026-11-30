@@ -12,6 +12,7 @@ where
                 secrets,
                 events,
                 listeners: Mutex::new(HashMap::new()),
+                window_callback: Mutex::new(None),
                 mutation: Mutex::new(()),
             }),
         }
@@ -147,6 +148,30 @@ where
         Ok(read_snapshot(&self.inner.root, &login_id)?.sign_in_proxy_id)
     }
 
+    pub fn callback_proxy_hint(
+        &self,
+        login_id: &str,
+    ) -> Result<Option<AccountProxyHint>, OAuthFlowError> {
+        let snapshot = read_snapshot(&self.inner.root, &validate_login_id(login_id)?)?;
+        Ok(snapshot
+            .callback_proxy_hint
+            .filter(|hint| {
+                snapshot.status == OAuthFlowStatus::CallbackReceived
+                    && matches!(hint, AccountProxyHint::LastSignIn { .. })
+            })
+            .and_then(|hint| hint.normalized()))
+    }
+
+    // Codex still completes via the loopback listener. Only a matching window
+    // navigation can attach its route to that callback.
+    pub fn observe_window_callback(&self, login_id: &str, url: &str, hint: AccountProxyHint) {
+        *lock(&self.inner.window_callback) = Some(WindowCallback {
+            login_id: login_id.to_owned(),
+            digest: callback_digest(url),
+            hint,
+        });
+    }
+
     pub async fn resume(&self, login_id: &str) -> Result<OAuthFlowStart, OAuthFlowError> {
         let login_id = validate_login_id(login_id)?;
         let snapshot = read_snapshot(&self.inner.root, &login_id)?;
@@ -191,13 +216,20 @@ where
         read_snapshot(&self.inner.root, &login_id).map(|snapshot| snapshot.start())
     }
 
-    pub async fn submit_manual_callback(
+    pub async fn submit_window_callback(
         &self,
         login_id: &str,
         callback_url: &str,
+        proxy_hint: Option<AccountProxyHint>,
     ) -> Result<(), OAuthFlowError> {
         let login_id = validate_login_id(login_id)?;
-        self.inner.accept_callback(&login_id, callback_url)?;
+        shared::accept_callback_with_proxy_hint(
+            self.inner.as_ref(),
+            &login_id,
+            callback_url,
+            now_ms(),
+            proxy_hint,
+        )?;
         self.stop_listener(&login_id).await;
         Ok(())
     }
@@ -222,6 +254,7 @@ where
     pub async fn cancel(&self, login_id: &str) -> Result<(), OAuthFlowError> {
         let login_id = validate_login_id(login_id)?;
         self.stop_listener(&login_id).await;
+        self.inner.clear_window_callback(&login_id);
         shared::finish(self.inner.as_ref(), &login_id, OAuthFlowStatus::Canceled)
     }
 

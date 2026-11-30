@@ -1,6 +1,4 @@
-use super::import_orchestrator::{
-    ImportItemError, ImportItemStatus, credential_local_error, imported_identity,
-};
+use super::import_orchestrator::{ImportItemError, ImportItemStatus, credential_local_error};
 #[cfg(test)]
 use super::refresh_observations::model_refresh_error_kind;
 use super::refresh_observations::{
@@ -42,7 +40,7 @@ use zenith_relay_core::providers::chatgpt::{
     AccountModelsClient, AgentIdentityCredential, CodexQuotaClient, CodexSubscriptionClient,
     CodexSubscriptionRead, ModelDiscoveryFailure, ModelDiscoveryFailureCode, QuotaRefreshOutcome,
 };
-use zenith_relay_core::quota::{QuotaRefreshFailure, QuotaTransition, Subscription};
+use zenith_relay_core::quota::{QuotaRefreshFailure, Subscription};
 use zenith_relay_core::scheduler::refresh::{RefreshKind, http::ManagementHttpScope};
 
 type CommandResult<T> = std::result::Result<T, CommandError>;

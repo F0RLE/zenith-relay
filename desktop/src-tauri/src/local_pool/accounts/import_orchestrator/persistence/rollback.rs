@@ -4,6 +4,7 @@ use crate::local_pool::accounts::{
     NativeSecretBackend,
     authority::ProcessAccountLocks,
     credentials::{CredentialStore, StoredCodexCredentials},
+    mutations::rollback::{AccountRecordCommit, AccountRollbackError, AccountWriteRollback},
 };
 use crate::local_pool::models::LocalAccountRecord;
 use crate::local_pool::runtime::restart_or_rollback;
@@ -38,130 +39,26 @@ pub(super) async fn rollback_after_authority_failure(
     Ok(())
 }
 
-pub(super) fn restore_import_credentials_if_current(
-    credential_store: &CredentialStore<NativeSecretBackend>,
-    account_id: &str,
-    previous_credentials: &Option<StoredCodexCredentials>,
-    attempted_credentials: &StoredCodexCredentials,
-) -> ItemResult<bool> {
-    let stored_credentials = credential_store
-        .load(account_id)
-        .map_err(credential_item_error)?;
-    if !StoredCodexCredentials::snapshots_match(
-        stored_credentials.as_ref(),
-        Some(attempted_credentials),
-    ) {
-        return Ok(false);
-    }
-    match previous_credentials {
-        Some(credentials) => credential_store.save(credentials),
-        None => credential_store.delete(account_id),
-    }
-    .map_err(|_| ImportItemError::recovery("failed to restore previous account credentials"))?;
-    Ok(true)
-}
-
-/// Restores only the one imported account, and only if both its persisted
-/// credential and record still belong to this transaction. This intentionally
-/// does not restore the previous full account/key list: doing that can erase a
-/// newer login, quota observation, or unrelated account edit.
 pub(super) fn restore_import_durable_state_if_current(
     credential_store: &CredentialStore<NativeSecretBackend>,
     state: &DesktopState,
     commit: &ImportedAccountCommit,
 ) -> ItemResult<bool> {
-    let current_credentials = credential_store
-        .load(&commit.account_id)
-        .map_err(credential_item_error)?;
-    let mut store = state
-        .store()
-        .map_err(|_| ImportItemError::recovery("failed to read account state during rollback"))?;
-    let current_account = store.account(&commit.account_id).cloned();
-    if !StoredCodexCredentials::snapshots_match(
-        current_credentials.as_ref(),
-        Some(&commit.attempted_credentials),
-    ) || !current_account.as_ref().is_some_and(|stored_account| {
-        stored_account.matches_rollback_snapshot(&commit.attempted_account)
-    }) {
-        return Ok(false);
+    AccountWriteRollback {
+        previous_credentials: commit.previous_credentials.as_ref(),
+        previous_record: commit.previous_account.as_ref(),
+        attempted_credentials: &commit.attempted_credentials,
+        attempted_record: &commit.attempted_account,
     }
-
-    match &commit.previous_credentials {
-        Some(credentials) => credential_store.save(credentials),
-        None => credential_store.delete(&commit.account_id),
-    }
-    .map_err(|_| ImportItemError::recovery("failed to restore previous account credentials"))?;
-
-    let restore_record = match &commit.previous_account {
-        Some(previous_account) => {
-            let mut restored = previous_account.clone();
-            // Retain a watchdog observation that arrived during the failed
-            // import. It is unrelated to credential ownership.
-            if let Some(account_snapshot) = current_account {
-                restored.client_auth_status = account_snapshot.client_auth_status;
-                restored.last_client_login_redirect_at_ms =
-                    account_snapshot.last_client_login_redirect_at_ms;
-            }
-            store
-                .upsert_account(restored)
-                .map_err(|_| ImportItemError::recovery("failed to restore account record"))
-        }
-        None => {
-            let accounts = store
-                .accounts()
-                .iter()
-                .filter(|account| account.account.id != commit.account_id)
-                .cloned()
-                .collect();
-            let keys = store.keys().to_vec();
-            let automations = store.automations().clone();
-            store
-                .delete_account_state(&commit.account_id, accounts, keys, automations)
-                .map_err(|_| ImportItemError::recovery("failed to remove imported account record"))
-        }
-    };
-    if let Err(error) = restore_record {
-        // The secret write above is intentionally conditional, but the local
-        // record write can still fail independently. Put the attempted
-        // credentials back only if this transaction still owns the restored
-        // snapshot; otherwise surface recovery instead of overwriting a newer
-        // login.
-        let restored_attempt = restore_attempted_import_credentials_if_current(
-            credential_store,
-            &commit.account_id,
-            &commit.previous_credentials,
-            &commit.attempted_credentials,
-        )?;
-        return if restored_attempt {
-            Err(error)
-        } else {
-            Err(ImportItemError::recovery(
-                "failed to restore account record and credential rollback could not be compensated",
-            ))
-        };
-    }
-    Ok(true)
+    .restore_if_current(state, credential_store, AccountRecordCommit::Committed)
+    .map_err(account_rollback_item_error)
 }
 
-fn restore_attempted_import_credentials_if_current(
-    credential_store: &CredentialStore<NativeSecretBackend>,
-    account_id: &str,
-    previous_credentials: &Option<StoredCodexCredentials>,
-    attempted_credentials: &StoredCodexCredentials,
-) -> ItemResult<bool> {
-    let stored_credentials = credential_store
-        .load(account_id)
-        .map_err(credential_item_error)?;
-    if !StoredCodexCredentials::snapshots_match(
-        stored_credentials.as_ref(),
-        previous_credentials.as_ref(),
-    ) {
-        return Ok(false);
+pub(super) fn account_rollback_item_error(error: AccountRollbackError) -> ImportItemError {
+    match error {
+        AccountRollbackError::CredentialRead(error) => credential_item_error(error),
+        AccountRollbackError::RecoveryRequired(message) => ImportItemError::recovery(message),
     }
-    credential_store.save(attempted_credentials).map_err(|_| {
-        ImportItemError::recovery("failed to compensate account credential rollback")
-    })?;
-    Ok(true)
 }
 
 async fn restore_import_authority_if_current(

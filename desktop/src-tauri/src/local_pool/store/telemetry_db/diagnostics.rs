@@ -1,8 +1,13 @@
 use super::{ErrorCode, LocalPoolError, Result, db_error};
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 use sha2::{Digest, Sha256};
 
 const BATCH_LIMIT: usize = 256;
+const RETENTION_SECS: i64 = 7 * 86_400;
+const TABLES: [&str; 2] = ["request_logs", "request_attempts"];
+const INLINE: &str = "routing_json IS NOT NULL OR tool_use_json IS NOT NULL";
+const NOT_PRUNED: &str = "diagnostics_pruned = 0 AND (routing_diagnostics_id IS NOT NULL OR tool_diagnostics_id IS NOT NULL)";
+const EXPIRED: &str = "created_at < datetime(unixepoch('now') - ?1, 'unixepoch')";
 
 #[cfg(test)]
 mod tests;
@@ -48,11 +53,33 @@ pub(super) fn discard_unreferenced(
     Ok(())
 }
 
+pub(super) fn next_compaction_deadline(connection: &Connection) -> Result<Option<i64>> {
+    let mut earliest = None;
+    for table in TABLES {
+        let deadline: Option<i64> = connection
+            .query_row(
+                &format!(
+                    "SELECT CASE WHEN EXISTS(SELECT 1 FROM {table} WHERE {INLINE}) THEN 0
+                     ELSE (SELECT unixepoch(created_at) * 1000 + ?1 FROM {table}
+                           WHERE {NOT_PRUNED} ORDER BY created_at, id LIMIT 1) END",
+                ),
+                [RETENTION_SECS * 1000],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if deadline == Some(0) {
+            return Ok(deadline);
+        }
+        earliest = earliest.into_iter().chain(deadline).min();
+    }
+    Ok(earliest)
+}
+
 /// Convert inline history and expire verbose fields in bounded, indexed batches.
 /// Core usage, outcomes, tool counts and request-level timing keep their 30-day lifetime.
 pub(super) fn compact(transaction: &Transaction<'_>) -> Result<u64> {
     let mut changed = 0;
-    for table in ["request_logs", "request_attempts"] {
+    for table in TABLES {
         let inline = compact_batch(transaction, table, true, BATCH_LIMIT)?;
         changed += inline as u64;
         changed += compact_batch(transaction, table, false, BATCH_LIMIT - inline)? as u64;
@@ -69,23 +96,23 @@ fn compact_batch(
     if limit == 0 {
         return Ok(0);
     }
-    let predicate = if inline {
-        "routing_json IS NOT NULL OR tool_use_json IS NOT NULL"
+    let expired_filter;
+    let (predicate, order) = if inline {
+        (INLINE, "id")
     } else {
-        "diagnostics_pruned = 0 AND created_at < datetime('now', '-7 days')
-         AND (routing_diagnostics_id IS NOT NULL OR tool_diagnostics_id IS NOT NULL)"
+        expired_filter = format!("{NOT_PRUNED} AND {EXPIRED}");
+        (expired_filter.as_str(), "created_at, id")
     };
     let rows = {
         let mut statement = transaction.prepare(&format!(
             "SELECT rowid,
                 COALESCE(routing_json, (SELECT data_json FROM usage_diagnostics WHERE id = routing_diagnostics_id)),
                 COALESCE(tool_use_json, (SELECT data_json FROM usage_diagnostics WHERE id = tool_diagnostics_id)),
-                created_at < datetime('now', '-7 days')
-             FROM {table} WHERE {predicate} ORDER BY {} LIMIT ?1",
-            if inline { "id" } else { "created_at, id" },
+                {EXPIRED}
+             FROM {table} WHERE {predicate} ORDER BY {order} LIMIT ?2",
         )).map_err(db_error)?;
         statement
-            .query_map([limit as i64], |row| {
+            .query_map(params![RETENTION_SECS, limit as i64], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, Option<String>>(1)?,

@@ -1,7 +1,9 @@
 use super::settings::Application;
 use std::env;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
+use sysinfo::{Pid, Process, ProcessesToUpdate};
 
 #[cfg(target_os = "windows")]
 use std::ffi::OsStr;
@@ -9,183 +11,97 @@ use std::ffi::OsStr;
 use std::os::windows::process::CommandExt;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::process::Command;
-#[cfg(target_os = "windows")]
-use std::thread;
-#[cfg(target_os = "windows")]
-use std::time::Instant;
 
-const CODEX_STOP_TIMEOUT: Duration = Duration::from_secs(10);
-const OPENCODE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const APPLICATION_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(100);
 #[cfg(target_os = "windows")]
-const CODEX_STOP_STABLE_WINDOW: Duration = Duration::from_millis(750);
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-const CODEX_START_TIMEOUT: Duration = Duration::from_secs(8);
+const WINDOWS_STOP_STABLE_WINDOW: Duration = Duration::from_millis(750);
+#[cfg(target_os = "windows")]
+const CHATGPT_START_TIMEOUT: Duration = Duration::from_secs(8);
 
 mod identity;
-use identity::claude_desktop_pids;
-#[cfg(target_os = "windows")]
-use identity::claude_desktop_pids_for;
-pub(super) use identity::is_claude_desktop_process;
-#[cfg(test)]
-pub(super) use identity::is_claude_desktop_process_identity;
 pub(crate) use identity::is_codex_process;
-pub(super) use identity::is_codex_process_identity;
-#[cfg(all(test, target_os = "windows"))]
-pub(super) use identity::is_opencode_process_identity;
-#[cfg(any(target_os = "windows", test))]
-pub(super) use identity::process_stop_is_stable;
-#[cfg(test)]
-pub(super) use identity::running_target_pids;
-#[cfg(target_os = "windows")]
-use identity::wait_for_codex_state;
-#[cfg(not(target_os = "windows"))]
-pub(super) use identity::wait_for_pids_exit;
-pub(super) use identity::{codex_process_pids, codex_process_system};
-#[cfg(target_os = "windows")]
-use identity::{codex_process_pids_for, opencode_process_pids_for};
-use identity::{is_opencode_process, opencode_process_pids};
+use identity::{inspect_processes, matching_processes};
 
-pub(super) fn is_codex_running() -> Result<bool, String> {
-    let system = codex_process_system()?;
-    Ok(system.processes().values().any(is_codex_process))
+fn desktop_name(application: Application) -> &'static str {
+    match application {
+        Application::Chatgpt => "ChatGPT",
+        Application::ClaudeDesktop => "Claude Desktop",
+        Application::Opencode => "OpenCode",
+    }
 }
 
-pub(super) fn stop_codex_and_wait() -> Result<bool, String> {
-    let pids = codex_process_pids()?;
+pub(super) fn is_application_running(application: Application) -> Result<bool, String> {
+    let system = inspect_processes(ProcessesToUpdate::All)?;
+    Ok(matching_processes(&system, application).next().is_some())
+}
+
+fn application_pids(
+    application: Application,
+    scope: ProcessesToUpdate<'_>,
+) -> Result<Vec<Pid>, String> {
+    let system = inspect_processes(scope)?;
+    Ok(matching_processes(&system, application)
+        .map(Process::pid)
+        .collect())
+}
+
+pub(super) fn stop_application_and_wait(application: Application) -> Result<bool, String> {
+    let pids = application_pids(application, ProcessesToUpdate::All)?;
     if pids.is_empty() {
         return Ok(false);
     }
 
     #[cfg(target_os = "windows")]
-    {
-        stop_codex_windows(&pids, CODEX_STOP_TIMEOUT)?;
-        Ok(true)
-    }
+    stop_windows_processes(&pids, application)?;
 
     #[cfg(not(target_os = "windows"))]
     {
-        stop_codex_processes(&pids)?;
-        if wait_for_pids_exit(&pids, CODEX_STOP_TIMEOUT)? {
-            Ok(true)
-        } else {
-            Err("ChatGPT did not exit before the profile switch timeout".to_string())
-        }
-    }
-}
-
-const CLAUDE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
-
-pub(crate) fn stop_claude_desktop_and_wait() -> Result<bool, String> {
-    let pids = claude_desktop_pids()?;
-    if pids.is_empty() {
-        return Ok(false);
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        stop_windows_processes(
-            &pids,
-            CLAUDE_STOP_TIMEOUT,
-            claude_desktop_pids_for,
-            "Claude Desktop",
-        )?;
-        Ok(true)
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let system = codex_process_system()?;
-        for process in system
-            .processes()
-            .values()
-            .filter(|process| pids.contains(&process.pid().as_u32()))
-        {
+        let system = inspect_processes(ProcessesToUpdate::Some(&pids))?;
+        for process in matching_processes(&system, application) {
             let _ = process.kill();
         }
-        if wait_for_pids_exit(&pids, CLAUDE_STOP_TIMEOUT)? {
-            Ok(true)
-        } else {
-            Err("Claude Desktop did not exit before the restart timeout".to_string())
+        drop(system);
+        if !wait_for_process_condition(
+            || targets_have_exited(&pids),
+            APPLICATION_STOP_TIMEOUT,
+            PROCESS_POLL_INTERVAL,
+        )? {
+            let operation = if application == Application::Chatgpt {
+                "profile switch"
+            } else {
+                "restart"
+            };
+            return Err(format!(
+                "{} did not exit before the {operation} timeout",
+                desktop_name(application)
+            ));
         }
     }
+    Ok(true)
 }
 
-pub(super) fn is_opencode_running() -> Result<bool, String> {
-    let system = codex_process_system()?;
-    Ok(system.processes().values().any(is_opencode_process))
-}
-
-pub(super) fn stop_opencode_and_wait() -> Result<bool, String> {
-    let pids = opencode_process_pids()?;
-    if pids.is_empty() {
-        return Ok(false);
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        stop_opencode_windows(&pids, OPENCODE_STOP_TIMEOUT)?;
-        Ok(true)
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let system = codex_process_system()?;
-        for process in system
-            .processes()
-            .values()
-            .filter(|process| pids.contains(&process.pid().as_u32()))
-        {
-            let _ = process.kill();
-        }
-        if wait_for_pids_exit(&pids, OPENCODE_STOP_TIMEOUT)? {
-            Ok(true)
-        } else {
-            Err("OpenCode did not exit before the restart timeout".to_string())
-        }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-pub(super) fn stop_codex_processes(pids: &[u32]) -> Result<(), String> {
-    let system = codex_process_system()?;
-    for process in system
+#[cfg(any(not(target_os = "windows"), test))]
+pub(super) fn targets_have_exited(pids: &[Pid]) -> Result<bool, String> {
+    Ok(inspect_processes(ProcessesToUpdate::Some(pids))?
         .processes()
-        .values()
-        .filter(|process| pids.contains(&process.pid().as_u32()))
-    {
-        let _ = process.kill();
-    }
-    Ok(())
+        .is_empty())
 }
 
 #[cfg(target_os = "windows")]
-pub(super) fn stop_codex_windows(initial_pids: &[u32], timeout: Duration) -> Result<(), String> {
-    stop_windows_processes(initial_pids, timeout, codex_process_pids_for, "ChatGPT")
-}
-
-#[cfg(target_os = "windows")]
-fn stop_opencode_windows(initial_pids: &[u32], timeout: Duration) -> Result<(), String> {
-    stop_windows_processes(initial_pids, timeout, opencode_process_pids_for, "OpenCode")
-}
-
-#[cfg(target_os = "windows")]
-fn stop_windows_processes(
-    initial_pids: &[u32],
-    timeout: Duration,
-    current_pids: fn(&[u32]) -> Result<Vec<u32>, String>,
-    product: &str,
-) -> Result<(), String> {
+fn stop_windows_processes(initial_pids: &[Pid], application: Application) -> Result<(), String> {
+    let product = desktop_name(application);
     let started = Instant::now();
     let mut signaled = Vec::new();
     let mut forced = Vec::new();
     let mut empty_since = None;
     let mut last_signal_failure = None;
 
-    for pid in initial_pids {
-        if let Some(failure) = signal_windows_process(*pid, false) {
+    for &pid in initial_pids {
+        if let Some(failure) = signal_windows_process(pid.as_u32(), false) {
             last_signal_failure = Some(failure);
         }
-        signaled.push(*pid);
+        signaled.push(pid);
     }
 
     loop {
@@ -195,10 +111,10 @@ fn stop_windows_processes(
         // process can own unrelated children (for example the Codex
         // app-server used by another host), and killing that whole tree can
         // terminate Relay or another user's process.
-        let running = current_pids(initial_pids)?;
+        let running = application_pids(application, ProcessesToUpdate::Some(initial_pids))?;
         let now = Instant::now();
         let elapsed = now.duration_since(started);
-        if elapsed >= timeout {
+        if elapsed >= APPLICATION_STOP_TIMEOUT {
             let message = format!("{product} did not exit before the restart timeout");
             let mut details = vec![("product", product.to_string())];
             if let Some(failure) = last_signal_failure {
@@ -216,7 +132,7 @@ fn stop_windows_processes(
             !running.is_empty(),
             &mut empty_since,
             now,
-            CODEX_STOP_STABLE_WINDOW,
+            WINDOWS_STOP_STABLE_WINDOW,
         ) {
             return Ok(());
         }
@@ -225,14 +141,29 @@ fn stop_windows_processes(
         for pid in running {
             let attempted = if force { &mut forced } else { &mut signaled };
             if !attempted.contains(&pid) {
-                if let Some(failure) = signal_windows_process(pid, force) {
+                if let Some(failure) = signal_windows_process(pid.as_u32(), force) {
                     last_signal_failure = Some(failure);
                 }
                 attempted.push(pid);
             }
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(PROCESS_POLL_INTERVAL);
     }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn process_stop_is_stable(
+    processes_running: bool,
+    empty_since: &mut Option<Instant>,
+    now: Instant,
+    stable_window: Duration,
+) -> bool {
+    if processes_running {
+        *empty_since = None;
+        return false;
+    }
+    let since = empty_since.get_or_insert(now);
+    now.duration_since(*since) >= stable_window
 }
 
 #[cfg(target_os = "windows")]
@@ -272,7 +203,7 @@ pub(super) fn windows_taskkill_arguments(pid: u32, force: bool) -> Vec<String> {
 
 pub(super) fn launch_codex_checked() -> Result<(), String> {
     let executable = super::settings::configured_path(Application::Chatgpt)?;
-    if is_codex_running()? {
+    if super::is_codex_running()? {
         return Ok(());
     }
 
@@ -312,7 +243,7 @@ fn launch_configured_chatgpt(executable: &Path) -> Result<(), String> {
         command
             .spawn()
             .map_err(|_| "Could not start the selected ChatGPT desktop application".to_string())?;
-        if wait_for_codex_state(true, CODEX_START_TIMEOUT)? {
+        if wait_for_chatgpt_start()? {
             Ok(())
         } else {
             Err("The selected ChatGPT desktop application did not start".to_string())
@@ -341,12 +272,8 @@ fn launch_configured_chatgpt(executable: &Path) -> Result<(), String> {
 }
 
 pub(super) fn detected_chatgpt_launch_path() -> Option<String> {
-    if let Ok(system) = codex_process_system()
-        && let Some(path) = system
-            .processes()
-            .values()
-            .filter(|process| is_codex_process(process))
-            .find_map(|process| process.exe())
+    if let Ok(system) = inspect_processes(ProcessesToUpdate::All)
+        && let Some(path) = matching_processes(&system, Application::Chatgpt).find_map(Process::exe)
     {
         return Some(path.to_string_lossy().into_owned());
     }
@@ -393,22 +320,44 @@ pub(super) fn find_commands_on_path(paths: &std::ffi::OsStr, command_name: &str)
 }
 
 pub(super) fn wait_for_application_start(
-    mut running: impl FnMut() -> Result<bool, String>,
+    running: impl FnMut() -> Result<bool, String>,
     timeout: Duration,
-    product: &str,
+    application: Application,
 ) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if running()? {
-            return Ok(());
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(format!(
-                "{product} did not start before the launch timeout; the saved profile was kept"
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(150));
+    if wait_for_process_condition(running, timeout, Duration::from_millis(150))? {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} did not start before the launch timeout; the saved profile was kept",
+            desktop_name(application)
+        ))
     }
+}
+
+fn wait_for_process_condition(
+    mut ready: impl FnMut() -> Result<bool, String>,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<bool, String> {
+    let started = Instant::now();
+    loop {
+        if ready()? {
+            return Ok(true);
+        }
+        if started.elapsed() >= timeout {
+            return Ok(false);
+        }
+        thread::sleep(poll_interval);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn wait_for_chatgpt_start() -> Result<bool, String> {
+    wait_for_process_condition(
+        super::is_codex_running,
+        CHATGPT_START_TIMEOUT,
+        PROCESS_POLL_INTERVAL,
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -416,7 +365,7 @@ fn launch_codex_desktop() -> Result<(), String> {
     let mut last_error = None;
     for target in windows_chatgpt_launch_targets() {
         match windows_hidden_command("explorer.exe").arg(&target).spawn() {
-            Ok(_) if wait_for_codex_state(true, CODEX_START_TIMEOUT)? => return Ok(()),
+            Ok(_) if wait_for_chatgpt_start()? => return Ok(()),
             Ok(_) => last_error = Some(format!("ChatGPT did not start via {target}")),
             Err(error) => last_error = Some(error.to_string()),
         }
@@ -455,16 +404,11 @@ pub(super) fn parse_windows_start_apps_output(command_output: &str) -> Vec<Strin
             let app_id = app_id.trim();
             let valid_name = display_name.eq_ignore_ascii_case("ChatGPT")
                 || display_name.eq_ignore_ascii_case("Codex");
-            let valid_id = app_id.len() <= 256
-                && app_id.starts_with("OpenAI.")
-                && app_id.contains('!')
-                && app_id.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'!')
-                });
+            let valid_id = app_id.starts_with("OpenAI.") && is_safe_windows_app_id(app_id);
             (valid_name && valid_id).then(|| {
                 (
                     !display_name.eq_ignore_ascii_case("ChatGPT"),
-                    format!(r"shell:AppsFolder\{app_id}"),
+                    windows_packaged_launch_target(app_id),
                 )
             })
         })
@@ -472,6 +416,20 @@ pub(super) fn parse_windows_start_apps_output(command_output: &str) -> Vec<Strin
     targets.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
     targets.dedup_by(|left, right| left.1.eq_ignore_ascii_case(&right.1));
     targets.into_iter().map(|(_, target)| target).collect()
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn is_safe_windows_app_id(app_id: &str) -> bool {
+    app_id.len() <= 256
+        && app_id.contains('!')
+        && app_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'!'))
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn windows_packaged_launch_target(app_id: &str) -> String {
+    format!(r"shell:AppsFolder\{app_id}")
 }
 
 #[cfg(target_os = "windows")]

@@ -51,6 +51,29 @@ fn exhausted_account_stays_configured_while_the_scheduler_blocks_requests() {
 }
 
 #[tokio::test]
+async fn updating_live_membership_scopes_does_not_recreate_a_missing_key_secret() {
+    let root = crate::files::test_temp_root("runtime-key-scope");
+    let state = DesktopState::open(root.clone()).unwrap();
+    let runtime = runtime_from_store(&state).await.unwrap();
+    let secret_ref = ManagedGatewayKey::Pool
+        .record(state.store().unwrap().keys())
+        .unwrap()
+        .secret_ref
+        .clone();
+    secret_store::delete(&secret_ref).unwrap();
+
+    assert!(apply_local_gateway_key_scope(&state, &runtime).unwrap());
+    assert!(secret_store::load(&secret_ref).unwrap().is_none());
+
+    for key in state.store().unwrap().keys() {
+        secret_store::delete(&key.secret_ref).unwrap();
+    }
+    drop(runtime);
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn runtime_creates_and_reuses_the_system_gateway_key() {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let root = crate::files::test_temp_root("runtime-system-key");

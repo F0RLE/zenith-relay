@@ -2,12 +2,13 @@ use crate::local_pool::{
     accounts::{
         NativeSecretBackend,
         credentials::{CredentialStore, StoredCodexCredentials, credential_local_error},
+        records::validate_pool_account,
     },
     error::{CommandError, ErrorCode, LocalPoolError, Result},
     models::{GatewaySettings, LocalAccountRecord},
     state::DesktopState,
 };
-use std::collections::BTreeMap;
+use std::{cell::OnceCell, collections::BTreeMap};
 use tauri::State;
 use zenith_relay_core::{
     CandidateRuntimeSnapshot, ModelRules,
@@ -15,8 +16,8 @@ use zenith_relay_core::{
         AccountRouteGroup, AccountRouteIdentity, associate_account_route_groups,
         select_account_route_group,
     },
-    automations::WakeTask,
-    providers::chatgpt::OAuthClientKind,
+    automations::{AccountSelector, WakeTask},
+    providers::chatgpt::{OAuthClientKind, SiwcRegistration},
 };
 
 fn conflict(message: &'static str) -> LocalPoolError {
@@ -56,40 +57,80 @@ fn original_login_email(
         .then(|| email.trim().to_ascii_lowercase())
 }
 
-fn route_identity(
+pub(in crate::local_pool) fn route_identity(
     record: &LocalAccountRecord,
     credentials: &StoredCodexCredentials,
 ) -> AccountRouteIdentity {
+    let client_kind = credentials.oauth_client_kind();
     AccountRouteIdentity {
-        client_kind: credentials.oauth_client_kind(),
-        provider_account_id: credentials.provider_account_id().map(str::to_owned),
+        client_kind,
+        provider_account_id: if client_kind == OAuthClientKind::Siwc {
+            credentials
+                .siwc_registration()
+                .map(SiwcRegistration::identity_key)
+        } else {
+            credentials.provider_account_id().map(str::to_owned)
+        },
         provider_user_id: credentials.provider_user_id().map(str::to_owned),
         original_login_email: original_login_email(record, credentials),
     }
 }
 
-fn route_group_connections<'a>(
-    accounts: &'a [LocalAccountRecord],
-    gateway: &GatewaySettings,
-    account_id: &str,
-    credentials: &CredentialStore<NativeSecretBackend>,
-) -> Result<Vec<(&'a LocalAccountRecord, StoredCodexCredentials)>> {
-    let ids = gateway
-        .account_route_group(account_id)
-        .map(|group| group.account_ids.clone())
-        .unwrap_or_else(|| vec![account_id.to_owned()]);
-    ids.iter()
-        .map(|id| {
-            let record = accounts
-                .iter()
-                .find(|account| account.account.id == *id && account.recovery.is_none())
-                .ok_or_else(|| conflict("Account is unavailable"))?;
-            Ok((
-                record,
-                credentials.require(id).map_err(credential_local_error)?,
-            ))
-        })
-        .collect()
+struct RouteIdentityEntry<'a> {
+    record: &'a LocalAccountRecord,
+    identity: OnceCell<Result<AccountRouteIdentity>>,
+}
+
+// One operation retains identity facts and read errors, never the grants.
+struct RouteIdentityReads<'a, F> {
+    entries: BTreeMap<&'a str, RouteIdentityEntry<'a>>,
+    read: F,
+}
+
+impl<'a, F: Fn(&LocalAccountRecord) -> Result<AccountRouteIdentity>> RouteIdentityReads<'a, F> {
+    fn new(accounts: &'a [LocalAccountRecord], read: F) -> Self {
+        let entries = accounts
+            .iter()
+            .filter(|record| record.recovery.is_none())
+            .map(|record| {
+                (
+                    record.account.id.as_str(),
+                    RouteIdentityEntry {
+                        record,
+                        identity: OnceCell::new(),
+                    },
+                )
+            })
+            .collect();
+        Self { entries, read }
+    }
+
+    fn require(&self, account_id: &str) -> Result<&AccountRouteIdentity> {
+        let entry = self
+            .entries
+            .get(account_id)
+            .ok_or_else(|| conflict("Account is unavailable"))?;
+        entry
+            .identity
+            .get_or_init(|| (self.read)(entry.record))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn associate(
+        &self,
+        gateway: &GatewaySettings,
+        current: &str,
+        next: &str,
+    ) -> Result<AccountRouteGroup> {
+        associate_account_route_groups(
+            &gateway.account_routes,
+            current,
+            next,
+            |id| self.require(id),
+            conflict,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -107,36 +148,18 @@ fn validate_route_connection(
     .map_err(conflict)
 }
 
-fn route_association_plan<'a>(
-    gateway: &GatewaySettings,
-    current: &str,
-    next: &str,
-    connections: impl IntoIterator<Item = (&'a LocalAccountRecord, &'a StoredCodexCredentials)>,
-) -> Result<AccountRouteGroup> {
-    let identities = connections
-        .into_iter()
-        .map(|(record, credentials)| {
-            (
-                record.account.id.clone(),
-                route_identity(record, credentials),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    associate_account_route_groups(&gateway.account_routes, current, next, &identities)
-        .map_err(conflict)
-}
-
-struct SavedRouteCandidate {
-    id: String,
+struct SavedRouteCandidate<'a> {
+    id: &'a str,
     kind: OAuthClientKind,
-    group_id: String,
+    group_id: &'a str,
     usable: bool,
 }
 
-fn preferred_route_candidates(
-    candidates: impl IntoIterator<Item = SavedRouteCandidate>,
-) -> Vec<(String, OAuthClientKind)> {
-    let mut preferred: Vec<SavedRouteCandidate> = Vec::new();
+fn preferred_route_candidates<'a>(
+    candidates: impl IntoIterator<Item = SavedRouteCandidate<'a>>,
+    client_kind: Option<OAuthClientKind>,
+) -> Result<Vec<String>> {
+    let mut preferred: Vec<SavedRouteCandidate<'_>> = Vec::new();
     for candidate in candidates {
         if let Some(existing) = preferred.iter_mut().find(|existing| {
             existing.group_id == candidate.group_id && existing.kind == candidate.kind
@@ -148,10 +171,69 @@ fn preferred_route_candidates(
             preferred.push(candidate);
         }
     }
-    preferred
+    if client_kind.is_some() && preferred.len() > 1 {
+        return Err(conflict(
+            "Multiple saved connections match this account and sign-in method",
+        ));
+    }
+    Ok(preferred
         .into_iter()
-        .map(|candidate| (candidate.id, candidate.kind))
-        .collect()
+        .map(|candidate| candidate.id.to_owned())
+        .collect())
+}
+
+fn saved_route_candidates(
+    accounts: &[LocalAccountRecord],
+    gateway: &GatewaySettings,
+    account_id: &str,
+    client_kind: Option<OAuthClientKind>,
+    require_grant: impl Fn(&str) -> Result<StoredCodexCredentials>,
+) -> Result<Vec<String>> {
+    if !gateway.account_route_is_selected(account_id) {
+        return Err(conflict(
+            "The selected account route changed; refresh and try again",
+        ));
+    }
+    let identities = RouteIdentityReads::new(accounts, |record| {
+        let grant = require_grant(&record.account.id)?;
+        Ok(route_identity(record, &grant))
+    });
+    if let Some(source) = gateway.account_route_group(account_id) {
+        for id in &source.account_ids {
+            identities.require(id)?;
+        }
+    } else {
+        identities.require(account_id)?;
+    }
+    let mut compatible_groups = BTreeMap::new();
+    let candidates = accounts.iter().filter_map(|record| {
+        let id = record.account.id.as_str();
+        if id == account_id || record.recovery.is_some() {
+            return None;
+        }
+        let kind = identities.require(id).ok()?.client_kind;
+        if client_kind.is_some_and(|requested| requested != kind) {
+            return None;
+        }
+        let group_id = gateway
+            .account_route_group(id)
+            .and_then(|group| group.account_ids.first())
+            .map_or(id, String::as_str);
+        // Every candidate from this group shares the same set of checked grants.
+        let compatible = compatible_groups
+            .entry(group_id)
+            .or_insert_with(|| identities.associate(gateway, account_id, id).is_ok());
+        compatible.then_some(SavedRouteCandidate {
+            id,
+            kind,
+            group_id,
+            usable: matches!(
+                record.account.auth_state,
+                zenith_relay_core::accounts::AccountAuthState::Active
+            ),
+        })
+    });
+    preferred_route_candidates(candidates, client_kind)
 }
 
 #[tauri::command]
@@ -165,80 +247,13 @@ pub async fn local_account_route_candidates(
         (store.accounts().to_vec(), store.gateway().clone())
     };
     let candidates = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<String>> {
-        if !gateway.account_route_is_selected(&account_id) {
-            return Err(conflict(
-                "The selected account route changed; refresh and try again",
-            ));
-        }
         let credentials = CredentialStore::from_backend(NativeSecretBackend);
-        let connections = route_group_connections(&accounts, &gateway, &account_id, &credentials)?;
-        filter_route_candidates(
-            preferred_route_candidates(
-                accounts
-                    .iter()
-                    .filter(|account| {
-                        account.recovery.is_none() && account.account.id != account_id
-                    })
-                    .filter_map(|account| {
-                        let candidate = credentials.load(&account.account.id).ok().flatten()?;
-                        let kind = candidate.oauth_client_kind();
-                        if client_kind.is_some_and(|requested| requested != kind) {
-                            return None;
-                        }
-                        let destination = route_group_connections(
-                            &accounts,
-                            &gateway,
-                            &account.account.id,
-                            &credentials,
-                        )
-                        .ok()?;
-                        route_association_plan(
-                            &gateway,
-                            &account_id,
-                            &account.account.id,
-                            connections
-                                .iter()
-                                .chain(&destination)
-                                .map(|(record, credentials)| (*record, credentials)),
-                        )
-                        .ok()?;
-                        Some(SavedRouteCandidate {
-                            id: account.account.id.clone(),
-                            kind,
-                            group_id: gateway
-                                .account_route_group(&account.account.id)
-                                .and_then(|group| group.account_ids.first())
-                                .cloned()
-                                .unwrap_or_else(|| account.account.id.clone()),
-                            usable: matches!(
-                                account.account.auth_state,
-                                zenith_relay_core::accounts::AccountAuthState::Active
-                            ),
-                        })
-                    }),
-            ),
-            client_kind,
-        )
+        saved_route_candidates(&accounts, &gateway, &account_id, client_kind, |id| {
+            credentials.require(id).map_err(credential_local_error)
+        })
     })
     .await
     .map_err(|_| conflict("Could not inspect account connections"))??;
-    Ok(candidates)
-}
-
-fn filter_route_candidates(
-    candidates: impl IntoIterator<Item = (String, OAuthClientKind)>,
-    client_kind: Option<OAuthClientKind>,
-) -> Result<Vec<String>> {
-    let candidates: Vec<_> = candidates
-        .into_iter()
-        .filter(|(_, kind)| client_kind.is_none_or(|requested| requested == *kind))
-        .map(|(id, _)| id)
-        .collect();
-    if client_kind.is_some() && candidates.len() > 1 {
-        return Err(conflict(
-            "Multiple saved connections match this account and sign-in method",
-        ));
-    }
     Ok(candidates)
 }
 
@@ -254,7 +269,9 @@ fn select_records(
     let attach = attach && !route_is_linked(gateway, current, next);
     let group = select_account_route_group(&gateway.account_routes, current, next, attach)
         .map_err(conflict)?;
-    select_group_records(accounts, gateway, current, next_kind, group)
+    let ids = group.account_ids.clone();
+    select_group_records(accounts, gateway, current, next_kind, group)?;
+    Ok(ids)
 }
 
 fn select_group_records(
@@ -263,8 +280,8 @@ fn select_group_records(
     current: &str,
     next_kind: OAuthClientKind,
     group: AccountRouteGroup,
-) -> Result<Vec<String>> {
-    let ids = zenith_relay_core::accounts::management::select_route_records(
+) -> Result<()> {
+    zenith_relay_core::accounts::management::select_route_records(
         accounts,
         &mut gateway.account_routes,
         &mut gateway.pool_routing,
@@ -272,9 +289,7 @@ fn select_group_records(
         next_kind,
         group,
     )
-    .map_err(conflict)?;
-    gateway.validate().map_err(LocalPoolError::invalid_state)?;
-    Ok(ids)
+    .map_err(conflict)
 }
 
 fn select_automation_route(
@@ -300,36 +315,48 @@ pub async fn select_local_account_route(
     account_id: String,
     connection_id: String,
     attach: bool,
+    quota_only: Option<bool>,
     state: State<'_, DesktopState>,
 ) -> std::result::Result<(), CommandError> {
-    select_account_route(&state, account_id, connection_id, attach).await
+    select_account_route(
+        &state,
+        account_id,
+        connection_id,
+        attach,
+        quota_only.unwrap_or_default(),
+    )
+    .await
 }
 
-async fn select_account_route(
-    state: &DesktopState,
-    account_id: String,
-    connection_id: String,
+struct PreparedAccountRoute {
+    expected_groups: Vec<AccountRouteGroup>,
+    group: AccountRouteGroup,
+    selected_kind: OAuthClientKind,
+}
+
+fn prepare_account_route(
+    old_accounts: &[LocalAccountRecord],
+    old_gateway: GatewaySettings,
+    account_id: &str,
+    connection_id: &str,
     attach: bool,
-) -> std::result::Result<(), CommandError> {
-    let _setup = state.setup_guard().await;
-    if account_id == connection_id {
-        return Ok(());
-    }
-    let (old_accounts, old_gateway) = {
-        let store = state.store()?;
-        (store.accounts().to_vec(), store.gateway().clone())
-    };
+    quota_only: bool,
+    require_grant: impl Fn(&str) -> Result<StoredCodexCredentials>,
+) -> Result<Option<PreparedAccountRoute>> {
     // The renderer may still have the snapshot from before association.
     // Existing membership is authoritative; another group's connection remains an attach.
-    let attach = attach && !route_is_linked(&old_gateway, &account_id, &connection_id);
-    let credentials = CredentialStore::from_backend(NativeSecretBackend);
-    let owner = attach
-        .then(|| credentials.require(&account_id))
-        .transpose()
-        .map_err(credential_local_error)?;
-    let next_credentials = credentials
-        .require(&connection_id)
-        .map_err(credential_local_error)?;
+    let attach = attach && !route_is_linked(&old_gateway, account_id, connection_id);
+    if quota_only && !attach {
+        return if old_gateway.account_route_is_selected(account_id) {
+            Ok(None)
+        } else {
+            Err(conflict(
+                "The selected account route changed; refresh and try again",
+            ))
+        };
+    }
+    let owner = attach.then(|| require_grant(account_id)).transpose()?;
+    let next_credentials = require_grant(connection_id)?;
     let owner_record = old_accounts
         .iter()
         .find(|account| account.account.id == account_id)
@@ -338,69 +365,103 @@ async fn select_account_route(
         .iter()
         .find(|a| a.account.id == connection_id)
         .ok_or_else(|| conflict("Account route was not found"))?;
-    let group = if let Some(owner) = owner.as_ref() {
-        if owner.oauth_client_kind() != OAuthClientKind::Codex {
-            crate::local_pool::accounts::records::require_pool_account(owner_record)?;
+    let mut group = if let Some(owner) = owner.as_ref() {
+        if !quota_only && owner.oauth_client_kind() != OAuthClientKind::Codex {
+            validate_pool_account(owner, owner_record.image_pool_enabled)?;
         }
-        let mut connections =
-            route_group_connections(&old_accounts, &old_gateway, &account_id, &credentials)?;
-        connections.extend(route_group_connections(
-            &old_accounts,
-            &old_gateway,
-            &connection_id,
-            &credentials,
-        )?);
-        route_association_plan(
-            &old_gateway,
-            &account_id,
-            &connection_id,
-            connections
-                .iter()
-                .map(|(record, credentials)| (*record, credentials)),
-        )?
+        let identities =
+            RouteIdentityReads::new(old_accounts, |record| match record.account.id.as_str() {
+                id if id == account_id => Ok(route_identity(record, owner)),
+                id if id == connection_id => Ok(route_identity(record, &next_credentials)),
+                id => require_grant(id).map(|grant| route_identity(record, &grant)),
+            });
+        identities.associate(&old_gateway, account_id, connection_id)?
     } else {
         select_account_route_group(
             &old_gateway.account_routes,
-            &account_id,
-            &connection_id,
+            account_id,
+            connection_id,
             false,
         )
         .map_err(conflict)?
     };
-    if next_credentials.oauth_client_kind() != OAuthClientKind::Codex {
-        crate::local_pool::accounts::records::require_pool_account(destination)?;
+    let reader_kind = next_credentials.oauth_client_kind();
+    let owner_kind = owner
+        .as_ref()
+        .map(StoredCodexCredentials::oauth_client_kind);
+    let selected_kind = if quota_only {
+        if owner_kind != Some(OAuthClientKind::Siwc) || reader_kind == OAuthClientKind::Siwc {
+            return Err(conflict("Choose Excel or Codex for the SIWC quota"));
+        }
+        group.selected_account_id = account_id.to_owned();
+        OAuthClientKind::Siwc
+    } else {
+        reader_kind
+    };
+    if !quota_only && selected_kind != OAuthClientKind::Codex {
+        validate_pool_account(&next_credentials, destination.image_pool_enabled)?;
     }
-    let mut accounts = old_accounts.clone();
-    let mut gateway = old_gateway.clone();
-    let ids = select_group_records(
-        &mut accounts,
-        &mut gateway,
-        &account_id,
-        next_credentials.oauth_client_kind(),
-        group.clone(),
-    )?;
-    if let Some(owner) = owner.as_ref()
-        && let Some(group) = gateway
-            .account_routes
-            .iter_mut()
-            .find(|group| group.selected_account_id == connection_id)
-    {
+    if let Some(owner) = owner.as_ref() {
+        let has_notes = |credentials: &StoredCodexCredentials| {
+            credentials.password().is_some()
+                || credentials.totp_secret().is_some()
+                || credentials.phone().is_some()
+        };
         group.notes_account_id.get_or_insert_with(|| {
-            if owner.password().is_some()
-                || owner.totp_secret().is_some()
-                || owner.phone().is_some()
-            {
-                account_id.clone()
-            } else if next_credentials.password().is_some()
-                || next_credentials.totp_secret().is_some()
-                || next_credentials.phone().is_some()
-            {
-                connection_id.clone()
+            if !has_notes(owner) && has_notes(&next_credentials) {
+                connection_id.to_owned()
             } else {
-                account_id.clone()
+                account_id.to_owned()
             }
         });
     }
+    Ok(Some(PreparedAccountRoute {
+        expected_groups: old_gateway.account_routes,
+        group,
+        selected_kind,
+    }))
+}
+
+async fn select_account_route(
+    state: &DesktopState,
+    account_id: String,
+    connection_id: String,
+    attach: bool,
+    quota_only: bool,
+) -> std::result::Result<(), CommandError> {
+    if quota_only && (!attach || account_id == connection_id) {
+        return Err(conflict("Choose a separate connection for the quota").into());
+    }
+    let _setup = state.setup_guard().await;
+    if account_id == connection_id {
+        return Ok(());
+    }
+    let prepared = {
+        let (accounts, gateway) = {
+            let store = state.store()?;
+            (store.accounts().to_vec(), store.gateway().clone())
+        };
+        let credentials = CredentialStore::from_backend(NativeSecretBackend);
+        prepare_account_route(
+            &accounts,
+            gateway,
+            &account_id,
+            &connection_id,
+            attach,
+            quota_only,
+            |id| credentials.require(id).map_err(credential_local_error),
+        )?
+    };
+    let Some(PreparedAccountRoute {
+        expected_groups,
+        group,
+        selected_kind,
+    }) = prepared
+    else {
+        return Ok(());
+    };
+    let selected_id = group.selected_account_id.clone();
+    let ids = group.account_ids.clone();
     let runtime = state.gateway.runtime().await;
     let _fences = super::fence_runtime_candidates(runtime.as_deref(), &ids, &[]);
     if runtime.as_ref().is_some_and(|runtime| {
@@ -411,64 +472,68 @@ async fn select_account_route(
         )
         .into());
     }
-    let (previous_accounts, previous_groups, previous_policy, previous_tasks) = {
+    let (previous_accounts, previous_policy, previous_tasks) = {
         let mut store = state.store()?;
-        let previous = store.accounts().to_vec();
-        let previous_gateway = store.gateway().clone();
-        let mut current = previous.clone();
-        let mut current_gateway = previous_gateway.clone();
-        if current_gateway.account_routes != old_gateway.account_routes {
+        if store.gateway().account_routes != expected_groups {
             return Err(conflict("Account connections changed; refresh and try again").into());
         }
+        let previous = store.accounts();
+        let mut current = previous.to_vec();
+        let mut current_gateway = store.gateway().clone();
         select_group_records(
             &mut current,
             &mut current_gateway,
             &account_id,
-            next_credentials.oauth_client_kind(),
+            selected_kind,
             group,
         )?;
-        if let Some(group) = current_gateway
-            .account_routes
-            .iter_mut()
-            .find(|group| group.selected_account_id == connection_id)
-        {
-            group.notes_account_id = gateway
-                .account_route_group(&connection_id)
-                .and_then(|group| group.notes_account_id.clone());
-        }
         let mut automations = store.automations().clone();
-        let previous_tasks = automations.tasks.clone();
-        let destination = current
+        let previous_tasks = if quota_only {
+            let is_reader = |id: &str| id != selected_id && ids.iter().any(|member| member == id);
+            if previous
+                .iter()
+                .any(|record| record.account.in_pool && is_reader(&record.account.id))
+                || automations.tasks.iter().any(|task| {
+                    matches!(&task.account_selector, AccountSelector::AccountIds(targets)
+                        if targets.iter().any(|id| is_reader(id)))
+                })
+            {
+                return Err(conflict(
+                    "Remove the quota connection from the pool and automations before linking it",
+                )
+                .into());
+            }
+            None
+        } else {
+            let destination = current
+                .iter()
+                .find(|account| account.account.id == selected_id)
+                .ok_or_else(|| conflict("Account route was not found"))?;
+            let previous_tasks = automations.tasks.clone();
+            select_automation_route(&mut automations.tasks, &ids, destination, selected_kind)?;
+            Some(previous_tasks)
+        };
+        let previous_accounts = previous
             .iter()
-            .find(|account| account.account.id == connection_id)
-            .ok_or_else(|| conflict("Account route was not found"))?;
-        select_automation_route(
-            &mut automations.tasks,
-            &ids,
-            destination,
-            next_credentials.oauth_client_kind(),
-        )?;
+            .filter(|account| ids.contains(&account.account.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let previous_policy = store.gateway().pool_routing.clone();
         store.replace_account_routes(current, current_gateway, automations)?;
-        (
-            previous
-                .into_iter()
-                .filter(|account| ids.contains(&account.account.id))
-                .collect::<Vec<_>>(),
-            previous_gateway.account_routes,
-            previous_gateway.pool_routing,
-            previous_tasks,
-        )
+        (previous_accounts, previous_policy, previous_tasks)
     };
     super::restart_or_rollback(state, || {
         let mut store = state.store()?;
         let mut current = store.accounts().to_vec();
         restore_route_records(&mut current, &previous_accounts)?;
         let mut gateway = store.gateway().clone();
-        gateway.account_routes = previous_groups;
+        gateway.account_routes = expected_groups;
         gateway.pool_routing = previous_policy;
         let mut automations = store.automations().clone();
         // Roll back task targets, not newer wake history or consumed reset credits.
-        automations.tasks = previous_tasks;
+        if let Some(tasks) = previous_tasks {
+            automations.tasks = tasks;
+        }
         store.replace_account_routes(current, gateway, automations)
     })
     .await?;

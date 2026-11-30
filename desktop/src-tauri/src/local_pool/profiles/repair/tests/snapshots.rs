@@ -102,6 +102,53 @@ fn oversized_rollback_manifest_is_rejected_without_changing_destinations() {
 }
 
 #[test]
+fn rollback_validates_every_entry_before_replacing_any_file() {
+    let (root, state, backups, profile, rollout, database) = fixture("invalid-rollback-path");
+    let preview = preview(&state, &[profile], TargetProvider::ZenithRelayLocal, false).unwrap();
+    let applied = apply(&state, &backups, &preview.session_id).unwrap();
+    let repaired_rollout = fs::read(&rollout).unwrap();
+    let repaired_database = fs::read(&database).unwrap();
+    let manifest_path = backups.join(&applied.backup_id).join("manifest.json");
+    let mut manifest: RepairManifest =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest.entries[1].backup_path = "../outside.sqlite".to_string();
+    fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    assert_eq!(
+        rollback(&backups, &applied.backup_id).err().as_deref(),
+        Some("repair backup path is invalid")
+    );
+    assert_eq!(fs::read(rollout).unwrap(), repaired_rollout);
+    assert_eq!(fs::read(database).unwrap(), repaired_database);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn failed_sidecar_cleanup_restores_database_and_discards_staged_write() {
+    let (root, state, backups, profile, _, database) = fixture("blocked-rollback-sidecar");
+    let preview = preview(
+        &state,
+        std::slice::from_ref(&profile),
+        TargetProvider::ZenithRelayLocal,
+        false,
+    )
+    .unwrap();
+    let applied = apply(&state, &backups, &preview.session_id).unwrap();
+    let repaired_database = fs::read(&database).unwrap();
+    let sidecar = sibling_path(&database, "-wal");
+    fs::create_dir(&sidecar).unwrap();
+    let sentinel = sidecar.join("keep");
+    fs::write(&sentinel, b"unrelated").unwrap();
+    let entries_before = fs::read_dir(&profile).unwrap().count();
+
+    assert!(rollback(&backups, &applied.backup_id).is_err());
+    assert_eq!(fs::read(database).unwrap(), repaired_database);
+    assert_eq!(fs::read(sentinel).unwrap(), b"unrelated");
+    assert_eq!(fs::read_dir(&profile).unwrap().count(), entries_before);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn oversized_backup_manifest_is_not_published_and_preserves_existing_recovery() {
     let (root, state, backups, profile, rollout, database) = fixture("backup-manifest-size");
     let original_rollout = fs::read(&rollout).unwrap();

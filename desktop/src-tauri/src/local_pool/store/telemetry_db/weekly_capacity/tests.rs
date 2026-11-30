@@ -1,3 +1,4 @@
+pub(super) use super::super::record_test_weekly_send as usage;
 use super::*;
 use zenith_relay_core::{
     pricing::{PricingCatalog, PricingContext},
@@ -43,24 +44,12 @@ fn observe(database: &TelemetryDb, at: u64, remaining: u16, plan: &str, revision
                 window: &window(at, remaining),
                 pricing_revision: revision,
                 now_ms: at,
+                relay_only_since_ms: 0,
             },
             &catalog(),
             &PricingContext::default(),
         )
         .unwrap();
-}
-
-pub(super) fn usage(database: &TelemetryDb, id: &str, account: &str, at: u64, cached: Option<u64>) {
-    let mut event = super::super::tests::aggregate_test_event(id, 1, 100, 0, None, 20);
-    event.account_id = Some(account.into());
-    event.cached_input_tokens = cached;
-    event.applied_service_tier =
-        Some(serde_json::from_value(serde_json::json!("default")).unwrap());
-    database.record(&event).unwrap();
-    let connection = database.lock_connection().unwrap();
-    for table in ["request_logs", "request_attempts"] {
-        connection.execute(&format!("UPDATE {table} SET created_at = datetime(?1 / 1000, 'unixepoch') WHERE request_id = ?2"), params![sql_u64(at), id]).unwrap();
-    }
 }
 
 fn report(database: &TelemetryDb, now: u64) -> serde_json::Value {
@@ -76,7 +65,9 @@ fn report(database: &TelemetryDb, now: u64) -> serde_json::Value {
                     window: &window(now, 9_500),
                     pricing_revision: "v1",
                     now_ms: now,
+                    relay_only_since_ms: 0,
                 }],
+                &WeeklyCapacityCoverage::default(),
             )
             .unwrap(),
     )
@@ -128,6 +119,57 @@ fn weekly_capacity_does_not_treat_image_usage_as_text_quota_evidence() {
 }
 
 #[test]
+fn weekly_workload_uses_reported_input_cache_and_output_counts() {
+    let database = TelemetryDb::open(std::path::Path::new(":memory:")).unwrap();
+    usage(&database, "complete", "a", NOW + 10_000, Some(80));
+    usage(&database, "partial", "a", NOW + 20_000, Some(80));
+    let connection = database.lock_connection().unwrap();
+    let catalog = catalog();
+    let pricing = PricingContext::default();
+    let measure = || {
+        workload::measure(
+            &connection,
+            &["a".into()],
+            NOW,
+            NOW + 30_000,
+            &catalog,
+            &pricing,
+        )
+        .unwrap()
+    };
+
+    assert_eq!(measure().unwrap().cost, 560);
+    for (column, value) in [
+        ("input_tokens", 100),
+        ("cached_input_tokens", 80),
+        ("output_tokens", 20),
+    ] {
+        connection
+            .execute(
+                &format!(
+                    "UPDATE request_attempts SET {column} = NULL WHERE request_id = 'partial'"
+                ),
+                [],
+            )
+            .unwrap();
+        assert!(measure().is_none(), "{column}");
+        connection
+            .execute(
+                &format!("UPDATE request_attempts SET {column} = ?1 WHERE request_id = 'partial'"),
+                [value],
+            )
+            .unwrap();
+    }
+    connection
+        .execute(
+            "UPDATE request_attempts SET total_tokens = NULL WHERE request_id = 'partial'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(measure().unwrap().cost, 560);
+}
+
+#[test]
 fn weekly_projection_reads_committed_capacity_without_waiting_for_the_writer() {
     use std::{
         sync::{Arc, mpsc},
@@ -148,6 +190,7 @@ fn weekly_projection_reads_committed_capacity_without_waiting_for_the_writer() {
                 window: &window(NOW + 60_000, 9_500),
                 pricing_revision: "v1",
                 now_ms: NOW + 60_000,
+                relay_only_since_ms: 0,
             }])
             .map(|projection| (projection, report(database, NOW + 60_000)))
     };
@@ -200,6 +243,7 @@ fn weekly_capacity_persists_anchors_and_counts_linked_routes_as_one_ledger() {
                 window: &current,
                 pricing_revision: "v1",
                 now_ms: NOW + 60_000,
+                relay_only_since_ms: 0,
             }])
             .unwrap()
     };
@@ -225,7 +269,9 @@ fn weekly_capacity_persists_anchors_and_counts_linked_routes_as_one_ledger() {
                     window: &current,
                     pricing_revision: "v1",
                     now_ms: NOW + 60_000,
+                    relay_only_since_ms: 0,
                 }],
+                &WeeklyCapacityCoverage::default(),
             )
             .unwrap()
     };
@@ -285,6 +331,7 @@ fn cards_keep_eighty_percent_price_coverage_without_changing_overview_measuremen
                 window: &quota,
                 pricing_revision: "v1",
                 now_ms: NOW + 60_000,
+                relay_only_since_ms: 0,
             }])
             .unwrap();
         if known == 4 {
@@ -351,6 +398,7 @@ fn weekly_capacity_rejects_small_incomplete_expired_or_reversed_observations() {
                 window: &expired,
                 pricing_revision: "v1",
                 now_ms: NOW + 200_000,
+                relay_only_since_ms: 0,
             },
             &catalog(),
             &PricingContext::default(),

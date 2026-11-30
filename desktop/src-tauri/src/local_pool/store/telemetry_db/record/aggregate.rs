@@ -1,27 +1,87 @@
+use super::super::usage::RollupTokenSample;
 use super::*;
+use zenith_relay_core::usage::split_reported_cache_write_tokens;
 
-#[derive(Clone, Default, PartialEq, Eq)]
-pub(in crate::local_pool::store::telemetry_db) struct UsageAggregate {
-    candidate_kind: String,
-    candidate_id: String,
-    model: String,
-    price_class: String,
-    context_band: String,
-    input_tokens: i64,
-    input_samples: i64,
-    cached_input_tokens: i64,
-    cached_input_samples: i64,
-    cache_write_input_tokens: i64,
-    cache_write_input_samples: i64,
-    cache_write_5m_tokens: i64,
-    cache_write_1h_tokens: i64,
-    unknown_cache_write_tokens: i64,
-    output_tokens: i64,
-    output_samples: i64,
-    total_tokens: i64,
-    total_samples: i64,
-    image: Option<zenith_relay_core::usage::ImageUsage>,
+// Use one order for SQLite projections, conflict keys and bound delta values.
+macro_rules! define_candidate_rollup {
+    (
+        keys: $first_key:ident $(, $key:ident)*;
+        counters: $first_counter:ident $(, $counter:ident)* $(,)?;
+    ) => {
+        #[derive(Clone, Default, PartialEq, Eq)]
+        pub(in crate::local_pool::store::telemetry_db) struct UsageAggregate {
+            $first_key: String,
+            $($key: String,)*
+            $first_counter: i64,
+            $($counter: i64,)*
+            image: Option<zenith_relay_core::usage::ImageUsage>,
+        }
+
+        const ROLLUP_KEYS_SQL: &str = concat!(stringify!($first_key), $(", ", stringify!($key),)*);
+        pub(in crate::local_pool::store::telemetry_db) const CANDIDATE_ROLLUP_TOKEN_OFFSET: usize =
+            [stringify!($first_key), $(stringify!($key)),*].len();
+        const CANDIDATE_ROLLUP_COLUMNS_SQL: &str = concat!(
+            stringify!($first_key), $(", ", stringify!($key),)*
+            ", ", stringify!($first_counter), $(", ", stringify!($counter),)*
+        );
+        const ROLLUP_ADDITIONS_SQL: &str = concat!(
+            define_candidate_rollup!(@add $first_counter),
+            $(", ", define_candidate_rollup!(@add $counter),)*
+        );
+        const MATCH_PENDING_SQL: &str = concat!(
+            define_candidate_rollup!(@match_pending $first_key),
+            $(" AND ", define_candidate_rollup!(@match_pending $key),)*
+        );
+        const MERGE_PENDING_SQL: &str = concat!(
+            define_candidate_rollup!(@merge_pending $first_counter),
+            $(", ", define_candidate_rollup!(@merge_pending $counter),)*
+        );
+        const ROLLUP_VALUES_SQL: &str = concat!(
+            "VALUES (?", $(define_candidate_rollup!(@slot $key),)*
+            define_candidate_rollup!(@slot $first_counter),
+            $(define_candidate_rollup!(@slot $counter),)* ")",
+        );
+
+        impl UsageAggregate {
+            fn apply_scalar_delta(
+                &self,
+                transaction: &Transaction<'_>,
+                multiplier: i64,
+            ) -> rusqlite::Result<usize> {
+                static UPSERT: LazyLock<String> =
+                    LazyLock::new(|| candidate_rollup_upsert_sql(ROLLUP_VALUES_SQL));
+                transaction.prepare_cached(&UPSERT)?.execute(params![
+                    &self.$first_key,
+                    $(&self.$key,)*
+                    self.$first_counter * multiplier,
+                    $(self.$counter * multiplier,)*
+                ])
+            }
+        }
+    };
+    (@add $column:ident) => {
+        concat!(stringify!($column), " = ", stringify!($column), " + excluded.", stringify!($column))
+    };
+    (@match_pending $column:ident) => {
+        concat!("pending.", stringify!($column), " = stored.", stringify!($column))
+    };
+    (@merge_pending $column:ident) => {
+        concat!(
+            "pending.", stringify!($column), " + COALESCE(stored.", stringify!($column), ", 0)"
+        )
+    };
+    (@slot $column:ident) => {
+        ", ?"
+    };
 }
+
+define_candidate_rollup!(
+    keys: candidate_kind, candidate_id, model, price_class, context_band;
+    counters: input_tokens, cached_input_tokens, cache_write_input_tokens,
+        cache_write_5m_tokens, cache_write_1h_tokens, unknown_cache_write_tokens,
+        output_tokens, total_tokens, input_samples, cached_input_samples, cache_write_input_samples,
+        output_samples, total_samples;
+);
 
 impl UsageAggregate {
     pub(in crate::local_pool::store::telemetry_db) fn with_image(
@@ -74,11 +134,11 @@ impl UsageAggregate {
         self
     }
 
-    pub(super) fn from_event(event: &UsageEvent) -> Self {
-        let cache_write_ttl = event
-            .cache_write_ttl
-            .as_deref()
-            .and_then(zenith_relay_core::usage::normalize_reported_cache_ttls);
+    pub(super) fn from_event(
+        event: &UsageEvent,
+        tokens: RollupTokenSample,
+        cache_write_ttl: Option<&str>,
+    ) -> Self {
         Self::from_values(
             if event.account_id.is_some() {
                 "account"
@@ -94,12 +154,8 @@ impl UsageAggregate {
                 .as_deref()
                 .or(event.requested_model.as_deref())
                 .unwrap_or_default(),
-            event.input_tokens,
-            event.cached_input_tokens,
-            event.cache_write_input_tokens,
-            cache_write_ttl.as_deref(),
-            event.output_tokens,
-            event.total_tokens,
+            tokens,
+            cache_write_ttl,
             event.applied_service_tier.as_deref(),
         )
         .with_image(event.image_usage.clone())
@@ -125,46 +181,58 @@ impl UsageAggregate {
         row: &rusqlite::Row<'_>,
         offset: usize,
     ) -> rusqlite::Result<Self> {
+        Self::from_row_with_tokens(row, offset).map(|(aggregate, _)| aggregate)
+    }
+
+    pub(super) fn from_row_with_tokens(
+        row: &rusqlite::Row<'_>,
+        offset: usize,
+    ) -> rusqlite::Result<(Self, RollupTokenSample)> {
         let candidate_kind: String = row.get(offset)?;
         let candidate_id: String = row.get(offset + 1)?;
         let model_id: String = row.get(offset + 2)?;
-        let input_tokens: Option<i64> = row.get(offset + 3)?;
-        let cached_input_tokens: Option<i64> = row.get(offset + 4)?;
-        let cache_write_input_tokens: Option<i64> = row.get(offset + 5)?;
+        let count = |index: usize| {
+            row.get::<_, Option<i64>>(offset + index)
+                .map(|value| value.map(rust_u64))
+        };
+        let tokens = RollupTokenSample {
+            input: count(3)?,
+            cached_input: count(4)?,
+            cache_write_input: count(5)?,
+            output: count(7)?,
+            total: count(8)?,
+        };
         let cache_write_ttl: Option<String> = row.get(offset + 6)?;
-        let output_tokens: Option<i64> = row.get(offset + 7)?;
-        let total_tokens: Option<i64> = row.get(offset + 8)?;
         let applied_service_tier: Option<String> = row.get(offset + 9)?;
-        Ok(Self::from_values(
-            &candidate_kind,
-            &candidate_id,
-            &model_id,
-            input_tokens.map(|input_token_count| input_token_count.max(0) as u64),
-            cached_input_tokens
-                .map(|cached_input_token_count| cached_input_token_count.max(0) as u64),
-            cache_write_input_tokens
-                .map(|cache_write_input_token_count| cache_write_input_token_count.max(0) as u64),
-            cache_write_ttl.as_deref(),
-            output_tokens.map(|output_token_count| output_token_count.max(0) as u64),
-            total_tokens.map(|total_token_count| total_token_count.max(0) as u64),
-            applied_service_tier.as_deref(),
+        Ok((
+            Self::from_values(
+                &candidate_kind,
+                &candidate_id,
+                &model_id,
+                tokens,
+                cache_write_ttl.as_deref(),
+                applied_service_tier.as_deref(),
+            ),
+            tokens,
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn from_values(
         candidate_kind: &str,
         candidate_id: &str,
         model: &str,
-        input_tokens: Option<u64>,
-        cached_input_tokens: Option<u64>,
-        cache_write_input_tokens: Option<u64>,
+        tokens: RollupTokenSample,
         cache_write_ttl: Option<&str>,
-        output_tokens: Option<u64>,
-        total_tokens: Option<u64>,
         applied_service_tier: Option<&str>,
     ) -> Self {
-        let mut aggregate = Self {
+        let stored_tokens = |count: Option<u64>| count.map(sql_u64).unwrap_or_default();
+        let [
+            cache_write_5m_tokens,
+            cache_write_1h_tokens,
+            unknown_cache_write_tokens,
+        ] = split_reported_cache_write_tokens(cache_write_ttl, tokens.cache_write_input)
+            .map(stored_tokens);
+        Self {
             candidate_kind: candidate_kind.to_string(),
             candidate_id: candidate_id.to_string(),
             model: model.to_string(),
@@ -172,30 +240,53 @@ impl UsageAggregate {
                 applied_service_tier,
             ),
             context_band: zenith_relay_core::usage::UsageContextBand::from_input_tokens(
-                input_tokens,
+                tokens.input,
             )
             .as_label()
             .to_string(),
-            input_tokens: input_tokens.map(sql_u64).unwrap_or_default(),
-            input_samples: i64::from(input_tokens.is_some()),
-            cached_input_tokens: cached_input_tokens.map(sql_u64).unwrap_or_default(),
-            cached_input_samples: i64::from(cached_input_tokens.is_some()),
-            cache_write_input_tokens: cache_write_input_tokens.map(sql_u64).unwrap_or_default(),
-            cache_write_input_samples: i64::from(cache_write_input_tokens.is_some()),
-            output_tokens: output_tokens.map(sql_u64).unwrap_or_default(),
-            output_samples: i64::from(output_tokens.is_some()),
-            total_tokens: total_tokens.map(sql_u64).unwrap_or_default(),
-            total_samples: i64::from(total_tokens.is_some()),
+            input_tokens: stored_tokens(tokens.input),
+            input_samples: i64::from(tokens.input.is_some()),
+            cached_input_tokens: stored_tokens(tokens.cached_input),
+            cached_input_samples: i64::from(tokens.cached_input.is_some()),
+            cache_write_input_tokens: stored_tokens(tokens.cache_write_input),
+            cache_write_input_samples: i64::from(tokens.cache_write_input.is_some()),
+            cache_write_5m_tokens,
+            cache_write_1h_tokens,
+            unknown_cache_write_tokens,
+            output_tokens: stored_tokens(tokens.output),
+            output_samples: i64::from(tokens.output.is_some()),
+            total_tokens: stored_tokens(tokens.total),
+            total_samples: i64::from(tokens.total.is_some()),
             ..Self::default()
-        };
-        let cache_write_tokens = cache_write_input_tokens.map(sql_u64).unwrap_or_default();
-        match cache_write_ttl {
-            Some("5m") => aggregate.cache_write_5m_tokens = cache_write_tokens,
-            Some("1h") => aggregate.cache_write_1h_tokens = cache_write_tokens,
-            _ => aggregate.unknown_cache_write_tokens = cache_write_tokens,
         }
-        aggregate
     }
+}
+
+pub(in crate::local_pool::store::telemetry_db) fn candidate_rollup_upsert_sql(
+    rows: &str,
+) -> String {
+    format!(
+        "INSERT INTO usage_candidate_rollups({CANDIDATE_ROLLUP_COLUMNS_SQL}) {rows}
+         ON CONFLICT({ROLLUP_KEYS_SQL}) DO UPDATE SET {ROLLUP_ADDITIONS_SQL}"
+    )
+}
+
+pub(in crate::local_pool::store::telemetry_db) fn candidate_rollup_select_sql(
+    pending: Option<&str>,
+) -> String {
+    let stored =
+        format!("SELECT {CANDIDATE_ROLLUP_COLUMNS_SQL} FROM usage_candidate_rollups AS stored");
+    let Some(pending) = pending else {
+        return stored;
+    };
+    // Apply the same grouping as archival without regrouping unaffected rollups.
+    format!(
+        "WITH pending({CANDIDATE_ROLLUP_COLUMNS_SQL}) AS MATERIALIZED ({pending})
+         {stored} WHERE NOT EXISTS (SELECT 1 FROM pending WHERE {MATCH_PENDING_SQL})
+         UNION ALL
+         SELECT {ROLLUP_KEYS_SQL}, {MERGE_PENDING_SQL}
+         FROM pending LEFT JOIN usage_candidate_rollups AS stored USING ({ROLLUP_KEYS_SQL})"
+    )
 }
 
 pub(in crate::local_pool::store::telemetry_db) fn apply_aggregate_delta(
@@ -204,54 +295,8 @@ pub(in crate::local_pool::store::telemetry_db) fn apply_aggregate_delta(
     multiplier: i64,
 ) -> Result<()> {
     aggregate.apply_image_delta(transaction, multiplier)?;
-    transaction
-        .prepare_cached(
-            "INSERT INTO usage_candidate_rollups(
-                candidate_kind, candidate_id, model,
-                price_class, context_band,
-                input_tokens, input_samples, cached_input_tokens, cached_input_samples,
-                cache_write_input_tokens, cache_write_input_samples,
-                cache_write_5m_tokens, cache_write_1h_tokens, unknown_cache_write_tokens,
-                output_tokens, output_samples, total_tokens, total_samples
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
-             ON CONFLICT(candidate_kind, candidate_id, model, price_class, context_band) DO UPDATE SET
-                input_tokens = input_tokens + excluded.input_tokens,
-                input_samples = input_samples + excluded.input_samples,
-                cached_input_tokens = cached_input_tokens + excluded.cached_input_tokens,
-                cached_input_samples = cached_input_samples + excluded.cached_input_samples,
-                cache_write_input_tokens = cache_write_input_tokens + excluded.cache_write_input_tokens,
-                cache_write_input_samples = cache_write_input_samples + excluded.cache_write_input_samples,
-                cache_write_5m_tokens = cache_write_5m_tokens + excluded.cache_write_5m_tokens,
-                cache_write_1h_tokens = cache_write_1h_tokens + excluded.cache_write_1h_tokens,
-                unknown_cache_write_tokens = unknown_cache_write_tokens + excluded.unknown_cache_write_tokens,
-                output_tokens = output_tokens + excluded.output_tokens,
-                output_samples = output_samples + excluded.output_samples,
-                total_tokens = total_tokens + excluded.total_tokens,
-                total_samples = total_samples + excluded.total_samples",
-        )
-        .map_err(db_error)?
-        .execute(
-            params![
-                &aggregate.candidate_kind,
-                &aggregate.candidate_id,
-                &aggregate.model,
-                &aggregate.price_class,
-                &aggregate.context_band,
-                aggregate.input_tokens * multiplier,
-                aggregate.input_samples * multiplier,
-                aggregate.cached_input_tokens * multiplier,
-                aggregate.cached_input_samples * multiplier,
-                aggregate.cache_write_input_tokens * multiplier,
-                aggregate.cache_write_input_samples * multiplier,
-                aggregate.cache_write_5m_tokens * multiplier,
-                aggregate.cache_write_1h_tokens * multiplier,
-                aggregate.unknown_cache_write_tokens * multiplier,
-                aggregate.output_tokens * multiplier,
-                aggregate.output_samples * multiplier,
-                aggregate.total_tokens * multiplier,
-                aggregate.total_samples * multiplier,
-            ],
-        )
+    aggregate
+        .apply_scalar_delta(transaction, multiplier)
         .map_err(db_error)?;
     Ok(())
 }

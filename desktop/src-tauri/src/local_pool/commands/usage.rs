@@ -1,15 +1,17 @@
-use super::pricing_context;
+use super::{account_pricing_families, pricing_context};
 use crate::local_pool::{
-    background::weekly_capacity::subscription_ledgers,
     error::{CommandError, ErrorCode, LocalPoolError},
     state::DesktopState,
     store::telemetry_db::{
         CacheSession, CacheSessionScope, LocalUsagePage, WeeklyCapacityQuery, WeeklyCapacityReport,
     },
+    weekly_capacity::WeeklyCapacityInputs,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::State;
 use zenith_relay_core::protocol::UsageQuery;
+
+pub(crate) mod coverage;
 
 #[tauri::command]
 pub async fn get_local_weekly_capacity(
@@ -20,28 +22,40 @@ pub async fn get_local_weekly_capacity(
     super::run_blocking(move || {
         let now = zenith_relay_core::unix_time_ms();
         let query = input.unwrap_or_default();
-        if query.to_ms.is_some_and(|to| to < now) {
-            return state.telemetry.weekly_capacity_report(query, now, &[]);
-        }
-        let accounts = state.store()?.accounts().to_vec();
+        let (coverage, inventory) = {
+            let store = state.store()?;
+            (
+                store.gateway().weekly_capacity_coverage.clone(),
+                query.to_ms.is_none_or(|to| to >= now).then(|| {
+                    (
+                        store.accounts().to_vec(),
+                        store.gateway().account_routes.clone(),
+                    )
+                }),
+            )
+        };
+        let Some((accounts, routes)) = inventory else {
+            return state
+                .telemetry
+                .weekly_capacity_report(query, now, &[], &coverage);
+        };
         let facts = match state.cached_account_credential_facts(&accounts) {
             Ok(facts) => facts,
             // A locked credential store prevents current attribution, not a history read.
             Err(error) if error.code == ErrorCode::SecretStoreUnavailable => {
-                return state.telemetry.weekly_capacity_report(query, now, &[]);
+                return state
+                    .telemetry
+                    .weekly_capacity_report(query, now, &[], &coverage);
             }
             Err(error) => return Err(error),
         };
-        let revision = zenith_relay_core::pricing::PricingContext::default()
-            .revision_key(&state.pricing_catalog());
-        let ledgers = subscription_ledgers(&accounts, &facts, now);
-        let observations = ledgers
-            .iter()
-            .map(|ledger| ledger.observation(&revision, now))
-            .collect::<Vec<_>>();
+        let catalog = state.pricing_catalog();
+        let capacity =
+            WeeklyCapacityInputs::new(&accounts, &routes, &facts, &coverage, &catalog, now);
+        let observations = capacity.observations().collect::<Vec<_>>();
         state
             .telemetry
-            .weekly_capacity_report(query, now, &observations)
+            .weekly_capacity_report(query, now, &observations, &coverage)
     })
     .await
     .map_err(Into::into)
@@ -67,17 +81,22 @@ fn load_local_usage_page(
     include_report: bool,
     state: &DesktopState,
 ) -> Result<LocalUsagePage, CommandError> {
-    let (gateway, sources, accounts) = {
+    let (model_price_overrides, sources, account_families) = {
         let store = state.store()?;
         (
-            store.gateway().clone(),
+            store.gateway().model_price_overrides.clone(),
             store.sources().to_vec(),
-            store.accounts().to_vec(),
+            account_pricing_families(store.accounts()).collect::<Vec<_>>(),
         )
     };
     let catalog = state.pricing_catalog();
     let reference_catalog = state.model_metadata_catalog();
-    let context = pricing_context(&gateway, &sources, &accounts, &reference_catalog);
+    let context = pricing_context(
+        &model_price_overrides,
+        &sources,
+        account_families,
+        &reference_catalog,
+    );
     let query = normalize_usage_query(usage_query.unwrap_or_default());
     let mut page = if include_report {
         state

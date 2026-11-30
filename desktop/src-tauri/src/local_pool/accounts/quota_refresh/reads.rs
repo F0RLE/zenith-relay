@@ -131,7 +131,6 @@ impl QuotaMonitorHost for DesktopMonitor<'_> {
         AccountQuotaRefreshResponse {
             account: self.scope.initial_account.clone(),
             quota: AccountQuotaOutcome::Skipped,
-            exhaustion_transitions: Vec::new(),
         }
     }
 
@@ -219,7 +218,7 @@ impl QuotaMonitorHost for DesktopMonitor<'_> {
         let _mutation = self.state.setup_guard().await;
         let applied = {
             let mut store = self.state.store()?;
-            apply_quota_read(&mut store, self.scope, quota, subscription, None)?
+            apply_quota_read(&mut store, self.scope, quota, subscription)?
         };
         if zenith_relay_core::quota::subscription_plan_changed(
             applied
@@ -238,13 +237,12 @@ impl QuotaMonitorHost for DesktopMonitor<'_> {
             self.state,
             applied.previous_account,
             applied.account.clone(),
-            applied.refresh_result.models_changed,
+            false,
         )
         .await?;
         Ok(AccountQuotaRefreshResponse {
             account: applied.account,
-            quota: applied.refresh_result.outcome,
-            exhaustion_transitions: applied.refresh_result.exhaustion_transitions,
+            quota: applied.refresh_result,
         })
     }
 }

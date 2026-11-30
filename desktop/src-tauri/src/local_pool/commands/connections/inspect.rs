@@ -12,19 +12,7 @@ pub async fn check_local_source_connection(
             .source(source_id.trim())
             .cloned()
             .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "source not found"))?;
-        ensure_not_gateway_self_source(&state, &record.base_url)?;
-        let api_key = secret_store::load(&record.secret_ref)?
-            .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "source secret is missing"))?;
-        let proxy_url = source_proxy_url(&record)?;
-        let source = ProviderSource {
-            id: record.id,
-            name: record.name,
-            base_url: record.base_url,
-            api_key,
-            wire_api: record.wire_api,
-            models: record.models,
-            proxy_url,
-        };
+        let source = source_connection::load_for_probe(&state, &record)?;
         (source, record.protocol_bindings)
     };
     Ok(

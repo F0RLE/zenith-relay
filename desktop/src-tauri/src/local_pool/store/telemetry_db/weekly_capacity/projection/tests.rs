@@ -23,6 +23,7 @@ fn observation<'a>(
         window,
         pricing_revision: "v1",
         now_ms: NOW,
+        relay_only_since_ms: 0,
     }
 }
 

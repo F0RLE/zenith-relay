@@ -1,9 +1,14 @@
 use super::check::ProxyCheckResult;
-use super::{PROXY_POOL_SECRET_REF, PROXY_POOL_VERSION};
+use super::{MAX_PROXY_POOL_ENTRIES, PROXY_POOL_SECRET_REF, PROXY_POOL_VERSION};
 use crate::local_pool::error::{ErrorCode, LocalPoolError, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use url::Url;
-use zenith_relay_core::ProxyConfig;
+use zenith_relay_core::{
+    ProxyConfig,
+    accounts::normalize_country_code,
+    request_timezone::{ProxyTimezone, proxy_timezone_is_current},
+};
 
 mod assign;
 mod persist;
@@ -44,6 +49,17 @@ struct StoredProxy {
     timezone_observed_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_check: Option<ProxyCheckResult>,
+}
+
+impl StoredProxy {
+    fn timezone_observation(&self) -> Option<ProxyTimezone> {
+        let (timezone, observed_at_ms) =
+            self.timezone.as_ref().zip(self.timezone_observed_at_ms)?;
+        Some(ProxyTimezone {
+            timezone: timezone.clone(),
+            observed_at_ms,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -147,28 +163,23 @@ impl ProxyPool {
             return false;
         }
         let mut result = result;
-        result.timezone = result.timezone.take().and_then(|timezone| {
-            zenith_relay_core::normalize_timezone(Some(timezone))
+        if result.has_exit_observation() {
+            result.timezone = zenith_relay_core::normalize_timezone(result.timezone.take())
                 .ok()
-                .flatten()
-        });
-        if result.error_code.is_some() || result.ip.is_none() {
-            result.timezone = None;
-        }
-        if result.error_code.is_none() && result.ip.is_some() {
+                .flatten();
             if let Some(timezone) = &result.timezone {
                 stored_proxy.timezone = Some(timezone.clone());
                 stored_proxy.timezone_observed_at_ms = Some(result.checked_at_ms);
-            } else if matches!(
-                result.location_error_code.as_deref(),
-                Some("proxy_location_conflict" | "proxy_location_mismatch")
-            ) || stored_proxy.last_check.as_ref().and_then(|check| check.ip) != result.ip
+            } else if result.has_location_conflict()
+                || stored_proxy.last_check.as_ref().and_then(|check| check.ip) != result.ip
             {
                 // An observed exit change invalidates its old zone. A failed
                 // geolocation must not assign a guessed or stale timezone.
                 stored_proxy.timezone = None;
                 stored_proxy.timezone_observed_at_ms = None;
             }
+        } else {
+            result.timezone = None;
         }
         stored_proxy.last_check = Some(result);
         true
@@ -195,16 +206,47 @@ impl ProxyPool {
     }
 
     pub(crate) fn id_for_url(&self, proxy_url: &str) -> Option<String> {
+        self.entry_for_url(proxy_url)
+            .map(|stored| stored.id.clone())
+    }
+
+    pub(super) fn id_for_canonical_url(&self, url: &str) -> Option<String> {
+        self.entry_for_canonical_url(url)
+            .map(|stored| stored.id.clone())
+    }
+
+    pub(super) fn timezone_for_canonical_url(&self, url: &str) -> Option<ProxyTimezone> {
+        self.entry_for_canonical_url(url)?.timezone_observation()
+    }
+
+    pub(crate) fn checked_country_for_url(&self, proxy_url: &str) -> Option<String> {
+        let check = self.entry_for_url(proxy_url)?.last_check.as_ref()?;
+        if !check.has_exit_observation()
+            || check.location_source.is_none()
+            || check.has_location_conflict()
+        {
+            return None;
+        }
+        check
+            .country_code
+            .as_deref()
+            .and_then(normalize_country_code)
+    }
+
+    fn entry_for_url(&self, proxy_url: &str) -> Option<&StoredProxy> {
         let normalized_url = zenith_relay_core::normalize_proxy_url(proxy_url).ok()?;
+        self.entry_for_canonical_url(&normalized_url)
+    }
+
+    fn entry_for_canonical_url(&self, url: &str) -> Option<&StoredProxy> {
+        self.index_for_canonical_url(url)
+            .map(|index| &self.entries[index])
+    }
+
+    fn index_for_canonical_url(&self, url: &str) -> Option<usize> {
         self.entries
             .iter()
-            .find(|stored_proxy| {
-                zenith_relay_core::normalize_proxy_url(&stored_proxy.url)
-                    .ok()
-                    .as_deref()
-                    == Some(normalized_url.as_str())
-            })
-            .map(|stored_proxy| stored_proxy.id.clone())
+            .position(|stored_proxy| stored_proxy.url == url)
     }
 
     pub(crate) fn config(&self, proxy_id: &str) -> Result<ProxyConfig> {
@@ -225,6 +267,34 @@ impl ProxyPool {
             .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "stored proxy not found"))
     }
 
+    pub(crate) fn export_text(&self, proxy_ids: &[String]) -> Result<String> {
+        if proxy_ids.is_empty() || proxy_ids.len() > MAX_PROXY_POOL_ENTRIES {
+            return Err(LocalPoolError::invalid_state(
+                "proxy export selection is invalid",
+            ));
+        }
+        let mut remaining = proxy_ids.iter().map(String::as_str).collect::<HashSet<_>>();
+        if remaining.len() != proxy_ids.len() {
+            return Err(LocalPoolError::invalid_state(
+                "proxy export selection is invalid",
+            ));
+        }
+        let mut content = String::new();
+        for proxy in &self.entries {
+            if remaining.remove(proxy.id.as_str()) {
+                content.push_str(&proxy.url);
+                content.push('\n');
+            }
+        }
+        if !remaining.is_empty() {
+            return Err(LocalPoolError::new(
+                ErrorCode::NotFound,
+                "selected proxy not found",
+            ));
+        }
+        Ok(content)
+    }
+
     /// Resolves the proxy URL of an API source. A source without a proxy uses
     /// no proxy; a source whose proxy is missing or invalid is an error and
     /// must never fall back to a direct connection.
@@ -240,39 +310,32 @@ impl ProxyPool {
             .map_err(|_| LocalPoolError::new(ErrorCode::InvalidState, "source proxy is invalid"))
     }
 
-    pub(crate) fn timezone_observation(
-        &self,
-        proxy_id: &str,
-    ) -> Result<Option<zenith_relay_core::request_timezone::ProxyTimezone>> {
+    pub(crate) fn timezone_observation(&self, proxy_id: &str) -> Result<Option<ProxyTimezone>> {
         self.entries
             .iter()
             .find(|stored_proxy| stored_proxy.id == proxy_id)
-            .map(|stored_proxy| {
-                stored_proxy
-                    .timezone
-                    .clone()
-                    .zip(stored_proxy.timezone_observed_at_ms)
-                    .map(|(timezone, observed_at_ms)| {
-                        zenith_relay_core::request_timezone::ProxyTimezone {
-                            timezone,
-                            observed_at_ms,
-                        }
-                    })
-            })
+            .map(StoredProxy::timezone_observation)
             .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "stored proxy not found"))
     }
 
     pub(crate) fn summary(&self) -> ProxyPoolSummary {
-        let now_ms = zenith_relay_core::unix_time_ms();
+        self.summary_at(zenith_relay_core::unix_time_ms())
+    }
+
+    fn summary_at(&self, now_ms: u64) -> ProxyPoolSummary {
         let proxy_summaries = self
             .entries
             .iter()
             .map(|stored_proxy| {
-                let (country_code, region) = declared_proxy_location(&stored_proxy.url);
+                let url = Url::parse(&stored_proxy.url).ok();
+                let (country_code, region) =
+                    url.as_ref().map_or((None, None), declared_proxy_location);
                 ProxyPoolEntrySummary {
                     id: stored_proxy.id.clone(),
                     label: stored_proxy.label.clone(),
-                    endpoint: proxy_endpoint(&stored_proxy.url),
+                    endpoint: url
+                        .as_ref()
+                        .map_or_else(|| "invalid".to_owned(), proxy_endpoint),
                     assigned_account_ids: stored_proxy.assigned_account_ids.clone(),
                     country_code,
                     region,
@@ -281,11 +344,7 @@ impl ProxyPool {
                         .timezone
                         .as_ref()
                         .zip(stored_proxy.timezone_observed_at_ms)
-                        .filter(|(_, at)| {
-                            now_ms.checked_sub(*at).is_some_and(|age| {
-                                age < zenith_relay_core::request_timezone::PROXY_TIMEZONE_MAX_AGE_MS
-                            })
-                        })
+                        .filter(|(_, at)| proxy_timezone_is_current(*at, now_ms))
                         .map(|(timezone, _)| timezone.clone()),
                     last_check: stored_proxy.last_check.clone(),
                 }
@@ -307,10 +366,7 @@ impl ProxyPool {
 #[cfg(test)]
 mod checks;
 
-fn proxy_endpoint(proxy_url: &str) -> String {
-    let Ok(url) = Url::parse(proxy_url) else {
-        return "invalid".to_string();
-    };
+fn proxy_endpoint(url: &Url) -> String {
     let host = url.host_str().unwrap_or("invalid");
     let host = if host.contains(':') {
         format!("[{host}]")
@@ -325,10 +381,7 @@ fn proxy_endpoint(proxy_url: &str) -> String {
     )
 }
 
-fn declared_proxy_location(proxy_url: &str) -> (Option<String>, Option<String>) {
-    let Ok(url) = Url::parse(proxy_url) else {
-        return (None, None);
-    };
+fn declared_proxy_location(url: &Url) -> (Option<String>, Option<String>) {
     let username = url::form_urlencoded::parse(url.username().as_bytes())
         .next()
         .map(|(username, _)| username.into_owned())

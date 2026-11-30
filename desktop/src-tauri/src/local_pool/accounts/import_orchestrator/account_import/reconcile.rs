@@ -22,6 +22,7 @@ pub(super) fn reconcile_imported_credentials(
     issued_at_ms: u64,
     mut material: ImportedCredentialMaterial,
     bundle_proxy_url: Option<String>,
+    zenith_account: bool,
 ) -> ItemResult<ReconciledImportCredentials> {
     let provider_account_id = material.provider_account_id.as_deref().ok_or_else(|| {
         ImportItemError::new(
@@ -41,10 +42,10 @@ pub(super) fn reconcile_imported_credentials(
         .as_ref()
         .map(|account| account.account.id.clone())
         .unwrap_or_else(|| format!("account_{}", Uuid::new_v4().simple()));
-    if existing_account.is_some() && material.siwc_registration.is_some() {
+    if existing_account.is_some() && (zenith_account || material.siwc_registration.is_some()) {
         return Err(ImportItemError::new(
             error_codes::DUPLICATE_ITEM,
-            "SIWC registration already exists; sign in again on the existing connection instead of replacing its tokens",
+            "connection already exists; use its account card to sign in again",
         ));
     }
     let old_credential = credential_store

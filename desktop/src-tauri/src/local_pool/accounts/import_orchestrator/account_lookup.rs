@@ -7,20 +7,19 @@ use crate::local_pool::accounts::{NativeSecretBackend, records};
 use crate::local_pool::error::Result as LocalResult;
 use crate::local_pool::models::LocalAccountRecord;
 use crate::local_pool::state::DesktopState;
-use std::collections::HashMap;
 use zenith_relay_core::error_codes;
 
-pub(in crate::local_pool::accounts) fn existing_identity_index(
+pub(super) fn existing_identity_keys(
     state: &DesktopState,
     credential_store: &CredentialStore<NativeSecretBackend>,
-) -> LocalResult<HashMap<String, String>> {
+) -> LocalResult<Vec<String>> {
     let account_ids = state
         .store()?
         .accounts()
         .iter()
         .map(|account| account.account.id.clone())
         .collect::<Vec<_>>();
-    let mut existing = HashMap::new();
+    let mut existing = Vec::with_capacity(account_ids.len());
     for account_id in account_ids {
         let Some(credentials) = credential_store
             .load(&account_id)
@@ -31,14 +30,12 @@ pub(in crate::local_pool::accounts) fn existing_identity_index(
         let Some(provider_account_id) = credentials.provider_account_id() else {
             continue;
         };
-        existing
-            .entry(provider_identity_key(
-                provider_account_id,
-                credentials.provider_user_id(),
-                credentials.email(),
-                credentials.oauth_client_kind(),
-            ))
-            .or_insert(account_id);
+        existing.push(provider_identity_key(
+            provider_account_id,
+            credentials.provider_user_id(),
+            credentials.email(),
+            credentials.oauth_client_kind(),
+        ));
     }
     Ok(existing)
 }

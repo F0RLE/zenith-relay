@@ -1,7 +1,6 @@
 use super::{
-    PROVIDER_ID, PROVIDER_NPM, ProviderSourceRecord, SourceAdapter, apply_managed_provider,
-    managed_provider, model_ids, normalize_snapshot_name, parse_jsonc,
-    remove_managed_configuration, serialize_config, source_opencode_models,
+    PROVIDER_ID, ProviderSourceRecord, SourceAdapter, parse_jsonc, protocols,
+    remove_managed_configuration, serialize_config, serialize_config_with_model_order,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -142,13 +141,14 @@ fn keeps_prepared_catalog_order_and_excludes_disabled_models() {
         model("gpt-5.4", false),
         model("gemini-2.5-pro", true),
     ];
-    assert_eq!(
-        model_ids(&models)
-            .iter()
-            .map(|model| model.id.as_str())
-            .collect::<Vec<_>>(),
-        ["claude-opus-4-8", "gemini-2.5-pro"]
-    );
+    let order = protocols::apply(
+        &mut Map::new(),
+        "http://127.0.0.1:14998/v1",
+        "synthetic",
+        &models,
+    )
+    .unwrap();
+    assert_eq!(order, ["claude-opus-4-8", "gemini-2.5-pro"]);
 }
 
 #[test]
@@ -160,16 +160,31 @@ fn configures_opencode_for_responses_tool_calls() {
     .unwrap();
     let mut models = vec![model("tool-model", true)];
     zenith_relay_core::protocol::apply_model_metadata(&mut models, &metadata);
-    let provider = managed_provider("http://127.0.0.1:14998/v1", "test-secret", &models);
-
-    assert_eq!(provider["npm"], PROVIDER_NPM);
-    assert_eq!(provider["options"]["baseURL"], "http://127.0.0.1:14998/v1");
-    assert_eq!(provider["models"]["tool-model"]["attachment"], true);
-    assert_eq!(provider["models"]["tool-model"]["tool_call"], true);
+    let mut config = Map::new();
+    protocols::apply(
+        &mut config,
+        "http://127.0.0.1:14998/v1",
+        "synthetic",
+        &models,
+    )
+    .unwrap();
+    let provider = &config["providers"][PROVIDER_ID];
+    assert!(config.get("provider").is_none());
     assert_eq!(
-        provider["models"]["tool-model"]["modalities"]["input"],
-        json!(["text", "image"])
+        provider["package"],
+        "@opencode/ai/providers/openai-compatible/responses"
     );
+    assert_eq!(provider["settings"]["baseURL"], "http://127.0.0.1:14998/v1");
+    assert_eq!(provider["settings"]["apiKey"], "synthetic");
+    assert_eq!(
+        provider["models"]["tool-model"]["capabilities"],
+        json!({"tools":true, "input":["text","image"], "output":["text"], "reasoning":{"supported":false}})
+    );
+    assert!(provider["models"]["tool-model"].get("variants").is_none());
+}
+
+fn responses_models(models: &[ModelSummary]) -> Map<String, Value> {
+    super::model_config_for_protocol(models, WireApi::Responses)
 }
 
 #[test]
@@ -183,7 +198,7 @@ fn configured_context_windows_bound_both_input_and_output() {
     });
     model.context_configurable = true;
     model.context_policy = zenith_relay_core::ModelContextPolicy::Custom { tokens: 1024 };
-    let configured = super::model_config(&[model]);
+    let configured = responses_models(&[model]);
     assert_eq!(
         configured["bounded-model"]["limit"],
         json!({"context":1024,"input":1024,"output":1024})
@@ -203,7 +218,8 @@ fn model_capabilities_are_shared_by_pool_and_direct_source_configs() {
     .unwrap();
     let mut models = vec![model("text-only", true), model("unknown", true)];
     zenith_relay_core::protocol::apply_model_metadata(&mut models, &metadata);
-    let pooled = super::model_config(&models);
+    models[0].protocol_routes[0].reasoning_efforts = vec!["low".into(), "high".into()];
+    let pooled = responses_models(&models);
     let direct = super::model_config_ids(
         &["text-only".into(), "unknown".into()],
         &metadata,
@@ -211,36 +227,38 @@ fn model_capabilities_are_shared_by_pool_and_direct_source_configs() {
         &[],
     );
     assert_eq!(pooled, direct);
-    assert_eq!(pooled["text-only"]["attachment"], false);
-    assert_eq!(pooled["text-only"]["modalities"]["input"], json!(["text"]));
-    assert_eq!(pooled["text-only"]["tool_call"], true);
+    assert_eq!(
+        pooled["text-only"]["capabilities"]["input"],
+        json!(["text"])
+    );
+    assert_eq!(pooled["text-only"]["capabilities"]["tools"], true);
     assert_eq!(pooled["text-only"]["limit"]["context"], 32000);
     models[0].context_configurable = true;
     models[0].context_policy = zenith_relay_core::ModelContextPolicy::Custom { tokens: 16000 };
     assert_eq!(
-        super::model_config(&models)["text-only"]["limit"]["context"],
+        responses_models(&models)["text-only"]["limit"]["context"],
         16000
     );
     assert_eq!(
-        super::model_config(&models)["text-only"]["limit"]["input"],
+        responses_models(&models)["text-only"]["limit"]["input"],
         16000
     );
     models[0].context_policy = zenith_relay_core::ModelContextPolicy::Short;
     assert_eq!(
-        super::model_config(&models)["text-only"]["limit"]["context"],
+        responses_models(&models)["text-only"]["limit"]["context"],
         8000
     );
     assert_eq!(
-        super::model_config(&models)["text-only"]["limit"]["input"],
+        responses_models(&models)["text-only"]["limit"]["input"],
         8000
     );
     models[0].context_policy = zenith_relay_core::ModelContextPolicy::Extended;
     assert_eq!(
-        super::model_config(&models)["text-only"]["limit"]["context"],
+        responses_models(&models)["text-only"]["limit"]["context"],
         32000
     );
     assert_eq!(
-        super::model_config(&models)["text-only"]["limit"]["input"],
+        responses_models(&models)["text-only"]["limit"]["input"],
         24000
     );
     models[0].context_windows = Some(
@@ -251,46 +269,41 @@ fn model_capabilities_are_shared_by_pool_and_direct_source_configs() {
     );
     models[0].context_policy = zenith_relay_core::ModelContextPolicy::Short;
     assert_eq!(
-        super::model_config(&models)["text-only"]["limit"]["context"],
+        responses_models(&models)["text-only"]["limit"]["context"],
         12000
     );
     assert_eq!(
-        super::model_config(&models)["text-only"]["limit"]["input"],
+        responses_models(&models)["text-only"]["limit"]["input"],
         12000
     );
     models[0].context_policy = zenith_relay_core::ModelContextPolicy::Extended;
     assert_eq!(
-        super::model_config(&models)["text-only"]["limit"]["context"],
+        responses_models(&models)["text-only"]["limit"]["context"],
         32000
     );
     models[0].context_windows = Some(Default::default());
     assert!(
-        super::model_config(&models)["text-only"]["limit"]
+        responses_models(&models)["text-only"]["limit"]
             .get("context")
             .is_none()
     );
-    assert_eq!(pooled["unknown"]["modalities"]["input"], json!(["text"]));
-    assert_eq!(pooled["unknown"]["attachment"], false);
-    assert_eq!(pooled["unknown"]["reasoning"], false);
-    assert_eq!(pooled["unknown"]["tool_call"], false);
+    assert_eq!(
+        pooled["unknown"]["capabilities"],
+        json!({"tools":false, "input":["text"], "output":["text"], "reasoning":{"supported":false}})
+    );
     assert!(pooled["unknown"].get("limit").is_none());
     models[0].reasoning_configurable = true;
     models[0].reasoning_allowed_levels = vec!["high".into(), "max".into()];
-    let filtered = super::model_config(&models);
+    let filtered = responses_models(&models);
     assert_eq!(
-        filtered["text-only"]["variants"],
-        json!({"high": {"reasoningEffort": "high"}})
+        filtered["text-only"]["capabilities"]["reasoning"],
+        json!({"supported":true,"effort":["high"]})
     );
-
-    models[0].reasoning_supported_levels = vec!["low".into(), "high".into(), "ultra".into()];
-    models[0].reasoning_allowed_levels = vec!["high".into(), "ultra".into()];
-    let native = super::model_config(&models);
+    // A pool preference cannot reintroduce an effort absent from this route.
+    models[0].protocol_routes[0].reasoning_efforts = vec!["low".into()];
     assert_eq!(
-        native["text-only"]["variants"],
-        json!({
-            "high": {"reasoningEffort": "high"},
-            "ultra": {"reasoningEffort": "ultra"}
-        })
+        responses_models(&models)["text-only"]["capabilities"]["reasoning"],
+        json!({"supported":true})
     );
 }
 
@@ -304,9 +317,18 @@ fn direct_source_models_include_all_native_protocols() {
         SourceProtocolBinding::legacy(WireApi::ChatCompletions, &["chat-only".into()]),
     ]);
 
+    let mut config = Map::new();
+    let metadata = super::ModelMetadataCatalog::empty();
+    let models =
+        protocols::apply_source(&mut config, &source, "synthetic", &metadata, true).unwrap();
     assert_eq!(
-        source_opencode_models(&source).unwrap(),
-        ["gpt-test", "gpt-other", "chat-only", "claude"]
+        models,
+        metadata.order_model_ids(["gpt-test", "gpt-other", "chat-only", "claude"])
+    );
+    assert!(
+        config["providers"]["zenith-relay-chat"]["models"]
+            .get("chat-only")
+            .is_some()
     );
 }
 
@@ -315,18 +337,18 @@ fn direct_source_models_use_the_native_upstream_of_legacy_bridges() {
     let mut binding = SourceProtocolBinding::legacy(WireApi::Responses, &["claude".into()]);
     binding.adapter = SourceAdapter::ResponsesToMessages;
     let source = source(vec![binding]);
-    assert_eq!(
-        source_opencode_models(&source).unwrap(),
-        ["gpt-test", "gpt-other", "chat-only", "claude"]
+    let mut config = Map::new();
+    let metadata = super::ModelMetadataCatalog::empty();
+    protocols::apply_source(&mut config, &source, "synthetic", &metadata, true).unwrap();
+    assert!(
+        config["providers"]["zenith-relay-messages"]["models"]
+            .get("claude")
+            .is_some()
     );
     assert!(
-        source
-            .effective_protocol_bindings()
-            .unwrap()
-            .iter()
-            .any(|route| {
-                route.wire_api == WireApi::Messages && route.adapter == SourceAdapter::Native
-            })
+        config["providers"]["zenith-relay"]["models"]
+            .get("claude")
+            .is_none()
     );
 }
 
@@ -334,40 +356,71 @@ fn direct_source_models_use_the_native_upstream_of_legacy_bridges() {
 fn empty_catalog_replaces_stale_models_without_touching_other_providers() {
     let mut config = serde_json::from_value(json!({
         "model": format!("{PROVIDER_ID}/stale-model"),
-        "provider": {
+        "providers": {
             PROVIDER_ID: { "models": { "stale-model": {} } },
             "anthropic": { "name": "Claude" }
         }
     }))
     .unwrap();
 
-    apply_managed_provider(&mut config, "http://127.0.0.1:14998/v1", "test-secret", &[]).unwrap();
+    protocols::apply(&mut config, "http://127.0.0.1:14998/v1", "synthetic", &[]).unwrap();
 
     assert_eq!(
-        config["provider"][PROVIDER_ID]["models"],
+        config["providers"][PROVIDER_ID]["models"],
         Value::Object(Map::new())
     );
-    assert!(config["provider"].get("anthropic").is_some());
+    assert!(config["providers"].get("anthropic").is_some());
     assert!(config.get("model").is_none());
 }
 
 #[test]
-fn accepts_a_trimmed_snapshot_name_and_rejects_invalid_values() {
-    assert_eq!(
-        normalize_snapshot_name(" Before switching ").unwrap(),
-        "Before switching"
+fn reconnect_replaces_only_legacy_relay_entries() {
+    let foreign_legacy = json!({"npm":"@ai-sdk/openai","options":{"apiKey":"synthetic-other"}});
+    let foreign_native = json!({"name":"Unchanged","settings":{"apiKey":"synthetic-newer"}});
+    let mut config = json!({
+        "provider": {
+            "zenith-relay": {"npm":"@ai-sdk/openai","models":{"test-model":{}}},
+            "zenith-relay-gemini": {"npm":"@ai-sdk/google","models":{"stale-model":{}}},
+            "foreign-legacy": foreign_legacy,
+        },
+        "providers": {"foreign-native": foreign_native},
+        "model": "zenith-relay/test-model#high",
+        "default_agent": "custom",
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let url = "http://127.0.0.1:14998/v1";
+    protocols::apply(
+        &mut config,
+        url,
+        "synthetic-relay",
+        &[model("test-model", true)],
+    )
+    .unwrap();
+    assert_eq!(config["provider"], json!({"foreign-legacy":foreign_legacy}));
+    assert_eq!(config["providers"]["foreign-native"], foreign_native);
+    assert_eq!(config["providers"][PROVIDER_ID]["settings"]["baseURL"], url);
+    assert!(
+        config["providers"][PROVIDER_ID]["models"]
+            .get("test-model")
+            .is_some()
     );
-    assert!(normalize_snapshot_name("").is_err());
-    assert!(normalize_snapshot_name("bad\nname").is_err());
-    assert!(normalize_snapshot_name(&"x".repeat(81)).is_err());
+    assert!(config["providers"].get("zenith-relay-gemini").is_none());
+    assert_eq!(config["model"], "zenith-relay/test-model#high");
+    assert_eq!(config["default_agent"], "custom");
 }
 
 #[test]
 fn removing_a_missing_original_only_removes_relay_configuration() {
     let mut config = serde_json::from_value(json!({
-        "model": format!("{PROVIDER_ID}/gpt-5.6-sol"),
-        "provider": {
+        "model": {"providerID":PROVIDER_ID,"model":"gpt-5.6-sol","variant":"high"},
+        "providers": {
             PROVIDER_ID: { "name": "Relay" },
+            "other-native": { "name": "Native" }
+        },
+        "provider": {
+            "zenith-relay-gemini": { "name": "Old Relay" },
             "anthropic": { "name": "Claude" }
         },
         "theme": "dark"
@@ -377,51 +430,34 @@ fn removing_a_missing_original_only_removes_relay_configuration() {
     assert!(remove_managed_configuration(&mut config));
     assert_eq!(config.get("model"), None);
     assert_eq!(config.get("theme"), Some(&json!("dark")));
-    assert!(
-        config
-            .get("provider")
-            .and_then(serde_json::Value::as_object)
-            .is_some_and(|providers| providers.contains_key("anthropic"))
-    );
-    assert!(
-        !config
-            .get("provider")
-            .and_then(serde_json::Value::as_object)
-            .is_some_and(|providers| providers.contains_key(PROVIDER_ID))
+    assert_eq!(config["provider"], json!({"anthropic":{"name":"Claude"}}));
+    assert_eq!(
+        config["providers"],
+        json!({"other-native":{"name":"Native"}})
     );
 }
 
 #[test]
-fn serializes_opencode_variants_in_reasoning_order() {
+fn serializes_native_models_in_catalog_order_without_reordering_reasoning() {
     let config = json!({
-        "provider": {
+        "providers": {
             "zenith-relay": {
                 "models": {
-                    "claude-opus-5-5": {
-                        "variants": {
-                            "high": {"reasoningEffort": "high"},
-                            "custom": {"temperature": 0.2},
-                            "low": {"reasoningEffort": "low"},
-                            "max": {"reasoningEffort": "max"},
-                            "ultra": {"reasoningEffort": "ultra"},
-                            "medium": {"reasoningEffort": "medium"},
-                            "none": {"reasoningEffort": "none"},
-                            "xhigh": {"reasoningEffort": "xhigh"},
-                            "alpha": {"temperature": 0.1},
-                            "minimal": {"reasoningEffort": "minimal"}
-                        }
-                    }
+                    "alpha": {},
+                    "zeta": {"capabilities": {"reasoning": {
+                        "supported": true, "effort": ["low","xhigh","max"]
+                    }}}
                 }
             }
         }
     });
-    let serialized = serialize_config(config.as_object().unwrap()).unwrap();
-    assert_eq!(
-        object_keys_after(&serialized, "variants"),
-        [
-            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "alpha", "custom"
-        ]
-    );
+    let serialized = serialize_config_with_model_order(
+        config.as_object().unwrap(),
+        &["zeta".into(), "alpha".into()],
+    )
+    .unwrap();
+    assert_eq!(object_keys_after(&serialized, "models"), ["zeta", "alpha"]);
+    assert_eq!(parse_jsonc(&serialized).unwrap(), config);
 
     let plain = json!({"b": 1, "a": {"z": true, "m": [1, {"q": 2, "p": 3}]}});
     assert_eq!(

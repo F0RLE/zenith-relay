@@ -129,16 +129,13 @@ fn filters_and_totals_use_covering_indexes_for_all_time_and_period_reads() {
             ..UsageQuery::default()
         },
     ] {
-        let (where_sql, parameters) = usage_filter(&query);
+        let filter = usage_filter(&query);
+        let where_sql = filter.where_sql();
         let history = super::super::usage::send_projection(
             "wire_api, transport, error_category, requested_model, resolved_model, account_id, source_id",
-            &where_sql,
+            where_sql,
         );
-        let filter_parameters = parameters
-            .iter()
-            .chain(parameters.iter())
-            .cloned()
-            .collect::<Vec<_>>();
+        let filter_parameters = filter.send_parameters().cloned().collect::<Vec<_>>();
         let plan = explain(
             &format!(
                 "SELECT DISTINCT CASE WHEN wire_api = 'chatcompletions'
@@ -167,7 +164,7 @@ fn filters_and_totals_use_covering_indexes_for_all_time_and_period_reads() {
         ] {
             let plan = explain(
                 &format!("SELECT {columns} FROM {table}{where_sql}"),
-                &parameters,
+                filter.parameters(),
             );
             assert!(
                 plan.contains(&format!("COVERING INDEX {table}_usage_reads")),

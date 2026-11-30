@@ -2,7 +2,7 @@
 //! followers and canceled UI requests cannot repeat side effects.
 use crate::local_pool::{
     accounts::{
-        pool_resources::{weekly_reset_member, weekly_reset_rule_matches},
+        pool_resources::{linked_credential_facts, weekly_reset_member, weekly_reset_targets},
         quota_refresh::{
             AccountQuotaOutcome, AccountQuotaRefreshResponse, read_account_quota_once,
         },
@@ -13,14 +13,16 @@ use crate::local_pool::{
     error::{ErrorCode, LocalPoolError, Result},
     models::LocalAccountRecord,
     runtime::current_time_ms,
-    state::DesktopState,
-    store::AccountRefreshFence,
+    state::{AccountCredentialFacts, DesktopState},
+    store::{AccountRefreshFence, LocalPoolStore},
 };
+use std::collections::HashMap;
 use zenith_relay_core::{
     automations::{
-        WakeTask, reset_policy,
+        reset_policy,
         reset_resources::{
-            fresh_weekly_reset_window, subscription_allows_reset, weekly_reset_window,
+            ResetTarget, WeeklyResetMode, fresh_weekly_reset_window, subscription_allows_reset,
+            weekly_reset_mode, weekly_reset_window,
         },
     },
     providers::chatgpt::CodexQuotaClient,
@@ -119,11 +121,43 @@ pub(super) async fn evaluate_weekly_exhaustions(
         return Ok(None);
     }
     weekly_threshold::confirm_redemption(state, response, fence)?;
-    if weekly_threshold::has_matching_rule(state, response)? {
-        return weekly_threshold::evaluate(state, response, fence).await;
+    let (mode, member_fence) = {
+        let store = state.store()?;
+        let tasks = &store.automations().tasks;
+        if tasks.is_empty() {
+            return Ok(None);
+        }
+        store.ensure_account_refresh_current(fence)?;
+        let credentials = linked_credential_facts(state, &store, [fence.account_id.as_str()])?;
+        let Some(ResetTarget { reader, selected }) =
+            current_weekly_reset_target(&store, response, &fence.account_id, &credentials)
+        else {
+            return Ok(None);
+        };
+        let Some(mode) = weekly_reset_mode(tasks, reader, selected) else {
+            return Ok(None);
+        };
+        (mode, store.account_refresh_fence(&selected.account.id)?)
+    };
+    match mode {
+        WeeklyResetMode::Threshold => {
+            weekly_threshold::evaluate(state, response, fence, &member_fence).await
+        }
+        WeeklyResetMode::Reserve => {
+            evaluate_weekly_reserve(state, response, fence, &member_fence, now_ms).await
+        }
     }
-    if response.account.recovery.is_some()
-        || account.quota.reset_credits_available == Some(0)
+}
+
+async fn evaluate_weekly_reserve(
+    state: &DesktopState,
+    response: &AccountQuotaRefreshResponse,
+    fence: &AccountRefreshFence,
+    member_fence: &AccountRefreshFence,
+    now_ms: u64,
+) -> Result<Option<AccountQuotaRefreshResponse>> {
+    let account = &response.account.account;
+    if account.quota.reset_credits_available == Some(0)
         || !subscription_allows_reset(&account.subscription, now_ms)
     {
         return Ok(None);
@@ -131,35 +165,11 @@ pub(super) async fn evaluate_weekly_exhaustions(
     let Some(fingerprint) = weekly_exhaustion_fingerprint(response, now_ms) else {
         return Ok(None);
     };
-    let member_fence = {
-        let store = state.store()?;
-        store.ensure_account_refresh_current(fence)?;
-        if store
-            .account(&fence.account_id)
-            .is_none_or(|latest| latest.account.quota != response.account.account.quota)
-        {
-            return Ok(None);
-        }
-        let credentials = state.cached_account_credential_facts(store.accounts())?;
-        let Some(selected) = weekly_reset_member(
-            store.gateway(),
-            store.accounts(),
-            &response.account,
-            &credentials,
-        ) else {
-            return Ok(None);
-        };
-        if !has_weekly_reserve_rule(&store.automations().tasks, &response.account, selected) {
-            return Ok(None);
-        }
-        store.account_refresh_scope(&selected.account.id)?.1
-    };
     // Hold only the reset coordinator across redemption and verification.
     // Other quota jobs and all request execution remain independent.
     let _reset = state.reset_redemption_guard().await;
-    let member_fence = &member_fence;
     if state.weekly_reset_was_applied(&account.id, &fingerprint)?
-        || !weekly_reset_still_current(state, response, fence, &member_fence.account_id)?
+        || !weekly_reset_still_current(state, response, fence, member_fence)?
     {
         return Ok(None);
     }
@@ -170,10 +180,7 @@ pub(super) async fn evaluate_weekly_exhaustions(
         Some(&fingerprint),
         &attempt,
         |expiry| async move {
-            state
-                .store()?
-                .ensure_account_refresh_current(member_fence)?;
-            if !weekly_reset_still_current(state, response, fence, &member_fence.account_id)? {
+            if !weekly_reset_still_current(state, response, fence, member_fence)? {
                 return Ok(false);
             }
             let now_ms = current_time_ms();
@@ -195,7 +202,7 @@ pub(super) async fn evaluate_weekly_exhaustions(
                 .interval_ms(recently_active(account.last_used_at_ms, now_ms))
                 .expect("quota reads have a periodic cadence");
             let next_check_at_ms = now_ms.saturating_add(
-                super::reset_due_delay(response, now_ms)
+                super::reset_due_delay(account, &response.quota, now_ms)
                     .unwrap_or(cadence)
                     .min(cadence),
             );
@@ -239,76 +246,65 @@ async fn verify_automatic_weekly_reset(
     verification
 }
 
-fn has_weekly_reserve_rule(
-    tasks: &[WakeTask],
-    reader: &LocalAccountRecord,
-    selected: &LocalAccountRecord,
-) -> bool {
-    let mut reserve = false;
-    for task in tasks
-        .iter()
-        .filter(|task| weekly_reset_rule_matches(task, reader, selected))
-    {
-        if task.weekly_reset_remaining_basis_points.is_some() {
-            return false;
-        }
-        reserve = true;
+fn current_weekly_reset_target<'a>(
+    store: &'a LocalPoolStore,
+    response: &AccountQuotaRefreshResponse,
+    reader_id: &str,
+    credentials: &HashMap<String, Option<AccountCredentialFacts>>,
+) -> Option<ResetTarget<'a, LocalAccountRecord>> {
+    let reader = store.account(reader_id)?;
+    if reader.account.quota != response.account.account.quota {
+        return None;
     }
-    reserve
+    let selected = weekly_reset_member(store.gateway(), store.accounts(), reader, credentials)?;
+    Some(ResetTarget { reader, selected })
 }
 
 fn weekly_reset_still_current(
     state: &DesktopState,
     response: &AccountQuotaRefreshResponse,
     fence: &AccountRefreshFence,
-    selected_id: &str,
+    member_fence: &AccountRefreshFence,
 ) -> Result<bool> {
     let now_ms = current_time_ms();
     let store = state.store()?;
     store.ensure_account_refresh_current(fence)?;
-    let credentials = state.cached_account_credential_facts(store.accounts())?;
+    store.ensure_account_refresh_current(member_fence)?;
+    let credentials = linked_credential_facts(state, &store, [fence.account_id.as_str()])?;
     Ok(weekly_reset_current(
         &store,
         response,
         fence,
-        selected_id,
+        &member_fence.account_id,
         &credentials,
         now_ms,
     ))
 }
 
 fn weekly_reset_current(
-    store: &crate::local_pool::store::LocalPoolStore,
+    store: &LocalPoolStore,
     response: &AccountQuotaRefreshResponse,
     fence: &AccountRefreshFence,
     selected_id: &str,
-    credentials: &std::collections::HashMap<
-        String,
-        Option<crate::local_pool::state::AccountCredentialFacts>,
-    >,
+    credentials: &HashMap<String, Option<AccountCredentialFacts>>,
     now_ms: u64,
 ) -> bool {
-    let Some(account) = store.account(&fence.account_id) else {
-        return false;
-    };
-    let Some(selected) =
-        weekly_reset_member(store.gateway(), store.accounts(), account, credentials)
+    let Some(ResetTarget { reader, selected }) =
+        current_weekly_reset_target(store, response, &fence.account_id, credentials)
     else {
         return false;
     };
-    let awaiting_confirmation = weekly_threshold::has_pending_confirmation(
-        store.automations(),
-        store.accounts(),
-        store.gateway(),
-        &fence.account_id,
-    );
     selected.account.id == selected_id
-        && !awaiting_confirmation
-        && account.recovery.is_none()
-        && subscription_allows_reset(&account.account.subscription, now_ms)
+        && !weekly_threshold::has_pending_confirmation(
+            store.automations(),
+            store.accounts(),
+            store.gateway(),
+            &fence.account_id,
+        )
+        && subscription_allows_reset(&reader.account.subscription, now_ms)
         && fresh_weekly_exhaustion(response, now_ms).is_some()
-        && account.account.quota == response.account.account.quota
-        && has_weekly_reserve_rule(&store.automations().tasks, account, selected)
+        && weekly_reset_mode(&store.automations().tasks, reader, selected)
+            == Some(WeeklyResetMode::Reserve)
 }
 
 pub(super) fn schedule_weekly_reserve_checks(
@@ -325,16 +321,20 @@ fn weekly_reserve_targets(
     state: &DesktopState,
     response: &AccountQuotaRefreshResponse,
 ) -> Result<Vec<RefreshIdentity>> {
-    if !matches!(response.quota, AccountQuotaOutcome::Updated { .. })
-        || response.exhaustion_transitions.is_empty()
-    {
+    if response.quota.exhaustion_transitions().is_empty() {
         return Ok(Vec::new());
     }
     let store = state.store()?;
+    let tasks = &store.automations().tasks;
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
     let credentials = state.cached_account_credential_facts(store.accounts())?;
     let mut identities = Vec::new();
     let now_ms = current_time_ms();
-    for reader in store.accounts() {
+    for ResetTarget { reader, selected } in
+        weekly_reset_targets(store.gateway(), store.accounts(), &credentials)
+    {
         let account = &reader.account;
         if account.id == response.account.account.id
             || account.quota.reset_credits_available == Some(0)
@@ -343,11 +343,8 @@ fn weekly_reserve_targets(
         {
             continue;
         }
-        if let Some(selected) =
-            weekly_reset_member(store.gateway(), store.accounts(), reader, &credentials)
-            && has_weekly_reserve_rule(&store.automations().tasks, reader, selected)
-        {
-            let (_, fence) = store.account_refresh_scope(&account.id)?;
+        if weekly_reset_mode(tasks, reader, selected) == Some(WeeklyResetMode::Reserve) {
+            let fence = store.account_refresh_fence(&account.id)?;
             identities.push(fence.identity());
         }
     }
@@ -379,7 +376,8 @@ fn weekly_exhaustion_fingerprint(
         .clone()
         .or_else(|| {
             response
-                .exhaustion_transitions
+                .quota
+                .exhaustion_transitions()
                 .iter()
                 .find(|transition| transition.window_kind == QuotaWindowKind::Secondary)
                 .map(|transition| transition.fingerprint.clone())
@@ -396,7 +394,7 @@ mod tests {
     use super::*;
     use crate::local_pool::refresh::tests::{account, cleanup, state};
     use zenith_relay_core::automations::{
-        AccountSelector, WakeExecutionPolicy, WakeModelPolicy, WakeTrigger,
+        AccountSelector, WakeExecutionPolicy, WakeModelPolicy, WakeTask, WakeTrigger,
     };
 
     #[tokio::test]
@@ -445,7 +443,6 @@ mod tests {
                 transitions: Vec::new(),
                 exhaustion_transitions: Vec::new(),
             },
-            exhaustion_transitions: Vec::new(),
         };
 
         evaluate_updated_transitions(&state, &response).unwrap();
@@ -481,7 +478,6 @@ mod tests {
                 transitions: Vec::new(),
                 exhaustion_transitions: Vec::new(),
             },
-            exhaustion_transitions: Vec::new(),
         };
         response.account.account.quota.primary = Some(QuotaWindow {
             kind: QuotaWindowKind::Primary,
@@ -551,7 +547,6 @@ mod tests {
                 transitions: Vec::new(),
                 exhaustion_transitions: Vec::new(),
             },
-            exhaustion_transitions: Vec::new(),
         };
 
         assert_eq!(
@@ -568,17 +563,13 @@ mod tests {
             account: account(),
             quota: AccountQuotaOutcome::Updated {
                 transitions: vec![],
-                exhaustion_transitions: vec![],
+                exhaustion_transitions: vec![QuotaTransition {
+                    window_kind: QuotaWindowKind::Secondary,
+                    fingerprint: "provider-fingerprint".into(),
+                    transitioned_at_ms: 200,
+                }],
             },
-            exhaustion_transitions: vec![],
         };
-        response
-            .exhaustion_transitions
-            .push(zenith_relay_core::quota::QuotaTransition {
-                window_kind: QuotaWindowKind::Secondary,
-                fingerprint: "provider-fingerprint".into(),
-                transitioned_at_ms: 200,
-            });
         response.account.account.quota.secondary = Some(QuotaWindow {
             kind: QuotaWindowKind::Secondary,
             provider_cycle_id: None,

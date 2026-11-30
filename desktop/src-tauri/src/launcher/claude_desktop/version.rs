@@ -1,10 +1,11 @@
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::{
-    io::Read,
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use zenith_relay_core::bounded_read;
 
 /// Read publisher version metadata without launching or stopping the client.
 /// Unknown versions remain unknown so refresh can retain a working profile.
@@ -95,17 +96,14 @@ fn query_output_with_timeout(
     if !status.success() {
         return Err("metadata helper exited unsuccessfully");
     }
-    let mut bytes = Vec::new();
-    child
+    let stdout = child
         .stdout
         .take()
-        .ok_or("metadata helper output was unavailable")?
-        .take(16_385)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "metadata helper output could not be read")?;
-    if bytes.len() > 16_384 {
-        return Err("metadata helper output exceeded its limit");
-    }
+        .ok_or("metadata helper output was unavailable")?;
+    let bytes = bounded_read::read_bytes(stdout, 16_384).map_err(|error| match error {
+        bounded_read::Error::TooLarge => "metadata helper output exceeded its limit",
+        bounded_read::Error::Io(_) => "metadata helper output could not be read",
+    })?;
     String::from_utf8(bytes).map_err(|_| "metadata helper output was not UTF-8")
 }
 

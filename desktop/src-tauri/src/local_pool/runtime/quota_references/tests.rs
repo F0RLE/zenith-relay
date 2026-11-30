@@ -1,3 +1,4 @@
+use super::super::{account_resources::project_account_scheduling_resources, current_time_ms};
 use super::*;
 
 #[test]
@@ -34,9 +35,11 @@ fn spending_projection_uses_current_subscription_evidence_and_drops_missing_date
 use crate::local_pool::{
     accounts::{credentials::StoredCodexCredentials, records::new_account_record},
     models::AccountRouteGroup,
+    state::DesktopState,
 };
 use zenith_relay_core::{
-    accounts::{AccountAuthMode, AccountAuthState, ReauthReason},
+    DefaultServiceTier,
+    accounts::{AccountAuthMode, ReauthReason},
     providers::chatgpt::SiwcRegistration,
     quota::{QuotaErrorState, QuotaSnapshot, QuotaWindow, QuotaWindowInput, QuotaWindowKind},
 };
@@ -114,6 +117,35 @@ fn fixture() -> (
     (settings, records, credentials)
 }
 
+#[test]
+fn siwc_plan_priority_tracks_direct_and_linked_plans_without_using_quota() {
+    let (mut settings, mut records, credentials) = fixture();
+    let target = records[0].account.id.clone();
+    records[0].account.in_pool = true;
+    records[0].account.subscription.plan_type = None;
+    assert!(siwc_accounts_without_plan(&settings, &records, &credentials).is_empty());
+
+    records[1].account.enabled = false;
+    records[2].account.auth_state = AccountAuthState::RequiresReauth(ReauthReason::InvalidGrant);
+    records[1].account.in_pool = true;
+    records[1].account.subscription.plan_type = None;
+    assert_eq!(
+        siwc_accounts_without_plan(&settings, &records, &credentials),
+        BTreeSet::from([target.clone()])
+    );
+    records[0].account.subscription.plan_type = Some("plus".into());
+    assert!(siwc_accounts_without_plan(&settings, &records, &credentials).is_empty());
+
+    records[0].account.subscription.plan_type = Some(" ".into());
+    settings.account_routes[0].selected_account_id = records[1].account.id.clone();
+    assert!(siwc_accounts_without_plan(&settings, &records, &credentials).is_empty());
+    settings.account_routes.clear();
+    assert_eq!(
+        siwc_accounts_without_plan(&settings, &records, &credentials),
+        BTreeSet::from([target])
+    );
+}
+
 fn quota(remaining: f64, observed: u64) -> QuotaSnapshot {
     QuotaSnapshot {
         primary: Some(
@@ -137,26 +169,21 @@ fn quota(remaining: f64, observed: u64) -> QuotaSnapshot {
 }
 
 #[test]
-fn reference_uses_newest_usable_codex_or_bps_without_mutating_own_quota() {
+fn reference_prefers_fresh_bps_and_falls_back_to_codex() {
     let (settings, mut records, credentials) = fixture();
-    records[1].account.quota = quota(97.0, 90);
+    records[1].account.quota = quota(0.0, 90);
     records[2].account.quota = quota(80.0, 95);
     let target = records[0].account.id.clone();
     let sources = account_quota_references(&settings, &records, &credentials, 100);
+    assert_eq!(sources[&target].source_account_id, records[1].account.id);
+    assert_eq!(sources[&target].remaining_basis_points, 0);
+    assert!(sources[&target].block_when_exhausted);
+    assert!(records[0].account.quota.primary.is_none());
+    records[1].account.auth_state = AccountAuthState::RequiresReauth(ReauthReason::InvalidGrant);
+    let sources = account_quota_references(&settings, &records, &credentials, 100);
     assert_eq!(sources[&target].source_account_id, records[2].account.id);
     assert_eq!(sources[&target].remaining_basis_points, 8_000);
-    assert!(records[0].account.quota.primary.is_none());
-    records[1].account.quota = quota(97.0, 95);
-    assert_eq!(
-        account_quota_references(&settings, &records, &credentials, 100)[&target].source_account_id,
-        records[1].account.id
-    );
-    records[1].account.quota = quota(97.0, 90);
-    records[2].account.quota.error = Some(QuotaErrorState::new("synthetic_failure", 100));
-    assert_eq!(
-        account_quota_references(&settings, &records, &credentials, 100)[&target].source_account_id,
-        records[1].account.id
-    );
+    assert!(!sources[&target].block_when_exhausted);
 }
 
 #[test]
@@ -198,9 +225,6 @@ fn selected_connection_inherits_only_fresh_verified_linked_deadline() {
 
 #[test]
 fn linked_reset_budget_follows_current_rule_and_full_ledger_freshness() {
-    use super::super::spending::{
-        account_spend_deadlines, apply_reset_budgets, inherit_linked_deadlines,
-    };
     use zenith_relay_core::{
         automations::{
             AccountSelector, WakeExecutionPolicy, WakeModelPolicy, WakeTask, WakeTrigger,
@@ -221,8 +245,7 @@ fn linked_reset_budget_follows_current_rule_and_full_ledger_freshness() {
         active_until_ms: Some(100 + 2 * 86_400_000),
         updated_at_ms: Some(95),
     };
-    let mut automations = crate::local_pool::models::AutomationRecords::default();
-    automations.tasks.push(WakeTask {
+    let mut wake_tasks = [WakeTask {
         id: "synthetic-linked-reset".into(),
         name: "Synthetic reset".into(),
         enabled: true,
@@ -237,7 +260,7 @@ fn linked_reset_budget_follows_current_rule_and_full_ledger_freshness() {
         max_attempts_per_cycle: 1,
         created_at_ms: 1,
         updated_at_ms: 1,
-    });
+    }];
     for degraded in [false, true] {
         for record in &mut records {
             record.account.health = if degraded {
@@ -248,40 +271,43 @@ fn linked_reset_budget_follows_current_rule_and_full_ledger_freshness() {
             record.account.last_error_code = degraded.then(|| "upstream_route_degraded".into());
         }
         for enabled in [true, false] {
-            automations.tasks[0].enabled = enabled;
-            let references = account_quota_references(&settings, &records, &credentials, 100);
-            let mut deadlines = account_spend_deadlines(&records, 100);
-            inherit_linked_deadlines(&mut deadlines, &records, &references);
-            apply_reset_budgets(
-                &mut deadlines,
+            wake_tasks[0].enabled = enabled;
+            let resources = project_account_scheduling_resources(
                 &settings,
                 &records,
-                &automations,
-                &credentials,
+                &wake_tasks,
+                Some(&credentials),
                 100,
             );
+            assert_eq!(resources.quota_references["siwc"].source_account_id, "bps");
             assert_eq!(
-                deadlines[&records[0].account.id]
+                resources.spend_deadlines["siwc"]
                     .reset_credits
                     .map(|budget| budget.count),
                 enabled.then_some(2)
             );
         }
     }
-    automations.tasks[0].enabled = true;
+    wake_tasks[0].enabled = true;
     records[1].account.quota.provider_credits_observed_at_ms = None;
-    let references = account_quota_references(&settings, &records, &credentials, 100);
-    let mut deadlines = account_spend_deadlines(&records, 100);
-    inherit_linked_deadlines(&mut deadlines, &records, &references);
-    apply_reset_budgets(
-        &mut deadlines,
+    let resources = project_account_scheduling_resources(
         &settings,
         &records,
-        &automations,
-        &credentials,
+        &wake_tasks,
+        Some(&credentials),
         100,
     );
-    assert!(deadlines[&records[0].account.id].reset_credits.is_none());
+    assert!(resources.spend_deadlines["siwc"].reset_credits.is_none());
+
+    let unavailable =
+        project_account_scheduling_resources(&settings, &records, &wake_tasks, None, 100);
+    assert!(unavailable.quota_references.is_empty());
+    assert!(unavailable.siwc_without_plan.is_empty());
+    assert!(!unavailable.spend_deadlines.contains_key("siwc"));
+    assert_eq!(
+        unavailable.spend_deadlines["bps"],
+        resources.spend_deadlines["bps"]
+    );
 }
 
 #[test]
@@ -297,17 +323,20 @@ fn quota_refresh_uses_a_linked_reader_even_before_counters_are_known() {
     records[2].account.quota = quota(80.0, 95);
     assert_eq!(
         quota_refresh_source(&settings, &records, &credentials, "siwc"),
-        "codex"
+        "bps"
     );
     assert_eq!(
         quota_refresh_source(&settings, &records, &credentials, "bps"),
         "bps"
     );
-    records[2].account.auth_state = AccountAuthState::RequiresReauth(ReauthReason::InvalidGrant);
+    let bps = credentials.get_mut("bps").unwrap().as_mut().unwrap();
+    bps.has_refresh_token = false;
+    bps.expires_at_ms = Some(current_time_ms());
     assert_eq!(
         quota_refresh_source(&settings, &records, &credentials, "siwc"),
-        "bps"
+        "codex"
     );
+    records[2].account.auth_state = AccountAuthState::RequiresReauth(ReauthReason::InvalidGrant);
     credentials.insert("bps".into(), None);
     assert_eq!(
         quota_refresh_source(&settings, &records, &credentials, "siwc"),
@@ -319,6 +348,34 @@ fn quota_refresh_uses_a_linked_reader_even_before_counters_are_known() {
         quota_refresh_source(&settings, &records, &credentials, "siwc"),
         "siwc"
     );
+}
+
+#[test]
+fn a_failed_linked_reader_can_refresh_but_cannot_rank_the_siwc_route() {
+    use crate::local_pool::accounts::quota_refresh::quota_refresh_source;
+    let (settings, mut records, mut credentials) = fixture();
+    records[1].account.quota = quota(0.0, 95);
+    records[1].account.quota.error = Some(QuotaErrorState::new("quota_timeout", 96));
+    records[2].account.quota = quota(80.0, 95);
+
+    assert_eq!(
+        quota_refresh_source(&settings, &records, &credentials, "siwc"),
+        "bps",
+    );
+    assert_eq!(
+        account_quota_references(&settings, &records, &credentials, 100)["siwc"].source_account_id,
+        "codex",
+    );
+
+    records[1].account.auth_state = AccountAuthState::RequiresReauth(ReauthReason::InvalidGrant);
+    let codex = credentials.get_mut("codex").unwrap().as_mut().unwrap();
+    codex.has_oauth = false;
+    codex.agent_identity = true;
+    assert_eq!(
+        quota_refresh_source(&settings, &records, &credentials, "siwc"),
+        "codex",
+    );
+    assert!(account_quota_references(&settings, &records, &credentials, 100).is_empty());
 }
 
 #[test]
@@ -342,7 +399,7 @@ fn reference_preserves_own_zero_limits_and_group_selection() {
 #[test]
 fn reference_requires_fresh_complete_windows_and_usable_source() {
     let (settings, records, credentials) = fixture();
-    for case in 0..9 {
+    for case in 0..10 {
         let mut records = records.clone();
         let mut credentials = credentials.clone();
         records[1].account.quota = quota(97.0, 90);
@@ -369,6 +426,15 @@ fn reference_requires_fresh_complete_windows_and_usable_source() {
                     .available_basis_points = None
             }
             7 => donor.account.quota.primary.as_mut().unwrap().observed_at_ms = 0,
+            8 => {
+                let facts = credentials
+                    .get_mut(&donor.account.id)
+                    .unwrap()
+                    .as_mut()
+                    .unwrap();
+                facts.has_refresh_token = false;
+                facts.expires_at_ms = Some(100);
+            }
             _ => donor.account.quota.error = Some(QuotaErrorState::new("synthetic_failure", 100)),
         }
         assert!(
@@ -382,6 +448,103 @@ fn reference_requires_fresh_complete_windows_and_usable_source() {
         account_quota_references(&settings, &records, &credentials, 90 + QUOTA_STALE_AFTER_MS)
             .is_empty()
     );
+}
+
+#[test]
+fn linked_bps_weekly_zero_survives_an_unrelated_reset_or_unknown_window() {
+    let (settings, mut records, credentials) = fixture();
+    let mut exhausted = quota(0.0, 90).primary.unwrap();
+    exhausted.kind = QuotaWindowKind::Secondary;
+    exhausted.window_minutes = Some(10_080);
+    exhausted.reset_at_ms = Some(200);
+    records[1].account.quota = quota(97.0, 90);
+    records[1].account.quota.secondary = Some(exhausted);
+    let short = records[1].account.quota.primary.as_mut().unwrap();
+    short.reset_at_ms = Some(99);
+    short.available_basis_points = None;
+    let references = account_quota_references(&settings, &records, &credentials, 100);
+    assert_eq!(references["siwc"].remaining_basis_points, 0);
+    assert_eq!(references["siwc"].valid_until_ms, Some(200));
+    assert_eq!(references["siwc"].expected_reset_at_ms, Some(200));
+    assert!(account_quota_references(&settings, &records, &credentials, 200).is_empty());
+}
+
+#[test]
+fn linked_bps_forecast_waits_for_every_exhausted_window_without_extending_freshness() {
+    let (settings, mut records, credentials) = fixture();
+    let short_reset = 300_000;
+    let weekly_reset = 604_800_000;
+    records[1].account.quota = quota(0.0, 90);
+    let windows = &mut records[1].account.quota;
+    let short = windows.primary.as_mut().unwrap();
+    short.reset_at_ms = Some(short_reset);
+    let mut weekly = short.clone();
+    weekly.kind = QuotaWindowKind::Secondary;
+    weekly.window_minutes = Some(10_080);
+    weekly.reset_at_ms = Some(weekly_reset);
+    windows.secondary = Some(weekly);
+
+    let references = account_quota_references(&settings, &records, &credentials, 100);
+    let freshness_deadline = Some(90 + QUOTA_STALE_AFTER_MS);
+    assert_eq!(references["siwc"].valid_until_ms, freshness_deadline);
+    assert_eq!(references["siwc"].expected_reset_at_ms, Some(weekly_reset));
+
+    records[1]
+        .account
+        .quota
+        .secondary
+        .as_mut()
+        .unwrap()
+        .reset_at_ms = None;
+    let unknown = account_quota_references(&settings, &records, &credentials, 100);
+    assert_eq!(unknown["siwc"].valid_until_ms, freshness_deadline);
+    assert_eq!(unknown["siwc"].expected_reset_at_ms, None);
+}
+
+#[test]
+fn only_a_dated_bps_limit_can_confirm_exhaustion_without_counters() {
+    let (settings, mut records, credentials) = fixture();
+    records[1].account.quota.limit_reached = true;
+    for observed in [None, Some(0), Some(101)] {
+        records[1].account.quota.updated_at_ms = observed;
+        assert!(account_quota_references(&settings, &records, &credentials, 100).is_empty());
+    }
+    records[1].account.quota.updated_at_ms = Some(90);
+    let references = account_quota_references(&settings, &records, &credentials, 100);
+    assert_eq!(references["siwc"].remaining_basis_points, 0);
+    assert!(references["siwc"].block_when_exhausted);
+    assert_eq!(references["siwc"].expected_reset_at_ms, None);
+    assert!(
+        account_quota_references(&settings, &records, &credentials, 90 + QUOTA_STALE_AFTER_MS)
+            .is_empty()
+    );
+}
+
+#[test]
+fn siwc_reset_times_and_fast_quota_do_not_replace_ordinary_counters() {
+    use zenith_relay_core::quota::SupplementalQuotaWindow;
+
+    let (settings, mut records, credentials) = fixture();
+    records[1].account.quota = quota(0.0, 100);
+    let mut fast = quota(80.0, 100).primary.unwrap();
+    fast.reset_at_ms = Some(200);
+    let mut timer = fast.clone();
+    timer.available_basis_points = None;
+    records[0].account.quota = QuotaSnapshot {
+        primary: Some(timer),
+        supplemental: vec![SupplementalQuotaWindow {
+            id: "fast:primary".into(),
+            label: "Fast".into(),
+            service_tier: Some(DefaultServiceTier::Fast),
+            window: fast,
+        }],
+        updated_at_ms: Some(100),
+        ..Default::default()
+    };
+    let references = account_quota_references(&settings, &records, &credentials, 100);
+    assert_eq!(references["siwc"].remaining_basis_points, 0);
+    records[0].account.quota.supplemental[0].service_tier = Some(DefaultServiceTier::Standard);
+    assert!(account_quota_references(&settings, &records, &credentials, 100).is_empty());
 }
 
 #[tokio::test]
@@ -423,19 +586,24 @@ async fn inactive_reference_refresh_updates_siwc_without_replacing_runtime() {
             store.replace_gateway(settings).unwrap();
         }
         let runtime = runtime_from_store(&state).await.unwrap();
-        let headroom = || {
+        let assert_member = |waits: bool, headroom: Option<u64>| {
             let candidate = runtime
                 .candidate_runtime_order()
                 .into_iter()
                 .find(|candidate| candidate.candidate_id == selected.account.id)
                 .unwrap();
-            assert!(candidate.available);
-            candidate
-                .resource_headroom
-                .unwrap()
-                .quota_remaining_basis_points
+            assert_eq!(candidate.available, !waits);
+            assert_eq!(candidate.quota_wait, waits);
+            assert_eq!(candidate.linked_quota_wait, waits);
+            assert_eq!(
+                candidate
+                    .resource_headroom
+                    .unwrap()
+                    .quota_remaining_basis_points,
+                headroom
+            );
         };
-        assert_eq!(headroom(), Some(9_700));
+        assert_member(false, Some(9_700));
         state.gateway.start(runtime.clone(), 0).await.unwrap();
         let scope = AccountRefreshScope::capture(&state, &donor.account.id)
             .await
@@ -450,10 +618,19 @@ async fn inactive_reference_refresh_updates_siwc_without_replacing_runtime() {
             ),
         )
         .await;
-        assert_eq!(headroom(), None);
-        for remaining in [20.0, 0.0, 80.0] {
+        assert_member(false, None);
+        for (remaining, auth) in [
+            (20.0, AccountAuthState::Active),
+            (0.0, AccountAuthState::Active),
+            (
+                0.0,
+                AccountAuthState::RequiresReauth(ReauthReason::InvalidGrant),
+            ),
+            (80.0, AccountAuthState::Active),
+        ] {
             let previous = donor.clone();
             donor.account.quota = quota(remaining, current_time_ms());
+            donor.account.auth_state = auth;
             state
                 .store()
                 .unwrap()
@@ -466,13 +643,15 @@ async fn inactive_reference_refresh_updates_siwc_without_replacing_runtime() {
                 &runtime,
                 &state.gateway.runtime().await.unwrap()
             ));
-            assert_eq!(
-                headroom(),
-                (remaining > 0.0).then_some((remaining * 100.0) as u64)
+            assert_member(
+                kind == OAuthClientKind::ExcelBps
+                    && remaining == 0.0
+                    && auth == AccountAuthState::Active,
+                (remaining > 0.0).then_some((remaining * 100.0) as u64),
             );
         }
         assert!(!runtime.remove_candidate(&donor.account.id));
-        assert_eq!(headroom(), None);
+        assert_member(false, None);
         assert!(
             state
                 .store()

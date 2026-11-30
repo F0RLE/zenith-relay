@@ -1,5 +1,6 @@
 use super::*;
 
+mod quota_result;
 mod siwc;
 
 #[test]
@@ -36,7 +37,6 @@ fn partial_subscription_plan_is_committed_without_inventing_expiry_freshness() {
             &scope,
             quota(50.0, 100),
             SubscriptionObservation::Partial(partial.clone()),
-            None,
         )
         .unwrap();
         assert_eq!(applied.account.account.subscription, partial);
@@ -67,7 +67,6 @@ fn partial_subscription_does_not_overwrite_a_concurrent_subscription_update() {
                 updated_at_ms: None,
                 ..Default::default()
             }),
-            None,
         )
         .unwrap();
         assert_eq!(
@@ -98,7 +97,7 @@ use zenith_relay_core::{
     providers::chatgpt::ModelDiscoveryFailureCode,
     quota::{
         QuotaRefreshData, QuotaRefreshResult, QuotaWindow, QuotaWindowInput, QuotaWindowKind,
-        ResetTime, SubscriptionInput,
+        ResetTime, Subscription, SubscriptionInput,
     },
 };
 
@@ -135,7 +134,7 @@ fn with_store(test: impl FnOnce(&mut LocalPoolStore, &AccountRefreshScope)) {
     store.upsert_account(account()).unwrap();
     let (initial_account, fence) = store.account_refresh_scope("test-account").unwrap();
     let scope = AccountRefreshScope {
-        initial_account,
+        initial_account: initial_account.clone(),
         fence,
         started_at_ms: 100,
     };
@@ -191,20 +190,21 @@ fn late_quota_success_failure_and_preparation_error_preserve_newer_passive_quota
     for observed_at in [50, 100, 200] {
         with_store(|store, scope| {
             let mut current = scope.initial_account.clone();
-            let QuotaRefreshOutcome::Updated(data) = quota(45.0, observed_at) else {
-                unreachable!()
-            };
-            super::super::quota_service::apply_quota_success(&mut current, *data).unwrap();
+            observations::apply_quota_outcome(
+                &mut current.account,
+                quota(45.0, observed_at),
+                observed_at,
+            );
             current.account.quota.provider_credits_observed_at_ms = Some(200);
             store.upsert_account(current.clone()).unwrap();
             for late in [quota(0.0, 100), quota(100.0, 100), quota_failure()] {
                 let applied =
-                    apply_quota_read(store, scope, late, Subscription::default(), None).unwrap();
+                    apply_quota_read(store, scope, late, Subscription::default()).unwrap();
                 assert!(matches!(
-                    applied.refresh_result.outcome,
+                    applied.refresh_result,
                     AccountQuotaOutcome::Skipped
                 ));
-                assert!(applied.refresh_result.exhaustion_transitions.is_empty());
+                assert!(applied.refresh_result.exhaustion_transitions().is_empty());
                 assert_eq!(applied.account, current);
             }
             apply_read_error(
@@ -231,19 +231,25 @@ fn newer_subscription_and_health_win_while_quota_and_inventory_can_update() {
         current.weight = 9;
         current.allowed_models = vec!["gpt-new".into()];
         store.upsert_account(current.clone()).unwrap();
-        let applied = apply_quota_read(
-            store,
-            scope,
-            quota(80.0, 100),
-            Subscription::default(),
-            Some(Ok(vec!["gpt-new".into()])),
-        )
-        .unwrap();
+        let quota =
+            apply_quota_read(store, scope, quota(80.0, 100), Subscription::default()).unwrap();
         assert!(matches!(
-            applied.refresh_result.outcome,
+            quota.refresh_result,
             AccountQuotaOutcome::Updated { .. }
         ));
-        assert!(applied.refresh_result.models_changed);
+        assert_eq!(
+            quota.account.account.subscription,
+            current.account.subscription
+        );
+        let applied = apply_models_read(
+            store,
+            scope,
+            OAuthClientKind::Codex,
+            Ok(vec!["gpt-new".into()]),
+        )
+        .unwrap();
+        assert!(applied.refresh_result);
+        assert_eq!(applied.account.account.quota, quota.account.account.quota);
         assert_eq!(
             applied.account.account.subscription,
             current.account.subscription
@@ -306,16 +312,15 @@ fn passive_quota_updates_do_not_discard_subscription_expiry() {
                     scope,
                     QuotaRefreshOutcome::Updated(data),
                     subscription,
-                    None,
                 )
                 .unwrap();
                 assert!(matches!(
-                    applied.refresh_result.outcome,
+                    applied.refresh_result,
                     AccountQuotaOutcome::Skipped
                 ));
                 assert_eq!(applied.account.account.quota, current.account.quota);
                 assert_eq!(applied.account.account.subscription, expected);
-                assert!(applied.refresh_result.exhaustion_transitions.is_empty());
+                assert!(applied.refresh_result.exhaustion_transitions().is_empty());
             });
         }
     }
@@ -336,14 +341,8 @@ fn later_quota_subscription_wins_over_an_earlier_subscription_read() {
         let subscription = data.quota.subscription.as_mut().unwrap();
         subscription.active_until_ms = Some(5_000);
         let expected = Subscription::normalize(subscription.clone());
-        let applied = apply_quota_read(
-            store,
-            scope,
-            QuotaRefreshOutcome::Updated(data),
-            earlier,
-            None,
-        )
-        .unwrap();
+        let applied =
+            apply_quota_read(store, scope, QuotaRefreshOutcome::Updated(data), earlier).unwrap();
         assert_eq!(applied.account.account.subscription, expected);
     });
 }
@@ -368,7 +367,6 @@ fn models_and_quota_modify_only_their_own_observations() {
             scope,
             quota(70.0, 100),
             scope.initial_account.account.subscription.clone(),
-            None,
         )
         .unwrap();
         assert_eq!(quota.account.effective_models(), ["gpt-new"]);
@@ -411,7 +409,7 @@ fn model_timeout_preserves_inventory_and_recovers_without_reauthentication() {
         );
         let (initial_account, fence) = store.account_refresh_scope("test-account").unwrap();
         let retry_scope = AccountRefreshScope {
-            initial_account,
+            initial_account: initial_account.clone(),
             fence,
             started_at_ms: 200,
         };
@@ -452,12 +450,8 @@ fn rejected_revision_never_applies_success_or_failure_for_either_kind() {
                 assert!(apply_models_read(store, scope, client_kind, result).is_err());
             }
         }
-        assert!(
-            apply_quota_read(store, scope, quota(0.0, 100), Subscription::default(), None).is_err()
-        );
-        assert!(
-            apply_quota_read(store, scope, quota_failure(), Subscription::default(), None).is_err()
-        );
+        assert!(apply_quota_read(store, scope, quota(0.0, 100), Subscription::default()).is_err());
+        assert!(apply_quota_read(store, scope, quota_failure(), Subscription::default()).is_err());
         for kind in [RefreshReadKind::Models, RefreshReadKind::Quota] {
             assert!(
                 apply_read_error(
@@ -537,19 +531,13 @@ fn timer_only_quota_movement_keeps_the_complete_refresh() {
             fence: scope.fence.clone(),
             started_at_ms: scope.started_at_ms,
         };
-        let applied = apply_quota_read(
-            store,
-            &shifted,
-            quota(20.0, 100),
-            Subscription::default(),
-            None,
-        )
-        .unwrap();
+        let applied =
+            apply_quota_read(store, &shifted, quota(20.0, 100), Subscription::default()).unwrap();
         assert!(matches!(
-            applied.refresh_result.outcome,
+            applied.refresh_result,
             AccountQuotaOutcome::Updated { .. }
         ));
-        assert!(applied.refresh_result.exhaustion_transitions.is_empty());
+        assert!(applied.refresh_result.exhaustion_transitions().is_empty());
         assert_eq!(
             applied
                 .account
@@ -571,19 +559,17 @@ fn superseded_quota_does_not_prevent_an_independent_model_result() {
         current.account.quota.updated_at_ms = Some(200);
         current.account.quota.provider_credits_observed_at_ms = Some(200);
         store.upsert_account(current.clone()).unwrap();
-        let applied = apply_quota_read(
+        let quota =
+            apply_quota_read(store, scope, quota(0.0, 100), Subscription::default()).unwrap();
+        assert!(matches!(quota.refresh_result, AccountQuotaOutcome::Skipped));
+        let applied = apply_models_read(
             store,
             scope,
-            quota(0.0, 100),
-            Subscription::default(),
-            Some(Ok(vec!["gpt-new".into()])),
+            OAuthClientKind::Codex,
+            Ok(vec!["gpt-new".into()]),
         )
         .unwrap();
-        assert!(matches!(
-            applied.refresh_result.outcome,
-            AccountQuotaOutcome::Skipped
-        ));
-        assert!(applied.refresh_result.models_changed);
+        assert!(applied.refresh_result);
         assert_eq!(applied.account.account.quota, current.account.quota);
         assert_eq!(applied.account.effective_models(), ["gpt-new"]);
     });
@@ -593,10 +579,7 @@ fn superseded_quota_does_not_prevent_an_independent_model_result() {
 fn newer_passive_windows_do_not_starve_an_independent_ledger_refresh() {
     with_store(|store, scope| {
         let mut current = scope.initial_account.clone();
-        let QuotaRefreshOutcome::Updated(data) = quota(45.0, 200) else {
-            unreachable!()
-        };
-        super::super::quota_service::apply_quota_success(&mut current, *data).unwrap();
+        observations::apply_quota_outcome(&mut current.account, quota(45.0, 200), 200);
         current.account.quota.provider_credits_observed_at_ms = Some(50);
         store.upsert_account(current.clone()).unwrap();
         let QuotaRefreshOutcome::Updated(mut data) = quota(0.0, 100) else {
@@ -609,14 +592,13 @@ fn newer_passive_windows_do_not_starve_an_independent_ledger_refresh() {
             scope,
             QuotaRefreshOutcome::Updated(data),
             Subscription::default(),
-            None,
         )
         .unwrap();
         assert!(matches!(
-            applied.refresh_result.outcome,
+            applied.refresh_result,
             AccountQuotaOutcome::Updated { .. }
         ));
-        assert!(applied.refresh_result.exhaustion_transitions.is_empty());
+        assert!(applied.refresh_result.exhaustion_transitions().is_empty());
         let actual = applied.account.account.quota;
         assert_eq!(actual.primary, current.account.quota.primary);
         assert_eq!(actual.limit_reached, current.account.quota.limit_reached);

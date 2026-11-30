@@ -2,7 +2,7 @@
 use super::{
     Connection, ErrorCode, LocalPoolError, Result, TelemetryDb, db_error, params, sql_u64,
 };
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -16,13 +16,17 @@ mod tests;
 mod workload;
 
 #[cfg(test)]
+use crate::local_pool::models::WeeklyCapacityCoverage;
+
+#[cfg(test)]
 pub(super) use projection::PROJECTION_SQL;
 pub(crate) use report::{WeeklyCapacityQuery, WeeklyCapacityReport};
 
 pub(super) const HOUR_MS: u64 = 3_600_000;
 pub(super) const DAY_MS: u64 = 24 * HOUR_MS;
+pub(super) const HISTORY_RETENTION_MS: u64 = 30 * DAY_MS;
+pub(super) const MAX_ANCHOR_AGE: u64 = 3 * DAY_MS;
 const MIN_CONSUMED: u16 = 500;
-const MAX_ANCHOR_AGE: u64 = 3 * DAY_MS;
 const MAX_LEDGERS: usize = 512;
 const MAX_HISTORY: usize = 50_000;
 
@@ -34,6 +38,7 @@ pub(crate) struct CapacityObservation<'a> {
     pub window: &'a QuotaWindow,
     pub pricing_revision: &'a str,
     pub now_ms: u64,
+    pub relay_only_since_ms: u64,
 }
 
 impl CapacityObservation<'_> {
@@ -147,10 +152,35 @@ fn stored_anchor(connection: &Connection, ledger: &str) -> Result<Option<String>
         .map_err(db_error)
 }
 
+pub(super) fn prune_expired(transaction: &Transaction<'_>, now_ms: u64) -> Result<usize> {
+    let removed = prune_history(transaction, now_ms)?;
+    transaction
+        .execute(
+            "DELETE FROM weekly_capacity_anchors WHERE observed_at_ms < ?1",
+            [sql_u64(now_ms.saturating_sub(MAX_ANCHOR_AGE))],
+        )
+        .map_err(db_error)?;
+    Ok(removed)
+}
+
+fn prune_history(transaction: &Transaction<'_>, now_ms: u64) -> Result<usize> {
+    transaction
+        .execute(
+            "DELETE FROM weekly_capacity_history WHERE observed_at_ms < ?1",
+            [sql_u64(now_ms.saturating_sub(HISTORY_RETENTION_MS))],
+        )
+        .map_err(db_error)
+}
+
 impl TelemetryDb {
     pub(crate) fn weekly_capacity_revision(&self) -> u64 {
         self.capacity_revision
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_weekly_capacity_changed(&self) {
+        self.capacity_revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn observe_weekly_capacity(
@@ -166,6 +196,7 @@ impl TelemetryDb {
             window,
             pricing_revision,
             now_ms,
+            relay_only_since_ms,
         } = observation;
         let plan = plan.trim().to_ascii_lowercase();
         let (Some(remaining), Some(reset_at_ms)) =
@@ -175,6 +206,7 @@ impl TelemetryDb {
         };
         if account_ids.is_empty()
             || account_ids.len() > MAX_LEDGERS
+            || window.observed_at_ms <= relay_only_since_ms
             || !CapacityObservation::usable_weekly_source(&plan, window, now_ms)
             || now_ms - window.observed_at_ms > DAY_MS
         {
@@ -190,7 +222,7 @@ impl TelemetryDb {
             revision.clone(),
             members.clone(),
         );
-        // Re-rendering or navigating never re-queries usage or rewrites observations.
+        // Repeated state events never re-query usage or rewrite observations.
         if self
             .capacity_seen
             .lock()
@@ -222,7 +254,7 @@ impl TelemetryDb {
         let mut next = fresh.clone();
         let mut measurement = None;
         let mut calibration_changed = false;
-        if let Some(previous) = previous {
+        if let Some(previous) = previous.filter(|anchor| anchor.from_ms > relay_only_since_ms) {
             if window.observed_at_ms < previous.window.observed_at_ms {
                 return Ok(());
             }
@@ -240,8 +272,11 @@ impl TelemetryDb {
                 }
                 return Ok(());
             }
-            let event = discontinuity(&previous, &fresh);
-            if let Some(event) = event {
+            if previous.members != members && previous.plan == plan && previous.window == *window {
+                // Rebinding usage starts a fresh anchor without replacing a
+                // historical point at this unchanged provider observation.
+                calibration_changed = true;
+            } else if let Some(event) = discontinuity(&previous, &fresh) {
                 measurement = Some(Measurement {
                     ledger: ledger.to_owned(),
                     account_ids: account_ids.to_vec(),
@@ -351,12 +386,7 @@ impl TelemetryDb {
                  ON CONFLICT(account_id, observed_at_ms) DO UPDATE SET payload_json = excluded.payload_json",
                 params![ledger, sql_u64(window.observed_at_ms), serde_json::to_string(&measurement).map_err(json_error)?],
             ).map_err(db_error)?;
-            transaction
-                .execute(
-                    "DELETE FROM weekly_capacity_history WHERE observed_at_ms < ?1",
-                    [sql_u64(now_ms.saturating_sub(30 * DAY_MS))],
-                )
-                .map_err(db_error)?;
+            prune_history(&transaction, now_ms)?;
             transaction.execute(
                 "DELETE FROM weekly_capacity_history WHERE (account_id, observed_at_ms) IN
                  (SELECT account_id, observed_at_ms FROM weekly_capacity_history ORDER BY observed_at_ms DESC LIMIT -1 OFFSET ?1)",
@@ -370,8 +400,7 @@ impl TelemetryDb {
         ).map_err(db_error)?;
         transaction.commit().map_err(db_error)?;
         if changed {
-            self.capacity_revision
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.mark_weekly_capacity_changed();
         }
         self.remember_capacity(ledger, stamp)
     }

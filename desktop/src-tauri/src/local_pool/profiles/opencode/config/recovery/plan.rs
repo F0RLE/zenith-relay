@@ -1,7 +1,8 @@
 use super::super::{
-    DesktopState, ErrorCode, LocalPoolError, MAX_CONFIG_BYTES, MAX_SNAPSHOT_NAME_BYTES,
-    MISSING_CONFIG_MARKER, Path, Value, backup_name_path, backup_path, missing_marker_path,
-    parse_jsonc, read_optional_bytes, remove_managed_configuration,
+    ConfigDecodeError, DesktopState, ErrorCode, LEGACY_PROVIDERS_KEY, LocalPoolError,
+    MAX_CONFIG_BYTES, MAX_SNAPSHOT_NAME_BYTES, MISSING_CONFIG_MARKER, PROVIDERS_KEY, Path, Value,
+    backup_name_path, backup_path, decode_config_document, missing_marker_path,
+    read_optional_bytes, remove_managed_configuration, remove_managed_providers,
     serialize_config_with_model_order,
 };
 use crate::{files::atomic_write_bytes, local_pool::profiles::opencode::protocols};
@@ -75,10 +76,7 @@ pub(super) fn prepare(
         MISSING_CONFIG_MARKER.len() as u64,
     )?;
     let (record_index, original) = match (&backup.bytes, &missing.bytes) {
-        (Some(bytes), None) => (
-            0,
-            Some(parse_config(bytes, ErrorCode::RecoveryRequired, false)?),
-        ),
+        (Some(bytes), None) => (0, Some(parse_snapshot(bytes)?)),
         (None, Some(bytes)) if bytes == MISSING_CONFIG_MARKER => (1, None),
         (None, None) => return Ok(None),
         _ => {
@@ -138,20 +136,33 @@ fn parse_config(
     code: ErrorCode,
     allow_empty: bool,
 ) -> Result<Config, LocalPoolError> {
-    let content = std::str::from_utf8(bytes)
-        .map_err(|_| LocalPoolError::new(code, "OpenCode configuration is not valid UTF-8"))?;
-    if allow_empty && content.trim().is_empty() {
-        return Ok(Map::new());
-    }
-    let value = parse_jsonc(content)
-        .map_err(|_| LocalPoolError::new(code, "OpenCode configuration is not valid JSONC"))?;
-    let config = value.as_object().cloned().ok_or_else(|| {
-        LocalPoolError::new(code, "OpenCode configuration root must be an object")
-    })?;
-    if config
-        .get("provider")
-        .is_some_and(|provider| !provider.is_object())
-    {
+    let config = match decode_config_document(bytes) {
+        Ok(Some(config)) => config,
+        Ok(None) if allow_empty => return Ok(Map::new()),
+        Ok(None) | Err(ConfigDecodeError::Jsonc(_)) => {
+            return Err(LocalPoolError::new(
+                code,
+                "OpenCode configuration is not valid JSONC",
+            ));
+        }
+        Err(ConfigDecodeError::Root) => {
+            return Err(LocalPoolError::new(
+                code,
+                "OpenCode configuration root must be an object",
+            ));
+        }
+        Err(ConfigDecodeError::Encoding) => {
+            return Err(LocalPoolError::new(
+                code,
+                "OpenCode configuration is not valid UTF-8",
+            ));
+        }
+    };
+    if [PROVIDERS_KEY, LEGACY_PROVIDERS_KEY].iter().any(|key| {
+        config
+            .get(*key)
+            .is_some_and(|providers| !providers.is_object())
+    }) {
         return Err(LocalPoolError::new(
             code,
             "OpenCode provider settings must be an object for recovery",
@@ -160,30 +171,54 @@ fn parse_config(
     Ok(config)
 }
 
+fn parse_snapshot(bytes: &[u8]) -> Result<Config, LocalPoolError> {
+    let mut config = parse_config(bytes, ErrorCode::RecoveryRequired, false)?;
+    let selects_legacy_relay = config
+        .get("model")
+        .and_then(protocols::model_selection)
+        .is_some_and(|(id, _)| {
+            protocols::managed_id(id)
+                && config
+                    .get(LEGACY_PROVIDERS_KEY)
+                    .and_then(|p| p.get(id))
+                    .is_some()
+                && config.get(PROVIDERS_KEY).and_then(|p| p.get(id)).is_none()
+        });
+    remove_managed_providers(&mut config, LEGACY_PROVIDERS_KEY);
+    if selects_legacy_relay {
+        config.remove("model");
+    }
+    Ok(config)
+}
+
 fn merge_connection(original: Config, current: &Config) -> Config {
     let mut restored = current.clone();
-    let mut providers = original
-        .get("provider")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(current_providers) = current.get("provider").and_then(Value::as_object) {
-        for (id, provider) in current_providers {
-            if !protocols::managed_id(id) {
-                providers.insert(id.clone(), provider.clone());
+    for (key, other) in [
+        (PROVIDERS_KEY, LEGACY_PROVIDERS_KEY),
+        (LEGACY_PROVIDERS_KEY, PROVIDERS_KEY),
+    ] {
+        let mut providers = original
+            .get(key)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(newer) = current.get(other).and_then(Value::as_object) {
+            providers.retain(|id, _| protocols::managed_id(id) || !newer.contains_key(id));
+        }
+        if let Some(current_providers) = current.get(key).and_then(Value::as_object) {
+            for (id, provider) in current_providers {
+                if !protocols::managed_id(id) {
+                    providers.insert(id.clone(), provider.clone());
+                }
             }
         }
+        if providers.is_empty() {
+            restored.remove(key);
+        } else {
+            restored.insert(key.into(), Value::Object(providers));
+        }
     }
-    if providers.is_empty() {
-        restored.remove("provider");
-    } else {
-        restored.insert("provider".into(), Value::Object(providers));
-    }
-    if current
-        .get("model")
-        .and_then(Value::as_str)
-        .is_some_and(protocols::managed_model)
-    {
+    if current.get("model").is_some_and(protocols::managed_model) {
         match original.get("model") {
             Some(model) => {
                 restored.insert("model".into(), model.clone());

@@ -1,20 +1,9 @@
 use crate::local_pool::{
-    error::Result,
-    models::LocalAccountRecord,
-    state::{AccountCredentialFacts, DesktopState},
-    store::telemetry_db::{CapacityObservation, TelemetryDb},
+    error::Result, state::DesktopState, weekly_capacity::WeeklyCapacityInputs,
 };
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use tauri::{AppHandle, Emitter, Listener, Manager};
 use tokio::sync::Notify;
-use zenith_relay_core::{
-    pricing::{PricingCatalog, PricingContext},
-    providers::chatgpt::OAuthClientKind,
-};
 
 #[cfg(test)]
 mod tests;
@@ -49,127 +38,25 @@ pub(super) fn start(app: AppHandle) {
 }
 
 fn collect(state: &DesktopState) -> Result<bool> {
-    let accounts = state.store()?.accounts().to_vec();
+    let (accounts, routes, coverage) = {
+        let store = state.store()?;
+        (
+            store.accounts().to_vec(),
+            store.gateway().account_routes.clone(),
+            store.gateway().weekly_capacity_coverage.clone(),
+        )
+    };
     let facts = state.cached_account_credential_facts(&accounts)?;
     let catalog = state.pricing_catalog();
-    // This collector accepts only OpenAI account ledgers. API-source overrides
-    // must not invalidate subscription measurements or change their prices.
-    let pricing = PricingContext::default();
     let before = state.telemetry.weekly_capacity_revision();
-    record_capacity(
+    WeeklyCapacityInputs::new(
         &accounts,
+        &routes,
         &facts,
-        &state.telemetry,
+        &coverage,
         &catalog,
-        &pricing,
         zenith_relay_core::unix_time_ms(),
-    )?;
+    )
+    .record(&state.telemetry)?;
     Ok(before != state.telemetry.weekly_capacity_revision())
-}
-
-/// Reuse completed quota observations and existing telemetry. No provider calls.
-fn record_capacity(
-    inventory: &[LocalAccountRecord],
-    account_facts: &HashMap<String, Option<AccountCredentialFacts>>,
-    telemetry: &TelemetryDb,
-    catalog: &PricingCatalog,
-    pricing: &PricingContext,
-    now_ms: u64,
-) -> Result<()> {
-    let revision = pricing.revision_key(catalog);
-    for ledger in subscription_ledgers(inventory, account_facts, now_ms) {
-        telemetry.observe_weekly_capacity(
-            ledger.observation(&revision, now_ms),
-            catalog,
-            pricing,
-        )?;
-    }
-    Ok(())
-}
-
-pub(crate) struct SubscriptionLedger<'a> {
-    pub ledger: String,
-    pub account_ids: Vec<String>,
-    pub plan: &'a str,
-    pub window: &'a zenith_relay_core::quota::QuotaWindow,
-}
-
-impl SubscriptionLedger<'_> {
-    pub(crate) fn observation<'a>(
-        &'a self,
-        revision: &'a str,
-        now_ms: u64,
-    ) -> CapacityObservation<'a> {
-        CapacityObservation {
-            ledger: &self.ledger,
-            account_ids: &self.account_ids,
-            plan: self.plan,
-            window: self.window,
-            pricing_revision: revision,
-            now_ms,
-        }
-    }
-}
-
-/// One subscription identity for collection and card projection alike.
-pub(crate) fn subscription_ledgers<'a>(
-    inventory: &'a [LocalAccountRecord],
-    account_facts: &HashMap<String, Option<AccountCredentialFacts>>,
-    now_ms: u64,
-) -> Vec<SubscriptionLedger<'a>> {
-    let mut ledgers = BTreeMap::<String, Vec<&LocalAccountRecord>>::new();
-    for account in inventory {
-        if account
-            .provider_family
-            .as_deref()
-            .is_some_and(|provider| provider != "openai")
-        {
-            continue;
-        }
-        // SIWC's registration identity is not a native subscription workspace ID.
-        let Some(key) = account_facts
-            .get(&account.account.id)
-            .and_then(Option::as_ref)
-            .filter(|facts| {
-                matches!(
-                    facts.oauth_client_kind,
-                    OAuthClientKind::Codex | OAuthClientKind::ExcelBps
-                )
-            })
-            .and_then(|facts| facts.credit_balance_key)
-        else {
-            continue;
-        };
-        ledgers.entry(hex::encode(key)).or_default().push(account);
-    }
-    let mut result = Vec::new();
-    for (ledger, accounts) in ledgers {
-        let source = accounts
-            .iter()
-            .filter(|account| account.account.quota.error.is_none())
-            .filter_map(|account| {
-                let plan = account.account.subscription.plan_type.as_deref()?;
-                let window = zenith_relay_core::protocol::api_equivalent_projection_window(
-                    &account.account.quota,
-                )?;
-                CapacityObservation::usable_weekly_source(plan, window, now_ms)
-                    .then_some((plan, window))
-            })
-            .max_by_key(|(_, window)| window.observed_at_ms);
-        let Some((plan, window)) = source else {
-            continue;
-        };
-        let mut ids = accounts
-            .iter()
-            .map(|account| account.account.id.clone())
-            .collect::<Vec<_>>();
-        ids.sort();
-        result.push(SubscriptionLedger {
-            ledger,
-            account_ids: ids,
-            plan,
-            window,
-        });
-    }
-    result
 }

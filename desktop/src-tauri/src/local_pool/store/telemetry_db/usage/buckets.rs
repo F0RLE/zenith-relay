@@ -1,96 +1,127 @@
 use super::*;
-use std::collections::BTreeMap;
-use zenith_relay_core::protocol::UsageBucket;
+use crate::local_pool::error::{ErrorCode, LocalPoolError};
+use std::convert::Infallible;
+use zenith_relay_core::{ApiEquivalentUsage, ObservedUsageSums};
 
-pub(in crate::local_pool::store::telemetry_db) fn usage_buckets(
+pub(super) const BUCKET_START_SQL: &str = "? + ((unixepoch(created_at) * 1000 - ?) / ?) * ?";
+
+pub(super) type BucketParameters = [SqlValue; 4];
+
+pub(super) fn bucket_parameters(start_ms: u64, width_ms: u64) -> BucketParameters {
+    let value = |value| SqlValue::Integer(sql_u64(value));
+    [
+        value(start_ms),
+        value(start_ms),
+        value(width_ms),
+        value(width_ms),
+    ]
+}
+
+pub(super) struct GroupBucket {
+    pub start_ms: i64,
+    pub model_present: bool,
+}
+
+/// Preserve SQL SUM's signed values and NULLs until every member of the
+/// target group has been merged and its price and coverage can be calculated.
+#[derive(Default)]
+pub(super) struct GroupCounts(Vec<Option<i64>>);
+
+impl GroupCounts {
+    fn new(columns: usize) -> Self {
+        Self(vec![None; columns])
+    }
+
+    pub(super) fn empty_like(&self) -> Self {
+        Self::new(self.0.len())
+    }
+
+    pub(super) fn merge(&mut self, other: &Self) -> Result<()> {
+        if self.0.is_empty() {
+            self.0.clone_from(&other.0);
+            return Ok(());
+        }
+        for (sum, value) in self.0.iter_mut().zip(&other.0) {
+            if let Some(value) = value {
+                *sum = Some(sum.unwrap_or_default().checked_add(*value).ok_or_else(|| {
+                    LocalPoolError::new(ErrorCode::Io, "Usage aggregate overflow")
+                })?);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn totals(&self, offset: usize) -> UsageTotals {
+        if self.0.is_empty() {
+            return UsageTotals::default();
+        }
+        UsageTotals::from_sql_counts::<Infallible>(|column| Ok(self.count(offset + column)))
+            .unwrap()
+    }
+
+    pub(super) fn count(&self, offset: usize) -> i64 {
+        self.0[offset].unwrap_or_default()
+    }
+
+    pub(super) fn pricing_usage(
+        &self,
+        price_class: &str,
+        context_band: &str,
+    ) -> ApiEquivalentUsage {
+        let sums = ObservedUsageSums::from_priced_aggregate::<Infallible>(
+            |column| Ok(self.0[column]),
+            |column| Ok(self.count(column)),
+        )
+        .unwrap();
+        ApiEquivalentUsage::from_observed_sums(sums).with_aggregate_rates(price_class, context_band)
+    }
+}
+
+/// Bucket queries order by the period keys first. Keep only the current
+/// period group in memory while emitting its finer groups to the timeline.
+pub(super) fn read_group_counts<'a, const KEYS: usize>(
     connection: &Connection,
-    where_sql: &str,
-    query_parameters: &[SqlValue],
-    query: &UsageQuery,
-    resolver: &CatalogPriceResolver<'_>,
-) -> Result<Vec<UsageBucket>> {
-    let Some(bucket_ms) = query.bucket_ms else {
-        return Ok(Vec::new());
-    };
-    let start = SqlValue::Integer(sql_u64(query.from_ms.unwrap_or_default()));
-    let bucket = SqlValue::Integer(sql_u64(bucket_ms));
-    let bucket_sql = "? + ((CAST(strftime('%s', created_at) AS INTEGER) * 1000 - ?) / ?) * ?";
-    let mut parameters = vec![start.clone(), start, bucket.clone(), bucket];
-    parameters.extend_from_slice(query_parameters);
-    let mut statement = connection
-        .prepare(&format!(
-            "SELECT {bucket_sql}, {USAGE_REQUEST_COLUMNS}
-             FROM request_logs{where_sql} GROUP BY 1"
-        ))
-        .map_err(db_error)?;
-    let mut requests = statement
-        .query_map(params_from_iter(parameters.iter()), |row| {
-            Ok((rust_u64(row.get(0)?), usage_totals_from_row(row, 1)?))
-        })
-        .map_err(db_error)?
-        .collect::<std::result::Result<HashMap<_, _>, _>>()
-        .map_err(db_error)?;
-    drop(statement);
-
-    // Consumption and price share the physical scan, but keep pricing grouped
-    // by bucket/member/model/tier/context before rounding each estimate.
-    let sends = send_projection(
-        &format!("created_at, reasoning_tokens, {USAGE_PRICING_INPUT_COLUMNS}"),
-        where_sql,
-    );
-    let mut statement = connection
-        .prepare(&format!(
-            "SELECT {bucket_sql}, CASE WHEN account_id IS NULL THEN 'source' ELSE 'account' END,
-             COALESCE(account_id, source_id), COALESCE(resolved_model, requested_model),
-             {price_class}, {context_band}, {USAGE_PRICING_AGGREGATE_COLUMNS},
-             0 AS totals_start, {USAGE_CONSUMPTION_COLUMNS}
-             FROM ({sends}) GROUP BY 1, 2, 3, 4, 5, 6",
-            price_class = zenith_relay_core::usage::USAGE_PRICE_CLASS_SQL,
-            context_band = zenith_relay_core::usage::USAGE_CONTEXT_BAND_SQL,
-        ))
-        .map_err(db_error)?;
-    let totals_offset = statement.column_index("totals_start").map_err(db_error)? + 1;
-    parameters.extend_from_slice(query_parameters);
+    sql: &str,
+    parameters: impl IntoIterator<Item = &'a SqlValue>,
+    bucketed: bool,
+    mut visit: impl FnMut(&[String; KEYS], Option<GroupBucket>, &GroupCounts) -> Result<()>,
+) -> Result<()> {
+    let mut statement = connection.prepare(sql).map_err(db_error)?;
+    let offset = KEYS + 2;
+    let mut counts = GroupCounts::new(statement.column_count() - offset);
+    let mut period = counts.empty_like();
+    let mut period_key = None;
     let mut rows = statement
-        .query(params_from_iter(parameters.iter()))
+        .query(params_from_iter(parameters))
         .map_err(db_error)?;
-    let mut buckets = BTreeMap::<u64, UsageTotals>::new();
     while let Some(row) = rows.next().map_err(db_error)? {
-        let start_ms = rust_u64(row.get(0).map_err(db_error)?);
-        let kind: String = row.get(1).map_err(db_error)?;
-        let member: String = row.get(2).map_err(db_error)?;
-        let model: Option<String> = row.get(3).map_err(db_error)?;
-        let totals = buckets.entry(start_ms).or_default();
-        apply_usage_totals_delta(
-            totals,
-            usage_totals_from_row(row, totals_offset).map_err(db_error)?,
-            true,
-        );
-        totals.api_equivalent.merge(resolver.estimate(
-            &kind,
-            &member,
-            model.as_deref(),
-            usage_pricing_usage_from_row(row, 6).map_err(db_error)?,
-        ));
+        let mut key = std::array::from_fn(|_| String::new());
+        for (column, value) in key.iter_mut().enumerate() {
+            *value = row.get(column).map_err(db_error)?;
+        }
+        for (column, value) in counts.0.iter_mut().enumerate() {
+            *value = row.get(offset + column).map_err(db_error)?;
+        }
+        if !bucketed {
+            visit(&key, None, &counts)?;
+            continue;
+        }
+        if let Some(previous) = &period_key
+            && previous != &key
+        {
+            visit(previous, None, &period)?;
+            period.0.fill(None);
+        }
+        let bucket = GroupBucket {
+            start_ms: row.get(KEYS).map_err(db_error)?,
+            model_present: row.get(KEYS + 1).map_err(db_error)?,
+        };
+        visit(&key, Some(bucket), &counts)?;
+        period.merge(&counts)?;
+        period_key = Some(key);
     }
-    for image in super::super::image_pricing::estimates(
-        connection,
-        where_sql,
-        query_parameters,
-        resolver,
-        false,
-        Some((query.from_ms.unwrap_or_default(), bucket_ms)),
-    )? {
-        super::super::image_pricing::add_priced(
-            &mut buckets.entry(image.at_ms).or_default().api_equivalent,
-            image.value,
-        );
+    if let Some(key) = period_key {
+        visit(&key, None, &period)?;
     }
-    Ok(buckets
-        .into_iter()
-        .map(|(start_ms, totals)| UsageBucket {
-            start_ms,
-            totals: report::priced_totals(requests.remove(&start_ms).unwrap_or_default(), totals),
-        })
-        .collect())
+    Ok(())
 }

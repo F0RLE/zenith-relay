@@ -70,6 +70,127 @@ fn export_restores_generated_identity_but_preserves_custom_labels() {
     );
     assert_eq!(export_account_label("Work Plus", &credentials), "Work Plus");
 }
+
+#[tokio::test]
+async fn exporting_linked_route_keeps_shared_notes_and_only_its_own_tokens() {
+    use crate::local_pool::refresh::tests::{cleanup, state};
+    use zenith_relay_core::accounts::{AccountExportFormat, AccountRouteGroup};
+    use zenith_relay_core::providers::chatgpt::OAuthClientKind;
+
+    let state = state();
+    let suffix = Uuid::new_v4().simple().to_string();
+    let owner_id = format!("account_notes_{suffix}");
+    let route_id = format!("account_route_{suffix}");
+    let grant = |id: &str, access: &str, refresh: &str, kind| {
+        StoredCodexCredentials::new(
+            id,
+            access.into(),
+            Some(refresh.into()),
+            None,
+            None,
+            1,
+            0,
+            Some("route@example.test".into()),
+            Some("synthetic-workspace".into()),
+            Some("synthetic-user".into()),
+            None,
+            None,
+            false,
+        )
+        .unwrap()
+        .with_oauth_client_kind(kind)
+    };
+    let owner = grant(
+        &owner_id,
+        "owner-access",
+        "owner-refresh",
+        OAuthClientKind::ExcelBps,
+    )
+    .replace_login_notes(
+        "notes@example.test".into(),
+        "+15550000123".into(),
+        "synthetic-notes-password".into(),
+        "GEZDGNBVGY3TQOJQ".into(),
+    )
+    .unwrap();
+    let route = grant(
+        &route_id,
+        "route-access",
+        "route-refresh",
+        OAuthClientKind::Codex,
+    )
+    .apply_stored_login_material(
+        None,
+        Some("old-route-password".into()),
+        Some("JBSWY3DPEHPK3PXP".into()),
+    );
+    let credential_store = CredentialStore::from_backend(NativeSecretBackend);
+    let records = [&owner, &route]
+        .into_iter()
+        .map(|credentials| {
+            credential_store.save(credentials).unwrap();
+            records::new_account_record(credentials, AccountAuthMode::OAuth, vec![], 0, 1).unwrap()
+        })
+        .collect();
+    {
+        let mut store = state.store().unwrap();
+        let mut gateway = store.gateway().clone();
+        gateway.account_routes = vec![AccountRouteGroup {
+            account_ids: vec![route_id.clone(), owner_id.clone()],
+            selected_account_id: route_id.clone(),
+            notes_account_id: Some(owner_id.clone()),
+        }];
+        let automations = store.automations().clone();
+        store
+            .replace_account_routes(records, gateway, automations)
+            .unwrap();
+    }
+
+    let round_trip = |format| {
+        let export = build_local_account_export_document(
+            std::slice::from_ref(&route_id),
+            format,
+            None,
+            false,
+            &state,
+        )
+        .unwrap();
+        assert_eq!(export.account_count, 1);
+        assert!(!export.content.contains("owner-access"));
+        assert!(!export.content.contains("owner-refresh"));
+        let mut parsed = parse_import(&export.content, None, &[]).unwrap();
+        assert_eq!(parsed.items.len(), 1);
+        let item = parsed.items.pop().unwrap();
+        assert_eq!(item.secrets().access_token(), Some("route-access"));
+        assert_eq!(item.secrets().refresh_token(), Some("route-refresh"));
+        assert_eq!(
+            item.secrets().oauth_client_kind(),
+            Some(OAuthClientKind::Codex)
+        );
+        item
+    };
+    for format in [
+        AccountExportFormat::Zenith,
+        AccountExportFormat::Cpa,
+        AccountExportFormat::Sub2api,
+    ] {
+        let item = round_trip(format);
+        assert_eq!(item.email(), Some("notes@example.test"));
+        assert_eq!(item.phone(), Some("+15550000123"));
+        assert_eq!(item.password(), Some("synthetic-notes-password"));
+        assert_eq!(item.totp_secret(), Some("GEZDGNBVGY3TQOJQ"));
+    }
+
+    credential_store.delete(&owner_id).unwrap();
+    let item = round_trip(AccountExportFormat::Zenith);
+    assert_eq!(item.email(), Some("route@example.test"));
+    assert!(item.phone().is_none());
+    assert!(item.password().is_none());
+    assert!(item.totp_secret().is_none());
+    credential_store.delete(&route_id).unwrap();
+    cleanup(state).await;
+}
+
 #[test]
 fn selected_ids_are_validated_and_deduplicated_in_order() {
     let selected = normalize_selected_item_ids(vec![
@@ -86,102 +207,6 @@ fn selected_ids_are_validated_and_deduplicated_in_order() {
         ]
     );
     assert!(normalize_selected_item_ids(vec!["../secret".into()]).is_err());
-}
-#[test]
-fn account_patch_normalizes_metadata_and_rejects_zero_weight() {
-    let account_id = format!("account_{}", Uuid::new_v4().simple());
-    let credentials = StoredCodexCredentials::new(
-        &account_id,
-        "access-private".into(),
-        Some("refresh-private".into()),
-        None,
-        None,
-        1,
-        0,
-        None,
-        Some("provider-private".into()),
-        None,
-        None,
-        None,
-        false,
-    )
-    .unwrap();
-    let credential_store = CredentialStore::from_backend(NativeSecretBackend);
-    credential_store.save(&credentials).unwrap();
-    let mut account = records::new_account_record(
-        &credentials,
-        AccountAuthMode::OAuth,
-        vec!["gpt-test".into()],
-        0,
-        1,
-    )
-    .unwrap();
-    apply_account_patch(
-        &mut account,
-        UpdateAccountInput {
-            account_id: account_id.clone(),
-            label: Some("  Personal  ".into()),
-            priority: Some(7),
-            weight: Some(2),
-            allowed_models: Some(vec![" gpt-test ".into(), "gpt-test".into()]),
-            excluded_models: Some(vec![" gpt-old ".into()]),
-            in_pool: Some(true),
-            draining: Some(true),
-            purchase_cost_micro_usd: Some(12_500_000),
-        },
-    )
-    .unwrap();
-    assert_eq!(account.account.label, "Personal");
-    assert_eq!(account.priority, 7);
-    assert_eq!(account.weight, 2);
-    assert_eq!(account.allowed_models, ["gpt-test"]);
-    assert_eq!(account.excluded_models, ["gpt-old"]);
-    assert_eq!(account.purchase_cost_micro_usd, Some(12_500_000));
-    assert!(account.account.in_pool);
-    assert!(account.image_pool_enabled);
-    assert!(account.account.draining);
-    assert!(
-        apply_account_patch(
-            &mut account,
-            UpdateAccountInput {
-                account_id: account_id.clone(),
-                label: None,
-                priority: None,
-                weight: Some(0),
-                allowed_models: None,
-                excluded_models: None,
-                in_pool: None,
-                draining: None,
-                purchase_cost_micro_usd: None,
-            },
-        )
-        .is_err()
-    );
-    credential_store.delete(&account_id).unwrap();
-}
-#[test]
-fn account_patch_cannot_join_pool_without_stored_credentials() {
-    let account_id = format!("account_{}", Uuid::new_v4().simple());
-    let mut account = account_record(&account_id);
-    let before = account.clone();
-    let error = apply_account_patch(
-        &mut account,
-        UpdateAccountInput {
-            account_id,
-            label: None,
-            priority: None,
-            weight: None,
-            allowed_models: None,
-            excluded_models: None,
-            in_pool: Some(true),
-            draining: None,
-            purchase_cost_micro_usd: None,
-        },
-    )
-    .unwrap_err();
-    assert_eq!(error.code, ErrorCode::InvalidState);
-    assert_eq!(error.message, "stored ChatGPT credentials are missing");
-    assert_eq!(account, before);
 }
 #[test]
 fn deleting_account_prunes_explicit_selectors_without_rewriting_wake_state() {

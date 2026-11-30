@@ -4,9 +4,10 @@ use serde_json::Value;
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
+use zenith_relay_core::bounded_read;
 
 const MAX_PROMPT_BYTES: u64 = 16 * 1024;
 
@@ -48,10 +49,9 @@ pub(super) fn arguments(args: &[OsString]) -> Result<(&[OsString], Option<Previe
         return Err("image_preview_prompt_invalid");
     }
     let mut prompt = String::new();
-    file.take(MAX_PROMPT_BYTES + 1)
-        .read_to_string(&mut prompt)
+    bounded_read::read_to_string(file, MAX_PROMPT_BYTES, &mut prompt)
         .map_err(|_| "image_preview_prompt_invalid")?;
-    if prompt.trim().is_empty() || prompt.len() as u64 > MAX_PROMPT_BYTES {
+    if prompt.trim().is_empty() {
         return Err("image_preview_prompt_invalid");
     }
     check_output_directory(&output)?;

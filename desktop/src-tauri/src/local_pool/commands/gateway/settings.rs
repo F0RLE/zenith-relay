@@ -6,7 +6,8 @@ use crate::local_pool::{
         proxy::COMMON_PROXY_SECRET_REF,
     },
     error::{CommandError, ErrorCode, LocalPoolError},
-    models::{GatewaySettings, LocalPoolSnapshot},
+    models::GatewaySettings,
+    profiles::codex,
     state::DesktopState,
     store::secret_store,
 };
@@ -45,7 +46,7 @@ pub struct SetCodexMemoryEnabledInput {
 pub async fn set_local_codex_memory_enabled(
     input: SetCodexMemoryEnabledInput,
     state: State<'_, DesktopState>,
-) -> Result<LocalPoolSnapshot, CommandError> {
+) -> Result<(), CommandError> {
     use crate::local_pool::profiles::codex::CodexMemoryStage;
     match input.stage {
         CodexMemoryStage::Extraction => {
@@ -142,7 +143,7 @@ pub struct SetChatgptRetryUntilAvailableInput {
 pub async fn set_local_common_proxy(
     input: SetCommonProxyInput,
     state: State<'_, DesktopState>,
-) -> Result<LocalPoolSnapshot, CommandError> {
+) -> Result<(), CommandError> {
     let proxy_update = input;
     let _mutation = state.setup_guard().await;
     let next_secret = proxy_update
@@ -155,7 +156,7 @@ pub async fn set_local_common_proxy(
     if old_gateway.common_proxy_configured == next_secret.is_some()
         && old_secret.as_deref() == next_secret.as_deref()
     {
-        return state.snapshot().await.map_err(Into::into);
+        return Ok(());
     }
     let affected_accounts = accounts_inheriting_common_proxy(&state)?;
     let runtime = state.gateway.runtime().await;
@@ -173,14 +174,14 @@ pub async fn set_local_common_proxy(
         state.store()?.replace_gateway(old_gateway)
     })
     .await?;
-    state.snapshot().await.map_err(Into::into)
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn set_local_codex_background_tasks(
     input: SetCodexBackgroundTasksInput,
     state: State<'_, DesktopState>,
-) -> Result<LocalPoolSnapshot, CommandError> {
+) -> Result<(), CommandError> {
     let background_tasks = input;
     save_gateway_flag(
         state.inner(),
@@ -199,7 +200,7 @@ pub async fn set_local_codex_background_tasks(
 pub async fn set_local_chatgpt_retry_until_available(
     input: SetChatgptRetryUntilAvailableInput,
     state: State<'_, DesktopState>,
-) -> Result<LocalPoolSnapshot, CommandError> {
+) -> Result<(), CommandError> {
     let retry_policy = input;
     save_gateway_flag(
         state.inner(),
@@ -217,7 +218,7 @@ pub async fn set_local_chatgpt_retry_until_available(
 pub async fn set_local_block_degraded_routes(
     input: SetBlockDegradedRoutesInput,
     state: State<'_, DesktopState>,
-) -> Result<LocalPoolSnapshot, CommandError> {
+) -> Result<(), CommandError> {
     let degraded_route_policy = input;
     save_gateway_flag(
         state.inner(),
@@ -233,83 +234,61 @@ pub async fn set_local_block_degraded_routes(
 pub async fn set_local_codex_websockets(
     input: SetCodexWebsocketsInput,
     state: State<'_, DesktopState>,
-) -> Result<LocalPoolSnapshot, CommandError> {
+) -> Result<(), CommandError> {
     let enabled = input.enabled;
     let _mutation = state.setup_guard().await;
-    let previous_gateway = state.store()?.gateway().clone();
+    let mut gateway = state.store()?.gateway().clone();
     let profile_dir = crate::platform::default_codex_home();
     let backup_root = state.profile_backup_root();
-    let local_keys = state.store()?.keys().to_vec();
-    let local_binding =
-        crate::local_pool::profiles::codex::profile_bindings(&profile_dir, &backup_root)?
-            .into_iter()
-            .find(|binding| {
-                binding.active
-                    && binding.credential_kind
-                        == crate::local_pool::profiles::codex::ProfileCredentialKind::LocalGateway
-                    && local_keys
-                        .iter()
-                        .any(|key| key.system && key.id == binding.credential_id)
-            });
-    let previous_profile = local_binding
-        .as_ref()
-        .map(|binding| {
-            crate::local_pool::profiles::codex::set_local_gateway_websockets_with_previous(
-                &profile_dir,
-                &backup_root,
-                enabled,
-                Some(&binding.credential_id),
-            )
+    let bindings = codex::profile_bindings(&profile_dir, &backup_root)?;
+    let local_binding = {
+        let store = state.store()?;
+        bindings.into_iter().find(|binding| {
+            binding.active
+                && binding.credential_kind == codex::ProfileCredentialKind::LocalGateway
+                && store
+                    .keys()
+                    .iter()
+                    .any(|key| key.system && key.id == binding.credential_id)
         })
-        .transpose()?
-        .flatten();
-    let restore_profile = || -> Result<(), CommandError> {
-        let Some(previous_profile_snapshot) = previous_profile else {
-            return Ok(());
-        };
-        crate::local_pool::profiles::codex::set_local_gateway_websockets_with_previous(
+    };
+    let previous_profile = if let Some(binding) = local_binding {
+        codex::set_local_gateway_websockets_with_previous(
             &profile_dir,
             &backup_root,
-            previous_profile_snapshot,
-            local_binding
-                .as_ref()
-                .map(|binding| binding.credential_id.as_str()),
-        )
-        .map(|_| ())
-        .map_err(CommandError::from)
+            enabled,
+            Some(&binding.credential_id),
+        )?
+        .map(|previous| (binding.credential_id, previous))
+    } else {
+        None
     };
-    let previous_enabled = previous_gateway.codex_websockets_enabled;
-    let mut gateway = previous_gateway.clone();
     gateway.codex_websockets_enabled = enabled;
-    if let Err(error) = state.store()?.replace_gateway(gateway) {
-        let _ = restore_profile();
+    if let Err(error) = state
+        .store()
+        .and_then(|mut store| store.replace_gateway(gateway))
+    {
+        if let Some((credential_id, previous)) = previous_profile
+            && codex::set_local_gateway_websockets_with_previous(
+                &profile_dir,
+                &backup_root,
+                previous,
+                Some(&credential_id),
+            )
+            .is_err()
+        {
+            return Err(LocalPoolError::new(
+                ErrorCode::RecoveryRequired,
+                format!("WebSocket setting failed and profile rollback was incomplete: {error}"),
+            )
+            .into());
+        }
         return Err(error.into());
     }
     if let Some(runtime) = state.gateway.runtime().await {
         runtime.set_codex_websockets_enabled(enabled);
     }
-    match state.snapshot().await {
-        Ok(snapshot) => Ok(snapshot),
-        Err(error) => {
-            let store_rollback = state
-                .store()
-                .and_then(|mut store| store.replace_gateway(previous_gateway));
-            if let Some(runtime) = state.gateway.runtime().await {
-                runtime.set_codex_websockets_enabled(previous_enabled);
-            }
-            let profile_rollback = restore_profile();
-            if store_rollback.is_err() || profile_rollback.is_err() {
-                return Err(CommandError::from(LocalPoolError::new(
-                    ErrorCode::RecoveryRequired,
-                    format!(
-                        "WebSocket setting failed and rollback was incomplete: {}",
-                        error.message
-                    ),
-                )));
-            }
-            Err(error.into())
-        }
-    }
+    Ok(())
 }
 
 async fn save_gateway_flag(
@@ -318,18 +297,18 @@ async fn save_gateway_flag(
     read: impl Fn(&GatewaySettings) -> bool,
     write: impl Fn(&mut GatewaySettings, bool),
     apply: impl Fn(&GatewayRuntime, bool),
-) -> Result<LocalPoolSnapshot, CommandError> {
+) -> Result<(), CommandError> {
     let _mutation = state.setup_guard().await;
     let mut gateway = state.store()?.gateway().clone();
     if read(&gateway) == enabled {
-        return state.snapshot().await.map_err(Into::into);
+        return Ok(());
     }
     write(&mut gateway, enabled);
     state.store()?.replace_gateway(gateway)?;
     if let Some(runtime) = state.gateway.runtime().await {
         apply(runtime.as_ref(), enabled);
     }
-    state.snapshot().await.map_err(Into::into)
+    Ok(())
 }
 
 fn save_optional_proxy(proxy_url: Option<&str>) -> crate::local_pool::error::Result<()> {

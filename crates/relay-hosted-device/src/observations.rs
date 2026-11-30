@@ -104,6 +104,20 @@ pub struct Overview {
     pub active_attempts: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<OverviewMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buckets: Option<Vec<OverviewBucket>>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverviewBucket {
+    pub requests: String,
+    #[serde(deserialize_with = "nullable")]
+    pub input_tokens: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    pub output_tokens: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    pub generation: Option<GenerationRate>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -174,12 +188,55 @@ impl Overview {
             && count(&self.errors)? <= requests
             && count(&self.active_attempts)? <= count(&self.active_requests)?
             && self.metrics.as_ref().is_none_or(OverviewMetrics::valid)
+            && (self.buckets.is_none() || self.valid_buckets().is_some())
             && match self.total_tokens.as_deref() {
                 Some("0") if requests == 0 => true,
                 Some(v) => samples > 0 && count(v).is_some(),
                 None => requests > 0 && samples == 0,
             })
         .then_some(())
+    }
+
+    fn valid_buckets(&self) -> Option<()> {
+        let buckets = self.buckets.as_ref()?;
+        let metrics = self.metrics.as_ref()?;
+        let length = match self.hours {
+            24 => 24,
+            168 => 7,
+            720 => 30,
+            _ => return None,
+        };
+        if buckets.len() != length || self.as_of_ms < i64::from(self.hours) * 3_600_000 {
+            return None;
+        }
+        let (mut requests, mut speeds) = (0_u128, 0_u128);
+        let mut tokens = None::<u128>;
+        for b in buckets {
+            let n = count(&b.requests)?;
+            requests = requests.checked_add(n)?;
+            match (&b.input_tokens, &b.output_tokens) {
+                (Some(input), Some(output)) if n > 0 => {
+                    let amount = count(input)?.checked_add(count(output)?)?;
+                    tokens = Some(tokens.unwrap_or(0).checked_add(amount)?);
+                }
+                (None, None) => (),
+                _ => return None,
+            }
+            if let Some(rate) = &b.generation {
+                speeds = speeds.checked_add(rate.valid_samples()?)?;
+            }
+        }
+        let tokens = if requests == 0 { Some(0) } else { tokens };
+        let total = match self.total_tokens.as_deref() {
+            Some(v) => Some(count(v)?),
+            None => None,
+        };
+        let measured_streams = match &metrics.generation {
+            Some(rate) => rate.valid_samples()?,
+            None => 0,
+        };
+        (requests == count(&self.requests)? && tokens == total && speeds == measured_streams)
+            .then_some(())
     }
 }
 
@@ -192,11 +249,17 @@ impl OverviewMetrics {
             ready_and_busy
                 .zip(count(&p.members))
                 .is_some_and(|(active, total)| active <= total)
-        }) && self.generation.as_ref().is_none_or(|g| {
-            count(&g.samples).is_some_and(|n| n > 0)
-                && g.tokens_per_second > 0.0
-                && g.tokens_per_second <= 1000.0
-        })
+        }) && self
+            .generation
+            .as_ref()
+            .is_none_or(|g| g.valid_samples().is_some())
+    }
+}
+
+impl GenerationRate {
+    fn valid_samples(&self) -> Option<u128> {
+        let n = count(&self.samples)?;
+        (n > 0 && self.tokens_per_second > 0.0 && self.tokens_per_second <= 1000.0).then_some(n)
     }
 }
 
@@ -271,21 +334,26 @@ impl DeviceKey {
                 .append_pair("hours", &hours.to_string());
             Ok(url)
         };
-        let (page, with_metrics) = match self
-            .observation::<Overview>(requested("overview/metrics")?)
-            .await
-        {
-            Err("device_endpoint_unavailable") => (
-                self.observation::<Overview>(requested("overview")?).await?,
-                false,
-            ),
-            response => (response?, true),
-        };
-        if page.result.metrics.is_some() != with_metrics {
-            return Err(RESPONSE);
+        for (resource, with_metrics, with_series) in [
+            ("overview/series", true, true),
+            ("overview/metrics", true, false),
+            ("overview", false, false),
+        ] {
+            match self.observation::<Overview>(requested(resource)?).await {
+                Err("device_endpoint_unavailable") if with_metrics => continue,
+                response => {
+                    let page = response?;
+                    if page.result.metrics.is_some() != with_metrics
+                        || page.result.buckets.is_some() != with_series
+                    {
+                        return Err(RESPONSE);
+                    }
+                    page.result.valid(hours).ok_or(RESPONSE)?;
+                    return Ok(page);
+                }
+            }
         }
-        page.result.valid(hours).ok_or(RESPONSE)?;
-        Ok(page)
+        Err(RESPONSE)
     }
 
     pub async fn usage(&self, filter: &UsageFilter) -> Result<DeviceUsage, &'static str> {

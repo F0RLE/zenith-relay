@@ -2,7 +2,7 @@ use super::*;
 use crate::local_pool::refresh::tests::{account, cleanup, state};
 use zenith_relay_core::{
     accounts::{AccountAuthState, AccountHealthState},
-    automations::{AccountSelector, WakeExecutionPolicy, WakeModelPolicy, WakeTrigger},
+    automations::{AccountSelector, WakeExecutionPolicy, WakeModelPolicy, WakeTask, WakeTrigger},
 };
 
 fn weekly_reset_still_current(
@@ -10,7 +10,7 @@ fn weekly_reset_still_current(
     response: &AccountQuotaRefreshResponse,
     fence: &AccountRefreshFence,
 ) -> Result<bool> {
-    super::weekly_reset_still_current(state, response, fence, &response.account.account.id)
+    super::weekly_reset_still_current(state, response, fence, fence)
 }
 
 pub(super) fn exhausted_response(state: &DesktopState) -> AccountQuotaRefreshResponse {
@@ -59,7 +59,6 @@ pub(super) fn exhausted_response(state: &DesktopState) -> AccountQuotaRefreshRes
             transitions: vec![],
             exhaustion_transitions: vec![],
         },
-        exhaustion_transitions: vec![],
     }
 }
 
@@ -184,11 +183,11 @@ async fn weekly_reserve_accepts_route_degradation_but_preserves_health_and_rule_
         None,
     ] {
         response.account.account.last_error_code = code.map(str::to_owned);
-        let (_, fence) = {
+        let fence = {
             let mut store = state.store().unwrap();
             store.upsert_account(response.account.clone()).unwrap();
             store
-                .account_refresh_scope(&response.account.account.id)
+                .account_refresh_fence(&response.account.account.id)
                 .unwrap()
         };
         assert_eq!(
@@ -197,14 +196,14 @@ async fn weekly_reserve_accepts_route_degradation_but_preserves_health_and_rule_
         );
     }
     response.account.account.last_error_code = Some("upstream_route_degraded".into());
-    let (_, fence) = {
+    let fence = {
         let mut store = state.store().unwrap();
         store.upsert_account(response.account.clone()).unwrap();
         let mut records = store.automations().clone();
         records.tasks[0].enabled = false;
         store.replace_automations(records).unwrap();
         store
-            .account_refresh_scope(&response.account.account.id)
+            .account_refresh_fence(&response.account.account.id)
             .unwrap()
     };
     assert!(!weekly_reset_still_current(&state, &response, &fence).unwrap());
@@ -341,11 +340,14 @@ async fn quota_exhaustion_wakes_only_other_enabled_weekly_reserves() {
             .unwrap()
             .is_empty()
     );
-    response.exhaustion_transitions.push(QuotaTransition {
-        window_kind: QuotaWindowKind::Primary,
-        fingerprint: "synthetic-primary-exhaustion".into(),
-        transitioned_at_ms: current_time_ms(),
-    });
+    response.quota = AccountQuotaOutcome::Updated {
+        transitions: vec![],
+        exhaustion_transitions: vec![QuotaTransition {
+            window_kind: QuotaWindowKind::Primary,
+            fingerprint: "synthetic-primary-exhaustion".into(),
+            transitioned_at_ms: current_time_ms(),
+        }],
+    };
     let targets = weekly_reserve_targets(&state, &response).unwrap();
     assert_eq!(targets.len(), 1);
     assert_eq!(
@@ -508,11 +510,11 @@ async fn five_hour_exhaustion_does_not_redeem_without_a_proven_exhausted_week() 
         }),
     ] {
         response.account.account.quota.secondary = window;
-        let (_, fence) = {
+        let fence = {
             let mut store = state.store().unwrap();
             store.upsert_account(response.account.clone()).unwrap();
             store
-                .account_refresh_scope(&response.account.account.id)
+                .account_refresh_fence(&response.account.account.id)
                 .unwrap()
         };
         assert!(weekly_exhaustion_fingerprint(&response, now).is_none());

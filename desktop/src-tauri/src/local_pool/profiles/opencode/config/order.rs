@@ -5,9 +5,6 @@ use serde::{
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-/// OpenCode keeps its generated effort keys, then appends config keys in file
-/// order. A normal `serde_json` object is a `BTreeMap`, so `max` is written
-/// before `xhigh` and the OpenCode menu follows that order.
 #[cfg(test)]
 pub(in crate::local_pool::profiles::opencode) fn serialize_config(
     config: &Map<String, Value>,
@@ -93,11 +90,7 @@ impl Serialize for OrderedJsonObject<'_> {
     where
         S: Serializer,
     {
-        let mut keys: Vec<_> = if self.parent_key == Some("variants") {
-            ordered_variant_keys(self.object_fields)
-        } else {
-            self.object_fields.keys().collect()
-        };
+        let mut keys: Vec<_> = self.object_fields.keys().collect();
         if self.parent_key == Some("models") && self.managed_provider {
             keys.sort_by_key(|key| {
                 self.model_positions
@@ -113,7 +106,7 @@ impl Serialize for OrderedJsonObject<'_> {
                 &OrderedJson {
                     json_value: &self.object_fields[key],
                     parent_key: Some(key.as_str()),
-                    managed_provider: if self.parent_key == Some("provider") {
+                    managed_provider: if self.parent_key == Some(super::PROVIDERS_KEY) {
                         super::super::protocols::managed_id(key)
                     } else {
                         self.managed_provider
@@ -124,14 +117,4 @@ impl Serialize for OrderedJsonObject<'_> {
         }
         map.end()
     }
-}
-
-fn ordered_variant_keys(variant_object: &Map<String, Value>) -> Vec<&String> {
-    let mut keys: Vec<&String> = variant_object.keys().collect();
-    keys.sort_by(|left, right| {
-        zenith_relay_core::reasoning_level_rank(left)
-            .cmp(&zenith_relay_core::reasoning_level_rank(right))
-            .then_with(|| left.as_str().cmp(right.as_str()))
-    });
-    keys
 }

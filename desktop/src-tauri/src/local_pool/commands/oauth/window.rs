@@ -1,6 +1,7 @@
 use crate::local_pool::accounts::{
     oauth::OAuthClientKind,
     oauth_flow::{OAuthFlowStart, OAuthFlowStatus},
+    proxy::ProxyPool,
 };
 use crate::local_pool::error::{ErrorCode, LocalPoolError};
 use crate::local_pool::state::DesktopState;
@@ -13,6 +14,7 @@ use tauri::{
     utils::config::WindowConfig, webview::NewWindowResponse,
 };
 use url::Url;
+use zenith_relay_core::accounts::AccountProxyHint;
 
 pub(super) mod automatic_login;
 #[cfg(windows)]
@@ -23,8 +25,6 @@ mod proxy;
 
 #[cfg(windows)]
 pub use embedded::SignInBounds;
-#[cfg(windows)]
-pub use embedded::{EditAction, EditResult};
 use proxy::{ProxyBridge, webview_proxy};
 
 const SIGN_IN_WINDOW: &str = "codex-sign-in";
@@ -144,8 +144,14 @@ pub(super) async fn open_sign_in_window(
         ));
     }
     let authorization_url = Url::parse(authorization_url).map_err(|_| window_open_error())?;
-    let navigation = SignInNavigation::new(app, start)?;
     let (webview_proxy, bridge) = webview_proxy(proxy_url).await?;
+    let proxy_hint = webview_proxy
+        .as_ref()
+        .map(|_| AccountProxyHint::LastSignIn {
+            country_code: proxy_url
+                .and_then(|url| ProxyPool::load().ok()?.checked_country_for_url(url)),
+        });
+    let navigation = SignInNavigation::new(app, start, proxy_hint)?;
     let automation = automatic_login
         .as_ref()
         .map(|_| Arc::new(AtomicBool::new(true)));
@@ -363,17 +369,6 @@ pub(super) async fn place_embedded_sign_in(
     view.place(revision, bounds).await
 }
 
-#[cfg(windows)]
-pub(super) async fn edit_embedded_sign_in(
-    login_id: &str,
-    request_id: String,
-    action: EditAction,
-    value: Option<String>,
-) -> Result<EditResult, LocalPoolError> {
-    let view = embedded_view(login_id).ok_or_else(window_open_error)?;
-    view.edit(request_id, action, value).await
-}
-
 fn build_sign_in_window(
     app: &AppHandle,
     authorization_url: Url,
@@ -430,15 +425,21 @@ struct SignInNavigation {
     login_id: String,
     redirect: Url,
     client_kind: OAuthClientKind,
+    proxy_hint: Option<AccountProxyHint>,
 }
 
 impl SignInNavigation {
-    fn new(app: &AppHandle, start: &OAuthFlowStart) -> Result<Self, LocalPoolError> {
+    fn new(
+        app: &AppHandle,
+        start: &OAuthFlowStart,
+        proxy_hint: Option<AccountProxyHint>,
+    ) -> Result<Self, LocalPoolError> {
         Ok(Self {
             app: app.clone(),
             login_id: start.login_id.clone(),
             redirect: Url::parse(&start.redirect_uri).map_err(|_| window_open_error())?,
             client_kind: start.client_kind,
+            proxy_hint,
         })
     }
 
@@ -454,14 +455,28 @@ impl SignInNavigation {
     }
 
     fn intercept_callback(&self, url: &Url) -> bool {
+        if self.client_kind == OAuthClientKind::Codex
+            && url.origin() == self.redirect.origin()
+            && url.path() == self.redirect.path()
+            && url.fragment().is_none()
+            && let Some(hint) = self.proxy_hint.clone()
+        {
+            self.app
+                .state::<DesktopState>()
+                .oauth_flow()
+                .observe_window_callback(&self.login_id, url.as_str(), hint);
+        }
         if !captures_callback_url(self.client_kind, &self.redirect, url) {
             return false;
         }
         let flow = self.app.state::<DesktopState>().oauth_flow();
         let login_id = self.login_id.clone();
         let callback_url = url.to_string();
+        let proxy_hint = self.proxy_hint.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = flow.submit_manual_callback(&login_id, &callback_url).await;
+            let _ = flow
+                .submit_window_callback(&login_id, &callback_url, proxy_hint)
+                .await;
         });
         true
     }

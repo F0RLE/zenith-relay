@@ -71,6 +71,266 @@ fn image_price_catalog() -> PricingCatalog {
     .unwrap()
 }
 
+fn image_price_event(request_id: &str) -> UsageEvent {
+    let mut image = aggregate_test_event(request_id, 1, 45, 0, None, 515);
+    image.requested_model = Some("gpt-image-test".into());
+    image.resolved_model = image.requested_model.clone();
+    image.image_usage = Some(zenith_relay_core::usage::ImageUsage {
+        input_text_tokens: Some(45),
+        input_image_tokens: Some(0),
+        output_image_tokens: Some(515),
+        output_text_tokens: Some(0),
+        generated_images: 1,
+        ..Default::default()
+    });
+    image
+}
+
+#[test]
+fn all_time_image_coverage_does_not_consume_another_models_unpriced_tokens() {
+    let database = TelemetryDb::open(Path::new(":memory:")).unwrap();
+    database.record(&image_price_event("image")).unwrap();
+    database
+        .record(&aggregate_test_event("text", 1, 10, 0, None, 20))
+        .unwrap();
+    // Legacy image components can exist without measured scalar coverage.
+    database
+        .lock_connection()
+        .unwrap()
+        .execute(
+            "UPDATE usage_candidate_rollups SET input_samples = 0, output_samples = 0, total_samples = 0
+             WHERE model = 'gpt-image-test'",
+            [],
+        )
+        .unwrap();
+
+    let catalog = image_price_catalog();
+    for include_groups in [true, false] {
+        let page = database
+            .usage_page_with_pricing(
+                &UsageQuery {
+                    include_events: Some(false),
+                    include_models: Some(include_groups),
+                    include_pool_members: Some(include_groups),
+                    ..Default::default()
+                },
+                &catalog,
+                &PricingContext::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            page.totals.api_equivalent,
+            ApiEquivalentSummary {
+                micro_usd: 15_675,
+                priced_tokens: 560,
+                unpriced_tokens: 30,
+            }
+        );
+    }
+}
+
+#[test]
+fn scoped_image_pricing_reads_both_send_branches_without_scanning_text_payloads() {
+    let database = TelemetryDb::open(Path::new(":memory:")).unwrap();
+    let mut image = image_price_event("image-current");
+    database.record(&image).unwrap();
+    image.request_id = "image-legacy".into();
+    database.record(&image).unwrap();
+    database
+        .record(&aggregate_test_event("text", 1, 10, 0, None, 20))
+        .unwrap();
+
+    let query = UsageQuery {
+        from_ms: Some(0),
+        bucket_ms: Some(3_600_000),
+        page_size: 1,
+        ..Default::default()
+    };
+    {
+        let connection = database.lock_connection().unwrap();
+        connection
+            .execute_batch(
+                "DELETE FROM request_attempts WHERE request_id = 'image-legacy';
+                 UPDATE request_logs SET created_at = CASE WHEN request_id = 'image-legacy'
+                     THEN '1970-01-01 01:00:00' ELSE '1970-01-01 00:00:00' END;
+                 UPDATE request_attempts SET created_at = '1970-01-01 00:00:00';",
+            )
+            .unwrap();
+        let filter = usage_filter(&query);
+        let sql = super::super::image_pricing::retained_image_rows_sql(&filter);
+        let plan = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(params_from_iter(filter.send_parameters()), |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n");
+        for table in ["request_attempts", "request_logs"] {
+            assert!(
+                plan.contains(&format!("COVERING INDEX {table}_usage_reads")),
+                "{plan}"
+            );
+        }
+        assert!(
+            plan.contains("SEARCH payload USING INTEGER PRIMARY KEY"),
+            "{plan}"
+        );
+    }
+    let page = database
+        .usage_page_with_pricing(&query, &image_price_catalog(), &PricingContext::default())
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.total, 3);
+    assert_eq!(page.totals.requests, 3);
+    assert_eq!(page.totals.total_tokens, 1_150);
+    assert_eq!(page.totals.api_equivalent.micro_usd, 31_350);
+    assert_eq!(page.totals.api_equivalent.priced_tokens, 1_120);
+    assert_eq!(page.buckets.len(), 2);
+    for bucket in page.buckets {
+        assert_eq!(bucket.totals.api_equivalent.micro_usd, 15_675);
+    }
+}
+
+#[test]
+fn image_period_price_does_not_sum_rounded_buckets() {
+    let database = TelemetryDb::open(Path::new(":memory:")).unwrap();
+    for (id, model, tokens, images) in [
+        ("tokens-first", "gpt-image-test", Some(1), 1),
+        ("tokens-second", "gpt-image-test", Some(1), 1),
+        ("images-first", "gpt-image-counted", None, 2),
+        ("images-second", "gpt-image-counted", None, 3),
+    ] {
+        let mut event = aggregate_test_event(id, 1, 0, 0, None, 0);
+        event.requested_model = Some(model.into());
+        event.resolved_model = event.requested_model.clone();
+        event.output_tokens = tokens;
+        event.total_tokens = tokens;
+        event.image_usage = Some(zenith_relay_core::usage::ImageUsage {
+            output_image_tokens: tokens,
+            generated_images: images,
+            ..Default::default()
+        });
+        database.record(&event).unwrap();
+    }
+    database
+        .lock_connection()
+        .unwrap()
+        .execute_batch(
+            "UPDATE request_logs SET created_at = CASE WHEN request_id LIKE '%-first'
+                 THEN '1970-01-01 00:00:00' ELSE '1970-01-01 00:01:00' END;
+             UPDATE request_attempts SET created_at = (
+                 SELECT created_at FROM request_logs WHERE request_id = request_attempts.request_id
+             );",
+        )
+        .unwrap();
+
+    let catalog = PricingCatalog::from_litellm_json(
+        r#"{
+            "gpt-image-test":{"litellm_provider":"openai","output_cost_per_image_token":0.0000004},
+            "gpt-image-counted":{"litellm_provider":"openai","output_cost_per_image":0.000002}
+        }"#,
+    )
+    .unwrap();
+    let context = PricingContext::default();
+    let query = UsageQuery {
+        from_ms: Some(0),
+        include_events: Some(false),
+        ..Default::default()
+    };
+    let period = database
+        .usage_page_with_pricing(&query, &catalog, &context)
+        .unwrap();
+    let timeline = database
+        .usage_page_with_pricing(
+            &UsageQuery {
+                bucket_ms: Some(60_000),
+                ..query
+            },
+            &catalog,
+            &context,
+        )
+        .unwrap();
+    assert_eq!(
+        timeline.totals.api_equivalent,
+        ApiEquivalentSummary {
+            micro_usd: 11,
+            priced_tokens: 2,
+            unpriced_tokens: 0,
+        }
+    );
+    assert_eq!(timeline.totals, period.totals);
+    assert_eq!(timeline.models, period.models);
+    assert_eq!(timeline.pool_members, period.pool_members);
+    assert_eq!(timeline.buckets.len(), 2);
+    for (bucket, expected_cost) in timeline.buckets.into_iter().zip([4, 6]) {
+        let value = bucket.totals.api_equivalent;
+        assert_eq!(value.micro_usd, expected_cost);
+        assert_eq!(value.priced_tokens, 1);
+        assert_eq!(value.unpriced_tokens, 0);
+    }
+}
+
+#[test]
+fn scoped_report_prices_an_image_send_even_if_the_final_result_is_text() {
+    let database = TelemetryDb::open(Path::new(":memory:")).unwrap();
+    let mut image = image_price_event("image-retry");
+    image.source_id = "image-source".into();
+    database.record(&image).unwrap();
+    let mut text = aggregate_test_event("image-retry", 2, 10, 0, None, 20);
+    text.source_id = "text-source".into();
+    database.record(&text).unwrap();
+    database
+        .lock_connection()
+        .unwrap()
+        .execute_batch(
+            "UPDATE request_logs SET created_at = '1970-01-01 00:01:00';
+             UPDATE request_attempts SET created_at = CASE attempt WHEN 1
+                  THEN '1970-01-01 00:00:00' ELSE '1970-01-01 00:01:00' END;",
+        )
+        .unwrap();
+
+    let catalog = image_price_catalog();
+    let context = PricingContext::default();
+    for bucket_ms in [None, Some(60_000)] {
+        let query = UsageQuery {
+            from_ms: Some(0),
+            bucket_ms,
+            include_events: Some(false),
+            include_models: Some(false),
+            include_pool_members: Some(false),
+            ..Default::default()
+        };
+        let page = database
+            .usage_page_with_pricing(&query, &catalog, &context)
+            .unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.totals.requests, 1);
+        assert_eq!(page.totals.api_equivalent.micro_usd, 15_675);
+        if bucket_ms.is_some() {
+            assert_eq!(page.buckets.len(), 2);
+            assert_eq!(page.buckets[0].totals.requests, 0);
+            assert_eq!(page.buckets[0].totals.api_equivalent.micro_usd, 15_675);
+            assert_eq!(page.buckets[1].totals.requests, 1);
+            assert_eq!(page.buckets[1].totals.api_equivalent.micro_usd, 0);
+        }
+        let text_only = database
+            .usage_page_with_pricing(
+                &UsageQuery {
+                    source_or_account_query: Some("text-source".into()),
+                    ..query
+                },
+                &catalog,
+                &context,
+            )
+            .unwrap();
+        assert_eq!(text_only.total, 1);
+        assert_eq!(text_only.totals.api_equivalent.micro_usd, 0);
+    }
+}
+
 #[test]
 fn image_timing_migration_backfills_retained_history_without_changing_usage() {
     let root = crate::files::test_temp_root("relay-image-timing-migration");

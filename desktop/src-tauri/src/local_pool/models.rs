@@ -1,7 +1,7 @@
 mod catalog_refresh;
 mod gateway;
 mod participant;
-mod snapshot;
+mod weekly_capacity;
 
 pub(crate) use zenith_relay_core::normalize_model_ids as normalized_values;
 
@@ -11,9 +11,9 @@ pub use gateway::{BindScope, GatewaySettings};
 pub(crate) use participant::synthetic_responses_source;
 pub use participant::{
     AutomationRecords, LocalAccountRecord, LocalGatewayKeyRecord, ProviderSourceRecord,
-    TrashedLocalAccount,
+    SignInNetwork, TrashedLocalAccount,
 };
-pub use snapshot::LocalPoolSnapshot;
+pub(crate) use weekly_capacity::WeeklyCapacityCoverage;
 pub use zenith_relay_core::accounts::AccountRouteGroup;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 14;

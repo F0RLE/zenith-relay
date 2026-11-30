@@ -9,7 +9,7 @@ use crate::local_pool::{
         },
     },
     error::{CommandError, LocalPoolError},
-    models::LocalAccountRecord,
+    models::{LocalAccountRecord, SignInNetwork},
     state::DesktopState,
 };
 
@@ -68,6 +68,8 @@ pub struct OAuthStartResponse {
     flow: OAuthFlowStart,
     embedded: bool,
     page_state: SignInPageState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sign_in_network: Option<SignInNetwork>,
 }
 
 #[tauri::command]
@@ -109,6 +111,14 @@ pub async fn start_codex_oauth(
     };
     let target_account_id = validate_oauth_target(&state, account_id.as_deref())?;
     let notes_account_id = validate_oauth_target(&state, notes_account_id.as_deref())?;
+    let sign_in_network = if let Some(account_id) = target_account_id.as_deref() {
+        state
+            .store()?
+            .account(account_id)
+            .and_then(|account| account.sign_in_network.clone())
+    } else {
+        None
+    };
     if target_account_id.is_some() && notes_account_id.is_some() {
         return Err(LocalPoolError::new(
             crate::local_pool::error::ErrorCode::InvalidState,
@@ -217,6 +227,7 @@ pub async fn start_codex_oauth(
         flow: start,
         embedded: presentation.is_embedded(),
         page_state,
+        sign_in_network,
     })
 }
 
@@ -411,30 +422,6 @@ pub(crate) fn close_embedded_sign_in() {
 
 #[cfg(windows)]
 pub use window::SignInBounds;
-#[cfg(windows)]
-pub use window::{EditAction, EditResult};
-
-#[cfg(windows)]
-#[tauri::command]
-pub async fn edit_codex_oauth_view(
-    window: tauri::WebviewWindow,
-    login_id: String,
-    request_id: String,
-    action: EditAction,
-    value: Option<String>,
-) -> CommandResult<EditResult> {
-    if !crate::tray::is_main_window_label(window.label()) {
-        return Err(LocalPoolError::new(
-            crate::local_pool::error::ErrorCode::InvalidState,
-            "The sign-in edit menu belongs to the main window.",
-        )
-        .into());
-    }
-    window::edit_embedded_sign_in(&login_id, request_id, action, value)
-        .await
-        .map_err(Into::into)
-}
-
 #[cfg(windows)]
 #[tauri::command]
 pub async fn update_codex_oauth_view(

@@ -21,9 +21,7 @@ fn client_supported(application: Application, client: WireApi) -> bool {
     match application {
         Application::Chatgpt => client == WireApi::Responses,
         Application::ClaudeDesktop => client == WireApi::Messages,
-        Application::Opencode => {
-            WireApi::ALL_NATIVE.contains(&client) && client != WireApi::GeminiInteractions
-        }
+        Application::Opencode => super::opencode::supports_client_protocol(client),
     }
 }
 
@@ -49,24 +47,7 @@ fn available_protocols(
         .collect()
 }
 
-/// Profile generation and request admission agree about upstream formats.
-/// The pool's global catalog is never narrowed by an application's preference.
-pub(super) fn filter_models(models: &mut Vec<ModelSummary>, policy: UpstreamProtocolPolicy) {
-    if policy == UpstreamProtocolPolicy::Auto {
-        return;
-    }
-    models.retain_mut(|model| {
-        if zenith_relay_core::is_image_model_id(&model.id) {
-            return true;
-        }
-        model
-            .protocol_routes
-            .retain(|route| policy.allows(route.upstream_wire_api));
-        !model.protocol_routes.is_empty()
-    });
-}
-
-pub(super) fn policy(
+fn policy(
     state: &DesktopState,
     application: Application,
 ) -> Result<UpstreamProtocolPolicy, LocalPoolError> {
@@ -212,27 +193,27 @@ mod tests {
 
     #[test]
     fn application_protocol_keys_are_distinct_reused_and_not_retired() {
-        use crate::local_pool::store::{gateway_keys, secret_store};
+        use crate::local_pool::store::{
+            gateway_keys::{ManagedGatewayKey, SYSTEM_GATEWAY_KEY_ID, retire_user_gateway_keys},
+            secret_store,
+        };
         let root = crate::files::test_temp_root("application-protocol-keys");
         let state = DesktopState::open(root.clone()).unwrap();
         let mut secrets = std::collections::BTreeSet::new();
         // Creating app keys first must not let shared-key recovery adopt one.
         for application in Application::ALL {
-            let key = gateway_keys::ensure_application_gateway_key(&state, application).unwrap();
-            assert_eq!(key.id, application.pool_key_id());
-            let secret = secret_store::load(&key.secret_ref).unwrap().unwrap();
-            assert!(secrets.insert(secret.clone()));
-            let reused = gateway_keys::ensure_application_gateway_key(&state, application).unwrap();
-            assert_eq!(reused.secret_ref, key.secret_ref);
-            assert_eq!(
-                secret_store::load(&reused.secret_ref).unwrap(),
-                Some(secret)
-            );
+            let kind = ManagedGatewayKey::Application(application);
+            let key = kind.ensure(&state).unwrap();
+            assert_eq!(key.record.id, application.pool_key_id());
+            let reused = kind.ensure(&state).unwrap();
+            assert_eq!(reused.record, key.record);
+            assert_eq!(reused.secret, key.secret);
+            assert!(secrets.insert(key.secret));
         }
-        let shared = gateway_keys::ensure_system_gateway_key(&state).unwrap();
-        assert_eq!(shared.id, gateway_keys::SYSTEM_GATEWAY_KEY_ID);
-        assert!(secrets.insert(secret_store::load(&shared.secret_ref).unwrap().unwrap()));
-        gateway_keys::retire_user_gateway_keys(&state).unwrap();
+        let shared = ManagedGatewayKey::Pool.ensure(&state).unwrap();
+        assert_eq!(shared.record.id, SYSTEM_GATEWAY_KEY_ID);
+        assert!(secrets.insert(shared.secret));
+        retire_user_gateway_keys(&state).unwrap();
         assert_eq!(state.store().unwrap().keys().len(), 4);
         for key in state.store().unwrap().keys() {
             secret_store::delete(&key.secret_ref).unwrap();

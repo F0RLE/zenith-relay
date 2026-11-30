@@ -1,11 +1,5 @@
-use std::{
-    fs,
-    io::{self, Read},
-    path::Path,
-};
-
-#[cfg(test)]
-mod tests;
+use std::{fs, io, path::Path};
+use zenith_relay_core::bounded_read;
 
 /// Bounded, no-follow read of a regular file through one validated handle.
 /// The caller still owns authorization of the containing directory and pathname.
@@ -13,7 +7,7 @@ pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Resu
     // Keep invalid-node errors stable and refuse special nodes before opening.
     // This preflight is not trusted for the later handle's type or size.
     let initial = fs::symlink_metadata(path)?;
-    if !initial.is_file() || initial.file_type().is_symlink() || initial.len() > max_bytes {
+    if !bounded_regular_file(&initial, max_bytes) {
         return Err(unsafe_file());
     }
     let mut options = fs::OpenOptions::new();
@@ -34,28 +28,17 @@ pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Resu
     // Validate and read the same handle. A growing file cannot bypass the bound.
     let file = options.open(path)?;
     let metadata = file.metadata()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(unsafe_file());
-        }
-    }
-    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > max_bytes {
+    if !bounded_regular_file(&metadata, max_bytes) {
         return Err(unsafe_file());
     }
-    read_limited(file, max_bytes)
+    bounded_read::read_bytes(file, max_bytes).map_err(|error| match error {
+        bounded_read::Error::TooLarge => unsafe_file(),
+        bounded_read::Error::Io(error) => error,
+    })
 }
 
-fn read_limited(reader: impl Read, max_bytes: u64) -> io::Result<Vec<u8>> {
-    let read_limit = max_bytes.checked_add(1).ok_or_else(unsafe_file)?;
-    let mut bytes = Vec::new();
-    reader.take(read_limit).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(unsafe_file());
-    }
-    Ok(bytes)
+fn bounded_regular_file(metadata: &fs::Metadata, max_bytes: u64) -> bool {
+    metadata.is_file() && !super::is_link_or_reparse_point(metadata) && metadata.len() <= max_bytes
 }
 
 fn unsafe_file() -> io::Error {

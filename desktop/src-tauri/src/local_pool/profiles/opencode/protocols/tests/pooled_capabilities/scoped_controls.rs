@@ -23,7 +23,7 @@ fn configured_model(models: &[ModelSummary]) -> Value {
         models,
     )
     .unwrap();
-    config["provider"][PROVIDER_ID]["models"]["opaque-model"].clone()
+    config["providers"][PROVIDER_ID]["models"]["opaque-model"]["capabilities"].clone()
 }
 
 #[test]
@@ -33,11 +33,11 @@ fn scoped_positive_controls_fill_unknown_reference_without_changing_model_rules(
     let models = projected_models(&[positive_source()], &metadata, &BTreeMap::new());
     let before = models.clone();
     let configured = configured_model(&models);
-    assert_eq!(configured["tool_call"], true);
-    assert_eq!(configured["reasoning"], true);
-    for level in ["low", "high"] {
-        assert_eq!(configured["variants"][level]["reasoningEffort"], level);
-    }
+    assert_eq!(configured["tools"], true);
+    assert_eq!(
+        configured["reasoning"],
+        json!({"supported":true,"effort":["low","high"]})
+    );
     assert_eq!(models, before);
     assert_eq!(metadata.capabilities_for("opaque-model").tool_call, None);
     assert_eq!(metadata.capabilities_for("opaque-model").reasoning, None);
@@ -60,14 +60,13 @@ fn source_only_efforts_obey_raw_pool_policy_even_when_model_rules_have_no_enum()
         assert!(summary.reasoning_supported_levels.is_empty());
         assert!(summary.reasoning_allowed_levels.is_empty());
         let configured = configured_model(&models);
-        assert_eq!(configured["reasoning"], true);
-        assert_eq!(configured["tool_call"], true);
-        assert_eq!(configured["variants"]["low"]["disabled"], true);
-        if allowed == ["HIGH"] {
-            assert_eq!(configured["variants"]["high"]["reasoningEffort"], "high");
+        assert_eq!(configured["tools"], true);
+        let reasoning = if allowed == ["HIGH"] {
+            json!({"supported":true,"effort":["high"]})
         } else {
-            assert_eq!(configured["variants"]["high"]["disabled"], true);
-        }
+            json!({"supported":true})
+        };
+        assert_eq!(configured["reasoning"], reasoning);
         assert_eq!(models, before);
     }
 }
@@ -80,11 +79,8 @@ fn positive_endpoint_evidence_cannot_revive_reference_denials() {
     .unwrap();
     let models = projected_models(&[positive_source()], &metadata, &BTreeMap::new());
     let configured = configured_model(&models);
-    assert_eq!(configured["tool_call"], false);
-    assert_eq!(configured["reasoning"], false);
-    for level in ["low", "high"] {
-        assert_eq!(configured["variants"][level]["disabled"], true);
-    }
+    assert_eq!(configured["tools"], false);
+    assert_eq!(configured["reasoning"], json!({"supported":false}));
 }
 
 #[test]
@@ -97,15 +93,7 @@ fn reasoning_without_endpoint_enum_retains_default_without_inventing_variants() 
     }
     let models = projected_models(&[source], &metadata, &BTreeMap::new());
     let configured = configured_model(&models);
-    assert_eq!(configured["reasoning"], true);
-    for level in ["low", "medium", "high"] {
-        assert_eq!(configured["variants"][level]["disabled"], true);
-        assert!(
-            configured["variants"][level]
-                .get("reasoningEffort")
-                .is_none()
-        );
-    }
+    assert_eq!(configured["reasoning"], json!({"supported":true}));
 }
 
 #[test]
@@ -117,8 +105,5 @@ fn disjoint_endpoint_efforts_do_not_restore_reference_variants() {
     }
     let models = projected_models(&[source], &metadata, &BTreeMap::new());
     let configured = configured_model(&models);
-    assert_eq!(configured["reasoning"], true);
-    for level in ["low", "medium", "high"] {
-        assert_eq!(configured["variants"][level]["disabled"], true);
-    }
+    assert_eq!(configured["reasoning"], json!({"supported":true}));
 }

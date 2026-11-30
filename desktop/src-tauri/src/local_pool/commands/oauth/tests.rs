@@ -6,7 +6,7 @@ use crate::local_pool::{
         },
         oauth::CodexOAuthClient,
         oauth_flow::{OAuthFlowStart, OAuthFlowStatus},
-        records::{self, new_account_record},
+        records::new_account_record,
     },
     error::ErrorCode,
     models::LocalAccountRecord,
@@ -42,8 +42,11 @@ fn sign_in_presentation_accepts_the_renderer_contract() {
 fn prepared_sign_in_reports_a_closed_page_without_changing_flow_status() {
     use super::{OAuthStartResponse, SignInPageState};
     use crate::local_pool::accounts::oauth::OAuthClientKind;
+    use crate::local_pool::models::SignInNetwork;
+    use serde_json::json;
+    use zenith_relay_core::accounts::AccountProxyHint;
 
-    let response = OAuthStartResponse {
+    let mut response = OAuthStartResponse {
         flow: OAuthFlowStart {
             login_id: "synthetic-login".into(),
             authorization_url: "https://auth.example.test/authorize".into(),
@@ -57,12 +60,26 @@ fn prepared_sign_in_reports_a_closed_page_without_changing_flow_status() {
         },
         embedded: true,
         page_state: SignInPageState::Closed,
+        sign_in_network: None,
     };
-    let value = serde_json::to_value(response).unwrap();
+    let value = serde_json::to_value(&response).unwrap();
     assert_eq!(value["embedded"], true);
     assert_eq!(value["pageState"], "closed");
     assert_eq!(value["loginId"], "synthetic-login");
     assert_eq!(value["status"], "pending");
+    assert!(value.get("signInNetwork").is_none());
+
+    response.sign_in_network = Some(SignInNetwork {
+        from_file: true,
+        hint: AccountProxyHint::CheckedProxy {
+            country_code: "DE".into(),
+        },
+    });
+    let value = serde_json::to_value(response).unwrap();
+    assert_eq!(
+        value["signInNetwork"],
+        json!({"fromFile": true, "hint": {"kind": "checked_proxy", "countryCode": "DE"}})
+    );
 }
 
 #[test]
@@ -167,10 +184,7 @@ use super::checkpoint::{
     COMPLETION_CHECKPOINT_VERSION, OAuthCompletionCheckpoint, decode_completion_checkpoint,
     encode_completion_checkpoint,
 };
-use super::completion::{
-    completion_rollback_owns_state, next_completion_generation,
-    restore_attempted_completion_credentials_if_current,
-};
+use super::completion::next_completion_generation;
 use super::flow::validated_authorization_url;
 
 use zenith_relay_core::providers::chatgpt::ModelDiscoveryFailureCode;
@@ -546,13 +560,10 @@ fn duplicate_identity_preserves_local_id_and_user_settings() {
     current.cooldowns.insert("gpt-test".into(), 900);
     current.consecutive_failures = 3;
 
-    let credentials = CredentialStore::from_backend(NativeSecretBackend);
-    let identity_hash =
-        records::identity_hash("provider-account", None, Some("private@example.test"));
-    let existing =
-        find_existing_account(std::slice::from_ref(&current), &credentials, &identity_hash)
-            .unwrap()
-            .unwrap();
+    let checkpoint = native_checkpoint("provider-account", None, "private@example.test");
+    let existing = find_existing_account(std::slice::from_ref(&current), &checkpoint, |_| Ok(None))
+        .unwrap()
+        .unwrap();
     let mut updated_account = account("account_existing", "provider-account", "new-refresh");
     updated_account.models = vec!["new-model".into()];
     preserve_existing_settings(&mut updated_account, existing, OAuthClientKind::Codex);
@@ -650,12 +661,102 @@ fn duplicate_identity_conflict_is_redacted() {
         account("account_one", provider_account_id, "refresh-one"),
         account("account_two", provider_account_id, "refresh-two"),
     ];
-    let credentials = CredentialStore::from_backend(NativeSecretBackend);
-    let identity_hash =
-        records::identity_hash(provider_account_id, None, Some("private@example.test"));
-    let error = find_existing_account(&accounts, &credentials, &identity_hash).unwrap_err();
+    let checkpoint = native_checkpoint(provider_account_id, None, "private@example.test");
+    let error = find_existing_account(&accounts, &checkpoint, |_| Ok(None)).unwrap_err();
     assert!(matches!(error.code, ErrorCode::RecoveryRequired));
     assert!(!format!("{error:?} {error}").contains(provider_account_id));
+}
+
+#[test]
+fn changed_email_reuses_the_original_account_id() {
+    let mut checkpoint = native_checkpoint("workspace", Some("member"), "old@example.test");
+    checkpoint.client_kind = crate::local_pool::accounts::oauth::OAuthClientKind::ExcelBps;
+    let saved = checkpoint.to_credentials("original", 1).unwrap();
+    let mut record = new_account_record(&saved, AccountAuthMode::OAuth, Vec::new(), 0, 1).unwrap();
+    record.account.in_pool = true;
+    record.account.last_used_at_ms = Some(150);
+    checkpoint.email = Some("new@example.test".into());
+    assert_ne!(
+        record.account.identity.identity_hash,
+        checkpoint.identity_hash()
+    );
+
+    let existing = find_existing_account(std::slice::from_ref(&record), &checkpoint, |_| {
+        Ok(Some(saved.clone()))
+    })
+    .unwrap()
+    .unwrap();
+    let fresh = checkpoint.to_credentials(&existing.account.id, 2).unwrap();
+    let mut updated = new_account_record(&fresh, AccountAuthMode::OAuth, Vec::new(), 0, 2).unwrap();
+    preserve_existing_settings(&mut updated, existing, saved.oauth_client_kind());
+    assert_eq!(updated.account.id, "original");
+    assert_eq!(updated.account.last_used_at_ms, Some(150));
+    assert!(updated.account.in_pool);
+    assert_eq!(fresh.email(), Some("new@example.test"));
+}
+
+#[test]
+fn same_email_never_overrides_a_different_saved_principal_workspace_or_client() {
+    let checkpoint = native_checkpoint("workspace", Some("member"), "owner@example.test");
+    let saved = checkpoint.to_credentials("original", 1).unwrap();
+    let record = new_account_record(&saved, AccountAuthMode::OAuth, Vec::new(), 0, 1).unwrap();
+    let mut other_principal = checkpoint.clone();
+    other_principal.provider_user_id = Some("other".into());
+    // The old email-based hashes collide, even though these are distinct users.
+    assert_eq!(other_principal.identity_hash(), checkpoint.identity_hash());
+    let mut other_workspace = checkpoint.clone();
+    other_workspace.provider_account_id = "other-workspace".into();
+    let mut other_client = checkpoint;
+    other_client.client_kind = crate::local_pool::accounts::oauth::OAuthClientKind::ExcelBps;
+    for other in [other_principal, other_workspace, other_client] {
+        assert!(!other.matches_saved_account(&record, Some(&saved)));
+        assert!(
+            find_existing_account(std::slice::from_ref(&record), &other, |_| {
+                Ok(Some(saved.clone()))
+            })
+            .unwrap()
+            .is_none()
+        );
+    }
+}
+
+#[test]
+fn matching_two_saved_connections_requires_explicit_reauthentication() {
+    let mut checkpoint = native_checkpoint("workspace", Some("member"), "old@example.test");
+    let older = checkpoint.to_credentials("original", 1).unwrap();
+    checkpoint.email = Some("new@example.test".into());
+    let newer = checkpoint.to_credentials("duplicate", 1).unwrap();
+    let accounts = [&older, &newer].map(|credentials| {
+        new_account_record(credentials, AccountAuthMode::OAuth, Vec::new(), 0, 1).unwrap()
+    });
+    let error = find_existing_account(&accounts, &checkpoint, |id| {
+        Ok(Some(if id == "original" {
+            older.clone()
+        } else {
+            newer.clone()
+        }))
+    })
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RecoveryRequired);
+    assert!(checkpoint.matches_saved_account(&accounts[0], Some(&older)));
+}
+
+#[test]
+fn legacy_login_notes_do_not_confirm_a_different_email() {
+    let mut checkpoint = native_checkpoint("workspace", None, "old@example.test");
+    let saved = checkpoint.to_credentials("original", 1).unwrap();
+    let record = new_account_record(&saved, AccountAuthMode::OAuth, Vec::new(), 0, 1).unwrap();
+    let edited = saved
+        .replace_login_notes(
+            "new@example.test".into(),
+            String::new(),
+            String::new(),
+            String::new(),
+        )
+        .unwrap();
+    assert!(checkpoint.matches_saved_account(&record, Some(&edited)));
+    checkpoint.email = Some("new@example.test".into());
+    assert!(!checkpoint.matches_saved_account(&record, Some(&edited)));
 }
 
 #[test]
@@ -686,65 +787,6 @@ fn oauth_commit_uses_the_freshest_durable_token_generation() {
 }
 
 #[test]
-fn stale_oauth_rollback_never_claims_a_newer_account_snapshot() {
-    let attempted = StoredCodexCredentials::new(
-        "account_rollback",
-        "attempted-access-secret".into(),
-        Some("attempted-refresh-secret".into()),
-        Some("attempted-id-secret".into()),
-        Some(20_000),
-        20,
-        2,
-        Some("private@example.test".into()),
-        Some("provider-account".into()),
-        None,
-        None,
-        Some("plus".into()),
-        false,
-    )
-    .unwrap();
-    let newer = StoredCodexCredentials::new(
-        "account_rollback",
-        "newer-access-secret".into(),
-        Some("newer-refresh-secret".into()),
-        Some("newer-id-secret".into()),
-        Some(30_000),
-        30,
-        3,
-        Some("private@example.test".into()),
-        Some("provider-account".into()),
-        None,
-        None,
-        Some("plus".into()),
-        false,
-    )
-    .unwrap();
-    let attempted_record = new_account_record(
-        &attempted,
-        AccountAuthMode::OAuth,
-        vec!["gpt-test".into()],
-        0,
-        20,
-    )
-    .unwrap();
-    let newer_record = new_account_record(
-        &newer,
-        AccountAuthMode::OAuth,
-        vec!["gpt-test".into()],
-        0,
-        30,
-    )
-    .unwrap();
-
-    assert!(!completion_rollback_owns_state(
-        Some(&newer),
-        &attempted,
-        newer_record.matches_rollback_snapshot(&attempted_record),
-        false,
-    ));
-}
-
-#[test]
 fn completion_ownership_allows_a_watchdog_observation_but_not_token_change() {
     let attempted = account("account_observation", "provider-account", "refresh-token");
     let mut observed = attempted.clone();
@@ -756,94 +798,28 @@ fn completion_ownership_allows_a_watchdog_observation_but_not_token_change() {
     assert!(!observed.matches_rollback_snapshot(&attempted));
 }
 
-#[test]
-fn completion_credential_compensation_never_overwrites_a_newer_snapshot() {
-    let credential_store = CredentialStore::from_backend(NativeSecretBackend);
-    let account_id = format!("account_{}", Uuid::new_v4().simple());
-    let previous = StoredCodexCredentials::new(
-        &account_id,
-        "previous-access-secret".into(),
-        Some("previous-refresh-secret".into()),
-        Some("previous-id-secret".into()),
-        Some(10_000),
-        10,
-        1,
-        Some("private@example.test".into()),
-        Some("provider-account".into()),
-        None,
-        None,
-        Some("plus".into()),
-        false,
-    )
-    .unwrap();
-    let attempted = StoredCodexCredentials::new(
-        &account_id,
-        "attempted-access-secret".into(),
-        Some("attempted-refresh-secret".into()),
-        Some("attempted-id-secret".into()),
-        Some(20_000),
-        20,
-        2,
-        Some("private@example.test".into()),
-        Some("provider-account".into()),
-        None,
-        None,
-        Some("plus".into()),
-        false,
-    )
-    .unwrap();
-    let newer = StoredCodexCredentials::new(
-        &account_id,
-        "newer-access-secret".into(),
-        Some("newer-refresh-secret".into()),
-        Some("newer-id-secret".into()),
-        Some(30_000),
-        30,
-        3,
-        Some("private@example.test".into()),
-        Some("provider-account".into()),
-        None,
-        None,
-        Some("plus".into()),
-        false,
-    )
-    .unwrap();
-
-    credential_store.save(&previous).unwrap();
-    assert!(
-        restore_attempted_completion_credentials_if_current(
-            &credential_store,
-            &account_id,
-            Some(&previous),
-            &attempted,
-        )
-        .unwrap()
-    );
-    assert!(
-        credential_store
-            .require(&account_id)
-            .unwrap()
-            .matches_snapshot(&attempted)
-    );
-
-    credential_store.save(&newer).unwrap();
-    assert!(
-        !restore_attempted_completion_credentials_if_current(
-            &credential_store,
-            &account_id,
-            Some(&previous),
-            &attempted,
-        )
-        .unwrap()
-    );
-    assert!(
-        credential_store
-            .require(&account_id)
-            .unwrap()
-            .matches_snapshot(&newer)
-    );
-
-    credential_store.delete(&account_id).unwrap();
+fn native_checkpoint(
+    workspace: &str,
+    user: Option<&str>,
+    email: &str,
+) -> OAuthCompletionCheckpoint {
+    OAuthCompletionCheckpoint {
+        version: COMPLETION_CHECKPOINT_VERSION,
+        login_id: "synthetic-login".into(),
+        client_kind: crate::local_pool::accounts::oauth::OAuthClientKind::Codex,
+        siwc: None,
+        access_token: "synthetic-access".into(),
+        refresh_token: Some("synthetic-refresh".into()),
+        id_token: Some("synthetic-id".into()),
+        expires_at_ms: Some(60_000),
+        issued_at_ms: 1,
+        email: Some(email.into()),
+        provider_account_id: workspace.into(),
+        provider_user_id: user.map(str::to_owned),
+        plan_type: Some("plus".into()),
+        subscription_active_until_ms: None,
+        account_is_fedramp: false,
+    }
 }
 
 fn account(id: &str, provider_account_id: &str, refresh_token: &str) -> LocalAccountRecord {

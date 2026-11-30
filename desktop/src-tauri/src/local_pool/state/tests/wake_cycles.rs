@@ -234,7 +234,7 @@ fn queued_usage_never_rolls_back_a_newer_credit_read() {
         updated_at_ms: Some(300),
         ..Default::default()
     });
-    apply_account_usage_state(&mut account, &event, 300, None, None, false);
+    apply_account_usage_state(&mut account, &event, 300, None, None);
     assert_eq!(account.account.quota.updated_at_ms, Some(300));
     assert_eq!(
         account.account.quota.provider_credits_observed_at_ms,
@@ -257,7 +257,6 @@ fn quota_classification_queues_refresh_without_blocking_the_account() {
         100,
         None,
         None,
-        false,
     ));
     assert_eq!(account.account.health, AccountHealthState::Healthy);
     assert_eq!(account.account.last_error_code, None);
@@ -288,28 +287,32 @@ fn account_usage_persists_natural_wake_completion_across_restart() {
     let root = temp_root("natural-use");
     let task = wake_task("task-1", WakeExecutionPolicy::Automatic);
     let state = DesktopState::open(root.clone()).unwrap();
+    let mut account = account_record("account-1");
+    account.account.token_generation = 2;
     {
         let mut store = state.store().unwrap();
         let mut automations = store.automations().clone();
         automations.tasks = vec![task.clone()];
         store
             .replace_account_state(
-                vec![account_record("account-1")],
+                vec![account.clone()],
                 vec![key_record("key-1")],
                 automations,
             )
             .unwrap();
     }
-    let account = state
-        .store()
-        .unwrap()
-        .account("account-1")
-        .unwrap()
-        .account
-        .clone();
+    state
+        .mark_weekly_reset_applied("account-1", "weekly-1")
+        .unwrap();
     assert!(matches!(
         state
-            .evaluate_wake_transition(&task, &account, &wake_transition(), &wake_policy(), 110,)
+            .evaluate_wake_transition(
+                &task,
+                &account.account,
+                &wake_transition(),
+                &wake_policy(),
+                110,
+            )
             .unwrap(),
         WakeDecision::Scheduled(_)
     ));
@@ -320,32 +323,58 @@ fn account_usage_persists_natural_wake_completion_across_restart() {
         .unwrap();
     assert!(state.is_wake_permit_active(&permit).unwrap());
 
-    (state.usage_callback())(observed_event(
-        &state,
-        account_usage_event("req-failed", false),
-    ));
+    let record = |id, success, generation| {
+        let mut event = account_usage_event(id, success);
+        event.account_token_generation = Some(generation);
+        (state.usage_callback())(observed_event(&state, event));
+    };
+    record("req-failed", false, 2);
+    record("req-stale-use", true, 1);
+    let (before_account, before_key, before_automations) = {
+        let store = state.store().unwrap();
+        let account = store.account("account-1").unwrap();
+        assert!(account.account.last_used_at_ms.is_none());
+        (
+            account.clone(),
+            store.key("key-1").unwrap().clone(),
+            store.automations().clone(),
+        )
+    };
+    assert!(state.is_wake_permit_active(&permit).unwrap());
+
+    let observer = rusqlite::Connection::open(root.join("data/database/relay.sqlite")).unwrap();
+    observer
+        .execute_batch(
+            "CREATE TRIGGER reject_usage_account BEFORE INSERT ON app_state_items
+             WHEN NEW.state_key = 'accounts'
+             BEGIN SELECT RAISE(ABORT, 'synthetic usage write failure'); END;",
+        )
+        .unwrap();
+    let read_wake = || {
+        observer
+            .query_row(
+                "SELECT value_json FROM app_state WHERE key = 'automations'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    let before_wake = read_wake();
+    record("req-uncommitted-use", true, 2);
+    assert_eq!(state.failed_usage_writes.load(Ordering::Relaxed), 1);
+    assert!(state.is_wake_permit_active(&permit).unwrap());
+    assert_eq!(read_wake(), before_wake);
     {
         let store = state.store().unwrap();
-        assert!(
-            store
-                .account("account-1")
-                .unwrap()
-                .account
-                .last_used_at_ms
-                .is_none()
-        );
-        assert!(
-            wake_coordinator(store.automations())
-                .unwrap()
-                .pending()
-                .is_empty()
-        );
+        assert_eq!(store.account("account-1"), Some(&before_account));
+        assert_eq!(store.key("key-1"), Some(&before_key));
+        assert_eq!(store.automations(), &before_automations);
     }
-    assert!(state.is_wake_permit_active(&permit).unwrap());
-    (state.usage_callback())(observed_event(
-        &state,
-        account_usage_event("req-natural-use", true),
-    ));
+    observer
+        .execute_batch("DROP TRIGGER reject_usage_account;")
+        .unwrap();
+    drop(observer);
+    record("req-natural-use", true, 2);
     assert!(!state.is_wake_permit_active(&permit).unwrap());
     assert!(
         !state
@@ -365,6 +394,11 @@ fn account_usage_persists_natural_wake_completion_across_restart() {
     drop(state);
 
     let reopened = DesktopState::open(root.clone()).unwrap();
+    assert!(
+        reopened
+            .weekly_reset_was_applied("account-1", "weekly-1")
+            .unwrap()
+    );
     let store = reopened.store().unwrap();
     assert!(
         store
@@ -515,13 +549,111 @@ fn automatic_wake_claim_does_not_claim_confirmation_cycle() {
             .unwrap(),
         0
     );
-    assert_eq!(
-        state
-            .remove_pending_wakes_for_task(&confirmation.id)
-            .unwrap(),
-        1
-    );
+    state
+        .edit_wake_tasks(|_, tasks| {
+            tasks.retain(|task| task.id != confirmation.id);
+            Ok(Some(WakeTaskEdit {
+                saved_task: None,
+                cancel_pending_for: Some(confirmation.id.clone()),
+            }))
+        })
+        .unwrap();
     assert!(state.next_automatic_wake_due().unwrap().is_none());
+    assert!(state.wake_snapshot().unwrap().pending().is_empty());
+    assert_eq!(state.store().unwrap().automations().tasks, vec![automatic]);
     drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn editing_a_wake_task_commits_the_rule_and_its_canceled_cycle_together() {
+    let root = temp_root("wake-edit-transaction");
+    let state = DesktopState::open(root.clone()).unwrap();
+    let task = wake_task("task-1", WakeExecutionPolicy::Automatic);
+    let other = wake_task("task-2", WakeExecutionPolicy::Automatic);
+    let account = account_record("account-1");
+    {
+        let mut store = state.store().unwrap();
+        let mut records = store.automations().clone();
+        records.tasks = vec![task.clone(), other.clone()];
+        store
+            .replace_account_state(vec![account.clone()], Vec::new(), records)
+            .unwrap();
+    }
+    for (task, cycle) in [(&task, "cycle-1"), (&other, "cycle-2")] {
+        assert!(matches!(
+            state
+                .evaluate_wake_transition(
+                    task,
+                    &account.account,
+                    &wake_transition_with_fingerprint(cycle),
+                    &wake_policy(),
+                    110,
+                )
+                .unwrap(),
+            WakeDecision::Scheduled(_)
+        ));
+    }
+    state
+        .mark_weekly_reset_applied("account-1", "weekly-1")
+        .unwrap();
+    let before = state.store().unwrap().automations().clone();
+    let observer = rusqlite::Connection::open(root.join("data/database/relay.sqlite")).unwrap();
+    observer
+        .execute_batch(
+            "CREATE TABLE synthetic_wake_writes (written INTEGER);
+             CREATE TRIGGER count_wake_write AFTER UPDATE ON app_state
+             WHEN NEW.key = 'automations'
+             BEGIN INSERT INTO synthetic_wake_writes VALUES (1); END;
+             CREATE TRIGGER reject_wake_edit BEFORE UPDATE ON app_state
+             WHEN NEW.key = 'automations' AND json_extract(NEW.value_json, '$.tasks[0].name') = 'edited'
+             BEGIN SELECT RAISE(ABORT, 'synthetic wake edit failure'); END;",
+        )
+        .unwrap();
+    let edit = |_: &LocalPoolStore, tasks: &mut Vec<WakeTask>| {
+        tasks[0].name = "edited".into();
+        Ok(Some(WakeTaskEdit {
+            saved_task: Some(tasks[0].clone()),
+            cancel_pending_for: Some(task.id.clone()),
+        }))
+    };
+    assert!(state.edit_wake_tasks(|_, _| Ok(None)).unwrap().is_none());
+    assert!(state.edit_wake_tasks(edit).is_err());
+    assert_eq!(*state.store().unwrap().automations(), before);
+    assert_eq!(state.wake_snapshot().unwrap().pending().len(), 2);
+
+    observer
+        .execute_batch("DROP TRIGGER reject_wake_edit;")
+        .unwrap();
+    state.edit_wake_tasks(edit).unwrap();
+    let writes: i64 = observer
+        .query_row("SELECT COUNT(*) FROM synthetic_wake_writes", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(writes, 1);
+    drop(observer);
+    drop(state);
+
+    let reopened = DesktopState::open(root.clone()).unwrap();
+    {
+        let store = reopened.store().unwrap();
+        let records = store.automations();
+        assert_eq!(records.tasks[0].name, "edited");
+        assert_eq!(records.tasks[1], other);
+        let history = records.state.history();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].task_id, task.id);
+        assert_eq!(history[0].error_code.as_deref(), Some("wake_task_canceled"));
+    }
+    let permits = reopened.claim_due_automatic_wakes(110, 2).unwrap();
+    assert_eq!(permits.len(), 1);
+    assert_eq!(permits[0].task_id, other.id);
+    assert!(
+        reopened
+            .weekly_reset_was_applied("account-1", "weekly-1")
+            .unwrap()
+    );
+    drop(reopened);
     std::fs::remove_dir_all(root).unwrap();
 }

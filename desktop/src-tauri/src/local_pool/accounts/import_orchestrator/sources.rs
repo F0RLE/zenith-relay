@@ -1,5 +1,4 @@
 mod identity;
-mod persist;
 mod record;
 
 #[cfg(test)]
@@ -7,12 +6,15 @@ pub(crate) use identity::source_identity_key;
 pub(crate) use identity::{
     find_existing_source, imported_source_base_url, imported_source_wire_api,
 };
-pub(crate) use persist::persist_imported_source;
 pub(crate) use record::{ImportedSourceRecordInput, imported_source_record};
 
 use super::{ImportItemError, ItemResult};
-use crate::local_pool::models::ProviderSourceRecord;
-use crate::local_pool::state::DesktopState;
+use crate::local_pool::{
+    error::ErrorCode,
+    models::ProviderSourceRecord,
+    source_connection::{self, SourceKeyChange, SourceKeyError},
+    state::DesktopState,
+};
 use chrono::Utc;
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -64,14 +66,14 @@ pub(crate) async fn import_source_item(
         api_key: api_key.clone(),
         wire_api,
         models: requested_models,
-        proxy_url: existing
-            .as_ref()
-            .map(crate::local_pool::commands::connections::source_proxy_url)
-            .transpose()
-            .map_err(|_| {
-                ImportItemError::new(error_codes::SOURCE_INVALID, "source proxy is not available")
-            })?
-            .flatten(),
+        proxy_url: source_connection::proxy_url(
+            existing
+                .as_ref()
+                .and_then(|source| source.proxy_id.as_deref()),
+        )
+        .map_err(|_| {
+            ImportItemError::new(error_codes::SOURCE_INVALID, "source proxy is not available")
+        })?,
     };
     runtime_source.validate().map_err(|_| {
         ImportItemError::new(error_codes::SOURCE_INVALID, "imported source is invalid")
@@ -129,7 +131,34 @@ pub(crate) async fn import_source_item(
             "imported source protocol binding is invalid",
         )
     })?;
-    persist_imported_source(state, &imported_source, &api_key, existing.as_ref()).await?;
+    source_connection::save_source_key(state, &imported_source, &api_key, SourceKeyChange::Import)
+        .await
+        .map_err(source_key_import_error)?;
     crate::diagnostics::breadcrumb("source-import", "item_completed", &[]);
     Ok(imported_source)
+}
+
+fn source_key_import_error(error: SourceKeyError) -> ImportItemError {
+    let (error, code, message) = match error {
+        SourceKeyError::Secret(error) => (
+            error,
+            error_codes::SOURCE_SECRET_STORE_FAILED,
+            "could not save source credentials",
+        ),
+        SourceKeyError::Store(error) => (
+            error,
+            error_codes::SOURCE_STORE_FAILED,
+            "could not save source record",
+        ),
+        SourceKeyError::Gateway(error) => (
+            error,
+            error_codes::GATEWAY_SYNC_FAILED,
+            "failed to apply source to the local gateway",
+        ),
+    };
+    if error.code == ErrorCode::RecoveryRequired {
+        ImportItemError::recovery("source import requires recovery")
+    } else {
+        ImportItemError::new(code, message)
+    }
 }

@@ -4,7 +4,9 @@ use axum::{Json, Router, routing::get};
 use std::fs;
 use tokio::net::TcpListener;
 use url::Url;
+use zenith_relay_core::providers::chatgpt::parse_subscription_timestamp_text;
 
+mod bundle_transfer;
 mod proxy_transfer;
 
 #[tokio::test]
@@ -66,6 +68,8 @@ async fn siwc_import_round_trip_is_inactive_preserves_registration_and_never_pro
     let registration = stored.siwc_registration().unwrap();
     assert_eq!(registration.client_id, "oaiapp_synthetic_import");
     assert!(registration.requires_reauthentication);
+    assert_eq!(stored.access_token(), "synthetic-siwc-access");
+    assert_eq!(stored.refresh_token(), Some("synthetic-siwc-refresh"));
     assert!(stored.authorization(current_time_ms()).is_err());
     assert!(crate::local_pool::accounts::records::require_plan_permission(&stored).is_err());
     let document = crate::local_pool::accounts::export_ops::build_local_account_export_document(
@@ -336,7 +340,7 @@ async fn prepared_import_keeps_both_expiries_in_the_reparsed_credential() {
             reparsed.preview.rows[0]
                 .subscription_expires_at
                 .as_deref()
-                .and_then(super::super::parse_subscription_timestamp_ms),
+                .and_then(parse_subscription_timestamp_text),
             material.subscription_active_until_ms,
         );
     }

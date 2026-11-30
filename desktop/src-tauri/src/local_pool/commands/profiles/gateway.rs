@@ -1,4 +1,6 @@
 use super::*;
+use crate::launcher::settings::Application;
+use crate::local_pool::store::gateway_keys::{LoadedGatewayKey, ManagedGatewayKey};
 
 mod oauth_binding;
 use oauth_binding::resolve_gateway_oauth_binding;
@@ -7,7 +9,7 @@ use oauth_binding::resolve_gateway_oauth_binding;
 pub async fn update_chatgpt_interface_quota_reserve(
     input: UpdateChatgptQuotaReserveInput,
     state: State<'_, DesktopState>,
-) -> Result<LocalPoolSnapshot, CommandError> {
+) -> Result<(), CommandError> {
     let _mutation = state.setup_guard().await;
     let profile_dir = default_codex_home();
     let protected_account_id =
@@ -20,7 +22,7 @@ pub async fn update_chatgpt_interface_quota_reserve(
         };
     let old_gateway = state.store()?.gateway().clone();
     if old_gateway.chatgpt_interface_quota_reserve_basis_points == input.reserve_basis_points {
-        return state.snapshot().await.map_err(Into::into);
+        return Ok(());
     }
     let mut gateway = old_gateway;
     gateway.chatgpt_interface_quota_reserve_basis_points = input.reserve_basis_points;
@@ -34,7 +36,7 @@ pub async fn update_chatgpt_interface_quota_reserve(
         input.reserve_basis_points,
     )
     .await;
-    state.snapshot().await.map_err(Into::into)
+    Ok(())
 }
 
 #[tauri::command]
@@ -44,34 +46,31 @@ pub async fn attach_codex_to_local_gateway(
     state: State<'_, DesktopState>,
 ) -> Result<ProfileActivation, CommandError> {
     let _mutation = state.setup_guard().await;
-    let key = crate::local_pool::store::gateway_keys::ensure_application_gateway_key(
-        &state,
-        crate::launcher::settings::Application::Chatgpt,
-    )?;
-    let key_id = key.id.clone();
-    let (port, reserve_basis_points, supports_websockets) = {
+    let address = state
+        .gateway
+        .address()
+        .await
+        .ok_or_else(crate::local_pool::profiles::pool_not_running)?;
+    let LoadedGatewayKey { record, secret } =
+        ManagedGatewayKey::Application(Application::Chatgpt).ensure(&state)?;
+    if !record.enabled {
+        return Err(crate::local_pool::profiles::pool_key_unavailable().into());
+    }
+    let key_id = record.id;
+    let (reserve_basis_points, supports_websockets) = {
         let store = state.store()?;
         (
-            store.gateway().port,
             store.gateway().chatgpt_interface_quota_reserve_basis_points,
             store.gateway().codex_websockets_enabled,
         )
     };
-    if !key.enabled || !super::super::pool::has_usable_pool_candidate(&state)? {
-        return Err(LocalPoolError::new(
-            ErrorCode::Conflict,
-            "managed pool is not available for any enabled candidate",
-        )
-        .into());
-    }
-    let secret = super::super::pool::ensure_local_gateway_key_secret(&key)?;
     let profile_dir = default_codex_home();
     // Validate the selection and obtain the catalog before stopping the client.
     let binding_request = gateway_oauth_binding_request(
         disable_oauth_binding.unwrap_or(false),
         bound_oauth_account_id.as_deref(),
     )?;
-    let base_url = format!("http://127.0.0.1:{port}/v1");
+    let base_url = format!("http://{address}/v1");
     let catalog = fetch_local_codex_model_catalog(&base_url, &secret).await?;
     let catalog = super::catalog::context_catalog(&state, &catalog)?;
     let stopped = stop_codex_and_sync_account(&state).await?;

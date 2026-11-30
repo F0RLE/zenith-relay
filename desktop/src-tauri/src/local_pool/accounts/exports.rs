@@ -26,6 +26,8 @@ pub struct AccountExportInput {
     pub include_proxies: bool,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub file_password: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -41,19 +43,31 @@ pub struct AccountExportResult {
 }
 
 pub fn finish_account_export(
-    document: AccountExportDocument,
+    mut document: AccountExportDocument,
     destination: AccountExportDestination,
+    password: Option<age::secrecy::SecretString>,
     app: &AppHandle,
 ) -> Result<AccountExportResult, CommandError> {
-    document.validate().map_err(LocalPoolError::invalid_state)?;
+    let file_name = if password.is_some() {
+        format!("{}.age", document.file_name)
+    } else {
+        document.file_name.clone()
+    };
     let (content, path) = match destination {
-        AccountExportDestination::Copy => (Some(document.content.clone()), None),
-        AccountExportDestination::Download => (None, write_account_export(&document, app)?),
+        AccountExportDestination::Copy => {
+            document.validate().map_err(LocalPoolError::invalid_state)?;
+            (Some(document.content), None)
+        }
+        AccountExportDestination::Download => {
+            let result = write_account_export(&document, password, app);
+            zeroize::Zeroize::zeroize(&mut document.content);
+            (None, result?)
+        }
     };
     Ok(AccountExportResult {
         format: document.format,
         account_count: document.account_count,
-        file_name: document.file_name,
+        file_name,
         content,
         path,
     })
@@ -123,6 +137,7 @@ mod tests {
     fn fixture() -> AccountExportCredential {
         AccountExportCredential {
             transfer_proxy_url: None,
+            transfer_proxy_hint: None,
             oauth_client_kind: Default::default(),
             siwc_registration: None,
             basis_points_headers: None,

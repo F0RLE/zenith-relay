@@ -1,4 +1,4 @@
-use super::{ProxyPool, account_proxy_pool_id, common_proxy_pool_id, common_proxy_url};
+use super::{ProxyPool, common_proxy_summary, common_proxy_url, selection::account_proxy_pool_id};
 use crate::local_pool::error::{LocalPoolError, Result};
 use crate::local_pool::{
     accounts::{NativeSecretBackend, credentials::CredentialStore},
@@ -46,7 +46,7 @@ pub(crate) async fn save_pool(
     if runtime.is_some() {
         let credentials = CredentialStore::from_backend(NativeSecretBackend);
         let store = state.store()?;
-        let common_proxy_id = common_proxy_pool_id(store.gateway(), pool);
+        let (_, common_proxy_id) = common_proxy_summary(store.gateway(), pool);
         for account in store.accounts() {
             if let Some(secret) = credentials
                 .load(&account.account.id)

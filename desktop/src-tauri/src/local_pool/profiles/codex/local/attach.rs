@@ -34,9 +34,9 @@ pub(in crate::local_pool::profiles::codex) fn attach_local_locked(
     let original_auth_bytes = snapshot_credentials::read_profile_auth(codex_home)?;
     let original_backup_bytes = read_optional_bytes(&backup_path)?;
     let original_catalog_bytes = read_optional_bytes(&catalog_path)?;
-    let original_config = snapshot_text(&original_config_bytes, &config_path)?.unwrap_or_default();
+    let original_config = snapshot_text(&original_config_bytes, &config_path)?;
     let original_auth = snapshot_text(&original_auth_bytes, &auth_path)?;
-    let mut document = parse_config(original_config)?;
+    let mut document = parse_config(original_config.unwrap_or_default())?;
     validate_config_shape(&document)?;
     if account_backup_for_profile(codex_home, backup_root)?.is_some() {
         return Err(LocalPoolError::new(
@@ -179,28 +179,13 @@ fn stage_managed_profile(
     catalog_path: &Path,
 ) -> Result<StagedLocalAttach> {
     let created_backup = existing_backup.is_none();
-    let mut backup = existing_backup.unwrap_or(ProfileBackup {
+    let previous_config = (!orphaned_managed_provider).then_some(&*document);
+    let mut backup = existing_backup.unwrap_or_else(|| ProfileBackup {
         version: 1,
         managed_provider_id: provider_id.to_owned(),
         projection_secret_ref: None,
-        previous_model_provider: (!orphaned_managed_provider)
-            .then(|| root_model_provider(document))
-            .flatten(),
-        previous_model_catalog_json: (!orphaned_managed_provider)
-            .then(|| root_model_catalog_json(document))
-            .flatten(),
-        previous_model: (!orphaned_managed_provider)
-            .then(|| root_model(document))
-            .flatten(),
-        previous_review_model: (!orphaned_managed_provider)
-            .then(|| root_review_model(document))
-            .flatten(),
-        previous_chatgpt_base_url: (!orphaned_managed_provider)
-            .then(|| root_chatgpt_base_url(document))
-            .flatten(),
-        previous_openai_base_url: (!orphaned_managed_provider)
-            .then(|| root_openai_base_url(document))
-            .flatten(),
+        routing: RoutingBackup::capture(previous_config),
+        previous_model_catalog_json: previous_config.and_then(root_model_catalog_json),
         previous_model_reasoning_effort: root_model_reasoning_effort(document),
         previous_auth_hash: original_auth_bytes.as_deref().map(bytes_hash),
         previous_auth_secret_ref: None,
@@ -228,25 +213,10 @@ fn stage_managed_profile(
     {
         backup.previous_model_catalog_json = root_model_catalog_json(document);
     }
-    if !created_backup && let Some(secret_ref) = backup.projection_secret_ref.as_deref() {
-        let config_before = projection::config_before(secret_ref, secrets)?
-            .as_deref()
-            .map(parse_config)
-            .transpose()?;
-        if let Some(config_before) = config_before {
-            if backup.previous_model.is_none() {
-                backup.previous_model = root_model(&config_before);
-            }
-            if backup.previous_review_model.is_none() {
-                backup.previous_review_model = root_review_model(&config_before);
-            }
-            if backup.previous_chatgpt_base_url.is_none() {
-                backup.previous_chatgpt_base_url = root_chatgpt_base_url(&config_before);
-            }
-            if backup.previous_openai_base_url.is_none() {
-                backup.previous_openai_base_url = root_openai_base_url(&config_before);
-            }
-        }
+    if let Some(secret_ref) = backup.projection_secret_ref.as_deref()
+        && let Some(config_before) = projection::load(secret_ref, secrets)?.previous_config()?
+    {
+        backup.routing.fill_missing_overrides(&config_before);
     }
     if created_backup || external_takeover || !backup.managed_model_reasoning_effort_cleared {
         backup.previous_model_reasoning_effort = root_model_reasoning_effort(document);
@@ -261,12 +231,8 @@ fn stage_managed_profile(
         backup.managed_show_ultra_picker = true;
     }
     let rebased_secret = if external_takeover {
-        backup.previous_model_provider = root_model_provider(document);
+        backup.routing = RoutingBackup::capture(Some(document));
         backup.previous_model_catalog_json = external_model_catalog(document, &backup);
-        backup.previous_model = root_model(document);
-        backup.previous_review_model = root_review_model(document);
-        backup.previous_chatgpt_base_url = root_chatgpt_base_url(document);
-        backup.previous_openai_base_url = root_openai_base_url(document);
         backup.previous_auth_hash = original_auth_bytes.as_deref().map(bytes_hash);
         let secret_ref = backup
             .previous_auth_secret_ref
@@ -368,7 +334,7 @@ fn stage_managed_profile(
 fn commit_staged_profile(
     staged: StagedLocalAttach,
     external_takeover: bool,
-    original_config: &str,
+    original_config: Option<&str>,
     original_auth: Option<&str>,
     secrets: &impl SecretBackend,
     original_config_bytes: &Option<Vec<u8>>,
@@ -389,147 +355,98 @@ fn commit_staged_profile(
         managed_config,
         managed_auth,
     } = staged;
-    if created_backup || external_takeover {
-        let baseline = if external_takeover {
-            let mut baseline = parse_config(original_config)?;
-            remove_relay_provider_tables(&mut baseline);
-            if !RELAY_PROVIDER_IDS.contains(&backup.managed_provider_id.as_str()) {
-                remove_managed_provider(&mut baseline, &backup.managed_provider_id);
-            }
-            restore_root_string(
-                &mut baseline,
-                "model_catalog_json",
-                backup.previous_model_catalog_json.as_deref(),
-            );
-            Some(baseline.to_string())
-        } else {
-            snapshot_text(original_config_bytes, config_path)?.map(str::to_owned)
-        };
-        backup.projection_secret_ref = Some(
-            match projection::save(baseline.as_deref(), &managed_config, original_auth, secrets) {
-                Ok(secret_ref) => secret_ref,
-                Err(error) => {
-                    return Err(with_rollback(
-                        error,
-                        rollback_uncommitted_secrets(
-                            created_backup,
-                            &backup,
-                            secrets,
-                            &rebased_secret,
-                        ),
-                    ));
+    let backup_content = (|| -> Result<String> {
+        if created_backup || external_takeover {
+            let rebased_config;
+            let baseline = if external_takeover {
+                let mut baseline = parse_config(original_config.unwrap_or_default())?;
+                remove_relay_provider_tables(&mut baseline);
+                if !RELAY_PROVIDER_IDS.contains(&backup.managed_provider_id.as_str()) {
+                    remove_managed_provider(&mut baseline, &backup.managed_provider_id);
                 }
-            },
-        );
-    }
-    if let Some(secret_ref) = backup.projection_secret_ref.clone()
-        && let Err(error) = projection::record_show_ultra_picker(&secret_ref, secrets)
-    {
-        return Err(with_rollback(
-            error,
-            rollback_uncommitted_secrets(created_backup, &backup, secrets, &rebased_secret),
-        ));
-    }
-    let backup_content = match serialize_backup(&backup) {
-        Ok(content) => content,
-        Err(error) => {
-            return Err(with_rollback(
-                error,
-                rollback_uncommitted_secrets(created_backup, &backup, secrets, &rebased_secret),
-            ));
+                restore_root_string(
+                    &mut baseline,
+                    "model_catalog_json",
+                    backup.previous_model_catalog_json.as_deref(),
+                );
+                rebased_config = baseline.to_string();
+                Some(rebased_config.as_str())
+            } else {
+                original_config
+            };
+            backup.projection_secret_ref = Some(projection::save(
+                baseline,
+                &managed_config,
+                original_auth,
+                secrets,
+            )?);
+        } else if let Some(secret_ref) = backup.projection_secret_ref.as_deref() {
+            projection::record_show_ultra_picker(secret_ref, secrets)?;
         }
-    };
-    if let Err(error) = replace_if_unchanged(backup_path, original_backup_bytes, &backup_content) {
-        return Err(with_rollback(
+        let content = serialize_backup(&backup)?;
+        replace_if_unchanged(backup_path, original_backup_bytes, &content)?;
+        Ok(content)
+    })()
+    .map_err(|error| {
+        with_rollback(
             error,
             rollback_uncommitted_secrets(created_backup, &backup, secrets, &rebased_secret),
-        ));
-    }
+        )
+    })?;
 
-    if let Err(error) = apply_model_catalog_change(
-        catalog_path,
-        original_catalog_bytes,
-        catalog.as_deref(),
-        had_managed_catalog,
-    ) {
-        return Err(with_rollback(
-            error,
-            merge_rollbacks(
-                rollback_backup(
-                    created_backup,
-                    backup_path,
-                    &backup_content,
-                    original_backup_bytes,
-                    &backup,
-                    secrets,
-                ),
-                restore_secret_snapshot(&rebased_secret, secrets),
+    let rollback_saved_backup = || {
+        merge_rollbacks(
+            rollback_backup(
+                created_backup,
+                backup_path,
+                &backup_content,
+                original_backup_bytes,
+                &backup,
+                secrets,
             ),
-        ));
-    }
-
-    if let Err(error) = replace_if_unchanged(config_path, original_config_bytes, &managed_config) {
-        return Err(with_rollback(
-            error,
-            merge_rollbacks(
-                rollback_model_catalog_change(
-                    catalog_path,
-                    catalog.as_deref(),
-                    had_managed_catalog,
-                    original_catalog_bytes,
-                ),
-                merge_rollbacks(
-                    rollback_backup(
-                        created_backup,
-                        backup_path,
-                        &backup_content,
-                        original_backup_bytes,
-                        &backup,
-                        secrets,
-                    ),
-                    restore_secret_snapshot(&rebased_secret, secrets),
-                ),
-            ),
-        ));
-    }
-    if let Err(error) =
-        snapshot_credentials::update_auth(codex_home, original_auth_bytes, Some(&managed_auth))
-    {
-        let config_rollback = rollback_file(config_path, &managed_config, original_config_bytes);
-        let backup_rollback = merge_rollbacks(
+            restore_secret_snapshot(&rebased_secret, secrets),
+        )
+    };
+    let rollback_catalog_and_backup = || {
+        merge_rollbacks(
             rollback_model_catalog_change(
                 catalog_path,
                 catalog.as_deref(),
                 had_managed_catalog,
                 original_catalog_bytes,
             ),
-            merge_rollbacks(
-                rollback_backup(
-                    created_backup,
-                    backup_path,
-                    &backup_content,
-                    original_backup_bytes,
-                    &backup,
-                    secrets,
-                ),
-                restore_secret_snapshot(&rebased_secret, secrets),
-            ),
-        );
+            rollback_saved_backup(),
+        )
+    };
+    apply_model_catalog_change(
+        catalog_path,
+        original_catalog_bytes,
+        catalog.as_deref(),
+        had_managed_catalog,
+    )
+    .map_err(|error| with_rollback(error, rollback_saved_backup()))?;
+    replace_if_unchanged(config_path, original_config_bytes, &managed_config)
+        .map_err(|error| with_rollback(error, rollback_catalog_and_backup()))?;
+    if let Err(error) =
+        snapshot_credentials::update_auth(codex_home, original_auth_bytes, Some(&managed_auth))
+    {
         return Err(with_rollback(
             error,
-            merge_rollbacks(config_rollback, backup_rollback),
+            merge_rollbacks(
+                rollback_file(config_path, &managed_config, original_config_bytes),
+                rollback_catalog_and_backup(),
+            ),
         ));
     }
-    let pending_backup_bytes = backup_content.as_bytes().to_vec();
-    let mut committed_backup = backup.clone();
-    committed_backup.managed_model_catalog_path =
+    let pending_backup_bytes = backup_content.into_bytes();
+    backup.managed_model_catalog_path =
         catalog.as_ref().map(|_| portable_path_string(catalog_path));
-    committed_backup.managed_model_catalog_hash = catalog.as_deref().map(key_hash);
-    committed_backup.managed_model_catalog_pending_hash = None;
-    committed_backup.managed_model_catalog_pending_remove = false;
-    committed_backup.attach_pending = false;
-    committed_backup.restore_pending = false;
-    let committed_backup_content = serialize_backup(&committed_backup)?;
+    backup.managed_model_catalog_hash = catalog.as_deref().map(key_hash);
+    backup.managed_model_catalog_pending_hash = None;
+    backup.managed_model_catalog_pending_remove = false;
+    backup.attach_pending = false;
+    backup.restore_pending = false;
+    let committed_backup_content = serialize_backup(&backup)?;
     replace_if_unchanged(
         backup_path,
         &Some(pending_backup_bytes),

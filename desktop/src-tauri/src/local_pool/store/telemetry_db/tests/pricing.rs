@@ -36,22 +36,96 @@ fn generic_cache_write_catalog_updates_reprice_history_without_a_ttl_migration()
 }
 
 #[test]
+fn cache_write_buckets_keep_exact_ttls_and_measurement_presence() {
+    use zenith_relay_core::{
+        ApiEquivalentUsage,
+        usage::{
+            API_EQUIVALENT_AGGREGATE_SQL, API_EQUIVALENT_ARCHIVE_AGGREGATE_SQL,
+            PRICED_AGGREGATE_CACHE_WRITE_1H_TOKENS, PRICED_AGGREGATE_CACHE_WRITE_5M_TOKENS,
+            PRICED_AGGREGATE_UNKNOWN_CACHE_WRITE_TOKENS,
+        },
+    };
+
+    let connection = Connection::open_in_memory().unwrap();
+    let read = |columns: &str, ttl: Option<&str>, tokens: Option<u64>| -> [Option<i64>; 3] {
+        connection
+            .query_row(
+                &format!(
+                    "SELECT {columns} FROM (
+                        SELECT ?1 AS cache_write_ttl, ?2 AS cache_write_input_tokens,
+                            NULL AS input_tokens, NULL AS cached_input_tokens,
+                            NULL AS output_tokens, NULL AS total_tokens
+                    )"
+                ),
+                params![ttl, tokens.map(sql_u64)],
+                |row| {
+                    Ok([
+                        row.get(PRICED_AGGREGATE_CACHE_WRITE_5M_TOKENS)?,
+                        row.get(PRICED_AGGREGATE_CACHE_WRITE_1H_TOKENS)?,
+                        row.get(PRICED_AGGREGATE_UNKNOWN_CACHE_WRITE_TOKENS)?,
+                    ])
+                },
+            )
+            .unwrap()
+    };
+    for (ttl, tokens, expected) in [
+        (Some("5m"), Some(7), [Some(7), Some(0), Some(0)]),
+        (Some("1h"), Some(8), [Some(0), Some(8), Some(0)]),
+        (Some("5m, 1h"), Some(9), [Some(0), Some(0), Some(9)]),
+        (None, Some(10), [Some(0), Some(0), Some(10)]),
+        (Some("5M"), Some(11), [Some(0), Some(0), Some(11)]),
+        (Some("5m"), Some(0), [Some(0), Some(0), Some(0)]),
+        (Some("1h"), None, [Some(0), None, Some(0)]),
+        (None, None, [Some(0), Some(0), None]),
+    ] {
+        let usage = ApiEquivalentUsage::from_reported_tokens(None, None, tokens, ttl, None, None);
+        assert_eq!(
+            [
+                usage.cache_write_5m_tokens,
+                usage.cache_write_1h_tokens,
+                usage.unknown_cache_write_tokens
+            ],
+            expected,
+            "{ttl:?} {tokens:?}"
+        );
+        let expected_sql = expected.map(|count| count.map(sql_u64));
+        assert_eq!(
+            read(API_EQUIVALENT_AGGREGATE_SQL, ttl, tokens),
+            expected_sql
+        );
+        assert_eq!(
+            read(API_EQUIVALENT_ARCHIVE_AGGREGATE_SQL, ttl, tokens),
+            expected_sql.map(|count| count.or(Some(0)))
+        );
+    }
+}
+
+#[test]
 fn context_band_sql_matches_request_boundaries() {
     use zenith_relay_core::usage::{USAGE_CONTEXT_BAND_SQL, UsageContextBand};
     let connection = Connection::open_in_memory().unwrap();
     let query = format!("SELECT {USAGE_CONTEXT_BAND_SQL} FROM (SELECT ?1 AS input_tokens)");
-    for tokens in [None, Some(0)].into_iter().chain(
-        [100_000, 128_000, 200_000, 272_000, 512_000]
-            .into_iter()
-            .flat_map(|boundary| [Some(boundary), Some(boundary + 1)]),
-    ) {
+    for (tokens, expected_label) in [
+        (None, "base"),
+        (Some(0), "base"),
+        (Some(100_000), "base"),
+        (Some(100_001), "above_100k"),
+        (Some(128_000), "above_100k"),
+        (Some(128_001), "above_128k"),
+        (Some(200_000), "above_128k"),
+        (Some(200_001), "above_200k"),
+        (Some(272_000), "above_200k"),
+        (Some(272_001), "above_272k"),
+        (Some(512_000), "above_272k"),
+        (Some(512_001), "above_512k"),
+    ] {
         let label: String = connection
             .query_row(&query, [tokens.map(sql_u64)], |row| row.get(0))
             .unwrap();
-        assert_eq!(
-            label,
-            UsageContextBand::from_input_tokens(tokens).as_label()
-        );
+        let band = UsageContextBand::from_input_tokens(tokens);
+        assert_eq!(label, expected_label);
+        assert_eq!(band.as_label(), expected_label);
+        assert_eq!(UsageContextBand::from_label(&label), band);
     }
 }
 
@@ -295,23 +369,11 @@ fn source_prices_are_applied_before_same_model_usage_is_merged() {
     let source_prices = BTreeMap::from([
         (
             "source_cheap".into(),
-            BTreeMap::from([(
-                "private-model".into(),
-                zenith_relay_core::ApiModelPriceSources {
-                    provider: None,
-                    manual: Some(price(1_000_000, 2_000_000)),
-                },
-            )]),
+            BTreeMap::from([("private-model".into(), price(1_000_000, 2_000_000))]),
         ),
         (
             "source_expensive".into(),
-            BTreeMap::from([(
-                "private-model".into(),
-                zenith_relay_core::ApiModelPriceSources {
-                    provider: None,
-                    manual: Some(price(2_000_000, 4_000_000)),
-                },
-            )]),
+            BTreeMap::from([("private-model".into(), price(2_000_000, 4_000_000))]),
         ),
     ]);
     let page = database
@@ -342,25 +404,33 @@ fn source_prices_are_applied_before_same_model_usage_is_merged() {
 }
 #[test]
 fn usage_speed_rollup_ignores_buffered_outliers() {
-    let outlier = usage::usage_totals_from_sample(usage::UsageTotalsSample {
+    let outlier = usage::UsageTotalsSample {
         success: true,
         latency_ms: 50,
         generation_ms: Some(10),
-        output_tokens: Some(52),
+        tokens: usage::RollupTokenSample {
+            output: Some(52),
+            ..Default::default()
+        },
         ..usage::UsageTotalsSample::default()
-    });
+    }
+    .request_totals();
     assert_eq!(outlier.generation_output_tokens, 0);
     assert_eq!(outlier.generation_samples, 0);
     assert_eq!(outlier.speed_output_tokens, 0);
     assert_eq!(outlier.speed_duration_ms, 0);
 
-    let valid = usage::usage_totals_from_sample(usage::UsageTotalsSample {
+    let valid = usage::UsageTotalsSample {
         success: true,
         latency_ms: 100,
         generation_ms: Some(100),
-        output_tokens: Some(11),
+        tokens: usage::RollupTokenSample {
+            output: Some(11),
+            ..Default::default()
+        },
         ..usage::UsageTotalsSample::default()
-    });
+    }
+    .request_totals();
     assert_eq!(valid.generation_output_tokens, 10);
     assert_eq!(valid.generation_samples, 1);
     assert_eq!(valid.speed_output_tokens, 11);

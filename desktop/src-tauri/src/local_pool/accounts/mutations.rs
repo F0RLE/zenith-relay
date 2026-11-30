@@ -2,6 +2,7 @@ use serde::Deserialize;
 
 pub(crate) mod delete;
 pub(crate) mod edit;
+pub(in crate::local_pool) mod rollback;
 
 #[cfg(test)]
 pub(in crate::local_pool::accounts) use delete::{
@@ -23,8 +24,6 @@ pub struct UpdateAccountInput {
     pub(super) allowed_models: Option<Vec<String>>,
     #[serde(default)]
     pub(super) excluded_models: Option<Vec<String>>,
-    #[serde(default)]
-    pub(super) in_pool: Option<bool>,
     #[serde(default)]
     pub(super) draining: Option<bool>,
     #[serde(default)]

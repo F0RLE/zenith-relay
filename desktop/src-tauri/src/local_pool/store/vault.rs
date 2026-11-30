@@ -1,10 +1,10 @@
+use crate::files::stage_private_write;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
 };
@@ -229,41 +229,21 @@ fn validate_data(vault_data: &VaultData) -> Result<(), String> {
 }
 
 fn atomic_replace(path: &Path, backup: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| "secret vault path has no parent".to_string())?;
-    let temporary = parent.join(format!(".secrets-{}.tmp", uuid::Uuid::new_v4().simple()));
-    let replace_result = (|| {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary).map_err(io_error)?;
-        file.write_all(bytes).map_err(io_error)?;
-        file.sync_all().map_err(io_error)?;
-        drop(file);
-        if backup.exists() {
-            fs::remove_file(backup).map_err(io_error)?;
-        }
-        if path.exists() {
-            fs::rename(path, backup).map_err(io_error)?;
-        }
-        if let Err(error) = fs::rename(&temporary, path) {
-            if backup.exists() {
-                let _ = fs::rename(backup, path);
-            }
-            return Err(io_error(error));
-        }
-        let _ = fs::remove_file(backup);
-        Ok(())
-    })();
-    if replace_result.is_err() {
-        let _ = fs::remove_file(&temporary);
+    let staged = stage_private_write(path, bytes).map_err(io_error)?;
+    if backup.exists() {
+        fs::remove_file(backup).map_err(io_error)?;
     }
-    replace_result
+    if path.exists() {
+        fs::rename(path, backup).map_err(io_error)?;
+    }
+    if let Err(error) = staged.commit() {
+        if backup.exists() {
+            let _ = fs::rename(backup, path);
+        }
+        return Err(io_error(error));
+    }
+    let _ = fs::remove_file(backup);
+    Ok(())
 }
 
 fn ensure_directory(path: &Path) -> Result<(), String> {
@@ -325,6 +305,28 @@ mod tests {
         let missing = root.join("missing");
         assert!(Vault::read_secret(&missing, key, "proxy:pool").is_err());
         assert!(!missing.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn blocked_backup_preserves_vault_and_discards_staged_bytes() {
+        let root = crate::files::test_temp_root("vault-backup-blocked");
+        let vault = Vault::open(&root, [3; 32]).unwrap();
+        vault.save("source:example", "original").unwrap();
+        let before = fs::read(&vault.path).unwrap();
+        fs::create_dir(&vault.backup_path).unwrap();
+
+        assert!(vault.save("source:example", "replacement").is_err());
+        assert_eq!(
+            vault.load("source:example").unwrap().as_deref(),
+            Some("original")
+        );
+        assert_eq!(fs::read(&vault.path).unwrap(), before);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+
+        fs::remove_dir(&vault.backup_path).unwrap();
+        vault.save("source:example", "replacement").unwrap();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 

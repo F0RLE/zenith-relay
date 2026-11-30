@@ -2,7 +2,7 @@ use super::{DesktopState, RefreshRead, RefreshReadResult};
 use crate::local_pool::{
     accounts::{
         quota_refresh::{
-            AccountQuotaOutcome, AccountQuotaRefreshResponse, PreparedAccountAuthorization,
+            AccountQuotaOutcome, PreparedAccountAuthorization,
             prepare_account_request_authorization, read_account_models_once,
             read_account_quota_once,
         },
@@ -13,10 +13,8 @@ use crate::local_pool::{
     runtime::current_time_ms,
     store::AccountRefreshFence,
 };
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, atomic::Ordering},
-};
+use std::{collections::BTreeSet, sync::atomic::Ordering};
+use zenith_relay_core::accounts::AccountRecord;
 use zenith_relay_core::scheduler::{
     account_member_key,
     refresh::{
@@ -44,7 +42,7 @@ pub(super) async fn reconcile(state: &DesktopState) -> Result<()> {
         .iter()
         .filter(|account| account.recovery.is_none())
     {
-        let (_, fence) = store.account_refresh_scope(&account.account.id)?;
+        let fence = store.account_refresh_fence(&account.account.id)?;
         active_fence_ids.insert(fence.identity());
         for kind in [RefreshKind::Auth, RefreshKind::Quota, RefreshKind::Models] {
             register(state, account, fence.clone(), kind, true, &activity)?;
@@ -76,14 +74,14 @@ pub(crate) async fn request(
         if kind != RefreshKind::Auth {
             register(
                 state,
-                &account,
+                account,
                 fence.clone(),
                 RefreshKind::Auth,
                 false,
                 &activity,
             )?;
         }
-        register(state, &account, fence.clone(), kind, false, &activity)?;
+        register(state, account, fence.clone(), kind, false, &activity)?;
         fence
     };
     state
@@ -112,58 +110,44 @@ fn register(
         automatic: kind != RefreshKind::Auth
             && state.refresh_started.load(Ordering::Acquire)
             && state.background_session_active()
-            && super::automatic_eligible(account),
+            && account.can_monitor_quota(),
         due_now,
     };
-    let weak = Arc::downgrade(&state.owner);
-    state
-        .refresh
-        .register(registration, move |job| {
-            let (weak, fence) = (weak.clone(), fence.clone());
-            Box::pin(async move {
-                let Some(owner) = weak.upgrade() else {
-                    return RefreshResult {
-                        refresh_value: Err(super::wait_error(RefreshWaitError::Stopped)),
-                        outcome: RefreshOutcome::NoProgress,
-                    };
-                };
-                let account_state = DesktopState { owner };
-                let refresh_read = if job.kind == RefreshKind::Auth {
-                    prepare_authorization(&account_state, &fence)
-                        .await
-                        .map(|prepared| RefreshRead::Authorization(Box::new(prepared)))
-                } else {
-                    execute(&account_state, &fence, &job).await
-                };
-                let outcome = match &refresh_read {
-                    Ok(RefreshRead::Authorization(_)) => RefreshOutcome::Success,
-                    Ok(RefreshRead::Quota(response))
-                        if !matches!(response.quota, AccountQuotaOutcome::Failed { .. }) =>
-                    {
-                        RefreshOutcome::Success
-                    }
-                    Ok(RefreshRead::Models { succeeded: true }) => RefreshOutcome::Success,
-                    _ if job.kind == RefreshKind::Auth => RefreshOutcome::NoProgress,
-                    _ => RefreshOutcome::retry_after(account_state.refresh.now_ms(), None),
-                };
-                if let Err(error) = &refresh_read {
-                    crate::diagnostics::record_error(
-                        "account-refresh",
-                        Some("refresh_failed"),
-                        &error.message,
-                        &[(
-                            "account",
-                            crate::diagnostics::hash_identifier(&fence.account_id),
-                        )],
-                    );
-                }
-                RefreshResult {
-                    refresh_value: refresh_read,
-                    outcome,
-                }
-            })
-        })
-        .map_err(super::wait_error)
+    state.register_refresh_job(registration, move |state, job| async move {
+        let refresh_read = if job.kind == RefreshKind::Auth {
+            prepare_authorization(&state, &fence)
+                .await
+                .map(|prepared| RefreshRead::Authorization(Box::new(prepared)))
+        } else {
+            execute(&state, &fence, &job).await
+        };
+        let outcome = match &refresh_read {
+            Ok(RefreshRead::Authorization(_)) => RefreshOutcome::Success,
+            Ok(RefreshRead::Quota(response))
+                if !matches!(response.quota, AccountQuotaOutcome::Failed { .. }) =>
+            {
+                RefreshOutcome::Success
+            }
+            Ok(RefreshRead::Models { succeeded: true }) => RefreshOutcome::Success,
+            _ if job.kind == RefreshKind::Auth => RefreshOutcome::NoProgress,
+            _ => RefreshOutcome::retry_after(state.refresh.now_ms(), None),
+        };
+        if let Err(error) = &refresh_read {
+            crate::diagnostics::record_error(
+                "account-refresh",
+                Some("refresh_failed"),
+                &error.message,
+                &[(
+                    "account",
+                    crate::diagnostics::hash_identifier(&fence.account_id),
+                )],
+            );
+        }
+        RefreshResult {
+            refresh_value: refresh_read,
+            outcome,
+        }
+    })
 }
 
 pub(super) async fn prepare_authorization(
@@ -225,8 +209,7 @@ pub(super) async fn execute(
     if scope.fence != *fence
         || scope.initial_account.recovery.is_some()
         || (!job.manual
-            && (!super::automatic_eligible(&scope.initial_account)
-                || !state.background_session_active()))
+            && (!scope.initial_account.can_monitor_quota() || !state.background_session_active()))
     {
         return Err(super::wait_error(RefreshWaitError::Stale));
     }
@@ -254,7 +237,11 @@ pub(super) async fn execute(
                 quota_response = verified_response;
             }
             super::automations::schedule_weekly_reserve_checks(state, &quota_response)?;
-            if let Some(delay) = reset_due_delay(&quota_response, current_time_ms()) {
+            if let Some(delay) = reset_due_delay(
+                &quota_response.account.account,
+                &quota_response.quota,
+                current_time_ms(),
+            ) {
                 state
                     .refresh
                     .schedule_after(&job.identity, RefreshKind::Quota, delay);
@@ -284,15 +271,16 @@ pub(super) async fn execute(
 }
 
 pub(in crate::local_pool) fn reset_due_delay(
-    response: &AccountQuotaRefreshResponse,
+    account: &AccountRecord,
+    quota: &AccountQuotaOutcome,
     now_ms: u64,
 ) -> Option<u64> {
-    if !matches!(response.quota, AccountQuotaOutcome::Updated { .. }) {
+    if !matches!(quota, AccountQuotaOutcome::Updated { .. }) {
         return None;
     }
     zenith_relay_core::scheduler::refresh::quota_verification_delay(
-        &response.account.account.id,
-        &response.account.account.quota,
+        &account.id,
+        &account.quota,
         now_ms,
     )
 }

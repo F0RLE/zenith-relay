@@ -1,4 +1,5 @@
 use super::*;
+use zenith_relay_core::providers::chatgpt::connector::import::imported_identity;
 
 pub(crate) async fn sync_managed_account_profile(
     state: &DesktopState,
@@ -63,8 +64,7 @@ pub(crate) async fn sync_managed_account_profile(
         .or_else(|| stored.id_token().map(str::to_string));
     let identity = imported_identity(id_token.as_deref(), Some(&update.access_token));
     if identity
-        .provider_account_id
-        .as_deref()
+        .provider_account_id()
         .is_some_and(|refreshed_account_id| refreshed_account_id != provider_account_id)
     {
         return Err(LocalPoolError::new(

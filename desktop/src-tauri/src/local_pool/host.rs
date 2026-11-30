@@ -30,6 +30,14 @@ struct RunningGateway {
     task: tauri::async_runtime::JoinHandle<()>,
 }
 
+impl RunningGateway {
+    fn retire_runtime(&self) {
+        if let Some(routes) = self.routes.borrow().as_ref() {
+            routes.runtime.retire_for_replacement();
+        }
+    }
+}
+
 struct GatewayRoutes {
     runtime: Arc<GatewayRuntime>,
     router: axum::Router,
@@ -172,15 +180,27 @@ impl GatewayManager {
             return true;
         }
         let next = GatewayRoutes::new(runtime, scope);
-        if let Some(previous) = gateway.routes.borrow().as_ref() {
-            previous.runtime.retire_for_replacement();
-        }
+        gateway.retire_runtime();
         drop(gateway.routes.send_replace(Some(next)));
         true
     }
 
     pub async fn stop(&self) {
-        let running = self.running.lock().await.take();
+        self.stop_inner(false).await;
+    }
+
+    pub(in crate::local_pool) async fn retire_and_stop(&self) {
+        self.stop_inner(true).await;
+    }
+
+    async fn stop_inner(&self, retire: bool) {
+        let running = {
+            let mut running = self.running.lock().await;
+            if retire && let Some(gateway) = running.as_ref() {
+                gateway.retire_runtime();
+            }
+            running.take()
+        };
         if let Some(running) = running {
             // Idle connection receivers must not retain the stopped runtime and its storage.
             drop(running.routes.send_replace(None));
@@ -200,6 +220,10 @@ impl GatewayManager {
     }
 
     pub async fn runtime(&self) -> Option<Arc<GatewayRuntime>> {
+        self.connection().await.map(|(_, runtime)| runtime)
+    }
+
+    pub(super) async fn connection(&self) -> Option<(SocketAddr, Arc<GatewayRuntime>)> {
         let mut running = self.running.lock().await;
         prune_finished(&mut running);
         running.as_ref().and_then(|running| {
@@ -207,7 +231,7 @@ impl GatewayManager {
                 .routes
                 .borrow()
                 .as_ref()
-                .map(|routes| routes.runtime.clone())
+                .map(|routes| (running.address, routes.runtime.clone()))
         })
     }
 }

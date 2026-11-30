@@ -1,13 +1,17 @@
 //! Desktop observation fences. Revisions are durable, monotonic and secret-free;
 //! restoring a previous record never restores permission for an older read.
 
-use super::{LocalPoolStore, serialize_state};
+use super::{
+    LocalPoolStore,
+    refresh_revisions::{advance_revision, reconcile_revisions, valid_revision_index},
+    serialize_state,
+};
 use crate::local_pool::{
     error::{ErrorCode, LocalPoolError, Result},
     models::{GatewaySettings, LocalAccountRecord},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub(super) const STATE_REFRESH_REVISIONS: &str = "account_refresh_revisions";
 
@@ -49,27 +53,15 @@ impl RefreshRevisions {
 
     pub(super) fn validate(&self, accounts: &[LocalAccountRecord]) -> Result<()> {
         if self.configuration > self.clock
-            || self.accounts.len() != accounts.len()
-            || accounts
-                .iter()
-                .map(|account| &account.account.id)
-                .collect::<BTreeSet<_>>()
-                .len()
-                != accounts.len()
-            || accounts.iter().any(|account| {
-                self.accounts
-                    .get(&account.account.id)
-                    .is_none_or(|revision| *revision == 0 || *revision > self.clock)
-            })
+            || !valid_revision_index(
+                self.clock,
+                &self.accounts,
+                accounts.iter().map(|account| account.account.id.as_str()),
+            )
         {
             return Err(invalid_revisions());
         }
         Ok(())
-    }
-
-    fn allocate_revision(&mut self) -> Result<u64> {
-        self.clock = self.clock.checked_add(1).ok_or_else(invalid_revisions)?;
-        Ok(self.clock)
     }
 
     pub(super) fn with_accounts(
@@ -77,50 +69,25 @@ impl RefreshRevisions {
         previous_accounts: &[LocalAccountRecord],
         accounts: &[LocalAccountRecord],
     ) -> Result<Self> {
-        let previous_accounts_by_id = previous_accounts
-            .iter()
-            .map(|account| (account.account.id.as_str(), account))
-            .collect::<BTreeMap<_, _>>();
-        let mut updated_revisions = self.clone();
-        updated_revisions.accounts.clear();
-        for account in accounts {
-            let account_id = &account.account.id;
-            let revision = if previous_accounts_by_id
-                .get(account_id.as_str())
-                .is_some_and(|previous_account| same_account_scope(previous_account, account))
-            {
-                self.accounts
-                    .get(account_id)
-                    .copied()
-                    .ok_or_else(invalid_revisions)?
-            } else {
-                updated_revisions.allocate_revision()?
-            };
-            if updated_revisions
-                .accounts
-                .insert(account_id.clone(), revision)
-                .is_some()
-            {
-                return Err(invalid_revisions());
-            }
-        }
-        Ok(updated_revisions)
+        let (clock, accounts) = reconcile_revisions(
+            self.clock,
+            &self.accounts,
+            previous_accounts,
+            accounts,
+            |account| account.account.id.as_str(),
+            same_account_scope,
+        )
+        .ok_or_else(invalid_revisions)?;
+        Ok(Self {
+            clock,
+            configuration: self.configuration,
+            accounts,
+        })
     }
 
-    pub(super) fn with_gateway(
-        &self,
-        previous_gateway: &GatewaySettings,
-        gateway: &GatewaySettings,
-    ) -> Result<Self> {
-        let mut updated_revisions = self.clone();
-        if previous_gateway.common_proxy_configured != gateway.common_proxy_configured
-            || previous_gateway.account_proxy_required != gateway.account_proxy_required
-            || previous_gateway.quota_request_timeout_seconds
-                != gateway.quota_request_timeout_seconds
-        {
-            updated_revisions.configuration = updated_revisions.allocate_revision()?;
-        }
-        Ok(updated_revisions)
+    fn advance_configuration(&mut self) -> Result<()> {
+        self.configuration = advance_revision(&mut self.clock).ok_or_else(invalid_revisions)?;
+        Ok(())
     }
 }
 
@@ -134,14 +101,31 @@ impl LocalPoolStore {
             .send_modify(|refresh_revision| *refresh_revision = refresh_revision.wrapping_add(1));
     }
 
-    pub(super) fn refresh_registration_changed(
+    pub(super) fn next_account_refresh_revisions(
         &self,
-        revisions: &RefreshRevisions,
-        accounts: &[LocalAccountRecord],
-    ) -> bool {
-        if revisions != &self.refresh_revisions {
-            return true;
+        accounts: Option<&[LocalAccountRecord]>,
+        gateway: Option<&GatewaySettings>,
+    ) -> Result<Option<RefreshRevisions>> {
+        let configuration_changed = gateway.is_some_and(|gateway| {
+            self.gateway.common_proxy_configured != gateway.common_proxy_configured
+                || self.gateway.account_proxy_required != gateway.account_proxy_required
+                || self.gateway.quota_request_timeout_seconds
+                    != gateway.quota_request_timeout_seconds
+        });
+        let mut revisions = match accounts {
+            Some(accounts) => self
+                .refresh_revisions
+                .with_accounts(&self.accounts, accounts)?,
+            None if configuration_changed => self.refresh_revisions.clone(),
+            None => return Ok(None),
+        };
+        if configuration_changed {
+            revisions.advance_configuration()?;
         }
+        Ok((revisions != self.refresh_revisions).then_some(revisions))
+    }
+
+    pub(super) fn refresh_eligibility_changed(&self, accounts: &[LocalAccountRecord]) -> bool {
         // Usage/quota/model observations do not trigger inventory-wide scans.
         // Fresh-login eligibility may change without an identity revision.
         self.accounts.len() != accounts.len()
@@ -163,25 +147,26 @@ impl LocalPoolStore {
     pub(crate) fn account_refresh_scope(
         &self,
         account_id: &str,
-    ) -> Result<(LocalAccountRecord, AccountRefreshFence)> {
+    ) -> Result<(&LocalAccountRecord, AccountRefreshFence)> {
         let account = self
             .account(account_id)
-            .cloned()
             .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "account not found"))?;
+        Ok((account, self.account_refresh_fence(account_id)?))
+    }
+
+    /// Looks up the revision for an account already found under the store lock.
+    pub(crate) fn account_refresh_fence(&self, account_id: &str) -> Result<AccountRefreshFence> {
         let revision = self
             .refresh_revisions
             .accounts
             .get(account_id)
             .copied()
             .ok_or_else(invalid_revisions)?;
-        Ok((
-            account,
-            AccountRefreshFence {
-                account_id: account_id.into(),
-                revision,
-                configuration_revision: self.refresh_revisions.configuration,
-            },
-        ))
+        Ok(AccountRefreshFence {
+            account_id: account_id.into(),
+            revision,
+            configuration_revision: self.refresh_revisions.configuration,
+        })
     }
 
     pub(crate) fn ensure_account_refresh_current(
@@ -200,26 +185,26 @@ impl LocalPoolStore {
     }
 
     /// The caller holds DesktopState's store lock across comparison and commit.
-    /// The callback reduces only its observation against the latest record.
+    /// The callback receives the latest record and a separate working copy.
     pub(crate) fn apply_account_refresh<T>(
         &mut self,
         expected: &AccountRefreshFence,
-        apply: impl FnOnce(&mut LocalAccountRecord) -> Result<T>,
+        apply: impl FnOnce(&LocalAccountRecord, &mut LocalAccountRecord) -> Result<T>,
     ) -> Result<AppliedAccountRefresh<T>> {
         self.ensure_account_refresh_current(expected)?;
         let previous_account = self
             .account(&expected.account_id)
-            .cloned()
             .ok_or_else(invalid_revisions)?;
         let mut account = previous_account.clone();
-        let refresh_result = apply(&mut account)?;
+        let refresh_result = apply(previous_account, &mut account)?;
         if account.account.id != previous_account.account.id
-            || !same_account_scope(&previous_account, &account)
+            || !same_account_scope(previous_account, &account)
         {
             return Err(LocalPoolError::invalid_state(
                 "refresh cannot change account configuration",
             ));
         }
+        let previous_account = previous_account.clone();
         self.upsert_account(account.clone())?;
         Ok(AppliedAccountRefresh {
             previous_account,
@@ -234,11 +219,9 @@ impl LocalPoolStore {
     pub(crate) fn invalidate_account_refresh(&mut self, account_ids: &[&str]) -> Result<()> {
         let mut updated_revisions = self.refresh_revisions.clone();
         for account_id in account_ids {
-            if updated_revisions.accounts.contains_key(*account_id) {
-                let revision = updated_revisions.allocate_revision()?;
-                updated_revisions
-                    .accounts
-                    .insert((*account_id).into(), revision);
+            if let Some(revision) = updated_revisions.accounts.get_mut(*account_id) {
+                *revision =
+                    advance_revision(&mut updated_revisions.clock).ok_or_else(invalid_revisions)?;
             }
         }
         self.persist_refresh_revisions(updated_revisions)
@@ -248,7 +231,7 @@ impl LocalPoolStore {
     /// to another must invalidate reads even when the settings boolean is equal.
     pub(crate) fn invalidate_refresh_configuration(&mut self) -> Result<()> {
         let mut updated_revisions = self.refresh_revisions.clone();
-        updated_revisions.configuration = updated_revisions.allocate_revision()?;
+        updated_revisions.advance_configuration()?;
         self.persist_refresh_revisions(updated_revisions)
     }
 

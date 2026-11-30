@@ -1,28 +1,34 @@
 use super::*;
 
 mod merge;
-#[cfg(test)]
-use merge::merge_provider;
-use merge::{existing_protocol, merge_groups, provider_with_models, set_variants};
+use merge::{existing_protocol, merge_groups, provider_with_models};
 use std::collections::BTreeMap;
 use zenith_relay_core::protocol::ModelProtocolRoute;
 
 pub(super) const GROUPS: [(WireApi, &str, &str); 4] = [
-    (WireApi::Responses, PROVIDER_ID, PROVIDER_NPM),
+    (
+        WireApi::Responses,
+        PROVIDER_ID,
+        "@opencode/ai/providers/openai-compatible/responses",
+    ),
     (
         WireApi::ChatCompletions,
         "zenith-relay-chat",
-        "@ai-sdk/openai-compatible",
+        "@opencode/ai/providers/openai-compatible",
     ),
     (
         WireApi::Messages,
         "zenith-relay-messages",
-        "@ai-sdk/anthropic",
+        "@opencode/ai/providers/anthropic-compatible",
     ),
-    (WireApi::Gemini, "zenith-relay-gemini", "@ai-sdk/google"),
+    (
+        WireApi::Gemini,
+        "zenith-relay-gemini",
+        "@opencode/ai/providers/google",
+    ),
 ];
 
-pub(super) fn supports_sdk(protocol: WireApi) -> bool {
+pub(in crate::local_pool::profiles) fn supports_sdk(protocol: WireApi) -> bool {
     GROUPS
         .iter()
         .any(|(supported, _, _)| *supported == protocol)
@@ -34,10 +40,21 @@ pub(super) fn managed_id(provider_id: &str) -> bool {
         .any(|(_, candidate_provider_id, _)| provider_id == *candidate_provider_id)
 }
 
-pub(super) fn managed_model(model: &str) -> bool {
-    model
-        .split_once('/')
-        .is_some_and(|(provider_id, _)| managed_id(provider_id))
+pub(super) fn model_selection(value: &Value) -> Option<(&str, &str)> {
+    let (provider, model) = if let Some(text) = value.as_str() {
+        let (provider, model) = text.split_once('/')?;
+        (provider, model.split_once('#').map_or(model, |(id, _)| id))
+    } else {
+        (
+            value.get("providerID")?.as_str()?,
+            value.get("model")?.as_str()?,
+        )
+    };
+    (!provider.is_empty() && !model.is_empty()).then_some((provider, model))
+}
+
+pub(super) fn managed_model(value: &Value) -> bool {
+    model_selection(value).is_some_and(|(provider, _)| managed_id(provider))
 }
 
 pub(super) fn supports_streaming(route: &ModelProtocolRoute) -> bool {
@@ -98,26 +115,12 @@ pub(super) fn provider(
     models: &[ModelSummary],
     protocol: WireApi,
 ) -> Result<Value, LocalPoolError> {
-    let mut configured = model_config_for_protocol(models, protocol);
-    for (model_id, provider_model_config) in &mut configured {
-        let model_record = models.iter().find(|model| model.id == *model_id).unwrap();
-        if !model_record.protocol_routes.is_empty() {
-            let routes = model_record
-                .protocol_routes
-                .iter()
-                .filter(|route| route.client_wire_api == protocol && supports_streaming(route))
-                .collect::<Vec<_>>();
-            restrict_capability_config(provider_model_config, |feature| {
-                !routes.is_empty()
-                    && routes.iter().all(|route| {
-                        route.features.get(&feature)
-                            == Some(&zenith_relay_core::CapabilityStatus::Unsupported)
-                    })
-            });
-        }
-        set_variants(provider_model_config, protocol);
-    }
-    provider_with_models(base, secret, configured, protocol)
+    provider_with_models(
+        base,
+        secret,
+        model_config_for_protocol(models, protocol),
+        protocol,
+    )
 }
 
 mod apply;

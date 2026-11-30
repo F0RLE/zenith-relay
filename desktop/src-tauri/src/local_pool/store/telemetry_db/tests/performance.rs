@@ -66,29 +66,35 @@ fn narrow_send_pages_preserve_filters_order_and_legacy_fallback() {
             };
             let page = database.usage_page(&query).unwrap();
             let connection = database.connection.lock().unwrap();
-            let (where_sql, mut parameters) = usage_filter(&query);
+            let filter = usage_filter(&query);
+            let where_sql = filter.where_sql();
             let expected_total: i64 = connection
                 .query_row(
                     &format!("SELECT COUNT(*) FROM usage_sends{where_sql}"),
-                    params_from_iter(parameters.iter()),
+                    params_from_iter(filter.parameters()),
                     |row| row.get(0),
                 )
                 .unwrap();
-            parameters.push(SqlValue::Integer(7));
-            parameters.push(SqlValue::Integer(i64::from(page_number - 1) * 7));
+            let pagination = [
+                SqlValue::Integer(7),
+                SqlValue::Integer(i64::from(page_number - 1) * 7),
+            ];
             let expected = connection
                 .prepare(&format!(
                     "SELECT id, request_id, attempt FROM usage_sends{where_sql}
                  ORDER BY created_at DESC, ABS(id) DESC LIMIT ? OFFSET ?"
                 ))
                 .unwrap()
-                .query_map(params_from_iter(parameters.iter()), |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, u16>(2)?,
-                    ))
-                })
+                .query_map(
+                    params_from_iter(filter.parameters().iter().chain(&pagination)),
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, u16>(2)?,
+                        ))
+                    },
+                )
                 .unwrap()
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .unwrap();
@@ -113,8 +119,8 @@ pub(super) fn reference_full_view_groups(
     query: &UsageQuery,
     key_sql: &str,
 ) -> BTreeMap<String, UsageTotals> {
-    use super::super::usage::{consumption_totals, request_totals};
-    let (where_sql, parameters) = usage_filter(query);
+    let filter = usage_filter(query);
+    let where_sql = filter.where_sql();
     let read = |table: &str| -> BTreeMap<String, UsageTotals> {
         connection
             .prepare(&format!(
@@ -122,7 +128,7 @@ pub(super) fn reference_full_view_groups(
                 zenith_relay_core::usage_total_columns_sql!()
             ))
             .unwrap()
-            .query_map(params_from_iter(parameters.iter()), |row| {
+            .query_map(params_from_iter(filter.parameters()), |row| {
                 Ok((
                     row.get(0)?,
                     UsageTotals::from_sql_counts(|column| row.get(1 + column))?,
@@ -136,8 +142,8 @@ pub(super) fn reference_full_view_groups(
     read("usage_sends")
         .into_iter()
         .map(|(key, sends)| {
-            let mut totals = request_totals(requests.get(&key).cloned().unwrap_or_default());
-            apply_usage_totals_delta(&mut totals, consumption_totals(sends), true);
+            let totals =
+                reference_merged_totals(requests.get(&key).cloned().unwrap_or_default(), sends);
             (key, totals)
         })
         .collect()
@@ -195,39 +201,46 @@ fn first_entry_uses_narrow_count_and_unaggregated_indexes() {
     let root = crate::files::test_temp_root("relay-usage-plan");
     let database = TelemetryDb::open(&root.join("usage.sqlite")).unwrap();
     let connection = database.connection.lock().unwrap();
-    let explain = |sql: &str| {
+    let explain = |sql: &str, parameters: &[SqlValue]| {
         connection
             .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
             .unwrap()
-            .query_map([], |row| row.get::<_, String>(3))
+            .query_map(params_from_iter(parameters), |row| row.get::<_, String>(3))
             .unwrap()
             .collect::<std::result::Result<Vec<_>, _>>()
             .unwrap()
             .join("\n")
     };
     let sends = super::super::usage::send_projection("1", "");
-    let plan = explain(&format!("SELECT COUNT(*) FROM ({sends})"));
+    let plan = explain(&format!("SELECT COUNT(*) FROM ({sends})"), &[]);
     assert!(
         plan.contains("COVERING INDEX request_logs_usage_reads"),
         "{plan}"
     );
-    let plan = explain(&format!(
-        "SELECT rowid AS storage_id, 1 AS is_attempt, created_at, ABS(id) AS sort_id
-         FROM request_attempts UNION ALL
-         SELECT rowid, 0, created_at, ABS(id) FROM request_logs WHERE {}
-         ORDER BY created_at DESC, sort_id DESC LIMIT 51",
-        super::super::usage::LEGACY_SEND_PREDICATE,
-    ));
-    assert!(
-        plan.contains("COVERING INDEX request_attempts_usage_reads"),
-        "{plan}"
+    for bound_legacy in [false, true] {
+        let mut parameters = Vec::new();
+        if bound_legacy {
+            parameters.extend([
+                SqlValue::Text("2026-01-01 00:00:00".into()),
+                SqlValue::Integer(1),
+            ]);
+        }
+        parameters.extend([SqlValue::Integer(51), SqlValue::Integer(0)]);
+        let plan = explain(&usage::send_page_keys_sql("", bound_legacy), &parameters);
+        assert!(
+            plan.contains("COVERING INDEX request_attempts_usage_reads"),
+            "{plan}"
+        );
+        assert!(
+            plan.contains("COVERING INDEX request_logs_usage_reads"),
+            "{plan}"
+        );
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+    let plan = explain(
+        "SELECT COUNT(*) FROM usage_sends WHERE usage_aggregate_recorded = 0",
+        &[],
     );
-    assert!(
-        plan.contains("COVERING INDEX request_logs_usage_reads"),
-        "{plan}"
-    );
-    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
-    let plan = explain("SELECT COUNT(*) FROM usage_sends WHERE usage_aggregate_recorded = 0");
     assert!(plan.contains("request_logs_unaggregated"), "{plan}");
     assert!(plan.contains("request_attempts_unaggregated"), "{plan}");
     drop(connection);

@@ -2,16 +2,18 @@ mod adapters;
 mod catalog_refresh;
 mod catalog_warning;
 mod coordination;
+mod credential_cache;
 mod paths;
 mod snapshot;
 mod subscription;
 
 pub(crate) use adapters::DesktopOAuthEvents;
 use coordination::wake_coordinator;
+pub(in crate::local_pool) use coordination::{WakeTaskEdit, commit_wake_update};
+pub(crate) use credential_cache::{AccountCredentialFacts, CachedAccountCredential};
 pub(crate) use paths::migrate_storage_layout;
-pub(crate) use snapshot::{AccountCredentialFacts, LocalRuntimeInputs, SnapshotInputs};
-#[cfg(test)]
-use snapshot::{SecretLookup, account_secret_available};
+pub(in crate::local_pool) use snapshot::LocalRuntimeInputs;
+pub(crate) use snapshot::SnapshotInputs;
 
 use super::{
     accounts::{
@@ -36,6 +38,7 @@ use zenith_relay_core::{
     automations::WakeCoordinator,
     model_metadata::{ModelMetadataCatalog, ModelMetadataCatalogLoader},
     pricing::{CatalogStatus, PricingCatalog, PricingCatalogLoader},
+    providers::chatgpt::connector::credentials::validate_pool_account,
     scheduler::refresh::{RefreshLimits, service::RefreshService},
 };
 
@@ -90,7 +93,7 @@ pub struct DesktopStateOwner {
     pub(in crate::local_pool) pool_rotation_projection:
         Mutex<Option<(u64, zenith_relay_core::protocol::PoolRotationProjection)>>,
     account_check_url: Url,
-    credential_cache: Mutex<snapshot::CredentialCache>,
+    credential_cache: Mutex<credential_cache::CredentialCache>,
 }
 
 impl DesktopState {
@@ -149,15 +152,19 @@ impl DesktopState {
         let credentials =
             super::accounts::credentials::CredentialStore::from_backend(NativeSecretBackend);
         for account in &mut accounts {
-            if account.oauth_client_kind.is_none()
-                && let Ok(Some(stored)) = credentials.load(&account.account.id)
-            {
+            if account.oauth_client_kind.is_some() && !account.account.in_pool {
+                continue;
+            }
+            // Missing credentials are not evidence for changing saved membership.
+            let Ok(Some(stored)) = credentials.load(&account.account.id) else {
+                continue;
+            };
+            if account.oauth_client_kind.is_none() {
                 account.oauth_client_kind = Some(stored.oauth_client_kind());
                 accounts_changed = true;
             }
             if account.account.in_pool
-                && super::accounts::records::can_account_join_pool(account)
-                    .is_ok_and(|eligible| !eligible)
+                && validate_pool_account(&stored, account.image_pool_enabled).is_err()
             {
                 account.account.in_pool = false;
                 account.image_pool_enabled = false;
@@ -177,11 +184,7 @@ impl DesktopState {
                 .map_err(|error| LocalPoolError::new(ErrorCode::Io, error.to_string()))?,
         );
         let wake = wake_coordinator(store.automations())?;
-        if &store.automations().state != wake.state() {
-            let mut automations = store.automations().clone();
-            automations.state = wake.state().clone();
-            store.replace_automations(automations)?;
-        }
+        store.replace_wake_state(wake.state(), None)?;
         let failed_usage_writes = Arc::new(AtomicU64::new(0));
         let failed_affinity_writes = Arc::new(AtomicU64::new(0));
         let catalog_refresh_state = Arc::new(Mutex::new(
@@ -234,7 +237,7 @@ impl DesktopState {
                 pool_rotation_projection: Mutex::new(None),
                 account_check_url: Url::parse(DEFAULT_CODEX_ACCOUNT_CHECK_ENDPOINT)
                     .expect("the built-in account-check endpoint must be valid"),
-                credential_cache: Mutex::new(snapshot::CredentialCache::default()),
+                credential_cache: Mutex::new(credential_cache::CredentialCache::default()),
             }),
         })
     }

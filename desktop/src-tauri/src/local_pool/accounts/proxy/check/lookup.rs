@@ -18,9 +18,8 @@ pub(super) async fn lookup(
     timeout: Duration,
 ) -> Result<ProxyLocation, &'static str> {
     let url = format!("{base_url}{ip}?fields=success,ip,country_code,region,city,timezone.id");
-    let body = tokio::time::timeout(timeout, proxy_check_body(proxy, &url, timeout))
+    let body = proxy_check_body(proxy, &url, timeout, None)
         .await
-        .map_err(|_| "proxy_location_unavailable")?
         .map_err(|_| "proxy_location_unavailable")?;
     parse_location(&body, ip, observed_country)
 }

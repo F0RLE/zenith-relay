@@ -1,3 +1,5 @@
+use super::{Connection, ErrorCode, LocalPoolError, Result, db_error};
+
 mod attempts;
 mod context_bands;
 mod diagnostics;
@@ -16,81 +18,124 @@ mod usage_page_order;
 mod usage_reads;
 mod weekly_capacity;
 
-pub(super) use attempts::MIGRATION_033;
-pub(super) use context_bands::migrate_032;
+#[cfg(test)]
 pub(super) use diagnostics::migrate_046;
-pub(super) use early::*;
-pub(super) use image_pricing::migrate_047;
-pub(super) use image_timing::migrate_048;
-pub(super) use image_usage::MIGRATION_038;
-pub(super) use late::*;
-pub(super) use performance_retention::MIGRATION_045;
-pub(super) use send_usage::migrate_036;
-pub(super) use service_tiers::migrate_034;
-pub(super) use state_items::MIGRATION_040;
-pub(super) use unknown_tiers::migrate_035;
+#[cfg(test)]
 pub(super) use usage_filter_reads::MIGRATION_039;
-pub(super) use usage_page_order::MIGRATION_042;
-pub(super) use usage_reads::{MIGRATION_037, MIGRATION_043, MIGRATION_044};
-pub(super) use weekly_capacity::MIGRATION_041;
+#[cfg(test)]
+pub(super) use usage_reads::MIGRATION_043;
 
-pub(super) const LOCAL_DATABASE_SCHEMA_VERSION: u32 = 48;
+use {early::*, late::*};
+
+enum Migration {
+    Sql(&'static str),
+    Custom(fn(&mut Connection) -> Result<()>),
+}
+
+impl Migration {
+    fn apply(&self, connection: &mut Connection) -> Result<()> {
+        match self {
+            Self::Sql(sql) => connection.execute_batch(sql).map_err(db_error),
+            Self::Custom(run) => run(connection),
+        }
+    }
+}
+
+use Migration::{Custom, Sql};
+
+// Slot 0 upgrades schema 0 to 1. Append new steps without changing earlier slots.
+const MIGRATIONS: &[Migration] = &[
+    Sql(MIGRATION_001),
+    Sql(MIGRATION_002),
+    Sql(MIGRATION_003),
+    Sql(MIGRATION_004),
+    Sql(MIGRATION_005),
+    Sql(MIGRATION_006),
+    Sql(MIGRATION_007),
+    Sql(MIGRATION_008),
+    Sql(MIGRATION_009),
+    Sql(MIGRATION_010),
+    Sql(MIGRATION_011),
+    Sql(MIGRATION_012),
+    Sql(MIGRATION_013),
+    Sql(MIGRATION_014),
+    Sql(MIGRATION_015),
+    Sql(MIGRATION_016),
+    Sql(MIGRATION_017),
+    Sql(MIGRATION_018),
+    Sql(MIGRATION_019),
+    Sql(MIGRATION_020),
+    Sql(MIGRATION_021),
+    Sql(MIGRATION_022),
+    Sql(MIGRATION_023),
+    Sql(MIGRATION_024),
+    Sql(MIGRATION_025),
+    Sql(MIGRATION_026),
+    Sql(MIGRATION_027),
+    Sql(MIGRATION_028),
+    Sql(MIGRATION_029),
+    Sql(MIGRATION_030),
+    Sql(MIGRATION_031),
+    Custom(context_bands::migrate_032),
+    Sql(attempts::MIGRATION_033),
+    Custom(service_tiers::migrate_034),
+    Custom(unknown_tiers::migrate_035),
+    Custom(send_usage::migrate_036),
+    Sql(usage_reads::MIGRATION_037),
+    Sql(image_usage::MIGRATION_038),
+    Sql(usage_filter_reads::MIGRATION_039),
+    Sql(state_items::MIGRATION_040),
+    Sql(weekly_capacity::MIGRATION_041),
+    Sql(usage_page_order::MIGRATION_042),
+    Sql(usage_reads::MIGRATION_043),
+    Sql(usage_reads::MIGRATION_044),
+    Sql(performance_retention::MIGRATION_045),
+    Custom(diagnostics::migrate_046),
+    Custom(image_pricing::migrate_047),
+    Custom(image_timing::migrate_048),
+];
+
+pub(super) const LOCAL_DATABASE_SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
+
+fn schema_version(connection: &Connection) -> Result<u32> {
+    connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(db_error)
+}
+
+pub(super) fn migrate_schema(connection: &mut Connection) -> Result<()> {
+    let version = schema_version(connection)?;
+    if version > LOCAL_DATABASE_SCHEMA_VERSION {
+        return Err(LocalPoolError::new(
+            ErrorCode::UnsupportedSchema,
+            format!(
+                "local database schema {version} is newer than supported schema {LOCAL_DATABASE_SCHEMA_VERSION}"
+            ),
+        ));
+    }
+    for migration in &MIGRATIONS[version as usize..] {
+        migration.apply(connection)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn prepare_schema_fixture(connection: &mut Connection, version: usize) {
+    assert_eq!(schema_version(connection).unwrap(), 0);
+    for migration in &MIGRATIONS[..version] {
+        migration.apply(connection).unwrap();
+    }
+    assert_eq!(schema_version(connection).unwrap() as usize, version);
+}
+
+#[test]
+fn migrations_record_each_version_in_order() {
+    let mut connection = Connection::open_in_memory().unwrap();
+    for (index, migration) in MIGRATIONS.iter().enumerate() {
+        migration.apply(&mut connection).unwrap();
+        assert_eq!(schema_version(&connection).unwrap() as usize, index + 1);
+    }
+}
+
 pub(super) const MAX_RESPONSE_AFFINITY_ROWS: usize = 16_384;
 pub(super) const MAX_STATE_JSON_BYTES: usize = 16 * 1024 * 1024;
-pub(super) const ARCHIVE_USAGE_SQL: &str = concat!(
-    r#"
--- Capture one stable oldest-first batch. Archiving and deleting must use
--- exactly these rows, even if the retention boundary advances meanwhile.
--- The caller owns the transaction; this temporary table never leaves SQLite.
-CREATE TEMP TABLE IF NOT EXISTS usage_retention_batch(request_id TEXT PRIMARY KEY);
-DELETE FROM usage_retention_batch;
-INSERT INTO usage_retention_batch(request_id)
-SELECT request_id FROM request_logs
-WHERE created_at < datetime('now', '-30 days')
-ORDER BY created_at, id LIMIT 256;
-INSERT INTO usage_candidate_rollups(
-    candidate_kind, candidate_id, model,
-    price_class, context_band,
-    input_tokens, input_samples, cached_input_tokens, cached_input_samples,
-    cache_write_input_tokens, cache_write_input_samples,
-    cache_write_5m_tokens, cache_write_1h_tokens, unknown_cache_write_tokens,
-    output_tokens, output_samples, total_tokens, total_samples
-)
-SELECT CASE WHEN account_id IS NULL THEN 'source' ELSE 'account' END,
-    COALESCE(account_id, source_id), COALESCE(resolved_model, requested_model, ''),
-    "#,
-    zenith_relay_core::usage_price_class_sql!(),
-    ", ",
-    zenith_relay_core::usage_context_band_sql!(),
-    r#",
-    COALESCE(SUM(input_tokens), 0), COUNT(input_tokens),
-    COALESCE(SUM(cached_input_tokens), 0), COUNT(cached_input_tokens),
-    COALESCE(SUM(cache_write_input_tokens), 0), COUNT(cache_write_input_tokens),
-    COALESCE(SUM(CASE WHEN cache_write_ttl = '5m' THEN cache_write_input_tokens ELSE 0 END), 0),
-    COALESCE(SUM(CASE WHEN cache_write_ttl = '1h' THEN cache_write_input_tokens ELSE 0 END), 0),
-    COALESCE(SUM(CASE WHEN cache_write_ttl IS NULL OR cache_write_ttl NOT IN ('5m', '1h')
-        THEN cache_write_input_tokens ELSE 0 END), 0),
-    COALESCE(SUM(output_tokens), 0), COUNT(output_tokens),
-    COALESCE(SUM(total_tokens), 0), COUNT(total_tokens)
-FROM usage_sends
-WHERE request_id IN (SELECT request_id FROM usage_retention_batch)
-    AND usage_aggregate_recorded = 0
-GROUP BY 1, 2, 3, 4, 5
-ON CONFLICT(candidate_kind, candidate_id, model, price_class, context_band) DO UPDATE SET
-    input_tokens = input_tokens + excluded.input_tokens,
-    input_samples = input_samples + excluded.input_samples,
-    cached_input_tokens = cached_input_tokens + excluded.cached_input_tokens,
-    cached_input_samples = cached_input_samples + excluded.cached_input_samples,
-    cache_write_input_tokens = cache_write_input_tokens + excluded.cache_write_input_tokens,
-    cache_write_input_samples = cache_write_input_samples + excluded.cache_write_input_samples,
-    cache_write_5m_tokens = cache_write_5m_tokens + excluded.cache_write_5m_tokens,
-    cache_write_1h_tokens = cache_write_1h_tokens + excluded.cache_write_1h_tokens,
-    unknown_cache_write_tokens = unknown_cache_write_tokens + excluded.unknown_cache_write_tokens,
-    output_tokens = output_tokens + excluded.output_tokens,
-    output_samples = output_samples + excluded.output_samples,
-    total_tokens = total_tokens + excluded.total_tokens,
-    total_samples = total_samples + excluded.total_samples;
-DELETE FROM request_logs WHERE request_id IN (SELECT request_id FROM usage_retention_batch);
-DELETE FROM usage_retention_batch;
-"#
-);

@@ -1,4 +1,5 @@
 use super::*;
+use catalog_state::{LocalBackupSnapshot, local_backup_snapshot};
 use std::path::Path;
 
 mod attach;
@@ -12,10 +13,12 @@ pub(super) fn prepare_existing_local_binding_locked(
     rebase_newer_login: bool,
     secrets: &impl SecretBackend,
 ) -> Result<()> {
-    let _ = local_backup(codex_home, backup_root)?;
-    let backup_file_path = backup_path(backup_root);
-    let backup_bytes = read_optional_bytes(&backup_file_path)?;
-    let Some(mut backup) = parse_backup_snapshot(&backup_bytes, &backup_file_path)? else {
+    let Some(LocalBackupSnapshot {
+        path: backup_file_path,
+        bytes: backup_bytes,
+        mut backup,
+    }) = local_backup_snapshot(codex_home, backup_root)?
+    else {
         return Ok(());
     };
     let profile_dir = canonical_profile_dir(codex_home)?;

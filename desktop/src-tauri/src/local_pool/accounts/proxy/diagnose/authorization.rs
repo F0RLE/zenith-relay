@@ -63,9 +63,7 @@ pub(super) async fn compare(root: &Path) -> Result<Value, &'static str> {
 }
 
 fn eligible(record: &LocalAccountRecord) -> bool {
-    record.recovery.is_none()
-        && record.account.is_automatic_quota_monitoring_eligible()
-        && !record.account.draining
+    record.can_monitor_quota() && !record.account.draining
 }
 
 fn select(root: &Path) -> Result<Selection, &'static str> {

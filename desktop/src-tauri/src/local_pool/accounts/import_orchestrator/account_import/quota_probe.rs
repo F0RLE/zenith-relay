@@ -1,13 +1,10 @@
-use super::super::{
-    ItemResult, apply_quota_outcome, credential_item_error, find_existing_account, proxy_item_error,
-};
+use super::super::{ItemResult, credential_item_error, find_existing_account, proxy_item_error};
 use crate::local_pool::accounts::NativeSecretBackend;
 use crate::local_pool::accounts::credentials::{CredentialStore, StoredCodexCredentials};
 use crate::local_pool::accounts::proxy::{common_proxy_config, effective_proxy_config};
 use crate::local_pool::accounts::quota_refresh::{
     AccountQuotaOutcome, QUOTA_COMMAND_TIMEOUT_OVERHEAD,
 };
-use crate::local_pool::accounts::quota_service::apply_quota_failure;
 use crate::local_pool::models::{GatewaySettings, LocalAccountRecord};
 use crate::local_pool::runtime::current_time_ms;
 use crate::local_pool::state::DesktopState;
@@ -15,7 +12,7 @@ use std::time::Duration;
 use zenith_relay_core::ProxyConfig;
 use zenith_relay_core::accounts::ParsedImportItem;
 use zenith_relay_core::error_codes;
-use zenith_relay_core::providers::chatgpt::{CodexQuotaClient, QuotaRefreshOutcome};
+use zenith_relay_core::providers::chatgpt::{CodexQuotaClient, connector::observations};
 use zenith_relay_core::quota::QuotaRefreshFailure;
 
 pub(in crate::local_pool::accounts::import_orchestrator) fn import_proxy(
@@ -71,53 +68,33 @@ pub(super) async fn probe_import_quota(
     request_timeout_seconds: u64,
 ) -> AccountQuotaOutcome {
     let now_ms = current_time_ms();
-    let Some(provider_account_id) = credentials.provider_account_id() else {
-        let failure = QuotaRefreshFailure::new(error_codes::INVALID_CHATGPT_ACCOUNT_ID, false);
-        apply_quota_failure(account, &failure, now_ms);
-        return AccountQuotaOutcome::Failed {
-            code: failure.code,
-            retryable: failure.retryable,
-        };
-    };
     let request_timeout = Duration::from_secs(request_timeout_seconds);
-    let client = match CodexQuotaClient::new_with_proxy_and_timeout(proxy, request_timeout) {
-        Ok(client) => client,
+    let outcome = async {
+        let provider_account_id = credentials.provider_account_id().ok_or_else(|| {
+            QuotaRefreshFailure::new(error_codes::INVALID_CHATGPT_ACCOUNT_ID, false)
+        })?;
+        let client = CodexQuotaClient::new_with_proxy_and_timeout(proxy, request_timeout)?;
+        let authorization = credentials
+            .authorization(now_ms)
+            .map_err(|_| QuotaRefreshFailure::new(error_codes::INVALID_ACCESS_TOKEN, false))?;
+        tokio::time::timeout(
+            request_timeout.saturating_add(QUOTA_COMMAND_TIMEOUT_OVERHEAD),
+            client.refresh_quota_authorized(
+                authorization,
+                provider_account_id,
+                now_ms,
+                &account.account.subscription,
+                true,
+            ),
+        )
+        .await
+        .map_err(|_| QuotaRefreshFailure::new(error_codes::QUOTA_TIMEOUT, true))
+    }
+    .await;
+    match outcome {
+        Ok(outcome) => observations::apply_quota_outcome(&mut account.account, outcome, now_ms),
         Err(failure) => {
-            apply_quota_failure(account, &failure, now_ms);
-            return AccountQuotaOutcome::Failed {
-                code: failure.code,
-                retryable: failure.retryable,
-            };
+            observations::apply_quota_result(&mut account.account, Err(failure), now_ms)
         }
-    };
-    let outcome = match tokio::time::timeout(
-        request_timeout.saturating_add(QUOTA_COMMAND_TIMEOUT_OVERHEAD),
-        client.refresh_quota_authorized(
-            match credentials.authorization(now_ms) {
-                Ok(authorization) => authorization,
-                Err(_) => {
-                    let failure =
-                        QuotaRefreshFailure::new(error_codes::INVALID_ACCESS_TOKEN, false);
-                    apply_quota_failure(account, &failure, now_ms);
-                    return AccountQuotaOutcome::Failed {
-                        code: failure.code,
-                        retryable: failure.retryable,
-                    };
-                }
-            },
-            provider_account_id,
-            now_ms,
-            &account.account.subscription,
-            true,
-        ),
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(_) => QuotaRefreshOutcome::Failed {
-            failure: QuotaRefreshFailure::new(error_codes::QUOTA_TIMEOUT, true),
-            subscription: account.account.subscription.clone(),
-        },
-    };
-    apply_quota_outcome(account, outcome, now_ms)
+    }
 }

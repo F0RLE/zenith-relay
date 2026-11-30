@@ -9,20 +9,24 @@ use super::opencode_desktop::{
 };
 #[cfg(target_os = "windows")]
 use super::process::{
-    is_codex_process_identity, is_opencode_process_identity, parse_windows_start_apps_output,
-    windows_taskkill_arguments, windows_taskkill_failure,
+    parse_windows_start_apps_output, windows_taskkill_arguments, windows_taskkill_failure,
 };
-use super::process::{process_stop_is_stable, running_target_pids};
+use super::process::{process_stop_is_stable, targets_have_exited};
+use super::settings::Application;
+use sysinfo::Pid;
 
 #[test]
 fn launch_confirmation_requires_a_running_desktop() {
-    for product in ["OpenCode", "Claude Desktop"] {
+    for (application, product) in [
+        (Application::Opencode, "OpenCode"),
+        (Application::ClaudeDesktop, "Claude Desktop"),
+    ] {
         assert!(
-            super::process::wait_for_application_start(|| Ok(true), Duration::ZERO, product)
+            super::process::wait_for_application_start(|| Ok(true), Duration::ZERO, application)
                 .is_ok()
         );
         let error =
-            super::process::wait_for_application_start(|| Ok(false), Duration::ZERO, product)
+            super::process::wait_for_application_start(|| Ok(false), Duration::ZERO, application)
                 .unwrap_err();
         assert!(error.contains(product));
         assert!(error.contains("saved profile was kept"));
@@ -35,7 +39,7 @@ fn launch_confirmation_requires_a_running_desktop() {
                 Ok(probes == 2)
             },
             Duration::from_secs(2),
-            "OpenCode",
+            Application::Opencode,
         )
         .is_ok()
     );
@@ -51,7 +55,7 @@ fn launch_confirmation_propagates_process_inspection_failure() {
             Err("process inspection unavailable".to_string())
         },
         Duration::from_secs(2),
-        "OpenCode",
+        Application::Opencode,
     )
     .unwrap_err();
     assert_eq!(error, "process inspection unavailable");
@@ -59,17 +63,59 @@ fn launch_confirmation_propagates_process_inspection_failure() {
 }
 
 #[test]
-fn claude_helpers_are_neither_running_clients_nor_stop_targets() {
-    let executable = Path::new("C:/Users/Test/Claude/app-1.0/Claude.exe");
-    assert!(super::process::is_claude_desktop_process_identity(
-        Some(executable),
-        &["Claude.exe"]
-    ));
-    for role in ["renderer", "gpu-process", "utility", "crashpad-handler"] {
-        assert!(!super::process::is_claude_desktop_process_identity(
-            Some(executable),
-            &[format!("--type={role}")]
-        ));
+fn desktop_helpers_are_neither_running_clients_nor_stop_targets() {
+    for (application, name, path) in [
+        #[cfg(target_os = "windows")]
+        (
+            Application::ClaudeDesktop,
+            "Claude.exe",
+            r"C:\Users\Test\Claude\app-1.0\Claude.exe",
+        ),
+        #[cfg(not(target_os = "windows"))]
+        (
+            Application::ClaudeDesktop,
+            "Claude",
+            "/Applications/Claude.app/Contents/MacOS/Claude",
+        ),
+        #[cfg(target_os = "windows")]
+        (
+            Application::Chatgpt,
+            "ChatGPT.exe",
+            r"C:\Program Files\WindowsApps\OpenAI.ChatGPT_test\app\ChatGPT.exe",
+        ),
+        #[cfg(target_os = "windows")]
+        (
+            Application::Opencode,
+            "OpenCode.exe",
+            r"C:\Apps\OpenCode\OpenCode.exe",
+        ),
+        #[cfg(target_os = "macos")]
+        (
+            Application::Chatgpt,
+            "ChatGPT",
+            "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+        ),
+        #[cfg(target_os = "macos")]
+        (
+            Application::Opencode,
+            "OpenCode",
+            "/Applications/OpenCode.app/Contents/MacOS/OpenCode",
+        ),
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        (Application::Opencode, "opencode", "/opt/OpenCode/opencode"),
+    ] {
+        let executable = Some(Path::new(path));
+        assert!(application.matches_process_identity(name, executable, &[name]));
+        for role in ["renderer", "gpu-process", "utility", "crashpad-handler"] {
+            assert!(
+                !application.matches_process_identity(
+                    name,
+                    executable,
+                    &[name.to_string(), format!("--type={role}")]
+                ),
+                "{application:?} {role}"
+            );
+        }
     }
 }
 
@@ -77,13 +123,13 @@ fn claude_helpers_are_neither_running_clients_nor_stop_targets() {
 #[test]
 fn codex_name_alone_does_not_authorize_stopping_a_process() {
     for executable in [None, Some(Path::new(r"C:\Other\OpenAI.Codex.exe"))] {
-        assert!(!is_codex_process_identity(
+        assert!(!Application::Chatgpt.matches_process_identity(
             "OpenAI.Codex.exe",
             executable,
             &[""]
         ));
     }
-    assert!(is_codex_process_identity(
+    assert!(Application::Chatgpt.matches_process_identity(
         "OpenAI.Codex.exe",
         Some(Path::new(
             r"C:\Program Files\WindowsApps\OpenAI.Codex_test\app\OpenAI.Codex.exe"
@@ -164,9 +210,11 @@ fn windows_opencode_desktop_path_excludes_cli_installation() {
 
 #[test]
 fn target_pid_probe_ignores_unrelated_processes() {
-    let current = std::process::id();
-    assert_eq!(running_target_pids(&[current]).unwrap(), vec![current]);
-    assert!(running_target_pids(&[u32::MAX]).unwrap().is_empty());
+    let current = Pid::from_u32(std::process::id());
+    let missing = Pid::from_u32(u32::MAX);
+    assert!(!targets_have_exited(&[missing, current]).unwrap());
+    assert!(targets_have_exited(&[missing]).unwrap());
+    assert!(targets_have_exited(&[]).unwrap());
 }
 
 #[test]
@@ -207,29 +255,20 @@ fn windows_store_codex_matches_only_the_desktop_root() {
     let executable = Path::new(
         r"C:\Program Files\WindowsApps\OpenAI.Codex_26.707.3748.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
     );
-    assert!(is_codex_process_identity(
-        "ChatGPT.exe",
-        Some(executable),
-        &[""]
-    ));
-    assert!(!is_codex_process_identity(
-        "ChatGPT.exe",
-        Some(executable),
-        &["--type=renderer"]
-    ));
-    assert!(!is_codex_process_identity(
+    assert!(Application::Chatgpt.matches_process_identity("ChatGPT.exe", Some(executable), &[""]));
+    assert!(!Application::Chatgpt.matches_process_identity(
         "codex.exe",
         Some(Path::new(r"C:\tools\codex.exe")),
         &["app-server"]
     ));
-    assert!(!is_codex_process_identity(
+    assert!(!Application::Chatgpt.matches_process_identity(
         "codex.exe",
         Some(Path::new(
             r"C:\Users\synthetic-user\AppData\Local\OpenAI\Codex\bin\codex.exe"
         )),
         &["app-server"]
     ));
-    assert!(is_codex_process_identity(
+    assert!(Application::Chatgpt.matches_process_identity(
         "ChatGPT.exe",
         Some(Path::new(
             r"C:\Program Files\WindowsApps\OpenAI.ChatGPT_2.0.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe"
@@ -241,7 +280,7 @@ fn windows_store_codex_matches_only_the_desktop_root() {
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_relay_is_never_classified_as_codex() {
-    assert!(!is_codex_process_identity(
+    assert!(!Application::Chatgpt.matches_process_identity(
         "Zenith Relay.exe",
         Some(Path::new(
             r"C:\Users\synthetic-user\Desktop\Zenith Relay.exe"
@@ -302,32 +341,28 @@ fn windows_taskkill_io_failure_keeps_codes_without_raw_error_text() {
 
 #[cfg(target_os = "windows")]
 #[test]
-fn windows_opencode_matches_desktop_but_ignores_chromium_helpers() {
+fn windows_opencode_requires_a_supported_process_name() {
     let executable =
         Path::new(r"C:\Users\test\AppData\Local\Programs\@opencode-aidesktop\opencode.exe");
-    assert!(is_opencode_process_identity(
+    assert!(Application::Opencode.matches_process_identity(
         "opencode.exe",
         Some(executable),
         &[""]
     ));
-    assert!(!is_opencode_process_identity(
-        "opencode.exe",
-        Some(executable),
-        &["--type=renderer"]
-    ));
-    assert!(!is_opencode_process_identity(
-        "other.exe",
-        Some(executable),
-        &[""]
-    ));
+    assert!(!Application::Opencode.matches_process_identity("other.exe", Some(executable), &[""]));
 }
 
 #[cfg(target_os = "windows")]
 #[test]
 fn start_apps_parser_prefers_chatgpt_and_rejects_unrelated_apps() {
-    let targets = parse_windows_start_apps_output(
-        "Codex\tOpenAI.Codex_2p2nqsd0c76g0!App\nChatGPT\tOpenAI.ChatGPT_2p2nqsd0c76g0!App\nZenith Relay\tcom.zenith.relay\n",
-    );
+    let targets = parse_windows_start_apps_output(concat!(
+        "Codex\tOpenAI.Codex_2p2nqsd0c76g0!App\n",
+        "ChatGPT\tOpenAI.ChatGPT_2p2nqsd0c76g0!App\n",
+        "Zenith Relay\tcom.zenith.relay\n",
+        "ChatGPT\tOther.ChatGPT!App\n",
+        "ChatGPT\tOpenAI.ChatGPT_missing_separator\n",
+        "Codex\tOpenAI.Codex_test!App & extra\n",
+    ));
     assert_eq!(
         targets,
         vec![

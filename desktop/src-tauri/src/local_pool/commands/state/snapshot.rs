@@ -1,5 +1,5 @@
 use crate::local_pool::{
-    accounts::proxy::{ProxyPool, common_proxy_available, common_proxy_pool_id},
+    accounts::proxy::{ProxyPool, common_proxy_summary},
     error::CommandError,
     state::{DesktopState, SnapshotInputs},
 };
@@ -7,7 +7,7 @@ use crate::platform;
 use std::sync::Arc;
 use zenith_relay_core::protocol::{
     DesktopCapabilities, GatewaySummary, ModelDisplayProjection, PoolModelConfigurationInput,
-    PoolModelProjection, RuntimeStateSnapshot, apply_model_metadata,
+    PoolModelProjection, RuntimeMemberAvailability, RuntimeStateSnapshot, apply_model_metadata,
     apply_pool_model_configuration_with_context, pool_candidate_count,
     pool_model_projection_with_pricing,
 };
@@ -20,11 +20,9 @@ mod summary;
 mod timing;
 mod worker;
 use members::{
-    AccountProjectionContext, append_missing_runtime_warnings, project_account_summaries,
-    project_quota_window_usages, project_source_summaries,
+    AccountProjectionContext, project_account_summaries, project_sources_with_pricing,
+    project_weekly_capacity,
 };
-#[cfg(test)]
-pub(super) use summary::oauth_account_runtime_available;
 
 /// Build the prepared runtime projection shared by the UI and integration
 /// generators such as OpenCode.
@@ -71,7 +69,7 @@ async fn build_runtime_state(
 
 fn project_local_runtime_state(
     state: &DesktopState,
-    inputs: SnapshotInputs,
+    mut inputs: SnapshotInputs,
     runtime: Option<Arc<GatewayRuntime>>,
     mut timing: timing::SnapshotTiming,
     streaming: bool,
@@ -83,54 +81,50 @@ fn project_local_runtime_state(
             runtime.candidate_runtime_order_for_key(super::super::pool::SYSTEM_GATEWAY_KEY_ID)
         })
         .unwrap_or_default();
+    let runtime_members = RuntimeMemberAvailability::new(&routing_order);
     timing.mark("routing");
-    let common_proxy_available = common_proxy_available(&inputs.gateway);
     let snapshot_at_ms = unix_time_ms();
     let catalog = state.pricing_catalog();
     let model_metadata = state.model_metadata_catalog();
-    let pricing = super::super::pricing_context(
-        &inputs.gateway,
-        &inputs.sources,
-        &inputs.accounts,
-        &model_metadata,
-    );
-    timing.mark("pricing_context");
+    let (mut source_summaries, pricing) =
+        project_sources_with_pricing(&inputs, &runtime_members, &model_metadata);
+    timing.mark("source_summaries");
     let equivalents = state
         .telemetry
         .api_equivalents_with_pricing(&catalog, &pricing)?;
     timing.mark("usage_totals");
-    let quota_window_usages =
-        project_quota_window_usages(&inputs, &state.telemetry, &catalog, snapshot_at_ms)?;
+    let weekly_capacity =
+        project_weekly_capacity(&inputs, &state.telemetry, &catalog, snapshot_at_ms)?;
     timing.mark("quota_windows");
     // The pool stores the stable proxy identity separately from account credentials.
     // Use it only for UI provenance; request dispatch still resolves the effective URL.
     let proxy_pool = ProxyPool::load().unwrap_or_default();
-    let mut source_summaries =
-        project_source_summaries(&inputs, &routing_order, &equivalents, &model_metadata)?;
-    timing.mark("source_summaries");
+    let (common_proxy_available, common_proxy_id) =
+        common_proxy_summary(&inputs.gateway, &proxy_pool);
     for source in &mut source_summaries {
+        source.api_equivalent = equivalents
+            .sources
+            .get(&source.id)
+            .copied()
+            .unwrap_or_default();
         source.resolve_model_prices(&catalog, &pricing);
     }
     timing.mark("source_prices");
-    let mut account_summaries = project_account_summaries(AccountProjectionContext {
-        state,
-        inputs: &inputs,
-        routing_order: &routing_order,
-        equivalents: &equivalents,
-        quota_window_usages: &quota_window_usages,
-        proxy_pool: &proxy_pool,
-        common_proxy_available,
-        snapshot_at_ms,
-    })?;
-    timing.mark("account_summaries");
-    let mut inputs = inputs;
     let mut warnings = std::mem::take(&mut inputs.warnings);
-    append_missing_runtime_warnings(
+    let mut account_summaries = project_account_summaries(
+        AccountProjectionContext {
+            state,
+            inputs: &inputs,
+            runtime_members: &runtime_members,
+            equivalents: &equivalents,
+            weekly_capacity: &weekly_capacity,
+            proxy_pool: &proxy_pool,
+            common_proxy_available,
+            snapshot_at_ms,
+        },
         &mut warnings,
-        &inputs,
-        &routing_order,
-        common_proxy_available,
-    );
+    )?;
+    timing.mark("account_summaries");
     let PoolModelProjection {
         mut models,
         pricing_source,
@@ -153,16 +147,9 @@ fn project_local_runtime_state(
             model_context_policies: &inputs.gateway.model_context_policies,
             model_service_tier_overrides: &inputs.gateway.model_service_tier_overrides,
             runtime: runtime.as_deref(),
+            streaming_only: streaming,
         },
     );
-    if streaming {
-        zenith_relay_core::protocol::apply_streaming_model_protocol_routes(
-            &mut models,
-            &source_summaries,
-            &account_summaries,
-            &inputs.gateway.model_reasoning_allowed_levels,
-        );
-    }
     timing.mark("model_configuration");
     let mut display_projection = ModelDisplayProjection::new(&model_metadata);
     display_projection.apply_model_order(&mut models, &inputs.gateway.model_display_order);
@@ -178,10 +165,7 @@ fn project_local_runtime_state(
         .map(|model| model.id.clone())
         .collect();
     let candidate_count = pool_candidate_count(&source_summaries, &account_summaries);
-    let base_url = format!(
-        "http://{}:{}/v1",
-        inputs.gateway.client_host, inputs.gateway.port
-    );
+    let base_url = inputs.gateway.client_base_url();
     let pricing_metadata = PricingMetadata::for_catalog_with_status(
         &catalog,
         state.pricing_status(),
@@ -202,7 +186,6 @@ fn project_local_runtime_state(
         &pool_routing,
         &source_summaries,
         &account_summaries,
-        snapshot_at_ms,
     );
     let mut pool_rotation = projection.view(&routing_order, snapshot_at_ms);
     {
@@ -222,7 +205,7 @@ fn project_local_runtime_state(
     }
     let response = RuntimeStateSnapshot {
         schema_version: crate::local_pool::models::CURRENT_SCHEMA_VERSION,
-        weekly_capacity_revision: state.telemetry.weekly_capacity_revision(),
+        weekly_capacity_revision: inputs.weekly_capacity_revision,
         gateway: GatewaySummary {
             tool_policy: inputs.gateway.tool_policy.clone(),
             pool_routing: Some(pool_routing),
@@ -241,7 +224,7 @@ fn project_local_runtime_state(
             ),
             common_proxy_configured: inputs.gateway.common_proxy_configured,
             common_proxy_available,
-            common_proxy_id: common_proxy_pool_id(&inputs.gateway, &proxy_pool),
+            common_proxy_id,
             account_proxy_required: inputs.gateway.account_proxy_required,
             quota_request_timeout_seconds: inputs.gateway.quota_request_timeout_seconds,
             chatgpt_interface_quota_reserve_basis_points: Some(

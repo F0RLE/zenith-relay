@@ -1,5 +1,4 @@
 use crate::storage_paths::StoragePaths;
-use serde::Serialize;
 use std::{
     env,
     ffi::OsString,
@@ -10,17 +9,6 @@ use tauri::{AppHandle, Manager};
 
 const RELAY_DIRECTORY: &str = "Zenith Relay";
 pub mod localization;
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PlatformCapabilities {
-    pub native_secret_storage: bool,
-    pub oauth_browser: bool,
-    pub process_detection: bool,
-    pub folder_open: bool,
-    pub autostart: bool,
-    pub background_runtime: bool,
-}
 
 pub fn platform_name() -> &'static str {
     if cfg!(target_os = "windows") {
@@ -41,31 +29,44 @@ pub fn default_codex_home() -> PathBuf {
 }
 
 pub fn default_opencode_config_path() -> PathBuf {
-    if let Some(path) = env::var_os("OPENCODE_CONFIG").filter(|path_text| !path_text.is_empty()) {
+    opencode_config_path(
+        env::var_os("OPENCODE_CONFIG"),
+        env::var_os("OPENCODE_CONFIG_DIR"),
+        env::var_os("XDG_CONFIG_HOME"),
+        user_home(),
+    )
+}
+
+fn opencode_config_path(
+    explicit_file: Option<OsString>,
+    config_dir: Option<OsString>,
+    xdg_config_home: Option<OsString>,
+    home: PathBuf,
+) -> PathBuf {
+    if let Some(path) = explicit_file.filter(|path| !path.is_empty()) {
         return PathBuf::from(path);
     }
-    // OpenCode uses `xdg-basedir` on every platform. In particular, its
-    // Windows desktop build does not use `%APPDATA%\opencode`; with no
-    // explicit XDG override the global config is `~/.config/opencode`.
-    // Keep this in sync so a successful connection is visible to both the
-    // desktop sidecar and the CLI.
-    let directory = opencode_config_directory(env::var_os("XDG_CONFIG_HOME"), user_home());
+    let directory = config_dir.filter(|path| !path.is_empty()).map_or_else(
+        || {
+            xdg_config_home
+                .filter(|path| !path.is_empty())
+                .map_or_else(|| home.join(".config"), PathBuf::from)
+                .join("opencode")
+        },
+        PathBuf::from,
+    );
     existing_opencode_config(&directory)
 }
 
-fn opencode_config_directory(xdg_config_home: Option<OsString>, home: PathBuf) -> PathBuf {
-    xdg_config_home
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"))
-        .join("opencode")
-}
-
 fn existing_opencode_config(directory: &Path) -> PathBuf {
-    ["opencode.jsonc", "opencode.json", "config.json"]
-        .iter()
-        .map(|config_file_name| directory.join(config_file_name))
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| directory.join("opencode.json"))
+    // OpenCode 2 loads JSONC after JSON. Do not bypass an unsafe existing target.
+    let jsonc = directory.join("opencode.jsonc");
+    match fs::symlink_metadata(&jsonc) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            directory.join("opencode.json")
+        }
+        _ => jsonc,
+    }
 }
 
 pub fn resolve_codex_home() -> Result<PathBuf, String> {
@@ -195,17 +196,6 @@ pub(crate) fn ensure_real_directory(path: &Path) -> Result<(), String> {
     }
 }
 
-pub fn capabilities() -> PlatformCapabilities {
-    PlatformCapabilities {
-        native_secret_storage: true,
-        oauth_browser: true,
-        process_detection: true,
-        folder_open: true,
-        autostart: false,
-        background_runtime: false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,10 +271,12 @@ mod tests {
     }
 
     #[test]
-    fn opencode_config_prefers_the_file_open_code_loads_first() {
+    fn opencode_config_prefers_jsonc_and_ignores_the_old_config_filename() {
         let root = crate::files::test_temp_root("opencode-config");
         let json = root.join("opencode.json");
         let jsonc = root.join("opencode.jsonc");
+        fs::write(root.join("config.json"), "{}").unwrap();
+        assert_eq!(existing_opencode_config(&root), json);
         fs::write(&json, "{}").unwrap();
         assert_eq!(existing_opencode_config(&root), json);
         fs::write(&jsonc, "{}").unwrap();
@@ -293,16 +285,40 @@ mod tests {
     }
 
     #[test]
-    fn opencode_config_uses_xdg_home_on_every_platform() {
-        let home = PathBuf::from(r"C:\Users\test");
+    fn opencode_config_uses_explicit_file_then_config_directory_then_xdg() {
+        let home = crate::files::test_temp_root("opencode-config-path");
+        let explicit = home.join("custom.jsonc");
+        let custom = home.join("custom");
+        let xdg = home.join("xdg");
+        let path = |file, config: Option<PathBuf>, xdg: Option<PathBuf>| {
+            opencode_config_path(
+                file,
+                config.map(Into::into),
+                xdg.map(Into::into),
+                home.clone(),
+            )
+        };
         assert_eq!(
-            opencode_config_directory(None, home.clone()),
-            home.join(".config").join("opencode")
+            path(
+                Some(explicit.clone().into()),
+                Some(custom.clone()),
+                Some(xdg.clone())
+            ),
+            explicit
         );
         assert_eq!(
-            opencode_config_directory(Some(OsString::from(r"D:\config")), home),
-            PathBuf::from(r"D:\config").join("opencode")
+            path(None, Some(custom.clone()), Some(xdg.clone())),
+            custom.join("opencode.json")
         );
+        assert_eq!(
+            path(None, None, Some(xdg.clone())),
+            xdg.join("opencode").join("opencode.json")
+        );
+        assert_eq!(
+            path(Some(OsString::new()), None, None),
+            home.join(".config").join("opencode").join("opencode.json")
+        );
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[cfg(debug_assertions)]

@@ -85,7 +85,14 @@ fn the_maximum_multibyte_snapshot_name_remains_readable() {
     with_config("opencode-unicode-snapshot-name", |state, path| {
         let name = "\u{1f600}".repeat(super::super::MAX_SNAPSHOT_NAME_CHARS);
         write_value(path, json!({"model": "foreign/original"}));
-        backup_original_config(state, path, Some(&name)).unwrap();
+        let error = backup_original_config(state, path, Some("bad\nname")).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidState);
+        assert!(!backup_path(state).exists());
+        assert!(!backup_name_path(state).exists());
+        assert!(backup_original_config(state, path, Some(&format!(" {name} "))).unwrap());
+        let error = backup_original_config(state, path, Some("bad\nname")).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidState);
+        assert!(!backup_original_config(state, path, Some("Other recovery point")).unwrap());
         assert_eq!(super::super::backup_name(state), Some(name));
         assert!(restore_saved_config(state, path).unwrap());
     });
@@ -206,35 +213,107 @@ fn restore_replaces_only_managed_connection_and_keeps_foreign_providers_and_pref
         write_value(
             path,
             json!({
-                "provider": {"original": {"options": {"apiKey": "synthetic-original"}}},
-                "model": "original/model", "theme": "before"
+                "providers": {"original": {"settings": {"apiKey": "synthetic-original"}}},
+                "model": {"providerID":"original","model":"model"}, "theme": "before"
             }),
         );
         backup_original_config(state, path, None).unwrap();
         write_value(
             path,
             json!({
-                "provider": {
-                    "zenith-relay": {"options": {"apiKey": "synthetic-relay"}},
-                    "newer": {"options": {"apiKey": "synthetic-newer"}}
+                "providers": {
+                    "zenith-relay": {"settings": {"apiKey": "synthetic-relay"}},
+                    "newer": {"settings": {"apiKey": "synthetic-newer"}}
                 },
-                "model": "zenith-relay/test", "theme": "after", "plugin": ["user-plugin"]
+                "model": {"providerID":"zenith-relay","model":"test","variant":"high"},
+                "theme": "after", "plugin": ["user-plugin"]
             }),
         );
         assert!(restore_saved_config(state, path).unwrap());
         let restored = read_config(path).unwrap();
-        assert!(restored["provider"].get("zenith-relay").is_none());
+        assert!(restored["providers"].get("zenith-relay").is_none());
         assert_eq!(
-            restored["provider"]["original"]["options"]["apiKey"],
+            restored["providers"]["original"]["settings"]["apiKey"],
             "synthetic-original"
         );
         assert_eq!(
-            restored["provider"]["newer"]["options"]["apiKey"],
+            restored["providers"]["newer"]["settings"]["apiKey"],
             "synthetic-newer"
         );
-        assert_eq!(restored["model"], "original/model");
+        assert_eq!(
+            restored["model"],
+            json!({"providerID":"original","model":"model"})
+        );
         assert_eq!(restored["theme"], "after");
         assert_eq!(restored["plugin"], json!(["user-plugin"]));
+    });
+}
+
+#[test]
+fn restoring_a_legacy_snapshot_does_not_revive_relay_or_override_a_newer_key() {
+    for current_exists in [true, false] {
+        with_config("opencode-restore-legacy-snapshot", |state, path| {
+            let original = json!({
+                "model": "zenith-relay-gemini/old-model#high",
+                "provider": {
+                    "zenith-relay-gemini":{"options":{"apiKey":"synthetic-legacy"}},
+                    "foreign-legacy":{"name":"Keep"}
+                },
+                "providers": {"foreign":{"settings":{"apiKey":"synthetic-original"}}}
+            });
+            write_value(path, original);
+            backup_original_config(state, path, None).unwrap();
+            if current_exists {
+                write_value(
+                    path,
+                    json!({
+                        "model": "zenith-relay/test#high",
+                        "providers": {"zenith-relay":{"settings":{"apiKey":"synthetic-relay"}}},
+                        "provider": {"foreign":{"options":{"apiKey":"synthetic-newer"}}}
+                    }),
+                );
+            } else {
+                fs::remove_file(path).unwrap();
+            }
+            assert!(restore_saved_config(state, path).unwrap());
+            let restored = read_config(path).unwrap();
+            assert!(!restored.contains_key("model"));
+            assert_eq!(restored["provider"]["foreign-legacy"]["name"], "Keep");
+            assert!(restored["provider"].get("zenith-relay-gemini").is_none());
+            if current_exists {
+                assert_eq!(
+                    restored["provider"]["foreign"]["options"]["apiKey"],
+                    "synthetic-newer"
+                );
+                assert!(!restored.contains_key("providers"));
+            } else {
+                assert_eq!(
+                    restored["providers"]["foreign"]["settings"]["apiKey"],
+                    "synthetic-original"
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn recovery_restores_a_saved_native_relay_connection() {
+    with_config("opencode-restore-native-profile", |state, path| {
+        let original = json!({
+            "model": "zenith-relay/saved#high",
+            "providers": {"zenith-relay":{"settings":{"apiKey":"synthetic-original"}}}
+        });
+        write_value(path, original.clone());
+        backup_original_config(state, path, None).unwrap();
+        write_value(
+            path,
+            json!({
+                "model": "zenith-relay-chat/other",
+                "providers": {"zenith-relay-chat":{"settings":{"apiKey":"synthetic-other"}}}
+            }),
+        );
+        assert!(restore_saved_config(state, path).unwrap());
+        assert_eq!(Value::Object(read_config(path).unwrap()), original);
     });
 }
 
@@ -293,9 +372,10 @@ fn restoring_an_originally_missing_file_removes_only_managed_configuration() {
             path,
             json!({
                 "provider": {
-                    "zenith-relay": {"options": {"apiKey": "synthetic-relay"}},
+                    "zenith-relay-chat": {"options": {"apiKey": "synthetic-legacy"}},
                     "foreign": {"options": {"apiKey": "synthetic-foreign"}}
                 },
+                "providers": {"zenith-relay":{"settings":{"apiKey":"synthetic-relay"}}},
                 "model": "zenith-relay/test", "theme": "current"
             }),
         );
@@ -315,32 +395,50 @@ fn invalid_current_or_snapshot_files_keep_the_recovery_record_and_current_bytes(
     for (name, current, snapshot, expected_code) in [
         (
             "opencode-invalid-current",
-            "{",
+            b"{".as_slice(),
             None,
             ErrorCode::InvalidState,
         ),
         (
             "opencode-invalid-snapshot",
-            "{}",
-            Some("{"),
+            b"{}",
+            Some(b"{".as_slice()),
             ErrorCode::RecoveryRequired,
         ),
         (
             "opencode-invalid-snapshot-root",
-            "{}",
-            Some("[]"),
+            b"{}",
+            Some(b"[]"),
+            ErrorCode::RecoveryRequired,
+        ),
+        (
+            "opencode-empty-snapshot",
+            b"{}",
+            Some(b" \r\n\t"),
+            ErrorCode::RecoveryRequired,
+        ),
+        (
+            "opencode-non-utf8-current",
+            b"\xFF",
+            None,
+            ErrorCode::InvalidState,
+        ),
+        (
+            "opencode-non-utf8-snapshot",
+            b"{}",
+            Some(b"\xFF"),
             ErrorCode::RecoveryRequired,
         ),
         (
             "opencode-unclosed-current-comment",
-            "{} /* unfinished comment",
+            b"{} /* unfinished comment",
             None,
             ErrorCode::InvalidState,
         ),
         (
             "opencode-unclosed-snapshot-comment",
-            "{}",
-            Some("{} /* unfinished comment"),
+            b"{}",
+            Some(b"{} /* unfinished comment"),
             ErrorCode::RecoveryRequired,
         ),
     ] {
@@ -354,11 +452,27 @@ fn invalid_current_or_snapshot_files_keep_the_recovery_record_and_current_bytes(
             let recovery = fs::read(backup_path(state)).unwrap();
             let error = restore_saved_config(state, path).unwrap_err();
             assert_eq!(error.code, expected_code);
-            assert_eq!(fs::read_to_string(path).unwrap(), current);
+            assert_eq!(fs::read(path).unwrap(), current);
             assert_eq!(fs::read(backup_path(state)).unwrap(), recovery);
             assert!(backup_name_path(state).exists());
         });
     }
+}
+
+#[test]
+fn blank_live_config_is_valid_during_normal_reads_and_recovery() {
+    with_config("opencode-blank-current", |state, path| {
+        write_value(path, json!({"providers": {"original": {}}}));
+        backup_original_config(state, path, None).unwrap();
+        fs::write(path, b" \r\n\t").unwrap();
+        assert!(read_config(path).unwrap().is_empty());
+        assert!(restore_saved_config(state, path).unwrap());
+        assert_eq!(
+            read_config(path).unwrap()["providers"],
+            json!({"original": {}})
+        );
+        assert!(!backup_path(state).exists());
+    });
 }
 
 #[test]
@@ -376,7 +490,12 @@ fn non_object_provider_settings_are_preserved_instead_of_silently_replaced() {
                     write_value(path, json!({"provider": {"original": {}}}));
                 }
                 backup_original_config(state, path, Some("Before connection")).unwrap();
-                write_value(path, json!({"provider": provider, "theme": "current"}));
+                let key = if original_is_missing {
+                    "provider"
+                } else {
+                    "providers"
+                };
+                write_value(path, json!({(key): provider, "theme": "current"}));
                 let current = fs::read(path).unwrap();
                 let error = restore_saved_config(state, path).unwrap_err();
                 assert_eq!(error.code, ErrorCode::InvalidState);
@@ -388,7 +507,7 @@ fn non_object_provider_settings_are_preserved_instead_of_silently_replaced() {
         with_config("opencode-unmergeable-snapshot-provider", |state, path| {
             write_value(path, json!({"theme": "original"}));
             backup_original_config(state, path, None).unwrap();
-            let invalid = json!({"provider": provider});
+            let invalid = json!({"providers": provider});
             fs::write(backup_path(state), serde_json::to_vec(&invalid).unwrap()).unwrap();
             let current = fs::read(path).unwrap();
             let recovery = fs::read(backup_path(state)).unwrap();

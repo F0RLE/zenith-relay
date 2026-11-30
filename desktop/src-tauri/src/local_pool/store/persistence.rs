@@ -27,20 +27,6 @@ pub(crate) fn migrate_database_layout(app_root: &Path) -> Result<()> {
     migrate_database_file(&data_root, &database_root)
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct RecordChanges {
-    pub(super) sources: bool,
-    pub(super) accounts: bool,
-    pub(super) keys: bool,
-    pub(super) automations: bool,
-}
-
-impl RecordChanges {
-    pub(super) fn any(self) -> bool {
-        self.sources || self.accounts || self.keys || self.automations
-    }
-}
-
 #[derive(Default)]
 pub(super) struct PersistedState {
     pub(super) gateway: GatewaySettings,

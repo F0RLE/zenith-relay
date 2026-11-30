@@ -10,10 +10,7 @@ use crate::local_pool::{
     error::{LocalPoolError, Result},
     runtime::current_time_ms,
 };
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, atomic::Ordering},
-};
+use std::{collections::BTreeSet, sync::atomic::Ordering};
 use zenith_relay_core::{
     request_timezone::PROXY_TIMEZONE_MAX_AGE_MS,
     scheduler::refresh::{
@@ -63,55 +60,36 @@ fn register(state: &DesktopState, proxy: ProxyRefreshScope<'_>) -> Result<Refres
     let identity = RefreshIdentity::new(format!("{PREFIX}{}", proxy.id), 0, proxy.created_at_ms);
     let expected_url = proxy.url.to_owned();
     let proxy_id = proxy.id.to_owned();
-    let weak = Arc::downgrade(&state.owner);
-    state
-        .refresh
-        .register(
-            RefreshRegistration {
-                identity: identity.clone(),
-                kind: RefreshKind::Metadata,
-                origin: "https://www.cloudflare.com".into(),
-                active: false,
-                automatic: state.refresh_started.load(Ordering::Acquire)
-                    && state.background_session_active(),
-                due_now: false,
-            },
-            move |job| {
-                let (weak, proxy_id, expected_url) =
-                    (weak.clone(), proxy_id.clone(), expected_url.clone());
-                Box::pin(async move {
-                    let Some(owner) = weak.upgrade() else {
-                        return RefreshResult {
-                            refresh_value: Err(LocalPoolError::invalid_state(
-                                "refresh owner stopped",
-                            )),
-                            outcome: RefreshOutcome::NoProgress,
-                        };
-                    };
-                    let state = DesktopState { owner };
-                    let result = read(&state, &proxy_id, &expected_url, job.manual).await;
-                    let outcome = if let Ok(result) = &result {
-                        if result.error_code.is_none() && result.timezone.is_some() {
-                            state.refresh.schedule_after(
-                                &job.identity,
-                                RefreshKind::Metadata,
-                                next_delay(Some(result), current_time_ms()),
-                            );
-                            RefreshOutcome::Success
-                        } else {
-                            RefreshOutcome::retry_after(state.refresh.now_ms(), Some(RETRY_MS))
-                        }
-                    } else {
-                        RefreshOutcome::retry_after(state.refresh.now_ms(), Some(RETRY_MS))
-                    };
-                    RefreshResult {
-                        refresh_value: result.map(|result| RefreshRead::Proxy(Box::new(result))),
-                        outcome,
-                    }
-                })
-            },
-        )
-        .map_err(wait_error)?;
+    state.register_refresh_job(
+        RefreshRegistration {
+            identity: identity.clone(),
+            kind: RefreshKind::Metadata,
+            origin: "https://www.cloudflare.com".into(),
+            active: false,
+            automatic: state.refresh_started.load(Ordering::Acquire)
+                && state.background_session_active(),
+            due_now: false,
+        },
+        move |state, job| async move {
+            let result = read(&state, &proxy_id, &expected_url, job.manual).await;
+            let outcome = if let Ok(result) = &result
+                && has_timezone_observation(result)
+            {
+                state.refresh.schedule_after(
+                    &job.identity,
+                    RefreshKind::Metadata,
+                    next_delay(Some(result), current_time_ms()),
+                );
+                RefreshOutcome::Success
+            } else {
+                RefreshOutcome::retry_after(state.refresh.now_ms(), Some(RETRY_MS))
+            };
+            RefreshResult {
+                refresh_value: result.map(|result| RefreshRead::Proxy(Box::new(result))),
+                outcome,
+            }
+        },
+    )?;
     if !state.refresh.in_flight(&identity, RefreshKind::Metadata) {
         state.refresh.schedule_after(
             &identity,
@@ -176,11 +154,15 @@ async fn read(
     Ok(result)
 }
 
+fn has_timezone_observation(result: &ProxyCheckResult) -> bool {
+    result.has_exit_observation() && result.timezone.is_some()
+}
+
 fn next_delay(last: Option<&ProxyCheckResult>, now_ms: u64) -> u64 {
     let Some(last) = last else {
         return 0;
     };
-    let interval = if last.error_code.is_none() && last.timezone.is_some() {
+    let interval = if has_timezone_observation(last) {
         // Refresh before expiry, leaving room for the bounded network probe.
         PROXY_TIMEZONE_MAX_AGE_MS - 30_000
     } else {
@@ -205,6 +187,8 @@ mod tests {
         assert_eq!(next_delay(Some(&result), 100_000), RETRY_MS);
         assert_eq!(next_delay(Some(&result), 160_000), 0);
         result.timezone = Some("Europe/Minsk".into());
+        assert_eq!(next_delay(Some(&result), 100_000), RETRY_MS);
+        result.ip = Some("203.0.113.9".parse().unwrap());
         assert_eq!(
             next_delay(Some(&result), 100_000),
             PROXY_TIMEZONE_MAX_AGE_MS - 30_000

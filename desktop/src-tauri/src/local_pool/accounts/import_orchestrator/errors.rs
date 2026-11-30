@@ -64,13 +64,7 @@ pub(in crate::local_pool::accounts) fn proxy_item_error(error: LocalPoolError) -
 pub(in crate::local_pool::accounts) fn model_item_error(
     error: ModelDiscoveryFailure,
 ) -> ImportItemError {
-    ImportItemError::new(model_failure_code(&error), &error.to_string())
-}
-
-pub(in crate::local_pool::accounts) fn model_failure_code(
-    error: &ModelDiscoveryFailure,
-) -> &'static str {
-    error.code.management_code()
+    ImportItemError::new(error.code.management_code(), &error.to_string())
 }
 
 pub(in crate::local_pool::accounts) fn import_session_error(

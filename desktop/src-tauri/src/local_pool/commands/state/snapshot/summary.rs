@@ -1,37 +1,14 @@
 use crate::local_pool::{
     accounts::proxy::{proxy_route_is_usable, proxy_route_status},
-    models::{GatewaySettings, LocalAccountRecord, ProviderSourceRecord},
+    models::{GatewaySettings, LocalAccountRecord},
     state::AccountCredentialFacts,
 };
 use zenith_relay_core::error_codes;
-use zenith_relay_core::model_metadata::ModelMetadataCatalog;
 use zenith_relay_core::protocol::ProxyMode;
 use zenith_relay_core::protocol::{
-    AccountOperationalInput, AccountSummary, QuotaWindowUsage, SourceSummary,
-    account_operational_state,
+    AccountOperationalInput, AccountSummary, QuotaWindowUsage, account_operational_state,
 };
-use zenith_relay_core::{
-    ApiEquivalentSummary, CandidateKind, CandidateRuntimeSnapshot, QUOTA_STALE_AFTER_MS,
-};
-
-pub(super) fn local_source_summary(
-    source_record: &ProviderSourceRecord,
-    refresh_revision: Option<u64>,
-    secret_available: bool,
-    runtime_available: Option<bool>,
-    api_equivalent: ApiEquivalentSummary,
-    reference_catalog: &ModelMetadataCatalog,
-) -> crate::local_pool::error::Result<SourceSummary> {
-    Ok(SourceSummary::from_stored_source(
-        source_record,
-        secret_available,
-        runtime_available,
-        api_equivalent,
-        source_record.last_error.clone(),
-        refresh_revision,
-        Some(reference_catalog),
-    ))
-}
+use zenith_relay_core::{ApiEquivalentSummary, QUOTA_STALE_AFTER_MS};
 
 pub(super) struct LocalAccountSummaryContext<'a> {
     pub(super) settings: &'a GatewaySettings,
@@ -49,7 +26,7 @@ pub(super) struct LocalAccountSummaryContext<'a> {
 pub(super) fn local_account_summary(
     account_record: &LocalAccountRecord,
     context: LocalAccountSummaryContext<'_>,
-) -> crate::local_pool::error::Result<AccountSummary> {
+) -> AccountSummary {
     let LocalAccountSummaryContext {
         settings,
         proxy_id,
@@ -82,11 +59,11 @@ pub(super) fn local_account_summary(
         now_ms,
         quota_stale_after_ms,
     ));
-    Ok(AccountSummary {
-        route_group_id: settings
-            .account_route_group(&account_record.account.id)
-            .and_then(|group| group.account_ids.first().cloned()),
-        route_inactive: !settings.account_route_is_selected(&account_record.account.id),
+    let route_group = settings.account_route_group(&account_record.account.id);
+    AccountSummary {
+        route_group_id: route_group.and_then(|group| group.account_ids.first().cloned()),
+        route_inactive: route_group
+            .is_some_and(|group| group.selected_account_id != account_record.account.id),
         credit_balance_key: credentials
             .and_then(|facts| facts.credit_balance_key)
             .map(hex::encode),
@@ -126,7 +103,7 @@ pub(super) fn local_account_summary(
         health: account_record.account.health.summary_label(),
         models: account_record
             .pool_models(settings.codex_text_models_enabled)
-            .cloned()
+            .map(str::to_owned)
             .collect(),
         pool_eligible: account_record.has_pool_models(settings),
         image_generation_restriction: zenith_relay_core::account_image_restriction(
@@ -139,6 +116,7 @@ pub(super) fn local_account_summary(
         weight: account_record.weight,
         api_equivalent,
         economics: None,
+        weekly_capacity_coverage: None,
         // A subscription text forecast is not an image allowance.
         quota_window_usage: quota_window_usage
             .filter(|_| !account_record.image_pool_enabled || settings.codex_text_models_enabled),
@@ -164,21 +142,7 @@ pub(super) fn local_account_summary(
         },
         client_auth_status: account_record.client_auth_status.clone(),
         last_client_login_redirect_at_ms: account_record.last_client_login_redirect_at_ms,
-    })
-}
-
-pub(in crate::local_pool::commands::state) fn oauth_account_runtime_available(
-    routing_order: &[CandidateRuntimeSnapshot],
-    account_id: &str,
-) -> Option<bool> {
-    routing_order
-        .iter()
-        .find(|candidate| {
-            candidate.kind == CandidateKind::OAuthAccount && candidate.candidate_id == account_id
-        })
-        // This projects operational status, not permission to admit another
-        // request. A full image lane remains a valid, temporarily busy route.
-        .map(|candidate| candidate.available || candidate.capacity_wait)
+    }
 }
 
 pub(super) fn account_runtime_warning(
@@ -300,8 +264,7 @@ mod tests {
                     runtime_available: Some(true),
                     runtime_quota_wait: false,
                 },
-            )
-            .unwrap();
+            );
             assert_eq!(summary.quota_window_usage.is_some(), expected);
             assert_eq!(summary.api_equivalent.micro_usd, 100);
             assert_eq!(summary.quota, record.account.quota);
@@ -348,8 +311,7 @@ mod tests {
                     runtime_available: None,
                     runtime_quota_wait: false,
                 },
-            )
-            .unwrap();
+            );
             assert_eq!(summary.oauth_client_kind, kind);
             assert!(!summary.secret_available);
             assert_eq!(summary.api_equivalent.micro_usd, 10);

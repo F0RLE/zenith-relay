@@ -1,7 +1,4 @@
-use crate::local_pool::{
-    error::{ErrorCode, LocalPoolError, Result},
-    store::secret_store,
-};
+use crate::local_pool::error::{ErrorCode, LocalPoolError, Result};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -81,27 +78,5 @@ pub(super) fn with_cleanup(error: LocalPoolError, cleanup: Result<()>) -> LocalP
                 error.message, cleanup.message
             ),
         ),
-    }
-}
-
-pub(super) trait SnapshotSecrets {
-    fn save(&self, secret_ref: &str, secret_value: &str) -> Result<()>;
-    fn load(&self, secret_ref: &str) -> Result<Option<String>>;
-    fn delete(&self, secret_ref: &str) -> Result<()>;
-}
-
-pub(super) struct OsSnapshotSecrets;
-
-impl SnapshotSecrets for OsSnapshotSecrets {
-    fn save(&self, secret_ref: &str, secret_value: &str) -> Result<()> {
-        secret_store::save(secret_ref, secret_value)
-    }
-
-    fn load(&self, secret_ref: &str) -> Result<Option<String>> {
-        secret_store::load(secret_ref)
-    }
-
-    fn delete(&self, secret_ref: &str) -> Result<()> {
-        secret_store::delete(secret_ref)
     }
 }

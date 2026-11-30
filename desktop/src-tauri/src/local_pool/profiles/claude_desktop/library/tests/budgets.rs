@@ -1,3 +1,4 @@
+use super::config_file::MAX_BYTES;
 use super::*;
 
 fn attached_fixture() -> Fixture {
@@ -19,9 +20,9 @@ fn compact_metadata_at_limit(fixture: &Fixture) -> Vec<u8> {
     meta["foreign_values"] = json!(vec![0; 128]);
     meta["foreign_padding"] = json!("");
     let overhead = serde_json::to_vec(&meta).unwrap().len();
-    meta["foreign_padding"] = json!("x".repeat(MAX_CONFIG_BYTES as usize - overhead));
+    meta["foreign_padding"] = json!("x".repeat(MAX_BYTES as usize - overhead));
     let bytes = serde_json::to_vec(&meta).unwrap();
-    assert_eq!(bytes.len() as u64, MAX_CONFIG_BYTES);
+    assert_eq!(bytes.len() as u64, MAX_BYTES);
     fs::write(path, &bytes).unwrap();
     bytes
 }
@@ -126,7 +127,7 @@ fn bounded_reads_keep_optional_files_and_accept_the_exact_limit() {
     let path = fixture.root.join("read-limit.json");
     assert!(read(&path).unwrap().is_none());
 
-    let mut bytes = vec![b' '; MAX_CONFIG_BYTES as usize];
+    let mut bytes = vec![b' '; MAX_BYTES as usize];
     fs::write(&path, &bytes).unwrap();
     assert!(read(&path).unwrap().unwrap() == bytes);
 

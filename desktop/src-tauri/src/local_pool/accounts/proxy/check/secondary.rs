@@ -10,9 +10,8 @@ pub(super) async fn probe(
 ) -> Result<(IpAddr, Result<lookup::ProxyLocation, &'static str>), &'static str> {
     let budget = Duration::from_secs(3);
     let started = Instant::now();
-    let body = tokio::time::timeout(budget, proxy_check_body(proxy, endpoint, budget))
+    let body = proxy_check_body(proxy, endpoint, budget, None)
         .await
-        .map_err(|_| "proxy_secondary_unavailable")?
         .map_err(|_| "proxy_secondary_unavailable")?;
     let ip = std::str::from_utf8(&body)
         .ok()

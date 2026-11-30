@@ -30,10 +30,7 @@ fn excel_pool_catalog_obeys_the_bps_image_gate_without_affecting_text() {
         1,
     )
     .unwrap();
-    let models = account
-        .pool_models(false)
-        .map(String::as_str)
-        .collect::<Vec<_>>();
+    let models = account.pool_models(false).collect::<Vec<_>>();
     assert!(models.contains(&"gpt-test"));
     for model in zenith_relay_core::account_image_models(OAuthClientKind::ExcelBps) {
         assert!(
@@ -88,18 +85,15 @@ fn free_codex_without_text_has_no_pool_models_but_paid_and_unknown_plans_keep_im
     assert!(account.pool_models(false).next().is_none());
     assert!(!account.has_pool_models(&settings));
     settings.codex_text_models_enabled = true;
-    assert_eq!(
-        account
-            .pool_models(true)
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        ["gpt-test"]
-    );
+    assert_eq!(account.pool_models(true).collect::<Vec<_>>(), ["gpt-test"]);
     assert!(account.has_pool_models(&settings));
     settings.codex_text_models_enabled = false;
     for plan in [Some("plus".into()), None] {
         account.account.subscription.plan_type = plan;
-        let models = account.pool_models(false).cloned().collect::<Vec<_>>();
+        let models = account
+            .pool_models(false)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
         assert_native_images_only(&models);
         assert!(account.has_pool_models(&settings));
     }
@@ -318,7 +312,7 @@ async fn explicit_codex_image_membership_survives_restart_and_revokes_live_acces
     state.gateway.start(runtime.clone(), 0).await.unwrap();
     {
         let _setup = state.setup_guard().await;
-        let (snapshot, in_place, _) = pool::apply_local_pool_membership(
+        let update = pool::apply_local_pool_membership(
             PoolMembershipInput {
                 account_ids: vec![account_id.clone()],
                 source_ids: Vec::new(),
@@ -328,16 +322,10 @@ async fn explicit_codex_image_membership_survives_restart_and_revokes_live_acces
         )
         .await
         .unwrap();
-        assert!(in_place);
+        assert!(update.updated_in_place);
         let saved = state.store().unwrap().account(&account_id).unwrap().clone();
         assert!(saved.image_pool_enabled && saved.account.in_pool);
         assert_eq!(saved.effective_models(), &["gpt-test"]);
-        let record = snapshot
-            .accounts
-            .iter()
-            .find(|a| a.account.id == account_id)
-            .unwrap();
-        assert!(record.account.in_pool && record.image_pool_enabled);
         let view = crate::local_pool::commands::state::build_local_runtime_state(&state)
             .await
             .unwrap();
@@ -380,7 +368,7 @@ async fn explicit_codex_image_membership_survives_restart_and_revokes_live_acces
     state.gateway.start(runtime.clone(), 0).await.unwrap();
     {
         let _setup = state.setup_guard().await;
-        let (_, in_place, _) = pool::apply_local_pool_membership(
+        let update = pool::apply_local_pool_membership(
             PoolMembershipInput {
                 account_ids: vec![account_id.clone()],
                 source_ids: Vec::new(),
@@ -390,7 +378,7 @@ async fn explicit_codex_image_membership_survives_restart_and_revokes_live_acces
         )
         .await
         .unwrap();
-        assert!(in_place);
+        assert!(update.updated_in_place);
     }
     let saved = state.store().unwrap().account(&account_id).unwrap().clone();
     assert!(!saved.image_pool_enabled && !saved.account.in_pool);

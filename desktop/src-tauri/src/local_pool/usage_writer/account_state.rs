@@ -79,14 +79,11 @@ pub(in crate::local_pool) fn apply_account_usage_state(
     observed_at_ms: u64,
     access_state: Option<AccountAccessState>,
     successful_auth_state: Option<AccountAuthState>,
-    ignore_account_observation: bool,
 ) -> bool {
-    if ignore_account_observation {
-        return false;
-    }
+    let affects_account = event.affects_account_state();
     if let Some(snapshot) = event.quota_snapshot.as_ref() {
         account.account.quota.merge_observation(snapshot);
-    } else if event.affects_account_state()
+    } else if affects_account
         && event.error_category.as_deref() == Some(error_codes::UPSTREAM_QUOTA_EXHAUSTED)
     {
         account
@@ -105,7 +102,7 @@ pub(in crate::local_pool) fn apply_account_usage_state(
             success: event.success,
             http_status: event.http_status,
             error_category: event.error_category.as_deref(),
-            affects_account: event.affects_account_state(),
+            affects_account,
         },
         observed_at_ms,
         access_state,

@@ -1,13 +1,19 @@
+use crate::launcher::settings::Application;
 use crate::local_pool::{
-    commands,
     error::{CommandError, ErrorCode, LocalPoolError, Result as LocalResult},
     models::CatalogRefreshClient,
     state::DesktopState,
-    store::{gateway_keys, secret_store},
+    store::{
+        gateway_keys::{LoadedGatewayKey, ManagedGatewayKey},
+        secret_store,
+    },
 };
 use serde::Serialize;
+use std::{net::SocketAddr, path::Path, sync::Arc};
 use tauri::State;
+use zenith_relay_core::GatewayRuntime;
 
+pub(crate) mod config_file;
 mod library;
 mod models;
 pub(crate) mod paths;
@@ -69,39 +75,17 @@ pub async fn connect_claude_desktop(
     state: State<'_, DesktopState>,
 ) -> Result<ClaudeDesktopConnection, CommandError> {
     let _mutation = state.setup_guard().await;
-    let address = state.gateway.address().await.ok_or_else(|| {
-        LocalPoolError::new(
-            ErrorCode::GatewayUnavailable,
-            "Start the local pool before connecting Claude Desktop",
-        )
-    })?;
-    let mut snapshot = commands::state::build_streaming_client_state(&state).await?;
-    super::application_protocol::filter_models(
-        &mut snapshot.gateway.models,
-        super::application_protocol::policy(
-            &state,
-            crate::launcher::settings::Application::ClaudeDesktop,
-        )?,
-    );
+    let (address, runtime) = state
+        .gateway
+        .connection()
+        .await
+        .ok_or_else(super::pool_not_running)?;
     let path = paths::config_library()?;
-    let models = client_models(&snapshot.gateway.models, &path).await?;
-    if models.is_empty() {
-        return Err(LocalPoolError::new(
-            ErrorCode::Conflict,
-            "The pool has no enabled models available to Claude Desktop; add and enable at least one model with a compatible route",
-        )
-        .into());
-    }
-    let key = gateway_keys::ensure_application_gateway_key(
-        &state,
-        crate::launcher::settings::Application::ClaudeDesktop,
-    )?;
-    if !key.enabled || !commands::pool::has_usable_pool_candidate(&state)? {
-        return Err(
-            LocalPoolError::new(ErrorCode::Conflict, "The local pool is unavailable").into(),
-        );
-    }
-    let secret = gateway_keys::ensure_local_gateway_key_secret(&key)?;
+    let LoadedGatewayKey { record, secret } =
+        ManagedGatewayKey::Application(Application::ClaudeDesktop).ensure(&state)?;
+    let models = super::streaming_pool_models(&state, runtime, &record, &secret).await?;
+    let models = client_models(&models, &path).await?;
+    require_models(&models)?;
     let model_count = models.len();
     let config = models::gateway_config(&format!("http://{address}"), &secret, models);
     let recovery = state.claude_desktop_recovery_file();
@@ -121,30 +105,21 @@ pub async fn connect_claude_desktop(
 pub async fn launch_claude_desktop(state: State<'_, DesktopState>) -> Result<(), CommandError> {
     let _mutation = state.setup_guard().await;
     // This command can be invoked independently of connect.
-    let status = library::inspect(
-        &paths::config_library()?,
-        &state.claude_desktop_recovery_file(),
-    )?;
-    if !status.configured {
+    let path = paths::config_library()?;
+    let recovery = state.claude_desktop_recovery_file();
+    if !library::inspect(&path, &recovery)?.configured {
         return Err(LocalPoolError::new(
             ErrorCode::Conflict,
             "Connect Claude Desktop to the local pool before launching",
         )
         .into());
     }
-    if state.gateway.address().await.is_none() {
-        return Err(LocalPoolError::new(
-            ErrorCode::GatewayUnavailable,
-            "Start the local pool before launching Claude Desktop",
-        )
-        .into());
-    }
-    if !commands::pool::has_usable_pool_candidate(&state)? {
-        return Err(
-            LocalPoolError::new(ErrorCode::Conflict, "The local pool is unavailable").into(),
-        );
-    }
-    refresh_catalog(&state).await?;
+    let connection = state
+        .gateway
+        .connection()
+        .await
+        .ok_or_else(super::pool_not_running)?;
+    refresh_connected_catalog(&state, &path, &recovery, connection, true).await?;
     state.clear_client_catalog_refresh_failure(CatalogRefreshClient::ClaudeDesktop);
     tauri::async_runtime::spawn_blocking(|| crate::launcher::launch_claude_desktop(true))
         .await
@@ -174,7 +149,7 @@ async fn stop_desktop() -> LocalResult<()> {
 
 async fn client_models(
     models: &[zenith_relay_core::protocol::ModelSummary],
-    library: &std::path::Path,
+    library: &Path,
 ) -> LocalResult<Vec<serde_json::Value>> {
     client_models_with_probe(
         models,
@@ -186,7 +161,7 @@ async fn client_models(
 
 async fn client_models_with_probe<F>(
     models: &[zenith_relay_core::protocol::ModelSummary],
-    library: &std::path::Path,
+    library: &Path,
     probe: F,
 ) -> LocalResult<Vec<serde_json::Value>>
 where
@@ -211,6 +186,16 @@ where
     }
 }
 
+fn require_models(models: &[serde_json::Value]) -> LocalResult<()> {
+    if models.is_empty() {
+        return Err(LocalPoolError::new(
+            ErrorCode::Conflict,
+            "The pool has no streaming models supported by Claude Desktop",
+        ));
+    }
+    Ok(())
+}
+
 pub(in crate::local_pool) fn restore_connection(state: &DesktopState) -> LocalResult<bool> {
     let recovery = state.claude_desktop_recovery_file();
     if !recovery.exists() {
@@ -228,40 +213,37 @@ pub(in crate::local_pool) async fn refresh_catalog(state: &DesktopState) -> Loca
     if !library::inspect(&path, &recovery)?.configured {
         return Ok(());
     }
-    let Some(address) = state.gateway.address().await else {
+    let Some(connection) = state.gateway.connection().await else {
         return Ok(());
     };
-    let mut snapshot = commands::state::build_streaming_client_state(state)
-        .await
-        .map_err(|error| LocalPoolError::new(error.code, error.message))?;
+    refresh_connected_catalog(state, &path, &recovery, connection, false).await
+}
+
+async fn refresh_connected_catalog(
+    state: &DesktopState,
+    path: &Path,
+    recovery: &Path,
+    (address, runtime): (SocketAddr, Arc<GatewayRuntime>),
+    require_nonempty: bool,
+) -> LocalResult<()> {
     let keys = state.store()?.keys().to_vec();
     let mut connected = None;
     for key in keys.iter().filter(|key| key.system && key.enabled) {
         if let Some(secret) = secret_store::load(&key.secret_ref)?
-            && library::uses_gateway_secret(&path, &secret)?
+            && library::uses_gateway_secret(path, &secret)?
         {
             connected = Some((key, secret));
             break;
         }
     }
-    let (key, secret) = connected.ok_or_else(|| {
-        LocalPoolError::new(
-            ErrorCode::Conflict,
-            "The local pool request key is unavailable; reconnect Claude Desktop",
-        )
-    })?;
-    if key.id == crate::launcher::settings::Application::ClaudeDesktop.pool_key_id() {
-        super::application_protocol::filter_models(
-            &mut snapshot.gateway.models,
-            super::application_protocol::policy(
-                state,
-                crate::launcher::settings::Application::ClaudeDesktop,
-            )?,
-        );
+    let (key, secret) = connected.ok_or_else(super::pool_key_unavailable)?;
+    let models = super::streaming_pool_models(state, runtime, key, &secret).await?;
+    let models = client_models(&models, path).await?;
+    if require_nonempty {
+        require_models(&models)?;
     }
-    let models = client_models(&snapshot.gateway.models, &path).await?;
     let config = models::gateway_config(&format!("http://{address}"), &secret, models);
-    library::apply(&path, &recovery, &config, false)?;
+    library::apply(path, recovery, &config, false)?;
     Ok(())
 }
 

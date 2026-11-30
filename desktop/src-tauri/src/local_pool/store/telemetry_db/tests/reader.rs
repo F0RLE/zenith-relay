@@ -132,10 +132,16 @@ fn cold_report_does_not_publish_totals_after_a_concurrent_write() {
     database
         .record(&aggregate_test_event("during", 1, 20, 0, None, 2))
         .unwrap();
-    let totals = database
-        .cached_usage_totals(&read, &UsageQuery::default(), "", &[])
+    let catalog = test_pricing_catalog();
+    let context = PricingContext::default();
+    let summary = database
+        .all_time_report_summary(
+            &read,
+            &UsageQuery::default(),
+            &CatalogPriceResolver::new(&catalog, &context),
+        )
         .unwrap();
-    assert_eq!(totals.requests, 1);
+    assert_eq!(summary.totals.requests, 1);
     assert!(database.usage_totals_cache.lock().unwrap().is_none());
     drop(read);
     assert_eq!(

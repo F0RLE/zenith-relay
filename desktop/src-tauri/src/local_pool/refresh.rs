@@ -14,7 +14,6 @@ pub(in crate::local_pool) use account::{request_authorization, request_authoriza
 use super::{
     accounts::quota_refresh::{AccountQuotaRefreshResponse, PreparedAccountAuthorization},
     error::{ErrorCode, LocalPoolError, Result},
-    models::LocalAccountRecord,
     runtime::current_time_ms,
     state::DesktopState,
 };
@@ -24,7 +23,10 @@ use std::{
 };
 use zenith_relay_core::scheduler::{
     account_member_key,
-    refresh::{RefreshKind, service::RefreshWaitError},
+    refresh::{
+        RefreshJob, RefreshKind, RefreshOutcome,
+        service::{RefreshRegistration, RefreshResult, RefreshWaitError},
+    },
 };
 
 #[derive(Clone, Debug)]
@@ -58,6 +60,29 @@ pub(crate) fn cache_observation(refresh_result: &RefreshReadResult) -> bool {
 }
 
 impl DesktopState {
+    // Queued jobs keep a weak owner. Only a running job may hold the Desktop state.
+    fn register_refresh_job<F, Fut>(&self, registration: RefreshRegistration, run: F) -> Result<()>
+    where
+        F: FnOnce(Self, RefreshJob) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = RefreshResult<RefreshReadResult>> + Send + 'static,
+    {
+        let weak = Arc::downgrade(&self.owner);
+        self.refresh
+            .register(registration, move |job| {
+                let (weak, run) = (weak.clone(), run.clone());
+                Box::pin(async move {
+                    let Some(owner) = weak.upgrade() else {
+                        return RefreshResult {
+                            refresh_value: Err(wait_error(RefreshWaitError::Stopped)),
+                            outcome: RefreshOutcome::NoProgress,
+                        };
+                    };
+                    run(Self { owner }, job).await
+                })
+            })
+            .map_err(wait_error)
+    }
+
     /// Opening storage alone must never start provider work (including tests
     /// and recovery tools). The native application explicitly starts this owner.
     pub(crate) fn start_refresh(&self) -> Result<()> {
@@ -120,9 +145,9 @@ impl DesktopState {
         let Some(account) = store.account(account_id) else {
             return Ok(self.refresh.remove_member(&account_member_key(account_id)));
         };
-        let eligible = automatic_eligible(account);
+        let eligible = account.can_monitor_quota();
         if eligible {
-            let (_, fence) = store.account_refresh_scope(account_id)?;
+            let fence = store.account_refresh_fence(account_id)?;
             self.refresh.schedule_after(
                 &fence.identity(),
                 RefreshKind::Quota,
@@ -142,15 +167,11 @@ impl DesktopState {
         if store.account(account_id).is_none() {
             return Ok(false);
         }
-        let (_, fence) = store.account_refresh_scope(account_id)?;
+        let fence = store.account_refresh_fence(account_id)?;
         Ok(self
             .refresh
             .in_flight(&fence.identity(), RefreshKind::Quota))
     }
-}
-
-fn automatic_eligible(account: &LocalAccountRecord) -> bool {
-    account.recovery.is_none() && account.account.is_automatic_quota_monitoring_eligible()
 }
 
 async fn active_members(state: &DesktopState) -> BTreeSet<String> {

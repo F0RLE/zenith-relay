@@ -1,4 +1,5 @@
 use super::codex::{self, UserProfileSnapshot};
+use super::secrets::{OsSecretBackend, SecretBackend};
 use crate::{
     files::atomic_write,
     local_pool::error::{ErrorCode, LocalPoolError, Result},
@@ -11,30 +12,12 @@ use zenith_relay_core::unix_time_ms as now_ms;
 pub(super) const SNAPSHOT_VERSION: u32 = 1;
 pub(super) const PAYLOAD_VERSION: u32 = 2;
 mod io;
-
-use io::SnapshotSecrets;
-
-struct ProfileSecrets<'a, S>(&'a S);
-
-impl<S: SnapshotSecrets> codex::SecretBackend for ProfileSecrets<'_, S> {
-    fn save(&self, reference: &str, value: &str) -> Result<()> {
-        self.0.save(reference, value)
-    }
-    fn load(&self, reference: &str) -> Result<Option<String>> {
-        self.0.load(reference)
-    }
-    fn delete(&self, reference: &str) -> Result<()> {
-        self.0.delete(reference)
-    }
-}
-
 mod record;
 use record::{
     SnapshotPayload, SnapshotRecord, load_payload, normalize_name, read_record, summary,
     validate_profile_content, validate_record,
 };
 
-pub(super) const MAX_NAME_CHARS: usize = 80;
 pub(super) const MAX_METADATA_BYTES: u64 = 16 * 1024;
 pub(super) const MAX_PROFILE_FILE_BYTES: usize = 1024 * 1024;
 
@@ -58,10 +41,10 @@ pub struct ProfileSnapshotList {
 }
 
 pub fn list(backup_root: &Path) -> Result<ProfileSnapshotList> {
-    list_with(backup_root, &io::OsSnapshotSecrets)
+    list_with(backup_root, &OsSecretBackend)
 }
 
-fn list_with(backup_root: &Path, secrets: &impl SnapshotSecrets) -> Result<ProfileSnapshotList> {
+fn list_with(backup_root: &Path, secrets: &impl SecretBackend) -> Result<ProfileSnapshotList> {
     let root = io::snapshot_root(backup_root);
     if !root.exists() {
         return Ok(ProfileSnapshotList {
@@ -87,7 +70,7 @@ fn list_with(backup_root: &Path, secrets: &impl SnapshotSecrets) -> Result<Profi
             .file_stem()
             .and_then(|file_stem| file_stem.to_str())
             .unwrap_or_default();
-        let snapshot_record = read_record(&path).and_then(|snapshot_record| {
+        let snapshot_record = read_record(&path).and_then(|(snapshot_record, _)| {
             validate_record(&snapshot_record, stem)?;
             let snapshot_payload = load_payload(&snapshot_record, secrets)?;
             if snapshot_record.config_available != snapshot_payload.config.is_some()
@@ -128,7 +111,7 @@ pub fn create(
         backup_root,
         snapshot_name,
         false,
-        &io::OsSnapshotSecrets,
+        &OsSecretBackend,
     )
 }
 
@@ -143,12 +126,12 @@ pub fn restore_full(
         backup_root,
         snapshot_id,
         history_roots,
-        &io::OsSnapshotSecrets,
+        &OsSecretBackend,
     )
 }
 
 pub fn delete(backup_root: &Path, snapshot_id: &str) -> Result<()> {
-    delete_with(backup_root, snapshot_id, &io::OsSnapshotSecrets)
+    delete_with(backup_root, snapshot_id, &OsSecretBackend)
 }
 
 fn create_with(
@@ -156,15 +139,14 @@ fn create_with(
     backup_root: &Path,
     requested_name: &str,
     is_original: bool,
-    secrets: &impl SnapshotSecrets,
+    secrets: &impl SecretBackend,
 ) -> Result<ProfileSnapshotSummary> {
-    let snapshot_name = normalize_name(requested_name)?;
+    let snapshot_name = normalize_name(requested_name)?.to_owned();
     fs::create_dir_all(codex_home).map_err(io::io_error)?;
     let profile_dir = fs::canonicalize(codex_home).map_err(io::io_error)?;
-    let captured =
-        codex::capture_user_profile_snapshot(&profile_dir, backup_root, &ProfileSecrets(secrets))?;
+    let captured = codex::capture_user_profile_snapshot(&profile_dir, backup_root, secrets)?;
     let snapshot = captured.profile;
-    validate_profile_content(&snapshot)?;
+    validate_profile_content(snapshot.config.as_deref(), snapshot.auth.as_deref())?;
     let snapshot_id = Uuid::new_v4().to_string();
     let payload_secret_ref = io::payload_secret_ref(&snapshot_id);
     let config_available = snapshot.config.is_some();
@@ -205,10 +187,10 @@ fn restore_full_with(
     backup_root: &Path,
     snapshot_id: &str,
     history_roots: (&Path, &Path),
-    secrets: &impl SnapshotSecrets,
+    secrets: &impl SecretBackend,
 ) -> Result<()> {
     let path = io::metadata_path(backup_root, snapshot_id)?;
-    let snapshot_record = read_record(&path)?;
+    let (snapshot_record, _) = read_record(&path)?;
     validate_record(&snapshot_record, snapshot_id)?;
     // A profile directory may have been removed while the snapshot was kept.
     // Recreate it before canonicalizing so a valid snapshot can repair the
@@ -246,7 +228,7 @@ fn restore_full_with(
         &snapshot,
         snapshot_payload.managed_model_catalog.as_deref(),
         snapshot_payload.managed_binding.as_ref(),
-        &ProfileSecrets(secrets),
+        secrets,
     );
     if let Some(history) = history {
         if let Err(error) = result {
@@ -264,28 +246,16 @@ fn restore_full_with(
     result
 }
 
-fn delete_with(
-    backup_root: &Path,
-    snapshot_id: &str,
-    secrets: &impl SnapshotSecrets,
-) -> Result<()> {
+fn delete_with(backup_root: &Path, snapshot_id: &str, secrets: &impl SecretBackend) -> Result<()> {
     let path = io::metadata_path(backup_root, snapshot_id)?;
-    let bytes = io::read_bounded(&path, MAX_METADATA_BYTES)?;
-    let content = std::str::from_utf8(&bytes).map_err(|_| {
-        LocalPoolError::new(
-            ErrorCode::RecoveryRequired,
-            "ChatGPT snapshot metadata is not UTF-8",
-        )
-    })?;
-    let snapshot_record: SnapshotRecord =
-        serde_json::from_str(content).map_err(io::invalid_data)?;
+    let (snapshot_record, content) = read_record(&path)?;
     validate_record(&snapshot_record, snapshot_id)?;
-    if io::read_bounded(&path, MAX_METADATA_BYTES)? != bytes {
+    if io::read_bounded(&path, MAX_METADATA_BYTES)?.as_slice() != content.as_bytes() {
         return Err(io::snapshot_changed());
     }
     fs::remove_file(&path).map_err(io::io_error)?;
     if let Err(error) = secrets.delete(&snapshot_record.payload_secret_ref) {
-        let rollback = atomic_write(&path, content).map_err(super::io_error_message);
+        let rollback = atomic_write(&path, &content).map_err(super::io_error_message);
         return Err(io::with_cleanup(error, rollback));
     }
     Ok(())
@@ -298,11 +268,14 @@ mod tests {
     mod recovery;
 
     #[derive(Default)]
-    struct MemorySecrets(Mutex<HashMap<String, String>>);
+    struct MemorySecrets {
+        values: Mutex<HashMap<String, String>>,
+        fail_delete: std::sync::atomic::AtomicBool,
+    }
 
-    impl SnapshotSecrets for MemorySecrets {
+    impl SecretBackend for MemorySecrets {
         fn save(&self, secret_ref: &str, secret_value: &str) -> Result<()> {
-            self.0
+            self.values
                 .lock()
                 .unwrap()
                 .insert(secret_ref.to_string(), secret_value.to_string());
@@ -310,13 +283,42 @@ mod tests {
         }
 
         fn load(&self, secret_ref: &str) -> Result<Option<String>> {
-            Ok(self.0.lock().unwrap().get(secret_ref).cloned())
+            Ok(self.values.lock().unwrap().get(secret_ref).cloned())
         }
 
         fn delete(&self, secret_ref: &str) -> Result<()> {
-            self.0.lock().unwrap().remove(secret_ref);
+            if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(LocalPoolError::io("synthetic secret delete failure"));
+            }
+            self.values.lock().unwrap().remove(secret_ref);
             Ok(())
         }
+    }
+
+    #[test]
+    fn snapshot_delete_rollback_preserves_original_metadata_bytes() {
+        use std::sync::atomic::Ordering;
+
+        let root = crate::files::test_temp_root("snapshot-delete-rollback");
+        let profile = root.join("profile");
+        let backups = root.join("backups");
+        let secrets = MemorySecrets::default();
+        let snapshot = create_with(&profile, &backups, "Saved", false, &secrets).unwrap();
+        let path = io::metadata_path(&backups, &snapshot.id).unwrap();
+        let payload_ref = io::payload_secret_ref(&snapshot.id);
+        let original = format!("\r\n{}\r\n", fs::read_to_string(&path).unwrap().trim());
+        fs::write(&path, &original).unwrap();
+
+        secrets.fail_delete.store(true, Ordering::SeqCst);
+        assert!(delete_with(&backups, &snapshot.id, &secrets).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+        assert!(secrets.load(&payload_ref).unwrap().is_some());
+
+        secrets.fail_delete.store(false, Ordering::SeqCst);
+        delete_with(&backups, &snapshot.id, &secrets).unwrap();
+        assert!(!path.exists());
+        assert!(secrets.load(&payload_ref).unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -72,6 +72,47 @@ fn context_policy_removes_only_active_overrides_and_restores_previous_values() {
 }
 
 #[test]
+fn context_restore_honors_legacy_defaults_and_partial_ownership() {
+    let (root, home, backups) = profile_dirs("context-legacy-undo");
+    fs::create_dir_all(&backups).unwrap();
+    fs::write(
+        home.join(CONFIG_FILE),
+        "profile = 'active'\nmodel_auto_compact_token_limit = 185000\n[profiles.active]\n",
+    )
+    .unwrap();
+    let undo = backups.join("codex-context-overrides.json");
+    fs::write(
+        &undo,
+        json!({
+            "profile_dir": portable_path_string(&fs::canonicalize(&home).unwrap()),
+            "scopes": [
+                {"profile": null, "window": 200000, "compact": 190000},
+                {"profile": "active", "window": 128000, "window_managed": false, "compact": 110000}
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    sync_context_overrides(&home, &backups, false).unwrap();
+
+    let restored = parse_config(&fs::read_to_string(home.join(CONFIG_FILE)).unwrap()).unwrap();
+    assert_eq!(restored["model_context_window"].as_integer(), Some(200000));
+    assert_eq!(
+        restored["model_auto_compact_token_limit"].as_integer(),
+        Some(185000)
+    );
+    let active = &restored["profiles"]["active"];
+    assert!(active.get("model_context_window").is_none());
+    assert_eq!(
+        active["model_auto_compact_token_limit"].as_integer(),
+        Some(110000)
+    );
+    assert!(!undo.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn context_change_rollback_restores_exact_config_and_undo_state() {
     let (root, home, backups) = profile_dirs("context-policy-rollback");
     let original = "# user comment\nmodel_context_window = 200000\n";
