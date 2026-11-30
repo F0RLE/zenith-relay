@@ -1,6 +1,7 @@
 # Exact test-only boundaries: reserved fixtures, their private child channel,
 # and same-user paths chosen for ignored catalog and integration tests.
 # The operator's selections are deliberate, not general path sanitizers.
+# Rust models the operator path at its Option return, not a nested field.
 name: f0rle/zenith-relay-fixtures
 version: 0.0.1
 library: true
