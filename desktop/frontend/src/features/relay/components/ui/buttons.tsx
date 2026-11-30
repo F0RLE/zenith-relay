@@ -106,4 +106,3 @@ export function IconButton({
     {busy ? <Loader2 className="spin" aria-hidden /> : icon}
   </TooltipButton>;
 }
-

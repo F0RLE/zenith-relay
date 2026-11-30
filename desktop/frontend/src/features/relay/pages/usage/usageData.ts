@@ -170,4 +170,3 @@ export function usageSpeedSample(row: UsageRow): TokenSpeedSample {
     durationMs: row.imageUsage ? null : row.generationMs,
   };
 }
-
