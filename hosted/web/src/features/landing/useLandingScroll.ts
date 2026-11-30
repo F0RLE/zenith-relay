@@ -180,11 +180,16 @@ export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, sign
         return;
       }
       const direction = delta > 0 ? 1 : -1;
-      const reversing = wheel?.handled && !frame && direction !== wheel.direction && Math.abs(delta) >= wheelReversal;
+      if (frame) {
+        // Late momentum belongs to the active turn, even after a gap.
+        event.preventDefault();
+        if (wheel?.handled) wheel.last = now;
+        else wheel = { last: now, direction, distance: 0, handled: true, turn: undefined };
+        return;
+      }
+      const reversing = wheel?.handled && direction !== wheel.direction && Math.abs(delta) >= wheelReversal;
       if (!wheel || now - wheel.last >= wheelGap || reversing) {
-        // Once a transition owns a burst, consume its momentum rather than
-        // restarting the animation or letting it leak into the following stop.
-        wheel = { last: now, direction, distance: 0, handled: frame !== 0, turn: frame ? undefined : nextTurn(direction) };
+        wheel = { last: now, direction, distance: 0, handled: false, turn: nextTurn(direction) };
       }
       wheel.last = now;
       if (wheel.handled || wheel.turn) event.preventDefault();

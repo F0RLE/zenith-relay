@@ -1146,21 +1146,29 @@ test("a tall connection section starts at its edge and keeps the full guide read
   await expect(footer).toBeInViewport({ ratio: .99 });
 });
 
-test("trackpad momentum and rapid wheel events do not leak past their stop", async ({ page }) => {
+async function clockedLandingWheel(page: Page) {
+  const now = Date.now();
+  await page.clock.install({ time: now });
   await compactPriceStop(page);
   await page.goto("/");
-  await expect(page.getByText(pricesTitle, { exact: true })).toBeVisible();
+  await expect(page.getByRole("table", { name: pricesTitle }).getByRole("rowheader")).toHaveCount(4);
   await page.evaluate(() => document.fonts.ready);
-  const { width, height } = page.viewportSize()!;
-  await page.mouse.move(width / 2, height / 2);
+  await page.clock.pauseAt(now + 60_000);
+  const landing = page.locator(".landing-home");
+  return (deltaY: number, deltaX = 0) => landing.dispatchEvent("wheel", { deltaY, deltaX });
+}
+
+test("trackpad momentum and rapid wheel events do not leak past their stop", async ({ page }) => {
+  const wheel = await clockedLandingWheel(page);
   // Start below the intent threshold, then send a tail that outlasts the turn.
   for (const delta of [2, 3, 4, 65, 120, 88, 54, 28, 13, 7, 3, 1]) {
-    await page.mouse.wheel(delta === 28 ? 30 : 0, delta);
-    await page.waitForTimeout(40);
+    await wheel(delta, delta === 28 ? 30 : 0);
+    await page.clock.runFor(40);
   }
   await expectSectionEntry(page, "pricing");
-  await page.waitForTimeout(160);
-  await page.mouse.wheel(0, 500);
+  await page.clock.runFor(160);
+  await wheel(500);
+  await page.clock.runFor(384);
   await expectSectionEntry(page, "connection");
 });
 
@@ -1186,6 +1194,21 @@ test("one fade hands off directly between stops without showing their edges", as
   await positions.dispose();
   expect([...new Set(seen)]).toEqual([await page.evaluate(() => scrollY)]);
   await page.mouse.wheel(0, -40);
+  await expectSectionEntry(page, "top", "end");
+});
+
+test("a late wheel tail does not swallow a deliberate reversal", async ({ page }) => {
+  const wheel = await clockedLandingWheel(page);
+  await wheel(40);
+  await page.clock.runFor(300);
+  await expect.poll(() => page.locator("#pricing .pricing-block").evaluate(body =>
+    body.getAnimations().some(animation => Number(animation.currentTime) > 0),
+  )).toBe(true);
+  await wheel(-4);
+  await page.clock.runFor(80);
+  await expectSectionEntry(page, "pricing");
+  await wheel(-40);
+  await page.clock.runFor(384);
   await expectSectionEntry(page, "top", "end");
 });
 
