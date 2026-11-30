@@ -1,0 +1,295 @@
+name: relay-hosted-${RELAY_HOSTED_ID:?Run install.sh}
+
+x-relay: &relay
+  image: ${RELAY_HOSTED_IMAGE:?Run install.sh}
+  pull_policy: never
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  logging: &logs
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+x-private-bind: &private-bind
+  create_host_path: false
+  selinux: z
+
+x-config: &config
+  type: bind
+  source: ./.relay/data/config.toml
+  target: /etc/relay/config.toml
+  read_only: true
+  bind: *private-bind
+
+x-branding: &branding
+  type: bind
+  source: ./.relay/data/branding
+  target: /etc/relay/branding
+  read_only: true
+  bind: *private-bind
+
+x-db-trust: &db-trust
+  type: bind
+  source: ./.relay/data/postgres-ca.crt
+  target: /run/relay/postgres-ca.crt
+  read_only: true
+  bind: *private-bind
+
+x-web-env: &web-env
+  ZENITH_RELAY_HOSTED_CONFIG: /etc/relay/config.toml
+  ZENITH_RELAY_HOSTED_DATABASE_URL_FILE: /run/relay/credentials/db-url
+  ZENITH_RELAY_HOSTED_OWNER_TOTP_KEY_FILE: /run/relay/credentials/totp-key
+  ZENITH_RELAY_HOSTED_BROWSER_KEY_FILE: /run/relay/credentials/browser-key
+  ZENITH_RELAY_HOSTED_ROUTES_DIR: /etc/relay/rollout
+
+x-web: &web
+  <<: *relay
+  user: "10001:10001"
+  restart: unless-stopped
+  stop_grace_period: 70s
+  network_mode: service:ingress
+  volumes:
+    - *config
+    - *branding
+    - *db-trust
+    - type: bind
+      source: ./.relay/data/web
+      target: /run/relay/credentials
+      read_only: true
+      bind: *private-bind
+    - &rollout-mount
+      type: bind
+      source: ./.relay/rollout
+      target: /etc/relay/rollout
+      read_only: true
+      bind: *private-bind
+
+x-transfers: &transfers
+  <<: *relay
+  user: "10002:10002"
+  restart: unless-stopped
+  stop_grace_period: 70s
+  network_mode: service:ingress
+  environment:
+    ZENITH_RELAY_HOSTED_CONFIG: /etc/relay/config.toml
+    ZENITH_RELAY_HOSTED_DATABASE_URL_FILE: /run/relay/credentials/vault-db-url
+    ZENITH_RELAY_HOSTED_VAULT_KEY_FILE: /run/relay/credentials/vault-key
+  volumes:
+    - *config
+    - *db-trust
+    - type: bind
+      source: ./.relay/data/api
+      target: /run/relay/credentials
+      read_only: true
+      bind: *private-bind
+    - type: bind
+      source: ./.relay/data/vault
+      target: /var/lib/relay-vault
+      bind: *private-bind
+
+x-edge-env: &edge-env
+  RELAY_HOSTED_SITE: https://${RELAY_HOSTED_DOMAIN:?Run install.sh}
+  RELAY_HOSTED_HTTP_PORT: "8080"
+  RELAY_HOSTED_HTTPS_PORT: "8443"
+  RELAY_HOSTED_EDGE_ID: ${RELAY_HOSTED_ID:?Run install.sh}
+  RELAY_HOSTED_EDGE_STORAGE: /var/lib/relay-edge
+  RELAY_HOSTED_EDGE_ADMIN: unix//run/caddy-admin/admin.sock
+  RELAY_HOSTED_EDGE_ROUTE: /etc/relay/rollout/active.caddy
+  XDG_CONFIG_HOME: /var/lib/relay-edge
+
+services:
+  db:
+    image: postgres:16-bookworm
+    restart: unless-stopped
+    logging: *logs
+    networks: [storage]
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/relay/postgres-password
+      POSTGRES_INITDB_ARGS: --auth-local=peer --auth-host=scram-sha-256
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/run/relay/postgres-tls/server.crt
+      - -c
+      - ssl_key_file=/run/relay/postgres-tls/server.key
+      - -c
+      - hba_file=/run/relay/postgres-tls/pg_hba.conf
+    volumes:
+      - type: bind
+        source: ./.relay/data/postgres
+        target: /var/lib/postgresql/data
+        bind: *private-bind
+      - type: bind
+        source: ./.relay/data/postgres-password
+        target: /run/relay/postgres-password
+        read_only: true
+        bind: *private-bind
+      - type: bind
+        source: ./.relay/data/postgres-tls
+        target: /run/relay/postgres-tls
+        read_only: true
+        bind: *private-bind
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    <<: *relay
+    profiles: [install]
+    user: "10005:10005"
+    networks: [storage]
+    entrypoint: [python3, deploy/compose/bootstrap.py, migrate]
+    environment:
+      RELAY_HOSTED_ID: ${RELAY_HOSTED_ID:?Run install.sh}
+      ZENITH_RELAY_HOSTED_CONFIG: /etc/relay/config.toml
+      ZENITH_RELAY_HOSTED_DATABASE_URL_FILE: /run/relay/credentials/db-url
+    volumes:
+      - *config
+      - *db-trust
+      - type: bind
+        source: ./.relay/data/migrator
+        target: /run/relay/credentials
+        read_only: true
+        bind: *private-bind
+
+  web-blue:
+    <<: *web
+    image: ${RELAY_HOSTED_IMAGE_BLUE:-${RELAY_HOSTED_IMAGE}}
+    profiles: [blue]
+    environment:
+      <<: *web-env
+      ZENITH_RELAY_HOSTED_SLOT: blue
+    command: [serve-slot, --bind, "127.0.0.1:1443", --web-dist, web]
+
+  web-green:
+    <<: *web
+    image: ${RELAY_HOSTED_IMAGE_GREEN:-${RELAY_HOSTED_IMAGE}}
+    profiles: [green]
+    environment:
+      <<: *web-env
+      ZENITH_RELAY_HOSTED_SLOT: green
+    command: [serve-slot, --bind, "127.0.0.1:1449", --web-dist, web]
+
+  transfers-blue:
+    <<: *transfers
+    image: ${RELAY_HOSTED_IMAGE_BLUE:-${RELAY_HOSTED_IMAGE}}
+    profiles: [blue]
+    command: [serve-transfers, --bind, "127.0.0.1:1445", --vault-dir, /var/lib/relay-vault]
+
+  transfers-green:
+    <<: *transfers
+    image: ${RELAY_HOSTED_IMAGE_GREEN:-${RELAY_HOSTED_IMAGE}}
+    profiles: [green]
+    command: [serve-transfers, --bind, "127.0.0.1:1447", --vault-dir, /var/lib/relay-vault]
+
+  ingress:
+    <<: *relay
+    user: "10004:10003"
+    restart: unless-stopped
+    # Keep the namespace while Caddy or either application slot restarts.
+    networks: [edge, storage]
+    ports: ["80:8080", "443:8443"]
+    init: true
+    entrypoint: [sleep, infinity]
+    stop_grace_period: 5s
+
+  edge:
+    <<: *relay
+    user: "10004:10003"
+    restart: unless-stopped
+    network_mode: service:ingress
+    entrypoint: [caddy]
+    command: [run, --config, /etc/relay/Caddyfile, --adapter, caddyfile]
+    environment: *edge-env
+    stop_grace_period: 65s
+    volumes:
+      - &edge-config
+        type: bind
+        source: ./Caddyfile
+        target: /etc/relay/Caddyfile
+        read_only: true
+        bind: *private-bind
+      - &edge-admin
+        type: bind
+        source: ./.relay/data/edge-admin
+        target: /run/caddy-admin
+        bind: *private-bind
+      - *rollout-mount
+      - &rollout-script
+        type: bind
+        source: ./rollout.sh
+        target: /etc/relay/rollout.sh
+        read_only: true
+        bind: *private-bind
+      - type: bind
+        source: ./.relay/data/edge
+        target: /var/lib/relay-edge
+        bind: *private-bind
+      - &setup-socket
+        type: bind
+        source: ./.relay/data/setup-socket
+        target: /run/relay-hosted-setup
+        read_only: true
+        bind: *private-bind
+
+  recovery:
+    <<: *relay
+    user: "10004:10003"
+    restart: unless-stopped
+    stop_grace_period: 5s
+    network_mode: service:ingress
+    entrypoint: [/bin/bash, /opt/relay/deploy/compose/recover.sh]
+    environment: *edge-env
+    volumes:
+      - *edge-config
+      - *rollout-script
+      - <<: *edge-admin
+        read_only: true
+      - <<: *rollout-mount
+        read_only: false
+      - type: bind
+        source: ./.relay/install.lock
+        target: /etc/relay/install.lock
+        read_only: true
+        bind: *private-bind
+
+  setup:
+    <<: *relay
+    profiles: [owner]
+    user: "10003:10003"
+    stop_signal: SIGINT
+    stop_grace_period: 7s
+    network_mode: service:ingress
+    entrypoint: [/bin/bash, -euc]
+    command:
+      - |
+        umask 0007
+        rm -f /run/relay-hosted-setup/owner.sock
+        exec server/zenith-relay-hosted setup-owner --web-dist web \
+          --code-dir /run/relay-code --installer-socket /run/relay-hosted-setup/owner.sock
+    environment:
+      ZENITH_RELAY_HOSTED_CONFIG: /etc/relay/config.toml
+      ZENITH_RELAY_HOSTED_DATABASE_URL_FILE: /run/relay/credentials/db-url
+    tmpfs: ["/run/relay-code:rw,noexec,nosuid,nodev,mode=0700,uid=10003,gid=10003,size=1m"]
+    volumes:
+      - *config
+      - *branding
+      - *db-trust
+      - type: bind
+        source: ./.relay/data/setup
+        target: /run/relay/credentials
+        read_only: true
+        bind: *private-bind
+      - <<: *setup-socket
+        read_only: false
+
+networks:
+  edge: {}
+  storage:
+    internal: true

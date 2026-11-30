@@ -1,0 +1,23 @@
+groups:
+  - name: relay_hosted_edge
+    rules:
+      - record: relay_hosted:edge_verified
+        expr: |
+          (up{job="relay_hosted_edge"} == 1)
+          and (probe_success{job="relay_hosted_edge"} == 1)
+          and (time() - timestamp(probe_success{job="relay_hosted_edge"}) < 45)
+      # An absent or expired probe is unverified, not a recovery.
+      - alert: RelayHostedEdgeUnverified
+        expr: |
+          absent(relay_hosted:edge_verified{instance="site"})
+          or absent(relay_hosted:edge_verified{instance="control"})
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: 'Relay Hosted {{ $labels.instance }} HTTPS check unverified'
+          runbook: 'Relay Hosted server guide: Off-host outage alerts'
+      - alert: RelayHostedMonitorHeartbeat
+        expr: vector(1)
+        labels:
+          severity: heartbeat

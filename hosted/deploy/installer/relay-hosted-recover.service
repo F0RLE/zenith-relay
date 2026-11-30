@@ -1,0 +1,13 @@
+[Unit]
+Description=Recover an interrupted Relay Hosted switch
+After=relay-hosted-edge.service
+PartOf=relay-hosted.target
+ConditionPathExists=/etc/relay-hosted/install-complete
+ConditionPathExists=|/opt/relay-hosted/rollout/revert.caddy
+ConditionPathExists=|/opt/relay-hosted/rollout/pending.caddy
+ConditionPathExists=|/opt/relay-hosted/rollout/retire.caddy
+
+[Service]
+Type=oneshot
+ExecStart=/opt/relay-hosted/rollout/manage.sh recover-auto
+TimeoutStartSec=300s

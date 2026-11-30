@@ -1,0 +1,119 @@
+rule_files: [backup-alerts.yml]
+evaluation_interval: 15s
+
+tests:
+  - name: a delayed queue fires even while the newest WAL is delivered
+    interval: 15s
+    input_series:
+      - series: 'up{job="relay_hosted_backup",instance="backup"}'
+        values: '1x40'
+      - series: 'relay_hosted_backup_completed_timestamp_seconds{job="relay_hosted_backup",instance="backup"}'
+        values: '1x40'
+      - series: 'relay_hosted_wal_archived_timestamp_seconds{job="relay_hosted_backup",instance="backup"}'
+        values: '0+15x40'
+      - series: 'relay_hosted_wal_oldest_pending_timestamp_seconds{job="relay_hosted_backup",instance="backup"}'
+        values: '0 1x28 stale _ 0x8'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: RelayHostedWalUnverified
+        exp_alerts: []
+      - eval_time: 7m15s
+        alertname: RelayHostedWalUnverified
+        exp_alerts: &wal_alert
+          - exp_labels: { instance: backup, severity: page }
+            exp_annotations:
+              summary: 'Relay Hosted WAL delivery stale, delayed or unverified'
+              runbook: 'Relay Hosted server guide: Backup delivery alerts'
+      - eval_time: 7m45s
+        alertname: RelayHostedWalUnverified
+        exp_alerts: *wal_alert
+      - eval_time: 8m
+        alertname: RelayHostedWalUnverified
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: RelayHostedBackupUnverified
+        exp_alerts: []
+
+  - name: missing scrape, missing delivery and future dates cannot close either alert
+    interval: 15s
+    input_series:
+      - series: 'up{job="relay_hosted_backup",instance="backup"}'
+        values: '_x7 1x4'
+      - series: 'relay_hosted_backup_completed_timestamp_seconds{job="relay_hosted_backup",instance="backup"}'
+        values: '_x8 0 1000 _ 151'
+      - series: 'relay_hosted_wal_archived_timestamp_seconds{job="relay_hosted_backup",instance="backup"}'
+        values: '_x8 0 1000 _ 150'
+      - series: 'relay_hosted_wal_oldest_pending_timestamp_seconds{job="relay_hosted_backup",instance="backup"}'
+        values: '_x8 0x3'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: RelayHostedBackupUnverified
+        exp_alerts: &backup_alert
+          - exp_labels: { instance: backup, severity: page }
+            exp_annotations:
+              summary: 'Relay Hosted database backup stale or unverified'
+              runbook: 'Relay Hosted server guide: Backup delivery alerts'
+      - eval_time: 2m30s
+        alertname: RelayHostedWalUnverified
+        exp_alerts: *wal_alert
+      - eval_time: 2m30s
+        alertname: RelayHostedBackupUnverified
+        exp_alerts: *backup_alert
+      - eval_time: 2m45s
+        alertname: RelayHostedWalUnverified
+        exp_alerts: []
+      - eval_time: 2m45s
+        alertname: RelayHostedBackupUnverified
+        exp_alerts: []
+
+  - name: scrape freshness is independent of event freshness
+    interval: 15s
+    input_series:
+      - series: 'up{job="relay_hosted_backup",instance="backup"}'
+        values: '1x13'
+      - series: 'relay_hosted_backup_completed_timestamp_seconds{job="relay_hosted_backup",instance="backup"}'
+        values: '_ 10 _x11 170'
+      - series: 'relay_hosted_wal_archived_timestamp_seconds{job="relay_hosted_backup",instance="backup"}'
+        values: '_ 10 _x11 170'
+      - series: 'relay_hosted_wal_oldest_pending_timestamp_seconds{job="relay_hosted_backup",instance="backup"}'
+        values: '0x13'
+    promql_expr_test:
+      - eval_time: 45s
+        expr: relay_hosted:wal_recent
+        exp_samples:
+          - labels: 'relay_hosted:wal_recent{job="relay_hosted_backup",instance="backup"}'
+            value: 10
+      - eval_time: 1m
+        expr: relay_hosted:wal_recent or relay_hosted:backup_recent
+        exp_samples: []
+    alert_rule_test:
+      - eval_time: 2m45s
+        alertname: RelayHostedWalUnverified
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: RelayHostedWalUnverified
+        exp_alerts: *wal_alert
+      - eval_time: 3m15s
+        alertname: RelayHostedWalUnverified
+        exp_alerts: []
+
+  - name: new scrapes cannot refresh an old backup or WAL segment
+    interval: 1h
+    input_series:
+      - series: 'up{job="relay_hosted_backup",instance="backup"}'
+        values: '1x27'
+      - series: 'relay_hosted_backup_completed_timestamp_seconds{job="relay_hosted_backup",instance="backup"}'
+        values: '1x27'
+      - series: 'relay_hosted_wal_archived_timestamp_seconds{job="relay_hosted_backup",instance="backup"}'
+        values: '1x27'
+      - series: 'relay_hosted_wal_oldest_pending_timestamp_seconds{job="relay_hosted_backup",instance="backup"}'
+        values: '0x27'
+    promql_expr_test:
+      - eval_time: 26h
+        expr: relay_hosted:backup_recent
+        exp_samples:
+          - labels: 'relay_hosted:backup_recent{job="relay_hosted_backup",instance="backup"}'
+            value: 1
+      - eval_time: 27h
+        expr: relay_hosted:wal_recent or relay_hosted:backup_recent
+        exp_samples: []

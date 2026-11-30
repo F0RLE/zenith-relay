@@ -1,0 +1,19 @@
+scrape_configs:
+  - job_name: relay_hosted_workers
+    metrics_path: /metrics
+    scrape_timeout: 2s
+    follow_redirects: false
+    sample_limit: 16
+    body_size_limit: 8KiB
+    target_limit: 3
+    static_configs:
+      - targets: ['127.0.0.1:1443']
+        labels: { instance: control }
+      - targets: ['127.0.0.1:1444']
+        labels: { instance: text }
+      - targets: ['127.0.0.1:1445']
+        labels: { instance: transfers }
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        action: keep
+        regex: 'relay_hosted_(storage_ready|job_state|settlement_overdue|websocket_(connections|connection_limit|upgrade_busy_total|bridge_history_bytes)|text_requests_active)'

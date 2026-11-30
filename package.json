@@ -11,6 +11,7 @@
     "app:dev": "bun scripts/build/tauri-dev.mjs",
     "app:dev:watch": "bun scripts/build/tauri-dev.mjs --watch",
     "web:dev": "bun run --cwd hosted/web dev",
+    "hosted:build": "bun hosted/deploy/build.mjs",
     "app:build": "bun scripts/build/tauri-build.mjs"
   }
 }

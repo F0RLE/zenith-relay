@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for interrupted Relay Hosted switches
+PartOf=relay-hosted.target
+
+[Timer]
+OnActiveSec=5s
+OnUnitInactiveSec=5s
+AccuracySec=1s
+
+[Install]
+WantedBy=relay-hosted.target
