@@ -228,6 +228,25 @@ test("catalog search and model tabs preserve context and keyboard focus", async 
   await expect(sheet).toBeVisible();
 });
 
+test("returning to the catalog keeps focus if the search was focused first", async ({ page }) => {
+  const now = Date.now();
+  await page.clock.install({ time: now });
+  await page.goto("/admin/pools?tab=models");
+  const search = page.getByRole("searchbox", { name: "Найти модель" });
+  await search.fill("demo-gpt");
+  await page.getByRole("button", { name: "Настроить GPT", exact: true }).click();
+  const sheet = page.getByRole("region", { name: "GPT", exact: true });
+  await expect(sheet).toBeVisible();
+  await page.clock.pauseAt(now + 60_000);
+  await sheet.getByRole("button", { name: "Все модели", exact: true }).press("Enter");
+  await expect(search).toBeVisible();
+  await search.focus();
+  await page.clock.runFor(32);
+  await expect(search).toBeFocused();
+  await search.clear();
+  await expect(page.getByRole("rowheader")).toHaveCount(3);
+});
+
 test("templates prepare a draft; publication changes the customer price without changing the backup", async ({ page, context }, info) => {
   await page.goto("/admin/pools?tab=models");
   await page.getByRole("button", { name: "Настроить GPT" }).click();

@@ -185,7 +185,10 @@ export function ModelCatalogWorkspace({ groups, active, order, canReorder = true
     </div> : <div className="owner-catalog-empty"><p role="status">{t("modelRules.empty")}</p></div>}
     {row && <CatalogDetail key={row.id} row={row} editor={children(row)} visible={active} back={() => {
       setSelected(undefined);
-      requestAnimationFrame(() => (opener.current?.isConnected ? opener.current : input.current)?.focus());
+      requestAnimationFrame(() => {
+        if (document.activeElement !== document.body) return;
+        (opener.current?.isConnected ? opener.current : input.current)?.focus();
+      });
     }} />}
     {active && company && priceDrafts && <OwnerPriceDrafts key={company.publisher} company={company.name}
       publisher={company.publisher} actions={priceDrafts} close={() => setCompany(undefined)}
