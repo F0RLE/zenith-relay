@@ -150,6 +150,11 @@ export async function checkOwnerPasskeys(browser, origin, backup, originalKey) {
   const remaining = (await snapshot(surviving, list)).passkeys;
   expect(remaining).toHaveLength(1);
   expect(remaining[0].id).toBe(firstRemoval === 200 ? enrolled[0].id : enrolled[1].id);
-  await revoked.goto(overview);
+  // Check the server redirect without competing with the UI's 401 redirect.
+  const gate = await revoked.request.get(overview, { maxRedirects: 0 });
+  expect(gate.status()).toBe(303);
+  expect(gate.headers().location).toBe("/admin/login");
+  if (revoked === original) await revoked.goto(origin + "/admin/login");
+  await expect(revoked).toHaveURL(origin + "/admin/login");
   await signInOwner(revoked, origin, 401);
 }
