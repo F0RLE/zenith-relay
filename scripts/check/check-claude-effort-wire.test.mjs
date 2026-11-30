@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { createServer, request as httpRequest } from "node:http";
 import { existsSync } from "node:fs";
-import { isolatedEnvironment, qualifyEffortWire, runClient } from "./check-claude-effort-wire.mjs";
+import { isolatedEnvironment, qualifyEffortWire } from "./check-claude-effort-wire.mjs";
+import { withLoopbackServer } from "./fixtures/client-wire-runtime.mjs";
 
 const model = { name: "claude-relay-0123-4567-89ab-cdef", behavesAs: "claude-opus-4-6", maxEffort: "max" };
 const success = () => ({ code: 0, stdout: JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "relay-contract-ok" }), stderr: "" });
@@ -34,20 +35,6 @@ function fixtureDriver({ changeEffort, changeModel, duplicate = false, complete 
     return complete ? success() : { code: 0, stdout: "incomplete", stderr: "" };
   };
   return { driver, calls };
-}
-
-async function withLoopbackGateway(handler, run) {
-  const gateway = createServer(handler);
-  try {
-    await new Promise((resolve, reject) => {
-      gateway.once("error", reject);
-      gateway.listen(0, "127.0.0.1", resolve);
-    });
-    await run(`http://127.0.0.1:${gateway.address().port}`);
-  } finally {
-    gateway.closeAllConnections();
-    if (gateway.listening) await new Promise((resolve) => gateway.close(resolve));
-  }
 }
 
 describe("isolated installed-client wire qualification", () => {
@@ -132,24 +119,16 @@ describe("isolated installed-client wire qualification", () => {
     expect(result.cases[0].invalidRequests).toBe(1);
   });
 
-  test("bounds newly started child lifetime and output", async () => {
-    const base = { cliPath: process.execPath, cwd: process.cwd(), env: isolatedEnvironment(process.cwd(), "http://127.0.0.1:1") };
-    const timeout = await runClient({ ...base, args: ["-e", "setInterval(() => {}, 1000)"], timeoutMs: 100 });
-    expect(timeout.failure).toBe("client_timeout");
-    const output = await runClient({ ...base, args: ["-e", 'process.stdout.write("x".repeat(70000)); setInterval(() => {}, 1000)'], timeoutMs: 2000 });
-    expect(output.failure).toBe("client_output_limit");
-    expect(output.stdout.length + output.stderr.length).toBeLessThanOrEqual(64 * 1024);
-  });
-
   test("gateway forwarding preserves the body and only passes allowlisted synthetic authorization", async () => {
     const observed = [];
-    await withLoopbackGateway(async (request, response) => {
+    const gateway = createServer(async (request, response) => {
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
       observed.push({ path: request.url, body: JSON.parse(Buffer.concat(chunks)), headers: request.headers });
       response.writeHead(200, { "content-type": "text/event-stream" });
       response.end('event: message_stop\ndata: {"type":"message_stop"}\n\n');
-    }, async (gatewayOrigin) => {
+    });
+    await withLoopbackServer(gateway, async (gatewayOrigin) => {
       const { driver } = fixtureDriver({
         extraBody: { metadata: { synthetic_extension: [1, 2, 3] } },
         extraHeaders: { "anthropic-version": "2023-06-01", "anthropic-beta": "synthetic-beta", authorization: "Bearer rejected-synthetic-header", "x-api-key": "rejected-synthetic-key" },
@@ -179,11 +158,12 @@ describe("isolated installed-client wire qualification", () => {
   test("gateway errors and oversized replies fail qualification instead of inventing an acknowledgement", async () => {
     for (const oversized of [false, true]) {
       let forwarded = 0;
-      await withLoopbackGateway((_request, response) => {
+      const gateway = createServer((_request, response) => {
         forwarded++;
         response.writeHead(oversized ? 200 : 403, { "content-type": "application/json" });
         response.end(oversized ? "x".repeat(512 * 1024 + 1) : '{"error":"synthetic rejection"}');
-      }, async (gatewayOrigin) => {
+      });
+      await withLoopbackServer(gateway, async (gatewayOrigin) => {
         const { driver: base } = fixtureDriver();
         const result = await qualifyEffortWire({ cliPath: process.execPath, model, efforts: ["max"], gatewayOrigin, driver: async (input) => {
           if (input.args[0] !== "--bare") return base(input);
@@ -204,11 +184,12 @@ describe("isolated installed-client wire qualification", () => {
 
   test("gateway redirects are not followed or exposed as client redirect targets", async () => {
     let forwarded = 0;
-    await withLoopbackGateway((_request, response) => {
+    const gateway = createServer((_request, response) => {
       forwarded++;
       response.writeHead(302, { location: "https://provider.invalid/v1/messages" });
       response.end();
-    }, async (gatewayOrigin) => {
+    });
+    await withLoopbackServer(gateway, async (gatewayOrigin) => {
       const { driver: base } = fixtureDriver();
       const result = await qualifyEffortWire({ cliPath: process.execPath, model, efforts: ["max"], gatewayOrigin, driver: async (input) => {
         if (input.args[0] !== "--bare") return base(input);
@@ -226,7 +207,7 @@ describe("isolated installed-client wire qualification", () => {
   });
 
   test("a stalled loopback gateway is bounded by the qualification timeout", async () => {
-    await withLoopbackGateway((request) => request.resume(), async (gatewayOrigin) => {
+    await withLoopbackServer(createServer(request => request.resume()), async (gatewayOrigin) => {
       const { driver: base } = fixtureDriver();
       const result = await qualifyEffortWire({ cliPath: process.execPath, model, efforts: ["max"], gatewayOrigin, timeoutMs: 1000, driver: async (input) => {
         if (input.args[0] !== "--bare") return base(input);

@@ -2,6 +2,7 @@ import { request } from "node:http";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { StringDecoder } from "node:string_decoder";
+import { loopbackOrigin } from "./client-wire-runtime.mjs";
 import { CodexQualificationOutput } from "./codex-qualification-output.mjs";
 
 const LIMIT = 512 * 1024;
@@ -11,15 +12,6 @@ const EVENTS = new Set([
   "response.output_text.delta", "response.output_text.done", "response.function_call_arguments.delta",
   "response.function_call_arguments.done", "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
 ]);
-
-export function loopbackOrigin(value) {
-  const url = new URL(value);
-  if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !url.port
-    || url.pathname !== "/" || url.search || url.hash || url.username || url.password) {
-    throw new Error("Select an explicit loopback HTTP origin");
-  }
-  return url.origin;
-}
 
 /** Forward bytes incrementally; retain only bounded, allowlisted observations. */
 export async function forwardCodexGateway({ origin, bytes, response, timeoutMs, key, onTerminal }) {

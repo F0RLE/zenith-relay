@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { createServer } from "node:http";
 import { qualifyCodexWire } from "./check-codex-wire.mjs";
+import { withLoopbackServer } from "./fixtures/client-wire-runtime.mjs";
 import { PARALLEL_FIXTURE_RESULTS, PARALLEL_FIXTURE_RESULT } from "./fixtures/claude-tool-server.mjs";
 
 const catalog = { models: [{ slug: "synthetic-model", base_instructions: "Synthetic instructions",
@@ -28,7 +29,6 @@ async function runCase({ swapped = false, duplicateResult = false, duplicateCall
     response.writeHead(200, { "content-type": "text/event-stream" });
     response.end(`data: ${JSON.stringify({ type: "response.completed", response: { id: "observed-response", status: "completed", output } })}\n\n`);
   });
-  await new Promise(resolve => gateway.listen(0, "127.0.0.1", resolve));
   const client = async input => {
     if (input.args[0] === "--version") return child("codex-cli 0.1-fixture");
     if (input.args.includes("--help")) return child("--strict-config --ignore-user-config --ignore-rules --ephemeral --sandbox --json --skip-git-repo-check");
@@ -60,14 +60,11 @@ async function runCase({ swapped = false, duplicateResult = false, duplicateCall
     } catch { /* A rejected stream must not be hidden by a successful client exit. */ }
     return completed();
   };
-  try {
+  return withLoopbackServer(gateway, async gatewayOrigin => {
     const result = await qualifyCodexWire({ cliPath: process.execPath, catalog, effort: "high", client,
-      gatewayOrigin: `http://127.0.0.1:${gateway.address().port}`, scenario: "parallel", live: { allowProviderRequests: true, key } });
+      gatewayOrigin, scenario: "parallel", live: { allowProviderRequests: true, key } });
     return { result, sends };
-  } finally {
-    gateway.closeAllConnections();
-    await new Promise(resolve => gateway.close(resolve));
-  }
+  });
 }
 
 test("parallel qualification preserves namespace identities and independently returned result order", async () => {

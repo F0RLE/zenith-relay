@@ -1,16 +1,15 @@
-import { spawn } from "node:child_process";
 import { createServer, request as httpRequest } from "node:http";
-import { mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { mkdir, stat } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { FIXTURE_TOOL, FIXTURE_RESULT } from "./fixtures/claude-tool-server.mjs";
+import { isolatedClientEnvironment, loopbackOrigin, runClient, withWireFixture } from "./fixtures/client-wire-runtime.mjs";
 
 const ACK = "relay-contract-ok";
+const KEY = "sk-ant-synthetic-loopback-contract";
 const BODY_LIMIT = 512 * 1024;
-const OUTPUT_LIMIT = 64 * 1024;
 const EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 // Print-only bounds can be absent from public help. The actual run still
 // requires --max-turns; the driver and fixture also enforce independent bounds.
@@ -34,43 +33,14 @@ function validateModel(model) {
 }
 
 export function isolatedEnvironment(root, origin, parent = process.env) {
-  const env = {};
-  for (const key of ["SystemRoot", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "SystemDrive"]) {
-    if (parent[key]) env[key] = parent[key];
-  }
   return {
-    ...env,
-    HOME: root, USERPROFILE: root, APPDATA: join(root, "roaming"),
-    LOCALAPPDATA: join(root, "local"), TEMP: root, TMP: root,
+    ...isolatedClientEnvironment(root, origin, parent),
     CLAUDE_CONFIG_DIR: join(root, "config"),
-    ANTHROPIC_API_KEY: "sk-ant-synthetic-loopback-contract",
+    ANTHROPIC_API_KEY: KEY,
     ANTHROPIC_BASE_URL: origin,
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     DISABLE_AUTOUPDATER: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1",
-    HTTP_PROXY: origin, HTTPS_PROXY: origin, ALL_PROXY: origin,
-    NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1", TERM: "dumb",
   };
-}
-
-export function runClient({ cliPath, args, cwd, env, timeoutMs }) {
-  return new Promise((resolve) => {
-    const child = spawn(cliPath, args, { cwd, env, windowsHide: true, shell: false, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "", stderr = "", bytes = 0, failure = null;
-    const timer = setTimeout(() => { failure ??= "client_timeout"; child.kill(); }, timeoutMs);
-    const collect = (field, chunk) => {
-      bytes += chunk.length;
-      if (bytes > OUTPUT_LIMIT) { failure ??= "client_output_limit"; child.kill(); return; }
-      if (field === "stdout") stdout += chunk.toString("utf8");
-      else stderr += chunk.toString("utf8");
-    };
-    child.stdout?.on("data", (chunk) => collect("stdout", chunk));
-    child.stderr?.on("data", (chunk) => collect("stderr", chunk));
-    child.once("error", () => { failure ??= "client_spawn_failed"; });
-    child.once("close", (code) => {
-      clearTimeout(timer);
-      resolve({ code, stdout, stderr, failure });
-    });
-  });
 }
 
 function replyMessage(response, body, tool = false) {
@@ -122,18 +92,8 @@ function completionStatus(stdout) {
   }
 }
 
-function loopbackGatewayOrigin(value) {
-  if (value === undefined) return null;
-  const url = new URL(value);
-  if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !url.port
-    || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
-    throw new Error("Gateway must be an explicit loopback HTTP origin");
-  }
-  return url.origin;
-}
-
 async function forwardToGateway(origin, path, request, bytes, response, timeoutMs) {
-  const headers = { "content-type": "application/json", "x-api-key": "sk-ant-synthetic-loopback-contract" };
+  const headers = { "content-type": "application/json", "x-api-key": KEY };
   for (const key of ["anthropic-version", "anthropic-beta"]) {
     if (typeof request.headers[key] === "string") headers[key] = request.headers[key];
   }
@@ -178,23 +138,16 @@ async function forwardToGateway(origin, path, request, bytes, response, timeoutM
 
 export async function qualifyEffortWire({ cliPath, model, efforts = ["max", "xhigh"], timeoutMs = 20000, withNativeControl = false, gatewayOrigin, toolCycle = false, driver = runClient }) {
   validateModel(model);
-  const gateway = loopbackGatewayOrigin(gatewayOrigin);
+  const gateway = gatewayOrigin === undefined ? null : loopbackOrigin(gatewayOrigin);
   if (gateway && withNativeControl) throw new Error("Gateway qualification requires the generated alias route");
   if (toolCycle && withNativeControl) throw new Error("Tool-cycle qualification requires the generated alias route");
   if (!isAbsolute(cliPath) || !(await stat(cliPath)).isFile()) throw new Error("Select an existing absolute Claude Code executable path");
   if (!Array.isArray(efforts) || !efforts.length || efforts.some((effort) => !EFFORTS.has(effort)) || new Set(efforts).size !== efforts.length) throw new Error("Supply distinct native effort levels");
   if (model.maxEffort && efforts.some((effort) => [...EFFORTS].indexOf(effort) > [...EFFORTS].indexOf(model.maxEffort))) throw new Error("Requested effort exceeds the generated model cap");
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 60000) throw new Error("Timeout must be between 1000 and 60000 ms");
-  const root = await realpath(await mkdtemp(join(tmpdir(), "relay-claude-wire-")));
   const server = createServer();
   let active = null, activeToken = null, blockedOutbound = 0, unscopedRequests = 0;
-  try {
-    await Promise.all(["config", "roaming", "local"].map((dir) => mkdir(join(root, dir))));
-    await new Promise((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", resolve);
-    });
-    const origin = `http://127.0.0.1:${server.address().port}`;
+  return withWireFixture("claude", server, async (root, origin) => {
     server.on("connect", (_request, socket) => { blockedOutbound++; socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"); });
     server.on("request", async (request, response) => {
       const scope = active;
@@ -257,6 +210,7 @@ export async function qualifyEffortWire({ cliPath, model, efforts = ["max", "xhi
         response.end();
       }
     });
+    await Promise.all(["config", "roaming", "local"].map((dir) => mkdir(join(root, dir))));
     const env = isolatedEnvironment(root, origin);
     const version = await driver({ cliPath, args: ["--version"], cwd: root, env, timeoutMs });
     if (version.code !== 0 || !/^\d+\.\d+\.\d+.*\(Claude Code\)\s*$/.test(version.stdout)) throw new Error("The selected executable did not identify itself as Claude Code");
@@ -294,14 +248,7 @@ export async function qualifyEffortWire({ cliPath, model, efforts = ["max", "xhi
       }
     }
     return { clientVersion: version.stdout.trim(), mode: gateway ? "relay_gateway" : "direct_fixture", toolCycle, cases, blockedOutbound, unscopedRequests, ok: blockedOutbound === 0 && unscopedRequests === 0 && cases.every((row) => row.ok) };
-  } finally {
-    server.closeAllConnections?.();
-    if (server.listening) await new Promise((resolve) => server.close(resolve));
-    const resolved = await realpath(root);
-    const location = relative(await realpath(tmpdir()), resolved);
-    if (resolved !== root || isAbsolute(location) || location.startsWith(`..${sep}`) || location === ".." || !location.startsWith("relay-claude-wire-")) throw new Error("Temporary probe cleanup containment failed");
-    await rm(resolved, { recursive: true });
-  }
+  });
 }
 
 if (import.meta.main) {

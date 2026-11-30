@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { stat } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { qualifyCodexWire, isolatedCodexEnvironment } from "./check-codex-wire.mjs";
+import { withLoopbackServer } from "./fixtures/client-wire-runtime.mjs";
 import { FIXTURE_TOOL, FIXTURE_RESULT } from "./fixtures/claude-tool-server.mjs";
 
 const catalog = { models: [{ slug: "synthetic-model", base_instructions: "Synthetic model catalog instruction.", supported_reasoning_levels: [{ effort: "low" }] }] };
@@ -158,11 +159,10 @@ describe("isolated Codex wire qualification", () => {
       events.push({ type: "response.completed", response: { id: "observed-response", status: "completed", output: sparse ? [] : output } });
       response.end(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
     });
-    await new Promise(resolve => gateway.listen(0, "127.0.0.1", resolve));
-    try {
+    await withLoopbackServer(gateway, async gatewayOrigin => {
       const result = await qualifyCodexWire({ cliPath: process.execPath, catalog,
         client: fakeClient(calls, { liveAcknowledgement: true }),
-        gatewayOrigin: `http://127.0.0.1:${gateway.address().port}`, live: { allowProviderRequests: true, key } });
+        gatewayOrigin, live: { allowProviderRequests: true, key } });
       expect(result.ok).toBe(true);
       expect(result.mode).toBe("live_gateway");
       expect(result.resultEvidence.argumentsMatch).toBe(true);
@@ -171,9 +171,6 @@ describe("isolated Codex wire qualification", () => {
       expect(received[1].body.input[1].call_id).toBe("observed-call");
       expect(JSON.stringify(calls)).not.toContain(key);
       expect(JSON.stringify(result)).not.toContain(key);
-    } finally {
-      gateway.closeAllConnections();
-      await new Promise(resolve => gateway.close(resolve));
-    }
+    });
   });
 });

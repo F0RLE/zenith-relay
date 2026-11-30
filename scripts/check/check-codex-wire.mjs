@@ -1,13 +1,12 @@
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { mkdir, realpath, stat, writeFile } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
-import { runClient } from "./check-claude-effort-wire.mjs";
+import { isolatedClientEnvironment, loopbackOrigin, runClient, withWireFixture } from "./fixtures/client-wire-runtime.mjs";
 import { FIXTURE_TOOL, FIXTURE_RESULT, fixtureResults, PARALLEL_FIXTURE_RESULT } from "./fixtures/claude-tool-server.mjs";
-import { forwardCodexGateway, loopbackOrigin } from "./fixtures/codex-gateway-forward.mjs";
+import { forwardCodexGateway } from "./fixtures/codex-gateway-forward.mjs";
 import { readCheckedText } from "../lib/checked-file.mjs";
 
 const ACK = "relay-codex-contract-ok";
@@ -17,14 +16,10 @@ const CALL_ID = "call_relay_codex_fixture";
 const RESPONSE_ID = "resp_relay_codex_tool";
 
 export function isolatedCodexEnvironment(root, origin, parent = process.env) {
-  const env = {};
-  for (const key of ["SystemRoot", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "SystemDrive"]) {
-    if (parent[key]) env[key] = parent[key];
-  }
-  return { ...env, HOME: root, USERPROFILE: root, APPDATA: join(root, "roaming"),
-    LOCALAPPDATA: join(root, "local"), TEMP: root, TMP: root, CODEX_HOME: join(root, "codex"),
-    RELAY_CODEX_FIXTURE_KEY: KEY, HTTP_PROXY: origin, HTTPS_PROXY: origin, ALL_PROXY: origin,
-    NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1", TERM: "dumb" };
+  return {
+    ...isolatedClientEnvironment(root, origin, parent),
+    CODEX_HOME: join(root, "codex"), RELAY_CODEX_FIXTURE_KEY: KEY,
+  };
 }
 
 function fixtureTool(body, name = "lookup") {
@@ -162,7 +157,6 @@ export async function qualifyCodexWire({ cliPath, catalog, effort = "low", gatew
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 60000) throw new Error("Invalid fixture timeout");
   const gateway = gatewayOrigin === undefined ? null : loopbackOrigin(gatewayOrigin);
   const model = catalog.models[0].slug;
-  const root = await realpath(await mkdtemp(join(tmpdir(), "relay-codex-wire-")));
   const token = randomBytes(32).toString("hex");
   const wire = { scenario, requests: [], generationRequests: 0, toolCalls: 0, unexpectedRequests: 0, unexpectedMethods: {}, blockedDestinations: {}, invalidRequests: 0, toolResultReceived: false };
   if (gateway) wire.responses = [];
@@ -272,9 +266,7 @@ export async function qualifyCodexWire({ cliPath, catalog, effort = "low", gatew
     wire.blockedDestinations[host] = (wire.blockedDestinations[host] ?? 0) + 1;
     socket.destroy();
   });
-  try {
-    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-    const origin = `http://127.0.0.1:${server.address().port}`;
+  return withWireFixture("codex", server, async (root, origin) => {
     const env = isolatedCodexEnvironment(root, origin);
     await mkdir(env.CODEX_HOME, { recursive: true });
     await writeFile(join(root, "catalog.json"), JSON.stringify(catalog));
@@ -316,13 +308,7 @@ export async function qualifyCodexWire({ cliPath, catalog, effort = "low", gatew
         && wire.generationRequests === 2 && wire.requests.length === 2 && wire.toolCalls === names.length && wire.toolResultReceived
         && wire.unexpectedRequests === 0 && wire.invalidRequests === 0
         && (!gateway || (wire.responses.length === 2 && wire.responses.every(item => item.status === 200 && item.terminalType === "response.completed" && item.terminalStatus === "completed"))) };
-  } finally {
-    server.closeAllConnections?.();
-    if (server.listening) await new Promise(resolve => server.close(resolve));
-    const resolved = await realpath(root), location = relative(await realpath(tmpdir()), resolved);
-    if (resolved !== root || isAbsolute(location) || location === ".." || location.startsWith(`..${sep}`) || !location.startsWith("relay-codex-wire-")) throw new Error("Temporary probe cleanup containment failed");
-    await rm(resolved, { recursive: true });
-  }
+  });
 }
 
 export async function liveCodexProfile({ profile, model, effort, allowProviderRequests }) {
