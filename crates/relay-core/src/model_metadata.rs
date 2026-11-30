@@ -25,7 +25,8 @@ pub use loader::{ModelMetadataCatalogLoader, ModelMetadataError};
 pub use order::{
     MODEL_ORDER_JSON, ModelDisplayIdentity, model_order_revision, validate_model_order_catalog,
 };
-use parsing::{metadata_payload_hash, validate_metadata_payload};
+use parsing::{merged_metadata_payload_hash, metadata_payload_hash};
+pub use provenance::FieldProvenance;
 
 pub const MODELS_DEV_SOURCE_URL: &str = "https://models.dev/models.json";
 pub const MODELS_DEV_DETAILS_SOURCE_URL: &str = "https://models.dev/api.json";
@@ -128,7 +129,7 @@ pub struct ModelMetadata {
     #[serde(default)]
     pub protocol_preferences: Vec<crate::WireApi>,
     #[serde(default)]
-    pub field_provenance: BTreeMap<Cow<'static, str>, MetadataFieldProvenance>,
+    pub field_provenance: FieldProvenance,
     pub family: Option<String>,
     pub name: Option<String>,
     pub release_date: Option<String>,

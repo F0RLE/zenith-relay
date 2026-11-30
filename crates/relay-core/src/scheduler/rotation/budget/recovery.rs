@@ -72,6 +72,7 @@ impl SharedRequestBudget {
         }
         let now = Instant::now();
         let request_id = self.request_id();
+        let quota_due = self.repeated_tpm_not_before();
         let mut retained = crate::poison::mutex(&self.retry_candidate);
         let previous = retained.as_ref().filter(|candidate| {
             candidate.candidate_id == candidate_id
@@ -88,12 +89,18 @@ impl SharedRequestBudget {
             .saturating_mul(1_u64 << failures.saturating_sub(1).min(5))
             .min(30_000)
             .saturating_add(jitter);
+        let not_before = now + Duration::from_millis(delay_ms);
+        // Give the confirmed owner its retry after the quota pause; expiration of
+        // the ordinary preference must not force an account switch during it.
+        let deadline = quota_due.map_or(deadline, |due| {
+            deadline.max(due + Duration::from_millis(window_ms.min(30_000)))
+        });
         *retained = Some(RetryCandidate {
             candidate_id: candidate_id.into(),
             model: model.into(),
             permission_revision,
             token_revision,
-            not_before: now + Duration::from_millis(delay_ms),
+            not_before: quota_due.map_or(not_before, |due| due.max(not_before)),
             deadline,
             allow_fallback,
             active: true,

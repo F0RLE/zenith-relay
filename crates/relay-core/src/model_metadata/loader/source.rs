@@ -1,7 +1,8 @@
+use super::super::parsing::metadata_records;
 use super::{
     MetadataSourceStatus, ModelMetadataCatalog, ModelMetadataError, RETRY_DELAYS_MS, SOURCES, URLS,
-    enrich_reasoning_metadata_with_models_dev_details, metadata_payload_hash,
-    validate_metadata_payload,
+    enrich_reasoning_metadata_with_models_dev_details, merged_metadata_payload_hash,
+    metadata_payload_hash,
 };
 use crate::pricing::{CatalogRefreshDeadline, CatalogRefreshKind, CatalogStatus};
 use reqwest::header;
@@ -188,7 +189,7 @@ impl PreparedCatalog {
         }
         let payload = merge_payloads(parsed, stale_sources(states, now, max_age))?;
         Ok(Self {
-            revision: metadata_payload_hash(&payload)?,
+            revision: merged_metadata_payload_hash(&payload)?,
             payload,
         })
     }
@@ -212,6 +213,9 @@ pub(super) fn merge_payloads(
             old[index] = parsed[index].take();
         }
     }
+    if parsed.iter().all(Option::is_none) {
+        return merge_source_payloads(old);
+    }
     let fresh = merge_source_payloads(parsed)?;
     if old.iter().all(Option::is_none) {
         return Ok(fresh);
@@ -230,16 +234,20 @@ fn merge_source_payloads(parsed: [Option<Value>; 4]) -> Result<Value, ModelMetad
 }
 pub(super) fn catalog_from_payload(
     states: &[SourceState; 4],
-    merged_catalog_payload: &Value,
+    merged_catalog_payload: Value,
     revision: Option<String>,
     now: u64,
     max_age: u64,
 ) -> ModelMetadataCatalog {
+    let statuses = source_statuses(states, now, max_age);
+    let revisions = statuses
+        .iter()
+        .map(|(source, status)| (source.as_str(), status.revision.as_deref().map(Into::into)))
+        .collect();
     let mut catalog =
-        ModelMetadataCatalog::from_metadata_payload(merged_catalog_payload, revision, None, false)
+        ModelMetadataCatalog::from_metadata_payload(merged_catalog_payload, revision, &revisions)
             .unwrap_or_else(|_| ModelMetadataCatalog::empty());
-    refresh_catalog_status(&mut catalog, states, now, max_age);
-    catalog.bind_field_revisions();
+    apply_source_statuses(&mut catalog, statuses);
     catalog
 }
 
@@ -249,7 +257,15 @@ pub(super) fn refresh_catalog_status(
     now: u64,
     max_age: u64,
 ) {
-    let statuses: BTreeMap<_, _> = states
+    apply_source_statuses(catalog, source_statuses(states, now, max_age));
+}
+
+fn source_statuses(
+    states: &[SourceState; 4],
+    now: u64,
+    max_age: u64,
+) -> BTreeMap<String, MetadataSourceStatus> {
+    states
         .iter()
         .enumerate()
         .map(|(source_index, source_state)| {
@@ -274,17 +290,15 @@ pub(super) fn refresh_catalog_status(
                 },
             )
         })
-        .collect();
+        .collect()
+}
+
+fn apply_source_statuses(
+    catalog: &mut ModelMetadataCatalog,
+    statuses: BTreeMap<String, MetadataSourceStatus>,
+) {
     catalog.stale = statuses.values().any(|s| s.stale);
-    catalog.fetched_at_ms = states
-        .iter()
-        .filter_map(|source_state| {
-            source_state
-                .envelope
-                .as_ref()
-                .map(|source_envelope| source_envelope.fetched_at_ms)
-        })
-        .max();
+    catalog.fetched_at_ms = statuses.values().filter_map(|s| s.fetched_at_ms).max();
     catalog.sources = statuses;
 }
 
@@ -331,14 +345,9 @@ fn valid_source_identity(identity: &str) -> bool {
 }
 
 fn valid_primary_source_payload(payload: &Value) -> bool {
-    let count = match payload.get("data").unwrap_or(payload) {
-        Value::Array(records) => records.len(),
-        Value::Object(records) => records.len(),
-        _ => return false,
-    };
     // The shared reader tolerates malformed legacy rows. A source refresh
     // must validate the entire replacement before retiring its saved data.
-    validate_metadata_payload(payload).is_ok_and(|records| records.len() == count)
+    metadata_records(payload).is_ok_and(|(count, records)| records.count() == count)
 }
 
 fn valid_details_source_payload(payload: &Value) -> bool {

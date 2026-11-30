@@ -13,6 +13,15 @@ use std::{
 #[path = "replay/performance_tests.rs"]
 mod performance;
 
+/// The normalized Responses predecessor reference; absent and blank IDs are not continuations.
+pub(crate) fn previous_response_id(request: &Value) -> Option<&str> {
+    request
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
 /// Local history for native Responses recovery before client-visible output.
 ///
 /// The initial input and completed output are kept in memory so the next
@@ -97,8 +106,7 @@ impl NativeResponsesReplayState {
         if native_replay_has_provider_state(initial_request) {
             return None;
         }
-        let initial_request = initial_request.as_object()?;
-        let initial_input = initial_request.get("input")?;
+        let initial_input = initial_request.as_object()?.get("input")?;
         let input_items = initial_input
             .as_array()
             .map(Vec::as_slice)
@@ -109,11 +117,7 @@ impl NativeResponsesReplayState {
         // The stored request must already be self-contained. If a predecessor
         // was unavailable, retaining this opaque id would create a replay that
         // appears valid while silently losing the earlier conversation.
-        if initial_request
-            .get("previous_response_id")
-            .and_then(Value::as_str)
-            .is_some_and(|response_id_value| !response_id_value.trim().is_empty())
-        {
+        if previous_response_id(initial_request).is_some() {
             return None;
         }
         // A native replay is safe only when the completed response contains
@@ -171,11 +175,20 @@ impl NativeResponsesReplayState {
 
         // Only history crosses turns. Reusing the old request template would
         // revive old instructions, output settings or transport control fields.
-        let mut replay_request = continuation_request.clone();
+        let mut replay_request: Map<_, _> = continuation_request
+            .iter()
+            .map(|(key, value)| {
+                let value = if key == "input" {
+                    Value::Array(std::mem::take(&mut replay_input))
+                } else {
+                    value.clone()
+                };
+                (key.clone(), value)
+            })
+            .collect();
         replay_request.remove("previous_response_id");
         replay_request.insert("model".to_string(), Value::String(model.to_string()));
         replay_request.insert("stream".to_string(), Value::Bool(stream));
-        replay_request.insert("input".to_string(), Value::Array(replay_input));
         Ok(Value::Object(replay_request))
     }
 }

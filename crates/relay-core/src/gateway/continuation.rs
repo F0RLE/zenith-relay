@@ -2,29 +2,19 @@ use crate::error_codes;
 mod compacted;
 pub(in crate::gateway) mod gemini;
 pub(in crate::gateway) mod interactions;
+pub(in crate::gateway) mod messages;
 mod replay;
 
 pub(super) use replay::{drop_materialized_previous_response_id, recover_stale_tool_history};
 
-use super::request::{tool_call_output_ids, unpaired_tool_output_ids};
+use super::request::{ResponsesToolHistory, has_unpaired_responses_output};
 use crate::GatewayRuntime;
+use crate::protocol::previous_response_id;
 use serde_json::Value;
 
 pub(super) const RESPONSE_CONTINUATION_UNAVAILABLE_CODE: &str =
     error_codes::RESPONSE_CONTINUATION_UNAVAILABLE;
 pub(super) const RESPONSE_CONTINUATION_UNAVAILABLE_MESSAGE: &str = "response continuation is unavailable; resume with its original owner and context or start a new conversation";
-
-/// Trimmed Responses `previous_response_id`, or `None` when the field is absent or blank.
-///
-/// Callers that decide whether a request is a continuation use this form.
-/// Recovery still reads the raw field so an untrimmed stored identifier is unchanged.
-pub(super) fn previous_response_id(request: &Value) -> Option<&str> {
-    request
-        .get("previous_response_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|response_id| !response_id.is_empty())
-}
 
 /// A paired tool history already carries its call and result, so its saved
 /// route is only a warm-cache preference. It needs no predecessor replay to
@@ -39,9 +29,9 @@ pub(super) fn prepare_response_owner_change(
     requires_affinity_owner: bool,
     now_ms: u64,
 ) -> bool {
-    if request
-        .get("previous_interaction_id")
-        .is_some_and(|value| !value.is_null())
+    if ["previous_interaction_id", "continuation_token"]
+        .into_iter()
+        .any(|field| request.get(field).is_some_and(|value| !value.is_null()))
     {
         return false;
     }
@@ -55,7 +45,7 @@ pub(super) fn prepare_response_owner_change(
     }
     if !requires_affinity_owner
         && previous_response_id(request).is_none()
-        && unpaired_tool_output_ids(request).is_empty()
+        && !has_unpaired_responses_output(request)
     {
         return true;
     }
@@ -87,11 +77,41 @@ pub(super) fn retain_materialized_continuation_owner(
 }
 
 /// Shared ownership facts for HTTP, WebSocket, and account-only execution.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Default, Eq, PartialEq)]
 pub(super) struct ContinuationState {
     pub(super) response_affinity_key: Option<String>,
     pub(super) requires_affinity_owner: bool,
     pub(super) has_unpaired_tool_output: bool,
+}
+
+fn prepare_native_reference(
+    runtime: &GatewayRuntime,
+    reference: Option<String>,
+    now_ms: u64,
+) -> Result<ContinuationState, ()> {
+    let key = reference
+        .map(|id| runtime.response_affinity_key(Some(&id)).ok_or(()))
+        .transpose()?;
+    let response_affinity_key = require_known_affinity(runtime, key, now_ms)?;
+    Ok(ContinuationState {
+        requires_affinity_owner: response_affinity_key.is_some(),
+        response_affinity_key,
+        ..Default::default()
+    })
+}
+
+fn require_known_affinity(
+    runtime: &GatewayRuntime,
+    key: Option<String>,
+    now_ms: u64,
+) -> Result<Option<String>, ()> {
+    if key
+        .as_deref()
+        .is_some_and(|key| !runtime.has_response_affinity_binding(key, now_ms))
+    {
+        return Err(());
+    }
+    Ok(key)
 }
 
 /// Classifies an incoming Responses continuation before candidate selection.
@@ -107,70 +127,47 @@ pub(super) fn prepare_response_continuation(
     connection_affinity_key: Option<&str>,
 ) -> Result<ContinuationState, ()> {
     if compacted::reset_compacted_history(request) {
-        return Ok(ContinuationState {
-            response_affinity_key: None,
-            requires_affinity_owner: false,
-            has_unpaired_tool_output: false,
-        });
+        return Ok(ContinuationState::default());
     }
-    let response_affinity_key = connection_affinity_key.map(str::to_string).or_else(|| {
-        runtime.response_affinity_key(request.get("previous_response_id").and_then(Value::as_str))
-    });
-    let response_binding_known = response_affinity_key
-        .as_deref()
-        .is_some_and(|key| runtime.has_response_affinity_binding(key, now_ms));
-    let tool_output_ids = tool_call_output_ids(request);
-    let unpaired_output_ids = unpaired_tool_output_ids(request);
-    let has_unpaired_tool_output = !unpaired_output_ids.is_empty();
-    let tool_affinity_key = if !response_binding_known && has_unpaired_tool_output {
-        let mut owner = None;
-        let mut owner_key = None;
-        // Completed historic calls do not establish ownership of new results.
-        // Every unpaired output must resolve to the same known candidate.
-        for call_id in unpaired_output_ids {
-            let affinity_key = runtime
-                .tool_call_affinity_key(local_key_id, &call_id)
-                .ok_or(())?;
-            let candidate = runtime
-                .response_affinity_candidate(&affinity_key, now_ms)
-                .ok_or(())?;
-            if owner.as_ref().is_some_and(|owner| owner != &candidate) {
-                return Err(());
+    let predecessor_key = connection_affinity_key
+        .map(str::to_string)
+        .or_else(|| runtime.response_affinity_key(previous_response_id(request)));
+    let response_affinity_key = require_known_affinity(runtime, predecessor_key, now_ms)?;
+
+    let history = ResponsesToolHistory::inspect(request);
+    let mut unpaired = history.unpaired_output_ids().peekable();
+    let has_unpaired_tool_output = unpaired.peek().is_some();
+    let requires_affinity_owner = response_affinity_key.is_some() || has_unpaired_tool_output;
+    let response_affinity_key = match response_affinity_key {
+        // The predecessor owns the turn. Result hints cannot override it.
+        Some(key) => Some(key),
+        None if has_unpaired_tool_output => {
+            let mut owner = None;
+            // Every unpaired output must resolve to the same known candidate.
+            for call_id in unpaired {
+                let affinity_key = runtime
+                    .tool_call_affinity_key(local_key_id, call_id)
+                    .ok_or(())?;
+                let candidate = runtime
+                    .response_affinity_candidate(&affinity_key, now_ms)
+                    .ok_or(())?;
+                if owner.as_ref().is_some_and(|(_, owner)| owner != &candidate) {
+                    return Err(());
+                }
+                owner = Some((affinity_key, candidate));
             }
-            owner = Some(candidate);
-            owner_key = Some(affinity_key);
+            owner.map(|(affinity_key, _)| affinity_key)
         }
-        owner_key
-    } else {
-        tool_output_ids.iter().find_map(|call_id| {
+        // Paired history can keep the route warm without pinning it.
+        None => history.output_ids().find_map(|call_id| {
             let affinity_key = runtime.tool_call_affinity_key(local_key_id, call_id)?;
             runtime
                 .has_response_affinity_binding(&affinity_key, now_ms)
                 .then_some(affinity_key)
-        })
-    };
-    let has_previous_response_id = response_affinity_key.is_some();
-    if has_previous_response_id && !response_binding_known {
-        return Err(());
-    }
-    if !response_binding_known && has_unpaired_tool_output && tool_affinity_key.is_none() {
-        return Err(());
-    }
-
-    // Keep the creating tool route as a soft preference so sequential tool
-    // turns stay warm on the same member. A complete call/output pair remains
-    // portable because `requires_affinity_owner` is false and route
-    // validation permits a compatible owner change. Only an actual previous
-    // response or an unpaired tool output requires that owner.
-    let response_affinity_key = if response_binding_known {
-        response_affinity_key
-    } else if has_unpaired_tool_output {
-        tool_affinity_key
-    } else {
-        tool_affinity_key.or(response_affinity_key)
+        }),
     };
     Ok(ContinuationState {
-        requires_affinity_owner: has_previous_response_id || has_unpaired_tool_output,
+        requires_affinity_owner,
         response_affinity_key,
         has_unpaired_tool_output,
     })

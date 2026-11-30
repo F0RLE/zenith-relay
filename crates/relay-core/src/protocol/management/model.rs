@@ -1,5 +1,5 @@
 use super::{AccountSummary, OperationalStatus, SourceSummary};
-use crate::model_metadata::ReasoningMethod;
+use crate::model_metadata::{ModelCapabilities, ReasoningMethod};
 use crate::{
     ApiModelPriceOverride, CandidateRuntimeSnapshot, DefaultServiceTier, GatewayRuntime,
     ImageRequestPrice,
@@ -11,8 +11,8 @@ mod availability;
 mod order;
 
 pub use availability::{
-    model_has_api_source_route, pool_candidate_count, pooled_source_runtime_available,
-    source_runtime_available,
+    AccountRuntimeAvailability, RuntimeMemberAvailability, model_has_api_source_route,
+    pool_candidate_count,
 };
 pub use order::{
     ModelCatalogIdentity, ModelDisplayProjection, apply_member_model_display_order,
@@ -209,6 +209,7 @@ pub fn apply_model_speed_summary(
 }
 
 /// Applies the configured pool policy to the local runtime snapshot.
+#[cfg(test)]
 pub fn apply_pool_model_configuration(
     models: &mut [ModelSummary],
     sources: &[SourceSummary],
@@ -228,6 +229,7 @@ pub fn apply_pool_model_configuration(
             model_context_policies: &BTreeMap::new(),
             model_service_tier_overrides,
             runtime,
+            streaming_only: false,
         },
     );
 }
@@ -241,6 +243,8 @@ pub struct PoolModelConfigurationInput<'a> {
     pub model_context_policies: &'a BTreeMap<String, crate::ModelContextPolicy>,
     pub model_service_tier_overrides: &'a BTreeMap<String, DefaultServiceTier>,
     pub runtime: Option<&'a GatewayRuntime>,
+    /// Restrict the published routes, not the general model inventory or policies.
+    pub streaming_only: bool,
 }
 
 pub fn apply_pool_model_configuration_with_context(
@@ -255,13 +259,15 @@ pub fn apply_pool_model_configuration_with_context(
         model_context_policies,
         model_service_tier_overrides,
         runtime,
+        streaming_only,
     } = input;
     let routes = super::model_protocols::ModelProtocolIndex::new(sources, accounts);
     let block_degraded_routes = runtime.is_none_or(GatewayRuntime::block_degraded_routes_enabled);
     for model in models {
         let model_id = model.id.clone();
-        let cache_write_route = routes.has_cache_write_pricing(&model_id);
-        if let Some(price) = model_price_overrides.get(&crate::model_id_key(&model_id)) {
+        let model_key = crate::model_id_key(&model_id);
+        if let Some(price) = model_price_overrides.get(&model_key) {
+            let cache_write_route = routes.has_cache_write_pricing(&model_id);
             model.input_micro_usd_per_million = Some(price.input_micro_usd_per_million);
             model.cached_input_micro_usd_per_million = price.cached_input_micro_usd_per_million;
             model.cache_write_5m_micro_usd_per_million = cache_write_route
@@ -275,44 +281,59 @@ pub fn apply_pool_model_configuration_with_context(
             model.token_price = Some((*price).into());
             model.custom_price = true;
         }
-        let capabilities = runtime.map_or_else(
-            || {
-                model
-                    .catalog_capabilities
-                    .clone()
-                    .unwrap_or_else(|| crate::model_metadata::ModelCapabilities {
-                        reasoning: model.catalog_reasoning,
-                        reasoning_effort_levels: model.catalog_reasoning_effort_levels.clone(),
-                        tool_call: model.catalog_tool_call,
-                        structured_output: model.catalog_structured_output,
-                        attachment: model.catalog_attachment,
-                        ..Default::default()
-                    })
-                    .with_defaults()
-            },
-            |runtime| runtime.model_capabilities(&model_id),
-        );
-        let reported_reasoning_levels = Some(if runtime.is_some() {
-            crate::canonicalize_reasoning_levels(capabilities.reasoning_effort_levels.clone())
+        let runtime_capabilities = runtime.map(|runtime| runtime.model_capabilities(&model_id));
+        let fallback;
+        let route_reference = if streaming_only {
+            if let Some(catalog) = model.catalog_capabilities.as_ref() {
+                catalog
+            } else {
+                fallback = ModelCapabilities::unknown_model();
+                &fallback
+            }
+        } else if let Some(capabilities) = runtime_capabilities.as_ref() {
+            capabilities
         } else {
-            model.catalog_reasoning_effort_levels.clone()
-        });
-        model.protocol_routes = routes.projected_routes_for(&model_id, &capabilities);
+            fallback = model
+                .catalog_capabilities
+                .clone()
+                .unwrap_or_else(|| ModelCapabilities {
+                    reasoning: model.catalog_reasoning,
+                    reasoning_effort_levels: model.catalog_reasoning_effort_levels.clone(),
+                    tool_call: model.catalog_tool_call,
+                    structured_output: model.catalog_structured_output,
+                    attachment: model.catalog_attachment,
+                    ..Default::default()
+                })
+                .with_defaults();
+            &fallback
+        };
+        model.protocol_routes =
+            routes.projected_routes_for(&model_id, route_reference, streaming_only);
+        let reasoning_policy =
+            crate::reasoning_policy_levels(model_reasoning_allowed_levels, &model_id);
+        if streaming_only && let Some(allowed) = reasoning_policy {
+            let allowed = crate::canonicalize_reasoning_levels(allowed);
+            for route in &mut model.protocol_routes {
+                route
+                    .reasoning_efforts
+                    .retain(|effort| allowed.contains(effort));
+            }
+        }
+        // The streaming catalog narrows routes, not the generic picker flag.
         model.codex_visible = model.enabled
             && crate::codex_model_is_picker_eligible_for(&model_id, block_degraded_routes)
-            && model
-                .protocol_routes
+            && routes
+                .routes_for(&model_id)
                 .iter()
                 .any(|route| route.client_wire_api == crate::WireApi::Responses);
         // Model Rules edits inventory, including offline or excluded members.
         // Keep declared modes intact here; each executable route above and the
         // request resolver apply their own protocol-specific restrictions.
-        apply_model_reasoning_summary(
-            model,
-            reported_reasoning_levels,
-            crate::reasoning_policy_levels(model_reasoning_allowed_levels, &model_id),
-            true,
+        let reported_levels = runtime_capabilities.map_or_else(
+            || model.catalog_reasoning_effort_levels.clone(),
+            |capabilities| capabilities.reasoning_effort_levels,
         );
+        apply_model_reasoning_summary(model, Some(reported_levels), reasoning_policy, true);
         let speed_tiers = runtime.map_or_else(
             || {
                 crate::catalog::model_service_tiers(
@@ -332,7 +353,7 @@ pub fn apply_pool_model_configuration_with_context(
         apply_model_speed_summary(
             model,
             model_service_tier_overrides
-                .get(&crate::model_id_key(&model_id))
+                .get(&model_key)
                 .copied()
                 .or_else(|| runtime.map(GatewayRuntime::default_service_tier))
                 .unwrap_or(DefaultServiceTier::Standard),
@@ -346,7 +367,7 @@ pub fn apply_pool_model_configuration_with_context(
             &model.catalog_output_modalities,
         );
         model.context_policy = model_context_policies
-            .get(&crate::model_id_key(&model_id))
+            .get(&model_key)
             .copied()
             .unwrap_or_default();
         let native_accounts = accounts
@@ -358,7 +379,7 @@ pub fn apply_pool_model_configuration_with_context(
                     && account
                         .models
                         .iter()
-                        .any(|id| crate::model_id_key(id) == crate::model_id_key(&model_id))
+                        .any(|id| crate::model_id_key(id) == model_key)
             })
             .map(|account| account.id.as_str())
             .collect::<Vec<_>>();
@@ -386,27 +407,25 @@ pub fn apply_model_reasoning_summary(
     saved_manual_levels: Option<&[String]>,
     has_pool_route: bool,
 ) {
-    model.reasoning_levels.clear();
-    model.reasoning_supported_levels.clear();
-    model.reasoning_allowed_levels.clear();
-    model.reasoning_configurable = false;
-
-    let declared_levels = reported_levels.unwrap_or_default();
-    model.reasoning_supported_levels = crate::canonicalize_reasoning_levels(declared_levels);
+    model.reasoning_supported_levels =
+        crate::canonicalize_reasoning_levels(reported_levels.unwrap_or_default());
     // A reasoning boolean is not an effort enum. Keep the levels unknown until
     // an automatic metadata source declares them explicitly.
     if has_pool_route {
-        let effective_levels = saved_manual_levels.unwrap_or(&model.reasoning_supported_levels);
-        model.reasoning_allowed_levels = crate::canonicalize_reasoning_levels(effective_levels);
-        model.reasoning_levels = model.reasoning_allowed_levels.clone();
-        model.reasoning_allowed_levels.retain(|level| {
-            model
-                .reasoning_supported_levels
-                .iter()
-                .any(|supported| supported.eq_ignore_ascii_case(level))
-        });
-        model.reasoning_levels = model.reasoning_allowed_levels.clone();
+        model.reasoning_allowed_levels = saved_manual_levels.map_or_else(
+            || model.reasoning_supported_levels.clone(),
+            |levels| {
+                let mut allowed = crate::canonicalize_reasoning_levels(levels);
+                allowed.retain(|level| model.reasoning_supported_levels.contains(level));
+                allowed
+            },
+        );
+    } else {
+        model.reasoning_allowed_levels.clear();
     }
+    model
+        .reasoning_levels
+        .clone_from(&model.reasoning_allowed_levels);
     model.reasoning_configurable = has_pool_route && !model.reasoning_supported_levels.is_empty();
 }
 

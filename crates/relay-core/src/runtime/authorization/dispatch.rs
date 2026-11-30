@@ -17,6 +17,11 @@ pub(in crate::runtime) struct PreparedAuthorizationDispatchGuard<'a> {
     _plan: Option<RwLockReadGuard<'a, Option<String>>>,
 }
 
+enum AuthorizationRepair<'a> {
+    AgentTask(&'a str),
+    OAuth,
+}
+
 impl GatewayRuntime {
     pub(crate) async fn send_authorized_request(
         &self,
@@ -122,9 +127,10 @@ impl GatewayRuntime {
         } else {
             upstream_response
         };
-        if upstream_response.status() == StatusCode::UNAUTHORIZED
-            && let Some(task_id) = prepared.agent_task_id.as_deref()
-        {
+        if upstream_response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(self.accept_authorized_response(candidate_id, upstream_response, &prepared));
+        }
+        let (upstream_response, repair) = if let Some(task_id) = prepared.agent_task_id.as_deref() {
             let (unauthorized_response, invalid_task) =
                 inspect_agent_identity_unauthorized(upstream_response).await?;
             if !invalid_task {
@@ -134,63 +140,14 @@ impl GatewayRuntime {
                     &prepared,
                 ));
             }
-            // Preserve the real 401 when there is no room for a second
-            // generation. A hidden auth retry must never bypass the
-            // outer request's dispatch budget.
-            if budget.is_some_and(|budget| !budget.can_dispatch()) {
-                return Ok(AuthorizedResponse {
-                    response: unauthorized_response,
-                    account_token_generation: prepared.token_generation,
-                    authorization_incarnation: prepared.incarnation(),
-                });
-            }
-            self.record_authorization_replay(
-                dispatch,
-                prepared.token_generation,
-                &unauthorized_response,
-            );
-            drop(unauthorized_response);
-            if let Some(budget) = budget {
-                budget.observe_rejection();
-            }
-            let authorization_started = self.diagnostics_enabled().then(std::time::Instant::now);
-            let refreshed = self
-                .refresh_agent_identity_task_after_unauthorized(
-                    candidate_id,
-                    task_id,
-                    runtime_now_ms(),
-                )
-                .await
-                .map_err(AuthorizedRequestError::Prepare)?;
-            let authorization_ms =
-                authorization_started.map(|start| start.elapsed().as_millis() as u64);
-            let refreshed_response = self
-                .send_prepared_authorization(
-                    candidate_id,
-                    request,
-                    &refreshed,
-                    dispatch,
-                    None,
-                    authorization_ms,
-                )
-                .await?;
-            return Ok(self.accept_authorized_response(
-                candidate_id,
-                refreshed_response,
-                &refreshed,
-            ));
-        }
-        if upstream_response.status() != StatusCode::UNAUTHORIZED
-            || prepared.token_generation.is_none()
-        {
+            (
+                unauthorized_response,
+                AuthorizationRepair::AgentTask(task_id),
+            )
+        } else if prepared.token_generation.is_none() || self.is_siwc_account(candidate_id) {
+            // Return source and SIWC refusals without replay.
             return Ok(self.accept_authorized_response(candidate_id, upstream_response, &prepared));
-        }
-
-        if self.is_siwc_account(candidate_id) {
-            // Direct-plan 401 can mean missing permission: do not replay or change billing.
-            return Ok(self.accept_authorized_response(candidate_id, upstream_response, &prepared));
-        }
-        if self.is_basis_points_account(candidate_id) {
+        } else if self.is_basis_points_account(candidate_id) {
             let account = self.account_state.executors.get(candidate_id).ok_or(
                 AuthorizedRequestError::Prepare(ExecutorPrepareError::Authentication),
             )?;
@@ -214,8 +171,11 @@ impl GatewayRuntime {
             // Keep the Excel refresh token and the original refusal. The next
             // request prepares a fresh bearer; this response is never replayed.
             return Ok(self.accept_authorized_response(candidate_id, upstream_response, &prepared));
-        }
+        } else {
+            (upstream_response, AuthorizationRepair::OAuth)
+        };
 
+        // Preserve the actual 401 when the original budget cannot dispatch again.
         if budget.is_some_and(|budget| !budget.can_dispatch()) {
             return Ok(AuthorizedResponse {
                 response: upstream_response,
@@ -228,15 +188,32 @@ impl GatewayRuntime {
         if let Some(budget) = budget {
             budget.observe_rejection();
         }
-        let fence = self.fence_execution(candidate_id);
+        let fence = if matches!(repair, AuthorizationRepair::OAuth) {
+            self.fence_execution(candidate_id)
+        } else {
+            None
+        };
         let authorization_started = self.diagnostics_enabled().then(std::time::Instant::now);
-        let refreshed = self
-            .refresh_authorization_after_unauthorized(candidate_id, &prepared, runtime_now_ms())
-            .await
-            .map_err(AuthorizedRequestError::Prepare)?;
-        // The owner retains its lease for this proven 401 repair. Once the
-        // token authority has produced the replacement, release the Auth
-        // admission fence before that same lease passes final dispatch.
+        let refreshed = match repair {
+            AuthorizationRepair::AgentTask(task_id) => {
+                self.refresh_agent_identity_task_after_unauthorized(
+                    candidate_id,
+                    task_id,
+                    runtime_now_ms(),
+                )
+                .await
+            }
+            AuthorizationRepair::OAuth => {
+                self.refresh_authorization_after_unauthorized(
+                    candidate_id,
+                    &prepared,
+                    runtime_now_ms(),
+                )
+                .await
+            }
+        }
+        .map_err(AuthorizedRequestError::Prepare)?;
+        // Release the OAuth admission fence before redispatching on the same lease.
         drop(fence);
         let authorization_ms =
             authorization_started.map(|start| start.elapsed().as_millis() as u64);
@@ -405,7 +382,7 @@ impl GatewayRuntime {
     ) -> Result<reqwest::Response, AuthorizedRequestError> {
         if route.account_id.is_some()
             || route.adapter != crate::SourceAdapter::Native
-            || route.client_wire_api != crate::WireApi::Responses
+            || route.client_wire_api != fence.attempt.wire_api
             || route.source_id != fence.attempt.source_id
             || route.candidate_id != route.source_id
             || route.source_model != fence.attempt.model_id
@@ -546,7 +523,11 @@ impl GatewayRuntime {
                 dispatch
                     .lease
                     .expect("SIWC socket requires a lease")
-                    .begin_rotation_dispatch_for(prepared, self)
+                    .begin_rotation_websocket_dispatch_for(
+                        prepared,
+                        self,
+                        Some(socket.peer_close.clone()),
+                    )
                     .map_err(|error| {
                         if error == crate::scheduler::rotation::DispatchStartError::BudgetExhausted
                         {

@@ -17,18 +17,14 @@ pub(super) async fn finish_connection_failure(
         .active_requests()
         .map(|request| {
             (
-                request.request.request_id.clone(),
+                Some(request.request.request_id.clone()),
                 request.request.stream_id.clone(),
                 request.client_visible_output,
             )
         })
         .collect::<Vec<_>>();
-    if let Some(pending) = state.pending_admission.as_ref() {
-        owners.push((
-            pending.request.request_id.clone(),
-            pending.request.stream_id.clone(),
-            false,
-        ));
+    if let Some(pending) = state.pending_preparation.as_ref() {
+        owners.push((pending.request_id.clone(), pending.stream_id.clone(), false));
     }
     finish_incomplete(runtime, state, failure.category);
     for (request_id, lane, visible) in &owners {
@@ -36,7 +32,7 @@ pub(super) async fn finish_connection_failure(
             && super::super::failure::send_request_error(
                 downstream,
                 failure,
-                Some(request_id),
+                request_id.as_deref(),
                 lane.as_deref(),
             )
             .await
@@ -63,7 +59,7 @@ pub(super) async fn retry_upstream_connection(
     recovery: super::super::upstream::ConnectRecovery,
 ) -> bool {
     if !bridge.bridge_state.other_requests.is_empty()
-        || bridge.bridge_state.pending_admission.is_some()
+        || bridge.bridge_state.pending_preparation.is_some()
     {
         bridge.bridge_state.pending_retries.push_back((
             super::RetryHandoff {
@@ -238,13 +234,12 @@ pub(super) fn install_in_flight(
     state.upstream_origin = route_error_origin(&route);
     state.in_flight = Some(InFlight {
         lease,
-        request: request.clone(),
+        request,
         route,
         event,
         usage_snapshot: None,
         started,
         response_id: None,
-        prompt_affinity_key: request.prompt_affinity_key,
         client_visible_output: false,
         prelude: Some(super::bootstrap::PendingResponse::new(
             recovery,

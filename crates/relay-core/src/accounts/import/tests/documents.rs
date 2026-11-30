@@ -102,24 +102,55 @@ fn selecting_multiple_files_preserves_each_bundle_parser() {
 
 #[test]
 fn combines_valid_files_with_malformed_files_as_error_rows() {
-    let documents = vec![
+    let documents = [
         format!(r#"{{"account_id":"account-one","access_token":"{ACCESS}"}}"#),
         r#"{"access_token":"truncated""#.to_string(),
-        "Bearer header.payload.signature".to_string(),
+        r#"{"access_token":"at-rejected","access_\u0074oken":"at-duplicate"}"#.to_string(),
+        [
+            r#"{"access_token":"at-first","access_token":"at-second"}"#,
+            r#""at-quoted-token""#,
+            "Bearer header.payload.signature",
+        ]
+        .join("\n"),
+        " ".to_string(),
     ];
 
     let combined = combine_import_documents(&documents).unwrap();
     let parsed = parse_import(&combined, None, &[]).unwrap();
 
-    assert_eq!(parsed.preview.rows.len(), 3);
-    assert_eq!(parsed.items.len(), 2);
-    assert_eq!(parsed.preview.rows[1].status, ImportPreviewStatus::Invalid);
+    assert_eq!(parsed.preview.rows.len(), 7);
     assert_eq!(
-        parsed.preview.rows[1]
-            .error
-            .as_ref()
-            .map(|error| error.code),
-        Some(ImportIssueCode::MalformedJson)
+        parsed
+            .items
+            .iter()
+            .map(|item| item.secrets().access_token().unwrap())
+            .collect::<Vec<_>>(),
+        [ACCESS, "at-quoted-token", "header.payload.signature"]
+    );
+    for index in [1, 2, 3, 6] {
+        let row = &parsed.preview.rows[index];
+        assert!(!row.selectable);
+        assert_eq!(
+            row.error.as_ref().unwrap().code,
+            ImportIssueCode::MalformedJson
+        );
+    }
+}
+
+#[test]
+fn combined_documents_enforce_limits_on_expanded_accounts() {
+    let bundle = serde_json::json!({ "accounts": vec![Value::Null; MAX_IMPORT_ITEMS] });
+    assert_eq!(
+        combine_import_documents(&[bundle.to_string(), " ".to_string()])
+            .unwrap_err()
+            .code,
+        ImportErrorCode::TooManyItems
+    );
+    let depth = MAX_JSON_DEPTH + 1;
+    let deep = format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
+    assert_eq!(
+        combine_import_documents(&[deep]).unwrap_err().code,
+        ImportErrorCode::JsonTooDeep
     );
 }
 

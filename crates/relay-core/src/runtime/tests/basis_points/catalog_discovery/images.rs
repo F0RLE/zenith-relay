@@ -275,7 +275,7 @@ async fn resolved_images_survive_json_sse_discovery_and_warm_requests() {
                 assert_eq!(composition.attachment_count, 1);
                 assert_eq!(
                     composition.attachment_bytes,
-                    crate::tool_policy::serialized_bytes(
+                    crate::json_size::serialized_bytes(
                         &json!({"type":"input_image","file_id":"file-synthetic-image"}),
                     )
                 );

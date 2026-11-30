@@ -9,9 +9,11 @@ async fn native_websocket_activates_search_on_a_fresh_owner_scoped_connection() 
         (true, false, true),
     ] {
         let (upstream, observed) = if prewarm {
-            spawn_websocket_upstream_with_behavior(WebSocketBehavior::Events(Arc::new(vec![
-                json!({"type":"response.completed","response":{"id":"replayable-ws-response","status":"completed","output":[]}}),
-            ]))).await
+            spawn_websocket_upstream_with_behavior(WebSocketBehavior::Completed {
+                first_id: "replayable-ws-response",
+                output: json!([]),
+            })
+            .await
         } else {
             spawn_replayable_websocket_upstream().await
         };
@@ -76,7 +78,7 @@ async fn native_websocket_activates_search_on_a_fresh_owner_scoped_connection() 
                 .send(ClientWsMessage::Text(
                     json!({
                         "type":"response.create","model":MODEL,
-                        "previous_response_id":"replayable-ws-response",
+                        "previous_response_id":fixture_response_id("replayable-ws-response", index),
                         "input":"synthetic follow-up","tools":tools
                     })
                     .to_string(),
@@ -110,7 +112,7 @@ async fn native_websocket_activates_search_on_a_fresh_owner_scoped_connection() 
         }
         assert_eq!(
             requests[2]["previous_response_id"],
-            "replayable-ws-response"
+            "replayable-ws-response-1"
         );
         assert!(requests[1].get("generate").is_none());
         let events = events.lock().unwrap();

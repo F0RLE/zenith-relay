@@ -15,9 +15,12 @@ async fn websocket_credential_change_reconnects_only_with_portable_history() {
         } else {
             json!([{"type":"compaction", "encrypted_content":"synthetic-opaque-state"}])
         };
-        let (upstream, observed) = spawn_websocket_upstream_with_behavior(WebSocketBehavior::Events(Arc::new(vec![
-            json!({"type":"response.completed", "response":{"id":"synthetic-response","status":"completed", "output":output}}),
-        ]))).await;
+        let (upstream, observed) =
+            spawn_websocket_upstream_with_behavior(WebSocketBehavior::Completed {
+                first_id: "synthetic-response",
+                output,
+            })
+            .await;
         let authority = ready_authority("compat-account", "synthetic-old").await;
         let (gateway, events, _, _) = spawn_mixed_gateway_with_options(
             vec![],
@@ -81,7 +84,7 @@ async fn websocket_credential_change_reconnects_only_with_portable_history() {
             .unwrap();
         socket.send(ClientWsMessage::Text(json!({"type":"response.create", "model":MODEL, "previous_response_id":"synthetic-response", "input":"synthetic follow-up", "tools":[{"type":"web_search"}]}).to_string())).await.unwrap();
         if portable {
-            receive_websocket_completion(&mut socket).await;
+            let reconnected = receive_websocket_completion(&mut socket).await;
             {
                 let headers = observed.headers.lock().unwrap();
                 assert_eq!(headers.len(), 2);
@@ -111,7 +114,7 @@ async fn websocket_credential_change_reconnects_only_with_portable_history() {
                     .reauth,
                 Some(true)
             );
-            socket.send(ClientWsMessage::Text(json!({"type":"response.create", "model":MODEL, "previous_response_id":"synthetic-response", "input":"synthetic reused follow-up", "tools":[{"type":"web_search"}]}).to_string())).await.unwrap();
+            socket.send(ClientWsMessage::Text(json!({"type":"response.create", "model":MODEL, "previous_response_id":reconnected["response"]["id"], "input":"synthetic reused follow-up", "tools":[{"type":"web_search"}]}).to_string())).await.unwrap();
             receive_websocket_completion(&mut socket).await;
             assert_eq!(observed.headers.lock().unwrap().len(), 2);
             let events = events.lock().unwrap();

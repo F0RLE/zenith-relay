@@ -1,4 +1,5 @@
 use super::*;
+use deflate::Offer::{Hosted, Siwc};
 use futures_util::SinkExt;
 
 #[test]
@@ -46,8 +47,9 @@ fn response() -> axum::http::response::Builder {
 #[test]
 fn handshake_requires_exact_accept_and_no_unrequested_features() {
     let valid = response().body("").unwrap().into();
-    assert_eq!(validate_handshake(&valid, "expected", false), Ok(None));
-    assert_eq!(validate_handshake(&valid, "expected", true), Ok(None));
+    for offer in [None, Some(Siwc), Some(Hosted)] {
+        assert_eq!(validate_handshake(&valid, "expected", offer), Ok(None));
+    }
     for invalid in [
         response().status(StatusCode::OK),
         response().version(Version::HTTP_2),
@@ -57,11 +59,11 @@ fn handshake_requires_exact_accept_and_no_unrequested_features() {
         axum::http::Response::builder().status(StatusCode::SWITCHING_PROTOCOLS),
     ] {
         assert_eq!(
-            validate_handshake(&invalid.body("").unwrap().into(), "expected", false),
+            validate_handshake(&invalid.body("").unwrap().into(), "expected", None),
             Err(())
         );
     }
-    assert_eq!(validate_handshake(&valid, "other", true), Err(()));
+    assert_eq!(validate_handshake(&valid, "other", Some(Siwc)), Err(()));
 }
 
 #[test]
@@ -80,12 +82,23 @@ fn siwc_handshake_accepts_only_agreed_deflate_parameters() {
             .body("")
             .unwrap()
             .into();
-        let codec = validate_handshake(&accepted, "expected", true)
+        let (_, codec) = validate_handshake(&accepted, "expected", Some(Siwc))
             .unwrap()
             .unwrap();
         assert!(codec.contains("client_no_context_takeover"));
         assert_eq!(codec.contains("server_no_context_takeover"), reset_server);
-        assert_eq!(validate_handshake(&accepted, "expected", false), Err(()));
+        assert_eq!(validate_handshake(&accepted, "expected", None), Err(()));
+        if reset_server {
+            assert_eq!(
+                validate_handshake(&accepted, "expected", Some(Hosted)),
+                Ok(Some((Hosted, codec)))
+            );
+        } else {
+            assert_eq!(
+                validate_handshake(&accepted, "expected", Some(Hosted)),
+                Err(())
+            );
+        }
     }
     for extension in [
         "permessage-deflate, unknown-extension",
@@ -100,7 +113,10 @@ fn siwc_handshake_accepts_only_agreed_deflate_parameters() {
             .body("")
             .unwrap()
             .into();
-        assert_eq!(validate_handshake(&invalid, "expected", true), Err(()));
+        assert_eq!(
+            validate_handshake(&invalid, "expected", Some(Siwc)),
+            Err(())
+        );
     }
     let duplicate = response()
         .header(SEC_WEBSOCKET_EXTENSIONS, "permessage-deflate")
@@ -108,7 +124,10 @@ fn siwc_handshake_accepts_only_agreed_deflate_parameters() {
         .body("")
         .unwrap()
         .into();
-    assert_eq!(validate_handshake(&duplicate, "expected", true), Err(()));
+    assert_eq!(
+        validate_handshake(&duplicate, "expected", Some(Siwc)),
+        Err(())
+    );
 }
 
 #[tokio::test]
@@ -162,14 +181,51 @@ async fn declined_deflate_keeps_fragmented_utf8_and_control_frames() {
     result.unwrap();
 }
 
+async fn accept_deflate_peer(
+    listener: tokio::net::TcpListener,
+    offered: deflate::Offer,
+    agreed: &str,
+) -> yawc::WebSocket<tokio::net::TcpStream> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use yawc::{Options, Role, WebSocket};
+
+    let (mut io, _) = listener.accept().await.unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        assert!(request.len() < 4096);
+        request.push(io.read_u8().await.unwrap());
+    }
+    let request = String::from_utf8(request).unwrap();
+    let header = |name: &str| {
+        request
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+            .unwrap()
+    };
+    assert_eq!(header("sec-websocket-extensions"), offered.header());
+    let accept = derive_accept_key(header("sec-websocket-key").as_bytes());
+    io.write_all(
+        format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Extensions: {agreed}\r\n\r\n").as_bytes(),
+    )
+    .await
+    .unwrap();
+    WebSocket::from_stream_with_extensions(
+        io,
+        Role::Server,
+        Some(agreed),
+        Options::default()
+            .with_low_latency_compression()
+            .with_compression_threshold(0)
+            .with_utf8(),
+    )
+    .unwrap()
+}
+
 #[tokio::test]
 async fn siwc_negotiates_deflate_for_large_frames_but_not_small_deltas() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use yawc::{
-        Options, Role, WebSocket,
-        frame::{Frame, OpCode},
-    };
-
+    use yawc::frame::{Frame, OpCode};
     let text = "synthetic data ".repeat(57_000);
     let body = format!(
         r#"{{"input":["{}"]}}"#,
@@ -181,43 +237,8 @@ async fn siwc_negotiates_deflate_for_large_frames_but_not_small_deltas() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let peer = tokio::spawn(async move {
-        let (mut io, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        while !request.ends_with(b"\r\n\r\n") {
-            assert!(request.len() < 4096);
-            request.push(io.read_u8().await.unwrap());
-        }
-        let request = String::from_utf8(request).unwrap();
-        let header = |name: &str| {
-            request
-                .lines()
-                .filter_map(|line| line.split_once(':'))
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value.trim())
-                .unwrap()
-        };
-        assert_eq!(
-            header("sec-websocket-extensions"),
-            "permessage-deflate; client_no_context_takeover"
-        );
         // A bare acceptance keeps the server's dictionary across messages.
-        let agreed = "permessage-deflate";
-        let accept = derive_accept_key(header("sec-websocket-key").as_bytes());
-        io.write_all(
-            format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Extensions: {agreed}\r\n\r\n").as_bytes(),
-        )
-        .await
-        .unwrap();
-        let mut socket = WebSocket::from_stream_with_extensions(
-            io,
-            Role::Server,
-            Some(agreed),
-            Options::default()
-                .with_low_latency_compression()
-                .with_compression_threshold(0)
-                .with_utf8(),
-        )
-        .unwrap();
+        let mut socket = accept_deflate_peer(listener, Siwc, "permessage-deflate").await;
         let frame = socket.next_frame().await.unwrap();
         assert_eq!(frame.opcode(), OpCode::Text);
         assert_eq!(frame.as_str(), expected);
@@ -254,6 +275,61 @@ async fn siwc_negotiates_deflate_for_large_frames_but_not_small_deltas() {
         assert_eq!(sent.content_encoding, Identity);
         assert_eq!(sent.body_bytes, small.len() as u64);
         assert!(matches!(socket.next().await.unwrap().unwrap(), Message::Text(text) if text == "synthetic 😀 reply"));
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn hosted_deflate_compresses_the_prefix_not_the_delta_and_bounds_inflated_replies() {
+    use crate::usage::RequestContentEncoding::{Identity, PerMessageDeflate};
+    use std::time::Duration;
+    use yawc::frame::Frame;
+
+    const LIMIT: usize = 16 * 1024;
+    let prefix = "Synthetic context. ".repeat(650);
+    let delta = r#"{"previous_response_id":"resp_fixture","input":[{"type":"function_call_output","call_id":"tool_fixture","output":"ok"}]}"#;
+    let expected = prefix.clone();
+    let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listen.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let mut socket = accept_deflate_peer(
+            listen,
+            Hosted,
+            "permessage-deflate; server_no_context_takeover; client_no_context_takeover",
+        )
+        .await;
+        assert_eq!(socket.next_frame().await.unwrap().as_str(), expected);
+        socket.send(Frame::text("a".repeat(LIMIT))).await.unwrap();
+        assert_eq!(socket.next_frame().await.unwrap().as_str(), delta);
+        socket
+            .send(Frame::text("b".repeat(LIMIT + 1)))
+            .await
+            .unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut socket = upgrade_hosted(reqwest::Client::new().get(format!("ws://{address}/")))
+            .await
+            .unwrap()
+            .into_websocket_with_limit(LIMIT)
+            .await
+            .unwrap();
+        let json_bytes = prefix.len();
+        let sent = socket.send_request(prefix).await.unwrap();
+        assert_eq!(sent.content_encoding, PerMessageDeflate);
+        assert!((1..json_bytes as u64 / 4).contains(&sent.body_bytes));
+        println!(
+            "supplier WS first message: {json_bytes} JSON bytes → {} payload bytes",
+            sent.body_bytes
+        );
+        assert!(
+            matches!(socket.next().await, Some(Ok(Message::Text(value))) if value.len() == LIMIT)
+        );
+        let sent = socket.send_request(delta.into()).await.unwrap();
+        assert_eq!(sent.content_encoding, Identity);
+        assert_eq!(sent.body_bytes, delta.len() as u64);
+        assert!(matches!(socket.next().await, Some(Err(()))));
         peer.await.unwrap();
     })
     .await

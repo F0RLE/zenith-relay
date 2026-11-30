@@ -202,13 +202,17 @@ fn cooldowns_share_one_upstream_across_client_bindings() {
         Arc::new(|_| {}),
     )
     .unwrap();
-    assert_eq!(runtime.source_state.candidate_bindings.len(), 1);
-    let binding = &runtime.source_state.candidate_bindings["multi"];
-    assert_eq!(binding.routes.len(), WireApi::ALL.len() * 2);
-    let protocols = binding
-        .routes
+    assert_eq!(
+        runtime.api_source_candidate_ids(),
+        HashSet::from(["multi".into()])
+    );
+    let routes = runtime.source_state.sources["multi"]
+        .connector
+        .protocol_bindings();
+    assert_eq!(routes.len(), WireApi::ALL_NATIVE.len() * 2);
+    let protocols = routes
         .iter()
-        .map(|route| route.adapter.upstream_protocol(route.wire_api).wire_api())
+        .map(|route| route.upstream_protocol().wire_api())
         .collect::<BTreeSet<_>>();
     assert_eq!(
         protocols,
@@ -517,26 +521,40 @@ fn chatgpt_team_breaker_blocks_siblings_and_deduplicates() {
     assert!(!runtime.trip_chatgpt_team_breaker("account-1", 2_000));
 }
 #[test]
-fn passive_quota_exhaustion_and_recovery_are_persisted_without_waiting_for_the_debounce() {
+fn passive_quota_debounces_regular_changes_but_persists_exhaustion_and_recovery_immediately() {
     let runtime = quota_runtime(QuotaSnapshot::default());
-    let mut exhausted_headers = reqwest::header::HeaderMap::new();
-    exhausted_headers.insert(
-        "x-codex-primary-used-percent",
-        reqwest::header::HeaderValue::from_static("100"),
-    );
-    exhausted_headers.insert(
+    let observe = |headers: &reqwest::header::HeaderMap, at_ms| {
+        runtime.observe_codex_quota_headers(
+            "account-1",
+            Some(1),
+            Some(&usage_revision(&runtime)),
+            reqwest::StatusCode::OK,
+            headers,
+            at_ms,
+        )
+    };
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
         "x-codex-primary-reset-after-seconds",
-        reqwest::header::HeaderValue::from_static("1"),
+        HeaderValue::from_static("1"),
+    );
+    headers.insert(
+        "x-codex-primary-used-percent",
+        HeaderValue::from_static("60"),
+    );
+    assert!(observe(&headers, 500));
+    assert!(!observe(&headers, 500));
+    assert!(
+        runtime
+            .take_passive_quota_snapshot("account-1", 500)
+            .is_none()
     );
 
-    assert!(runtime.observe_codex_quota_headers(
-        "account-1",
-        Some(1),
-        Some(&usage_revision(&runtime)),
-        reqwest::StatusCode::OK,
-        &exhausted_headers,
-        1_000,
-    ));
+    headers.insert(
+        "x-codex-primary-used-percent",
+        HeaderValue::from_static("100"),
+    );
+    assert!(observe(&headers, 1_000));
     let exhausted = runtime
         .take_passive_quota_snapshot("account-1", 1_000)
         .unwrap();
@@ -546,24 +564,16 @@ fn passive_quota_exhaustion_and_recovery_are_persisted_without_waiting_for_the_d
         CandidateQuota::Exhausted
     );
 
-    let mut recovered_headers = reqwest::header::HeaderMap::new();
-    recovered_headers.insert(
+    headers.insert(
         "x-codex-primary-used-percent",
-        reqwest::header::HeaderValue::from_static("5"),
+        HeaderValue::from_static("5"),
     );
-    recovered_headers.insert(
+    headers.insert(
         "x-codex-primary-reset-after-seconds",
-        reqwest::header::HeaderValue::from_static("600"),
+        HeaderValue::from_static("600"),
     );
 
-    assert!(runtime.observe_codex_quota_headers(
-        "account-1",
-        Some(1),
-        Some(&usage_revision(&runtime)),
-        reqwest::StatusCode::OK,
-        &recovered_headers,
-        3_000,
-    ));
+    assert!(observe(&headers, 3_000));
     let persisted = runtime
         .take_passive_quota_snapshot("account-1", 3_000)
         .unwrap();

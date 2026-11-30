@@ -7,16 +7,13 @@ mod response;
 
 pub(super) use response::responses_call_id_is_missing_text;
 pub(crate) use response::{
-    previous_response_not_found, previous_response_not_found_value,
+    ResponsesItemId, previous_response_not_found, previous_response_not_found_value,
     previous_response_requires_websocket, prompt_cache_write_rejected,
     recoverable_response_affinity_miss, recoverable_response_model_switch,
-    responses_custom_tool_item_id_requires_ctc_prefix,
     responses_function_call_output_has_invalid_call_id,
     responses_function_call_output_has_invalid_call_id_value,
-    responses_function_item_id_requires_fc_prefix, responses_message_item_id_requires_msg_prefix,
-    responses_tool_call_is_missing_output, responses_tool_call_is_missing_output_message,
-    responses_tool_call_links_rejected, responses_tool_call_links_rejected_value,
-    responses_tool_search_item_id_requires_tsc_prefix, zenith_gateway_invalid_request_value,
+    responses_tool_call_is_missing_output, responses_tool_call_links_rejected,
+    responses_tool_call_links_rejected_value, zenith_gateway_invalid_request_value,
 };
 
 #[cfg(test)]
@@ -124,16 +121,15 @@ impl AttemptFailure {
                     } else {
                         "Basis Points model access could not be verified"
                     },
-                    cooldown_hint: RateLimitBodyHint {
-                        retry_clock: failure.retry_after_ms.map(|delay| {
+                    cooldown_hint: RateLimitBodyHint::from_clock(
+                        failure.retry_after_ms.map(|delay| {
                             crate::scheduler::ProviderClock::new(
                                 observed.saturating_add(delay),
                                 None,
                             )
                         }),
-                        global: rate_limited,
-                        ..Default::default()
-                    },
+                        rate_limited,
+                    ),
                 }
             }
             AuthorizedRequestError::ModelUnavailable => Self {
@@ -246,8 +242,7 @@ impl AttemptFailure {
     }
 
     pub(crate) fn status_with_body(status: StatusCode, response_body: Option<&[u8]>) -> Self {
-        let classification = classify_upstream_error(status, response_body);
-        Self::from_classification(status, response_body, classification)
+        Self::from_rejection(status, &RejectionBody::from_optional(response_body), None)
     }
 
     pub(crate) fn status_with_headers(
@@ -255,28 +250,34 @@ impl AttemptFailure {
         response_body: Option<&[u8]>,
         headers: &HeaderMap,
     ) -> Self {
-        let classification =
-            super::classify_upstream_error_with_headers(status, response_body, headers);
-        Self::from_classification(status, response_body, classification).with_retry_headers(headers)
+        Self::from_rejection(
+            status,
+            &RejectionBody::from_optional(response_body),
+            Some(headers),
+        )
     }
 
-    fn from_classification(
+    pub(in crate::gateway) fn from_rejection(
         status: StatusCode,
-        response_body: Option<&[u8]>,
-        classification: super::classify::UpstreamErrorClassification,
+        body: &RejectionBody<'_>,
+        headers: Option<&HeaderMap>,
     ) -> Self {
-        Self {
-            execution: if response_body
-                .is_some_and(crate::gateway::response::has_generation_evidence_bytes)
-            {
-                ExecutionObservation::accepted()
-            } else {
-                rejection_execution(status, classification.category)
-            },
+        let classification = classify_rejection(status, body, headers);
+        let execution = if crate::gateway::response::has_generation_evidence_body(body) {
+            ExecutionObservation::accepted()
+        } else {
+            rejection_execution(status, classification.category)
+        };
+        let failure = Self {
+            execution,
             status: canonical_upstream_status(status, classification.category),
             category: classification.category,
             message: classification.message,
-            cooldown_hint: response_body.map(rate_limit_body_hint).unwrap_or_default(),
+            cooldown_hint: body.retry_hint(),
+        };
+        match headers {
+            Some(headers) => failure.with_retry_headers(headers),
+            None => failure,
         }
     }
 
@@ -299,6 +300,14 @@ impl AttemptFailure {
             .cooldown_hint
             .with_retry_headers_at(headers, std::time::SystemTime::now());
         self
+    }
+
+    pub(crate) fn downstream_retry_advice(&self) -> Option<bool> {
+        if self.execution == ExecutionObservation::not_sent() {
+            self.cooldown_hint.should_retry
+        } else {
+            Some(false)
+        }
     }
 
     pub(crate) fn stream(category: &'static str) -> Self {
@@ -333,12 +342,15 @@ impl AttemptFailure {
         retry_window_expired: bool,
         last_failure: Option<Self>,
     ) -> Self {
-        // Expiring our recovery budget does not turn a provider's rate-limit
-        // refusal into an unrelated 503 or discard its Retry-After evidence.
+        // An exhausted local recovery window must not discard a provider's
+        // final 429/503 or its Retry-After evidence.
         if retry_window_expired
-            && !last_failure
-                .as_ref()
-                .is_some_and(|failure| failure.category == error_codes::UPSTREAM_RATE_LIMITED)
+            && !last_failure.as_ref().is_some_and(|failure| {
+                matches!(
+                    failure.status,
+                    StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+                )
+            })
         {
             Self::classified_with_hint(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -445,6 +457,7 @@ fn rejection_execution(status: StatusCode, category: &str) -> ExecutionObservati
 
 mod policy;
 
+pub(in crate::gateway) use policy::blocks_rejection_repair;
 pub(crate) use policy::{
     failure_category_affects_account_state, failure_category_is_request_terminal,
     failure_category_requires_cooldown, retryable_failure,

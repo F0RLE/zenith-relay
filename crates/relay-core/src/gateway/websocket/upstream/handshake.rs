@@ -5,7 +5,7 @@ use super::super::transport::{UpgradeResponse, upgrade};
 use super::super::*;
 use super::ConnectTrace;
 use super::connect::upstream_headers;
-use super::telemetry::record_connect_failure;
+use super::telemetry::settle_and_record_connect_failure;
 use crate::runtime::PreparedAuthorization;
 
 #[allow(clippy::large_enum_variant)]
@@ -176,7 +176,7 @@ fn continue_candidate(
     failure: GatewayFailure,
     last_failure: &mut Option<GatewayFailure>,
 ) -> AuthorizationUpgrade {
-    record_connect_failure(
+    settle_and_record_connect_failure(
         &ConnectTrace {
             event: None,
             runtime,

@@ -381,7 +381,7 @@ error_codes! {
     UPSTREAM_USAGE_NOT_INCLUDED => ("upstream_usage_not_included", "usage_not_included", Some((403, "upstream account plan does not include this capability"))),
     UPSTREAM_WEBSOCKET => ("upstream_websocket", "upstream_websocket", None),
     UPSTREAM_WEBSOCKET_CLOSED => ("upstream_websocket_closed", "upstream_websocket_closed", None),
-    UPSTREAM_WEBSOCKET_CONNECTION_LIMIT => ("upstream_websocket_connection_limit", "websocket_connection_limit_reached", Some((429, "upstream WebSocket connection limit was reached"))),
+    UPSTREAM_WEBSOCKET_CONNECTION_LIMIT => ("upstream_websocket_connection_limit", "websocket_connection_limit_reached", Some((400, "upstream WebSocket lifetime expired; reconnect to continue"))),
     UPSTREAM_WEBSOCKET_HANDSHAKE_REJECTED => ("upstream_websocket_handshake_rejected", "websocket_handshake_rejected", Some((502, "upstream WebSocket handshake was rejected"))),
     UPSTREAM_WEBSOCKET_UNSUPPORTED => ("upstream_websocket_unsupported", "websocket_not_supported", Some((426, "upstream does not support WebSocket requests"))),
     UPSTREAM_WEBSOCKET_SLOW_HANDSHAKE => ("upstream_websocket_slow_handshake", "websocket_slow_handshake", None),
@@ -410,6 +410,7 @@ error_codes! {
     WAKE_TRANSPORT => ("wake_transport", "wake_transport", None),
     WAKE_UNAUTHORIZED => ("wake_unauthorized", "wake_unauthorized", None),
     WAKE_UPSTREAM => ("wake_upstream", "wake_upstream", None),
+    WEBSOCKET_CONNECTION_LIMIT => ("websocket_connection_limit_reached", "websocket_connection_limit_reached", None),
     WEBSOCKET_IDLE_TIMEOUT => ("websocket_idle_timeout", "websocket_idle_timeout", None),
 }
 

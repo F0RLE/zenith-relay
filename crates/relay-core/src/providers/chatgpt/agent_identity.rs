@@ -1,6 +1,6 @@
 use base64::{Engine as _, engine::general_purpose};
 use chrono::{SecondsFormat, TimeZone, Utc};
-use crypto_box::SecretKey as Curve25519SecretKey;
+use dryoc::dryocbox::{SecretKey as Curve25519SecretKey, StackKeyPair};
 use ed25519_dalek::{Signer, SigningKey, pkcs8::DecodePrivateKey};
 use reqwest::header::HeaderValue;
 use serde::Serialize;
@@ -21,7 +21,7 @@ mod registration;
 #[cfg(test)]
 use registration::{retryable_status, task_registration_url};
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct AgentIdentityCredential {
     private_key: String,
     runtime_id: String,
@@ -197,14 +197,14 @@ fn sign(private_key: &str, message: &[u8]) -> Result<String, AgentIdentityError>
     Ok(general_purpose::STANDARD.encode(parse_key(private_key)?.sign(message).to_bytes()))
 }
 
-fn curve_secret_key(signing_key: &SigningKey) -> Curve25519SecretKey {
+fn curve_keypair(signing_key: &SigningKey) -> StackKeyPair {
     let digest = Sha512::digest(signing_key.to_bytes());
     let mut secret = [0_u8; 32];
     secret.copy_from_slice(&digest[..32]);
     secret[0] &= 248;
     secret[31] &= 127;
     secret[31] |= 64;
-    Curve25519SecretKey::from(secret)
+    StackKeyPair::from_secret_key(Curve25519SecretKey::from(secret))
 }
 
 fn validate_identifier(identifier: &str) -> Result<(), ()> {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::gateway::execution::AttemptRepairs;
 use serde_json::json;
 
 #[tokio::test]
@@ -763,7 +764,38 @@ fn client_request_accepts_and_preserves_a_stream_id() {
     let payload = request
         .payload_for(&route)
         .unwrap_or_else(|error| panic!("payload should serialize: {}", error.message));
-    assert!(payload.contains("\"stream_id\":\"main\""));
+    let payload: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(payload["type"], "response.create");
+    assert_eq!(payload["stream_id"], "main");
+    let http = request
+        .http_payload()
+        .unwrap_or_else(|error| panic!("HTTP payload should serialize: {}", error.message));
+    let http: Value = serde_json::from_slice(&http).unwrap();
+    assert!(http.get("type").is_none());
+    assert!(http.get("stream_id").is_none());
+    assert_eq!(http["stream"], true);
+    assert_eq!(http["input"], payload["input"]);
+}
+
+#[test]
+fn client_request_rejects_non_string_envelope_types() {
+    let runtime = runtime();
+    let key = runtime
+        .authenticate(Some(&HeaderValue::from_static("Bearer local-secret")))
+        .unwrap();
+    for kind in [Value::Null, json!(17), json!({})] {
+        let body = json!({"type":kind,"model":"relay/upstream-model","input":"hello"});
+        let error = ClientRequest::parse(
+            &runtime,
+            &key,
+            &HeaderMap::new(),
+            &serde_json::to_vec(&body).unwrap(),
+        )
+        .err()
+        .expect("invalid event type was accepted");
+        assert_eq!(error.category, "invalid_request");
+        assert_eq!(error.message, "invalid request type");
+    }
 }
 
 #[test]
@@ -798,6 +830,58 @@ fn client_request_rejects_invalid_named_stream_ids() {
 }
 
 #[test]
+fn websocket_native_replay_retains_owner_only_for_same_owner_reconnect() {
+    let runtime = runtime();
+    let key = runtime
+        .authenticate(Some(&HeaderValue::from_static("Bearer local-secret")))
+        .unwrap();
+    let now = crate::unix_time_ms();
+    runtime.bind_response_affinity(Some("resp_replay"), "source", now);
+    runtime.capture_native_responses_replay(
+        &key.id,
+        "source",
+        &json!({"input":"hello"}),
+        "upstream-model",
+        &json!({
+            "id":"resp_replay", "status":"completed", "output":[{
+                "type":"message", "role":"assistant", "status":"completed",
+                "content":[{"type":"output_text", "text":"first answer"}]
+            }]
+        }),
+        now,
+    );
+    let body = br#"{"type":"response.create","model":"relay/upstream-model",
+        "previous_response_id":"resp_replay","input":"continue"}"#;
+    for reconnect in [true, false] {
+        let mut request = ClientRequest::parse(&runtime, &key, &HeaderMap::new(), body)
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        assert!(request.requires_affinity_owner);
+        let owner = request.response_affinity_key.clone().expect("known owner");
+        let route = runtime
+            .executor_route(
+                "source",
+                &request.resolved_model,
+                &key.scope_snapshot(),
+                WEBSOCKET_PROTOCOLS,
+                false,
+            )
+            .unwrap();
+        let repaired = if reconnect {
+            request.materialize_connection_continuation(&runtime, &key.id, &route)
+        } else {
+            request.replay_native_continuation(&runtime, &key.id, "source", &route.source_model)
+        };
+        assert!(repaired.unwrap_or_else(|error| panic!("{}", error.message)));
+        assert!(!request.has_previous_response_id());
+        assert!(!request.requires_affinity_owner);
+        assert_eq!(request.response_affinity_key, reconnect.then_some(owner));
+        let history = request.native_replay_request();
+        assert_eq!(history["stream"], true);
+        assert_eq!(history["input"][1]["content"][0]["text"], "first answer");
+    }
+}
+
+#[test]
 fn websocket_request_can_repair_foreign_message_item_ids() {
     let runtime = runtime();
     let key = runtime
@@ -819,7 +903,9 @@ fn websocket_request_can_repair_foreign_message_item_ids() {
     )
     .unwrap_or_else(|error| panic!("request should be accepted: {}", error.message));
 
-    assert!(request.repair_message_item_ids());
+    let mut repairs = AttemptRepairs::default();
+    let rejection = b"Invalid 'input[0].id': Expected an ID that begins with 'msg'.";
+    assert!(request.repair_item_ids(&mut repairs, rejection));
     let route = runtime
         .executor_route(
             "source",
@@ -842,7 +928,7 @@ fn websocket_request_can_repair_foreign_message_item_ids() {
         payload.pointer("/input/2/id"),
         Some(&json!("item_reasoning"))
     );
-    assert!(!request.repair_message_item_ids());
+    assert!(!request.repair_item_ids(&mut repairs, rejection));
 }
 
 #[test]
@@ -869,8 +955,10 @@ fn websocket_request_repairs_legacy_call_ids_and_recomputes_affinity() {
         return;
     };
 
+    let mut repairs = AttemptRepairs::default();
+    let rejection = br#"{"error":{"message":"Missing required field: call_id"}}"#;
     assert!(!request.has_unpaired_tool_output());
-    assert!(request.repair_legacy_call_ids());
+    assert!(request.repair_legacy_tool_links(&mut repairs, rejection));
     assert!(!request.has_unpaired_tool_output());
     assert!(!request.requires_affinity_owner);
 
@@ -894,7 +982,7 @@ fn websocket_request_repairs_legacy_call_ids_and_recomputes_affinity() {
     assert_eq!(input.len(), 2);
     assert_eq!(input[0]["type"], "function_call");
     assert_eq!(input[0]["call_id"], input[1]["call_id"]);
-    assert!(!request.repair_legacy_call_ids());
+    assert!(!request.repair_legacy_tool_links(&mut repairs, rejection));
 }
 #[test]
 fn account_websocket_cache_key_matches_http_without_changing_api_source_requests() {

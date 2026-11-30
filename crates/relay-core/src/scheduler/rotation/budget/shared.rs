@@ -104,6 +104,10 @@ impl SharedRequestBudget {
         })
     }
 
+    pub(crate) fn repeated_tpm_not_before(&self) -> Option<tokio::time::Instant> {
+        self.with_budget(|budget| budget.repeated_tpm_not_before())
+    }
+
     pub(crate) fn attempted_members(&self) -> BTreeSet<String> {
         crate::poison::mutex(&self.attempted_members).clone()
     }

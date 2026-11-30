@@ -1,11 +1,10 @@
-use super::MAX_TOKEN_BYTES;
+use super::super::claims::{oauth_expiration_ms, oauth_identity};
+use super::super::{MAX_OAUTH_TOKEN_BYTES, valid_secret_text};
+use super::OAuthIdentityClaims;
 use super::error::{OAuthError, OAuthErrorCode};
 use super::exchange::OAuthTokenSet;
-use super::identity::OAuthIdentityClaims;
-use crate::accounts::decode_unverified_jwt_payload;
-use crate::omit_blank;
+use crate::accounts::TokenMaterial;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 #[derive(Serialize)]
 pub(super) struct AuthorizationCodeRequest<'a> {
@@ -33,40 +32,6 @@ struct TokenResponse {
     expires_in: Option<u64>,
 }
 
-#[derive(Deserialize)]
-struct JwtClaims {
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(default)]
-    exp: Option<u64>,
-    #[serde(rename = "https://api.openai.com/profile", default)]
-    profile: Option<ProfileClaims>,
-    #[serde(rename = "https://api.openai.com/auth", default)]
-    auth: Option<AuthClaims>,
-}
-
-#[derive(Deserialize)]
-struct ProfileClaims {
-    #[serde(default)]
-    email: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct AuthClaims {
-    #[serde(default)]
-    chatgpt_plan_type: Option<String>,
-    #[serde(default)]
-    chatgpt_subscription_active_until: Option<Value>,
-    #[serde(default)]
-    chatgpt_user_id: Option<String>,
-    #[serde(default)]
-    user_id: Option<String>,
-    #[serde(default)]
-    chatgpt_account_id: Option<String>,
-    #[serde(default)]
-    chatgpt_account_is_fedramp: bool,
-}
-
 pub(super) fn parse_token_response(
     token_response_body: &[u8],
     now_ms: u64,
@@ -82,59 +47,26 @@ pub(super) fn parse_token_response(
     let expires_at_ms = token_response
         .expires_in
         .map(|seconds| now_ms.saturating_add(seconds.saturating_mul(1_000)))
-        .or_else(|| jwt_expiration_ms(&access_token).ok().flatten());
+        .or_else(|| oauth_expiration_ms(&access_token));
     Ok(OAuthTokenSet {
         verified_identity: None,
         siwc: None,
-        access_token,
-        refresh_token: omit_blank(token_response.refresh_token),
-        id_token: omit_blank(token_response.id_token),
-        expires_at_ms,
+        tokens: TokenMaterial {
+            access_token,
+            refresh_token: token_response.refresh_token,
+            id_token: token_response.id_token,
+            expires_at_ms,
+        }
+        .without_blank_grants(),
     })
 }
 
 pub(super) fn parse_identity_claims(jwt: &str) -> Result<OAuthIdentityClaims, OAuthError> {
-    let claims: JwtClaims = decode_jwt_payload(jwt)?;
-    let email =
-        omit_blank(claims.email).or_else(|| claims.profile.and_then(|profile| profile.email));
-    let auth = claims.auth;
-    Ok(OAuthIdentityClaims {
-        email,
-        plan_type: auth
-            .as_ref()
-            .and_then(|auth| omit_blank(auth.chatgpt_plan_type.clone())),
-        subscription_active_until_ms: auth
-            .as_ref()
-            .and_then(|auth| auth.chatgpt_subscription_active_until.as_ref())
-            .and_then(crate::providers::chatgpt::parse_subscription_timestamp_ms),
-        user_id: auth.as_ref().and_then(|auth| {
-            omit_blank(auth.chatgpt_user_id.clone()).or_else(|| omit_blank(auth.user_id.clone()))
-        }),
-        account_id: auth
-            .as_ref()
-            .and_then(|auth| omit_blank(auth.chatgpt_account_id.clone())),
-        account_is_fedramp: auth
-            .as_ref()
-            .is_some_and(|auth| auth.chatgpt_account_is_fedramp),
-        expires_at_ms: claims.exp.map(|seconds| seconds.saturating_mul(1_000)),
-    })
-}
-
-fn jwt_expiration_ms(jwt: &str) -> Result<Option<u64>, OAuthError> {
-    let claims: JwtClaims = decode_jwt_payload(jwt)?;
-    Ok(claims.exp.map(|seconds| seconds.saturating_mul(1_000)))
-}
-
-fn decode_jwt_payload<T: for<'de> Deserialize<'de>>(jwt: &str) -> Result<T, OAuthError> {
-    decode_unverified_jwt_payload(jwt)
-        .ok_or_else(|| OAuthError::new(OAuthErrorCode::InvalidJwt, false))
+    oauth_identity(jwt).ok_or_else(|| OAuthError::new(OAuthErrorCode::InvalidJwt, false))
 }
 
 pub(super) fn validate_token(token: &str) -> Result<(), OAuthError> {
-    if token.is_empty()
-        || token.len() > MAX_TOKEN_BYTES
-        || token.bytes().any(|byte| byte.is_ascii_control())
-    {
+    if !valid_secret_text(token, MAX_OAUTH_TOKEN_BYTES) {
         Err(OAuthError::new(OAuthErrorCode::InvalidResponse, false))
     } else {
         Ok(())

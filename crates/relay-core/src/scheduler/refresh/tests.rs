@@ -405,6 +405,30 @@ fn activity_changes_recalculate_a_passive_quota_cadence_from_actual_age() {
 }
 
 #[test]
+fn successful_quota_read_replaces_passive_cadence_without_reaccepting_its_sample() {
+    let mut coordinator = coordinator();
+    let member = identity(1);
+    let observed_at = 1_700_000_000_000;
+    coordinator.register(member.clone(), RefreshKind::Quota, 500, false, true);
+    assert!(coordinator.observe_passive_quota(&member, 500, 120_000, observed_at));
+    assert!(coordinator.request_now(&member, RefreshKind::Quota, 1_000));
+    let job = coordinator.claim_due(1_000).unwrap();
+    assert!(job.manual);
+    assert_eq!(
+        coordinator.complete(&job, RefreshOutcome::Success, 1_200),
+        RefreshCompletion::Applied {
+            next_due_ms: Some(1_200 + IDLE_QUOTA_INTERVAL_MS),
+        }
+    );
+    assert!(!coordinator.observe_passive_quota(&member, 1_300, 120_800, observed_at));
+    assert!(coordinator.set_active(&member, true, 1_300));
+    assert_eq!(
+        coordinator.next_due(&member, RefreshKind::Quota),
+        Some(1_200 + ACTIVE_QUOTA_INTERVAL_MS)
+    );
+}
+
+#[test]
 fn a_future_reset_event_survives_an_earlier_automatic_poll() {
     let mut coordinator = coordinator();
     let member = identity(1);

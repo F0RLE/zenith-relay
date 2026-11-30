@@ -29,7 +29,9 @@ pub const CACHE_FORMAT: &str = "zenith-relay-litellm-cache";
 pub const CACHE_SCHEMA_VERSION: u32 = 1;
 pub const MAX_MODEL_PRICE_MICRO_USD_PER_MILLION: u64 = 1_000_000_000_000;
 
+mod compact_price;
 mod context;
+pub(crate) mod context_band;
 mod memory;
 mod quote;
 mod snapshot;

@@ -5,7 +5,7 @@ use super::super::MAX_ACTIVE_RESPONSES;
 impl BridgeState {
     pub(super) fn can_start_lane(&self, lane: Option<&str>) -> bool {
         self.pending_retries.is_empty()
-            && self.pending_admission.is_none()
+            && self.pending_preparation.is_none()
             && self.active_count() < MAX_ACTIVE_RESPONSES
             && !self.lane_busy(lane)
     }

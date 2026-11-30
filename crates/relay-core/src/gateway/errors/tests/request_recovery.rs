@@ -17,7 +17,6 @@ fn stateless_responses_rejection_is_shared_by_classification_and_recovery() {
         assert!(!recoverable_response_affinity_miss(
             StatusCode::INTERNAL_SERVER_ERROR,
             true,
-            true,
             true
         ));
     }
@@ -124,63 +123,43 @@ fn zenith_gateway_invalid_request_is_detected_without_matching_generic_bad_reque
 }
 
 #[test]
-fn strict_responses_function_item_id_error_is_detected_without_matching_call_id_errors() {
-    assert!(responses_function_item_id_requires_fc_prefix(
+fn responses_item_id_rejections_distinguish_namespaces_and_tool_links() {
+    use ResponsesItemId::{CustomToolCall, FunctionCall, Message, ToolSearchCall};
+
+    let cases: &[(&[u8], &[ResponsesItemId])] = &[
+        (
             br#"{"error":{"message":"Invalid 'input[7].id': 'call_abc'. Expected an ID that begins with 'fc'."}}"#,
-        ));
-    assert!(!responses_function_item_id_requires_fc_prefix(
-        br#"{"error":{"message":"Invalid call_id for function_call_output"}}"#,
-    ));
-    assert!(!responses_function_item_id_requires_fc_prefix(
-        br#"{"error":{"message":"Expected an ID that begins with 'fc'."}}"#,
-    ));
-}
-
-#[test]
-fn strict_responses_custom_tool_item_id_error_is_detected_without_matching_function_errors() {
-    assert!(responses_custom_tool_item_id_requires_ctc_prefix(
-        br#"{"error":{"message":"Invalid 'input[433].id': 'fc_abc'. Expected an ID that begins with 'ctc'."}}"#,
-    ));
-    assert!(!responses_custom_tool_item_id_requires_ctc_prefix(
-        br#"{"error":{"message":"Invalid 'input[7].id': 'call_abc'. Expected an ID that begins with 'fc'."}}"#,
-    ));
-    assert!(!responses_custom_tool_item_id_requires_ctc_prefix(
-        br#"{"error":{"message":"Expected an ID that begins with 'ctc'."}}"#,
-    ));
-}
-
-#[test]
-fn strict_tool_search_id_repair_requires_an_explicit_input_id_rejection() {
-    assert!(responses_tool_search_item_id_requires_tsc_prefix(
-        br#"{"error":{"message":"Invalid 'input[7].id': 'ts_old'. Expected an ID that begins with 'tsc_'."}}"#
-    ));
-    for body in [
-        br#"{"error":{"message":"Expected an ID that begins with 'tsc_'."}}"#.as_slice(),
-        br#"{"error":{"message":"Invalid call_id for tool_search_output"}}"#.as_slice(),
-        br#"{"error":{"message":"Invalid input[7].id: Expected an ID that begins with 'fc'."}}"#
-            .as_slice(),
-    ] {
-        assert!(!responses_tool_search_item_id_requires_tsc_prefix(body));
+            &[FunctionCall],
+        ),
+        (
+            br#"{"error":{"message":"Invalid 'input[4].id': 'fc_abc'. Expected an ID that begins with 'ctc'."}}"#,
+            &[CustomToolCall],
+        ),
+        (
+            br#"{"error":{"message":"Invalid 'input[7].id': 'ts_old'. Expected an ID that begins with 'tsc_'."}}"#,
+            &[ToolSearchCall],
+        ),
+        (
+            br#"{"error":{"message":"Invalid 'input[5].id': 'item_abc'. Expected an ID that begins with 'msg'."}}"#,
+            &[Message],
+        ),
+        (b"text part msg_example not found", &[Message]),
+        (b"text part fc_example not found", &[]),
+        (b"Invalid call_id for function_call_output", &[]),
+        (b"Invalid call_id for tool_search_output", &[]),
+        (b"Expected an ID that begins with 'fc'.", &[]),
+        (b"Expected an ID that begins with 'ctc'.", &[]),
+        (b"Expected an ID that begins with 'tsc_'.", &[]),
+        (b"Expected an ID that begins with 'msg'.", &[]),
+    ];
+    for &(body, expected) in cases {
+        assert_eq!(
+            ResponsesItemId::rejected_in(body).collect::<Vec<_>>(),
+            expected,
+            "{}",
+            String::from_utf8_lossy(body),
+        );
     }
-}
-
-#[test]
-fn strict_responses_message_item_id_error_is_detected_without_matching_other_item_errors() {
-    assert!(responses_message_item_id_requires_msg_prefix(
-            br#"{"error":{"message":"Invalid 'input[151].id': 'item_abc'. Expected an ID that begins with 'msg'."}}"#,
-        ));
-    assert!(!responses_message_item_id_requires_msg_prefix(
-            br#"{"error":{"message":"Invalid 'input[7].id': 'call_abc'. Expected an ID that begins with 'fc'."}}"#,
-        ));
-    assert!(!responses_message_item_id_requires_msg_prefix(
-        br#"{"error":{"message":"Expected an ID that begins with 'msg'."}}"#,
-    ));
-    assert!(responses_message_item_id_requires_msg_prefix(
-        br#"{"error":{"message":"text part msg_Upmcar_gD7yF-8YP1qSM8AM not found"}}"#,
-    ));
-    assert!(!responses_message_item_id_requires_msg_prefix(
-        br#"{"error":{"message":"text part fc_123 not found"}}"#,
-    ));
 }
 
 #[test]

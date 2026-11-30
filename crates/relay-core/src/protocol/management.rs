@@ -1,6 +1,5 @@
 use crate::pricing::{
-    ImageRequestPrice, PriceSource, PricingCatalog, PricingContext, PricingMetadata,
-    PricingSourceSummary, ResolvedPrice,
+    ImageRequestPrice, PricingCatalog, PricingContext, PricingMetadata, PricingSourceSummary,
 };
 use crate::{
     ApiModelPriceOverride, DefaultServiceTier, SourceProtocolBinding, TokenPrice, WireApi,
@@ -22,26 +21,26 @@ pub use account::{
     AccountEconomics, AccountMethodUsage, AccountRefreshState, AccountSummary,
     CredentialDiagnostics, CredentialRecovery, CredentialStatus, QuotaWindowUsage, RefreshStatus,
     RevealedAccountIdentity, SourceRefreshState, SourceSummary, SourceSummaryRecord,
-    WeeklyValueCalibration, api_equivalent_projection_window, model_has_native_account_route,
-    project_account_economics,
+    WeeklyCapacityCoverageSummary, WeeklyValueCalibration, api_equivalent_projection_window,
+    model_has_native_account_route, project_account_economics,
 };
 pub use desktop_capabilities::DesktopCapabilities;
+#[cfg(test)]
+pub use model::apply_pool_model_configuration;
 pub use model::{
-    GatewaySummary, ModelCatalogIdentity, ModelDisplayProjection, ModelSummary,
-    PoolModelConfigurationInput, SetModelContextInput, SetModelEnabledInput, SetModelOrderInput,
-    SetModelReasoningInput, SetModelServiceTierInput, apply_member_model_display_order,
-    apply_model_display_order, apply_model_display_order_with_catalog, apply_model_metadata,
-    apply_model_reasoning_summary, apply_model_speed_summary, apply_pool_model_configuration,
-    apply_pool_model_configuration_with_context, member_model_catalog, model_has_api_source_route,
-    pool_candidate_count, pooled_source_runtime_available, source_runtime_available,
+    AccountRuntimeAvailability, GatewaySummary, ModelCatalogIdentity, ModelDisplayProjection,
+    ModelSummary, PoolModelConfigurationInput, RuntimeMemberAvailability, SetModelContextInput,
+    SetModelEnabledInput, SetModelOrderInput, SetModelReasoningInput, SetModelServiceTierInput,
+    apply_member_model_display_order, apply_model_display_order,
+    apply_model_display_order_with_catalog, apply_model_metadata, apply_model_reasoning_summary,
+    apply_model_speed_summary, apply_pool_model_configuration_with_context, member_model_catalog,
+    model_has_api_source_route, pool_candidate_count,
 };
 pub use model_policy::{
     ModelPolicyError, canonical_pool_model_id, complete_model_display_order,
     configured_source_model_ids, update_model_reasoning_policy,
 };
-pub use model_protocols::{
-    ModelProtocolRoute, apply_model_protocol_routes, apply_streaming_model_protocol_routes,
-};
+pub use model_protocols::ModelProtocolRoute;
 pub use routing::{
     AccountOperationalInput, AccountOperationalSource, AccountOperationalState,
     AccountRoutingBlockReason, OperationalStatus, PoolRotationProjection, PoolRotationView,
@@ -50,7 +49,7 @@ pub use routing::{
 };
 pub use usage::{
     UsageBucket, UsageGroup, UsagePage, UsageQuery, UsageRange, UsageSummary, UsageTokenBreakdown,
-    UsageTotals, UsageWorkload, merge_model_equivalents,
+    UsageTotals, UsageWorkload,
 };
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeStruct};
@@ -65,7 +64,7 @@ mod runtime;
 pub use pool::pool_model_summaries;
 pub use pool::{
     PoolMembershipInput, PoolModelProjection, pool_model_projection_with_pricing,
-    pool_model_summaries_with_pricing, pool_pricing_source_summary,
+    pool_model_summaries_with_pricing,
 };
 pub use presets::{
     AccountPresetRule, CONFIGURATION_PRESET_FORMAT, CONFIGURATION_PRESET_SCHEMA_VERSION,

@@ -61,61 +61,26 @@ pub fn pool_model_projection_with_pricing(
     context: &PricingContext,
 ) -> PoolModelProjection {
     let models = collect_pool_models(sources, accounts);
-    let mut price_sources = Vec::new();
+    let mut pricing_source = PricingSourceSummary::default();
     let mut summaries = models
         .into_values()
         .map(|model| {
-            let model_id = model.id.clone();
-            let resolved =
-                resolve_pool_model_price(&model, &model_id, catalog, context, &mut price_sources);
-            let quote = resolved.as_ref().and_then(|price| price.quote);
+            let quote = resolve_pool_model_price(&model, catalog, context, &mut pricing_source);
             let enabled = !hidden_models
                 .iter()
-                .any(|hidden| hidden.eq_ignore_ascii_case(&model_id));
+                .any(|hidden| hidden.eq_ignore_ascii_case(&model.id));
+            let image_prices = catalog.image_request_prices(&model.id);
             (
                 model.upstream_order,
-                model_summary(
-                    model_id.clone(),
-                    model.members.len(),
-                    enabled,
-                    quote,
-                    catalog.image_request_prices(&model_id),
-                ),
+                model_summary(model.id, model.members.len(), enabled, quote, image_prices),
             )
         })
         .collect::<Vec<_>>();
     summaries.sort_by_key(|(upstream_order, _)| *upstream_order);
     PoolModelProjection {
         models: summaries.into_iter().map(|(_, summary)| summary).collect(),
-        pricing_source: PricingSourceSummary::from_sources(price_sources),
+        pricing_source,
     }
-}
-
-/// Returns the provenance represented by the configured pool inventory.
-/// A snapshot can contain several source/account policies, so selecting the
-/// first model's source would be misleading; every resolved member contributes
-/// to the aggregate and mixed provenance is reported explicitly.
-pub fn pool_pricing_source_summary(
-    sources: &[SourceSummary],
-    accounts: &[AccountSummary],
-    catalog: &PricingCatalog,
-    context: &PricingContext,
-) -> PricingSourceSummary {
-    let mut resolved_sources = Vec::new();
-    for model in collect_pool_models(sources, accounts).values() {
-        for member in &model.members {
-            let Some((kind, candidate_id)) = member.split_once(':') else {
-                continue;
-            };
-            let resolved = context.candidate_price(catalog, kind, candidate_id, Some(&model.id));
-            if resolved.quote.is_some() {
-                resolved_sources.push(resolved.source);
-            } else {
-                resolved_sources.push(PriceSource::Unpriced);
-            }
-        }
-    }
-    PricingSourceSummary::from_sources(resolved_sources)
 }
 
 fn collect_pool_models(
@@ -135,14 +100,7 @@ fn collect_pool_models(
         );
     }
     for source in sources.iter().filter(|source| source.in_pool) {
-        let pool_models = crate::normalize_model_ids(
-            source.models.iter().chain(
-                source
-                    .protocol_bindings
-                    .iter()
-                    .flat_map(|binding| &binding.model_ids),
-            ),
-        );
+        let pool_models = crate::normalize_model_ids(source.inventory_model_ids());
         add_member_models(
             &mut models,
             &crate::scheduler::source_member_key(&source.id),
@@ -160,21 +118,10 @@ fn model_summary(
     quote: Option<TokenPrice>,
     image_request_prices: Vec<ImageRequestPrice>,
 ) -> ModelSummary {
-    let (
-        input_price,
-        cache_read_price,
-        short_cache_write_price,
-        long_cache_write_price,
-        output_price,
-    ) = quote.map_or((None, None, None, None, None), |price| {
-        (
-            Some(price.input),
-            price.cache_read,
-            price.cache_write_5m,
-            price.cache_write_1h,
-            Some(price.output),
-        )
-    });
+    let rates = quote
+        .as_ref()
+        .map(TokenPrice::standard_rates)
+        .unwrap_or_default();
     ModelSummary {
         enabled,
         protocol_routes: Vec::new(),
@@ -210,12 +157,12 @@ fn model_summary(
         catalog_input_limit: None,
         catalog_output_limit: None,
         catalog_capabilities: None,
-        input_micro_usd_per_million: input_price,
-        cached_input_micro_usd_per_million: cache_read_price,
-        cache_write_5m_micro_usd_per_million: short_cache_write_price,
-        cache_write_1h_micro_usd_per_million: long_cache_write_price,
-        cache_write_micro_usd_per_million: quote.and_then(|price| price.cache_write),
-        output_micro_usd_per_million: output_price,
+        input_micro_usd_per_million: rates.input,
+        cached_input_micro_usd_per_million: rates.cache_read,
+        cache_write_5m_micro_usd_per_million: rates.cache_write_5m,
+        cache_write_1h_micro_usd_per_million: rates.cache_write_1h,
+        cache_write_micro_usd_per_million: rates.cache_write,
+        output_micro_usd_per_million: rates.output,
         token_price: quote,
         image_request_prices,
         custom_price: false,
@@ -232,62 +179,46 @@ fn model_summary(
 
 fn resolve_pool_model_price(
     model: &PoolModel,
-    model_id: &str,
     catalog: &PricingCatalog,
     context: &PricingContext,
-    price_sources: &mut Vec<PriceSource>,
-) -> Option<ResolvedPrice> {
-    let mut fallback = None;
-    let mut resolved: Option<ResolvedPrice> = None;
+    pricing_source: &mut PricingSourceSummary,
+) -> Option<TokenPrice> {
+    let mut resolved: Option<TokenPrice> = None;
     for member in &model.members {
         let Some((kind, candidate_id)) = member.split_once(':') else {
             continue;
         };
-        let candidate = context.candidate_price(catalog, kind, candidate_id, Some(model_id));
-        if let Some(candidate_quote) = candidate.quote {
-            price_sources.push(candidate.source);
-            if let Some(mut current) = resolved {
-                let current_quote = current
-                    .quote
-                    .expect("a resolved pool price always has a quote");
-                let mut quote = current_quote;
-                // The same public model can be exposed by a generic route
-                // and an Anthropic Messages route. Preserve the primary
-                // route's price while filling cache-write fields only
-                // from the route-aware Messages evidence.
-                quote.cache_write_5m = current_quote
-                    .cache_write_5m
-                    .or(candidate_quote.cache_write_5m);
-                quote.cache_write_1h = current_quote
-                    .cache_write_1h
-                    .or(candidate_quote.cache_write_1h);
-                if quote.flex.is_empty() {
-                    quote.flex = candidate_quote.flex;
+        let candidate = context.candidate_price(catalog, kind, candidate_id, Some(&model.id));
+        let Some(candidate_quote) = candidate.quote else {
+            continue;
+        };
+        pricing_source.observe(candidate.source);
+        if let Some(quote) = &mut resolved {
+            // Keep the primary price; fill missing TTL rates only from
+            // the route-aware prices resolved for another member.
+            quote.cache_write_5m = quote.cache_write_5m.or(candidate_quote.cache_write_5m);
+            quote.cache_write_1h = quote.cache_write_1h.or(candidate_quote.cache_write_1h);
+            if quote.flex.is_empty() {
+                quote.flex = candidate_quote.flex;
+            }
+            if quote.priority.is_empty() {
+                quote.priority = candidate_quote.priority;
+            }
+            for (target, (_, candidate)) in quote
+                .extra_schedules_mut()
+                .contexts
+                .into_iter()
+                .zip(candidate_quote.context_schedules())
+            {
+                if target.rates.is_empty() {
+                    *target.rates = *candidate;
                 }
-                if quote.priority.is_empty() {
-                    quote.priority = candidate_quote.priority;
-                }
-                for (target, candidate) in [
-                    (&mut quote.above_100k, candidate_quote.above_100k),
-                    (&mut quote.above_128k, candidate_quote.above_128k),
-                    (&mut quote.above_200k, candidate_quote.above_200k),
-                    (&mut quote.above_272k, candidate_quote.above_272k),
-                    (&mut quote.above_512k, candidate_quote.above_512k),
-                ] {
-                    if target.is_empty() {
-                        *target = candidate;
-                    }
-                }
-                current.quote = Some(quote);
-                resolved = Some(current);
-            } else {
-                resolved = Some(candidate);
             }
         } else {
-            fallback = Some(candidate);
+            resolved = Some(candidate_quote);
         }
     }
-    resolved.or(fallback)
+    resolved
 }
 
 struct PoolModel {

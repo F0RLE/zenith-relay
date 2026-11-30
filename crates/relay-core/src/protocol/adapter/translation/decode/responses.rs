@@ -1,13 +1,22 @@
 use super::super::{
-    AdapterError, AdapterResult, Block, Message, Reasoning, Request, Role, checked, optional_bool,
-    required_text, validate_direct_tool_execution,
+    AdapterError, AdapterResult, Block, Message, Reasoning, Request, Role, ToolResultFormat,
+    checked, optional_bool, required_text, validate_direct_tool_execution,
 };
 use crate::WireApi;
+use crate::protocol::adapter::contracts::ResponsesInput;
 use serde_json::{Value, json};
 
 pub(super) fn decode(request_body: &Value) -> AdapterResult<Request> {
-    super::super::super::contracts::validate_responses_bridge_request(
+    decode_with_input(request_body, ResponsesInput::from_request(request_body))
+}
+
+pub(super) fn decode_with_input(
+    request_body: &Value,
+    input: ResponsesInput<'_>,
+) -> AdapterResult<Request> {
+    let catalog = super::super::super::contracts::validate_responses_bridge_request(
         request_body,
+        input,
         WireApi::Gemini,
     )?;
     let mut decoded_request = Request {
@@ -23,19 +32,13 @@ pub(super) fn decode(request_body: &Value) -> AdapterResult<Request> {
             blocks: super::content::text_blocks(instructions, WireApi::Responses)?,
         });
     }
-    let input_items = request_body
-        .get("input")
-        .ok_or_else(AdapterError::invalid_request)?;
-    if let Some(text) = input_items.as_str() {
+    if let ResponsesInput::Text(text) = input {
         decoded_request.messages.push(Message {
             role: Role::User,
             blocks: vec![Block::Text(text.into())],
         });
-    } else {
-        for response_item in input_items
-            .as_array()
-            .ok_or_else(AdapterError::invalid_request)?
-        {
+    } else if matches!(input, ResponsesInput::Items { .. }) {
+        for response_item in input.items() {
             match response_item
                 .get("type")
                 .and_then(Value::as_str)
@@ -182,7 +185,7 @@ pub(super) fn decode(request_body: &Value) -> AdapterResult<Request> {
                             name: String::new(),
                             content: tool_result_content(response_item)?,
                             is_error: false,
-                            raw_text: true,
+                            format: ToolResultFormat::content(&response_item["output"]),
                         }],
                     });
                 }
@@ -218,8 +221,10 @@ pub(super) fn decode(request_body: &Value) -> AdapterResult<Request> {
                 _ => return Err(AdapterError::parameter_unsupported_for("input.type")),
             }
         }
+    } else {
+        return Err(AdapterError::invalid_request());
     }
-    let tools = super::content::responses_tools(request_body)?;
+    let tools = super::content::responses_tools(&catalog)?;
     decoded_request.tools = tools.functions;
     decoded_request.client_tools = tools.targets;
     decoded_request.web_search = tools.web_search;
@@ -242,7 +247,7 @@ pub(super) fn decode(request_body: &Value) -> AdapterResult<Request> {
             .retain(|tool| allowed.contains(&tool.name));
     }
     decoded_request.tool_choice = choice;
-    super::super::tool_search::filter_deferred(&mut decoded_request, request_body)?;
+    super::super::tool_search::filter_deferred(&mut decoded_request, input, &catalog)?;
     decoded_request.parallel_tools = optional_bool(request_body, "parallel_tool_calls")?;
     super::content::common(
         &mut decoded_request,

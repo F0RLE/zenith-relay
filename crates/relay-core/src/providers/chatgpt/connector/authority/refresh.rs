@@ -1,6 +1,6 @@
 use super::super::{
     credentials::{CredentialError, CredentialErrorCode, CredentialRefresh, CredentialStore},
-    oauth::{CodexOAuthClient, OAuthClientKind, siwc::PendingSiwcRefresh},
+    oauth::{CodexOAuthClient, OAuthClientKind, OAuthTokenSet, siwc::PendingSiwcRefresh},
 };
 use super::{CredentialLocks, lock_refresh_failure};
 use crate::accounts::SecretBackend;
@@ -73,12 +73,7 @@ impl CodexRefreshClient for CodexOAuthClient {
     {
         Box::pin(async move {
             let tokens = self.verify_pending_siwc_refresh(pending, now_ms).await?;
-            CredentialRefresh::from_oauth(tokens).map_err(|_| {
-                TokenRefreshFailure::new(
-                    TokenRefreshFailureKind::Transient,
-                    "invalid_refresh_response",
-                )
-            })
+            validate_refresh_reply(tokens)
         })
     }
     fn refresh<'a>(
@@ -95,14 +90,18 @@ impl CodexRefreshClient for CodexOAuthClient {
                 .for_kind(kind)
                 .exchange_refresh_token(refresh_token, now_ms)
                 .await?;
-            CredentialRefresh::from_oauth(tokens).map_err(|_| {
-                TokenRefreshFailure::new(
-                    TokenRefreshFailureKind::Transient,
-                    "invalid_refresh_response",
-                )
-            })
+            validate_refresh_reply(tokens)
         })
     }
+}
+
+fn validate_refresh_reply(tokens: OAuthTokenSet) -> Result<CredentialRefresh, TokenRefreshFailure> {
+    CredentialRefresh::from_oauth(tokens).map_err(|_| {
+        TokenRefreshFailure::new(
+            TokenRefreshFailureKind::Transient,
+            "invalid_refresh_response",
+        )
+    })
 }
 
 pub struct StoredRefreshAdapter<B, C> {
@@ -267,9 +266,7 @@ where
         if !current.matches_snapshot(&stored_credentials) && !same_siwc_grant {
             // A newer authorization wins even if the old grant failed. Never
             // turn a concurrent login into a persisted reauthentication state.
-            if current.oauth_client_kind() == stored_credentials.oauth_client_kind()
-                && current.provider_account_id() == stored_credentials.provider_account_id()
-                && current.provider_user_id() == stored_credentials.provider_user_id()
+            if current.matches_account_binding(&stored_credentials)
                 && !current.is_agent_identity()
                 && current.is_access_usable(now_ms, self.refresh_skew_ms)
             {

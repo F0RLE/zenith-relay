@@ -1,5 +1,6 @@
 use super::super::{
-    AdapterError, AdapterResult, Block, Role, checked, optional_bool, required_text,
+    AdapterError, AdapterResult, Block, Role, ToolResultFormat, checked, optional_bool,
+    required_text,
 };
 use crate::WireApi;
 use crate::url_has_userinfo;
@@ -9,6 +10,7 @@ mod documents;
 mod request;
 mod tools;
 
+pub(super) use documents::{PdfSource, document};
 pub(super) use request::{choice, common, output_format, sampling_extensions};
 pub(super) use tools::{responses_tools, tools};
 
@@ -71,7 +73,8 @@ pub(super) fn block(
     if protocol == WireApi::Gemini {
         return gemini_block(content_part);
     }
-    match required_text(content_part, "type")? {
+    let kind = required_text(content_part, "type")?;
+    match kind {
         "thinking" if protocol == WireApi::Messages => {
             checked(content_part, &["type", "thinking", "signature"])?;
             // Messages clients initialize unsigned, translated summaries with
@@ -99,15 +102,30 @@ pub(super) fn block(
             ))
         }
         "text" | "input_text" | "output_text" => {
-            content_fields(content_part, protocol, &["type", "text", "annotations"])?;
+            let responses_output = protocol == WireApi::Responses && kind == "output_text";
+            if responses_output {
+                checked(content_part, &["type", "text", "annotations", "logprobs"])?;
+                if let Some(logprobs) = content_part
+                    .get("logprobs")
+                    .filter(|value| !value.is_null())
+                {
+                    let parameter = "input[].content[].logprobs";
+                    let values = logprobs
+                        .as_array()
+                        .ok_or_else(|| AdapterError::invalid_request().with_parameter(parameter))?;
+                    if !values.is_empty() {
+                        return Err(AdapterError::parameter_unsupported_for(parameter));
+                    }
+                }
+            } else {
+                content_fields(content_part, protocol, &["type", "text", "annotations"])?;
+            }
             if content_part
                 .get("annotations")
                 .and_then(Value::as_array)
                 .is_some_and(|annotation_items| !annotation_items.is_empty())
             {
-                if protocol == WireApi::Responses
-                    && content_part.get("type").and_then(Value::as_str) == Some("output_text")
-                {
+                if responses_output {
                     let text = content_part
                         .get("text")
                         .and_then(Value::as_str)
@@ -170,7 +188,7 @@ pub(super) fn block(
                     protocol,
                 )?,
                 is_error: optional_bool(content_part, "is_error")?.unwrap_or(false),
-                raw_text: true,
+                format: ToolResultFormat::content(&content_part["content"]),
             })
         }
         _ => Err(AdapterError::parameter_unsupported()),
@@ -227,16 +245,9 @@ fn gemini_block(gemini_part: &Value) -> AdapterResult<Block> {
     {
         if inline_data.get("mimeType").and_then(Value::as_str) == Some("application/pdf") {
             checked(inline_data, &["mimeType", "data", "displayName"])?;
-            return documents::document(
-                format!(
-                    "data:application/pdf;base64,{}",
-                    required_text(inline_data, "data")?
-                ),
-                inline_data
-                    .get("displayName")
-                    .filter(|value| !value.is_null())
-                    .map(|_| required_text(inline_data, "displayName").map(str::to_owned))
-                    .transpose()?,
+            return document(
+                PdfSource::Inline(required_text(inline_data, "data")?),
+                documents::optional_text(inline_data, "displayName")?.map(str::to_owned),
                 None,
             );
         }
@@ -251,6 +262,14 @@ fn gemini_block(gemini_part: &Value) -> AdapterResult<Block> {
         );
     }
     if let Some(file_data) = gemini_part.get("fileData").filter(|value| !value.is_null()) {
+        if file_data.get("mimeType").and_then(Value::as_str) == Some("application/pdf") {
+            checked(file_data, &["mimeType", "fileUri", "displayName"])?;
+            return document(
+                PdfSource::Url(required_text(file_data, "fileUri")?),
+                documents::optional_text(file_data, "displayName")?.map(str::to_owned),
+                None,
+            );
+        }
         checked(file_data, &["mimeType", "fileUri"])?;
         if file_data
             .get("mimeType")
@@ -259,7 +278,12 @@ fn gemini_block(gemini_part: &Value) -> AdapterResult<Block> {
         {
             return Err(AdapterError::parameter_unsupported());
         }
-        return image(required_text(file_data, "fileUri")?.into(), None);
+        let uri = required_text(file_data, "fileUri")?;
+        validate_media_url(uri, true, "contents[].parts[].fileData.fileUri")?;
+        return Ok(Block::Image {
+            url: uri.into(),
+            detail: None,
+        });
     }
     if let Some(function_call) = gemini_part
         .get("functionCall")
@@ -293,8 +317,9 @@ fn gemini_block(gemini_part: &Value) -> AdapterResult<Block> {
         {
             for part in parts.as_array().ok_or_else(AdapterError::invalid_request)? {
                 checked(part, &["inlineData"])?;
+                checked(&part["inlineData"], &["mimeType", "data"])?;
                 let media = gemini_block(part)?;
-                if !matches!(media, Block::Image { .. }) {
+                if !matches!(media, Block::Image { .. } | Block::Document { .. }) {
                     return Err(AdapterError::parameter_unsupported());
                 }
                 content.push(media);
@@ -307,7 +332,7 @@ fn gemini_block(gemini_part: &Value) -> AdapterResult<Block> {
             is_error: response_payload
                 .get("error")
                 .is_some_and(|error| !error.is_null()),
-            raw_text: false,
+            format: ToolResultFormat::JsonObject,
         });
     }
     Err(AdapterError::parameter_unsupported())
@@ -388,7 +413,6 @@ fn image_block(image_part: &Value, protocol: WireApi) -> AdapterResult<Block> {
 }
 
 pub(super) fn image(url: String, detail: Option<String>) -> AdapterResult<Block> {
-    use base64::Engine;
     if let Some(base64_payload) = url.strip_prefix("data:") {
         let (mime, base64_data) = base64_payload
             .split_once(";base64,")
@@ -396,16 +420,45 @@ pub(super) fn image(url: String, detail: Option<String>) -> AdapterResult<Block>
         if !["image/png", "image/jpeg", "image/gif", "image/webp"].contains(&mime) {
             return Err(AdapterError::parameter_unsupported());
         }
-        base64::engine::general_purpose::STANDARD
-            .decode(base64_data)
-            .map_err(|_| AdapterError::invalid_request())?;
+        validate_base64(base64_data, "image.data")?;
     } else {
-        let parsed = url::Url::parse(&url).map_err(|_| AdapterError::invalid_request())?;
-        if !matches!(parsed.scheme(), "https" | "http") || url_has_userinfo(&parsed) {
-            return Err(AdapterError::parameter_unsupported());
-        }
+        validate_media_url(&url, false, "image.url")?;
     }
     Ok(Block::Image { url, detail })
+}
+
+fn validate_base64(data: &str, parameter: &'static str) -> AdapterResult<()> {
+    use base64::{engine::general_purpose::STANDARD, read::DecoderReader};
+    let invalid = || AdapterError::invalid_request().with_parameter(parameter);
+    if data.is_empty() {
+        return Err(invalid());
+    }
+    let mut decoded = DecoderReader::new(data.as_bytes(), &STANDARD);
+    std::io::copy(&mut decoded, &mut std::io::sink()).map_err(|_| invalid())?;
+    Ok(())
+}
+
+pub(super) fn validate_media_url(
+    url: &str,
+    https_only: bool,
+    parameter: &'static str,
+) -> AdapterResult<()> {
+    let parsed = url::Url::parse(url)
+        .map_err(|_| AdapterError::invalid_request().with_parameter(parameter))?;
+    if !(parsed.scheme() == "https" || (!https_only && parsed.scheme() == "http"))
+        || parsed.host_str().is_none()
+        || url_has_userinfo(&parsed)
+        // Files API URIs are provider-owned, not portable public attachments.
+        || parsed.domain().is_some_and(|host| {
+            matches!(
+                host.trim_end_matches('.'),
+                "generativelanguage.googleapis.com" | "generativelanguage.mtls.googleapis.com"
+            )
+        })
+    {
+        return Err(AdapterError::parameter_unsupported_for(parameter));
+    }
+    Ok(())
 }
 
 pub(super) fn tool_result_blocks(

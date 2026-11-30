@@ -31,15 +31,12 @@ fn serialization_failure_does_not_return_a_partial_size() {
 
 #[test]
 fn oversized_writes_leave_the_counter_within_its_limit() {
-    let mut writer = SizeWriter {
-        bytes: 0,
-        max_bytes: 3,
-    };
-    assert_eq!(writer.write(b"ab").unwrap(), 2);
-    assert!(writer.write(b"cd").is_err());
-    assert_eq!(writer.bytes, 2);
-    assert_eq!(writer.write(b"c").unwrap(), 1);
-    assert_eq!(writer.bytes, 3);
+    let mut budget = JsonByteBudget::new(3);
+    assert_eq!(budget.write(b"ab").unwrap(), 2);
+    assert!(budget.write(b"cd").is_err());
+    assert_eq!(budget.written, 2);
+    assert_eq!(budget.write(b"c").unwrap(), 1);
+    assert_eq!(budget.written, 3);
 }
 
 #[test]

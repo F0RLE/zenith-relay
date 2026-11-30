@@ -1,3 +1,4 @@
+use crate::transport::{has_event_stream_content_type, has_identity_content_encoding};
 use axum::body::Bytes;
 use axum::http::{Response, header};
 use futures_util::StreamExt;
@@ -13,18 +14,10 @@ pub(in crate::gateway) async fn normalize_event_stream(
     transport: Option<&mut crate::usage::TransportDiagnostics>,
     progress_timeout: Option<Duration>,
 ) -> reqwest::Response {
-    let declared_sse = upstream
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"));
-    let decoded = upstream
-        .headers()
-        .get_all(header::CONTENT_ENCODING)
-        .iter()
-        .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"));
-    if !upstream.status().is_success() || declared_sse || !decoded {
+    if !upstream.status().is_success()
+        || has_event_stream_content_type(upstream.headers())
+        || !has_identity_content_encoding(upstream.headers())
+    {
         return upstream;
     }
     let status = upstream.status();

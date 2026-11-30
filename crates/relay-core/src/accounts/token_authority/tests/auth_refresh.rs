@@ -417,6 +417,7 @@ async fn invalidated_access_is_expired_and_persisted_once() {
         Some(AccountAuthState::Active)
     );
     assert_eq!(persistence.token_calls.load(Ordering::SeqCst), 1);
+    assert!(persistence.auth_states.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

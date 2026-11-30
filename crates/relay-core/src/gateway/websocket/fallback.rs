@@ -2,14 +2,14 @@ use super::upstream::{HttpFallback, await_while_client_connected};
 use super::*;
 
 pub(super) async fn resume_http_fallback(
-    mut downstream: WebSocket,
+    downstream: &mut WebSocket,
     runtime: Arc<GatewayRuntime>,
     key: AuthenticatedKey,
     headers: HeaderMap,
     mut stream_id: Option<String>,
 ) {
     if let Some(request) =
-        next_http_request(&mut downstream, &runtime, &key, &headers, &mut stream_id).await
+        next_http_request(downstream, &runtime, &key, &headers, &mut stream_id).await
     {
         bridge_http_fallback(
             downstream,
@@ -64,7 +64,7 @@ pub(super) async fn serve_http_fallback_once(
 }
 
 pub(super) async fn bridge_http_fallback(
-    mut downstream: WebSocket,
+    downstream: &mut WebSocket,
     runtime: Arc<GatewayRuntime>,
     key: AuthenticatedKey,
     headers: HeaderMap,
@@ -72,12 +72,12 @@ pub(super) async fn bridge_http_fallback(
 ) {
     let mut stream_id = handoff.request.stream_id.clone();
     loop {
-        if !serve_http_fallback_once(&mut downstream, runtime.clone(), &headers, handoff).await {
+        if !serve_http_fallback_once(downstream, runtime.clone(), &headers, handoff).await {
             return;
         }
 
         let Some(next_request) =
-            next_http_request(&mut downstream, &runtime, &key, &headers, &mut stream_id).await
+            next_http_request(downstream, &runtime, &key, &headers, &mut stream_id).await
         else {
             return;
         };
@@ -90,7 +90,7 @@ pub(super) async fn bridge_http_fallback(
 
 async fn next_http_request(
     downstream: &mut WebSocket,
-    runtime: &GatewayRuntime,
+    runtime: &Arc<GatewayRuntime>,
     key: &AuthenticatedKey,
     headers: &HeaderMap,
     stream_id: &mut Option<String>,
@@ -125,16 +125,17 @@ async fn next_http_request(
         let Ok(Some(next_request_payload)) = next_request_result else {
             return None;
         };
-        let next_client_request = match ClientRequest::prepare(
+        let next_client_request = match ClientRequest::prepare_while_connected(
+            downstream,
             runtime,
             key,
             headers,
             &next_request_payload,
-            None,
         )
         .await
         {
             Ok(client_request) => client_request,
+            Err(failure) if failure.category == error_codes::CLIENT_CANCELLED => return None,
             Err(failure) => {
                 super::failure::send_request_error(
                     downstream,
@@ -274,11 +275,10 @@ async fn serve_http_fallback_request(
     .await?
     {
         let chunk = chunk.map_err(|_| GatewayFailure::transport(stream_origin))?;
+        let mut frames = crate::protocol::sse::EventCursor::after_incomplete_prefix(pending.len());
         pending.extend_from_slice(&chunk);
-        let mut consumed = 0;
-        while let Some(end) = crate::protocol::sse_event_end(&pending[consumed..]) {
-            let terminal = parse_sse_event(&pending[consumed..consumed + end]);
-            consumed += end;
+        while let Some(frame) = frames.next(&pending) {
+            let terminal = parse_sse_event(frame);
             if terminal.has_data && !terminal.valid {
                 return Err(GatewayFailure::transport(stream_origin));
             }
@@ -302,7 +302,7 @@ async fn serve_http_fallback_request(
                 return Ok(());
             }
         }
-        pending.drain(..consumed);
+        pending.drain(..frames.consumed());
     }
     Err(GatewayFailure::closed(stream_origin))
 }
@@ -388,10 +388,7 @@ fn prefix_fallback_error(
 ) {
     if !matches!(
         terminal.outcome,
-        Some(
-            super::super::streaming::TerminalOutcome::Failure
-                | super::super::streaming::TerminalOutcome::Incomplete
-        )
+        Some(TerminalOutcome::Failure | TerminalOutcome::Incomplete)
     ) {
         return;
     }

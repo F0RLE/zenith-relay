@@ -9,9 +9,10 @@ use std::{
 };
 use zenith_relay_core::{
     accounts::{
-        AccountAuthMode, AccountAuthState, AccountHealthState, AccountIdentity, AccountRecord,
-        AccountRouteGroup, SecretBackend, SecretBackendError, TokenPersistenceAdapter,
-        TokenRefreshAdapter, TokenRefreshFailure, TokenRefreshFailureKind, TokenSet, management::*,
+        AccountAuthMode, AccountAuthState, AccountHealthState, AccountIdentity,
+        AccountQuotaOutcome, AccountRecord, AccountRouteGroup, SecretBackend, SecretBackendError,
+        TokenPersistenceAdapter, TokenRefreshAdapter, TokenRefreshFailure, TokenRefreshFailureKind,
+        TokenSet, management::*,
     },
     automations::reset_resources,
     providers::chatgpt::{
@@ -197,8 +198,13 @@ fn quota_without_optional_reset_capability_keeps_pool_membership() {
         },
     )
     .unwrap();
-    assert!(reset_resources::reset_member(&[], &accounts, &accounts[0], |_| false).is_none());
-    assert!(reset_resources::reset_member(&[], &accounts, &accounts[0], |_| true).is_some());
+    assert!(reset_resources::reset_member(&[], &accounts, &accounts[0], |_, _| false).is_none());
+    assert!(
+        reset_resources::reset_member(&[], &accounts, &accounts[0], |_, scope| {
+            scope == reset_resources::ResetScope::Standalone
+        })
+        .is_some()
+    );
 }
 
 #[test]
@@ -212,7 +218,9 @@ fn linked_reset_has_one_owner_and_does_not_block_an_unrelated_account() {
     accounts[1].record.in_pool = false;
     accounts[2].record.in_pool = false;
     let groups = vec![group(&["selected", "native-a", "native-b"], "selected")];
-    let capable = |id: &str| id.starts_with("native");
+    let capable = |account: &Record, scope| {
+        scope == reset_resources::ResetScope::Linked && account.record.id.starts_with("native")
+    };
     assert!(reset_resources::reset_member(&groups, &accounts, &accounts[1], capable).is_some());
     assert!(reset_resources::reset_member(&groups, &accounts, &accounts[2], capable).is_none());
     let markers = BTreeMap::from([("native-a".into(), "weekly-threshold:9000:pending".into())]);
@@ -247,6 +255,52 @@ fn timer_drift_is_not_new_usage_but_changed_quota_and_new_auth_win() {
     observations::preserve_newer_account_state(&mut incoming, &initial, &latest);
     assert_eq!(incoming.health, latest.health);
     assert_eq!(incoming.last_error_code, latest.last_error_code);
+}
+
+#[test]
+fn quota_failure_changes_subscription_only_with_a_separate_observation() {
+    use zenith_relay_core::{
+        error_codes,
+        providers::chatgpt::QuotaRefreshOutcome,
+        quota::{QuotaRefreshFailure, SubscriptionInput},
+    };
+
+    let subscription = |plan: &str, observed_at_ms| {
+        Subscription::normalize(SubscriptionInput {
+            plan_type: Some(plan.into()),
+            active_until_ms: Some(50_000),
+            forbidden: false,
+            observed_at_ms,
+        })
+    };
+    let mut account = record("a").record;
+    account.quota.primary = Some(window(4000));
+    account.subscription = subscription("plus", 10);
+    let failure = QuotaRefreshFailure::new(error_codes::QUOTA_TRANSPORT, true);
+    let mut with_observation = account.clone();
+    let old_subscription = account.subscription.clone();
+    let new_subscription = subscription("pro", 20);
+    let initial_result = observations::apply_quota_result(&mut account, Err(failure.clone()), 20);
+    let subsequent_result = observations::apply_quota_outcome(
+        &mut with_observation,
+        QuotaRefreshOutcome::Failed {
+            failure,
+            subscription: new_subscription.clone(),
+        },
+        20,
+    );
+    assert_eq!(
+        initial_result,
+        AccountQuotaOutcome::Failed {
+            code: error_codes::QUOTA_TRANSPORT.into(),
+            retryable: true,
+        }
+    );
+    assert_eq!(initial_result, subsequent_result);
+    assert_eq!(account.quota, with_observation.quota);
+    assert_eq!(account.quota.primary, Some(window(4000)));
+    assert_eq!(account.subscription, old_subscription);
+    assert_eq!(with_observation.subscription, new_subscription);
 }
 
 #[derive(Default)]

@@ -58,39 +58,19 @@ impl TokenAuthority {
         adapter: &dyn TokenRefreshAdapter,
         persistence: Option<&dyn TokenPersistenceAdapter>,
     ) -> Result<PreparedToken, TokenPreparationFailure> {
-        let slot_handle =
-            lock(&self.slots)
-                .get(account_id)
-                .cloned()
-                .ok_or(TokenPreparationFailure {
-                    error: TokenAuthorityError::AccountNotFound,
-                    revision: None,
-                })?;
-        let mut slot = slot_handle.lock().await;
+        let slot_handle = self
+            .registered_slot(account_id)
+            .ok_or(TokenPreparationFailure {
+                error: TokenAuthorityError::AccountNotFound,
+                revision: None,
+            })?;
+        let mut locked_slot = slot_handle.lock().await;
+        let slot = &mut *locked_slot;
         let started = std::time::Instant::now();
         let result = async {
             self.ensure_current_slot(account_id, &slot_handle)?;
-            if slot.persistence_pending {
-                let persistence = persistence.ok_or(TokenAuthorityError::PersistenceRequired)?;
-                let revision = slot_handle.snapshot();
-                persistence
-                    .persist_fenced(account_id, &slot.tokens, &revision)
-                    .await
-                    .map_err(|failure| TokenAuthorityError::PersistenceFailed(failure.code))?;
-                self.ensure_current_slot(account_id, &slot_handle)?;
-                slot.persistence_pending = false;
-                slot.auth_state_persistence_pending = true;
-            }
-            if slot.auth_state_persistence_pending {
-                let persistence = persistence.ok_or(TokenAuthorityError::PersistenceRequired)?;
-                let revision = slot_handle.snapshot();
-                persistence
-                    .persist_auth_state_fenced(account_id, slot.auth_state, &revision)
-                    .await
-                    .map_err(|failure| TokenAuthorityError::PersistenceFailed(failure.code))?;
-                self.ensure_current_slot(account_id, &slot_handle)?;
-                slot.auth_state_persistence_pending = false;
-            }
+            self.flush_preparation_writes(account_id, &slot_handle, slot, persistence)
+                .await?;
             if matches!(
                 slot.auth_state,
                 AccountAuthState::RequiresReauth(ReauthReason::ReusedRefreshToken)
@@ -100,9 +80,8 @@ impl TokenAuthority {
                 // token so an update can retry or use the still-valid access token.
                 slot_handle.bump();
                 slot.auth_state = AccountAuthState::Active;
-                persist_auth_state(account_id, &mut slot, persistence, &slot_handle.snapshot())
+                self.persist_auth_state(account_id, &slot_handle, slot, persistence)
                     .await?;
-                self.ensure_current_slot(account_id, &slot_handle)?;
             }
             if let AccountAuthState::RequiresReauth(reason) = slot.auth_state {
                 return Err(TokenAuthorityError::RequiresReauth(reason));
@@ -115,22 +94,17 @@ impl TokenAuthority {
                 .tokens
                 .is_access_usable(now_ms, if access_only { 0 } else { refresh_skew_ms })
             {
-                return Ok(PreparedToken {
-                    status: PrepareStatus::Ready,
-                    tokens: slot.tokens.clone(),
-                    dispatch_revision: slot_handle.snapshot(),
-                });
+                return Ok(slot_handle.prepared(slot, PrepareStatus::Ready));
             }
             if let Some(retry_at_ms) = deferred_until {
                 return Err(TokenAuthorityError::RefreshDeferred { retry_at_ms });
             }
             slot.refresh_deferred_until_ms = None;
-            let Some(refresh_token) = slot.tokens.refresh_token.clone() else {
+            let Some(refresh_token) = slot.tokens.refresh_token() else {
                 slot_handle.bump();
                 slot.auth_state = AccountAuthState::DegradedAccessOnly;
-                persist_auth_state(account_id, &mut slot, persistence, &slot_handle.snapshot())
+                self.persist_auth_state(account_id, &slot_handle, slot, persistence)
                     .await?;
-                self.ensure_current_slot(account_id, &slot_handle)?;
                 return Err(TokenAuthorityError::AccessTokenExpired);
             };
 
@@ -139,56 +113,24 @@ impl TokenAuthority {
             slot.auth_state = AccountAuthState::Refreshing;
             let refresh_revision = slot_handle.snapshot();
             match adapter
-                .refresh_fenced(account_id, &refresh_token, now_ms, &refresh_revision)
+                .refresh_fenced(account_id, refresh_token, now_ms, &refresh_revision)
                 .await
             {
                 Ok(refreshed) => {
                     slot.refresh_deferred_until_ms = None;
-                    let tokens = TokenSet {
-                        access_token: refreshed.access_token,
-                        refresh_token: refreshed.refresh_token.or(Some(refresh_token)),
-                        id_token: refreshed.id_token.or_else(|| slot.tokens.id_token.clone()),
-                        expires_at_ms: refreshed.expires_at_ms,
-                        issued_at_ms: now_ms,
-                        generation: slot.tokens.generation.saturating_add(1),
-                    };
+                    let tokens = slot.tokens.with_refresh(refreshed, now_ms);
                     {
-                        let slots = lock(&self.slots);
-                        if slots
-                            .get(account_id)
-                            .is_none_or(|registered| !Arc::ptr_eq(registered, &slot_handle))
-                        {
-                            return Err(TokenAuthorityError::AccountNotFound);
-                        }
+                        let _slots = self.current_slots(account_id, &slot_handle)?;
                         slot_handle.bump();
-                        slot.tokens = tokens.clone();
+                        slot.tokens = tokens;
                         slot.auth_state = AccountAuthState::Active;
                     }
-                    if let Some(persistence) = persistence {
-                        slot.persistence_pending = true;
-                        let revision = slot_handle.snapshot();
-                        persistence
-                            .persist_fenced(account_id, &slot.tokens, &revision)
-                            .await
-                            .map_err(|failure| {
-                                TokenAuthorityError::PersistenceFailed(failure.code)
-                            })?;
-                        self.ensure_current_slot(account_id, &slot_handle)?;
-                        slot.persistence_pending = false;
-                        persist_auth_state(
-                            account_id,
-                            &mut slot,
-                            Some(persistence),
-                            &slot_handle.snapshot(),
-                        )
-                        .await?;
-                        self.ensure_current_slot(account_id, &slot_handle)?;
+                    if persistence.is_some() {
+                        slot.token_persistence_pending = true;
+                        self.flush_preparation_writes(account_id, &slot_handle, slot, persistence)
+                            .await?;
                     }
-                    Ok(PreparedToken {
-                        status: PrepareStatus::Refreshed,
-                        tokens,
-                        dispatch_revision: slot_handle.snapshot(),
-                    })
+                    Ok(slot_handle.prepared(slot, PrepareStatus::Refreshed))
                 }
                 Err(failure) => {
                     self.ensure_current_slot(account_id, &slot_handle)?;
@@ -205,11 +147,7 @@ impl TokenAuthority {
                                 .expires_at_ms()
                                 .is_some_and(|expiry| expiry > observed_at_ms)
                             {
-                                return Ok(PreparedToken {
-                                    status: PrepareStatus::Ready,
-                                    tokens: slot.tokens.clone(),
-                                    dispatch_revision: slot_handle.snapshot(),
-                                });
+                                return Ok(slot_handle.prepared(slot, PrepareStatus::Ready));
                             }
                             return Err(TokenAuthorityError::RefreshDeferred { retry_at_ms });
                         }
@@ -229,20 +167,10 @@ impl TokenAuthority {
                                 ReauthReason::TokenRotationRecoveryRequired,
                             )
                         };
-                        persist_auth_state(
-                            account_id,
-                            &mut slot,
-                            persistence,
-                            &slot_handle.snapshot(),
-                        )
-                        .await?;
-                        self.ensure_current_slot(account_id, &slot_handle)?;
+                        self.persist_auth_state(account_id, &slot_handle, slot, persistence)
+                            .await?;
                         if usable {
-                            return Ok(PreparedToken {
-                                status: PrepareStatus::Ready,
-                                tokens: slot.tokens.clone(),
-                                dispatch_revision: slot_handle.snapshot(),
-                            });
+                            return Ok(slot_handle.prepared(slot, PrepareStatus::Ready));
                         }
                         return Err(TokenAuthorityError::RequiresReauth(
                             ReauthReason::TokenRotationRecoveryRequired,
@@ -250,14 +178,8 @@ impl TokenAuthority {
                     }
                     if let Some(reason) = failure.reauth_reason() {
                         slot.auth_state = AccountAuthState::RequiresReauth(reason);
-                        persist_auth_state(
-                            account_id,
-                            &mut slot,
-                            persistence,
-                            &slot_handle.snapshot(),
-                        )
-                        .await?;
-                        self.ensure_current_slot(account_id, &slot_handle)?;
+                        self.persist_auth_state(account_id, &slot_handle, slot, persistence)
+                            .await?;
                         Err(TokenAuthorityError::RequiresReauth(reason))
                     } else {
                         // Network, timeout, lock, and temporary storage failures do

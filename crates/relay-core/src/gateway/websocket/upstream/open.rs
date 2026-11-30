@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use super::super::bridge::send_request;
 use super::super::*;
-use super::telemetry::record_connect_failure;
+use super::telemetry::settle_and_record_connect_failure;
 use super::{ConnectRecovery, ConnectTrace, Connected};
 use crate::runtime::PreparedAuthorization;
 
@@ -31,7 +31,7 @@ pub(super) async fn open_upgraded_socket(
     let Ok(Ok(mut upstream)) = timeout(UPSTREAM_CONNECT_TIMEOUT, upgrade.into_websocket()).await
     else {
         let failure = GatewayFailure::transport(source_error_origin);
-        record_connect_failure(
+        settle_and_record_connect_failure(
             &ConnectTrace {
                 event: None,
                 runtime,

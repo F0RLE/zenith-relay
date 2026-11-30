@@ -347,9 +347,15 @@ async fn host_policy_fence_covers_the_commit_gap_and_rejects_an_old_lease_after_
     assert_eq!(budget.with_budget(|budget| budget.wire_attempts()), 0);
 }
 
-#[test]
-fn source_host_fence_covers_every_protocol_candidate() {
+#[tokio::test]
+async fn source_host_fence_covers_all_protocol_routes_of_one_candidate() {
     let runtime = runtime();
+    let responses_budget = SharedRequestBudget::for_incoming_request(1);
+    let messages_budget = SharedRequestBudget::for_incoming_request(1);
+    let pending = [
+        reserve_from(&runtime, &responses_budget, WireApi::Responses, "source-a").await,
+        reserve_from(&runtime, &messages_budget, WireApi::Messages, "source-a").await,
+    ];
     let candidates_before_fence = runtime
         .candidate_runtime_order()
         .into_iter()
@@ -364,6 +370,14 @@ fn source_host_fence_covers_every_protocol_candidate() {
 
     let fences = runtime.fence_source_dispatch("source-a");
     assert_eq!(fences.len(), 1);
+    for lease in pending {
+        assert_eq!(
+            lease.begin_rotation_http_dispatch(),
+            Err(RotationDispatchStartError::CandidateChanged)
+        );
+    }
+    assert_eq!(responses_budget.dispatches(), 0);
+    assert_eq!(messages_budget.dispatches(), 0);
     let during = runtime.candidate_runtime_order();
     assert!(
         during

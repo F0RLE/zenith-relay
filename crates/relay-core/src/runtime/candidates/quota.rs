@@ -1,4 +1,4 @@
-use super::super::GatewayRuntime;
+use super::super::{GatewayRuntime, PassiveQuotaState};
 use crate::accounts::AccountAuthState;
 use crate::error_codes;
 use crate::quota::QuotaSnapshot;
@@ -7,6 +7,76 @@ use reqwest::{StatusCode, header::HeaderMap};
 use std::sync::atomic::Ordering;
 
 const PASSIVE_QUOTA_PERSIST_DEBOUNCE_MS: u64 = 5_000;
+
+enum AccountQuotaObservation<'a> {
+    Persisted(&'a QuotaSnapshot),
+    CodexHeaders(&'a HeaderMap),
+    ReportedPrimaryExhaustion,
+}
+
+impl AccountQuotaObservation<'_> {
+    fn apply(
+        self,
+        passive: Option<&mut PassiveQuotaState>,
+        observed_at_ms: u64,
+        stale_after_ms: u64,
+    ) -> Option<CandidateQuotaState> {
+        let project = |snapshot: &QuotaSnapshot| {
+            CandidateQuotaState::from_snapshot(snapshot, observed_at_ms, stale_after_ms)
+        };
+        match self {
+            Self::Persisted(incoming) => {
+                let effective = if let Some(passive) = passive {
+                    reconcile_passive_quota_snapshot(passive, incoming, observed_at_ms);
+                    &passive.snapshot
+                } else {
+                    incoming
+                };
+                Some(project(effective))
+            }
+            Self::CodexHeaders(headers) => {
+                let passive = passive?;
+                let merged = crate::providers::chatgpt::merge_codex_quota_headers(
+                    &passive.snapshot,
+                    headers,
+                    observed_at_ms,
+                )?;
+                if merged == passive.snapshot {
+                    return None;
+                }
+                let previous = CandidateQuota::from_snapshot(
+                    &passive.snapshot,
+                    observed_at_ms,
+                    stale_after_ms,
+                );
+                let quota = project(&merged);
+                passive.force_persist |= (previous == CandidateQuota::Exhausted)
+                    != (quota.quota == CandidateQuota::Exhausted);
+                passive.snapshot = merged;
+                passive.dirty = true;
+                Some(quota)
+            }
+            Self::ReportedPrimaryExhaustion => {
+                let passive = passive?;
+                if !passive
+                    .snapshot
+                    .note_reported_window_exhaustion(observed_at_ms)
+                {
+                    return None;
+                }
+                passive.dirty = true;
+                passive.force_persist = true;
+                Some(project(&passive.snapshot))
+            }
+        }
+    }
+}
+
+struct AvailabilityRefresh {
+    enabled: bool,
+    health: CandidateHealth,
+    preserve_live_block: bool,
+}
 
 impl GatewayRuntime {
     pub(crate) fn observe_codex_quota_headers(
@@ -18,74 +88,28 @@ impl GatewayRuntime {
         headers: &HeaderMap,
         observed_at_ms: u64,
     ) -> bool {
+        // SIWC has no documented private Codex quota ledger/header contract.
+        if self.is_siwc_account(candidate_id)
+            || !(status.is_success()
+                || status == StatusCode::SWITCHING_PROTOCOLS
+                || status == StatusCode::TOO_MANY_REQUESTS)
+        {
+            return false;
+        }
         self.with_current_account_observation(
             candidate_id,
             token_generation,
             token_revision,
-            |_| self.merge_codex_quota_headers(candidate_id, status, headers, observed_at_ms),
+            |_| {
+                self.publish_account_quota(
+                    candidate_id,
+                    observed_at_ms,
+                    AccountQuotaObservation::CodexHeaders(headers),
+                    None,
+                )
+            },
         )
         .unwrap_or(false)
-    }
-
-    fn merge_codex_quota_headers(
-        &self,
-        candidate_id: &str,
-        status: StatusCode,
-        headers: &HeaderMap,
-        observed_at_ms: u64,
-    ) -> bool {
-        // SIWC has no documented private Codex quota ledger/header contract.
-        if self.is_siwc_account(candidate_id) {
-            return false;
-        }
-        if !(status.is_success()
-            || status == StatusCode::SWITCHING_PROTOCOLS
-            || status == StatusCode::TOO_MANY_REQUESTS)
-            || !self.account_state.executors.contains_key(candidate_id)
-        {
-            return false;
-        }
-        let mut quotas = crate::poison::mutex(&self.account_state.passive_quotas);
-        let Some(passive_quota_state) = quotas.get_mut(candidate_id) else {
-            return false;
-        };
-        let Some(merged) = crate::providers::chatgpt::merge_codex_quota_headers(
-            &passive_quota_state.snapshot,
-            headers,
-            observed_at_ms,
-        ) else {
-            return false;
-        };
-        if merged == passive_quota_state.snapshot {
-            return false;
-        }
-        let previous_quota = CandidateQuota::from_snapshot(
-            &passive_quota_state.snapshot,
-            observed_at_ms,
-            self.quota_stale_after_ms,
-        );
-        let quota =
-            CandidateQuota::from_snapshot(&merged, observed_at_ms, self.quota_stale_after_ms);
-        passive_quota_state.force_persist |= previous_quota != quota
-            && matches!(
-                (previous_quota, quota),
-                (CandidateQuota::Exhausted, _) | (_, CandidateQuota::Exhausted)
-            );
-        passive_quota_state.snapshot = merged;
-        passive_quota_state.dirty = true;
-        let updated = self.lock_scheduler().update_candidate_quota_at(
-            candidate_id,
-            CandidateQuotaState::from_snapshot(
-                &passive_quota_state.snapshot,
-                observed_at_ms,
-                self.quota_stale_after_ms,
-            ),
-        );
-        drop(quotas);
-        if updated {
-            self.candidate_availability.notify_waiters();
-        }
-        updated
     }
 
     /// Publishes a complete quota refresh to both the passive header cache and
@@ -97,29 +121,12 @@ impl GatewayRuntime {
         snapshot: &QuotaSnapshot,
         observed_at_ms: u64,
     ) -> bool {
-        if !self.account_state.executors.contains_key(candidate_id) {
-            return false;
-        }
-        let mut quotas = crate::poison::mutex(&self.account_state.passive_quotas);
-        let effective = quotas
-            .get_mut(candidate_id)
-            .map(|passive_quota_state| {
-                reconcile_passive_quota_snapshot(passive_quota_state, snapshot, observed_at_ms)
-            })
-            .unwrap_or_else(|| snapshot.clone());
-        let updated = self.lock_scheduler().update_candidate_quota_at(
+        self.publish_account_quota(
             candidate_id,
-            CandidateQuotaState::from_snapshot(
-                &effective,
-                observed_at_ms,
-                self.quota_stale_after_ms,
-            ),
-        );
-        drop(quotas);
-        if updated {
-            self.candidate_availability.notify_waiters();
-        }
-        updated
+            observed_at_ms,
+            AccountQuotaObservation::Persisted(snapshot),
+            None,
+        )
     }
 
     /// Applies account policy and a complete refreshed quota snapshot while
@@ -171,37 +178,63 @@ impl GatewayRuntime {
         observed_at_ms: u64,
         preserve_live_block: bool,
     ) -> bool {
+        self.publish_account_quota(
+            candidate_id,
+            observed_at_ms,
+            AccountQuotaObservation::Persisted(snapshot),
+            Some(AvailabilityRefresh {
+                enabled,
+                health,
+                preserve_live_block,
+            }),
+        )
+    }
+
+    fn publish_account_quota(
+        &self,
+        candidate_id: &str,
+        observed_at_ms: u64,
+        observation: AccountQuotaObservation<'_>,
+        availability: Option<AvailabilityRefresh>,
+    ) -> bool {
         if !self.account_state.executors.contains_key(candidate_id) {
             return false;
         }
+        // Keep the snapshot and the scheduler update in the same lock order
+        // so a concurrent refresh cannot publish an older view afterwards.
         let mut quotas = crate::poison::mutex(&self.account_state.passive_quotas);
-        let effective = quotas
-            .get_mut(candidate_id)
-            .map(|passive_quota_state| {
-                reconcile_passive_quota_snapshot(passive_quota_state, snapshot, observed_at_ms)
-            })
-            .unwrap_or_else(|| snapshot.clone());
-        let quota_state = CandidateQuotaState::from_snapshot(
-            &effective,
+        let Some(quota) = observation.apply(
+            quotas.get_mut(candidate_id),
             observed_at_ms,
             self.quota_stale_after_ms,
-        );
-        let mut scheduler = self.lock_scheduler();
-        let effective_health = if preserve_live_block && health.is_eligible() {
-            scheduler
-                .candidate(candidate_id)
-                .filter(|candidate| !candidate.health.is_eligible())
-                .map_or(health, |candidate| candidate.health)
-        } else {
-            health
+        ) else {
+            return false;
         };
-        let updated = scheduler.update_candidate_availability_with_quota_at(
-            candidate_id,
-            enabled,
-            effective_health,
-            quota_state,
-        );
-        drop(scheduler);
+        let updated = {
+            let mut scheduler = self.lock_scheduler();
+            if let Some(AvailabilityRefresh {
+                enabled,
+                mut health,
+                preserve_live_block,
+            }) = availability
+            {
+                if preserve_live_block
+                    && health.is_eligible()
+                    && let Some(candidate) = scheduler.candidate(candidate_id)
+                    && !candidate.health.is_eligible()
+                {
+                    health = candidate.health;
+                }
+                scheduler.update_candidate_availability_with_quota_at(
+                    candidate_id,
+                    enabled,
+                    health,
+                    quota,
+                )
+            } else {
+                scheduler.update_candidate_quota_at(candidate_id, quota)
+            }
+        };
         drop(quotas);
         if updated {
             self.candidate_availability.notify_waiters();
@@ -334,7 +367,12 @@ impl GatewayRuntime {
             // window stays untouched: a false weekly zero can spend a reset credit.
             error_codes::UPSTREAM_QUOTA_EXHAUSTED => {
                 if event.quota_snapshot.is_none() {
-                    self.note_reported_primary_exhaustion(candidate_id, observed_at_ms);
+                    self.publish_account_quota(
+                        candidate_id,
+                        observed_at_ms,
+                        AccountQuotaObservation::ReportedPrimaryExhaustion,
+                        None,
+                    );
                 }
             }
             error_codes::UPSTREAM_UNAUTHORIZED | error_codes::ACCOUNT_AUTH => {
@@ -349,37 +387,6 @@ impl GatewayRuntime {
             _ => {}
         }
     }
-
-    fn note_reported_primary_exhaustion(&self, candidate_id: &str, observed_at_ms: u64) -> bool {
-        if !self.account_state.executors.contains_key(candidate_id) {
-            return false;
-        }
-        let mut quotas = crate::poison::mutex(&self.account_state.passive_quotas);
-        let Some(passive_quota_state) = quotas.get_mut(candidate_id) else {
-            return false;
-        };
-        if !passive_quota_state
-            .snapshot
-            .note_reported_window_exhaustion(observed_at_ms)
-        {
-            return false;
-        }
-        passive_quota_state.dirty = true;
-        passive_quota_state.force_persist = true;
-        let updated = self.lock_scheduler().update_candidate_quota_at(
-            candidate_id,
-            CandidateQuotaState::from_snapshot(
-                &passive_quota_state.snapshot,
-                observed_at_ms,
-                self.quota_stale_after_ms,
-            ),
-        );
-        drop(quotas);
-        if updated {
-            self.candidate_availability.notify_waiters();
-        }
-        updated
-    }
 }
 
 /// Merge a persisted refresh into the passive in-memory snapshot without
@@ -387,10 +394,10 @@ impl GatewayRuntime {
 /// same timestamp is retained because it may contain response headers that
 /// have not reached durable storage yet.
 fn reconcile_passive_quota_snapshot(
-    passive_quota_state: &mut super::super::PassiveQuotaState,
+    passive_quota_state: &mut PassiveQuotaState,
     incoming: &QuotaSnapshot,
     observed_at_ms: u64,
-) -> QuotaSnapshot {
+) {
     let incoming_at = incoming.updated_at_ms.unwrap_or(observed_at_ms);
     let current_at = passive_quota_state
         .snapshot
@@ -420,5 +427,4 @@ fn reconcile_passive_quota_snapshot(
     } else if changed {
         passive_quota_state.dirty = true;
     }
-    passive_quota_state.snapshot.clone()
 }

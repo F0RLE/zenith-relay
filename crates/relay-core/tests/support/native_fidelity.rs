@@ -272,7 +272,8 @@ async fn native_gemini_continuation_resumes_only_with_its_original_model_and_con
                     .unwrap();
                 assert_eq!(response.status(), StatusCode::CONFLICT);
                 let body: Value = response.json().await.unwrap();
-                assert_eq!(body["error"]["code"], "response_continuation_unavailable");
+                assert_eq!(body["error"]["code"], 409);
+                assert_eq!(body["error"]["status"], "ABORTED");
             }
             // A path-only first request and an explicit matching model share one owner.
             resume["model"] = "gemini-test".into();

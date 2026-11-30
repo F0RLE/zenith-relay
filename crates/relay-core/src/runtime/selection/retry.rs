@@ -3,6 +3,52 @@ use crate::scheduler::rotation::RequestWaitKind;
 use tokio::time::{Instant, sleep_until};
 
 impl GatewayRuntime {
+    pub(super) async fn wait_for_repeated_tpm(&self, request: &AdmissionRequest) -> bool {
+        while let Some(due) = request.budget.repeated_tpm_not_before() {
+            let notified = self.candidate_availability.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let persistent = self.route_recovery_enabled();
+            request
+                .budget
+                .configure_retry_window(self.route_recovery_window_ms(), persistent);
+            if !request.budget.can_dispatch()
+                || !self.model_enabled(&request.model)
+                || self.lock_scheduler().is_retired()
+            {
+                return false;
+            }
+            // An automatic retry that cannot fit must return the provider refusal,
+            // not a queue timeout or a send on another credential.
+            if request
+                .budget
+                .rate_limit_deadline()
+                .into_iter()
+                .chain(request.budget.queue_deadline(persistent))
+                .any(|deadline| due >= deadline)
+            {
+                request.budget.abandon_candidate_retry(false);
+                return false;
+            }
+            let waiter = {
+                let mut queue = crate::poison::mutex(&self.admission);
+                self.register_waiter(
+                    &mut queue,
+                    request,
+                    RequestWaitKind::Recovery {
+                        delay_ms: due.saturating_duration_since(Instant::now()).as_millis() as u64,
+                    },
+                )
+            };
+            let Some(_waiter) = waiter else { return false };
+            tokio::select! {
+                _ = notified => {},
+                _ = sleep_until(due) => {},
+            }
+        }
+        true
+    }
+
     /// Wait without a lease, using the existing bounded admission queue. The
     /// provider's cooldown and the request's own pacing must both have elapsed.
     pub(super) async fn retry_preferred_candidate(
@@ -69,15 +115,7 @@ impl GatewayRuntime {
             }
             let now = Instant::now();
             let now_ms = crate::unix_time_ms();
-            let retry_at = self.recovery_retry_at(
-                &request.key,
-                &request.model,
-                &request.protocols,
-                &request.tried,
-                request.response_affinity.as_deref(),
-                now_ms,
-                request.operation,
-            );
+            let retry_at = self.recovery_retry_at(request.route(), now_ms);
             if retry_at.is_none() && preferred.not_before <= now {
                 break;
             }

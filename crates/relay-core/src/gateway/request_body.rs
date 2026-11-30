@@ -1,5 +1,6 @@
 use super::errors::api_error;
 use crate::error_codes;
+use crate::strict_json::{self, ParseError};
 use axum::body::Body;
 use axum::http::{
     HeaderMap, Response, StatusCode,
@@ -17,6 +18,7 @@ use tokio::time::{Instant, timeout_at};
 
 const MAX_INLINE_JSON_BYTES: usize = 64 * 1024;
 const REQUEST_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const DUPLICATE_JSON_FIELDS: &str = "JSON object fields must be unique";
 // Admit large bodies before buffering them, then retain the same permit through
 // decoding/parsing, including when the caller disconnects during blocking work.
 static JSON_READ_JOBS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
@@ -119,7 +121,7 @@ fn retained_value_bytes(json_value: &Value) -> usize {
 #[derive(Debug, PartialEq)]
 enum ReadError {
     InvalidEncoding,
-    InvalidJson,
+    Json(ParseError),
 }
 
 fn decode(encoded_body: &[u8], encoding: &str) -> Result<Vec<u8>, ReadError> {
@@ -212,11 +214,7 @@ async fn read_json_object_inner(
     parsed.map_err(|error| {
         Box::new(match error {
             ReadError::InvalidEncoding => invalid_encoding(),
-            ReadError::InvalidJson => api_error(
-                StatusCode::BAD_REQUEST,
-                "request body must be a JSON object",
-                error_codes::INVALID_REQUEST,
-            ),
+            ReadError::Json(error) => invalid_json_body(error),
         })
     })
 }
@@ -225,18 +223,29 @@ fn parse_client_json_object(
     request_bytes: &[u8],
     codex_page_context: bool,
 ) -> Result<Map<String, Value>, ReadError> {
-    let mut fields = parse_json_object(request_bytes)?;
+    let mut fields = parse_json_object(request_bytes).map_err(ReadError::Json)?;
     if codex_page_context {
-        super::request::normalize_codex_page_context(&mut fields, request_bytes);
+        super::request::normalize_codex_page_context(&mut fields);
     }
     Ok(fields)
 }
 
-fn parse_json_object(request_bytes: &[u8]) -> Result<Map<String, Value>, ReadError> {
-    match serde_json::from_slice(request_bytes) {
-        Ok(Value::Object(request_fields)) => Ok(request_fields),
-        _ => Err(ReadError::InvalidJson),
+pub(super) fn parse_json_object(request_bytes: &[u8]) -> Result<Map<String, Value>, ParseError> {
+    match strict_json::parse_slice(request_bytes)? {
+        Value::Object(fields) => Ok(fields),
+        _ => Err(ParseError::Invalid),
     }
+}
+
+pub(super) fn invalid_json_body(error: ParseError) -> Response<Body> {
+    api_error(
+        StatusCode::BAD_REQUEST,
+        match error {
+            ParseError::DuplicateField => DUPLICATE_JSON_FIELDS,
+            ParseError::Invalid => "request body must be a JSON object",
+        },
+        error_codes::INVALID_REQUEST,
+    )
 }
 
 fn unread_body() -> Response<Body> {
@@ -641,9 +650,22 @@ mod tests {
     #[tokio::test]
     async fn encoding_paths_preserve_json_and_distinguish_parse_errors() {
         let json = r#"{"z":123456789012345678901234567890,"a":"Unicode: привет","fraction":0.12345678901234567890123456789}"#;
+        let cases = [
+            (json, None),
+            ("[]", Some("request body must be a JSON object")),
+            ("{invalid", Some("request body must be a JSON object")),
+            (
+                r#"{"synthetic-key":null,"synthetic-key":"synthetic-value"}"#,
+                Some(DUPLICATE_JSON_FIELDS),
+            ),
+            (
+                r#"{"input":[{"type":"message","\u0074ype":"function_call_output","namespace":"agent","name":"codex_apps_open_page","output":"{\"page_id\":null}"}]}"#,
+                Some(DUPLICATE_JSON_FIELDS),
+            ),
+        ];
         for encoding in ["identity", "gzip", "zstd"] {
             for padding in [0, MAX_INLINE_JSON_BYTES] {
-                for (raw, valid) in [(json, true), ("[]", false), ("{invalid", false)] {
+                for (raw, expected_error) in cases {
                     let input = format!("{}{raw}", " ".repeat(padding));
                     let body = match encoding {
                         "gzip" => {
@@ -659,10 +681,8 @@ mod tests {
                     };
                     let mut headers = HeaderMap::new();
                     headers.insert(CONTENT_ENCODING, encoding.parse().unwrap());
-                    let result = read_json_object(&headers, Body::from(body)).await;
-                    if valid {
-                        assert_eq!(serde_json::to_string(&result.unwrap()).unwrap(), json);
-                    } else {
+                    let result = read_responses_json_object(&headers, Body::from(body)).await;
+                    if let Some(message) = expected_error {
                         let response = result.unwrap_err();
                         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
                         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -670,6 +690,14 @@ mod tests {
                             .unwrap();
                         let error: Value = serde_json::from_slice(&bytes).unwrap();
                         assert_eq!(error["error"]["code"], error_codes::INVALID_REQUEST);
+                        assert!(
+                            error["error"]["message"]
+                                .as_str()
+                                .unwrap()
+                                .ends_with(message)
+                        );
+                    } else {
+                        assert_eq!(serde_json::to_string(&result.unwrap()).unwrap(), json);
                     }
                 }
             }

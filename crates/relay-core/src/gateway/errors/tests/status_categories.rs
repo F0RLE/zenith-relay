@@ -319,6 +319,32 @@ fn typed_stream_size_errors_keep_their_category_without_authorizing_replay() {
 }
 
 #[test]
+fn responses_failed_keeps_stream_codes_without_requiring_a_nested_error_type() {
+    for code in [
+        error_codes::STREAM_INVALID,
+        error_codes::STREAM_EVENT_TOO_LARGE,
+        error_codes::STREAM_INCOMPLETE,
+        error_codes::ADAPTER_UPSTREAM_STREAM_INVALID,
+    ] {
+        let body = serde_json::json!({"type":"response.failed","response":{
+            "status":"failed","error":{"code":code,"message":"Synthetic stream failure"}
+        }});
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let failure = AttemptFailure::status_with_body(StatusCode::BAD_GATEWAY, Some(&bytes));
+        assert_eq!(failure.category, code);
+        assert_eq!(
+            failure.execution.certainty,
+            crate::scheduler::rotation::ExecutionCertainty::Unknown
+        );
+        assert!(!retryable_failure(failure.status, code, false));
+        assert_eq!(
+            classify_upstream_error_value(StatusCode::UNAUTHORIZED, &body).category,
+            error_codes::UPSTREAM_UNAUTHORIZED
+        );
+    }
+}
+
+#[test]
 fn upstream_errors_use_stable_status_and_body_categories() {
     let cases = [
             (

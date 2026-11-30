@@ -4,6 +4,20 @@ use crate::transport::{is_connection_header, is_credential_header};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 
 pub(in crate::gateway) const CLAUDE_CODE_SESSION_HEADER: &str = "x-claude-code-session-id";
+pub(in crate::gateway) const GROK_CACHE_HEADER: &str = "x-grok-conv-id";
+
+pub(in crate::gateway) fn grok_cache_header(headers: &HeaderMap) -> Option<HeaderValue> {
+    if is_connection_header(headers, GROK_CACHE_HEADER) {
+        return None;
+    }
+    let mut value = crate::transport::single_header(headers, GROK_CACHE_HEADER)?.clone();
+    let key = value.to_str().ok()?;
+    if key.trim().is_empty() || key.len() > 1024 || key.contains(',') {
+        return None;
+    }
+    value.set_sensitive(true);
+    Some(value)
+}
 
 const FORWARDED_RESPONSES_HEADERS: &[&str] = &[
     "openai-beta",
@@ -192,10 +206,8 @@ pub(in crate::gateway) fn apply_codex_routing_hint(
 ) {
     let header_name = HeaderName::from_static("x-codex-routing-hint");
     headers.remove(&header_name);
-    let tier = match service_tier {
-        DefaultServiceTier::Standard => return,
-        DefaultServiceTier::Fast => "priority",
-        DefaultServiceTier::Ultrafast => "ultrafast",
+    let Some(tier) = service_tier.openai_speed_override() else {
+        return;
     };
     let model_id = model.trim();
     if model_id.is_empty() {
@@ -259,8 +271,10 @@ pub(in crate::gateway) fn forwarded_messages_headers(client_headers: &HeaderMap)
         if is_messages_metadata
             && !is_credential_header(header_name)
             && !is_connection_header(client_headers, header_name)
-            && (header_name != CLAUDE_CODE_SESSION_HEADER
-                || client_headers.get_all(header_name).iter().count() == 1)
+            && (!matches!(
+                header_name,
+                CLAUDE_CODE_SESSION_HEADER | "anthropic-version"
+            ) || client_headers.get_all(header_name).iter().count() == 1)
         {
             headers.append(
                 HeaderName::from_bytes(header_name.as_bytes())
@@ -269,9 +283,6 @@ pub(in crate::gateway) fn forwarded_messages_headers(client_headers: &HeaderMap)
             );
         }
     }
-    headers
-        .entry(HeaderName::from_static("anthropic-version"))
-        .or_insert_with(|| HeaderValue::from_static("2023-06-01"));
     headers
 }
 

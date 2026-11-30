@@ -1,5 +1,6 @@
 use super::super::*;
 use super::{finish, usage, validate_calls};
+use responses_call::ResponsesCall;
 use serde_json::Value;
 
 pub(in crate::protocol::adapter::translation) fn decode(
@@ -34,9 +35,18 @@ pub(in crate::protocol::adapter::translation) fn decode(
     };
     match protocol {
         WireApi::GeminiInteractions => {
-            return Err(AdapterError::parameter_unsupported_for(
-                "gemini_interactions.native_only",
-            ));
+            let resource = crate::protocol::interactions::resource(upstream_response);
+            response.id = required_text(resource, "id")
+                .map_err(|_| invalid().with_parameter("interaction.id"))?
+                .into();
+            let steps = crate::protocol::interactions::output(resource)
+                .and_then(Value::as_array)
+                .ok_or_else(|| invalid().with_parameter("interaction.steps"))?;
+            for step in steps {
+                response.blocks.extend(interactions::output_step(step)?);
+            }
+            response.finish = interactions::output_finish(&resource["status"], &response.blocks)?;
+            response.native_output = steps.iter().map(interactions::replay_step).collect();
         }
         WireApi::ChatCompletions => {
             decode_chat_completion(upstream_response, protocol, &mut response, invalid)?
@@ -216,11 +226,9 @@ fn decode_responses(
         .and_then(Value::as_array)
         .ok_or_else(invalid)?
     {
-        if matches!(
-            response_item.get("type").and_then(Value::as_str),
-            Some("function_call" | "custom_tool_call")
-        ) {
-            super::validate_responses_call_execution(response_item)?;
+        if let Some(call) = ResponsesCall::parse(response_item, invalid)? {
+            response.blocks.push(call.completed_block());
+            continue;
         }
         match response_item.get("type").and_then(Value::as_str) {
             Some("tool_search_call")
@@ -273,30 +281,6 @@ fn decode_responses(
             }
             Some("web_search_call")
                 if response_item.get("status").and_then(Value::as_str) == Some("completed") => {}
-            Some("function_call") => response.blocks.push(Block::ToolCall {
-                id: required_text(response_item, "call_id")
-                    .map_err(|_| invalid())?
-                    .into(),
-                name: required_text(response_item, "name")
-                    .map_err(|_| invalid())?
-                    .into(),
-                arguments: response_item
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .ok_or_else(invalid)?
-                    .into(),
-            }),
-            Some("custom_tool_call") => response.blocks.push(Block::ToolCall {
-                id: required_text(response_item, "call_id")
-                    .map_err(|_| invalid())?
-                    .into(),
-                name: required_text(response_item, "name")
-                    .map_err(|_| invalid())?
-                    .into(),
-                arguments: serde_json::json!({"input": response_item.get("input")
-                    .and_then(Value::as_str).ok_or_else(invalid)?})
-                .to_string(),
-            }),
             Some("reasoning") => {
                 if response_item
                     .get("encrypted_content")

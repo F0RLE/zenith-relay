@@ -1,4 +1,5 @@
 mod availability;
+mod candidates;
 mod lifecycle;
 mod members;
 pub use members::{account_member_key, source_member_key};
@@ -12,13 +13,15 @@ mod reservations;
 mod snapshot;
 pub use inspection::{RotationDebugCapture, RotationDebugSink};
 
+use candidates::CandidateRegistry;
 pub(crate) use reservations::ReservationId;
 use reservations::Reservations;
 
 use super::activity::{InFlightLane, SchedulerActivity};
 use super::affinity::AffinityCache;
 use super::candidate::{
-    CandidateHealth, CandidateKind, CandidateQuotaState, CandidateScope, RuntimeCandidate,
+    CandidateHealth, CandidateKind, CandidateQuotaReference, CandidateQuotaState, CandidateScope,
+    RuntimeCandidate,
 };
 use super::capacity::{CandidateQuota, QUOTA_STALE_AFTER_MS};
 use super::cooldown::{CooldownMetadata, CooldownReason, ProviderBackoff, ProviderClock};
@@ -31,6 +34,7 @@ use super::rotation::{
     SettlementError as RotationSettlementError,
 };
 use crate::WireApi;
+use crate::quota::QuotaSpendDeadline;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub use snapshot::{
@@ -74,12 +78,19 @@ pub struct Selection {
     pub(crate) rotation_request: RotationRequest,
 }
 
+/// Related account observations projected into routing together.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AccountSchedulingResources {
+    pub quota_references: BTreeMap<String, CandidateQuotaReference>,
+    pub siwc_without_plan: BTreeSet<String>,
+    pub spend_deadlines: BTreeMap<String, QuotaSpendDeadline>,
+}
+
 #[derive(Clone, Debug)]
 pub struct PoolScheduler {
-    candidates: BTreeMap<String, RuntimeCandidate>,
-    quota_references: BTreeMap<String, crate::CandidateQuotaReference>,
+    candidates: CandidateRegistry,
+    account_resources: AccountSchedulingResources,
     keep_unknown_quota_affinity: BTreeSet<String>,
-    spend_deadlines: BTreeMap<String, crate::quota::QuotaSpendDeadline>,
     cooldown_metadata: BTreeMap<(String, String), CooldownMetadata>,
     shared_rate_limits: BTreeMap<(String, String), rate_limits::RateLimitObservation>,
     response_affinity: AffinityCache,
@@ -87,6 +98,7 @@ pub struct PoolScheduler {
     activity: SchedulerActivity,
     member_activity: SchedulerActivity,
     pool_routing: Option<crate::PoolRoutingPolicy>,
+    member_ranks: BTreeMap<crate::PoolMemberKind, BTreeMap<String, usize>>,
     native_routes: BTreeSet<String>,
     reservations: Reservations,
     quota_stale_after_ms: u64,
@@ -102,6 +114,7 @@ pub struct PoolScheduler {
     retired_candidates: BTreeSet<String>,
     /// The sole admission engine; candidate records hold provider observations.
     rotation: RotationEngine,
+    projected_image_model: Option<String>,
     rotation_leases: BTreeMap<ReservationId, RotationLease>,
     /// A superseded runtime may settle existing work, but cannot start more.
     retired: bool,
@@ -116,10 +129,9 @@ impl Default for PoolScheduler {
 impl PoolScheduler {
     pub fn new() -> Self {
         Self {
-            candidates: BTreeMap::new(),
-            quota_references: BTreeMap::new(),
+            candidates: CandidateRegistry::default(),
+            account_resources: AccountSchedulingResources::default(),
             keep_unknown_quota_affinity: BTreeSet::new(),
-            spend_deadlines: BTreeMap::new(),
             cooldown_metadata: BTreeMap::new(),
             shared_rate_limits: BTreeMap::new(),
             response_affinity: AffinityCache::new(
@@ -133,6 +145,7 @@ impl PoolScheduler {
             activity: SchedulerActivity::default(),
             member_activity: SchedulerActivity::default(),
             pool_routing: None,
+            member_ranks: BTreeMap::new(),
             native_routes: BTreeSet::new(),
             reservations: Reservations::default(),
             quota_stale_after_ms: QUOTA_STALE_AFTER_MS,
@@ -144,6 +157,7 @@ impl PoolScheduler {
             candidate_permission_revisions: BTreeMap::new(),
             retired_candidates: BTreeSet::new(),
             rotation: RotationEngine::default(),
+            projected_image_model: None,
             rotation_leases: BTreeMap::new(),
             retired: false,
         }
@@ -226,6 +240,9 @@ impl PoolScheduler {
                 }
                 super::rotation::RotationSelectionReason::SubscriptionExpiry => {
                     SelectionReason::SubscriptionExpiry
+                }
+                super::rotation::RotationSelectionReason::SubscriptionPlan => {
+                    SelectionReason::SubscriptionPlan
                 }
                 super::rotation::RotationSelectionReason::ManualPriority => {
                     SelectionReason::ManualPriority

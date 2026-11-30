@@ -20,7 +20,7 @@ pub fn prepare_responses_to_messages(
     prepare_responses_to_messages_scoped(request, model, stream, reasoning_mode, previous, "")
 }
 
-/// This convenience API delegates to the same dispatcher as all twelve routes.
+/// This convenience API delegates to the shared adapter dispatcher.
 pub fn prepare_responses_to_messages_scoped(
     request: &Value,
     model: &str,
@@ -81,6 +81,15 @@ pub(crate) fn apply_cache_write_ttl(
         .as_object_mut()
         .ok_or_else(AdapterError::invalid_request)?;
     let mut updated = false;
+    if let Some(automatic) = fields
+        .get_mut("cache_control")
+        .and_then(Value::as_object_mut)
+        .filter(|control| control.get("type").and_then(Value::as_str) == Some("ephemeral"))
+    {
+        // Automatic caching already marks the last eligible block.
+        automatic.insert("ttl".into(), ttl.into());
+        updated = true;
+    }
     for key in ["system", "tools"] {
         for block in fields
             .get_mut(key)

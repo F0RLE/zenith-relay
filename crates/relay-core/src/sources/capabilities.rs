@@ -41,10 +41,11 @@ pub enum ProtocolFeature {
     StructuredOutput,
     Reasoning,
     InterleavedSystem,
+    MessageThreads,
 }
 
 impl ProtocolFeature {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Text,
         Self::Streaming,
         Self::Images,
@@ -53,6 +54,7 @@ impl ProtocolFeature {
         Self::StructuredOutput,
         Self::Reasoning,
         Self::InterleavedSystem,
+        Self::MessageThreads,
     ];
 }
 
@@ -123,6 +125,8 @@ pub fn endpoint_url_protocol(base_url: &str) -> Option<WireApi> {
         Some(WireApi::Messages)
     } else if path.ends_with(":generateContent") || path.ends_with(":streamGenerateContent") {
         Some(WireApi::Gemini)
+    } else if url.scheme() == "https" && url.port_or_known_default() == Some(443) {
+        super::services::Service::from_host(url.host_str()?)?.protocol_root(&url)
     } else {
         None
     }
@@ -157,6 +161,12 @@ pub(super) fn endpoint_type(endpoint_type_text: &str) -> Option<WireApi> {
         | "/api/v1/chat/completions" => Some(WireApi::ChatCompletions),
         "anthropic" | "messages" | "/v1/messages" | "/api/v1/messages" => Some(WireApi::Messages),
         "gemini" | "generateContent" | "streamGenerateContent" => Some(WireApi::Gemini),
+        "gemini_interactions"
+        | "interactions"
+        | "/v1/interactions"
+        | "/v1beta/interactions"
+        | "/api/v1/interactions"
+        | "/api/v1beta/interactions" => Some(WireApi::GeminiInteractions),
         _ => None,
     }
 }

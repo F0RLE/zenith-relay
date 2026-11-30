@@ -2,22 +2,17 @@ use super::super::GatewayRuntime;
 use super::*;
 
 impl GatewayRuntime {
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn select_and_wait_for_capacity(
         &self,
-        key: &AuthenticatedKey,
-        model: &str,
-        allowed_protocols: &[WireApi],
-        tried: &HashSet<String>,
-        response_affinity_key: Option<&str>,
+        route: AdmissionRoute<'_>,
         prompt_affinity_key: Option<&str>,
         now_ms: u64,
-        operation: RotationOperation,
         budget: &SharedRequestBudget,
     ) -> Option<(Selection, CandidateLease)> {
-        if let (Some(key), Some(store)) =
-            (response_affinity_key, self.response_affinity_store.as_ref())
-        {
+        if let (Some(key), Some(store)) = (
+            route.response_affinity,
+            self.response_affinity_store.as_ref(),
+        ) {
             let cached = self.lock_scheduler().has_response_affinity(key, now_ms);
             if !cached && let Ok(Some(binding)) = store.find(key, now_ms) {
                 self.lock_scheduler().restore_response_affinity(
@@ -31,40 +26,26 @@ impl GatewayRuntime {
         if let Some(key) = prompt_affinity_key {
             self.restore_prompt_affinity_from_store(key, now_ms);
         }
-        match self
-            .retry_preferred_candidate(AdmissionRequest {
-                key: key.clone(),
-                model: model.into(),
-                protocols: allowed_protocols.into(),
-                tried: tried.clone(),
-                response_affinity: response_affinity_key.map(str::to_owned),
-                prompt_affinity: prompt_affinity_key.map(str::to_owned),
-                operation,
-                budget: budget.clone(),
-            })
-            .await
-        {
+        let mut request = AdmissionRequest::for_route(route, prompt_affinity_key, budget);
+        let mut now_ms = now_ms;
+        if budget.repeated_tpm_not_before().is_some() {
+            if !self.wait_for_repeated_tpm(&request).await {
+                return None;
+            }
+            now_ms = crate::unix_time_ms();
+        }
+        match self.retry_preferred_candidate(request.clone()).await {
             Ok(Some(selected)) => return Some(selected),
             Err(()) => return None,
             Ok(None) => {}
         }
         let attempted_members = budget.attempted_members();
-        let mut exclusions = self.lock_scheduler().routes_for_members(&attempted_members);
-        exclusions.extend(tried.iter().cloned());
-        self.admit(
-            AdmissionRequest {
-                key: key.clone(),
-                model: model.into(),
-                protocols: allowed_protocols.into(),
-                tried: exclusions,
-                response_affinity: response_affinity_key.map(str::to_owned),
-                prompt_affinity: prompt_affinity_key.map(str::to_owned),
-                operation,
-                budget: budget.clone(),
-            },
-            now_ms,
-        )
-        .await
+        if !attempted_members.is_empty() {
+            request
+                .tried
+                .extend(self.lock_scheduler().routes_for_members(&attempted_members));
+        }
+        self.admit(request, now_ms).await
     }
 
     pub(in crate::runtime) fn try_reserve_admission(
@@ -129,15 +110,11 @@ impl GatewayRuntime {
             None
         };
         let tried = retry_exclusions.as_ref().unwrap_or(tried);
-        let selection_request = || SelectionRequest {
-            model,
-            allowed_protocols,
-            scope: &scope,
+        let route = AdmissionRoute {
             tried,
-            response_affinity_key,
-            prompt_affinity_key,
-            now_ms,
+            ..request.route()
         };
+        let selection_request = || route.selection(&scope, prompt_affinity_key, now_ms);
         let debug_sink = self
             .rotation_debug
             .as_ref()
@@ -212,7 +189,7 @@ impl GatewayRuntime {
                     }),
                     image_bridge_revision,
                     rotation_budget: budget.clone(),
-                    dispatched_token_revision: Mutex::new(None),
+                    dispatched_attempt: Mutex::default(),
                     retry_token_revision: preferred
                         .as_ref()
                         .and_then(|candidate| candidate.token_revision.clone()),
@@ -270,106 +247,33 @@ impl GatewayRuntime {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Availability must use the same scoped operation as admission."
-    )]
-    pub(crate) fn recovery_retry_at(
-        &self,
-        key: &AuthenticatedKey,
-        model: &str,
-        allowed_protocols: &[WireApi],
-        exclusions: &HashSet<String>,
-        response_affinity_key: Option<&str>,
-        now_ms: u64,
-        operation: RotationOperation,
-    ) -> Option<u64> {
-        let scope = key.scope_snapshot();
-        self.lock_scheduler().recovery_retry_at_for(
-            availability_request(
-                model,
-                allowed_protocols,
-                &scope,
-                exclusions,
-                response_affinity_key,
-                now_ms,
-            ),
-            operation,
-        )
+    pub(crate) fn recovery_retry_at(&self, route: AdmissionRoute<'_>, now_ms: u64) -> Option<u64> {
+        self.inspect_availability(route, now_ms, PoolScheduler::recovery_retry_at_for)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Availability must use the same scoped operation as admission."
-    )]
-    pub(crate) fn earliest_retry_at(
-        &self,
-        key: &AuthenticatedKey,
-        model: &str,
-        allowed_protocols: &[WireApi],
-        tried: &HashSet<String>,
-        response_affinity_key: Option<&str>,
-        now_ms: u64,
-        operation: RotationOperation,
-    ) -> Option<u64> {
-        let scope = key.scope_snapshot();
-        self.lock_scheduler().earliest_retry_at_for(
-            availability_request(
-                model,
-                allowed_protocols,
-                &scope,
-                tried,
-                response_affinity_key,
-                now_ms,
-            ),
-            operation,
-        )
+    pub(crate) fn earliest_retry_at(&self, route: AdmissionRoute<'_>, now_ms: u64) -> Option<u64> {
+        self.inspect_availability(route, now_ms, PoolScheduler::earliest_retry_at_for)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Availability must use the same scoped operation as admission."
-    )]
     pub(crate) fn all_applicable_cooldown(
         &self,
-        key: &AuthenticatedKey,
-        model: &str,
-        allowed_protocols: &[WireApi],
-        tried: &HashSet<String>,
-        response_affinity_key: Option<&str>,
+        route: AdmissionRoute<'_>,
         now_ms: u64,
-        operation: RotationOperation,
     ) -> Option<(u64, CooldownReason)> {
-        let scope = key.scope_snapshot();
-        self.lock_scheduler().all_applicable_cooldown_for(
-            availability_request(
-                model,
-                allowed_protocols,
-                &scope,
-                tried,
-                response_affinity_key,
-                now_ms,
-            ),
-            operation,
-        )
+        self.inspect_availability(route, now_ms, PoolScheduler::all_applicable_cooldown_for)
     }
-}
 
-fn availability_request<'a>(
-    model: &'a str,
-    allowed_protocols: &'a [WireApi],
-    scope: &'a crate::CandidateScope,
-    tried: &'a HashSet<String>,
-    response_affinity_key: Option<&'a str>,
-    now_ms: u64,
-) -> SelectionRequest<'a> {
-    SelectionRequest {
-        model,
-        allowed_protocols,
-        scope,
-        tried,
-        response_affinity_key,
-        prompt_affinity_key: None,
-        now_ms,
+    fn inspect_availability<T>(
+        &self,
+        route: AdmissionRoute<'_>,
+        now_ms: u64,
+        check: impl FnOnce(&mut PoolScheduler, SelectionRequest<'_>, RotationOperation) -> T,
+    ) -> T {
+        let scope = route.key.scope_snapshot();
+        check(
+            &mut self.lock_scheduler(),
+            route.selection(&scope, None, now_ms),
+            route.operation,
+        )
     }
 }

@@ -54,7 +54,9 @@ fn request_body(protocol: WireApi, streaming: bool) -> Value {
 fn response_body(protocol: WireApi) -> Value {
     match protocol {
         WireApi::GeminiInteractions => {
-            json!({"id":"interaction_matrix","status":"completed","model":"matrix-model","outputs":[{"type":"text","text":"Matrix reply"}],"usage":{"total_input_tokens":13,"total_output_tokens":7,"total_tokens":20}})
+            json!({"id":"interaction_matrix","status":"completed","model":"matrix-model","steps":[
+                {"type":"model_output","content":[{"type":"text","text":"Matrix reply"}]}
+            ],"usage":{"total_input_tokens":13,"total_output_tokens":5,"total_thought_tokens":2,"total_tokens":20}})
         }
         WireApi::Responses => json!({
             "id":"resp_matrix","object":"response","status":"completed","model":"matrix-model",
@@ -81,7 +83,13 @@ fn response_body(protocol: WireApi) -> Value {
 fn stream_body(protocol: WireApi) -> String {
     let events = match protocol {
         WireApi::GeminiInteractions => vec![
-            json!({"event_type":"interaction.completed","interaction":response_body(protocol)}),
+            json!({"event_type":"interaction.created","interaction":{"id":"interaction_matrix","status":"in_progress","model":"matrix-model"}}),
+            json!({"event_type":"step.start","index":0,"step":{"type":"model_output"}}),
+            json!({"event_type":"step.delta","index":0,"delta":{"type":"text","text":"Matrix reply"}}),
+            json!({"event_type":"step.stop","index":0,"usage":{"total_input_tokens":13}}),
+            json!({"event_type":"interaction.completed","interaction":{"id":"interaction_matrix","status":"completed",
+                "usage":{"total_output_tokens":5,"total_thought_tokens":2,"total_tokens":20}
+            }}),
         ],
         WireApi::Responses => vec![
             json!({"type":"response.created","response":{"id":"resp_matrix","output":[]}}),
@@ -138,7 +146,7 @@ async fn upstream(
         WireApi::Messages => headers
             .get("x-api-key")
             .and_then(|value| value.to_str().ok()),
-        WireApi::Gemini => headers
+        WireApi::Gemini | WireApi::GeminiInteractions => headers
             .get("x-goog-api-key")
             .and_then(|value| value.to_str().ok()),
         _ => headers
@@ -236,7 +244,7 @@ async fn chat_pdf_reaches_native_and_converted_upstreams_without_extraction() {
         assert_eq!(requests.len(), 2);
         let (data_path, filename_path, expected_data) = match output {
             WireApi::GeminiInteractions => {
-                unreachable!("native-only protocol has separate media acceptance")
+                unreachable!("Interactions has no PDF filename field")
             }
             WireApi::ChatCompletions => (
                 "/messages/0/content/0/file/file_data",
@@ -275,8 +283,8 @@ async fn chat_pdf_reaches_native_and_converted_upstreams_without_extraction() {
 }
 
 #[tokio::test]
-async fn all_sixteen_routes_execute_json_and_sse_with_actual_upstream_usage() {
-    for output in WireApi::ALL {
+async fn all_twenty_five_routes_execute_json_and_sse_with_actual_upstream_usage() {
+    for output in WireApi::ALL_NATIVE {
         let observed = MatrixUpstream {
             protocol: output,
             requests: Arc::default(),
@@ -287,17 +295,17 @@ async fn all_sixteen_routes_execute_json_and_sse_with_actual_upstream_usage() {
                 .with_state(observed.clone()),
         )
         .await;
-        for input in WireApi::ALL {
+        for input in WireApi::ALL_NATIVE {
             let mut source = RuntimeSource::unrestricted(ProviderSource {
                 id: "matrix-source".into(),
                 name: "Synthetic provider".into(),
                 base_url: format!(
                     "{}/{}",
                     provider.base_url,
-                    if output == WireApi::Gemini {
-                        "v1beta"
-                    } else {
-                        "v1"
+                    match output {
+                        WireApi::GeminiInteractions => "v1beta/interactions",
+                        WireApi::Gemini => "v1beta",
+                        _ => "v1",
                     }
                 ),
                 api_key: SOURCE_KEY.into(),
@@ -419,6 +427,9 @@ async fn all_sixteen_routes_execute_json_and_sse_with_actual_upstream_usage() {
                 assert_eq!(observed.requests.lock().unwrap().len(), sends_before);
             }
         }
-        assert_eq!(observed.requests.lock().unwrap().len(), 8);
+        assert_eq!(
+            observed.requests.lock().unwrap().len(),
+            WireApi::ALL_NATIVE.len() * 2
+        );
     }
 }

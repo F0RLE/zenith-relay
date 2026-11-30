@@ -15,12 +15,12 @@ mod tool_policy;
 
 pub(in crate::gateway) use tool_calls::ToolCallCapture;
 
-pub(super) use background::codex_background_request_kind;
+pub(super) use background::{CODEX_MEMORY_DISABLED_MESSAGE, codex_background_request_kind};
 pub(super) use dispatch::{chat_completions, gemini, interactions, messages, responses};
 pub(super) use responses_items::{
-    contains_tool_call_output, remove_unpaired_responses_tool_call,
-    repair_legacy_responses_call_ids, response_tool_call_ids, responses_item_has_ciphertext,
-    tool_call_output_ids, unpaired_tool_output_ids,
+    ResponsesToolHistory, contains_tool_call_output, has_unpaired_responses_output,
+    remove_unpaired_responses_tool_call, repair_legacy_responses_call_ids, response_tool_call_ids,
+    responses_item_has_ciphertext,
 };
 pub(super) use routing::{
     candidate_protocols, chat_request_has_supported_content, request_id, requested_reasoning_effort,
@@ -39,9 +39,10 @@ pub(super) use account::{AccountEndpoint, account_endpoint_url, alpha_search, re
 use codex_models::build_codex_models_response;
 pub(super) use codex_models::models;
 pub(super) use headers::{
-    apply_codex_routing_hint, codex_client_version, forwarded_bridge_gemini_headers,
-    forwarded_bridge_messages_headers, forwarded_codex_headers, forwarded_messages_headers,
-    forwarded_responses_headers, is_managed_codex_client,
+    GROK_CACHE_HEADER, apply_codex_routing_hint, codex_client_version,
+    forwarded_bridge_gemini_headers, forwarded_bridge_messages_headers, forwarded_codex_headers,
+    forwarded_messages_headers, forwarded_responses_headers, grok_cache_header,
+    is_managed_codex_client,
 };
 pub(in crate::gateway) use identity::history_affinity_fingerprint;
 #[cfg(any(debug_assertions, test))]
@@ -64,11 +65,10 @@ use crate::codex_catalog_entry_is_compatible;
 use crate::{GatewayRuntime, ToolChoiceMode, ToolUseDiagnostics, WireApi};
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, Request, Response};
+use axum::http::{Request, Response};
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -82,8 +82,3 @@ const MAX_LEGACY_RESPONSES_PENDING_CALLS: usize = 256;
 const MAX_LEGACY_RESPONSES_NAME_CHARS: usize = 256;
 
 pub(super) const CODEX_RESPONSES_LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
-
-pub(super) const CODEX_ACTIVITY_SUMMARY: &str = "activity_summary";
-pub(super) const CODEX_TASK_TITLE: &str = "task_title";
-pub(super) const CODEX_MEMORY_EXTRACTION: &str = "memory_extraction";
-pub(super) const CODEX_MEMORY_CONSOLIDATION: &str = "memory_consolidation";

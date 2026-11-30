@@ -1,7 +1,7 @@
 use super::failure::zenith_gateway_invalid_request_value;
-use super::upstream_failure_message;
+use super::{RejectionBody, upstream_failure_message};
 use crate::error_codes;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use serde_json::Value;
 
 mod scoped;
@@ -22,44 +22,85 @@ pub(in crate::gateway) fn classify_upstream_error(
     status: StatusCode,
     response_body: Option<&[u8]>,
 ) -> UpstreamErrorClassification {
-    let Some(response_body) = response_body else {
-        return classify_upstream_error_text(status, "");
-    };
-    match serde_json::from_slice::<Value>(response_body) {
-        Ok(error_payload) => {
-            let classification = classify_upstream_error_value(status, &error_payload);
-            if matches!(
-                classification.category,
-                error_codes::UPSTREAM_INVALID_WORKSPACE
-                    | error_codes::UPSTREAM_ACCESS_PROGRAM_INVALID
-                    | error_codes::UPSTREAM_ACCESS_PROGRAM_NOT_ENABLED
-            ) && std::str::from_utf8(response_body)
-                .ok()
-                .and_then(|body| crate::strict_json::parse(body).ok())
-                .is_none()
+    classify_body(status, &RejectionBody::from_optional(response_body))
+}
+
+fn classify_body(status: StatusCode, body: &RejectionBody<'_>) -> UpstreamErrorClassification {
+    match body.json() {
+        Some(error_payload) => {
+            let classification = classify_upstream_error_value(status, error_payload);
+            if requires_strict_scope_evidence(classification.category)
+                && body.strict_json().is_none()
             {
                 return classify_upstream_error_text(status, "");
             }
             classification
         }
-        Err(_) => {
+        None => {
             if status == StatusCode::FORBIDDEN
-                && let Some(error_payload) = scoped::error_before_sse(response_body)
+                && let Some(error_payload) = scoped::error_before_sse(body.bytes())
             {
                 let classification = classify_upstream_error_value(status, &error_payload);
-                if !matches!(
-                    classification.category,
-                    error_codes::UPSTREAM_INVALID_WORKSPACE
-                        | error_codes::UPSTREAM_ACCESS_PROGRAM_INVALID
-                        | error_codes::UPSTREAM_ACCESS_PROGRAM_NOT_ENABLED
-                ) {
+                if !requires_strict_scope_evidence(classification.category) {
                     return classification;
                 }
                 return classify_upstream_error_text(status, "");
             }
-            classify_upstream_error_text(status, &normalized_error_text(response_body))
+            classify_upstream_error_text(status, &normalized_error_text(body.bytes()))
         }
     }
+}
+
+fn requires_strict_scope_evidence(category: &str) -> bool {
+    matches!(
+        category,
+        error_codes::UPSTREAM_INVALID_WORKSPACE
+            | error_codes::UPSTREAM_ACCESS_PROGRAM_INVALID
+            | error_codes::UPSTREAM_ACCESS_PROGRAM_NOT_ENABLED
+    )
+}
+
+fn representation_failure(payload: &Value) -> Option<UpstreamErrorClassification> {
+    for path in ["", "/error", "/response/error", "/body/error"] {
+        let Some(error) = payload.pointer(path) else {
+            continue;
+        };
+        let kind = error.get("type").and_then(Value::as_str);
+        let response_error = path == "/response/error"
+            && payload["type"] == "response.failed"
+            && payload["response"]["status"] == "failed"
+            && error.get("type").is_none();
+        let stream_error = !path.is_empty() && kind == Some(error_codes::STREAM_ERROR);
+        let flat_error = path.is_empty() && kind == Some("error");
+        let adapter_error = flat_error || !path.is_empty() && kind == Some("relay_adapter");
+        let (category, message) = match error.get("code").and_then(Value::as_str) {
+            Some(error_codes::STREAM_INVALID) if response_error || stream_error || flat_error => (
+                error_codes::STREAM_INVALID,
+                "Upstream stream could not be completed safely",
+            ),
+            Some(error_codes::STREAM_EVENT_TOO_LARGE) if response_error || stream_error => (
+                error_codes::STREAM_EVENT_TOO_LARGE,
+                "Upstream streaming event exceeded Relay's size limit",
+            ),
+            Some(error_codes::STREAM_INCOMPLETE) if response_error => (
+                error_codes::STREAM_INCOMPLETE,
+                "Upstream stream ended before response.completed",
+            ),
+            Some(error_codes::ADAPTER_UPSTREAM_RESPONSE_INVALID) if adapter_error => {
+                let error = crate::AdapterError::upstream_response_invalid();
+                (error.code(), error.message())
+            }
+            Some(error_codes::ADAPTER_UPSTREAM_STREAM_INVALID)
+                if response_error || adapter_error =>
+            {
+                let error = crate::AdapterError::upstream_stream_invalid();
+                (error.code(), error.message())
+            }
+            _ => continue,
+        };
+        return Some(UpstreamErrorClassification { category, message });
+    }
+    None
 }
 
 pub(in crate::gateway) fn classify_upstream_error_value(
@@ -92,67 +133,11 @@ pub(in crate::gateway) fn classify_upstream_error_value(
             message: upstream_failure_message(category),
         };
     }
-    // Normalization and stream guards emit typed local failures into the stream.
-    // Keep its exact category instead of falling back to upstream_terminal.
-    // Only these representation failures are accepted, never arbitrary codes
-    // or origin claims, and an HTTP authorization refusal still owns its status.
-    if status == StatusCode::BAD_GATEWAY {
-        for path in ["", "/error", "/response/error", "/body/error"] {
-            if !path.is_empty()
-                && let Some(error) = error_payload.pointer(path).filter(|error| {
-                    error.get("type").and_then(Value::as_str) == Some(error_codes::STREAM_ERROR)
-                })
-            {
-                match error.get("code").and_then(Value::as_str) {
-                    Some(error_codes::STREAM_INVALID) => {
-                        return UpstreamErrorClassification {
-                            category: error_codes::STREAM_INVALID,
-                            message: "Upstream stream could not be completed safely",
-                        };
-                    }
-                    Some(error_codes::STREAM_EVENT_TOO_LARGE) => {
-                        return UpstreamErrorClassification {
-                            category: error_codes::STREAM_EVENT_TOO_LARGE,
-                            message: "Upstream streaming event exceeded Relay's size limit",
-                        };
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(error) = error_payload.pointer(path).filter(|error| {
-                let kind = error.get("type").and_then(Value::as_str);
-                kind == Some(if path.is_empty() {
-                    "error"
-                } else {
-                    "relay_adapter"
-                })
-            }) {
-                if path.is_empty()
-                    && error.get("code").and_then(Value::as_str)
-                        == Some(error_codes::STREAM_INVALID)
-                {
-                    return UpstreamErrorClassification {
-                        category: error_codes::STREAM_INVALID,
-                        message: "Upstream stream could not be completed safely",
-                    };
-                }
-                let adapter = match error.get("code").and_then(Value::as_str) {
-                    Some(error_codes::ADAPTER_UPSTREAM_RESPONSE_INVALID) => {
-                        Some(crate::AdapterError::upstream_response_invalid())
-                    }
-                    Some(error_codes::ADAPTER_UPSTREAM_STREAM_INVALID) => {
-                        Some(crate::AdapterError::upstream_stream_invalid())
-                    }
-                    _ => None,
-                };
-                if let Some(adapter) = adapter {
-                    return UpstreamErrorClassification {
-                        category: adapter.code(),
-                        message: adapter.message(),
-                    };
-                }
-            }
-        }
+    // Keep known stream failures without letting their body override an HTTP refusal.
+    if status == StatusCode::BAD_GATEWAY
+        && let Some(classification) = representation_failure(error_payload)
+    {
+        return classification;
     }
     if [
         "/code",
@@ -208,25 +193,25 @@ pub(in crate::gateway) fn classify_upstream_error_value(
     classification
 }
 
-pub(in crate::gateway) fn classify_upstream_error_with_headers(
+pub(in crate::gateway) fn classify_rejection(
     status: StatusCode,
-    response_body: Option<&[u8]>,
-    headers: &axum::http::HeaderMap,
+    body: &RejectionBody<'_>,
+    headers: Option<&HeaderMap>,
 ) -> UpstreamErrorClassification {
     use base64::Engine;
-    let classification = classify_upstream_error(status, response_body);
+    let classification = classify_body(status, body);
+    let Some(headers) = headers else {
+        return classification;
+    };
     if status != StatusCode::FORBIDDEN || headers.get_all("x-error-json").iter().count() != 1 {
         return classification;
     }
-    if let Some(body) = response_body.filter(|body| !body.is_empty()) {
-        let Some(value) = std::str::from_utf8(body)
-            .ok()
-            .and_then(|body| crate::strict_json::parse(body).ok())
-        else {
+    if !body.bytes().is_empty() {
+        let Some(value) = body.strict_json() else {
             return classification;
         };
         // An explicit body discriminator owns the refusal, including unknown codes.
-        if selected_workspace_error_code(&value).is_some() {
+        if selected_workspace_error_code(value).is_some() {
             return classification;
         }
     }
@@ -291,7 +276,8 @@ pub(crate) fn is_deactivated_workspace_value(error_payload: &Value) -> bool {
     .any(|code| code.eq_ignore_ascii_case("deactivated_workspace"))
 }
 
-pub(crate) fn is_deactivated_workspace(response_body: &[u8]) -> bool {
+#[cfg(test)]
+pub(super) fn is_deactivated_workspace(response_body: &[u8]) -> bool {
     serde_json::from_slice::<Value>(response_body)
         .ok()
         .is_some_and(|error_payload| is_deactivated_workspace_value(&error_payload))
@@ -312,6 +298,7 @@ pub(super) fn upstream_error_text(error_payload: &Value) -> String {
         "/error/type",
         "/error/message",
         "/error/detail",
+        "/error/details/error_code",
         "/error/status",
         "/detail/code",
         "/detail/type",

@@ -41,6 +41,9 @@ pub(super) fn write_metadata(
     if metadata.is_empty() {
         return Ok(());
     }
+    if protocol == WireApi::GeminiInteractions {
+        return Err(AdapterError::parameter_unsupported_for("metadata"));
+    }
     if protocol == WireApi::Gemini {
         if origin != Some(WireApi::Messages) || metadata.len() != 1 {
             return Err(AdapterError::parameter_unsupported_for("metadata"));

@@ -5,6 +5,7 @@ use axum::{
     routing::get,
 };
 use std::collections::VecDeque;
+use std::sync::Mutex;
 
 mod attribution;
 mod queue;
@@ -107,9 +108,11 @@ impl Fixture {
             crate::protocol::UsageWorkload::Conversation,
         );
         let (mut lane, session_wait_ms) = store.acquire_or_isolate(key).await;
-        let reused = lane.idle.is_some();
-        let connection = if let Some(connection) = lane.idle.take() {
-            connection.resume().await.unwrap()
+        let connection = lane.take_reusable(&prepared).await;
+        let reused = connection.is_some();
+        let reset_reason = if reused { None } else { lane.reset_reason };
+        let connection = if let Some(connection) = connection {
+            connection
         } else {
             let socket = transport::upgrade(reqwest::Client::new().get(self.url.clone()))
                 .await
@@ -117,11 +120,7 @@ impl Fixture {
                 .into_websocket()
                 .await
                 .unwrap();
-            IdleConnection {
-                socket,
-                opened: Instant::now(),
-                checkpoint: None,
-            }
+            IdleConnection::new(socket, prepared.web_search_enabled())
         };
         let plan = prepared
             .with_diagnostics(true, Some(context))
@@ -144,8 +143,9 @@ impl Fixture {
                 reused,
                 handshake_ms: (!reused).then_some(1),
                 session_wait_ms: Some(session_wait_ms),
-                reset_reason: (!reused).then_some(ConnectionResetReason::NewSession),
+                reset_reason,
             },
+            peer_close: Default::default(),
             payload_diagnostics,
         }
     }
@@ -161,7 +161,7 @@ fn completed(id: &str, output: Value) -> Value {
 }
 
 fn only_lane_is_disconnected(store: &SocketStore) -> bool {
-    let lanes = crate::poison::mutex(&store.lanes);
+    let lanes = crate::poison::read(&store.lanes);
     assert_eq!(lanes.len(), 1);
     lanes
         .values()
@@ -557,6 +557,60 @@ async fn failed_incomplete_and_foreign_terminal_never_reuse() {
             "invalid checkpoint case {index}"
         );
         assert_eq!(fixture.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn reused_socket_does_not_accept_the_previous_turns_terminal() {
+    let answer = |text| json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]});
+    let first_output = answer("synthetic first answer");
+    let first = completed("first", json!([first_output]));
+    let created = json!({"type":"response.created","response":{"id":"second"}});
+    let mut stale = first.clone();
+    stale["response"]["usage"]["input_tokens"] = json!(999);
+    let terminal = completed("second", json!([answer("synthetic second answer")]));
+    for late_after_creation in [false, true] {
+        let mut frames = vec![created.clone(), stale.clone()];
+        if !late_after_creation {
+            frames.swap(0, 1);
+        }
+        frames.push(terminal.clone());
+        let fixture = Fixture::start(vec![vec![first.clone()], frames]).await;
+        let store = SocketStore::default();
+        let mut body = request(json!([{"role":"user","content":"synthetic first"}]));
+        fixture
+            .pending(&store, &body)
+            .await
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+
+        body["input"].as_array_mut().unwrap().extend([
+            first_output.clone(),
+            json!({"role":"user","content":"synthetic second"}),
+        ]);
+        let response = fixture.pending(&store, &body).await.send().await.unwrap();
+        assert!(
+            response
+                .extensions()
+                .get::<SocketDiagnostics>()
+                .unwrap()
+                .reused
+        );
+        let body = response.text().await.unwrap();
+        let events = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|event| serde_json::from_str::<Value>(event).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(events, [created.clone(), terminal.clone()]);
+        assert!(!only_lane_is_disconnected(&store));
+        let sent = fixture.requests();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1]["previous_response_id"], "first");
     }
 }
 

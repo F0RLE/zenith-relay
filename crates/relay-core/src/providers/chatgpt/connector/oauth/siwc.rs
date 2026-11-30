@@ -158,7 +158,7 @@ impl super::client::CodexOAuthClient {
                 return Err(invalid());
             }
             registration.subject = claims.sub.clone();
-            tokens.verified_identity = Some(super::identity::OAuthIdentityClaims {
+            tokens.verified_identity = Some(super::OAuthIdentityClaims {
                 email: claims.email,
                 plan_type: claims.plan_type,
                 subscription_active_until_ms: claims.subscription_active_until_ms,

@@ -1,5 +1,7 @@
 use super::super::sanitization::*;
 use super::super::*;
+use super::external::{codex_provenance_client, ignore_inactive_cpa_siwc};
+use super::profile::ImportFieldSources;
 use super::vocabulary::*;
 use crate::providers::chatgpt::{
     BasisPointsCapturedHeaders, BasisPointsHeader, BasisPointsHeadersError,
@@ -139,6 +141,9 @@ fn oauth_client_kind_from_import(
         containers.push(tokens);
     }
     let mut selected = siwc.map(|_| OAuthClientKind::Siwc);
+    if let Some(kind) = codex_provenance_client(tokens)? {
+        merge_oauth_client_hint(&mut selected, kind)?;
+    }
     for container in containers {
         for source in std::iter::once(container).chain(
             ["oauth", "oauth_client", "oauthClient"]
@@ -258,28 +263,9 @@ fn bearer_access_token(authorization_value: &str) -> Option<String> {
 }
 
 pub(super) struct PresentedImport<'a> {
-    pub(super) import_object: &'a Map<String, Value>,
-    pub(super) credentials: &'a Map<String, Value>,
-    pub(super) account: Option<&'a Map<String, Value>>,
-    pub(super) identity: Option<&'a Map<String, Value>>,
-    pub(super) subscription: Option<&'a Map<String, Value>>,
-    pub(super) user: Option<&'a Map<String, Value>>,
-    pub(super) session_profile: Option<&'a Map<String, Value>>,
-    pub(super) header_account_id: Option<&'a str>,
-    pub(super) agent_identity_object: Option<&'a Map<String, Value>>,
-    pub(super) provider_object: Option<&'a Map<String, Value>>,
-    pub(super) meta: Option<&'a Map<String, Value>>,
+    pub(super) fields: ImportFieldSources<'a>,
     pub(super) tags_value: Option<&'a Value>,
-    pub(super) basis_points_headers: Option<BasisPointsCapturedHeaders>,
-    pub(super) oauth_client_kind: Option<OAuthClientKind>,
-    pub(super) siwc_registration: Option<crate::providers::chatgpt::SiwcRegistration>,
-    pub(super) api_key: Option<String>,
-    pub(super) access_token: Option<String>,
-    pub(super) refresh_token: Option<String>,
-    pub(super) id_token: Option<String>,
-    pub(super) agent_private_key: Option<String>,
-    pub(super) agent_runtime_id: Option<String>,
-    pub(super) agent_task_id: Option<String>,
+    pub(super) secrets: ImportSecretMaterial,
     pub(super) explicit_auth_mode: Option<&'a str>,
 }
 
@@ -287,6 +273,7 @@ pub(super) fn present_import_item<'a>(
     import_object: &'a Map<String, Value>,
     format: ImportFormat,
 ) -> Result<PresentedImport<'a>, ImportIssue> {
+    let ignore_siwc = ignore_inactive_cpa_siwc(import_object, format)?;
     let auth = import_object.get("auth").and_then(Value::as_object);
     let account = import_object.get("account").and_then(Value::as_object);
     let identity = import_object.get("identity").and_then(Value::as_object);
@@ -305,6 +292,16 @@ pub(super) fn present_import_item<'a>(
         return Err(ImportIssue::new(
             ImportIssueCode::UnsupportedValue,
             "portable import item is not a ChatGPT account",
+        ));
+    }
+    if format.is_zenith()
+        && import_object
+            .get("provider")
+            .is_some_and(|provider| provider.as_str() != Some("openai"))
+    {
+        return Err(ImportIssue::new(
+            ImportIssueCode::UnsupportedValue,
+            "Zenith import item is not a ChatGPT account",
         ));
     }
     // Cockpit and Sub2API can keep Agent Identity as a nested object instead
@@ -354,6 +351,7 @@ pub(super) fn present_import_item<'a>(
     for value in [import_object.get("siwc"), credentials.get("siwc")]
         .into_iter()
         .flatten()
+        .filter(|_| !ignore_siwc)
     {
         let mut registration: crate::providers::chatgpt::SiwcRegistration =
             serde_json::from_value(value.clone()).map_err(|_| {
@@ -378,26 +376,32 @@ pub(super) fn present_import_item<'a>(
         }
         siwc_registration = Some(registration);
     }
-    if siwc_registration.is_some()
-        && (access_token.is_none() || basis_points_headers.is_some() || header_account_id.is_some())
+    if let Some(registration) = &siwc_registration
+        && (basis_points_headers.is_some()
+            || header_account_id.is_some()
+            || (access_token.is_none()
+                && !(id_token.is_some()
+                    && refresh_token.is_none()
+                    && registration.allows_identity_only())))
     {
         return Err(ImportIssue::new(
             ImportIssueCode::InvalidCredentials,
-            "SIWC import requires its own access token and cannot use Codex or Excel headers",
+            "SIWC import requires a valid SIWC grant or identity-only sign-in",
         ));
     }
-    let oauth_client_kind = if access_token.is_some() || refresh_token.is_some() {
-        oauth_client_kind_from_import(
-            import_object,
-            credentials,
-            tokens,
-            id_token.as_deref(),
-            access_token.as_deref(),
-            siwc_registration.as_ref(),
-        )?
-    } else {
-        None
-    };
+    let oauth_client_kind =
+        if siwc_registration.is_some() || access_token.is_some() || refresh_token.is_some() {
+            oauth_client_kind_from_import(
+                import_object,
+                credentials,
+                tokens,
+                id_token.as_deref(),
+                access_token.as_deref(),
+                siwc_registration.as_ref(),
+            )?
+        } else {
+            None
+        };
     let agent_private_key = agent_identity_object
         .and_then(|agent_identity_object| {
             string_field(agent_identity_object, AGENT_PRIVATE_KEY_FIELDS)
@@ -414,10 +418,22 @@ pub(super) fn present_import_item<'a>(
         .and_then(|agent_identity_object| string_field(agent_identity_object, AGENT_TASK_ID_FIELDS))
         .map(str::to_string)
         .or_else(|| credential_string(import_object, credentials, None, AGENT_TASK_ID_FIELDS));
+    let secrets = ImportSecretMaterial {
+        api_key: api_key.map(RedactedValue::new),
+        access_token: access_token.map(RedactedValue::new),
+        refresh_token: refresh_token.map(RedactedValue::new),
+        id_token: id_token.map(RedactedValue::new),
+        agent_private_key: agent_private_key.map(RedactedValue::new),
+        agent_runtime_id: agent_runtime_id.map(RedactedValue::new),
+        agent_task_id: agent_task_id.map(RedactedValue::new),
+        basis_points_headers,
+        oauth_client_kind,
+        siwc_registration,
+    };
     if matches!(
         oauth_client_kind,
         Some(OAuthClientKind::ExcelBps | OAuthClientKind::Siwc)
-    ) && (agent_private_key.is_some() || agent_runtime_id.is_some() || agent_task_id.is_some())
+    ) && secrets.has_agent_fields()
     {
         return Err(ImportIssue::new(
             ImportIssueCode::AmbiguousCredentials,
@@ -435,29 +451,27 @@ pub(super) fn present_import_item<'a>(
         .or_else(|| string_field(import_object, &["type"]))
         .filter(|auth_mode| is_recognized_auth_mode(auth_mode));
     let explicit_auth_mode = named_auth_mode.or(typed_auth_mode);
+    // Codex Manager stores its own record id in tokens.account_id.
+    let token_account_id = tokens
+        .filter(|_| !metadata_object.is_some_and(|meta| meta.contains_key("issuer")))
+        .and_then(|tokens| string_field(tokens, ACCOUNT_ID_FIELDS));
     Ok(PresentedImport {
-        import_object,
-        credentials,
-        account,
-        identity,
-        subscription,
-        user,
-        session_profile,
-        header_account_id,
-        agent_identity_object,
-        provider_object,
-        meta: metadata_object,
+        fields: ImportFieldSources {
+            import_object,
+            credentials,
+            account,
+            identity,
+            subscription,
+            user,
+            session_profile,
+            header_account_id,
+            token_account_id,
+            agent_identity: agent_identity_object,
+            provider: provider_object,
+            meta: metadata_object,
+        },
         tags_value,
-        basis_points_headers,
-        oauth_client_kind,
-        siwc_registration,
-        api_key,
-        access_token,
-        refresh_token,
-        id_token,
-        agent_private_key,
-        agent_runtime_id,
-        agent_task_id,
+        secrets,
         explicit_auth_mode,
     })
 }

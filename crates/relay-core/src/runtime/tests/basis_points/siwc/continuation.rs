@@ -3,6 +3,74 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest_websocket::{Message, Upgrade};
 
 #[tokio::test]
+async fn siwc_web_search_activation_reconnects_once_and_preserves_continuation() {
+    for prewarm in [false, true] {
+        let siwc = AccessServer::start(json!([]), false).await;
+        let native = AccessServer::start(json!([]), false).await;
+        let mut runtime = runtime(&siwc, &native).await;
+        Arc::get_mut(&mut runtime).unwrap().diagnostics_enabled = || false;
+        let (base, task) = recovery::gateway(runtime).await;
+        let client = retry_admission::bounded_client();
+        let mut history = Vec::new();
+        let mut previous = Value::Null;
+        for (turn, search) in [false, true, true, false, true].into_iter().enumerate() {
+            let item = json!({"role":"user","content":format!("Synthetic turn {turn}")});
+            history.push(item.clone());
+            let tools = if search {
+                json!([{"type":"web_search","external_web_access":false}])
+            } else {
+                json!([])
+            };
+            let mut request = json!({"model":"gpt-test","tools":tools,"input":history});
+            let mut reply = super::json::completed_response();
+            reply["id"] = json!(format!("resp_synthetic_search_{turn}"));
+            reply["output"][0]["id"] = json!(format!("msg_synthetic_search_{turn}"));
+            if prewarm && turn == 0 {
+                request["prompt_cache_options"] = json!({"prewarm":true});
+                reply["output"] = json!([]);
+                reply["usage"] = json!({"input_tokens":4,"output_tokens":0,"total_tokens":4});
+            } else if !prewarm && turn != 0 {
+                request["previous_response_id"] = previous.clone();
+                request["input"] = json!([item]);
+            }
+            *crate::poison::mutex(&siwc.state.generation_body) = reply.clone();
+            let response = client
+                .post(format!("{base}/v1/responses"))
+                .bearer_auth("local-secret")
+                .header("x-codex-session-id", "synthetic-search-transition")
+                .json(&request)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.json::<Value>().await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["id"], reply["id"]);
+            let frames = crate::poison::mutex(&siwc.state.websocket_bodies);
+            assert_eq!(frames.len(), turn + 1);
+            assert_eq!(
+                siwc.state.websocket_requests.load(Ordering::SeqCst),
+                if turn == 0 { 1 } else { 2 },
+                "turn={turn}, prewarm={prewarm}"
+            );
+            let frame = &frames[turn];
+            assert_eq!(frame["tools"], tools);
+            if turn == 1 {
+                assert!(frame.get("previous_response_id").is_none());
+                assert_eq!(frame["input"], json!(history));
+            } else if turn == 2 {
+                assert_eq!(frame["previous_response_id"], previous);
+                assert_eq!(frame["input"], json!([item]));
+            }
+            previous = body["id"].clone();
+            history.extend(body["output"].as_array().unwrap().iter().cloned());
+        }
+        assert_eq!(native.state.generation_requests.load(Ordering::SeqCst), 0);
+        task.abort();
+    }
+}
+
+#[tokio::test]
 async fn siwc_http_continuation_materializes_the_owned_tool_turn_before_dispatch() {
     for stream in [false, true] {
         let siwc = AccessServer::start(json!([]), false).await;

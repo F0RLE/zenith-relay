@@ -40,20 +40,28 @@ impl RotationEngine {
     /// candidates with free capacity deliberately return false here; their
     /// exact per-request eligibility still belongs to normal selection.
     pub(crate) fn all_capacity_reserved(&self) -> bool {
-        if self.leases.len() >= self.max_in_flight as usize {
-            return true;
-        }
-        self.candidates.values().all(|runtime| {
-            let physical_limit = self
-                .capacity_limits
-                .get(&runtime.candidate.capacity_key)
-                .copied()
-                .unwrap_or_default();
-            (physical_limit > 0
-                && self.capacity_in_flight(&runtime.candidate.capacity_key) >= physical_limit)
-                || (runtime.candidate.max_concurrency > 0
-                    && runtime.in_flight >= runtime.candidate.max_concurrency)
-        })
+        self.runtime_capacity_full()
+            || self.candidates.values().all(|runtime| {
+                self.physical_capacity_full(&runtime.candidate.capacity_key)
+                    || runtime.route_capacity_full()
+            })
+    }
+
+    pub(super) fn runtime_capacity_full(&self) -> bool {
+        self.leases.len() >= self.max_in_flight as usize
+    }
+
+    pub(super) fn effective_capacity(&self, capacity_key: &str) -> u32 {
+        self.capacity_limits
+            .get(capacity_key)
+            .copied()
+            .filter(|limit| *limit > 0)
+            .unwrap_or(self.max_in_flight)
+            .min(self.max_in_flight)
+    }
+
+    pub(super) fn physical_capacity_full(&self, capacity_key: &str) -> bool {
+        self.capacity_in_flight(capacity_key) >= self.effective_capacity(capacity_key)
     }
 
     pub fn upsert(&mut self, mut candidate: RotationCandidate) -> Result<(), &'static str> {
@@ -66,6 +74,8 @@ impl RotationEngine {
             .filter(|runtime| runtime.candidate.capacity_key == capacity_key)
         {
             let routes_changed = runtime.candidate.routes != candidate.routes;
+            let capacity_changed = runtime.candidate.capacity_limit != candidate.capacity_limit
+                || runtime.candidate.max_concurrency != candidate.max_concurrency;
             // Config edits are not provider observations. A weight/order edit
             // cannot clear auth, quota, rate or active leases.
             candidate.auth = runtime.candidate.auth;
@@ -108,21 +118,26 @@ impl RotationEngine {
                     }
                 });
             }
-            self.circuits.retain(|(id, key), _| {
-                id != &candidate_id
-                    || candidate.routes.get(key) == runtime.candidate.routes.get(key)
-            });
-            self.health.retain(|(id, key), _| {
-                id != &candidate_id
-                    || (candidate.routes.contains_key(key)
-                        && candidate.routes.get(key) == runtime.candidate.routes.get(key))
-            });
+            if routes_changed {
+                self.circuits.retain(|(id, key), _| {
+                    id != &candidate_id
+                        || candidate.routes.get(key) == runtime.candidate.routes.get(key)
+                });
+                self.health.retain(|(id, key), _| {
+                    id != &candidate_id
+                        || (candidate.routes.contains_key(key)
+                            && candidate.routes.get(key) == runtime.candidate.routes.get(key))
+                });
+            }
             runtime.candidate = candidate;
             if leaving && !shares_changed {
                 self.prune_inactive_shares(&capacity_key);
             }
             if routes_changed {
                 self.prune_round_robin_cursors(&capacity_key);
+            }
+            if capacity_changed {
+                self.recompute_capacity_limit(&capacity_key);
             }
         } else {
             let generation = self
@@ -142,8 +157,8 @@ impl RotationEngine {
                     in_flight: 0,
                 },
             );
+            self.recompute_capacity_limit(&capacity_key);
         }
-        self.recompute_capacity_limit(&capacity_key);
         Ok(())
     }
 
@@ -170,10 +185,6 @@ impl RotationEngine {
         self.candidates
             .get(candidate_id)
             .map(|runtime| &runtime.candidate)
-    }
-
-    pub(crate) fn candidate_ids(&self) -> impl Iterator<Item = String> + '_ {
-        self.candidates.keys().cloned()
     }
 
     fn prune_inactive_shares(&mut self, capacity_key: &str) {

@@ -259,6 +259,13 @@ mod tests {
             .exhaustion_transition_from(Some(&available))
             .unwrap();
         assert_eq!(transition.window_kind, QuotaWindowKind::Secondary);
+        let mut legacy = exhausted.clone();
+        legacy.exhaustion_transition_fingerprint = None;
+        assert_eq!(
+            legacy.exhaustion_transition_from(Some(&available)),
+            Some(transition.clone())
+        );
+        assert_eq!(legacy.exhaustion_transition(), Some(transition.clone()));
         let repeated = QuotaWindow::normalize(
             input(QuotaWindowKind::Secondary, 0.0, 3_000),
             Some(&exhausted),

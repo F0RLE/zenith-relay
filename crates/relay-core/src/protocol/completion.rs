@@ -62,17 +62,18 @@ impl ResponseCompletion {
 
     pub(crate) fn from_body(body: &Value) -> Self {
         let body = body.get("response").unwrap_or(body);
-        let protocol = if body.get("outputs").is_some() || body.get("interaction").is_some() {
-            WireApi::GeminiInteractions
-        } else if body.get("choices").is_some() {
-            WireApi::ChatCompletions
-        } else if body.get("candidates").is_some() || body.get("promptFeedback").is_some() {
-            WireApi::Gemini
-        } else if body.get("stop_reason").is_some() {
-            WireApi::Messages
-        } else {
-            WireApi::Responses
-        };
+        let protocol =
+            if super::interactions::output(body).is_some() || body.get("interaction").is_some() {
+                WireApi::GeminiInteractions
+            } else if body.get("choices").is_some() {
+                WireApi::ChatCompletions
+            } else if body.get("candidates").is_some() || body.get("promptFeedback").is_some() {
+                WireApi::Gemini
+            } else if body.get("stop_reason").is_some() {
+                WireApi::Messages
+            } else {
+                WireApi::Responses
+            };
         Self::for_protocol(protocol, body)
     }
 
@@ -121,14 +122,16 @@ impl ResponseCompletion {
                     .map(Self::from_messages_stop)
                     .unwrap_or(Self::Invalid)
             }
-            WireApi::Gemini => {
-                let mut completion = GeminiStreamCompletion::default();
-                if completion.observe(body).is_err() {
-                    return Self::Invalid;
-                }
-                completion.outcome()
-            }
+            WireApi::Gemini => Self::for_gemini(body, false),
         }
+    }
+
+    pub(crate) fn for_gemini(body: &Value, allow_empty_stop: bool) -> Self {
+        let mut completion = GeminiStreamCompletion::with_empty_stop(allow_empty_stop);
+        if completion.observe(body).is_err() {
+            return Self::Invalid;
+        }
+        completion.outcome()
     }
 }
 
@@ -145,9 +148,17 @@ struct GeminiCandidateCompletion {
 pub(crate) struct GeminiStreamCompletion {
     candidates: BTreeMap<u64, GeminiCandidateCompletion>,
     prompt_blocked: bool,
+    allow_empty_stop: bool,
 }
 
 impl GeminiStreamCompletion {
+    pub(crate) fn with_empty_stop(allow_empty_stop: bool) -> Self {
+        Self {
+            allow_empty_stop,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn observe(&mut self, payload: &Value) -> Result<(), ()> {
         let foreign_event = payload
             .get("type")
@@ -200,8 +211,13 @@ impl GeminiStreamCompletion {
             if state.outcome.is_some() {
                 return Err(());
             }
+            let can_stop_empty = self.allow_empty_stop && candidate["finishReason"] == "STOP";
             if let Some(content) = candidate.get("content") {
-                let parts = content.get("parts").and_then(Value::as_array).ok_or(())?;
+                let parts = match content.get("parts") {
+                    Some(parts) => parts.as_array().ok_or(())?.as_slice(),
+                    None if can_stop_empty && content.is_object() => &[],
+                    None => return Err(()),
+                };
                 if content.get("role").is_some_and(|role| {
                     role.as_str()
                         .is_none_or(|role| !matches!(role, "" | "model"))
@@ -224,12 +240,14 @@ impl GeminiStreamCompletion {
                 {
                     return Err(());
                 }
-                let outcome =
-                    match super::candidate_incomplete_reason(Some(reason)).map_err(|_| ())? {
-                        Some(_) => ResponseCompletion::Incomplete,
-                        None if state.has_content => ResponseCompletion::Completed,
-                        None => return Err(()),
-                    };
+                let outcome = match super::candidate_incomplete_reason(Some(reason))
+                    .map_err(|_| ())?
+                {
+                    Some(_) => ResponseCompletion::Incomplete,
+                    // Gemini omits the marker; a match at position zero may leave no output.
+                    None if state.has_content || can_stop_empty => ResponseCompletion::Completed,
+                    None => return Err(()),
+                };
                 if state
                     .finish_reason
                     .as_deref()
@@ -437,6 +455,34 @@ impl MessagesStreamCompletion {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn gemini_empty_stop_is_opt_in_and_still_needs_a_finish_reason() {
+        let stop = json!({"candidates":[{"index":0,"finishReason":"STOP"}]});
+        assert_eq!(
+            ResponseCompletion::for_protocol(WireApi::Gemini, &stop),
+            ResponseCompletion::Invalid
+        );
+        assert_eq!(
+            ResponseCompletion::for_gemini(&stop, true),
+            ResponseCompletion::Completed
+        );
+        let content_only_role =
+            json!({"candidates":[{"content":{"role":"model"},"finishReason":"STOP"}]});
+        assert_eq!(
+            ResponseCompletion::for_gemini(&content_only_role, true),
+            ResponseCompletion::Completed
+        );
+        let malformed = json!({"candidates":[{"content":{"parts":null},"finishReason":"STOP"}]});
+        assert_eq!(
+            ResponseCompletion::for_gemini(&malformed, true),
+            ResponseCompletion::Invalid
+        );
+        assert_eq!(
+            ResponseCompletion::for_gemini(&json!({"candidates":[{"index":0}]}), true),
+            ResponseCompletion::Invalid
+        );
+    }
 
     #[test]
     fn gemini_native_continuation_is_incomplete_and_requires_its_opaque_token() {

@@ -96,7 +96,7 @@ fn terminal_binds_to_the_created_response_and_its_own_status() {
         observe(&mut events, &end),
         Ok(HostedStreamObservation::Terminal {
             kind: HostedTerminalKind::Completed,
-            usage: [None; 3],
+            usage: HostedUsage::default(),
             text_delta: false,
             generation: None,
         })
@@ -125,6 +125,10 @@ fn generation_uses_paced_text_and_matching_final_usage_only() {
     };
     for (case, spread) in [
         ("paced", 250),
+        ("speed limit", 10),
+        ("above speed limit", 9),
+        ("longest window", 30_000),
+        ("too long", 30_001),
         ("same chunk", 0),
         ("burst", 1),
         ("late text", 250),
@@ -188,7 +192,7 @@ fn generation_uses_paced_text_and_matching_final_usage_only() {
         let observed = events
             .observe(
                 format!("data: {end}\n\n").as_bytes(),
-                at + Duration::from_secs(5),
+                first_chunk + Duration::from_millis(spread + 1),
             )
             .unwrap();
         let HostedStreamObservation::Terminal {
@@ -201,10 +205,13 @@ fn generation_uses_paced_text_and_matching_final_usage_only() {
         };
         assert_eq!(
             generation,
-            (case == "paced").then_some(HostedGeneration {
-                duration_ms: 250,
-                output_tokens: 10,
-            }),
+            matches!(case, "paced" | "speed limit" | "longest window").then_some(
+                HostedGeneration {
+                    duration_ms: i32::try_from(spread).unwrap(),
+                    output_tokens: 10,
+                    first_token_at: first_chunk,
+                }
+            ),
             "{case}"
         );
     }

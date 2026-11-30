@@ -13,6 +13,7 @@ pub enum RotationDecisionStageKind {
     ManualOrder,
     Health,
     SubscriptionExpiry,
+    SubscriptionPlan,
     ParallelLoad,
     ResourceHeadroom,
 }

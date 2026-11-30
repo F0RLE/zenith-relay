@@ -1,5 +1,6 @@
 use super::super::fast_delta::{FastResponseDelta, fast_response_delta};
 use super::*;
+use std::borrow::Cow;
 
 impl<S> UsageStream<S> {
     pub(super) fn finish(&mut self, success: Option<bool>, category: Option<&str>) {
@@ -38,12 +39,12 @@ impl<S> UsageStream<S> {
                 .unwrap_or(StatusCode::BAD_GATEWAY)
                 .as_u16();
         }
-        event.latency_ms = self.started.elapsed().as_millis() as u64;
-        event.generation_ms = event
-            .ttft_ms
-            .map(|ttft_ms| event.latency_ms.saturating_sub(ttft_ms))
-            .filter(|duration| *duration > 0);
-        (self.completion)(&mut event, self.response_id.as_deref(), self.cooldown_hint);
+        event.record_text_stream_timing(self.started.elapsed().as_millis() as u64);
+        let response_id = match self.message_thread_response.as_ref() {
+            Some(thread) => thread.response_id(),
+            None => self.response_id.as_deref(),
+        };
+        (self.completion)(&mut event, response_id, self.cooldown_hint);
         if event.success
             && let Some(transport) = event
                 .routing
@@ -94,14 +95,8 @@ impl<S> UsageStream<S> {
                 "status": "failed",
                 "output": [],
                 "error": {
-                    "type": error_codes::STREAM_ERROR,
                     "code": category,
                     "message": message,
-                    "zenith_relay": {
-                        "origin": origin.as_str(),
-                        "category": category,
-                        "request_id": &event.request_id,
-                    },
                 }
             }
         });
@@ -136,11 +131,13 @@ impl<S> UsageStream<S> {
             return false;
         }
         let origin = Self::stream_error_origin(event).for_category(category);
-        let payload = json!({"event_type":"error","error":{
-            "code":category,
-            "message":origin.prefix_message("Upstream interaction stream ended without a valid terminal event"),
-            "zenith_relay":{"origin":origin.as_str(),"category":category,"request_id":event.request_id}
-        }});
+        let message = origin
+            .prefix_message("Upstream interaction stream ended without a valid terminal event");
+        let payload = crate::protocol::error_payload::interactions_stream_error(
+            upstream_failure_status(category),
+            None,
+            &message,
+        );
         self.output_pending
             .push_back(Bytes::from(format!("event: error\ndata: {payload}\n\n")));
         true
@@ -185,18 +182,7 @@ impl<S> UsageStream<S> {
                 .and_then(|event| event.routing.as_mut())
                 .and_then(|routing| routing.transport.as_mut())
         {
-            let elapsed_ms = self.started.elapsed().as_millis() as u64;
-            let timing = transport.stream_response.get_or_insert_default();
-            timing.observe_event(true, delta.nonempty_text, elapsed_ms);
-            timing.observe_delta(
-                delta.output_text,
-                delta.tool_arguments,
-                delta.nonempty_text,
-                elapsed_ms,
-            );
-            if delta.reasoning_text {
-                timing.observe_reasoning_delta(delta.nonempty_text, elapsed_ms);
-            }
+            delta.observe_sse_timing(transport, self.started.elapsed().as_millis() as u64);
         }
         if self.native_response.is_some() {
             self.native_replay_capture
@@ -237,7 +223,7 @@ impl<S> UsageStream<S> {
             return bytes.to_vec();
         }
         let mut pending = std::mem::take(&mut self.sse_forward_pending);
-        let mut scan_from = pending.len().saturating_sub(1);
+        let mut cursor = crate::protocol::sse::EventCursor::after_incomplete_prefix(pending.len());
         let direct = pending.is_empty();
         // Complete network chunks need no intermediate copy. Compact a retained
         // tail once per chunk, not once per event in a coalesced chunk.
@@ -248,9 +234,8 @@ impl<S> UsageStream<S> {
             pending.as_slice()
         };
         let mut forwarded = Vec::with_capacity(bytes.len());
-        let mut consumed = 0;
-        loop {
-            let remaining = &frames[consumed..];
+        let consumed = loop {
+            let remaining = &frames[cursor.consumed()..];
             if self.sse_forward_mode == super::SseForwardMode::Detect
                 && let Some(terminal) = classify_sse_prefix(remaining)
             {
@@ -260,29 +245,23 @@ impl<S> UsageStream<S> {
                     super::SseForwardMode::Passthrough
                 };
             }
-            let Some(end) = crate::protocol::sse::event_end_from(remaining, scan_from) else {
+            let Some(frame) = cursor.next(frames) else {
                 if self.sse_forward_mode == super::SseForwardMode::BufferedTerminal
                     || (self.sse_forward_mode == super::SseForwardMode::Detect
                         && may_be_terminal_event_header_prefix(remaining))
                 {
-                    break;
+                    break cursor.consumed();
                 }
                 // Ordinary partial text stays incremental; recognized terminal
                 // frames still wait for complete validation and error rewriting.
                 self.sse_forward_mode = super::SseForwardMode::Passthrough;
                 forwarded.extend_from_slice(remaining);
-                consumed = frames.len();
-                break;
+                break frames.len();
             };
-            let terminal =
-                self.forward_complete_sse_event(&remaining[..end], origin, &mut forwarded);
-            consumed += end;
-            scan_from = 0;
-            if terminal {
-                consumed = frames.len();
-                break;
+            if self.forward_complete_sse_event(frame, origin, &mut forwarded) {
+                break frames.len();
             }
-        }
+        };
         if direct {
             pending.extend_from_slice(&bytes[consumed..]);
         } else {
@@ -305,8 +284,9 @@ impl<S> UsageStream<S> {
             false
         } else {
             let event = parse_sse_event(frame);
-            forwarded.extend(prefix_stream_error_event(frame, &event, origin));
-            event.outcome.is_some()
+            let is_terminal = event.outcome.is_some();
+            forwarded.extend_from_slice(&prefix_stream_error_event(frame, event, origin));
+            is_terminal
         };
         self.sse_forward_mode = super::SseForwardMode::Detect;
         is_terminal
@@ -331,14 +311,12 @@ impl<S> UsageStream<S> {
         );
         // Reported consumption remains real even when identity validation
         // rejects the response before it can reach the client.
-        if let Some(usage) = terminal.usage {
-            self.merge_usage_snapshot(&usage);
-        }
+        self.observe_usage(&terminal);
         if let (Some(payload), Some(event)) = (terminal.event_payload.as_ref(), self.event.as_mut())
         {
             event.tool_use.observe_provider_usage(payload);
         }
-        if let Some(service_tier) = terminal.applied_service_tier
+        if let Some(service_tier) = terminal.applied_service_tier.take()
             && let Some(usage_event) = self.event.as_mut()
         {
             usage_event.applied_service_tier = Some(service_tier);
@@ -429,6 +407,11 @@ impl<S> UsageStream<S> {
             }
         }
         if let Some(terminal_event_payload) = terminal.event_payload.as_ref() {
+            if !matches!(terminal.outcome, Some(TerminalOutcome::Failure))
+                && let Some(thread) = self.message_thread_response.as_mut()
+            {
+                thread.observe(terminal_event_payload);
+            }
             if let (Some(capture), Some(event)) =
                 (self.tool_call_capture.as_ref(), self.event.as_ref())
             {
@@ -443,24 +426,19 @@ impl<S> UsageStream<S> {
                 {
                     if self.native_timing {
                         let elapsed_ms = self.started.elapsed().as_millis() as u64;
-                        let timing = transport.stream_response.get_or_insert_default();
-                        timing.observe_event(
-                            terminal.valid,
-                            terminal.has_output_delta && !terminal.is_compaction,
-                            elapsed_ms,
-                        );
-                        timing.observe_output(terminal_event_payload, elapsed_ms);
+                        terminal.observe_sse_timing(transport, elapsed_ms);
                         if terminal.outcome.is_some() {
                             transport.upstream_response_ms.get_or_insert(elapsed_ms);
                         }
+                    } else {
+                        transport
+                            .stream_response
+                            .get_or_insert_default()
+                            .observe_reasoning(
+                                terminal_event_payload,
+                                self.started.elapsed().as_millis() as u64,
+                            );
                     }
-                    transport
-                        .stream_response
-                        .get_or_insert_default()
-                        .observe_reasoning(
-                            terminal_event_payload,
-                            self.started.elapsed().as_millis() as u64,
-                        );
                 }
                 usage_event
                     .tool_use
@@ -469,33 +447,42 @@ impl<S> UsageStream<S> {
                     .tool_use
                     .observe_tool_calls_ready(self.started.elapsed().as_millis() as u64);
             }
-            self.capture_native_event(terminal_event_payload);
+            if let Some(affinity) = &self.interactions_affinity {
+                if matches!(
+                    terminal.outcome,
+                    Some(TerminalOutcome::Success | TerminalOutcome::Incomplete)
+                ) || terminal.outcome.is_none()
+                    && terminal_event_payload["event_type"] == "interaction.status_update"
+                {
+                    affinity.observe_interaction(terminal_event_payload);
+                }
+            } else {
+                self.capture_native_event(terminal_event_payload);
+            }
         } else if terminal.is_compaction {
             self.native_replay_capture.mark_unmaterialized();
         }
         self.observe_first_output(terminal.has_output_delta);
-        if terminal.response_id.is_some() {
-            self.response_id = terminal.response_id;
+        if let Some(response_id) = terminal.response_id.take() {
+            self.response_id = Some(response_id);
         }
-        match terminal.outcome {
-            Some(TerminalOutcome::Success) => {
-                self.capture_native_response(terminal.response);
-                self.finish(None, None);
-                self.terminated = true;
-            }
-            Some(TerminalOutcome::Incomplete) => {
-                self.capture_native_response(terminal.response);
+        let Some(outcome) = terminal.outcome else {
+            return true;
+        };
+        match outcome {
+            TerminalOutcome::Success | TerminalOutcome::Incomplete => {
+                self.capture_native_response(terminal.take_response());
+                let incomplete = outcome == TerminalOutcome::Incomplete;
                 self.finish(
-                    Some(false),
-                    Some(
+                    incomplete.then_some(false),
+                    incomplete.then_some(
                         terminal
                             .error_category
                             .unwrap_or(error_codes::RESPONSE_INCOMPLETE),
                     ),
                 );
-                self.terminated = true;
             }
-            Some(TerminalOutcome::Failure) => {
+            TerminalOutcome::Failure => {
                 self.cooldown_hint = terminal.cooldown_hint;
                 self.set_upstream_error(terminal.upstream_error);
                 self.finish(
@@ -506,10 +493,9 @@ impl<S> UsageStream<S> {
                             .unwrap_or(error_codes::UPSTREAM_TERMINAL),
                     ),
                 );
-                self.terminated = true;
             }
-            None => {}
         }
+        self.terminated = true;
         true
     }
 
@@ -522,9 +508,7 @@ impl<S> UsageStream<S> {
 
     fn ingest_native_gemini_frame(&mut self, event: &[u8]) -> bool {
         let terminal = parse_sse_event(event);
-        if let Some(usage) = terminal.usage.as_ref() {
-            self.merge_usage_snapshot(usage);
-        }
+        self.observe_usage(&terminal);
         if terminal.has_data && !terminal.valid {
             self.set_upstream_error(terminal.upstream_error);
             self.fail_stream(error_codes::STREAM_INVALID);
@@ -582,10 +566,9 @@ impl<S> UsageStream<S> {
         true
     }
 
-    fn merge_usage_snapshot(&mut self, usage: &Value) {
-        crate::protocol::merge_usage(&mut self.usage_snapshot, usage);
-        if let (Some(event), Some(snapshot)) = (self.event.as_mut(), self.usage_snapshot.as_ref()) {
-            apply_usage(event, snapshot);
+    fn observe_usage(&mut self, terminal: &TerminalEvent) {
+        if let Some(event) = self.event.as_mut() {
+            apply_stream_usage(event, &mut self.usage_snapshot, terminal.reported_usage());
         }
     }
 
@@ -606,16 +589,6 @@ impl<S> UsageStream<S> {
         let Some(shared) = &self.native_response else {
             return;
         };
-        if self
-            .event
-            .as_ref()
-            .is_some_and(|event| event.wire_api == WireApi::GeminiInteractions)
-        {
-            if crate::protocol::interactions::terminal_event(payload).is_some() {
-                *crate::poison::mutex(shared) = Some(payload.clone());
-            }
-            return;
-        }
         if self
             .event
             .as_ref()
@@ -642,12 +615,11 @@ impl<S> UsageStream<S> {
     }
 
     fn capture_native_response(&mut self, completed_response: Option<Value>) {
-        if self.event.as_ref().is_some_and(|event| {
-            matches!(
-                event.wire_api,
-                crate::WireApi::Gemini | crate::WireApi::GeminiInteractions
-            )
-        }) {
+        if self
+            .event
+            .as_ref()
+            .is_some_and(|event| event.wire_api == crate::WireApi::Gemini)
+        {
             return;
         }
         let Some(shared) = self.native_response.as_ref() else {
@@ -838,27 +810,27 @@ fn skip_ascii_whitespace(bytes: &[u8], mut offset: usize) -> usize {
 
 fn prefix_stream_error_event(
     event: &[u8],
-    terminal: &super::TerminalEvent,
+    terminal: super::TerminalEvent,
     origin: crate::ErrorOrigin,
-) -> Vec<u8> {
+) -> Cow<'_, [u8]> {
     if !matches!(
         terminal.outcome,
         Some(TerminalOutcome::Failure | TerminalOutcome::Incomplete)
     ) {
-        return event.to_vec();
+        return Cow::Borrowed(event);
     }
-    let Some(mut terminal_event_payload) = terminal.event_payload.clone() else {
-        return event.to_vec();
+    let Some(mut terminal_event_payload) = terminal.event_payload else {
+        return Cow::Borrowed(event);
     };
     let category = terminal
         .error_category
         .unwrap_or(error_codes::RESPONSE_INCOMPLETE);
     let origin = origin.for_category(category);
     if !super::super::super::errors::prefix_error_value(&mut terminal_event_payload, origin) {
-        return event.to_vec();
+        return Cow::Borrowed(event);
     }
     let Ok(encoded_terminal_event) = serde_json::to_vec(&terminal_event_payload) else {
-        return event.to_vec();
+        return Cow::Borrowed(event);
     };
     let mut rewritten = Vec::with_capacity(event.len().saturating_add(origin.label().len() + 2));
     let mut wrote_data = false;
@@ -876,8 +848,8 @@ fn prefix_stream_error_event(
         }
     }
     if wrote_data {
-        rewritten
+        Cow::Owned(rewritten)
     } else {
-        event.to_vec()
+        Cow::Borrowed(event)
     }
 }

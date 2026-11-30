@@ -74,6 +74,21 @@ impl IdleSocket {
         }
     }
 
+    pub(super) async fn resume_for(
+        self,
+        request: &planner::PreparedRequest,
+    ) -> Result<IdleConnection, ConnectionResetReason> {
+        let mut connection = self.resume().await?;
+        if connection.opened.elapsed() >= MAX_AGE {
+            return Err(ConnectionResetReason::ConnectionExpired);
+        }
+        ready_for_reuse(&mut connection.socket).await?;
+        if !connection.opened_with_web_search && request.web_search_enabled() {
+            return Err(ConnectionResetReason::WebSearchActivated);
+        }
+        Ok(connection)
+    }
+
     pub(super) async fn resume(mut self) -> Result<IdleConnection, ConnectionResetReason> {
         if let Some(resume) = self.resume.take() {
             let _ = resume.send(());

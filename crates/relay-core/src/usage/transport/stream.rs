@@ -1,3 +1,4 @@
+use crate::protocol::response_events::{ResponsesDeltaKind, has_nonempty_string_delta};
 use serde::{Deserialize, Serialize};
 
 /// Dispatch-relative stream observations, not additive CPU durations.
@@ -31,27 +32,10 @@ pub struct StreamResponseDiagnostics {
 impl StreamResponseDiagnostics {
     pub(crate) fn observe_output(&mut self, payload: &serde_json::Value, elapsed_ms: u64) {
         let kind = payload.get("type").and_then(serde_json::Value::as_str);
-        let nonempty_delta = payload
-            .get("delta")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|delta| !delta.is_empty());
-        self.observe_delta(
-            kind == Some("response.output_text.delta"),
-            matches!(
-                kind,
-                Some(
-                    "response.function_call_arguments.delta"
-                        | "response.custom_tool_call_input.delta"
-                )
-            ),
-            nonempty_delta,
-            elapsed_ms,
-        );
-        if matches!(
-            kind,
-            Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta")
-        ) {
-            self.observe_reasoning_delta(nonempty_delta, elapsed_ms);
+        if let Some(delta_kind) = kind.and_then(ResponsesDeltaKind::from_event_type)
+            && has_nonempty_string_delta(payload)
+        {
+            self.observe_responses_delta(delta_kind, elapsed_ms);
         }
         if !matches!(
             kind,
@@ -85,29 +69,20 @@ impl StreamResponseDiagnostics {
         }
     }
 
-    pub(crate) fn observe_delta(
-        &mut self,
-        text: bool,
-        tool: bool,
-        nonempty: bool,
-        elapsed_ms: u64,
-    ) {
-        if !nonempty {
-            return;
-        }
-        if text {
-            self.upstream_text_first_ms.get_or_insert(elapsed_ms);
-        }
-        if tool {
-            self.upstream_tool_first_ms.get_or_insert(elapsed_ms);
-        }
-    }
-
-    pub(crate) fn observe_reasoning_delta(&mut self, nonempty: bool, elapsed_ms: u64) {
-        if nonempty {
-            self.upstream_reasoning_first_ms.get_or_insert(elapsed_ms);
-            self.upstream_reasoning_text_first_ms
-                .get_or_insert(elapsed_ms);
+    pub(crate) fn observe_responses_delta(&mut self, kind: ResponsesDeltaKind, elapsed_ms: u64) {
+        match kind {
+            ResponsesDeltaKind::Text => {
+                self.upstream_text_first_ms.get_or_insert(elapsed_ms);
+            }
+            ResponsesDeltaKind::ClientToolArguments => {
+                self.upstream_tool_first_ms.get_or_insert(elapsed_ms);
+            }
+            ResponsesDeltaKind::Reasoning => {
+                self.upstream_reasoning_first_ms.get_or_insert(elapsed_ms);
+                self.upstream_reasoning_text_first_ms
+                    .get_or_insert(elapsed_ms);
+            }
+            ResponsesDeltaKind::Other => {}
         }
     }
 
@@ -133,11 +108,11 @@ impl StreamResponseDiagnostics {
                     .and_then(serde_json::Value::as_str),
                 Some("summary_text" | "reasoning_text")
             ),
-            Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
-                payload
-                    .get("delta")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|delta| !delta.is_empty())
+            Some(kind)
+                if ResponsesDeltaKind::from_event_type(kind)
+                    == Some(ResponsesDeltaKind::Reasoning) =>
+            {
+                has_nonempty_string_delta(payload)
             }
             _ => false,
         };

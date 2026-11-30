@@ -6,7 +6,6 @@ use serde_json::Value;
 pub(crate) fn recoverable_response_affinity_miss(
     status: StatusCode,
     has_previous_response_id: bool,
-    _response_affinity_hit: bool,
     previous_response_not_found: bool,
 ) -> bool {
     has_previous_response_id
@@ -169,7 +168,7 @@ pub(crate) fn responses_tool_call_is_missing_output(error_response_body: &[u8]) 
     responses_tool_call_is_missing_output_message(&normalized_error_text(error_response_body))
 }
 
-pub(crate) fn responses_tool_call_is_missing_output_message(message: &str) -> bool {
+fn responses_tool_call_is_missing_output_message(message: &str) -> bool {
     text_has_any(
         &message.to_ascii_lowercase(),
         &[
@@ -207,51 +206,64 @@ pub(crate) fn zenith_gateway_invalid_request_value(error_payload: &Value) -> boo
     .any(|message| message.trim().eq_ignore_ascii_case(MESSAGE))
 }
 
-/// Strict Responses endpoints use a separate `fc_` namespace for
-/// `function_call.id`; the matching `call_id` is unchanged. This is only a
-/// recovery signal. The request repair itself still verifies that it has a
-/// call-prefixed function item before retrying.
-pub(crate) fn responses_function_item_id_requires_fc_prefix(error_response_body: &[u8]) -> bool {
-    let text = normalized_error_text(error_response_body);
-    text.contains("input") && text.contains("expected an id that begins with 'fc'")
+/// Item-ID validation signals, distinct from tool `call_id` rejections.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResponsesItemId {
+    FunctionCall,
+    CustomToolCall,
+    ToolSearchCall,
+    Message,
 }
 
-/// Strict Responses endpoints use `ctc_` for `custom_tool_call.id`.
-pub(crate) fn responses_custom_tool_item_id_requires_ctc_prefix(
-    error_response_body: &[u8],
-) -> bool {
-    let text = normalized_error_text(error_response_body);
-    text.contains("input")
-        && text.contains(".id")
-        && (text.contains("expected an id that begins with 'ctc'")
-            || text.contains("expected an id that begins with 'ctc_'")
-            || text.contains("expected an id that starts with 'ctc'"))
-}
-
-pub(crate) fn responses_tool_search_item_id_requires_tsc_prefix(body: &[u8]) -> bool {
-    let text = normalized_error_text(body);
-    text.contains("input[")
-        && text.contains(".id")
-        && [
-            "expected an id that begins with 'tsc'",
-            "expected an id that begins with 'tsc_'",
-            "expected an id that starts with 'tsc'",
+impl ResponsesItemId {
+    pub(crate) fn rejected_in(body: &[u8]) -> impl Iterator<Item = Self> {
+        let text = normalized_error_text(body);
+        [
+            Self::FunctionCall,
+            Self::CustomToolCall,
+            Self::ToolSearchCall,
+            Self::Message,
         ]
-        .iter()
-        .any(|expected| text.contains(expected))
-}
+        .into_iter()
+        .filter(move |item| item.is_rejected(&text))
+    }
 
-/// Strict Responses endpoints require server-owned `msg_` item identifiers on
-/// message inputs. This only identifies the precise upstream validation error;
-/// the repair still verifies the foreign `item_` identifier before retrying.
-pub(crate) fn responses_message_item_id_requires_msg_prefix(error_response_body: &[u8]) -> bool {
-    let text = normalized_error_text(error_response_body);
-    text.contains("input[")
-        && text.contains(".id")
-        && text.contains("expected an id that begins with 'msg'")
-        // Some Responses-compatible gateways report stale message items
-        // after context compaction as a missing text part instead.
-        || text.contains("text part msg_") && text.contains(" not found")
+    fn is_rejected(self, text: &str) -> bool {
+        let indexed_input_id = text.contains("input[") && text.contains(".id");
+        match self {
+            Self::FunctionCall => {
+                text.contains("input") && text.contains("expected an id that begins with 'fc'")
+            }
+            Self::CustomToolCall => {
+                text.contains("input")
+                    && text.contains(".id")
+                    && text_has_any(
+                        text,
+                        &[
+                            "expected an id that begins with 'ctc'",
+                            "expected an id that begins with 'ctc_'",
+                            "expected an id that starts with 'ctc'",
+                        ],
+                    )
+            }
+            Self::ToolSearchCall => {
+                indexed_input_id
+                    && text_has_any(
+                        text,
+                        &[
+                            "expected an id that begins with 'tsc'",
+                            "expected an id that begins with 'tsc_'",
+                            "expected an id that starts with 'tsc'",
+                        ],
+                    )
+            }
+            Self::Message => {
+                (indexed_input_id && text.contains("expected an id that begins with 'msg'"))
+                    // Stale message items can also be reported as missing text parts.
+                    || (text.contains("text part msg_") && text.contains(" not found"))
+            }
+        }
+    }
 }
 
 /// A client can deliberately switch models in a Responses conversation.  The

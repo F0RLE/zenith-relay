@@ -148,9 +148,16 @@ fn quota_runtime_with_agent(
     snapshot: QuotaSnapshot,
     agent: Option<AgentIdentityCredential>,
 ) -> GatewayRuntime {
+    account_runtime(quota_account(snapshot), agent)
+}
+
+fn account_runtime(
+    account: RuntimeChatGptAccount,
+    agent: Option<AgentIdentityCredential>,
+) -> GatewayRuntime {
     GatewayRuntime::from_mixed_pool(
         Vec::new(),
-        vec![quota_account(snapshot)],
+        vec![account],
         vec![RuntimeMixedLocalKey {
             key: key("key-1", "local-secret"),
             enabled: true,

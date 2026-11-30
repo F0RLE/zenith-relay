@@ -1,5 +1,6 @@
 use super::UsageEvent;
 use crate::WireApi;
+use crate::protocol::request_controls::{bridge_effort_for_budget, explicit_reasoning_effort};
 use serde_json::Value;
 /// Whitelisted reasoning effort metadata for one Usage event.
 ///
@@ -32,7 +33,10 @@ impl ReasoningEffortDiagnostics {
     ) -> Self {
         Self {
             requested: observed_reasoning_effort(client_body, client_wire_api),
-            effective: normalized_value(upstream_body.get("reasoning_effort")),
+            effective: upstream_body
+                .get("reasoning_effort")
+                .and_then(Value::as_str)
+                .and_then(normalize_reasoning_effort),
         }
     }
 
@@ -43,43 +47,26 @@ impl ReasoningEffortDiagnostics {
 }
 
 fn observed_reasoning_effort(request: &Value, wire_api: WireApi) -> Option<String> {
-    let effort = match wire_api {
-        WireApi::Responses => request.pointer("/reasoning/effort"),
-        WireApi::ChatCompletions => request.get("reasoning_effort"),
-        WireApi::Messages => request.pointer("/output_config/effort"),
-        WireApi::Gemini => request.pointer("/generationConfig/thinkingConfig/thinkingLevel"),
-        WireApi::GeminiInteractions => request.pointer("/generation_config/thinking_level"),
-    };
-    normalized_value(effort).or_else(|| {
-        let budget = match wire_api {
-            WireApi::Messages if request.pointer("/thinking/type")?.as_str()? == "disabled" => {
-                return Some("none".into());
-            }
-            WireApi::Messages if request.pointer("/thinking/type")?.as_str()? == "enabled" => {
-                request.pointer("/thinking/budget_tokens")
-            }
-            WireApi::Gemini => request.pointer("/generationConfig/thinkingConfig/thinkingBudget"),
-            _ => None,
-        }?
-        .as_u64()?;
-        match budget {
-            0 if wire_api == WireApi::Gemini => Some("none"),
-            1_024 => Some("minimal"),
-            4_096 => Some("low"),
-            8_192 => Some("medium"),
-            16_384 => Some("high"),
-            24_576 => Some("xhigh"),
-            32_000 => Some("max"),
-            _ => None,
-        }
-        .map(str::to_owned)
-    })
+    explicit_reasoning_effort(request, wire_api)
+        .and_then(normalize_reasoning_effort)
+        .or_else(|| implicit_reasoning_effort(request, wire_api))
 }
 
-fn normalized_value(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .and_then(normalize_reasoning_effort)
+fn implicit_reasoning_effort(request: &Value, wire_api: WireApi) -> Option<String> {
+    let budget = match wire_api {
+        WireApi::Messages => match request.pointer("/thinking/type")?.as_str()? {
+            "disabled" => return Some("none".into()),
+            "enabled" => request.pointer("/thinking/budget_tokens"),
+            _ => None,
+        },
+        WireApi::Gemini => request.pointer("/generationConfig/thinkingConfig/thinkingBudget"),
+        _ => None,
+    }?
+    .as_u64()?;
+    if budget == 0 && wire_api == WireApi::Messages {
+        return None;
+    }
+    bridge_effort_for_budget(budget).map(str::to_owned)
 }
 
 /// Returns a canonical diagnostic effort value, rejecting arbitrary text.

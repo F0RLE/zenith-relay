@@ -17,7 +17,10 @@ fn ambiguous_routes_use_expiry_display_priority_without_fabricating_dispatch_ord
         valid_until_ms: now + 1_000,
         reset_credits: None,
     };
-    scheduler.set_spend_deadlines(BTreeMap::from([("urgent".into(), deadline)]));
+    scheduler.set_account_scheduling_resources(AccountSchedulingResources {
+        spend_deadlines: BTreeMap::from([("urgent".into(), deadline)]),
+        ..Default::default()
+    });
     for mode in [
         crate::PoolRoutingMode::Automatic,
         crate::PoolRoutingMode::SubscriptionExpiry,
@@ -73,7 +76,10 @@ fn subscription_expiry_display_orders_exact_dates_within_one_band() {
             },
         );
     }
-    scheduler.set_spend_deadlines(deadlines);
+    scheduler.set_account_scheduling_resources(AccountSchedulingResources {
+        spend_deadlines: deadlines,
+        ..Default::default()
+    });
     let mut policy = scheduler.migrated_pool_routing();
     policy.mode = crate::PoolRoutingMode::SubscriptionExpiry;
     scheduler.set_pool_routing(policy).unwrap();
@@ -103,10 +109,10 @@ fn runtime_display_groups_nonurgent_dates_independently_of_reset_budgets() {
         expires_at_ms: 100 + 17 * 86_400_000,
         ..deadline
     };
-    scheduler.set_spend_deadlines(BTreeMap::from([
-        ("a".into(), later),
-        ("b".into(), deadline),
-    ]));
+    scheduler.set_account_scheduling_resources(AccountSchedulingResources {
+        spend_deadlines: BTreeMap::from([("a".into(), later), ("b".into(), deadline)]),
+        ..Default::default()
+    });
     assert_eq!(scheduler.runtime_order(100)[0].candidate_id, "b");
     assert!(
         scheduler
@@ -119,10 +125,10 @@ fn runtime_display_groups_nonurgent_dates_independently_of_reset_budgets() {
         observed_at_ms: 100,
         valid_until_ms: 500,
     });
-    scheduler.set_spend_deadlines(BTreeMap::from([
-        ("a".into(), later),
-        ("b".into(), deadline),
-    ]));
+    scheduler.set_account_scheduling_resources(AccountSchedulingResources {
+        spend_deadlines: BTreeMap::from([("a".into(), later), ("b".into(), deadline)]),
+        ..Default::default()
+    });
     assert_eq!(scheduler.runtime_order(100)[0].candidate_id, "b");
     assert_eq!(scheduler.runtime_order(501)[0].candidate_id, "b");
     assert_eq!(scheduler.runtime_order(1_001)[0].candidate_id, "a");

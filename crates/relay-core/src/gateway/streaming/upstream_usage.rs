@@ -1,32 +1,40 @@
 use super::*;
+use crate::gateway::response::apply_json_response_usage;
 
 /// Inspect native counters and identity before an adapter changes their representation.
-pub(in crate::gateway) struct UpstreamUsage {
+pub(super) struct UpstreamUsage {
     pending: Vec<u8>,
     event: UsageEvent,
     usage_snapshot: Option<Value>,
-    usage_revision: u64,
     expected_model: Option<String>,
     rejection: Option<&'static str>,
     finished: bool,
     timing: Option<(Instant, super::super::response::BufferedResponseTiming)>,
     observed_started: Option<Instant>,
     generation_reset: bool,
+    failure: Option<StreamFailureObservation>,
+}
+
+struct StreamFailureObservation {
+    category: &'static str,
+    status: Option<StatusCode>,
+    hint: RateLimitBodyHint,
+    details: Option<crate::usage::UpstreamErrorDetails>,
 }
 
 impl UpstreamUsage {
-    pub(in crate::gateway) fn new(event: UsageEvent, expected_model: Option<String>) -> Self {
+    pub(super) fn new(event: UsageEvent, expected_model: Option<String>) -> Self {
         Self {
             pending: Vec::new(),
             event,
             usage_snapshot: None,
-            usage_revision: 0,
             expected_model,
             rejection: None,
             finished: false,
             timing: None,
             observed_started: None,
             generation_reset: false,
+            failure: None,
         }
     }
 
@@ -46,6 +54,7 @@ impl UpstreamUsage {
 
     pub(super) fn reset_generation(&mut self) {
         self.finished = false;
+        self.failure = None;
         self.generation_reset = true;
         if let Some((_, timing)) = &mut self.timing {
             *timing = super::super::response::BufferedResponseTiming::default();
@@ -76,15 +85,11 @@ impl UpstreamUsage {
         self.event.tool_use.provider_usage = None;
     }
 
-    pub(super) fn finish_json_generation(&mut self, bytes: &[u8]) {
-        if let Ok(payload) = serde_json::from_slice::<Value>(bytes) {
-            self.event.observe_response_metadata(&payload);
-            self.event.tool_use.observe_provider_usage(&payload);
-            self.event.tool_use.observe_upstream_response(&payload);
-            self.event.applied_service_tier = response_service_tier(&payload);
-            if let Some(usage) = find_usage(&payload) {
-                apply_usage(&mut self.event, usage);
-            }
+    pub(super) fn finish_json_generation(&mut self, payload: Option<&Value>) {
+        if let Some(payload) = payload {
+            self.event.tool_use.observe_provider_usage(payload);
+            self.event.tool_use.observe_upstream_response(payload);
+            apply_json_response_usage(&mut self.event, payload);
         }
         // JSON gives a real terminal arrival, not an incremental first token.
         if let Some((started, timing)) = &mut self.timing {
@@ -116,10 +121,16 @@ impl UpstreamUsage {
                 "Upstream stream event is invalid"
             }
         }});
+        self.failure = Some(StreamFailureObservation {
+            category,
+            status: Some(upstream_failure_status(category)),
+            hint: RateLimitBodyHint::default(),
+            details: Some(crate::usage::UpstreamErrorDetails::from_value(None, &error)),
+        });
         Bytes::from(format!("data: {error}\n\n"))
     }
 
-    pub(in crate::gateway) fn observe(&mut self, bytes: &[u8]) -> bool {
+    pub(super) fn observe(&mut self, bytes: &[u8]) -> bool {
         let bytes = if self.pending.is_empty()
             && self.timing.is_none()
             && self.observed_started.is_none()
@@ -138,18 +149,7 @@ impl UpstreamUsage {
         if self.finished || bytes.is_empty() {
             return true;
         }
-        if let Some(started) = self.observed_started
-            && let Some(transport) = self
-                .event
-                .routing
-                .as_mut()
-                .and_then(|r| r.transport.as_mut())
-        {
-            transport
-                .stream_response
-                .get_or_insert_default()
-                .observe_body(true, started.elapsed().as_millis() as u64);
-        }
+        self.observe_body();
         let pending = crate::protocol::push_pending_sse_frames(
             std::mem::take(&mut self.pending),
             bytes,
@@ -167,6 +167,21 @@ impl UpstreamUsage {
         self.rejection.is_none()
     }
 
+    pub(super) fn observe_body(&mut self) {
+        if let Some(started) = self.observed_started
+            && let Some(transport) = self
+                .event
+                .routing
+                .as_mut()
+                .and_then(|routing| routing.transport.as_mut())
+        {
+            transport
+                .stream_response
+                .get_or_insert_default()
+                .observe_body(true, started.elapsed().as_millis() as u64);
+        }
+    }
+
     fn observe_frame(&mut self, frame: &[u8]) {
         if self.finished {
             return;
@@ -179,18 +194,7 @@ impl UpstreamUsage {
                     .as_mut()
                     .and_then(|routing| routing.transport.as_mut())
             {
-                let elapsed_ms = started.elapsed().as_millis() as u64;
-                let timing = transport.stream_response.get_or_insert_default();
-                timing.observe_event(true, delta.nonempty_text, elapsed_ms);
-                timing.observe_delta(
-                    delta.output_text,
-                    delta.tool_arguments,
-                    delta.nonempty_text,
-                    elapsed_ms,
-                );
-                if delta.reasoning_text {
-                    timing.observe_reasoning_delta(delta.nonempty_text, elapsed_ms);
-                }
+                delta.observe_sse_timing(transport, started.elapsed().as_millis() as u64);
             }
             if delta.nonempty_text
                 && let Some((started, timing)) = &mut self.timing
@@ -204,6 +208,23 @@ impl UpstreamUsage {
 
     fn observe_full_frame(&mut self, frame: &[u8]) {
         let parsed = parse_sse_event(frame);
+        self.observe_decoded(&parsed);
+        if parsed.rejects_served_model(self.expected_model.as_deref()) {
+            self.rejection = Some(error_codes::UPSTREAM_ROUTE_DEGRADED);
+        }
+    }
+
+    pub(super) fn observe_decoded(&mut self, parsed: &TerminalEvent) {
+        if parsed.outcome == Some(TerminalOutcome::Failure) {
+            self.failure = Some(StreamFailureObservation {
+                category: parsed
+                    .error_category
+                    .unwrap_or(error_codes::UPSTREAM_TERMINAL),
+                status: parsed.error_status,
+                hint: parsed.cooldown_hint,
+                details: parsed.upstream_error.clone(),
+            });
+        }
         if let Some(payload) = parsed.event_payload.as_ref() {
             self.event.observe_response_metadata(payload);
             self.event.tool_use.observe_provider_usage(payload);
@@ -214,27 +235,13 @@ impl UpstreamUsage {
                     .as_mut()
                     .and_then(|routing| routing.transport.as_mut())
             {
-                let timing = transport.stream_response.get_or_insert_default();
-                let elapsed_ms = started.elapsed().as_millis() as u64;
-                timing.observe_event(
-                    parsed.valid,
-                    parsed.has_output_delta && !parsed.is_compaction,
-                    elapsed_ms,
-                );
-                timing.observe_reasoning(payload, elapsed_ms);
-                timing.observe_output(payload, elapsed_ms);
+                parsed.observe_sse_timing(transport, started.elapsed().as_millis() as u64);
             }
         }
-        if parsed.outcome.is_some() {
-            // Gemini can report final candidate status before a separate usage chunk.
-            self.finished = !parsed
-                .event_payload
-                .as_ref()
-                .is_some_and(crate::protocol::gemini_incomplete);
-        }
+        self.finished = parsed.ends_usage_stream();
         if let Some((started, timing)) = self.timing.as_mut() {
             let elapsed = started.elapsed().as_millis() as u64;
-            timing.observe(&parsed, elapsed);
+            timing.observe(parsed, elapsed);
             if parsed.outcome.is_some() {
                 timing.finish(elapsed);
                 if let Some(payload) = parsed.event_payload.as_ref() {
@@ -242,30 +249,16 @@ impl UpstreamUsage {
                 }
             }
         }
-        if let Some(usage) = &parsed.usage {
-            self.usage_revision = self.usage_revision.saturating_add(1);
-            crate::protocol::merge_usage(&mut self.usage_snapshot, usage);
-            if let Some(snapshot) = &self.usage_snapshot {
-                apply_usage(&mut self.event, snapshot);
-            }
-        }
+        apply_stream_usage(
+            &mut self.event,
+            &mut self.usage_snapshot,
+            parsed.reported_usage(),
+        );
         if parsed.applied_service_tier.is_some() {
-            self.event.applied_service_tier = parsed.applied_service_tier;
+            self.event
+                .applied_service_tier
+                .clone_from(&parsed.applied_service_tier);
         }
-        if self.expected_model.as_deref().is_some_and(|expected| {
-            parsed
-                .event_payload
-                .as_ref()
-                .is_some_and(|served_model| served_model_is_rejected(served_model, expected))
-        }) {
-            self.rejection = Some(error_codes::UPSTREAM_ROUTE_DEGRADED);
-        }
-    }
-
-    pub(in crate::gateway) fn reported_usage(&self) -> Option<(u64, &Value)> {
-        self.usage_snapshot
-            .as_ref()
-            .map(|usage| (self.usage_revision, usage))
     }
 
     pub(super) fn apply_to(&self, event: &mut UsageEvent) {
@@ -329,6 +322,23 @@ impl UpstreamUsage {
         event
             .applied_service_tier
             .clone_from(&self.event.applied_service_tier);
+    }
+
+    pub(super) fn apply_failure(&self, event: &mut UsageEvent, hint: &mut RateLimitBodyHint) {
+        if let Some(failure) = &self.failure
+            && !event.success
+            && event.error_category.as_deref() != Some(error_codes::CLIENT_CANCELLED)
+        {
+            event.error_category = Some(failure.category.into());
+            if let Some(status) = failure.status {
+                event.http_status = status.as_u16();
+            }
+            event.upstream_error = failure.details.clone().map(|mut details| {
+                details.http_status.get_or_insert(self.event.http_status);
+                details
+            });
+            *hint = failure.hint;
+        }
     }
 }
 
@@ -398,7 +408,7 @@ mod tests {
             assert_eq!(event.reasoning_tokens, expected);
             assert_eq!(event.output_tokens, Some(20));
             capture.reset_generation();
-            capture.finish_json_generation(&body);
+            capture.finish_json_generation(Some(&response));
             capture.apply_to(&mut event);
             assert_eq!(event.reasoning_tokens, expected);
         }
@@ -440,7 +450,7 @@ mod tests {
             for _ in 0..depth {
                 response = json!({"response":response});
             }
-            capture.finish_json_generation(&serde_json::to_vec(&response).unwrap());
+            capture.finish_json_generation(Some(&response));
             capture.apply_to(&mut event);
             assert_eq!(event.input_tokens, Some(20), "depth={depth}");
             assert_eq!(event.output_tokens, Some(3));
@@ -461,7 +471,7 @@ mod tests {
                 Some(&7)
             );
             capture.reset_generation();
-            capture.finish_json_generation(br#"{"status":"completed"}"#);
+            capture.finish_json_generation(Some(&json!({"status":"completed"})));
             capture.apply_to(&mut event);
             assert_eq!(event.input_tokens, None);
             assert_eq!(event.applied_service_tier, None);
@@ -493,8 +503,9 @@ mod tests {
         assert_eq!(details.cache_write_tokens_by_ttl.get("5m"), Some(&12));
         assert!(event.tool_use.has_evidence());
         capture.reset_generation();
-        capture
-            .finish_json_generation(br#"{"usage":{"server_tool_use":{"web_fetch_requests":0}}}"#);
+        capture.finish_json_generation(Some(
+            &json!({"usage":{"server_tool_use":{"web_fetch_requests":0}}}),
+        ));
         capture.apply_to(&mut event);
         let details = event.tool_use.provider_usage.as_ref().unwrap();
         assert_eq!(details.server_tool_calls.get("web_fetch"), Some(&0));
@@ -617,7 +628,9 @@ mod tests {
         );
         assert_eq!(event.output_tokens, Some(2));
         capture.reset_generation();
-        capture.finish_json_generation(br#"{"model":"synthetic-next","usage":{"input_tokens":3}}"#);
+        capture.finish_json_generation(Some(
+            &json!({"model":"synthetic-next","usage":{"input_tokens":3}}),
+        ));
         capture.apply_to(&mut event);
         assert_eq!(
             event
@@ -851,7 +864,7 @@ mod tests {
         capture.reset_generation();
         capture.apply_to(&mut event);
         assert_eq!(event.tool_use.upstream_tool_call_count, None);
-        capture.finish_json_generation(br#"{"status":"completed","output":[]}"#);
+        capture.finish_json_generation(Some(&json!({"status":"completed","output":[]})));
         capture.apply_to(&mut event);
         assert_eq!(event.tool_use.upstream_tool_call_count, Some(0));
         assert_eq!(event.tool_use.tool_calls_ready_ms, None);
@@ -869,7 +882,7 @@ mod tests {
         assert!(first.ttft_ms.is_some_and(|first| first >= 100));
 
         capture.reset_generation();
-        capture.finish_json_generation(br#"{"status":"completed","output":[]}"#);
+        capture.finish_json_generation(Some(&json!({"status":"completed","output":[]})));
         let mut second = crate::gateway::test_support::test_usage_event();
         capture.apply_to(&mut second);
         assert_eq!(

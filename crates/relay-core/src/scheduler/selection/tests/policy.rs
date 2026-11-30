@@ -58,6 +58,43 @@ fn weighted_round_robin_shares_are_per_physical_member_not_protocol_alias() {
 }
 
 #[test]
+fn projection_keeps_member_namespaces_and_stable_route_preference() {
+    let mut scheduler = PoolScheduler::new();
+    let mut account = oauth_candidate("account-route");
+    account.account_id = Some("shared-id".into());
+    let mut alias = candidate("api-alias");
+    alias.source_id = "shared-id".into();
+    alias.protocol = WireApi::ChatCompletions;
+    let mut native = candidate("api-native");
+    native.source_id = alias.source_id.clone();
+    for route in [native, account, alias] {
+        scheduler.upsert(route);
+    }
+
+    for (native_preferred, expected) in [(false, "api-alias"), (true, "api-native")] {
+        scheduler.set_native_route("api-native", native_preferred);
+        let request = scheduler
+            .prepare_rotation_request(
+                &SelectionRequest {
+                    model: "gpt-5",
+                    allowed_protocols: &[WireApi::Responses, WireApi::ChatCompletions],
+                    scope: &CandidateScope::default(),
+                    tried: &HashSet::new(),
+                    response_affinity_key: None,
+                    prompt_affinity_key: None,
+                    now_ms: 100,
+                },
+                RotationOperation::Text,
+            )
+            .unwrap();
+        assert_eq!(
+            request.allowed_candidates,
+            Some(BTreeSet::from(["account-route".into(), expected.into()]))
+        );
+    }
+}
+
+#[test]
 fn strategy_changes_keep_active_owners_and_existing_cooldowns() {
     let mut scheduler = mixed(PoolRoutingMode::Automatic);
     let lease = scheduler

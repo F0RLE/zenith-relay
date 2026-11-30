@@ -1,6 +1,7 @@
 //! Provider sign-in and renewal, independent of Desktop windows and storage.
 
 pub mod authority;
+mod claims;
 pub mod credentials;
 pub mod import;
 pub mod monitoring;
@@ -11,6 +12,12 @@ pub mod reset_credits;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::Rng;
+
+const MAX_OAUTH_TOKEN_BYTES: usize = 64 * 1024;
+
+fn valid_secret_text(text: &str, max_bytes: usize) -> bool {
+    !text.is_empty() && text.len() <= max_bytes && !text.bytes().any(|byte| byte.is_ascii_control())
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LimitedBodyError {

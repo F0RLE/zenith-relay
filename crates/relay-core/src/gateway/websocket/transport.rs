@@ -12,6 +12,7 @@ use tungstenite::handshake::{client::generate_key, derive_accept_key};
 use tungstenite::protocol::{Role, WebSocketConfig};
 
 mod deflate;
+pub(crate) use deflate::HOSTED_COMPRESSION_THRESHOLD;
 
 type Socket = async_tungstenite::WebSocketStream<tokio_util::compat::Compat<reqwest::Upgraded>>;
 
@@ -19,7 +20,7 @@ type Socket = async_tungstenite::WebSocketStream<tokio_util::compat::Compat<reqw
 pub(crate) struct UpgradeResponse {
     response: Response,
     accept: String,
-    offered_deflate: bool,
+    deflate_offer: Option<deflate::Offer>,
 }
 
 impl std::ops::Deref for UpgradeResponse {
@@ -31,16 +32,22 @@ impl std::ops::Deref for UpgradeResponse {
 }
 
 pub(crate) async fn upgrade(builder: reqwest::RequestBuilder) -> Result<UpgradeResponse, ()> {
-    upgrade_with_extensions(builder, false).await
+    upgrade_with_extensions(builder, None).await
 }
 
 pub(crate) async fn upgrade_siwc(builder: reqwest::RequestBuilder) -> Result<UpgradeResponse, ()> {
-    upgrade_with_extensions(builder, true).await
+    upgrade_with_extensions(builder, Some(deflate::Offer::Siwc)).await
+}
+
+pub(crate) async fn upgrade_hosted(
+    builder: reqwest::RequestBuilder,
+) -> Result<UpgradeResponse, ()> {
+    upgrade_with_extensions(builder, Some(deflate::Offer::Hosted)).await
 }
 
 async fn upgrade_with_extensions(
     builder: reqwest::RequestBuilder,
-    offered_deflate: bool,
+    deflate_offer: Option<deflate::Offer>,
 ) -> Result<UpgradeResponse, ()> {
     let (client, request) = builder.build_split();
     let mut request = request.map_err(|_| ())?;
@@ -57,8 +64,8 @@ async fn upgrade_with_extensions(
     headers.insert(UPGRADE, "websocket".parse().map_err(|_| ())?);
     headers.insert(SEC_WEBSOCKET_VERSION, "13".parse().map_err(|_| ())?);
     headers.insert(SEC_WEBSOCKET_KEY, key.parse().map_err(|_| ())?);
-    if offered_deflate {
-        headers.insert(SEC_WEBSOCKET_EXTENSIONS, deflate::offer());
+    if let Some(offer) = deflate_offer {
+        headers.insert(SEC_WEBSOCKET_EXTENSIONS, offer.header());
     } else {
         headers.remove(SEC_WEBSOCKET_EXTENSIONS);
     }
@@ -66,7 +73,7 @@ async fn upgrade_with_extensions(
     Ok(UpgradeResponse {
         response: client.execute(request).await.map_err(|_| ())?,
         accept: derive_accept_key(key.as_bytes()),
-        offered_deflate,
+        deflate_offer,
     })
 }
 
@@ -76,17 +83,28 @@ impl UpgradeResponse {
     }
 
     pub(crate) async fn into_websocket(self) -> Result<UpstreamWebSocket, ()> {
-        let extension = validate_handshake(&self.response, &self.accept, self.offered_deflate)?;
+        self.into_websocket_with_limit(super::MAX_WEBSOCKET_MESSAGE_BYTES)
+            .await
+    }
+
+    pub(crate) async fn into_websocket_with_limit(
+        self,
+        limit: usize,
+    ) -> Result<UpstreamWebSocket, ()> {
+        let extension = validate_handshake(&self.response, &self.accept, self.deflate_offer)?;
         let upgraded = self.response.upgrade().await.map_err(|_| ())?;
-        if let Some(extension) = extension {
-            let socket = deflate::Socket::new(upgraded, extension)?;
+        if let Some((offer, extension)) = extension {
+            let socket = deflate::Socket::new(upgraded, offer, extension, limit)?;
             return Ok(UpstreamWebSocket {
                 inner: SocketKind::Deflate(Box::new(socket)),
             });
         }
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(super::MAX_WEBSOCKET_MESSAGE_BYTES))
-            .max_frame_size(Some(super::MAX_WEBSOCKET_MESSAGE_BYTES));
+        let mut config = WebSocketConfig::default()
+            .max_message_size(Some(limit))
+            .max_frame_size(Some(limit));
+        if self.deflate_offer == Some(deflate::Offer::Hosted) {
+            config = config.read_buffer_size(8 * 1024);
+        }
         let socket = Socket::from_raw_socket(upgraded.compat(), Role::Client, Some(config)).await;
         Ok(UpstreamWebSocket {
             inner: SocketKind::Identity(Box::new(socket)),
@@ -97,8 +115,8 @@ impl UpgradeResponse {
 fn validate_handshake(
     response: &Response,
     accept: &str,
-    offered_deflate: bool,
-) -> Result<Option<&'static str>, ()> {
+    deflate_offer: Option<deflate::Offer>,
+) -> Result<Option<(deflate::Offer, &'static str)>, ()> {
     let headers = response.headers();
     let connection_upgrade = headers.get_all(CONNECTION).iter().any(|value| {
         value.to_str().is_ok_and(|tokens| {
@@ -122,7 +140,7 @@ fn validate_handshake(
     {
         return Err(());
     }
-    deflate::accepted(headers, offered_deflate)
+    deflate::accepted(headers, deflate_offer)
 }
 
 pub(crate) struct UpstreamWebSocket {
@@ -141,7 +159,10 @@ pub(crate) struct SentPayload {
 
 impl UpstreamWebSocket {
     pub(crate) fn compression_candidate(&self, json_bytes: usize) -> bool {
-        matches!(self.inner, SocketKind::Deflate(_)) && json_bytes >= deflate::COMPRESSION_THRESHOLD
+        match &self.inner {
+            SocketKind::Identity(_) => false,
+            SocketKind::Deflate(socket) => socket.compression_candidate(json_bytes),
+        }
     }
 
     pub(crate) async fn send_request(&mut self, payload: String) -> Result<SentPayload, ()> {

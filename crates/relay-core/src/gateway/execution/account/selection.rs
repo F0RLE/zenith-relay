@@ -1,14 +1,6 @@
-use super::super::super::now_ms;
 use super::super::request::should_wait_for_candidate_availability;
-use super::super::state::{AttemptState, ContinuationState, RetryState};
-use super::super::{
-    CandidateRetryContext, ContinuationReset, reset_materialized_continuation,
-    wait_for_candidate_retry, wait_for_recovery,
-};
-use crate::GatewayRuntime;
-use crate::WireApi;
-use crate::runtime::AuthenticatedKey;
-use crate::scheduler::rotation::SharedRequestBudget;
+use super::super::state::AttemptState;
+use super::super::{CandidateRecovery, ContinuationReset, reset_materialized_continuation};
 use axum::body::Body;
 use axum::http::Response;
 use serde_json::Value;
@@ -20,121 +12,73 @@ pub(super) enum AccountSelectionMiss {
 }
 
 pub(super) struct AccountSelectionMissInput<'a> {
-    pub(super) budget: &'a SharedRequestBudget,
-    pub(super) runtime: &'a GatewayRuntime,
-    pub(super) key: &'a AuthenticatedKey,
     pub(super) request: &'a mut Value,
-    pub(super) resolved_model: &'a str,
     pub(super) state: &'a mut AttemptState,
     pub(super) has_previous_response_id: bool,
-    pub(super) retry_context: &'a CandidateRetryContext<'a>,
+    pub(super) recovery: CandidateRecovery<'a>,
     pub(super) has_preparation_error: bool,
     pub(super) wait_for_candidate_availability: bool,
 }
 
-/// No account candidate is reserved for this attempt. Recover a pinned
-/// continuation, wait for the owner, or stop with the same response the loop
-/// used to return directly.
 pub(super) async fn handle_account_selection_miss(
     input: AccountSelectionMissInput<'_>,
 ) -> AccountSelectionMiss {
     let AccountSelectionMissInput {
-        budget,
-        runtime,
-        key,
         request,
-        resolved_model,
         state,
         has_previous_response_id,
-        retry_context,
+        recovery,
         has_preparation_error,
         wait_for_candidate_availability,
     } = input;
-    let has_unpaired_tool_output = state.continuation.has_unpaired_tool_output;
     let AttemptState {
-        retry: RetryState {
-            tried,
-            last_failure,
-            ..
-        },
-        continuation:
-            ContinuationState {
-                response_affinity_key,
-                requires_affinity_owner,
-                repairs,
-                ..
-            },
+        retry,
+        continuation,
     } = state;
-    let model_switch_reset_attempted = &mut repairs.model_switch_reset;
-    if let Some(error) = crate::gateway::errors::admission_error(budget) {
+    if let Some(error) = crate::gateway::errors::admission_error(recovery.budget) {
         return AccountSelectionMiss::Respond(error);
     }
-    if !*requires_affinity_owner
-        && runtime.release_unroutable_response_affinity(
-            key,
-            response_affinity_key,
-            resolved_model,
-            &[WireApi::Responses],
-            retry_context.exclusions,
-            now_ms(),
+    if recovery.release_soft_affinity(
+        continuation.requires_affinity_owner,
+        &mut continuation.response_affinity_key,
+    ) {
+        return AccountSelectionMiss::Continue;
+    }
+    if has_previous_response_id
+        && !continuation.has_unpaired_tool_output
+        && !continuation.repairs.model_switch_reset
+        && recovery.owner_lacks_route(continuation.response_affinity_key.as_deref())
+        && reset_materialized_continuation(
+            &mut ContinuationReset {
+                attempted: &mut continuation.repairs.model_switch_reset,
+                response_affinity_key: &mut continuation.response_affinity_key,
+                requires_affinity_owner: &mut continuation.requires_affinity_owner,
+            },
+            true,
+            recovery.runtime,
+            &recovery.key.id,
+            request,
+            recovery.resolved_model,
         )
     {
         return AccountSelectionMiss::Continue;
     }
-    // Account-only continuations are pinned to their creating account while it
-    // remains in the key scope. If pool membership removes that owner, drop
-    // the opaque response id once so another account can continue the chat
-    // instead of waiting forever on an impossible affinity selection.
-    // Temporary health, quota, and cooldown misses remain retryable on the
-    // original owner.
-    if has_previous_response_id && !has_unpaired_tool_output && !*model_switch_reset_attempted {
-        let owner_supports_route = response_affinity_key.as_deref().and_then(|affinity_key| {
-            runtime.response_affinity_owner_supports_route(
-                key,
-                affinity_key,
-                resolved_model,
-                &[WireApi::Responses],
-                now_ms(),
-            )
-        });
-        if reset_materialized_continuation(
-            &mut ContinuationReset {
-                attempted: model_switch_reset_attempted,
-                response_affinity_key,
-                requires_affinity_owner,
-            },
-            owner_supports_route == Some(false),
-            runtime,
-            &key.id,
-            request,
-            resolved_model,
-        ) {
-            return AccountSelectionMiss::Continue;
-        }
-    }
-    if wait_for_recovery(
-        budget,
-        retry_context,
-        tried,
-        response_affinity_key.as_deref(),
-    )
-    .await
+    let affinity_key = continuation.response_affinity_key.as_deref();
+    if recovery
+        .wait_for_recovery(&mut retry.tried, affinity_key)
+        .await
     {
         return AccountSelectionMiss::Continue;
     }
     if should_wait_for_candidate_availability(
         wait_for_candidate_availability,
-        last_failure,
+        &retry.last_failure,
         has_preparation_error,
         has_previous_response_id,
     ) {
-        if !wait_for_candidate_retry(
-            budget,
-            retry_context,
-            tried,
-            response_affinity_key.as_deref(),
-        )
-        .await
+        if !recovery
+            .wait_for_candidate_retry(&mut retry.tried, affinity_key)
+            .await
         {
             return AccountSelectionMiss::Stop {
                 retry_window_expired: true,

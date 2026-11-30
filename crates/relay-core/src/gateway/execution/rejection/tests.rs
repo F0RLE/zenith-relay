@@ -1,4 +1,25 @@
-use super::*;
+use super::{
+    AdapterError, AttemptFailure, HeaderMap, RejectionBody, StatusCode, mark_adapter_failure,
+    observe_upstream_rejection,
+};
+
+#[test]
+fn upstream_usage_and_preserved_error_share_body_but_not_header_request_id() {
+    let body = RejectionBody::new(br#"{"error":{"code":"synthetic_error","message":"Invalid field: temperature"},"usage":{"input_tokens":7,"output_tokens":2,"total_tokens":9}}"#);
+    let mut headers = HeaderMap::new();
+    headers.insert("x-request-id", "req_synthetic_header".parse().unwrap());
+    let failure =
+        AttemptFailure::from_rejection(StatusCode::UNPROCESSABLE_ENTITY, &body, Some(&headers));
+    let mut event = crate::gateway::test_support::test_usage_event();
+    event.http_status = 422;
+    let preserved = observe_upstream_rejection(&mut event, &body, &failure, &headers).unwrap();
+    assert_eq!(preserved.message, "Invalid field: temperature");
+    assert_eq!(preserved.code, "synthetic_error");
+    assert_eq!(event.total_tokens, Some(9));
+    let details = event.upstream_error.unwrap();
+    assert_eq!(details.http_status, Some(422));
+    assert_eq!(details.request_id.as_deref(), Some("req_synthetic_header"));
+}
 
 #[test]
 fn adapter_failure_preserves_usage_and_static_reason_without_overwriting_provider_error() {

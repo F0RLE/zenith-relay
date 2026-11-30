@@ -77,11 +77,10 @@ fn concurrent_source_edits_keep_routing_and_recovery_configuration_from_the_same
 #[test]
 fn rejected_source_batch_preserves_routing_and_recovery_configuration() {
     let runtime = GatewayRuntime::from_pool(
-        vec![RuntimeSource::unrestricted(source(
-            "source-1",
-            "synthetic-key",
-            &["model-a"],
-        ))],
+        ["source-1", "removed-source"]
+            .into_iter()
+            .map(|id| RuntimeSource::unrestricted(source(id, "synthetic-key", &["model-a"])))
+            .collect(),
         vec![RuntimeLocalKey::unrestricted(key(
             "key-1",
             "synthetic-local-key",
@@ -91,6 +90,7 @@ fn rejected_source_batch_preserves_routing_and_recovery_configuration() {
     )
     .unwrap();
     assert!(runtime.update_source_policy("source-1", policy(1), 1));
+    assert!(runtime.remove_candidate("removed-source"));
     assert!(!runtime.update_source_policies(&[
         RuntimeSourcePolicyUpdate {
             source_id: "source-1".into(),
@@ -98,7 +98,7 @@ fn rejected_source_batch_preserves_routing_and_recovery_configuration() {
             recovery_delay_seconds: 2
         },
         RuntimeSourcePolicyUpdate {
-            source_id: "missing-source".into(),
+            source_id: "removed-source".into(),
             policy: policy(3),
             recovery_delay_seconds: 3
         },

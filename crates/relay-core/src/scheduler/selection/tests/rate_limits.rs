@@ -1,17 +1,20 @@
 use super::*;
 
-fn observe(scheduler: &mut PoolScheduler, member: &str, bucket: u8, model: &str, now: u64) {
-    scheduler.observe_shared_rate_limit(
-        member,
-        [bucket; 32],
-        CooldownRequest {
-            scope: model,
-            retry_at_ms: now + 2,
-            reason: CooldownReason::RateLimit,
-            provider_clock: None,
-        },
-        now,
-    );
+fn observe(scheduler: &mut PoolScheduler, member: &str, bucket: u8, model: &str, now: u64) -> bool {
+    scheduler
+        .observe_shared_rate_limit(
+            member,
+            [bucket; 32],
+            CooldownRequest {
+                scope: model,
+                retry_at_ms: now + 2,
+                reason: CooldownReason::RateLimit,
+                provider_clock: None,
+            },
+            now,
+        )
+        .unwrap()
+        .repeated
 }
 
 fn pool() -> PoolScheduler {
@@ -25,9 +28,13 @@ fn pool() -> PoolScheduler {
 #[test]
 fn shared_rate_limits_only_block_confirmed_members_of_the_same_model_and_bucket() {
     let mut scheduler = pool();
-    observe(&mut scheduler, "a", 1, "gpt-5", 100);
-    observe(&mut scheduler, "b", 1, "gpt-5", 200);
-    observe(&mut scheduler, "c", 2, "gpt-5", 300);
+    let mut first = scheduler.candidate("a").unwrap().clone();
+    first.quota = CandidateQuota::Available(6_200);
+    first.quota_reset_at_ms = Some(900_000);
+    scheduler.upsert(first);
+    assert!(!observe(&mut scheduler, "a", 1, "gpt-5", 100));
+    assert!(observe(&mut scheduler, "b", 1, "gpt-5", 200));
+    assert!(!observe(&mut scheduler, "c", 2, "gpt-5", 300));
     assert_eq!(scheduler.candidate("a").unwrap().cooldowns["gpt-5"], 5_200);
     assert_eq!(scheduler.candidate("b").unwrap().cooldowns["gpt-5"], 5_200);
     observe(&mut scheduler, "a", 1, "gpt-5", 6_000);
@@ -39,6 +46,9 @@ fn shared_rate_limits_only_block_confirmed_members_of_the_same_model_and_bucket(
     }
     assert_eq!(scheduler.candidate("c").unwrap().cooldowns["gpt-5"], 5_300);
     assert!(scheduler.candidate("unknown").unwrap().cooldowns.is_empty());
+    let first = scheduler.candidate("a").unwrap();
+    assert_eq!(first.quota, CandidateQuota::Available(6_200));
+    assert_eq!(first.quota_reset_at_ms, Some(900_000));
     observe(&mut scheduler, "a", 1, "gpt-other", 6_100);
     assert!(
         !scheduler
@@ -64,7 +74,7 @@ fn shared_rate_limit_backoff_grows_is_bounded_and_resets_after_recovery() {
         now += expected_delay;
     }
     scheduler.reset_shared_rate_limit_backoff("a", "gpt-5", now);
-    observe(&mut scheduler, "a", 1, "gpt-5", now + 1);
+    assert!(!observe(&mut scheduler, "a", 1, "gpt-5", now + 1));
     assert_eq!(
         scheduler.candidate("a").unwrap().cooldowns["gpt-5"],
         now + 5_001
@@ -75,7 +85,7 @@ fn shared_rate_limit_backoff_grows_is_bounded_and_resets_after_recovery() {
 fn shared_rate_limit_preserves_long_provider_deadlines() {
     let mut scheduler = pool();
     observe(&mut scheduler, "a", 1, "gpt-5", 100);
-    scheduler.observe_shared_rate_limit(
+    let pause = scheduler.observe_shared_rate_limit(
         "b",
         [1; 32],
         CooldownRequest {
@@ -86,6 +96,7 @@ fn shared_rate_limit_preserves_long_provider_deadlines() {
         },
         200,
     );
+    assert_eq!(pause.unwrap().retry_at_ms, 120_200);
     observe(&mut scheduler, "a", 1, "gpt-5", 300);
     for member in ["a", "b"] {
         assert_eq!(

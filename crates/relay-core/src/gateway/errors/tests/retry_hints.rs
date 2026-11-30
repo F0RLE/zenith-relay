@@ -245,13 +245,12 @@ async fn model_failure_preserves_provider_retry_after_over_shorter_source_delay(
                 StatusCode::SERVICE_UNAVAILABLE,
                 category,
                 &headers,
-                RateLimitBodyHint {
-                    retry_clock: body.map(|delay| {
+                RateLimitBodyHint::from_clock(
+                    body.map(|delay| {
                         crate::scheduler::ProviderClock::new(started + delay, Some(started))
                     }),
-                    global: false,
-                    ..Default::default()
-                },
+                    false,
+                ),
             );
             let retry_at = failure.retry_at_ms.unwrap();
             assert!(
@@ -336,15 +335,14 @@ async fn settlement_retains_clock_provenance_without_renewing_expired_evidence()
             let runtime = runtime(5);
             let lease = reserve(&runtime).await;
             let observed_ms = now_ms();
-            let observed = UNIX_EPOCH + Duration::from_millis(observed_ms);
             let settled_ms = observed_ms + 5_000;
-            let mut hint = cooldown::rate_limit_body_hint_value(
-                &serde_json::json!({"retry_after":seconds}),
-                observed,
+            let hint = RateLimitBodyHint::from_clock(
+                Some(crate::scheduler::ProviderClock::new(
+                    observed_ms + seconds * 1_000,
+                    known_observation.then_some(observed_ms),
+                )),
+                false,
             );
-            if !known_observation {
-                hint.retry_clock.as_mut().unwrap().observed_at_ms = None;
-            }
             let failure = AttemptFailure::classified_with_hint(
                 StatusCode::TOO_MANY_REQUESTS,
                 error_codes::UPSTREAM_RATE_LIMITED,
@@ -606,30 +604,39 @@ async fn model_failures_without_retry_hints_keep_their_recovery_policy() {
 }
 
 #[tokio::test]
-async fn degraded_route_pauses_the_whole_account() {
-    let runtime = runtime(5);
-    let started = now_ms();
-    let lease = reserve(&runtime).await;
-    let failure = settle_classified_failure(
-        &runtime,
-        &lease,
-        "model-a",
-        StatusCode::NOT_FOUND,
-        error_codes::UPSTREAM_ROUTE_DEGRADED,
-        &reqwest::header::HeaderMap::new(),
-        RateLimitBodyHint::default(),
-    );
-    let retry_at = failure.retry_at_ms.expect("degraded route cooldown");
-    assert!(retry_at >= started + 30 * 60_000);
-    assert_eq!(failure.cooldown_scope.as_deref(), Some("*"));
-    assert_eq!(
-        current_failure_state(&runtime, "source", "model-b").retry_at_ms,
-        Some(retry_at)
-    );
+async fn degraded_route_cooldown_scope_matches_for_observed_and_classified_failures() {
+    for (blocked, scope, delay) in [(true, "*", 30 * 60_000), (false, "model-a", 5_000)] {
+        for observed in [true, false] {
+            let runtime = runtime(5);
+            runtime.set_block_degraded_routes_enabled(blocked);
+            let started = now_ms();
+            let lease = reserve(&runtime).await;
+            let headers = HeaderMap::new();
+            let status = StatusCode::NOT_FOUND;
+            let category = error_codes::UPSTREAM_ROUTE_DEGRADED;
+            let hint = RateLimitBodyHint::default();
+            let failure = if observed {
+                let failure = AttemptFailure::classified_with_hint(status, category, hint);
+                settle_attempt_failure(&runtime, &lease, "model-a", &failure, &headers)
+            } else {
+                settle_classified_failure(
+                    &runtime, &lease, "model-a", status, category, &headers, hint,
+                )
+            };
+            let retry_at = failure.retry_at_ms.expect("degraded route cooldown");
+            assert!(retry_at >= started + delay);
+            assert!(retry_at <= now_ms() + delay);
+            assert_eq!(failure.cooldown_scope.as_deref(), Some(scope));
+            assert_eq!(
+                current_failure_state(&runtime, "source", "model-b").retry_at_ms,
+                blocked.then_some(retry_at)
+            );
+        }
+    }
 }
 
-#[tokio::test]
-async fn disabled_degraded_route_policy_does_not_pause_the_account() {
+#[test]
+fn disabled_degraded_route_policy_keeps_the_model_visible() {
     let runtime = runtime(5);
     runtime.set_block_degraded_routes_enabled(false);
     let key = runtime
@@ -645,22 +652,5 @@ async fn disabled_degraded_route_policy_does_not_pause_the_account() {
         runtime
             .resolve_model(&key, "gpt-6-astra-degrade2-luna-1p")
             .is_none()
-    );
-    runtime.set_block_degraded_routes_enabled(false);
-
-    let lease = reserve(&runtime).await;
-    let failure = settle_classified_failure(
-        &runtime,
-        &lease,
-        "model-a",
-        StatusCode::NOT_FOUND,
-        error_codes::UPSTREAM_ROUTE_DEGRADED,
-        &reqwest::header::HeaderMap::new(),
-        RateLimitBodyHint::default(),
-    );
-    assert_eq!(failure.cooldown_scope.as_deref(), Some("model-a"));
-    assert_eq!(
-        current_failure_state(&runtime, "source", "model-b").retry_at_ms,
-        None
     );
 }

@@ -1,9 +1,11 @@
 use super::super::errors::{
-    RateLimitBodyHint, classify_upstream_error, is_deactivated_workspace_value,
-    previous_response_not_found_value, rate_limit_body_hint_value, upstream_event_failure_category,
-    upstream_failure_status, upstream_status_from_value,
+    AttemptFailure, RateLimitBodyHint, classify_upstream_error, is_deactivated_workspace_value,
+    previous_response_not_found_value, rate_limit_body_hint_value, upstream_failure_status,
+    upstream_status_from_value,
 };
+use super::super::terminal::{TerminalClassification, TerminalOutcome, classify_terminal};
 use crate::error_codes;
+use crate::scheduler::rotation::ExecutionObservation;
 use axum::http::header::{HeaderName, HeaderValue, RETRY_AFTER};
 use axum::http::{HeaderMap, StatusCode};
 use serde_json::Value;
@@ -11,10 +13,10 @@ use serde_json::Value;
 #[derive(Default)]
 pub(super) struct EventTerminal {
     pub(super) upstream_error: Option<crate::usage::UpstreamErrorDetails>,
-    pub(super) outcome: Option<EventTerminalOutcome>,
+    pub(super) outcome: Option<TerminalOutcome>,
     // The current terminal is inspected for retry before its usage is ingested.
     pub(super) generation_evidence: bool,
-    /// Completed Responses object used to materialize a safe native replay.
+    /// Moved from the forwarded completion for native replay.
     pub(super) response: Option<Value>,
     pub(super) status: Option<StatusCode>,
     pub(super) error_category: Option<&'static str>,
@@ -24,53 +26,39 @@ pub(super) struct EventTerminal {
     pub(super) deactivated_workspace: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum EventTerminalOutcome {
-    Success,
-    Incomplete,
-    Failure,
+impl EventTerminal {
+    pub(super) fn attempt_failure(&self, client_visible_output: bool) -> AttemptFailure {
+        let mut failure = AttemptFailure::classified_with_hint(
+            terminal_failure_status(self.status),
+            self.error_category
+                .unwrap_or(error_codes::UPSTREAM_TERMINAL),
+            self.body_hint,
+        );
+        if client_visible_output {
+            failure.execution = ExecutionObservation::committed();
+        } else if self.generation_evidence {
+            failure.execution = ExecutionObservation::accepted();
+        }
+        failure
+    }
 }
 
 pub(super) fn event_terminal(event_payload: &Value) -> EventTerminal {
     let event_type = event_payload.get("type").and_then(Value::as_str);
-    let mut outcome = match event_type {
-        Some("response.completed" | "response.done") => Some(EventTerminalOutcome::Success),
-        Some("response.incomplete") => Some(EventTerminalOutcome::Incomplete),
-        Some("response.failed" | "response.cancelled" | "response.canceled" | "error") => {
-            Some(EventTerminalOutcome::Failure)
-        }
-        _ => None,
-    };
-    let completion =
-        crate::protocol::completion::ResponseCompletion::from_responses_event(event_payload);
-    let completion_error = match completion {
-        Some(crate::protocol::completion::ResponseCompletion::Invalid) => {
-            Some(error_codes::STREAM_INVALID)
-        }
-        Some(crate::protocol::completion::ResponseCompletion::Incomplete) => {
-            Some(error_codes::RESPONSE_INCOMPLETE)
-        }
-        _ => None,
-    };
-    if completion == Some(crate::protocol::completion::ResponseCompletion::Incomplete) {
-        outcome = Some(EventTerminalOutcome::Incomplete);
+    if event_type == Some("responsesapi.websocket_timing") {
+        return EventTerminal::default();
     }
-    let error_category =
-        upstream_event_failure_category(event_type, event_payload).or(completion_error);
-    if let Some(category) = error_category {
-        let explicitly_incomplete = outcome == Some(EventTerminalOutcome::Incomplete)
-            || matches!(event_type, Some("response.completed" | "response.done"))
-                && event_payload
-                    .pointer("/response/status")
-                    .and_then(Value::as_str)
-                    == Some("incomplete");
-        outcome = Some(
-            if category == error_codes::RESPONSE_INCOMPLETE && explicitly_incomplete {
-                EventTerminalOutcome::Incomplete
-            } else {
-                EventTerminalOutcome::Failure
-            },
-        );
+    let TerminalClassification {
+        outcome,
+        error_category,
+    } = classify_terminal(event_type, event_payload);
+    let generation_evidence =
+        crate::gateway::streaming::has_generation_evidence(event_payload, event_type);
+    if outcome.is_none() {
+        return EventTerminal {
+            generation_evidence,
+            ..EventTerminal::default()
+        };
     }
     let status = upstream_status_from_value(event_payload);
     let now = std::time::SystemTime::now();
@@ -78,14 +66,11 @@ pub(super) fn event_terminal(event_payload: &Value) -> EventTerminal {
     let body_hint =
         rate_limit_body_hint_value(event_payload, now).with_retry_headers_at(&headers, now);
     EventTerminal {
-        upstream_error: (outcome == Some(EventTerminalOutcome::Failure))
+        upstream_error: (outcome == Some(TerminalOutcome::Failure))
             .then(|| crate::usage::UpstreamErrorDetails::from_value(None, event_payload)),
         outcome,
-        generation_evidence: crate::gateway::streaming::has_generation_evidence(
-            event_payload,
-            event_type,
-        ),
-        response: event_payload.get("response").cloned(),
+        generation_evidence,
+        response: None,
         status,
         error_category,
         headers,
@@ -97,6 +82,8 @@ pub(super) fn event_terminal(event_payload: &Value) -> EventTerminal {
 
 pub(super) fn incomplete_status(category: &str) -> Option<StatusCode> {
     match category {
+        error_codes::WEBSOCKET_CONNECTION_LIMIT
+        | error_codes::UPSTREAM_WEBSOCKET_CONNECTION_LIMIT => Some(StatusCode::BAD_REQUEST),
         error_codes::WEBSOCKET_IDLE_TIMEOUT => Some(StatusCode::GATEWAY_TIMEOUT),
         error_codes::STREAM_SEMANTIC_TIMEOUT => Some(StatusCode::GATEWAY_TIMEOUT),
         error_codes::STREAM_EVENT_TOO_LARGE
@@ -119,7 +106,7 @@ pub(super) fn incomplete_requires_cooldown(category: &str) -> bool {
     )
 }
 
-pub(super) fn terminal_failure_status(status: Option<StatusCode>) -> StatusCode {
+fn terminal_failure_status(status: Option<StatusCode>) -> StatusCode {
     status
         .filter(|status| !status.is_success())
         .unwrap_or(StatusCode::BAD_GATEWAY)
@@ -139,13 +126,29 @@ pub(super) fn resolved_terminal_failure(terminal: &EventTerminal) -> (StatusCode
 }
 
 pub(super) fn websocket_retry_headers(event_payload: &Value) -> HeaderMap {
+    let outer_headers = [
+        event_payload.get("headers"),
+        event_payload.pointer("/body/headers"),
+        event_payload.pointer("/response/headers"),
+    ];
     let mut headers = HeaderMap::new();
-    let retry_after = websocket_header_value(event_payload, "retry-after");
-    if let Some(retry_header_value) = retry_after
-        .filter(|retry_text| retry_text.len() <= 128)
-        .and_then(|retry_text| HeaderValue::from_str(&retry_text).ok())
-    {
-        headers.insert(RETRY_AFTER, retry_header_value);
+    // Choose the outer hint before validation; a nested value must not override it.
+    let retry_after = outer_headers
+        .into_iter()
+        .flatten()
+        .chain(
+            [
+                "/error/headers",
+                "/body/error/headers",
+                "/response/error/headers",
+            ]
+            .into_iter()
+            .filter_map(|path| event_payload.pointer(path)),
+        )
+        .find_map(retry_after_field)
+        .and_then(websocket_header_value);
+    if let Some(retry_after) = retry_after {
+        headers.insert(RETRY_AFTER, retry_after);
     }
     for header_name in [
         "x-codex-primary-used-percent",
@@ -155,9 +158,16 @@ pub(super) fn websocket_retry_headers(event_payload: &Value) -> HeaderMap {
         "x-codex-secondary-reset-after-seconds",
         "x-codex-secondary-window-minutes",
     ] {
-        if let Some(header_value) = websocket_header_value(event_payload, header_name)
-            .filter(|header_text| header_text.len() <= 128)
-            .and_then(|header_text| HeaderValue::from_str(&header_text).ok())
+        let alternate_name = header_name.replace('-', "_");
+        if let Some(header_value) = outer_headers
+            .into_iter()
+            .flatten()
+            .find_map(|headers| {
+                headers
+                    .get(header_name)
+                    .or_else(|| headers.get(&alternate_name))
+            })
+            .and_then(websocket_header_value)
         {
             headers.insert(HeaderName::from_static(header_name), header_value);
         }
@@ -165,23 +175,33 @@ pub(super) fn websocket_retry_headers(event_payload: &Value) -> HeaderMap {
     headers
 }
 
-fn websocket_header_value(event_payload: &Value, header_name: &str) -> Option<String> {
-    let alternate_name = header_name.replace('-', "_");
-    [
-        event_payload.get("headers"),
-        event_payload.pointer("/body/headers"),
-        event_payload.pointer("/response/headers"),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(|headers| {
-        headers
-            .get(header_name)
-            .or_else(|| headers.get(&alternate_name))
-    })
-    .and_then(|header_value| match header_value {
-        Value::String(header_text) => Some(header_text.clone()),
-        Value::Number(header_number) => Some(header_number.to_string()),
-        _ => None,
-    })
+fn retry_after_field(headers: &Value) -> Option<&Value> {
+    let headers = headers.as_object()?;
+    let name = RETRY_AFTER.as_str();
+    let alternate_name = "retry_after";
+    headers
+        .get(name)
+        .or_else(|| headers.get(alternate_name))
+        .or_else(|| {
+            headers.iter().find_map(|(key, value)| {
+                (key.eq_ignore_ascii_case(name) || key.eq_ignore_ascii_case(alternate_name))
+                    .then_some(value)
+            })
+        })
+}
+
+fn websocket_header_value(value: &Value) -> Option<HeaderValue> {
+    let number;
+    let text = match value {
+        Value::String(text) => text.as_str(),
+        Value::Number(value) => {
+            number = value.to_string();
+            number.as_str()
+        }
+        _ => return None,
+    };
+    if text.len() > 128 {
+        return None;
+    }
+    HeaderValue::from_str(text).ok()
 }

@@ -39,20 +39,23 @@ impl SocketStore {
     }
 
     fn lane(&self, key: planner::Fingerprint) -> Option<Arc<AsyncMutex<Lane>>> {
-        let mut lanes = crate::poison::mutex(&self.lanes);
-        let expired = lanes.get(&key).is_some_and(|lane| {
-            Arc::strong_count(lane) == 1
-                && lane
-                    .try_lock()
-                    .is_ok_and(|lane| lane.touched.elapsed() >= IDLE_TTL)
-        });
-        lanes.retain(|_, lane| {
-            Arc::strong_count(lane) > 1
-                || lane
-                    .try_lock()
-                    .map_or(true, |lane| lane.touched.elapsed() < IDLE_TTL)
-        });
-        if !lanes.contains_key(&key) && lanes.len() >= MAX_SESSIONS {
+        // Warm requests pin only their own lane without taking an exclusive
+        // map lock or checking every unrelated session.
+        if let Some(lane) = crate::poison::read(&self.lanes)
+            .get(&key)
+            .filter(|lane| live_lane(lane))
+            .cloned()
+        {
+            return Some(lane);
+        }
+        let mut lanes = crate::poison::write(&self.lanes);
+        let expired = match lanes.get(&key) {
+            Some(lane) if live_lane(lane) => return Some(Arc::clone(lane)),
+            Some(_) => true,
+            None => false,
+        };
+        lanes.retain(|_, lane| live_lane(lane));
+        if lanes.len() >= MAX_SESSIONS {
             // Owners and queued borrowers pin their lane, even between turns.
             let oldest = lanes
                 .iter()
@@ -75,4 +78,14 @@ impl SocketStore {
     pub(super) fn acquire(&self, key: planner::Fingerprint) -> Option<OwnedMutexGuard<Lane>> {
         self.lane(key)?.try_lock_owned().ok()
     }
+}
+
+fn live_lane(lane: &Arc<AsyncMutex<Lane>>) -> bool {
+    // An owner or borrower pins the entry. A failed try_lock on the read
+    // path can also mean another reader is checking expiry; recheck under
+    // the write lock instead of reusing a possibly expired entry.
+    Arc::strong_count(lane) > 1
+        || lane
+            .try_lock()
+            .is_ok_and(|lane| lane.touched.elapsed() < IDLE_TTL)
 }

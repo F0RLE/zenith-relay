@@ -625,7 +625,9 @@ async fn incomplete_native_response_is_captured_without_gateway_failure_status()
     );
     stream.native_response = Some(captured_response.clone());
     stream.ingest_sse(
-        br#"data: {"type":"response.incomplete","response":{"id":"resp_incomplete","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[],"usage":{"input_tokens":3,"output_tokens":4}}}
+        br#"data: {"type":"response.in_progress","response":{"service_tier":"flex","usage":{"input_tokens":3,"input_tokens_details":{"cached_tokens":0},"output_tokens":1,"total_tokens":4}}}
+
+data: {"type":"response.incomplete","response":{"id":"resp_incomplete","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[],"usage":{"input_tokens":null,"output_tokens":4,"total_tokens":null}}}
 
 "#,
     );
@@ -648,7 +650,11 @@ async fn incomplete_native_response_is_captured_without_gateway_failure_status()
         events[0].error_category.as_deref(),
         Some("response_incomplete")
     );
+    assert_eq!(events[0].input_tokens, Some(3));
+    assert_eq!(events[0].cached_input_tokens, Some(0));
     assert_eq!(events[0].output_tokens, Some(4));
+    assert_eq!(events[0].total_tokens, Some(7));
+    assert_eq!(events[0].applied_service_tier.as_deref(), Some("flex"));
 }
 
 #[tokio::test]

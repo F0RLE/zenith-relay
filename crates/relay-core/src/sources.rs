@@ -10,6 +10,7 @@ pub use network::{
 mod probe;
 mod services;
 pub use observations::SourceRead;
+pub(crate) use services::TextCacheContract;
 mod stats;
 
 pub use probe::{
@@ -27,7 +28,7 @@ pub use discovery::{
     SourceCatalogEvidence, SourceCatalogFailure, SourceCatalogRecord, SourceDiscovery,
     discover_source_models, discover_source_models_and_protocol_bindings,
     discover_source_models_for_protocol_bindings, discover_source_with_protocol_config,
-    discover_source_with_protocol_config_with_scope, observed_responses_models, read_source_models,
+    discover_source_with_protocol_config_with_scope, observed_hosted_models, read_source_models,
     read_source_models_with_scope, source_catalog_changed,
 };
 pub use stats::{
@@ -52,11 +53,9 @@ mod wire;
 
 pub use binding::{
     SourceProtocolBinding, SourceProtocolBindingKey, cache_write_model_ids,
-    normalize_source_protocol_bindings, runtime_source_models_for_any_wire_api,
-    runtime_source_models_for_wire_api, runtime_source_models_with_cache_write_pricing,
-    runtime_source_protocol_bindings, runtime_source_supports_any_wire_api,
-    runtime_source_supports_wire_api, source_models_for_wire_api,
+    normalize_source_protocol_bindings,
 };
+pub(crate) use binding::{catalog_models_with_route, models_from_resolved_bindings};
 pub use provider::{
     LocalGatewayKey, ProviderSource, is_http_endpoint, is_loopback_url, source_points_to_gateway,
     url_has_userinfo,

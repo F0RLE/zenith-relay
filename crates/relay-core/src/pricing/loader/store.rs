@@ -25,10 +25,7 @@ impl PricingCacheStore {
     }
 
     pub fn read(&self) -> Result<Option<PricingCacheEnvelope>, PricingError> {
-        let envelope =
-            catalog_io::read_json::<PricingCacheEnvelope>(&self.path, MAX_CATALOG_RESPONSE_BYTES)
-                .map_err(|error| map_catalog_io_error(error, true))?;
-        envelope
+        self.read_envelope()?
             .map(|envelope| {
                 envelope.validate()?;
                 Ok(envelope)
@@ -39,11 +36,14 @@ impl PricingCacheStore {
     pub fn read_catalog(
         &self,
     ) -> Result<Option<(PricingCacheEnvelope, PricingCatalog)>, PricingError> {
-        // catalog() validates the envelope; do not validate/hash it twice.
-        catalog_io::read_json::<PricingCacheEnvelope>(&self.path, MAX_CATALOG_RESPONSE_BYTES)
-            .map_err(|error| map_catalog_io_error(error, true))?
+        self.read_envelope()?
             .map(|envelope| envelope.catalog().map(|catalog| (envelope, catalog)))
             .transpose()
+    }
+
+    fn read_envelope(&self) -> Result<Option<PricingCacheEnvelope>, PricingError> {
+        catalog_io::read_json(&self.path, MAX_CATALOG_RESPONSE_BYTES)
+            .map_err(|error| map_catalog_io_error(error, true))
     }
 
     /// The source payload was validated before compaction and is immutable.
@@ -53,15 +53,11 @@ impl PricingCacheStore {
         envelope: &RetainedPricingEnvelope,
     ) -> Result<bool, PricingError> {
         envelope.validate_header()?;
-        catalog_io::write_json_if_changed(&self.path, envelope, MAX_CATALOG_RESPONSE_BYTES)
-            .map_err(|error| map_catalog_io_error(error, true))
+        self.write_envelope(envelope)
     }
 
     pub fn write(&self, envelope: &PricingCacheEnvelope) -> Result<(), PricingError> {
-        envelope.validate()?;
-        catalog_io::write_json_if_changed(&self.path, envelope, MAX_CATALOG_RESPONSE_BYTES)
-            .map(|_| ())
-            .map_err(|error| map_catalog_io_error(error, true))
+        self.write_if_changed(envelope).map(|_| ())
     }
 
     /// Persist an envelope only when its serialized value changed.  A refresh
@@ -70,6 +66,13 @@ impl PricingCacheStore {
     /// envelope rather than on the payload hash alone.
     pub fn write_if_changed(&self, envelope: &PricingCacheEnvelope) -> Result<bool, PricingError> {
         envelope.validate()?;
+        self.write_envelope(envelope)
+    }
+
+    fn write_envelope<P: serde::Serialize>(
+        &self,
+        envelope: &PricingCacheEnvelope<P>,
+    ) -> Result<bool, PricingError> {
         catalog_io::write_json_if_changed(&self.path, envelope, MAX_CATALOG_RESPONSE_BYTES)
             .map_err(|error| map_catalog_io_error(error, true))
     }

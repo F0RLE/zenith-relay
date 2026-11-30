@@ -8,17 +8,20 @@ use super::errors::{
 use super::now_ms;
 use super::request::response_tool_call_ids;
 use super::response::{
-    CompletionCallback, UsageAttempt, apply_usage, attach_stream_diagnostics, emit_callback,
+    CompletionCallback, UsageAttempt, apply_stream_usage, attach_stream_diagnostics, emit_callback,
     emit_usage, find_usage, proxy_sse_response, response_id, response_service_tier,
     route_error_origin, usage_event,
 };
+use super::terminal::TerminalOutcome;
 use crate::error_codes;
 use crate::runtime::{CandidateLease, ExecutorRoute};
 use crate::usage::ReasoningEffortDiagnostics;
 use crate::{GatewayRuntime, PreparedAdapterRequest, ToolUseDiagnostics, UsageEvent, WireApi};
 use axum::body::{Body, Bytes};
 use axum::http::{Response, StatusCode};
-use futures_util::{Stream, StreamExt, stream};
+#[cfg(test)]
+use futures_util::stream;
+use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::future::Future;
@@ -32,7 +35,8 @@ const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
 const SSE_HEARTBEAT: &[u8] = b": keep-alive\n\n";
 
-pub(super) type UpstreamStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+pub(super) type UpstreamStream<T = Bytes> =
+    Pin<Box<dyn Stream<Item = Result<T, reqwest::Error>> + Send>>;
 
 mod basis_points;
 pub(in crate::gateway) use basis_points::guard_progress;
@@ -41,27 +45,28 @@ mod completion;
 mod diagnostics;
 mod events;
 mod fast_delta;
+mod input;
 mod replay;
 mod upstream_usage;
-pub(in crate::gateway) use upstream_usage::UpstreamUsage;
 
-pub(in crate::gateway) use fast_delta::{FastResponseDelta, fast_response_delta_json};
+pub(in crate::gateway) use fast_delta::{
+    FastResponseDelta, fast_response_delta, fast_response_delta_json,
+};
 
 use bridge::bridge_adapter_stream;
+use input::{ResponsesEventStream, StreamChunk, StreamInput};
 
 pub(crate) use replay::NativeReplayCapture;
 
 pub(super) use events::{
-    TerminalEvent, TerminalOutcome, has_generation_evidence, has_output_delta, has_semantic_output,
-    is_compaction_payload, is_empty_responses_terminal, is_known_non_output_event,
-    is_responses_output_delta_type, parse_sse_event, preserved_stream_error,
-    rewrite_bridge_failure, served_model_is_rejected,
+    TerminalEvent, has_generation_evidence, has_output_delta, has_semantic_output,
+    is_compaction_payload, is_empty_responses_terminal, is_known_non_output_event, parse_sse_event,
+    preserved_stream_error, rewrite_bridge_failure, served_model_is_rejected,
 };
 
 mod bootstrap;
 pub(super) use bootstrap::{
-    StreamBootstrapFailure, StreamBootstrapObservation, bootstrap_observed_stream,
-    degraded_route_stream_failure,
+    BootstrappedStream, StreamBootstrapObservation, bootstrap_observed_stream,
 };
 
 #[cfg(test)]
@@ -108,7 +113,7 @@ impl StreamExecution {
             crate::gateway::execution::basis_points::PreparedClientRequest,
         >,
         discovery: Option<
-            crate::gateway::execution::basis_points::discovery::execution::StreamingDiscovery,
+            crate::gateway::execution::basis_points::discovery::execution::DiscoveryRun,
         >,
     ) -> Response<Body> {
         let Self {
@@ -170,31 +175,45 @@ impl StreamExecution {
             if basis_points_request.is_some() || discovery.is_some() {
                 capture = capture.with_timing(started);
             }
-            first = capture.forward(std::mem::take(&mut first));
+            if discovery.is_none() {
+                first = capture.forward(std::mem::take(&mut first));
+            }
             Arc::new(Mutex::new(capture))
         });
-        let capture_stream = upstream_usage.clone();
-        let remaining: UpstreamStream =
-            Box::pin(remaining.map(move |chunk| match (&capture_stream, chunk) {
-                (Some(capture), Ok(bytes)) => Ok(crate::poison::mutex(capture).forward(bytes)),
-                (_, chunk) => chunk,
-            }));
+        let remaining: UpstreamStream = match (&upstream_usage, &discovery) {
+            (Some(capture), None) => {
+                let capture = capture.clone();
+                Box::pin(remaining.map(move |chunk| {
+                    chunk.map(|bytes| crate::poison::mutex(&capture).forward(bytes))
+                }))
+            }
+            _ => remaining,
+        };
         let completion_runtime = runtime.clone();
         let completion_candidate_id = route.candidate_id.clone();
         let completion_model = source_model.clone();
         let completion_prompt_affinity = prompt_affinity_key.clone();
         let completion_headers = headers.clone();
         let completion_uses_response_affinity = client_wire_api == WireApi::Responses;
-        let completion_native_response = (matches!(
-            client_wire_api,
-            WireApi::Responses | WireApi::Gemini | WireApi::GeminiInteractions
-        ) && adapter_is_passthrough)
-            .then(|| Arc::new(Mutex::new(None::<Value>)));
+        let capture_message_thread = route.message_thread.is_some();
+        let native_interactions =
+            client_wire_api == WireApi::GeminiInteractions && adapter_is_passthrough;
+        let store_native_interaction = native_interactions && request["store"] != false;
+        let completion_native_response =
+            (matches!(client_wire_api, WireApi::Responses | WireApi::Gemini)
+                && adapter_is_passthrough)
+                .then(|| Arc::new(Mutex::new(None::<Value>)));
         let completion_native_response_for_callback = completion_native_response.clone();
-        let tool_call_capture = Arc::new(Mutex::new(
-            crate::gateway::request::ToolCallCapture::default(),
-        ));
-        let completion_native_template = request;
+        let tool_call_capture = (!capture_message_thread).then(|| {
+            Arc::new(Mutex::new(
+                crate::gateway::request::ToolCallCapture::default(),
+            ))
+        });
+        let completion_native_template = if completion_native_response.is_some() {
+            request
+        } else {
+            Default::default()
+        };
         let completion_local_key = local_key_id.clone();
         let discovery_progress = discovery.as_ref().map(|discovery| {
             Arc::new(Mutex::new(basis_points::discovery::DiscoveryProgress {
@@ -213,6 +232,7 @@ impl StreamExecution {
         });
         let completion_settlement = Arc::new(completion::StreamCompletionSettlement {
             discovery_progress: discovery_progress.clone(),
+            block_degraded_at_open: expected_model.is_some(),
             route: route.clone(),
             _cache_context_observation: route.cache_context_observation.clone(),
             upstream_usage,
@@ -227,59 +247,52 @@ impl StreamExecution {
             tool_call_capture: tool_call_capture.clone(),
             native_template: completion_native_template,
             local_key: completion_local_key,
+            store_native_interaction,
         });
         let discovery_settlement = completion_settlement.clone();
+        let interactions_affinity = native_interactions.then(|| completion_settlement.clone());
         let completion: CompletionCallback = Arc::new(move |event, response_id, hint| {
             completion_settlement.settle(event, response_id, hint);
         });
-        let (first, remaining) = if let Some(discovery) = discovery {
-            (
-                Bytes::new(),
-                basis_points::discovery::translate_stream(
-                    first,
-                    remaining,
-                    discovery,
-                    discovery_settlement,
-                    discovery_progress.expect("discovery progress is configured"),
-                    initial_event.clone(),
-                    started,
-                ),
-            )
+        let input = if let Some(discovery) = discovery {
+            StreamInput::Responses(basis_points::discovery::translate_stream(
+                first,
+                remaining,
+                discovery,
+                discovery_settlement,
+                discovery_progress.expect("discovery progress is configured"),
+                initial_event.clone(),
+                started,
+            ))
         } else {
-            (first, remaining)
+            StreamInput::wire(first, remaining)
         };
-        let (first, remaining) = if let Some(request) = basis_points_request {
-            (
-                Bytes::new(),
-                basis_points::translate_stream(first, remaining, request),
-            )
+        let input = if let Some(request) = basis_points_request {
+            StreamInput::Responses(basis_points::translate_stream(input, request))
         } else {
-            (first, remaining)
+            input
         };
-        let combined: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
-            match adapter_request.into_stream_bridge() {
-                Some(bridge) => {
-                    let continuation_runtime = runtime.clone();
-                    let continuation_key = local_key_id.clone();
-                    let continuation_route = route.clone();
-                    Box::pin(bridge_adapter_stream(
-                        first,
-                        remaining,
-                        bridge,
-                        move |response| {
-                            continuation_runtime.save_adapter_response_for_route(
-                                &continuation_key,
-                                &continuation_route,
-                                &response,
-                                now_ms(),
-                            );
-                        },
-                    ))
-                }
-                None => Box::pin(
-                    stream::once(async move { Ok::<_, reqwest::Error>(first) }).chain(remaining),
-                ),
-            };
+        let combined: UpstreamStream = match adapter_request.into_stream_bridge() {
+            Some(bridge) => {
+                let continuation_runtime = runtime.clone();
+                let continuation_key = local_key_id.clone();
+                let continuation_route = route.clone();
+                Box::pin(bridge_adapter_stream(
+                    input,
+                    bridge,
+                    client_wire_api,
+                    move |response| {
+                        continuation_runtime.save_adapter_response_for_route(
+                            &continuation_key,
+                            &continuation_route,
+                            &response,
+                            now_ms(),
+                        );
+                    },
+                ))
+            }
+            None => input.into_wire(),
+        };
         let mut usage_stream = UsageStream::with_runtime(
             combined,
             runtime,
@@ -288,7 +301,9 @@ impl StreamExecution {
             completion,
             completion_native_response,
         );
-        usage_stream.tool_call_capture = Some(tool_call_capture);
+        usage_stream.tool_call_capture = tool_call_capture;
+        usage_stream.interactions_affinity = interactions_affinity;
+        usage_stream.message_thread_response = capture_message_thread.then(Default::default);
         usage_stream.native_timing = native_timing;
         usage_stream.expected_model = adapter_is_passthrough.then_some(expected_model).flatten();
         let origin = route_error_origin(&route);

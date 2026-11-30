@@ -1,6 +1,12 @@
 use super::*;
 use crate::model_metadata::ModelMetadataCatalog;
 
+pub(crate) struct SourceProtocolSnapshot {
+    // Discovery evidence remains useful even if a saved binding is invalid.
+    pub(crate) config: SourceProtocolConfig,
+    pub(crate) bindings: Result<Vec<SourceProtocolBinding>>,
+}
+
 impl ModelEndpointCapability {
     fn merge_observation(&mut self, observation: &Self) {
         // Feature-only observations do not establish or erase the protocol
@@ -46,9 +52,7 @@ impl SourceProtocolConfig {
         base_url: &str,
         models: &[String],
     ) -> Vec<ModelEndpointCapability> {
-        let hint = self
-            .endpoint_hint
-            .or_else(|| endpoint_url_protocol(base_url));
+        let hint = self.pinned_upstream(base_url);
         let profile = service_protocols(base_url);
         let mut indexed = BTreeMap::<_, Vec<_>>::new();
         for capability in &self.capabilities {
@@ -123,8 +127,9 @@ impl SourceProtocolConfig {
 
     pub fn with_effective_capabilities(&self, base_url: &str, models: &[String]) -> Self {
         Self {
+            revision: self.revision,
             capabilities: self.effective_capabilities(base_url, models),
-            ..self.clone()
+            endpoint_hint: self.endpoint_hint,
         }
     }
 
@@ -150,18 +155,8 @@ impl SourceProtocolConfig {
     ) -> Result<Vec<String>> {
         let routes =
             self.resolve_with_catalog(base_url, models, bindings, fallback, reference_catalog)?;
-        let routed_models = routes
-            .into_iter()
-            .filter(|route| client.is_none_or(|client| route.wire_api == client))
-            .flat_map(|route| route.model_ids)
-            .map(|model| crate::model_id_key(&model))
-            .collect::<BTreeSet<_>>();
-        Ok(crate::normalize_model_ids(
-            models
-                .iter()
-                .filter(|model| routed_models.contains(&crate::model_id_key(model)))
-                .cloned()
-                .collect::<Vec<_>>(),
+        Ok(crate::sources::models_from_resolved_bindings(
+            models, &routes, client,
         ))
     }
 
@@ -170,6 +165,11 @@ impl SourceProtocolConfig {
             endpoint_hint: endpoint_url_protocol(base_url),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn pinned_upstream(&self, base_url: &str) -> Option<WireApi> {
+        self.endpoint_hint
+            .or_else(|| endpoint_url_protocol(base_url))
     }
 
     pub fn invalidate(&mut self, base_url: &str) {
@@ -216,9 +216,8 @@ impl SourceProtocolConfig {
         self.resolve_with_catalog(base_url, models, legacy_bindings, fallback_protocol, None)
     }
 
-    /// Preserve the source's supported upstream contracts before projecting
-    /// client APIs. A recommendation orders routes, never creates an endpoint.
-    /// Pins and explicit exclusions apply before legacy fallback.
+    /// Resolve physical upstreams before projecting client APIs. The reference
+    /// catalog constrains inference, never an exact declaration or exclusion.
     pub fn resolve_with_catalog(
         &self,
         base_url: &str,
@@ -227,9 +226,28 @@ impl SourceProtocolConfig {
         fallback_protocol: WireApi,
         reference_catalog: Option<&ModelMetadataCatalog>,
     ) -> Result<Vec<SourceProtocolBinding>> {
+        self.resolve_snapshot(
+            base_url,
+            models,
+            legacy_bindings,
+            fallback_protocol,
+            reference_catalog,
+        )
+        .bindings
+    }
+
+    pub(crate) fn resolve_snapshot(
+        &self,
+        base_url: &str,
+        models: &[String],
+        legacy_bindings: &[SourceProtocolBinding],
+        fallback_protocol: WireApi,
+        reference_catalog: Option<&ModelMetadataCatalog>,
+    ) -> SourceProtocolSnapshot {
+        let config = self.with_effective_capabilities(base_url, models);
         let mut capabilities_by_model = BTreeMap::<_, Vec<_>>::new();
         let mut unsupported_protocols = BTreeMap::<_, BTreeSet<_>>::new();
-        for capability in self.effective_capabilities(base_url, models) {
+        for capability in &config.capabilities {
             if capability.status.available() {
                 capabilities_by_model
                     .entry(crate::model_id_key(&capability.model_id))
@@ -242,16 +260,11 @@ impl SourceProtocolConfig {
                     .insert(capability.upstream_wire_api);
             }
         }
-        let pinned_protocol = self
-            .endpoint_hint
-            .or_else(|| endpoint_url_protocol(base_url));
-        let host_protocol = service_protocol(base_url);
+        let pinned_protocol = self.pinned_upstream(base_url);
+        let source_default = service_protocol(base_url).unwrap_or(fallback_protocol);
         let mut legacy_protocols_by_model = BTreeMap::<_, Vec<_>>::new();
         for binding in legacy_bindings {
-            let protocol = binding
-                .adapter
-                .upstream_protocol(binding.wire_api)
-                .wire_api();
+            let protocol = binding.upstream_protocol().wire_api();
             for model in &binding.model_ids {
                 legacy_protocols_by_model
                     .entry(crate::model_id_key(model))
@@ -260,13 +273,7 @@ impl SourceProtocolConfig {
             }
         }
         let legacy_fallback_protocols = if legacy_bindings.len() == 1 {
-            let binding = &legacy_bindings[0];
-            vec![
-                binding
-                    .adapter
-                    .upstream_protocol(binding.wire_api)
-                    .wire_api(),
-            ]
+            vec![legacy_bindings[0].upstream_protocol().wire_api()]
         } else {
             Vec::new()
         };
@@ -288,18 +295,12 @@ impl SourceProtocolConfig {
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             let supported_protocols = supported_upstream_protocols(
-                UpstreamProtocolHints {
-                    pinned: pinned_protocol,
-                    model_preference: reference_catalog
-                        .and_then(|catalog| catalog.preferred_protocol_for(model)),
-                    native: reference_catalog
-                        .and_then(|catalog| catalog.native_protocol_for(model)),
-                    host: host_protocol,
-                },
+                pinned_protocol,
+                reference_catalog.and_then(|catalog| catalog.native_protocol_for(model)),
                 available_capabilities,
                 unsupported_protocols.get(&key),
                 legacy_protocols,
-                fallback_protocol,
+                source_default,
             );
             for upstream in supported_protocols {
                 for client_protocol in WireApi::ALL_NATIVE {
@@ -337,80 +338,64 @@ impl SourceProtocolConfig {
                 }
             })
             .collect::<Vec<_>>();
-        if resolved.is_empty() {
-            return Ok(resolved);
-        }
-        crate::normalize_source_protocol_bindings(resolved, fallback_protocol, models)
+        let bindings = if resolved.is_empty() {
+            Ok(resolved)
+        } else {
+            crate::normalize_source_protocol_bindings(resolved, fallback_protocol, models)
+        };
+        SourceProtocolSnapshot { config, bindings }
     }
 }
 
-/// Endpoint and preference inputs for one model's upstream protocol.
-struct UpstreamProtocolHints {
-    /// Endpoint the source owner chose through a hint or an endpoint URL.
-    pinned: Option<WireApi>,
-    /// Protocol preferred for the model's group in the reference catalog.
-    model_preference: Option<WireApi>,
-    /// Manufacturer default, used only without exact source endpoint evidence.
-    native: Option<WireApi>,
-    /// Protocol implied by a known service host.
-    host: Option<WireApi>,
-}
-
 fn supported_upstream_protocols(
-    hints: UpstreamProtocolHints,
-    available_capabilities: &[ModelEndpointCapability],
+    pinned: Option<WireApi>,
+    manufacturer_default: Option<WireApi>,
+    available_capabilities: &[&ModelEndpointCapability],
     unsupported_protocols: Option<&BTreeSet<WireApi>>,
     legacy_protocols: &[WireApi],
-    fallback_protocol: WireApi,
-) -> Vec<WireApi> {
+    source_default: WireApi,
+) -> BTreeSet<WireApi> {
     let is_unsupported =
         |protocol: &WireApi| unsupported_protocols.is_some_and(|set| set.contains(protocol));
-    if let Some(protocol) = hints.pinned {
+    if let Some(protocol) = pinned {
         return (!is_unsupported(&protocol))
             .then_some(protocol)
             .into_iter()
             .collect();
     }
-    let source_declared = available_capabilities
-        .iter()
-        .any(ModelEndpointCapability::explicitly_declares_endpoint);
-    let mut declared = available_capabilities
-        .iter()
-        .filter(|capability| !source_declared || capability.explicitly_declares_endpoint())
-        .filter(|capability| !is_unsupported(&capability.upstream_wire_api))
-        .map(|capability| capability.upstream_wire_api)
-        .collect::<BTreeSet<_>>();
-    if declared.is_empty() {
-        // Preserve configured legacy contracts on unknown services. Catalog
-        // identity, price rows and family preferences cannot supply support.
-        declared.extend(
+    let mut declared = BTreeSet::new();
+    let mut inferred = BTreeSet::new();
+    for capability in available_capabilities {
+        let protocol = capability.upstream_wire_api;
+        if is_unsupported(&protocol) {
+            continue;
+        }
+        if capability.explicitly_declares_endpoint() {
+            declared.insert(protocol);
+        } else {
+            inferred.insert(protocol);
+        }
+    }
+    if !declared.is_empty() {
+        return declared;
+    }
+    if inferred.is_empty() {
+        inferred.extend(
             legacy_protocols
                 .iter()
                 .copied()
                 .filter(|protocol| !is_unsupported(protocol)),
         );
-        if declared.is_empty() {
-            declared.extend(
-                hints
-                    .host
-                    .or(Some(fallback_protocol))
-                    .filter(|protocol| !is_unsupported(protocol)),
-            );
+        if inferred.is_empty() && !is_unsupported(&source_default) {
+            inferred.insert(source_default);
         }
     }
-    let mut protocols = declared.into_iter().collect::<Vec<_>>();
-    if !source_declared {
-        protocols.retain(|protocol| hints.native.is_none_or(|native| native == *protocol));
+    // Without a declaration, a host or legacy hint must agree with any known
+    // manufacturer default. The model identity alone grants no route.
+    if let Some(default) = manufacturer_default {
+        inferred.retain(|protocol| *protocol == default);
     }
-    protocols.sort_by_key(|protocol| {
-        (
-            Some(*protocol) != hints.model_preference,
-            Some(*protocol) != hints.host,
-            *protocol != fallback_protocol,
-            *protocol,
-        )
-    });
-    protocols
+    inferred
 }
 
 /// Field view shared by stored source records.

@@ -1,11 +1,19 @@
 use super::super::{
-    AdapterError, AdapterResult, Block, Message, Reasoning, Request, Role, checked, optional_bool,
-    optional_u64, required_text,
+    AdapterError, AdapterResult, Block, Message, Reasoning, Request, Role, ToolResultFormat,
+    checked, optional_bool, optional_u64, required_text,
 };
 use crate::WireApi;
 use serde_json::Value;
 
 pub(super) fn decode(request_body: &Value) -> AdapterResult<Request> {
+    for field in ["prompt_cache_retention", "prompt_cache_options"] {
+        if request_body
+            .get(field)
+            .is_some_and(|value| !value.is_null())
+        {
+            return Err(AdapterError::parameter_unsupported_for(field));
+        }
+    }
     checked(
         request_body,
         &[
@@ -29,8 +37,15 @@ pub(super) fn decode(request_body: &Value) -> AdapterResult<Request> {
             "n",
             "store",
             "metadata",
+            "prompt_cache_key",
         ],
     )?;
+    if request_body
+        .get("prompt_cache_key")
+        .is_some_and(|key| !key.is_null() && !key.is_string())
+    {
+        return Err(AdapterError::invalid_request().with_parameter("prompt_cache_key"));
+    }
     if optional_u64(request_body, "n")?.is_some_and(|n| n != 1)
         || optional_bool(request_body, "store")? == Some(true)
     {
@@ -136,7 +151,7 @@ pub(super) fn decode(request_body: &Value) -> AdapterResult<Request> {
                         WireApi::ChatCompletions,
                     )?,
                     is_error: false,
-                    raw_text: true,
+                    format: ToolResultFormat::content(&message["content"]),
                 }],
             });
             continue;

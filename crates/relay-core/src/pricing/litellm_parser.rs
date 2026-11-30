@@ -1,3 +1,4 @@
+use super::context_band::UsageContextBand;
 use super::decimal::{usd_per_request_to_micro_usd, usd_per_token_to_micro_usd_per_million};
 use super::{
     CatalogEntry, ImageModelPrice, LongContextRates, MAX_MODEL_PRICE_MICRO_USD_PER_MILLION,
@@ -18,7 +19,7 @@ pub(super) fn parse_entry(
         .map(str::trim)
         .filter(|provider_name| !provider_name.is_empty())
         .map(str::to_ascii_lowercase);
-    let token = parse_token_price(pricing_record)?;
+    let token = parse_token_price(pricing_record, provider.as_deref())?;
     let image = parse_image_price(pricing_record)?;
     let request_micro_usd = optional_micro_request(pricing_record)?;
     // A request/image tariff with placeholder zero token fields is not a free
@@ -42,7 +43,7 @@ pub(super) fn parse_entry(
     Ok(Some(CatalogEntry {
         model_id: model_id.to_string(),
         provider,
-        token,
+        token: token.map(Into::into),
         image,
         image_generation: matches!(
             pricing_record.get("mode").and_then(Value::as_str),
@@ -54,118 +55,96 @@ pub(super) fn parse_entry(
 
 fn parse_token_price(
     pricing_record: &serde_json::Map<String, Value>,
+    provider: Option<&str>,
 ) -> Result<Option<TokenPrice>, PricingError> {
     let input_price = optional_token(pricing_record, "input_cost_per_token")?;
     let output_price = optional_token(pricing_record, "output_cost_per_token")?;
     let Some((input, output)) = input_price.zip(output_price) else {
         return Ok(None);
     };
-    let cache_read = optional_token(pricing_record, "cache_read_input_token_cost")?;
-    let standard = rate_set(pricing_record, "")?;
-    Ok(Some(TokenPrice {
+    let rates = RateParser {
+        record: pricing_record,
+        short_cache_write: matches!(provider, Some("anthropic" | "vertex_ai-anthropic_models")),
+    };
+    let standard = rates.read_set("", "", Some((input, output)))?;
+    let mut quote = TokenPrice {
         input,
-        cache_read,
+        cache_read: standard.cache_read,
         cache_write_5m: standard.cache_write_5m,
         cache_write_1h: standard.cache_write_1h,
         cache_write: standard.cache_write,
         output,
-        flex: rate_set(pricing_record, "_flex")?,
-        priority: rate_set(pricing_record, "_priority")?,
-        ultrafast: rate_set(pricing_record, "_ultrafast")?,
-        above_100k: long_context_rates(pricing_record, "100k")?,
-        above_128k: long_context_rates(pricing_record, "128k")?,
-        above_200k: long_context_rates(pricing_record, "200k")?,
-        above_272k: long_context_rates(pricing_record, "272k")?,
-        above_512k: long_context_rates(pricing_record, "512k")?,
-    }))
-}
-
-fn long_context_rates(
-    pricing_record: &serde_json::Map<String, Value>,
-    threshold: &str,
-) -> Result<LongContextRates, PricingError> {
-    Ok(LongContextRates {
-        standard: long_context_set(pricing_record, threshold, "")?,
-        flex: long_context_set(pricing_record, threshold, "_flex")?,
-        priority: long_context_set(pricing_record, threshold, "_priority")?,
-        ultrafast: long_context_set(pricing_record, threshold, "_ultrafast")?,
-    })
-}
-
-fn long_context_set(
-    pricing_record: &serde_json::Map<String, Value>,
-    threshold: &str,
-    tier_suffix: &str,
-) -> Result<TokenRateSet, PricingError> {
-    let above = format!("_above_{threshold}_tokens{tier_suffix}");
-    let mut rates = TokenRateSet {
-        input: optional_token(pricing_record, &format!("input_cost_per_token{above}"))?,
-        cache_read: optional_token(
-            pricing_record,
-            &format!("cache_read_input_token_cost{above}"),
-        )?,
-        cache_write_5m: optional_token(
-            pricing_record,
-            &format!("cache_creation_input_token_cost{above}"),
-        )?,
-        cache_write_1h: optional_token(
-            pricing_record,
-            &format!(
-                "cache_creation_input_token_cost_above_1hr_above_{threshold}_tokens{tier_suffix}"
-            ),
-        )?,
-        output: optional_token(pricing_record, &format!("output_cost_per_token{above}"))?,
-        ..TokenRateSet::EMPTY
+        ..TokenPrice::default()
     };
-    apply_provider_cache_contract(pricing_record, &mut rates);
-    Ok(rates)
-}
-
-fn rate_set(
-    pricing_record: &serde_json::Map<String, Value>,
-    suffix: &str,
-) -> Result<TokenRateSet, PricingError> {
-    let mut rates = TokenRateSet {
-        input: optional_token(pricing_record, &format!("input_cost_per_token{suffix}"))?,
-        cache_read: optional_token(
-            pricing_record,
-            &format!("cache_read_input_token_cost{suffix}"),
-        )?,
-        cache_write_5m: optional_token(
-            pricing_record,
-            &format!("cache_creation_input_token_cost{suffix}"),
-        )?,
-        cache_write_1h: optional_token(
-            pricing_record,
-            &format!("cache_creation_input_token_cost_above_1hr{suffix}"),
-        )?,
-        output: optional_token(pricing_record, &format!("output_cost_per_token{suffix}"))?,
-        ..TokenRateSet::EMPTY
-    };
-    apply_provider_cache_contract(pricing_record, &mut rates);
-    Ok(rates)
-}
-
-fn apply_provider_cache_contract(
-    record: &serde_json::Map<String, Value>,
-    rates: &mut TokenRateSet,
-) {
-    let provider = record
-        .get("litellm_provider")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .map(str::to_ascii_lowercase);
-    if matches!(
-        provider.as_deref(),
-        Some("anthropic" | "vertex_ai-anthropic_models")
-    ) {
-        return;
+    let schedules = quote.extra_schedules_mut();
+    for (tier, target) in schedules.tiers {
+        *target = rates.read_set("", tier, None)?;
     }
-    // Only a known Anthropic source contract assigns the untagged field to
-    // its short window. Other providers and compatible hosts publish their
-    // own generic tariff; neither a model name nor another provider's TTL
-    // establishes its retention policy.
-    rates.cache_write = rates.cache_write_5m.take();
+    for schedule in schedules.contexts.into_iter().rev() {
+        *schedule.rates = rates.long_context(schedule.band)?;
+    }
+    Ok(Some(quote))
+}
+
+struct RateParser<'a> {
+    record: &'a serde_json::Map<String, Value>,
+    short_cache_write: bool,
+}
+
+impl RateParser<'_> {
+    fn long_context(&self, band: UsageContextBand) -> Result<LongContextRates, PricingError> {
+        let context = format!("_{}_tokens", band.as_label());
+        Ok(LongContextRates {
+            standard: self.read_set(&context, "", None)?,
+            flex: self.read_set(&context, "flex", None)?,
+            priority: self.read_set(&context, "priority", None)?,
+            ultrafast: self.read_set(&context, "ultrafast", None)?,
+        })
+    }
+
+    fn read_set(
+        &self,
+        context: &str,
+        tier: &str,
+        base_io: Option<(u64, u64)>,
+    ) -> Result<TokenRateSet, PricingError> {
+        let tier_separator = if tier.is_empty() { "" } else { "_" };
+        let read_rate = |field: &str| {
+            if context.is_empty() && tier.is_empty() {
+                optional_token(self.record, field)
+            } else {
+                optional_token(
+                    self.record,
+                    &format!("{field}{context}{tier_separator}{tier}"),
+                )
+            }
+        };
+        let input = match base_io {
+            Some((input, _)) => Some(input),
+            None => read_rate("input_cost_per_token")?,
+        };
+        let cache_read = read_rate("cache_read_input_token_cost")?;
+        let untagged_write = read_rate("cache_creation_input_token_cost")?;
+        let cache_write_1h = read_rate("cache_creation_input_token_cost_above_1hr")?;
+        let output = match base_io {
+            Some((_, output)) => Some(output),
+            None => read_rate("output_cost_per_token")?,
+        };
+        // Only known Anthropic sources price an untagged write in the 5m bucket.
+        let (cache_write_5m, cache_write) = if self.short_cache_write {
+            (untagged_write, None)
+        } else {
+            (None, untagged_write)
+        };
+        Ok(TokenRateSet {
+            input,
+            cache_read,
+            cache_write_5m,
+            cache_write_1h,
+            cache_write,
+            output,
+        })
+    }
 }
 
 fn parse_image_price(
@@ -204,32 +183,17 @@ fn optional_token(
     pricing_record: &serde_json::Map<String, Value>,
     key: &str,
 ) -> Result<Option<u64>, PricingError> {
-    let Some(raw_price) = pricing_record
-        .get(key)
-        .filter(|price_value| !price_value.is_null())
-    else {
-        return Ok(None);
-    };
-    let micro_usd_per_million = usd_per_token_to_micro_usd_per_million(raw_price)?;
-    (micro_usd_per_million <= MAX_MODEL_PRICE_MICRO_USD_PER_MILLION)
-        .then_some(Some(micro_usd_per_million))
-        .ok_or(PricingError::Overflow)
+    bounded_price(
+        pricing_record.get(key),
+        usd_per_token_to_micro_usd_per_million,
+    )
 }
 
 fn optional_request(
     pricing_record: &serde_json::Map<String, Value>,
     key: &str,
 ) -> Result<Option<u64>, PricingError> {
-    let Some(raw_price) = pricing_record
-        .get(key)
-        .filter(|price_value| !price_value.is_null())
-    else {
-        return Ok(None);
-    };
-    let micro_usd_per_request = usd_per_request_to_micro_usd(raw_price)?;
-    (micro_usd_per_request <= MAX_MODEL_PRICE_MICRO_USD_PER_MILLION)
-        .then_some(Some(micro_usd_per_request))
-        .ok_or(PricingError::Overflow)
+    bounded_price(pricing_record.get(key), usd_per_request_to_micro_usd)
 }
 
 fn optional_micro_request(
@@ -243,13 +207,19 @@ fn optional_micro_request(
     ]
     .iter()
     .find_map(|key| pricing_record.get(*key));
-    let Some(raw_request_price) = raw_request_price.filter(|price_value| !price_value.is_null())
-    else {
+    bounded_price(raw_request_price, usd_per_request_to_micro_usd)
+}
+
+fn bounded_price(
+    value: Option<&Value>,
+    convert: fn(&Value) -> Result<u64, PricingError>,
+) -> Result<Option<u64>, PricingError> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
         return Ok(None);
     };
-    let micro_usd_per_request = usd_per_request_to_micro_usd(raw_request_price)?;
-    (micro_usd_per_request <= MAX_MODEL_PRICE_MICRO_USD_PER_MILLION)
-        .then_some(Some(micro_usd_per_request))
+    let price = convert(value)?;
+    (price <= MAX_MODEL_PRICE_MICRO_USD_PER_MILLION)
+        .then_some(Some(price))
         .ok_or(PricingError::Overflow)
 }
 
@@ -274,7 +244,11 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(entry.token.is_none());
+        assert!(entry.token_price().is_none());
+        assert_eq!(
+            serde_json::to_value(&entry).unwrap().get("token"),
+            Some(&Value::Null)
+        );
         assert_eq!(
             entry.image,
             Some(ImageModelPrice {
@@ -298,7 +272,7 @@ mod tests {
             "input_cost_per_token_ultrafast":12e-6, "cache_creation_input_token_cost_ultrafast":15e-6,
             "input_cost_per_token_above_272k_tokens":4e-6,
             "cache_creation_input_token_cost_above_272k_tokens":5e-6
-        })).unwrap().unwrap().token.unwrap();
+        })).unwrap().unwrap().token_price().unwrap();
         assert_eq!(entry.cache_write_5m, None);
         assert_eq!(entry.cache_write_1h, None);
         assert_eq!(entry.cache_write, Some(2_500_000));
@@ -334,7 +308,7 @@ mod tests {
             )
             .unwrap()
             .unwrap()
-            .token
+            .token_price()
             .unwrap();
             assert_eq!(token.cache_write, Some(0), "{provider:?}");
             assert_eq!(token.cache_write_5m, None, "{provider:?}");
@@ -354,16 +328,22 @@ mod tests {
                     "input_cost_per_token": 2e-6,
                     "output_cost_per_token": 10e-6,
                     "cache_creation_input_token_cost": 2.5e-6,
-                    "cache_creation_input_token_cost_above_1hr": 4e-6
+                    "cache_creation_input_token_cost_above_1hr": 4e-6,
+                    "cache_creation_input_token_cost_above_200k_tokens_priority": 5e-6,
+                    "cache_creation_input_token_cost_above_1hr_above_200k_tokens_priority": 8e-6
                 }),
             )
             .unwrap()
             .unwrap()
-            .token
+            .token_price()
             .unwrap();
             assert_eq!(token.cache_write, None);
             assert_eq!(token.cache_write_5m, Some(2_500_000));
             assert_eq!(token.cache_write_1h, Some(4_000_000));
+            let long_context = token.above_200k.priority;
+            assert_eq!(long_context.cache_write, None);
+            assert_eq!(long_context.cache_write_5m, Some(5_000_000));
+            assert_eq!(long_context.cache_write_1h, Some(8_000_000));
         }
     }
 
@@ -379,7 +359,7 @@ mod tests {
             )
             .unwrap()
             .unwrap()
-            .token
+            .token_price()
             .unwrap();
             assert_eq!(entry.cache_write, None);
         }
@@ -392,7 +372,7 @@ mod tests {
         )
         .unwrap()
         .unwrap()
-        .token
+        .token_price()
         .unwrap();
         assert_eq!(entry.cache_write, Some(3_000_000));
     }
@@ -412,7 +392,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let token = pricing_entry.token.unwrap();
+        let token = pricing_entry.token_price().unwrap();
         assert_eq!(token.input, 3_000_000);
         assert_eq!(token.cache_read, Some(300_000));
         assert_eq!(token.cache_write_5m, Some(3_750_000));
@@ -443,7 +423,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let token = pricing_entry.token.unwrap();
+        let token = pricing_entry.token_price().unwrap();
         assert_eq!(token.flex.input, Some(1_000_000));
         assert_eq!(token.flex.output, Some(5_000_000));
         assert_eq!(token.flex.cache_read, None);
@@ -469,7 +449,7 @@ mod tests {
                 "output_cost_per_token": 2e-6,
                 "max_input_tokens": 1_000_000
             });
-            for suffix in ["", "_flex", "_priority"] {
+            for suffix in ["", "_flex", "_priority", "_ultrafast"] {
                 record[format!("input_cost_per_token_above_{threshold}_tokens{suffix}")] =
                     json!(3e-6);
                 record[format!("cache_read_input_token_cost_above_{threshold}_tokens{suffix}")] =
@@ -481,7 +461,7 @@ mod tests {
             let token = parse_entry("synthetic-model", &record)
                 .unwrap()
                 .unwrap()
-                .token
+                .token_price()
                 .unwrap();
             let published: Vec<_> = token
                 .context_rates()
@@ -494,6 +474,7 @@ mod tests {
                 published[0].1.standard,
                 published[0].1.flex,
                 published[0].1.priority,
+                published[0].1.ultrafast,
             ] {
                 assert_eq!(rates.input, Some(3_000_000));
                 assert_eq!(rates.output, None);
@@ -502,7 +483,7 @@ mod tests {
             }
             let cleared = token.clear_messages_cache_writes();
             for (_, rates) in cleared.context_rates() {
-                for rate in [rates.standard, rates.flex, rates.priority] {
+                for rate in [rates.standard, rates.flex, rates.priority, rates.ultrafast] {
                     assert_eq!(rate.cache_write_5m, None);
                     assert_eq!(rate.cache_write_1h, None);
                 }
@@ -522,7 +503,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(image_pricing_entry.token.is_none());
+        assert!(image_pricing_entry.token_price().is_none());
         assert_eq!(
             image_pricing_entry
                 .image
@@ -535,7 +516,7 @@ mod tests {
             parse_entry("custom-request", &json!({"input_cost_per_request": 0.005}))
                 .unwrap()
                 .unwrap();
-        assert!(request_pricing_entry.token.is_none());
+        assert!(request_pricing_entry.token_price().is_none());
         assert_eq!(request_pricing_entry.request_micro_usd, Some(5_000));
         for price in [
             json!({ "input_cost_per_token": 0, "output_cost_per_token": 0, "cost_per_request": 0.005 }),
@@ -545,7 +526,7 @@ mod tests {
                 parse_entry("request-or-image", &price)
                     .unwrap()
                     .unwrap()
-                    .token
+                    .token_price()
                     .is_none()
             );
         }
@@ -557,6 +538,38 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(free.token.unwrap().input, 0);
+        assert_eq!(free.token_price().unwrap().input, 0);
+    }
+
+    #[test]
+    fn token_image_and_request_rates_share_the_limit_after_conversion() {
+        for (key, limit, above) in [
+            ("input_cost_per_token", "1", "1.000000000001"),
+            ("output_cost_per_image", "1000000", "1000000.000001"),
+            ("cost_per_request", "1000000", "1000000.000001"),
+        ] {
+            let mut record = json!({"output_cost_per_token": 0});
+            record[key] = json!(limit);
+            assert!(parse_entry("synthetic", &record).unwrap().is_some());
+            record[key] = json!(above);
+            assert!(matches!(
+                parse_entry("synthetic", &record),
+                Err(PricingError::Overflow)
+            ));
+        }
+    }
+
+    #[test]
+    fn request_prices_keep_first_present_alias() {
+        let mut record = json!({"input_cost_per_request": null, "cost_per_request": 0.005});
+        assert!(parse_entry("synthetic", &record).unwrap().is_none());
+        record["input_cost_per_request"] = json!(0);
+        assert!(matches!(
+            parse_entry("synthetic", &record),
+            Err(PricingError::InvalidAmount)
+        ));
+        record["input_cost_per_request"] = json!(0.002);
+        let entry = parse_entry("synthetic", &record).unwrap().unwrap();
+        assert_eq!(entry.request_micro_usd, Some(2_000));
     }
 }

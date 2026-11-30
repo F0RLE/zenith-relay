@@ -10,6 +10,8 @@ struct State {
     recoveries: usize,
     commits: usize,
     successes: usize,
+    initial_subscription: Subscription,
+    subscription_read: Result<Option<CodexSubscriptionRead>, QuotaRefreshFailure>,
     quotas: VecDeque<QuotaRefreshOutcome>,
     models: VecDeque<Result<Vec<String>, ModelDiscoveryFailure>>,
     retry_delays: Vec<u64>,
@@ -28,6 +30,11 @@ impl Host {
                 recoveries: 0,
                 commits: 0,
                 successes: 0,
+                initial_subscription: Subscription::default(),
+                subscription_read: Ok(Some(CodexSubscriptionRead {
+                    metadata: CodexSubscriptionMetadata::default(),
+                    fallback_failure: None,
+                })),
                 quotas: VecDeque::new(),
                 models: VecDeque::new(),
                 retry_delays: Vec::new(),
@@ -93,7 +100,7 @@ impl QuotaMonitorHost for Host {
     type Output = (QuotaRefreshOutcome, SubscriptionObservation);
 
     fn initial_subscription(&self) -> Subscription {
-        Subscription::default()
+        self.0.lock().unwrap().initial_subscription.clone()
     }
     fn skipped(&self) -> Self::Output {
         (
@@ -124,10 +131,7 @@ impl QuotaMonitorHost for Host {
         _: &Self::Authorization,
         _: u64,
     ) -> Result<Option<CodexSubscriptionRead>, QuotaRefreshFailure> {
-        Ok(Some(CodexSubscriptionRead {
-            metadata: CodexSubscriptionMetadata::default(),
-            fallback_failure: None,
-        }))
+        self.0.lock().unwrap().subscription_read.clone()
     }
     async fn subscription_failed(
         &self,
@@ -191,6 +195,99 @@ fn rejected_quota() -> QuotaRefreshOutcome {
     }
 }
 
+fn excel_plan_host(quota_plan: Option<&str>) -> Host {
+    let mut host = Host::new();
+    host.1 = OAuthClientKind::ExcelBps;
+    let state = host.0.get_mut().unwrap();
+    state.initial_subscription = Subscription::normalize(SubscriptionInput {
+        plan_type: Some("plus".into()),
+        active_until_ms: Some(20_000),
+        observed_at_ms: 100,
+        ..Default::default()
+    });
+    let payload = serde_json::json!({
+        "plan_type": quota_plan,
+        "rate_limit": {"primary_window": {"used_percent": 0, "limit_window_seconds": 2_592_000}}
+    });
+    let quota =
+        crate::providers::chatgpt::parse_codex_usage(payload.to_string().as_bytes(), 10_000)
+            .unwrap();
+    state
+        .quotas
+        .push_back(QuotaRefreshOutcome::Updated(Box::new(quota)));
+    host
+}
+
+#[tokio::test]
+async fn excel_quota_plan_replaces_saved_plus_despite_conflicting_metadata() {
+    for fallback_failure in [
+        None,
+        Some(QuotaRefreshFailure::new(
+            error_codes::SUBSCRIPTION_HTTP_STATUS,
+            false,
+        )),
+    ] {
+        let host = excel_plan_host(Some("pro"));
+        host.0.lock().unwrap().subscription_read = Ok(Some(CodexSubscriptionRead {
+            metadata: CodexSubscriptionMetadata {
+                plan_type: Some("plus".into()),
+                active_until_ms: Some(20_000),
+                ..Default::default()
+            },
+            fallback_failure,
+        }));
+        let (quota, observation) = refresh_quota(&host, true).await.unwrap();
+        let SubscriptionObservation::Timestamped(plan) = observation else {
+            panic!("expected the quota plan observation");
+        };
+        assert_eq!(plan.plan_type.as_deref(), Some("pro"));
+        assert_eq!(plan.active_until_ms, None);
+        assert_eq!(plan.updated_at_ms, Some(10_000));
+        let QuotaRefreshOutcome::Updated(result) = quota else {
+            panic!("expected updated quota");
+        };
+        assert_eq!(
+            result.quota.subscription.map(Subscription::normalize),
+            Some(plan)
+        );
+    }
+}
+
+#[tokio::test]
+async fn excel_subscription_lookup_fills_missing_plan_or_matching_expiry() {
+    for quota_plan in [None, Some("pro")] {
+        let host = excel_plan_host(quota_plan);
+        host.0.lock().unwrap().subscription_read = Ok(Some(CodexSubscriptionRead {
+            metadata: CodexSubscriptionMetadata {
+                plan_type: Some("pro".into()),
+                active_until_ms: Some(30_000),
+                ..Default::default()
+            },
+            fallback_failure: None,
+        }));
+        let (_, observation) = refresh_quota(&host, true).await.unwrap();
+        let SubscriptionObservation::Timestamped(plan) = observation else {
+            panic!("expected the subscription observation");
+        };
+        assert_eq!(plan.plan_type.as_deref(), Some("pro"));
+        assert_eq!(plan.active_until_ms, Some(30_000));
+    }
+}
+
+#[tokio::test]
+async fn excel_missing_plan_and_failed_lookup_keep_saved_subscription() {
+    let host = excel_plan_host(None);
+    host.0.lock().unwrap().subscription_read = Err(QuotaRefreshFailure::new(
+        error_codes::SUBSCRIPTION_HTTP_STATUS,
+        true,
+    ));
+    let (_, observation) = refresh_quota(&host, true).await.unwrap();
+    let SubscriptionObservation::Timestamped(plan) = observation else {
+        panic!("expected the saved subscription");
+    };
+    assert_eq!(plan, host.initial_subscription());
+}
+
 #[tokio::test]
 async fn quota_authorization_retry_is_bounded() {
     let host = Host::new();
@@ -211,6 +308,32 @@ async fn quota_authorization_retry_is_bounded() {
         ),
         (2, 1, 1, 1)
     );
+}
+
+#[tokio::test]
+async fn native_quota_check_recovers_a_rejected_bearer_before_publishing_counters() {
+    for kind in [OAuthClientKind::ExcelBps, OAuthClientKind::Codex] {
+        let mut host = Host::new();
+        host.1 = kind;
+        let quota = crate::providers::chatgpt::parse_codex_usage(
+            br#"{"rate_limit":{"primary_window":{"used_percent":25}}}"#,
+            10_000,
+        )
+        .unwrap();
+        {
+            let mut state = host.0.lock().unwrap();
+            state.subscription_read = Ok(None);
+            state.quotas.extend([
+                rejected_quota(),
+                QuotaRefreshOutcome::Updated(Box::new(quota.clone())),
+            ]);
+        }
+
+        let (outcome, _) = refresh_quota(&host, false).await.unwrap();
+        assert_eq!(outcome, QuotaRefreshOutcome::Updated(Box::new(quota)));
+        let state = host.0.lock().unwrap();
+        assert_eq!((state.reads, state.recoveries, state.commits), (2, 1, 1));
+    }
 }
 
 #[tokio::test]

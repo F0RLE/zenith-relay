@@ -70,6 +70,32 @@ async fn disabling_persistent_wait_restores_the_original_rate_limit_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn repeated_tpm_pause_fences_wire_and_dispatch_across_handoffs() {
+    let budget = SharedRequestBudget::for_incoming_request(4);
+    assert!(budget.start_dispatch().is_some());
+    budget.observe_rejection();
+    let now = crate::unix_time_ms();
+    budget.with_budget(|inner| inner.defer_repeated_tpm(now + 60_000));
+    let due = budget.repeated_tpm_not_before().unwrap();
+    let handoff = budget.clone();
+    handoff.with_budget(|inner| inner.defer_repeated_tpm(now + 1_000));
+    for persistent in [true, false] {
+        handoff.configure_retry_window(120_000, persistent);
+        handoff.begin_recovery_pass();
+        assert_eq!(handoff.repeated_tpm_not_before(), Some(due));
+        assert!(handoff.can_dispatch(), "the controller can still wait");
+        assert!(handoff.start_wire_attempt().is_none());
+        assert!(handoff.start_dispatch().is_none());
+    }
+    assert_eq!(budget.dispatches(), 1);
+    tokio::time::advance(due - tokio::time::Instant::now()).await;
+    assert!(budget.repeated_tpm_not_before().is_none());
+    assert_eq!(handoff.start_wire_attempt(), Some(1));
+    assert!(handoff.start_dispatch().is_some());
+    assert_eq!(budget.dispatches(), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn http_headers_deadline_cannot_be_extended_by_retry_or_transport_handoff() {
     let budget = SharedRequestBudget::for_incoming_request(4);
     let first = budget.http_headers_deadline(std::time::Duration::from_secs(30));

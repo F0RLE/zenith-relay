@@ -1,4 +1,5 @@
 use super::*;
+use crate::protocol::adapter::contracts::ResponsesInput;
 use serde_json::json;
 
 pub(super) fn history_block(item: &Value) -> AdapterResult<Block> {
@@ -52,7 +53,7 @@ pub(super) fn history_block(item: &Value) -> AdapterResult<Block> {
             name: String::new(),
             content: vec![Block::Text(json!({"tools":tools}).to_string())],
             is_error: false,
-            raw_text: false,
+            format: ToolResultFormat::JsonObject,
         })
     }
 }
@@ -90,28 +91,25 @@ fn names(
     Ok(())
 }
 
-pub(super) fn filter_deferred(request: &mut Request, body: &Value) -> AdapterResult<()> {
-    let input = body.get("input").and_then(Value::as_array);
+pub(super) fn filter_deferred(
+    request: &mut Request,
+    input: ResponsesInput<'_>,
+    catalog: &[Value],
+) -> AdapterResult<()> {
     if !request
         .client_tools
         .values()
         .any(|target| target.kind == ResponsesToolKind::ToolSearch)
-        && !input.is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item["type"] == "tool_search_call" && item["execution"] == "client")
-        })
+        && !input
+            .items()
+            .any(|item| item["type"] == "tool_search_call" && item["execution"] == "client")
     {
         return Ok(());
     }
-    let catalog = super::super::contracts::request_tool_catalog(
-        body.as_object().ok_or_else(AdapterError::invalid_request)?,
-    )?
-    .unwrap_or_default();
     let mut deferred = BTreeSet::new();
-    names(&catalog, None, true, &mut deferred)?;
+    names(catalog, None, true, &mut deferred)?;
     let mut loaded = BTreeSet::new();
-    for item in input.into_iter().flatten() {
+    for item in input.items() {
         if matches!(
             item["type"].as_str(),
             Some("tool_search_output" | "additional_tools")
@@ -142,7 +140,7 @@ pub(super) fn lower_result(
     let Block::ToolResult {
         name,
         content,
-        raw_text,
+        format,
         ..
     } = block
     else {
@@ -170,6 +168,6 @@ pub(super) fn lower_result(
     )?;
     // Exact definitions stay in the catalog and checkpoint, not twice in the model input.
     *content = vec![Block::Text(json!({"loaded_tools":loaded}).to_string())];
-    *raw_text = false;
+    *format = ToolResultFormat::JsonObject;
     Ok(())
 }

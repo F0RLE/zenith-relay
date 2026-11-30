@@ -1,11 +1,20 @@
+use super::estimate::estimate_api_equivalent_breakdown_with_token_price;
 use super::*;
 use crate::pricing::{
-    MAX_MODEL_PRICE_MICRO_USD_PER_MILLION, PriceSource, PricingCatalog, PricingContext,
+    MAX_MODEL_PRICE_MICRO_USD_PER_MILLION, PriceSource, PricingCatalog, PricingContext, TokenPrice,
 };
+use std::collections::BTreeMap;
 
 fn fixture_catalog() -> PricingCatalog {
     PricingCatalog::from_litellm_json(include_str!("../../../tests/fixtures/litellm-prices.json"))
         .expect("pricing fixture must be valid")
+}
+
+fn estimate_api_equivalent_with_token_price(
+    usage: ApiEquivalentUsage,
+    quote: Option<TokenPrice>,
+) -> ApiEquivalentSummary {
+    estimate_api_equivalent_breakdown_with_token_price(usage, quote).0
 }
 
 #[test]
@@ -22,13 +31,11 @@ fn image_token_aggregates_never_borrow_a_text_rate() {
         ApiEquivalentUsage::from_reported_tokens(Some(10), None, None, None, Some(5), Some(15));
     let resolver = CatalogPriceResolver::new(&catalog, &context);
     for kind in ["account", "source"] {
-        let result = resolver.estimate(kind, "synthetic", Some("gpt-image-synthetic"), usage);
+        let (result, source) =
+            resolver.estimate_with_source(kind, "synthetic", Some("gpt-image-synthetic"), usage);
         assert_eq!(result.priced_tokens, 0);
         assert_eq!(result.unpriced_tokens, 15);
-        assert_eq!(
-            resolver.source(kind, "synthetic", Some("gpt-image-synthetic")),
-            PriceSource::Unpriced
-        );
+        assert_eq!(source, PriceSource::Unpriced);
     }
 }
 
@@ -79,20 +86,25 @@ fn explicit_unknown_service_tiers_never_borrow_standard_or_other_schedule_prices
     }
 }
 
+#[test]
+fn stored_price_labels_do_not_apply_observed_aliases_or_trim() {
+    assert_eq!(UsagePriceClass::from_label(""), UsagePriceClass::Standard);
+    for label in ["fast", "default", "FLEX", " standard ", "\tpriority"] {
+        assert_eq!(UsagePriceClass::from_label(label), UsagePriceClass::Unknown);
+    }
+    assert_eq!(
+        UsagePriceClass::observed_label(Some("\u{a0}FAST\t")),
+        "priority"
+    );
+}
+
 fn fixture_account_estimate(model: &str, usage: ApiEquivalentUsage) -> ApiEquivalentSummary {
-    estimate_api_equivalent_with_catalog(
-        CandidatePriceQuery {
-            catalog: &fixture_catalog(),
-            candidate_kind: "account",
-            model: Some(model),
-            provider_family: Some("openai"),
-            pricing_provider: None,
-            provider_price: None,
-            manual_price: None,
-        },
+    CatalogPriceResolver::new(&fixture_catalog(), &PricingContext::default()).estimate(
+        "account",
+        "fixture-account",
+        Some(model),
         usage,
     )
-    .0
 }
 
 #[test]
@@ -437,7 +449,7 @@ fn unknown_or_unsplit_usage_is_never_silently_priced() {
 }
 
 #[test]
-fn provider_price_override_is_separate_from_account_equivalent() {
+fn explicit_price_values_both_cache_write_windows() {
     let custom = ApiModelPriceOverride {
         input_micro_usd_per_million: 1_500_000,
         cached_input_micro_usd_per_million: Some(150_000),
@@ -502,24 +514,36 @@ fn anthropic_cache_write_is_priced_once_after_input_components_are_split() {
 }
 
 #[test]
-fn source_price_provenance_is_provider_then_official_then_manual() {
+fn source_price_provenance_is_provider_then_exact_then_canonical_then_manual() {
     let provider = ApiModelPriceOverride {
         input_micro_usd_per_million: 1_000_000,
         cached_input_micro_usd_per_million: Some(100_000),
-        cache_write_5m_micro_usd_per_million: None,
-        cache_write_1h_micro_usd_per_million: None,
         output_micro_usd_per_million: 2_000_000,
         ..Default::default()
     };
     let manual = ApiModelPriceOverride {
         input_micro_usd_per_million: 9_000_000,
         cached_input_micro_usd_per_million: Some(900_000),
-        cache_write_5m_micro_usd_per_million: None,
-        cache_write_1h_micro_usd_per_million: None,
         output_micro_usd_per_million: 9_000_000,
         ..Default::default()
     };
+    let mut context = PricingContext::default();
+    context.insert_source_model_prices(
+        "observed".into(),
+        &BTreeMap::from([("gpt-5.4".into(), provider)]),
+        &BTreeMap::from([("gpt-5.4".into(), manual)]),
+    );
+    context.insert_source_model_prices(
+        "manual".into(),
+        &BTreeMap::new(),
+        &BTreeMap::from([
+            ("gpt-5.4".into(), manual),
+            ("openai/gpt-5.4".into(), manual),
+            ("private-model".into(), manual),
+        ]),
+    );
     let catalog = fixture_catalog();
+    let resolver = CatalogPriceResolver::new(&catalog, &context);
     let usage = ApiEquivalentUsage {
         input_tokens: Some(1_000_000),
         cached_input_tokens: Some(0),
@@ -527,50 +551,70 @@ fn source_price_provenance_is_provider_then_official_then_manual() {
         total_tokens: Some(2_000_000),
         ..Default::default()
     };
-    let (provider_estimate, provider_resolved) = estimate_api_equivalent_with_catalog(
-        CandidatePriceQuery {
-            catalog: &catalog,
-            candidate_kind: "source",
-            model: Some("gpt-5.4"),
-            provider_family: None,
-            pricing_provider: None,
-            provider_price: Some(provider),
-            manual_price: Some(manual),
-        },
-        usage,
-    );
-    assert_eq!(provider_resolved.source, PriceSource::Provider);
-    assert_eq!(provider_estimate.micro_usd, 3_000_000);
+    for (id, model, source, micro_usd) in [
+        ("observed", "gpt-5.4", PriceSource::Provider, 3_000_000),
+        ("manual", "gpt-5.4", PriceSource::LiteLlmExact, 17_500_000),
+        (
+            "manual",
+            "openai/gpt-5.4",
+            PriceSource::LiteLlmCanonical,
+            17_500_000,
+        ),
+        ("manual", "private-model", PriceSource::Manual, 18_000_000),
+    ] {
+        let (estimate, actual_source) =
+            resolver.estimate_with_source("source", id, Some(model), usage);
+        assert_eq!(actual_source, source, "{id}: {model}");
+        assert_eq!(estimate.micro_usd, micro_usd, "{id}: {model}");
+    }
+}
 
-    let (exact_estimate, exact_resolved) = estimate_api_equivalent_with_catalog(
-        CandidatePriceQuery {
-            catalog: &catalog,
-            candidate_kind: "source",
-            model: Some("gpt-5.4"),
-            provider_family: None,
-            pricing_provider: None,
-            provider_price: None,
-            manual_price: Some(manual),
+#[test]
+fn cache_write_estimates_require_confirmed_windows_and_preserve_zero_rates() {
+    let price = ApiModelPriceOverride {
+        input_micro_usd_per_million: 1_000_000,
+        output_micro_usd_per_million: 3_000_000,
+        cache_write_5m_micro_usd_per_million: Some(0),
+        cache_write_1h_micro_usd_per_million: Some(2_500_000),
+        ..Default::default()
+    };
+    let model = "claude-test";
+    let mut context =
+        PricingContext::from_global_manual_prices(&BTreeMap::from([(model.into(), price)]));
+    context.source_metadata.insert(
+        "messages-source".into(),
+        crate::pricing::SourcePricingMetadata {
+            cache_write_models: [model.into()].into(),
+            ..Default::default()
         },
-        usage,
     );
-    assert_eq!(exact_resolved.source, PriceSource::LiteLlmExact);
-    assert_eq!(exact_estimate.micro_usd, 17_500_000);
-
-    let (manual_estimate, manual_resolved) = estimate_api_equivalent_with_catalog(
-        CandidatePriceQuery {
-            catalog: &catalog,
-            candidate_kind: "source",
-            model: Some("private-model"),
-            provider_family: None,
-            pricing_provider: None,
-            provider_price: None,
-            manual_price: Some(manual),
-        },
-        usage,
-    );
-    assert_eq!(manual_resolved.source, PriceSource::Manual);
-    assert_eq!(manual_estimate.micro_usd, 18_000_000);
+    let catalog = PricingCatalog::empty();
+    let resolver = CatalogPriceResolver::new(&catalog, &context);
+    let usage = ApiEquivalentUsage {
+        input_tokens: Some(100),
+        cache_write_5m_tokens: Some(20),
+        cache_write_1h_tokens: Some(30),
+        output_tokens: Some(10),
+        ..Default::default()
+    };
+    for (id, write_price, priced_writes) in [("messages-source", 75, 50), ("other-source", 0, 0)] {
+        let (total, breakdown) = resolver.estimate_breakdown("source", id, Some(model), usage);
+        assert_eq!(
+            breakdown.cache_write,
+            Some(ApiEquivalentSummary {
+                micro_usd: write_price,
+                priced_tokens: priced_writes,
+                unpriced_tokens: 50 - priced_writes,
+            }),
+            "{id}"
+        );
+        assert_eq!(total.micro_usd, 80 + write_price, "{id}");
+        assert_eq!(
+            resolver.estimate_with_source("source", id, Some(model), usage),
+            (total, PriceSource::Manual),
+            "{id}"
+        );
+    }
 }
 
 #[test]
@@ -641,14 +685,8 @@ fn candidate_pricing_keeps_account_and_source_rules_separate() {
         context.candidate_price(&catalog, "account", "account-1", Some("private-model"));
     assert_eq!(account_price.source, PriceSource::Unpriced);
 
-    let (source_estimate, _) = estimate_candidate_api_equivalent_with_catalog(
-        &catalog,
-        &context,
-        "source",
-        "source-1",
-        Some("private-model"),
-        usage,
-    );
+    let resolver = CatalogPriceResolver::new(&catalog, &context);
+    let source_estimate = resolver.estimate("source", "source-1", Some("private-model"), usage);
     assert_eq!(
         source_estimate,
         ApiEquivalentSummary {
@@ -657,14 +695,7 @@ fn candidate_pricing_keeps_account_and_source_rules_separate() {
             unpriced_tokens: 0,
         }
     );
-    let (account_estimate, _) = estimate_candidate_api_equivalent_with_catalog(
-        &catalog,
-        &context,
-        "account",
-        "account-1",
-        Some("private-model"),
-        usage,
-    );
+    let account_estimate = resolver.estimate("account", "account-1", Some("private-model"), usage);
     assert_eq!(
         account_estimate,
         ApiEquivalentSummary {
@@ -702,6 +733,42 @@ fn price_override_input_is_normalized_and_validated_once() {
         normalize_model_price_overrides(BTreeMap::from([(" Claude-Opus-4-8 ".to_string(), price)]))
             .unwrap();
     assert_eq!(normalized.get("claude-opus-4-8"), Some(&price));
+}
+
+#[test]
+fn price_override_keys_keep_last_sorted_entry_on_collision() {
+    let last = ApiModelPriceOverride {
+        input_micro_usd_per_million: 2,
+        ..Default::default()
+    };
+    let prices = BTreeMap::from([
+        (" MODEL ".into(), ApiModelPriceOverride::default()),
+        ("model".into(), last),
+    ]);
+
+    assert_eq!(validate_model_price_overrides(&prices), Ok(()));
+    assert_eq!(
+        normalize_model_price_overrides(prices).unwrap(),
+        BTreeMap::from([("model".into(), last)])
+    );
+}
+
+#[test]
+fn price_override_validation_does_not_discard_shadowed_invalid_prices() {
+    let invalid = ApiModelPriceOverride {
+        input_micro_usd_per_million: MAX_MODEL_PRICE_MICRO_USD_PER_MILLION + 1,
+        ..Default::default()
+    };
+    let free = ApiModelPriceOverride::default();
+    let prices = BTreeMap::from([(" MODEL ".into(), invalid), ("model".into(), free)]);
+
+    assert!(validate_model_price_overrides(&prices).is_err());
+    assert!(normalize_model_price_overrides(prices.clone()).is_err());
+    assert_eq!(
+        normalize_model_price_keys(prices),
+        BTreeMap::from([("model".into(), free)])
+    );
+    assert!(validate_model_price_overrides(&BTreeMap::from([(" ".into(), free)])).is_err());
 }
 
 #[test]
@@ -880,6 +947,34 @@ fn every_context_boundary_roundtrips_and_uses_the_highest_published_schedule() {
         !serde_json::from_value::<ApiModelPriceOverride>(raw)
             .unwrap()
             .is_valid()
+    );
+}
+
+#[test]
+fn highest_schedule_for_the_applied_tier_only_overlays_its_base() {
+    let quote = serde_json::from_value(serde_json::json!({
+        "input": 5_000_000,
+        "output": 2_000_000,
+        "flex": { "input": 1_000_000, "output": 3_000_000 },
+        "above100k": { "flex": { "output": 7_000_000 } },
+        "above200k": { "flex": { "input": 0 } },
+        "above512k": { "standard": { "input": 9_000_000 } }
+    }))
+    .unwrap();
+    let usage = ApiEquivalentUsage {
+        input_tokens: Some(600_000),
+        output_tokens: Some(10),
+        ..Default::default()
+    }
+    .with_observed_rates(Some("flex"), Some(600_000));
+
+    assert_eq!(
+        estimate_api_equivalent_with_token_price(usage, Some(quote)),
+        ApiEquivalentSummary {
+            micro_usd: 30,
+            priced_tokens: 600_010,
+            unpriced_tokens: 0,
+        }
     );
 }
 

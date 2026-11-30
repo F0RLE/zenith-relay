@@ -3,12 +3,16 @@ mod import;
 mod jwt;
 mod login_notes;
 pub mod management;
+mod proxy_hint;
 mod quota_state;
 mod record;
 pub mod removal;
 mod routes;
 mod secrets;
 mod token_authority;
+mod token_material;
+mod transfer_routes;
+mod transfer_tags;
 
 pub use secrets::{SecretBackend, SecretBackendError};
 
@@ -16,7 +20,7 @@ pub use secrets::{SecretBackend, SecretBackendError};
 /// This is presentation metadata used only for the payback ratio.
 pub const MAX_PURCHASE_COST_MICRO_USD: u64 = 1_000_000_000_000;
 
-/// Bounds for optional account tags accepted by portable account imports.
+/// Bounds for optional account tags in transfers.
 /// Tags are user metadata, not routing credentials; bounding them keeps a
 /// malformed import from expanding a prepared snapshot.
 pub const MAX_ACCOUNT_TAGS: usize = 32;
@@ -26,7 +30,7 @@ pub const MAX_ACCOUNT_TAG_BYTES: usize = 2_048;
 pub use export::{
     AccountExportCredential, AccountExportDocument, AccountExportFormat, AccountExportRequest,
     MAX_ACCOUNT_EXPORT_BYTES, MAX_ACCOUNT_EXPORT_DESCRIPTION_CHARS, MAX_ACCOUNT_EXPORT_ITEMS,
-    build_account_export, normalize_account_export_description,
+    build_account_export, build_account_export_with_routes, normalize_account_export_description,
 };
 pub use import::{
     ImportAuthMode, ImportError, ImportErrorCode, ImportFormat, ImportIssue, ImportIssueCode,
@@ -40,6 +44,7 @@ pub use login_notes::{
     normalize_login_email, normalize_login_password, normalize_login_phone,
     normalize_login_totp_secret,
 };
+pub use proxy_hint::{AccountProxyHint, normalize_country_code};
 pub use quota_state::{AccountQuotaOutcome, AccountQuotaUpdate, reduce_account_quota};
 pub use record::{
     AccountAccessState, AccountAuthMode, AccountAuthState, AccountHealthState, AccountIdentity,
@@ -51,10 +56,13 @@ pub use record::{
 pub use routes::{
     AccountRouteGroup, AccountRouteIdentity, associate_account_route_groups, detach_account_route,
     select_account_route_group, validate_account_route_connection, validate_account_route_groups,
+    validate_account_route_principals,
 };
 pub use token_authority::{
-    PrepareStatus, PreparedToken, TOKEN_REFRESH_SKEW_MS, TokenAuthority, TokenAuthorityError,
-    TokenDispatchRevision, TokenDispatchRevisionGuard, TokenPersistenceAdapter,
-    TokenPersistenceFailure, TokenRefresh, TokenRefreshAdapter, TokenRefreshFailure,
-    TokenRefreshFailureKind, TokenRefreshStage, TokenSet, access_token_is_usable,
+    PrepareStatus, PreparedToken, TokenAuthority, TokenAuthorityError, TokenDispatchRevision,
+    TokenDispatchRevisionGuard, TokenPersistenceAdapter, TokenPersistenceFailure, TokenRefresh,
+    TokenRefreshAdapter, TokenRefreshFailure, TokenRefreshFailureKind, TokenRefreshStage, TokenSet,
 };
+pub(crate) use token_material::TokenMaterial;
+pub use token_material::{TOKEN_REFRESH_SKEW_MS, access_token_is_usable};
+pub use transfer_routes::{BundleRouteGroup, BundleRouteHint};

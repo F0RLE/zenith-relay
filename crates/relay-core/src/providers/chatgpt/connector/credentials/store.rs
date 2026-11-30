@@ -26,17 +26,9 @@ impl TokenRotation {
         ))?;
         let after =
             StoredCodexCredentials::from_secret_json(after).map_err(|_| rotation_invalid())?;
-        if after.local_account_id() != current.local_account_id()
+        if !current.matches_account_binding(&after)
             || after.generation() != current.generation().saturating_add(1)
-            || after.oauth_client_kind() != current.oauth_client_kind()
-            || after.provider_account_id() != current.provider_account_id()
-            || after.provider_user_id() != current.provider_user_id()
-            || after
-                .siwc_registration()
-                .map(|r| (&r.client_id, &r.subject, &r.host_id))
-                != current
-                    .siwc_registration()
-                    .map(|r| (&r.client_id, &r.subject, &r.host_id))
+            || !current.matches_siwc_registration_identity(after.siwc_registration())
         {
             return Err(rotation_invalid());
         }

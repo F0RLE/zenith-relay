@@ -1,5 +1,6 @@
 use super::super::*;
-use super::{InputEntry, ParsedEntries};
+use super::{Cow, ImportProxySource, InputEntry, ParsedEntries};
+use crate::accounts::{BundleRouteGroup, transfer_routes::route_bindings};
 
 pub(super) fn is_zenith_bundle(bundle_object: &Map<String, Value>) -> bool {
     bundle_object
@@ -10,7 +11,7 @@ pub(super) fn is_zenith_bundle(bundle_object: &Map<String, Value>) -> bool {
 
 pub(super) fn parse_zenith_bundle(
     bundle_object: &Map<String, Value>,
-) -> Result<ParsedEntries, ImportError> {
+) -> Result<ParsedEntries<'_>, ImportError> {
     let version = bundle_object
         .get("version")
         .and_then(bundle_version)
@@ -38,6 +39,19 @@ pub(super) fn parse_zenith_bundle(
         })?;
     check_item_count(accounts.len())?;
     let mut entries = account_entries(accounts);
+    if let Some(value) = bundle_object.get("routes") {
+        let invalid = || {
+            ImportError::new(
+                ImportErrorCode::MalformedJson,
+                "Zenith account route bindings are invalid",
+            )
+        };
+        let groups = Vec::<BundleRouteGroup>::deserialize(value).map_err(|_| invalid())?;
+        let bindings = route_bindings(&groups, entries.len()).ok_or_else(invalid)?;
+        for (entry, binding) in entries.iter_mut().zip(bindings) {
+            entry.bundle_route = binding;
+        }
+    }
     let invalid_proxy = || {
         ImportError::new(
             ImportErrorCode::MalformedJson,
@@ -66,7 +80,7 @@ pub(super) fn parse_zenith_bundle(
                 .and_then(|i| usize::try_from(i).ok())
                 .and_then(|i| proxies.get(i))
                 .ok_or_else(invalid_proxy)?;
-            entry.proxy = Some(proxy.clone());
+            entry.proxy = ImportProxySource::Zenith(proxy.clone());
         }
     }
     let description = match bundle_object.get("description") {
@@ -86,19 +100,21 @@ pub(super) fn parse_zenith_bundle(
             ));
         }
     };
-    Ok((
-        if version == 1 {
-            ImportFormat::ZenithV1
-        } else {
-            ImportFormat::ZenithV2
-        },
-        entries,
-        Vec::new(),
+    let format = if version == 1 {
+        ImportFormat::ZenithV1
+    } else {
+        ImportFormat::ZenithV2
+    };
+    Ok(ParsedEntries {
         description,
-    ))
+        ..ParsedEntries::new(format, entries)
+    })
 }
 
 pub(super) fn is_portable_bundle(bundle_object: &Map<String, Value>) -> bool {
+    if is_sub2api_payload(bundle_object) {
+        return true;
+    }
     let Some(accounts) = bundle_object.get("accounts").and_then(Value::as_array) else {
         return false;
     };
@@ -116,73 +132,90 @@ pub(super) fn is_portable_bundle(bundle_object: &Map<String, Value>) -> bool {
 pub(super) fn wrapped_sub2api_payload(
     bundle_object: &Map<String, Value>,
 ) -> Option<&Map<String, Value>> {
-    let wrapped_bundle_object = bundle_object.get("data").and_then(Value::as_object)?;
-    let recognized = wrapped_bundle_object
-        .get("type")
+    let data = bundle_object.get("data").and_then(Value::as_object)?;
+    is_sub2api_payload(data).then_some(data)
+}
+
+fn is_sub2api_payload(object: &Map<String, Value>) -> bool {
+    match object.get("type") {
+        Some(Value::String(kind)) if is_sub2api_bundle_type(kind) => true,
+        None | Some(Value::Null) => has_sub2api_export_header(object),
+        Some(Value::String(kind)) if kind.trim().is_empty() => has_sub2api_export_header(object),
+        _ => false,
+    }
+}
+
+fn has_sub2api_export_header(object: &Map<String, Value>) -> bool {
+    object
+        .get("exported_at")
         .and_then(Value::as_str)
-        .is_some_and(is_sub2api_bundle_type);
-    (recognized
-        && wrapped_bundle_object
-            .get("accounts")
-            .is_some_and(Value::is_array))
-    .then_some(wrapped_bundle_object)
+        .is_some_and(|time| !time.trim().is_empty())
+        && object.get("proxies").is_some_and(Value::is_array)
+        && object.contains_key("accounts")
 }
 
 pub(super) fn parse_portable_bundle(
     bundle_object: &Map<String, Value>,
-) -> Result<ParsedEntries, ImportError> {
-    let version = bundle_object
-        .get("version")
-        .and_then(bundle_version)
-        .unwrap_or(1);
-    if version != 1 {
+) -> Result<ParsedEntries<'_>, ImportError> {
+    let version = match bundle_object.get("version") {
+        None | Some(Value::Null) => Some(1),
+        Some(value) => bundle_version(value),
+    };
+    if version != Some(1) && !(version == Some(0) && is_sub2api_payload(bundle_object)) {
         return Err(ImportError::new(
             ImportErrorCode::UnsupportedBundleVersion,
             "portable account bundle version is unsupported",
         ));
     }
-    let accounts = bundle_object
-        .get("accounts")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            ImportError::new(
-                ImportErrorCode::MalformedJson,
-                "portable account bundle has no account list",
-            )
-        })?;
-    let (entries, warnings) = account_container(bundle_object, accounts)?;
-    Ok((
+    account_container(
+        bundle_object,
         ImportFormat::PortableAccountBundleV1,
-        entries,
-        warnings,
-        None,
-    ))
+        "portable account bundle has no account list",
+    )
 }
 
 pub(super) fn parse_account_container(
     bundle_object: &Map<String, Value>,
-) -> Result<ParsedEntries, ImportError> {
-    let accounts = bundle_object
-        .get("accounts")
-        .and_then(Value::as_array)
+) -> Result<ParsedEntries<'_>, ImportError> {
+    account_container(
+        bundle_object,
+        ImportFormat::JsonArray,
+        "account container has no account list",
+    )
+}
+
+pub(super) fn parse_nine_router_backup(
+    connections: &Value,
+) -> Result<ParsedEntries<'_>, ImportError> {
+    let accounts = connections
+        .as_array()
+        .filter(|accounts| !accounts.is_empty())
         .ok_or_else(|| {
             ImportError::new(
                 ImportErrorCode::MalformedJson,
-                "account container has no account list",
+                "9Router backup has no provider connections",
             )
         })?;
-    let (entries, warnings) = account_container(bundle_object, accounts)?;
-    Ok((ImportFormat::JsonArray, entries, warnings, None))
+    check_item_count(accounts.len())?;
+    Ok(ParsedEntries::new(
+        ImportFormat::NineRouterBackup,
+        account_entries(accounts),
+    ))
 }
 
 fn is_sub2api_bundle_type(kind: &str) -> bool {
     kind.eq_ignore_ascii_case("sub2api-data") || kind.eq_ignore_ascii_case("sub2api-bundle")
 }
 
-fn account_container(
-    bundle_object: &Map<String, Value>,
-    accounts: &[Value],
-) -> Result<(Vec<InputEntry>, Vec<ImportWarning>), ImportError> {
+fn account_container<'a>(
+    bundle_object: &'a Map<String, Value>,
+    format: ImportFormat,
+    missing_accounts: &'static str,
+) -> Result<ParsedEntries<'a>, ImportError> {
+    let accounts = bundle_object
+        .get("accounts")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ImportError::new(ImportErrorCode::MalformedJson, missing_accounts))?;
     check_item_count(accounts.len())?;
     let proxy_count = bundle_object
         .get("proxies")
@@ -192,17 +225,19 @@ fn account_container(
         .then(|| ImportWarning::count(ImportWarningCode::ProxiesIgnored, proxy_count))
         .into_iter()
         .collect();
-    Ok((account_entries(accounts), warnings))
+    Ok(ParsedEntries {
+        warnings,
+        ..ParsedEntries::new(format, account_entries(accounts))
+    })
 }
 
-fn account_entries(accounts: &[Value]) -> Vec<InputEntry> {
+fn account_entries(accounts: &[Value]) -> Vec<InputEntry<'_>> {
     accounts
         .iter()
-        .cloned()
         .enumerate()
         .map(|(ordinal, account_value)| InputEntry {
             ordinal,
-            import_value: Some(account_value),
+            import_value: Some(Cow::Borrowed(account_value)),
             ..Default::default()
         })
         .collect()

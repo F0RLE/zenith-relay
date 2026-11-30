@@ -1,11 +1,11 @@
 use super::{OperationalStatus, RefreshStatus};
 use crate::model_metadata::ModelMetadataCatalog;
 use crate::{
-    ApiEquivalentSummary, ApiModelPriceOverride, SourceProtocolBinding, SourceProtocolConfig,
-    SourceProtocolResolution, WireApi,
+    ApiEquivalentSummary, ApiModelPriceOverride, ModelEndpointCapability, SourceProtocolBinding,
+    SourceProtocolConfig, SourceProtocolResolution, WireApi,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{borrow::Cow, collections::BTreeMap};
 
 /// Stored source fields needed to build one UI summary.
 /// Desktop and server records keep their own error and revision columns.
@@ -56,6 +56,8 @@ pub struct SourceSummary {
     pub protocol_bindings: Vec<SourceProtocolBinding>,
     #[serde(default)]
     pub protocol_config: SourceProtocolConfig,
+    /// When present, `protocol_config` contains the same snapshot's effective
+    /// endpoint observations. An empty route list is authoritative.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_protocol_bindings: Option<Vec<SourceProtocolBinding>>,
     pub models: Vec<String>,
@@ -91,7 +93,16 @@ pub struct SourceSummary {
     pub provider_stats: Option<crate::SourceProviderStats>,
 }
 
+pub(crate) struct SourceProtocolView<'a> {
+    pub(crate) bindings: Cow<'a, [SourceProtocolBinding]>,
+    pub(crate) endpoints: Cow<'a, [ModelEndpointCapability]>,
+}
+
 impl SourceSummary {
+    pub(crate) fn inventory_model_ids(&self) -> impl Iterator<Item = &str> {
+        super::super::configured_source_model_ids(&self.models, &self.protocol_bindings)
+    }
+
     pub fn resolve_model_prices(
         &mut self,
         catalog: &crate::pricing::PricingCatalog,
@@ -123,30 +134,31 @@ impl SourceSummary {
         self.routed_models(Some(wire_api))
     }
 
-    /// Bindings the owner resolved with its reference catalog when it built
-    /// this summary. A summary without them (older payloads, tests) resolves
-    /// from its own fields, so every projection reads one decision.
-    pub(crate) fn routed_bindings(&self) -> Vec<SourceProtocolBinding> {
-        match &self.resolved_protocol_bindings {
-            Some(bindings) => bindings.clone(),
-            None => SourceProtocolResolution::resolved_protocol_bindings(self).unwrap_or_default(),
+    pub(crate) fn routed_protocols(&self) -> SourceProtocolView<'_> {
+        if let Some(bindings) = &self.resolved_protocol_bindings {
+            return SourceProtocolView {
+                bindings: Cow::Borrowed(bindings),
+                endpoints: Cow::Borrowed(&self.protocol_config.capabilities),
+            };
+        }
+        let snapshot = self.protocol_config.resolve_snapshot(
+            &self.base_url,
+            &self.models,
+            &self.protocol_bindings,
+            self.wire_api,
+            None,
+        );
+        SourceProtocolView {
+            bindings: Cow::Owned(snapshot.bindings.unwrap_or_default()),
+            endpoints: Cow::Owned(snapshot.config.capabilities),
         }
     }
 
     fn routed_models(&self, client: Option<WireApi>) -> Vec<String> {
-        let routed = self
-            .routed_bindings()
-            .into_iter()
-            .filter(|binding| client.is_none_or(|client| binding.wire_api == client))
-            .flat_map(|binding| binding.model_ids)
-            .map(|model| crate::model_id_key(&model))
-            .collect::<BTreeSet<_>>();
-        crate::normalize_model_ids(
-            self.models
-                .iter()
-                .filter(|model| routed.contains(&crate::model_id_key(model)))
-                .cloned()
-                .collect::<Vec<_>>(),
+        crate::sources::models_from_resolved_bindings(
+            &self.models,
+            &self.routed_protocols().bindings,
+            client,
         )
     }
 
@@ -179,6 +191,17 @@ impl SourceSummary {
         refresh_revision: Option<u64>,
         reference_catalog: Option<&ModelMetadataCatalog>,
     ) -> Self {
+        let base_url = source_record.protocol_base_url();
+        let models = source_record.protocol_models();
+        let wire_api = source_record.protocol_fallback();
+        let protocol_bindings = source_record.stored_protocol_bindings();
+        let snapshot = source_record.source_protocol_config().resolve_snapshot(
+            base_url,
+            models,
+            protocol_bindings,
+            wire_api,
+            reference_catalog,
+        );
         Self {
             id: source_record.summary_id().to_string(),
             name: source_record.summary_name().to_string(),
@@ -191,26 +214,17 @@ impl SourceSummary {
                 !source_record.summary_draining() && secret_available,
                 runtime_available,
             ),
-            base_url: source_record.protocol_base_url().to_string(),
+            base_url: base_url.to_string(),
             pricing_provider: source_record.summary_pricing_provider().map(str::to_string),
             official_provider_family: source_record
                 .summary_official_provider_family()
                 .map(str::to_string),
             proxy_id: source_record.summary_proxy_id().map(str::to_string),
-            wire_api: source_record.protocol_fallback(),
-            protocol_config: source_record
-                .source_protocol_config()
-                .with_effective_capabilities(
-                    source_record.protocol_base_url(),
-                    source_record.protocol_models(),
-                ),
-            protocol_bindings: source_record.stored_protocol_bindings().to_vec(),
-            resolved_protocol_bindings: Some(
-                source_record
-                    .resolved_protocol_bindings_with_catalog(reference_catalog)
-                    .unwrap_or_default(),
-            ),
-            models: source_record.protocol_models().to_vec(),
+            wire_api,
+            protocol_config: snapshot.config,
+            protocol_bindings: protocol_bindings.to_vec(),
+            resolved_protocol_bindings: Some(snapshot.bindings.unwrap_or_default()),
+            models: models.to_vec(),
             allowed_models: source_record.summary_allowed_models().to_vec(),
             excluded_models: source_record.summary_excluded_models().to_vec(),
             priority: source_record.summary_priority(),

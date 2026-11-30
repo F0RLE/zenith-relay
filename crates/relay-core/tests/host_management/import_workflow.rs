@@ -74,13 +74,9 @@ impl ImportHost for Host {
         value.models = models;
         Ok(value)
     }
-    async fn probe_quota(
-        &self,
-        _: &mut Record,
-        _: &ResolvedImport<Record>,
-    ) -> observations::QuotaReadOutcome {
+    async fn probe_quota(&self, _: &mut Record, _: &ResolvedImport<Record>) -> AccountQuotaOutcome {
         self.trace.lock().unwrap().push("quota");
-        observations::QuotaReadOutcome::Skipped
+        AccountQuotaOutcome::Skipped
     }
     async fn commit(&self, _: &Record, _: &ResolvedImport<Record>) -> Result<(), Self::Error> {
         self.trace.lock().unwrap().push("commit");
@@ -116,9 +112,11 @@ async fn import_preserves_existing_metadata_and_commits_after_both_probes() {
         trace: Mutex::default(),
         fail_commit: false,
     };
-    let (account, _) = import_account(&host, item(), ImportAuthMode::OAuth, options())
+    let imported = import_account(&host, item(), ImportAuthMode::OAuth, options())
         .await
         .unwrap();
+    assert!(!imported.created);
+    let account = imported.account;
     assert_eq!(account.record.label, previous.record.label);
     assert_eq!(account.record.tags, previous.record.tags);
     assert!(!account.record.enabled);
@@ -137,9 +135,11 @@ async fn login_import_does_not_grant_native_images_consent() {
         trace: Mutex::default(),
         fail_commit: false,
     };
-    let (account, _) = import_account(&host, item(), ImportAuthMode::OAuth, options())
+    let imported = import_account(&host, item(), ImportAuthMode::OAuth, options())
         .await
         .unwrap();
+    assert!(imported.created);
+    let account = imported.account;
     assert!(!account.record.in_pool && !account.images);
 }
 

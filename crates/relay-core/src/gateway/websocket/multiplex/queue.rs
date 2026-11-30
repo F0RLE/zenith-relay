@@ -1,7 +1,7 @@
 use super::super::client_socket::{MAX_QUEUED_BYTES, MAX_QUEUED_REQUESTS};
+use super::super::request::RequestEnvelope;
 use super::super::{GatewayFailure, Message};
-use serde_json::value::RawValue;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 pub(super) type Lane = Option<String>;
 
@@ -12,28 +12,13 @@ pub(super) struct Envelope {
 
 impl Envelope {
     pub(super) fn parse(message: &Message) -> Result<Self, GatewayFailure> {
-        let fields: BTreeMap<String, &RawValue> = serde_json::from_slice(payload(message))
-            .map_err(|_| GatewayFailure::invalid_request("request must be a valid JSON object"))?;
-        let lane = fields
-            .get("stream_id")
-            .map(|raw| {
-                let lane: String = serde_json::from_str(raw.get())
-                    .map_err(|_| GatewayFailure::invalid_stream_id())?;
-                if super::super::request::valid_stream_id(&lane) {
-                    Ok(lane)
-                } else {
-                    Err(GatewayFailure::invalid_stream_id())
-                }
-            })
-            .transpose()?;
-        let kind = fields
-            .get("type")
-            .map(|raw| serde_json::from_str::<String>(raw.get()))
-            .transpose()
-            .map_err(|_| GatewayFailure::invalid_request("invalid request type"))?;
+        let envelope = RequestEnvelope::parse(payload(message))?;
         Ok(Self {
-            lane,
-            create: kind.as_deref().is_none_or(|kind| kind == "response.create"),
+            lane: envelope.stream_id()?,
+            create: envelope
+                .kind()?
+                .as_deref()
+                .is_none_or(|kind| kind == "response.create"),
         })
     }
 }

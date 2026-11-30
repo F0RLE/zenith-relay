@@ -5,13 +5,22 @@ fn prepare_history(
     request: &Value,
     previous: Option<AdapterContinuationState>,
 ) -> AdapterResult<PreparedAdapterRequest> {
+    prepare_history_with_stream(upstream, request, previous, false)
+}
+
+fn prepare_history_with_stream(
+    upstream: WireApi,
+    request: &Value,
+    previous: Option<AdapterContinuationState>,
+    stream: bool,
+) -> AdapterResult<PreparedAdapterRequest> {
     SourceAdapter::between(WireApi::Responses, upstream)
         .unwrap()
         .prepare_request(AdapterRequestContext {
             client_wire_api: WireApi::Responses,
             request,
             model: "test",
-            stream: false,
+            stream,
             reasoning_mode: MessagesReasoningMode::Adaptive,
             cache_write_ttl: CacheWriteTtl::Provider,
             previous,
@@ -55,6 +64,193 @@ fn native_call_response(upstream: WireApi) -> Value {
             }}]
         }),
         WireApi::Responses => unreachable!(),
+    }
+}
+
+fn complete_messages(
+    request: PreparedAdapterRequest,
+    reply: &Value,
+    stream: bool,
+) -> TranslatedResponse {
+    if !stream {
+        return request
+            .translate_response_bytes(reply.to_string().as_bytes())
+            .unwrap()
+            .unwrap()
+            .translated_response()
+            .clone();
+    }
+    let mut bridge = request.into_stream_bridge().unwrap();
+    let mut start = reply.clone();
+    start["content"] = json!([]);
+    start["stop_reason"] = Value::Null;
+    start["usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("output_tokens");
+    let mut events = vec![json!({"type":"message_start","message":start})];
+    for (index, block) in reply["content"].as_array().unwrap().iter().enumerate() {
+        let mut start = block.clone();
+        let deltas = match block["type"].as_str().unwrap() {
+            "thinking" => {
+                start["thinking"] = "".into();
+                start.as_object_mut().unwrap().remove("signature");
+                vec![
+                    json!({"type":"thinking_delta","thinking":block["thinking"]}),
+                    json!({"type":"signature_delta","signature":block["signature"]}),
+                ]
+            }
+            "tool_use" => {
+                start["input"] = json!({});
+                vec![
+                    json!({"type":"input_json_delta","partial_json":"{\"key\":"}),
+                    json!({"type":"input_json_delta","partial_json":"\"fixture\"}"}),
+                ]
+            }
+            "text" => {
+                start["text"] = "".into();
+                vec![json!({"type":"text_delta","text":block["text"]})]
+            }
+            other => panic!("unexpected fixture block {other}"),
+        };
+        events.push(json!({"type":"content_block_start","index":index,"content_block":start}));
+        for delta in deltas {
+            events.push(json!({"type":"content_block_delta","index":index,"delta":delta}));
+        }
+        events.push(json!({"type":"content_block_stop","index":index}));
+    }
+    events.extend([
+        json!({"type":"message_delta","delta":{"stop_reason":reply["stop_reason"]},
+            "usage":{"output_tokens":reply["usage"]["output_tokens"]}}),
+        json!({"type":"message_stop"}),
+    ]);
+    for event in events {
+        let event = format!(
+            "event: {}\ndata: {event}\n\n",
+            event["type"].as_str().unwrap()
+        );
+        for chunk in event.as_bytes().chunks(19) {
+            bridge.push(chunk);
+        }
+    }
+    bridge.finish();
+    bridge.completed().expect("terminal message").clone()
+}
+
+#[test]
+fn long_responses_history_replays_signed_messages_tool_cycle_in_json_and_sse() {
+    let upstream = WireApi::Messages;
+    let adapter = SourceAdapter::ResponsesToMessages;
+    let first_input = json!([{"role":"user","content":"Synthetic history.\n".repeat(8_192)}]);
+    let mut reply = native_call_response(upstream);
+    reply["content"][2]["input"] = json!({"key":"fixture"});
+    reply["usage"] = json!({"input_tokens":17,"output_tokens":5,"cache_creation_input_tokens":251});
+    let answer = json!({"id":"msg_followup","type":"message","role":"assistant",
+        "content":[{"type":"text","text":"Synthetic answer."}],"stop_reason":"end_turn",
+        "usage":{"input_tokens":19,"output_tokens":7,"cache_read_input_tokens":251}});
+
+    for stream in [false, true] {
+        let first = prepare_history_with_stream(
+            upstream,
+            &history_request(first_input.clone()),
+            None,
+            stream,
+        )
+        .unwrap();
+        let initial = complete_messages(first, &reply, stream);
+        assert_eq!(
+            initial.response_body["usage"]["input_tokens_details"]["cache_write_tokens"],
+            251
+        );
+        let output = initial.response_body["output"].as_array().unwrap();
+        let call = output
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .unwrap();
+        assert_eq!(call["name"], "read_file");
+        assert_eq!(call["call_id"], "call_test");
+        assert_ne!(call["id"], call["call_id"]);
+        assert_eq!(call["arguments"], r#"{"key":"fixture"}"#);
+        assert!(
+            !initial
+                .response_body
+                .to_string()
+                .contains("synthetic-signature")
+        );
+
+        let tool_result = json!({"type":"function_call_output","call_id":call["call_id"],
+            "output":"Synthetic result."});
+        let mut history = first_input.as_array().unwrap().clone();
+        history.extend(output.iter().cloned());
+        let state = initial.continuation;
+        let mut store = AdapterContinuationStore::default();
+        assert!(store.insert_if_stored("key", &initial.response_id, "source-test", state, 1));
+        // Lookups ignore reasoning for comparison, but it cannot absorb a
+        // later result into the saved prefix or import a foreign signature.
+        let reasoning = json!({"type":"reasoning","summary":[],
+            "encrypted_content":"synthetic-foreign-state"});
+        for after_result in [false, true] {
+            let mut next = history.clone();
+            if after_result {
+                next.extend([tool_result.clone(), reasoning.clone()]);
+            } else {
+                next.extend([reasoning.clone(), tool_result.clone()]);
+            }
+            let request = history_request(Value::Array(next));
+            let key = adapter
+                .continuation_key(WireApi::Responses, &request, "test")
+                .unwrap()
+                .unwrap();
+            let state = store.get("key", &key, "source-test", 2).unwrap();
+            let prepared = prepare_history_with_stream(upstream, &request, Some(state), stream);
+            if after_result {
+                assert_eq!(
+                    prepared.unwrap_err(),
+                    AdapterError::misplaced_continuation_reasoning()
+                );
+                continue;
+            }
+            let prepared = prepared.unwrap();
+            let body = prepared.upstream_body();
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 3);
+            assert_eq!(messages[0]["content"][0]["text"], first_input[0]["content"]);
+            assert_eq!(messages[1]["content"], reply["content"]);
+            assert_eq!(
+                messages[2],
+                json!({"role":"user","content":[{"type":"tool_result",
+                    "tool_use_id":call["call_id"],"content":"Synthetic result."}]})
+            );
+            assert!(!body.to_string().contains("synthetic-foreign-state"));
+            let mut delta = history_request(json!([tool_result]));
+            delta["previous_response_id"] = initial.response_id.as_str().into();
+            let parent = store
+                .get("key", &initial.response_id, "source-test", 2)
+                .unwrap();
+            let by_id =
+                prepare_history_with_stream(upstream, &delta, Some(parent), stream).unwrap();
+            let provider_body = serde_json::to_vec(body).unwrap();
+            assert_eq!(
+                provider_body,
+                serde_json::to_vec(by_id.upstream_body()).unwrap()
+            );
+            let full_bytes = serde_json::to_vec(&request).unwrap().len();
+            let delta_bytes = serde_json::to_vec(&delta).unwrap().len();
+            assert!(delta_bytes < full_bytes);
+            eprintln!(
+                "Messages fixture (stream={stream}): client full={full_bytes} B, delta={delta_bytes} B; provider={} B either way",
+                provider_body.len()
+            );
+            let final_reply = complete_messages(prepared, &answer, stream).response_body;
+            assert_eq!(
+                final_reply["output"][0]["content"][0]["text"],
+                "Synthetic answer."
+            );
+            assert_eq!(
+                final_reply["usage"]["input_tokens_details"]["cached_tokens"],
+                251
+            );
+        }
     }
 }
 

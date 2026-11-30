@@ -1,10 +1,11 @@
 use crate::providers::chatgpt::OAuthClientKind;
 use crate::{PoolMemberKind, PoolRoutingPolicy};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 // Bound retained registration history and pairwise identity validation.
-const MAX_ROUTE_CONNECTIONS: usize = 32;
+pub(super) const MAX_ROUTE_CONNECTIONS: usize = 32;
+const ROUTE_IDENTITY_MISMATCH: &str = "The sign-ins do not match. Use the same ChatGPT account and workspace. If the email changed, sign in again on the original account card before linking.";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,6 +39,7 @@ impl AccountRouteGroup {
 /// Facts from protected grants, not editable login notes or entitlement evidence.
 pub struct AccountRouteIdentity {
     pub client_kind: OAuthClientKind,
+    /// A native workspace ID or a scoped SIWC registration identity key.
     pub provider_account_id: Option<String>,
     pub provider_user_id: Option<String>,
     /// The caller must pin this email to the saved sign-in identity.
@@ -50,11 +52,14 @@ impl AccountRouteIdentity {
     }
 
     fn same_principal(&self, other: &Self) -> bool {
-        if self.client_kind != OAuthClientKind::Siwc && other.client_kind != OAuthClientKind::Siwc {
-            return self.provider_account_id.is_some()
-                && self.provider_account_id == other.provider_account_id
-                && self.provider_user_id.is_some()
-                && self.provider_user_id == other.provider_user_id;
+        let same_ids = self.provider_account_id.is_some()
+            && self.provider_account_id == other.provider_account_id
+            && self.provider_user_id.is_some()
+            && self.provider_user_id == other.provider_user_id;
+        match (self.client_kind, other.client_kind) {
+            (OAuthClientKind::Siwc, OAuthClientKind::Siwc) if same_ids => return true,
+            (OAuthClientKind::Siwc, _) | (_, OAuthClientKind::Siwc) => {}
+            _ => return same_ids,
         }
         self.original_login_email
             .as_deref()
@@ -74,9 +79,7 @@ pub fn validate_account_route_connection(
             return Err("This account already has a connection of this type");
         }
         if !existing.same_owner(candidate) {
-            return Err(
-                "Authorize a different route for the same account and workspace before associating it",
-            );
+            return Err(ROUTE_IDENTITY_MISMATCH);
         }
     }
     Ok(())
@@ -140,12 +143,13 @@ pub fn select_account_route_group(
 
 /// An explicit association can join saved grants only after every member's
 /// protected principal/workspace facts have been checked, including duplicate clients.
-pub fn associate_account_route_groups(
+pub fn associate_account_route_groups<'a, E>(
     groups: &[AccountRouteGroup],
     current: &str,
     next: &str,
-    identities: &BTreeMap<String, AccountRouteIdentity>,
-) -> Result<AccountRouteGroup, &'static str> {
+    mut read_identity: impl FnMut(&str) -> Result<&'a AccountRouteIdentity, E>,
+    route_error: impl Fn(&'static str) -> E,
+) -> Result<AccountRouteGroup, E> {
     let containing = |id: &str| {
         groups
             .iter()
@@ -154,7 +158,9 @@ pub fn associate_account_route_groups(
     let source = containing(current);
     let destination = containing(next);
     if source.is_some_and(|group| group.selected_account_id != current) {
-        return Err("The selected account route changed; refresh and try again");
+        return Err(route_error(
+            "The selected account route changed; refresh and try again",
+        ));
     }
     let members = |group: Option<&AccountRouteGroup>, fallback: &str| {
         group.map_or_else(
@@ -174,22 +180,9 @@ pub fn associate_account_route_groups(
     }
     let facts = account_ids
         .iter()
-        .map(|id| {
-            identities
-                .get(id)
-                .ok_or("Account connection identity is unavailable")
-        })
+        .map(|id| read_identity(id))
         .collect::<Result<Vec<_>, _>>()?;
-    for (index, left) in facts.iter().enumerate() {
-        if facts[index + 1..]
-            .iter()
-            .any(|right| !left.same_principal(right))
-        {
-            return Err(
-                "Authorize a different route for the same account and workspace before associating it",
-            );
-        }
-    }
+    validate_account_route_principals(&facts).map_err(&route_error)?;
     let group = AccountRouteGroup {
         account_ids,
         selected_account_id: next.to_owned(),
@@ -197,8 +190,22 @@ pub fn associate_account_route_groups(
             .and_then(|group| group.notes_account_id.clone())
             .or_else(|| destination.and_then(|group| group.notes_account_id.clone())),
     };
-    validate_account_route_groups(std::slice::from_ref(&group))?;
+    validate_account_route_groups(std::slice::from_ref(&group)).map_err(route_error)?;
     Ok(group)
+}
+
+pub fn validate_account_route_principals(
+    facts: &[&AccountRouteIdentity],
+) -> Result<(), &'static str> {
+    for (index, left) in facts.iter().enumerate() {
+        if facts[index + 1..]
+            .iter()
+            .any(|right| !left.same_principal(right))
+        {
+            return Err(ROUTE_IDENTITY_MISMATCH);
+        }
+    }
+    Ok(())
 }
 
 pub fn detach_account_route(

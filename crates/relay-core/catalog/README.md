@@ -3,7 +3,6 @@
 Relay's default display order lives in [model-order.json](model-order.json),
 validated by [model-order.schema.json](model-order.schema.json). It applies to
 account and API inventories, pool lists, editors, and managed client catalogs.
-Relay defines this display order.
 
 ## Order
 
@@ -13,8 +12,6 @@ Within the same variant, named aliases precede explicit parameter sizes;
 larger sizes precede smaller ones.
 An undated alias precedes dated snapshots; newer snapshots precede older ones.
 The normalized model ID breaks remaining ties.
-
-The JSON owns the provider, family, and class lists and their display positions.
 
 Provider aliases and inference patterns also live in the JSON. Anchored family
 patterns use Rust regex syntax and optional named captures:

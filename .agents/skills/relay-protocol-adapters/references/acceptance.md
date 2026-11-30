@@ -2,8 +2,8 @@
 
 Apply these cases to the affected client/upstream pair. Distinguish native
 forwarding from conversion, and JSON from SSE. The client formats are Responses,
-Chat Completions, Anthropic Messages and Gemini Generate Content. Qualify the
-complete conversation cycle for every advertised route.
+Chat Completions, Anthropic Messages, Gemini Generate Content, and Gemini
+Interactions. Qualify the complete conversation cycle for each advertised route.
 
 ## Minimum conversation cycle
 
@@ -15,9 +15,9 @@ complete conversation cycle for every advertised route.
 | Two parallel calls | Keep both calls and results distinct, preserving their grouping and metadata. Respect the requested parallel-call policy. |
 | Mixed text, reasoning, and calls | Preserve block order and opaque state; do not reconstruct signed blocks from a summary. |
 
-Exercise both `previous_response_id` and full-history replay where the route
-claims to support them. In the latter case, the absence of a response ID must
-not silently discard state or cause duplicate historical calls.
+Exercise `previous_response_id` or `previous_interaction_id` and full-history
+replay where supported. Omitting a response ID must not silently discard state
+or duplicate historical calls.
 
 ## Tool and streaming boundaries
 
@@ -60,7 +60,7 @@ not silently discard state or cause duplicate historical calls.
   Check JSON and SSE, retaining the native routes' original wire contract.
 - Required/named tool choices reject a normal text-only completion, not a valid
   refusal or output limit. Cover positive calls and negative JSON/SSE responses
-  across all twelve conversions; never regenerate the response automatically.
+  across all twenty conversions; never regenerate the response automatically.
 - Removing a deferred tool from client-search results prevents another call,
   including after historical use. Keep the old call/result replayable; only
   current discovery or explicit tool choice can expose it again.
@@ -97,7 +97,8 @@ not silently discard state or cause duplicate historical calls.
   visible and hidden JSON/SSE tool cycles on the supported targets, checking original
   signatures, result contents, next answer and usage. Display-only omission must
   not enable thinking; unsupported summary generation needs the Gemini parameter.
-- PDF input: preserve base64 bytes/labels through every supported pair and
+- PDF input: preserve base64 bytes and representable labels, reject a filename
+  when converting to Interactions, and
   retain PDF tool-result IDs on Responses/Messages. Keep supported HTTPS URLs
   unchanged without Relay downloads. Native file IDs, citations/context and
   rendering controls must never silently degrade during conversion.
@@ -110,6 +111,11 @@ not silently discard state or cause duplicate historical calls.
   only with the recorded owner/local key/model and identical original contents;
   reject unknown, changed and expired bindings. Cache references and hosted
   service tools retain their native request fields.
+- Interactions: cover `steps` and legacy `outputs`, fragmented calls, summary
+  items, late usage, incomplete streams and conflicting terminal snapshots.
+  Check text, typed parts and object function results; `store: false` must not
+  establish a reusable ID. Replay signed steps only to the original upstream;
+  unsupported tool modes and hosted tools fail explicitly on converted paths.
 
 | State | Required behavior |
 | --- | --- |

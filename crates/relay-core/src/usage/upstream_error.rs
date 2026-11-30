@@ -28,32 +28,46 @@ impl UpstreamErrorDetails {
         response_body: &[u8],
         headers: &reqwest::header::HeaderMap,
     ) -> Self {
-        let mut details = Self::from_response_body(http_status, response_body);
-        if details.request_id.is_none() {
+        Self::from_response_body(http_status, response_body).with_response_headers(headers)
+    }
+
+    pub(crate) fn with_response_headers(mut self, headers: &reqwest::header::HeaderMap) -> Self {
+        if self.request_id.is_none() {
             for name in ["x-request-id", "openai-request-id", "request-id"] {
                 if let Some(value) = headers.get(name) {
                     let request_id = value.to_str().ok().and_then(safe_request_id);
-                    details.redacted |= request_id.is_none();
+                    self.redacted |= request_id.is_none();
                     if request_id.is_some() {
-                        details.request_id = request_id;
+                        self.request_id = request_id;
                         break;
                     }
                 }
             }
         }
-        details
+        self
     }
 
     pub fn from_response_body(http_status: Option<u16>, response_body: &[u8]) -> Self {
+        let payload = (response_body.len() <= MAX_BODY_BYTES)
+            .then(|| serde_json::from_slice::<Value>(response_body).ok())
+            .flatten();
+        Self::from_decoded_body(http_status, response_body, payload.as_ref())
+    }
+
+    pub(crate) fn from_decoded_body(
+        http_status: Option<u16>,
+        response_body: &[u8],
+        payload: Option<&Value>,
+    ) -> Self {
         if response_body.len() > MAX_BODY_BYTES {
             return Self {
                 truncated: true,
                 ..Self::empty(http_status)
             };
         }
-        match serde_json::from_slice::<Value>(response_body) {
-            Ok(error_payload) => Self::from_value(http_status, &error_payload),
-            Err(_) => {
+        match payload {
+            Some(error_payload) => Self::from_value(http_status, error_payload),
+            None => {
                 let mut details = Self::empty(http_status);
                 let text = String::from_utf8_lossy(response_body);
                 if text.trim_start().starts_with(['<', '{', '['])
@@ -99,13 +113,16 @@ impl UpstreamErrorDetails {
                 })
         });
         if let Some(envelope) = envelope {
-            let code = envelope.get("code").and_then(|code_value| {
-                code_value.as_str().map(str::to_owned).or_else(|| {
-                    code_value
-                        .as_u64()
-                        .map(|numeric_code| numeric_code.to_string())
-                })
-            });
+            let code = envelope
+                .get("code")
+                .or_else(|| envelope.pointer("/details/error_code"))
+                .and_then(|code_value| {
+                    code_value.as_str().map(str::to_owned).or_else(|| {
+                        code_value
+                            .as_u64()
+                            .map(|numeric_code| numeric_code.to_string())
+                    })
+                });
             details.code = code.as_deref().and_then(safe_identifier);
             let error_type = envelope
                 .get("type")

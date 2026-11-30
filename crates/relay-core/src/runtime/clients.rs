@@ -40,48 +40,43 @@ impl GatewayRuntime {
             return account.clients.proxy.as_ref();
         }
         self.source_state
-            .candidate_bindings
-            .get(candidate_id)
-            .and_then(|binding| self.source_state.connectors.get(&binding.source_id))
-            .and_then(|source| source.proxy.as_ref())
+            .candidate(candidate_id)
+            .and_then(|source| source.connector.proxy.as_ref())
     }
 
     pub(super) fn direct_http_route(&self, candidate_id: &str) -> bool {
         self.account_state.executors.get(candidate_id).map_or_else(
             || {
-                self.source_state
-                    .candidate_bindings
-                    .contains_key(candidate_id)
-                    && !self.source_state.http_clients.contains_key(candidate_id)
-                    && self.clients.direct
+                self.clients.direct
+                    && self
+                        .source_state
+                        .candidate(candidate_id)
+                        .is_some_and(|source| source.proxy_clients.is_none())
             },
             |account| account.clients.direct,
         )
     }
 
-    pub(crate) fn request_client(&self, candidate_id: &str) -> &reqwest::Client {
-        if let Some(account) = self.account_state.executors.get(candidate_id) {
-            return &account.clients.http;
-        }
-        // Source candidates may have a per-source proxy; fall back to the
-        // shared global client when no source-specific client exists.
-        self.source_state
-            .http_clients
-            .get(candidate_id)
-            .unwrap_or(&self.clients.http)
-    }
-
-    pub(crate) fn websocket_client(&self, candidate_id: &str) -> &reqwest::Client {
+    fn request_clients(&self, candidate_id: &str) -> &RuntimeHttpClients {
         self.account_state
             .executors
             .get(candidate_id)
-            .map(|account| &account.clients.websocket)
+            .map(|account| &account.clients)
             .or_else(|| {
-                // Source candidates with a proxy use a proxy-aware websocket
-                // client; others share the global websocket client.
-                self.source_state.websocket_clients.get(candidate_id)
+                self.source_state
+                    .sources
+                    .get(candidate_id)
+                    .and_then(|source| source.proxy_clients.as_deref())
             })
-            .unwrap_or(&self.clients.websocket)
+            .unwrap_or(&self.clients)
+    }
+
+    pub(crate) fn request_client(&self, candidate_id: &str) -> &reqwest::Client {
+        &self.request_clients(candidate_id).http
+    }
+
+    pub(crate) fn websocket_client(&self, candidate_id: &str) -> &reqwest::Client {
+        &self.request_clients(candidate_id).websocket
     }
 
     /// Capability observations belong to one endpoint and authorization incarnation.

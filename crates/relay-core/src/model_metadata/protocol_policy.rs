@@ -74,15 +74,17 @@ pub(super) fn apply(metadata: &mut ModelMetadata) {
     }
     let Some(group) = group(metadata) else { return };
     metadata.protocol_preferences = policy().preferences[group].clone();
-    metadata.field_provenance.insert(
-        "protocolPreferences".into(),
-        MetadataFieldProvenance {
+    static ORIGIN: OnceLock<Arc<MetadataFieldProvenance>> = OnceLock::new();
+    let origin = ORIGIN.get_or_init(|| {
+        Arc::new(MetadataFieldProvenance {
             source: "relay_protocol_policy".into(),
             revision: Some(policy().revision.clone()),
-            conflicts: Vec::new(),
             ..Default::default()
-        },
-    );
+        })
+    });
+    metadata
+        .field_provenance
+        .insert("protocolPreferences", origin.clone());
 }
 
 #[cfg(test)]

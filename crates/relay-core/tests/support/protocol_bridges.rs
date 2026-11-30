@@ -633,10 +633,20 @@ async fn responses_to_gemini_bridge_uses_native_routes_for_plain_and_streaming_r
     let (gateway, events) = spawn_gemini_bridge_gateway(&upstream.base_url).await;
     let client = reqwest::Client::new();
 
-    let plain = client
+    let mixed_credentials = client
         .post(format!("{}/v1/responses", gateway.base_url))
         .bearer_auth(LOCAL_KEY)
         .header("x-goog-api-key", "client-google-key")
+        .json(&json!({"model":"gemini-test","input":"Do not forward"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mixed_credentials.status(), StatusCode::UNAUTHORIZED);
+    assert!(state.requests.lock().unwrap().is_empty());
+
+    let plain = client
+        .post(format!("{}/v1/responses", gateway.base_url))
+        .bearer_auth(LOCAL_KEY)
         .header("x-oai-attestation", "client-attestation")
         .json(&json!({
             "model": "gemini-test",

@@ -80,14 +80,19 @@ fn siwc_chat_reuses_the_successful_spare_until_the_owner_cooldown_ends() {
         estimates.insert(
             id.into(),
             crate::CandidateQuotaReference {
+                block_when_exhausted: false,
                 source_account_id: format!("linked-{id}"),
                 remaining_basis_points: remaining,
                 observed_at_ms: 100,
                 valid_until_ms: Some(1_000),
+                expected_reset_at_ms: None,
             },
         );
     }
-    scheduler.set_quota_references(estimates);
+    scheduler.set_account_scheduling_resources(AccountSchedulingResources {
+        quota_references: estimates,
+        ..Default::default()
+    });
     let chat = Some("cache:thread");
     assert!(scheduler.bind_prompt_affinity("cache:thread", "owner", 100));
     assert!(scheduler.set_cooldown("owner", "gpt-5", 200));

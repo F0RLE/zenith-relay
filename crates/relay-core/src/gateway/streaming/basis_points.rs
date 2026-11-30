@@ -1,10 +1,13 @@
 //! BPS wire normalization before the existing client protocol bridge.
 //! Leading text is incremental; tools and their tail wait for atomic validation.
 
-use super::UpstreamStream;
+use super::{
+    ResponsesEventStream, StreamChunk, StreamInput, UpstreamStream, input::encode_responses_event,
+};
 use crate::gateway::execution::basis_points::PreparedClientRequest;
 use crate::gateway::execution::basis_points::response::stream::emit_unseen_output;
 use crate::protocol::completion::ResponseCompletion;
+use crate::protocol::response_events::{NormalizedEventError, checked_normalized_event};
 use crate::protocol::sse_data as sse_event_data;
 use axum::body::Bytes;
 use futures_util::{StreamExt, stream};
@@ -48,7 +51,7 @@ fn failure_event(code: &str, parameter: Option<&str>) -> Value {
 }
 
 fn failure(code: &str, parameter: Option<&str>) -> Bytes {
-    failure_frame(failure_event(code, parameter))
+    encode_responses_event(initial_failure(failure_event(code, parameter)))
 }
 
 fn adapter_failure_event(error: crate::AdapterError) -> Value {
@@ -62,13 +65,57 @@ fn adapter_failure_event(error: crate::AdapterError) -> Value {
     body
 }
 
-fn adapter_failure(error: crate::AdapterError) -> Bytes {
-    failure_frame(adapter_failure_event(error))
+fn initial_failure(mut body: Value) -> Value {
+    body["sequence_number"] = json!(0);
+    body
 }
 
-fn failure_frame(mut body: Value) -> Bytes {
-    body["sequence_number"] = json!(0);
-    Bytes::from(format!("event: error\ndata: {body}\n\n"))
+enum ProgressRead {
+    Chunk(Bytes),
+    Transport(reqwest::Error),
+    End,
+    Idle,
+}
+
+struct ProgressDeadline {
+    timeout: Option<Duration>,
+    remaining: Option<Duration>,
+    progress: crate::transport::SseProgress,
+}
+
+impl ProgressDeadline {
+    fn new(timeout: Option<Duration>) -> Self {
+        Self {
+            timeout,
+            remaining: timeout,
+            progress: Default::default(),
+        }
+    }
+
+    async fn next(&mut self, inner: &mut UpstreamStream) -> ProgressRead {
+        let started = tokio::time::Instant::now();
+        let next = match self.remaining {
+            Some(deadline) => match tokio::time::timeout(deadline, inner.next()).await {
+                Ok(next) => next,
+                Err(_) => return ProgressRead::Idle,
+            },
+            None => inner.next().await,
+        };
+        match next {
+            Some(Ok(bytes)) => {
+                if let Some(remaining) = self.remaining {
+                    self.remaining = if self.progress.observe(&bytes) {
+                        self.timeout
+                    } else {
+                        Some(remaining.saturating_sub(started.elapsed()))
+                    };
+                }
+                ProgressRead::Chunk(bytes)
+            }
+            Some(Err(error)) => ProgressRead::Transport(error),
+            None => ProgressRead::End,
+        }
+    }
 }
 
 pub(in crate::gateway) fn guard_progress(
@@ -76,36 +123,19 @@ pub(in crate::gateway) fn guard_progress(
     timeout: Option<Duration>,
 ) -> UpstreamStream {
     Box::pin(stream::unfold(
-        (
-            Some(inner),
-            crate::transport::SseProgress::default(),
-            timeout,
-        ),
-        move |(inner, mut progress, mut remaining)| async move {
+        (Some(inner), ProgressDeadline::new(timeout)),
+        |(inner, mut deadline)| async move {
             let mut inner = inner?;
-            let started = tokio::time::Instant::now();
-            let next = match remaining {
-                Some(deadline) => tokio::time::timeout(deadline, inner.next()).await,
-                None => Ok(inner.next().await),
-            };
-            match next {
-                Err(_) => Some((
+            let (chunk, inner) = match deadline.next(&mut inner).await {
+                ProgressRead::Chunk(bytes) => (Ok(bytes), Some(inner)),
+                ProgressRead::Idle => (
                     Ok(failure(crate::error_codes::STREAM_IDLE_TIMEOUT, None)),
-                    (None, progress, remaining),
-                )),
-                Ok(Some(Ok(bytes))) => {
-                    remaining = if progress.observe(&bytes) {
-                        timeout
-                    } else {
-                        remaining.map(|left| left.saturating_sub(started.elapsed()))
-                    };
-                    Some((Ok(bytes), (Some(inner), progress, remaining)))
-                }
-                // No closed reader survives delivery of a terminal error. A
-                // slow consumer need not poll again to cancel the HTTP body.
-                Ok(Some(Err(error))) => Some((Err(error), (None, progress, remaining))),
-                Ok(None) => None,
-            }
+                    None,
+                ),
+                ProgressRead::Transport(error) => (Err(error), None),
+                ProgressRead::End => return None,
+            };
+            Some((chunk, (inner, deadline)))
         },
     ))
 }
@@ -113,7 +143,7 @@ pub(in crate::gateway) fn guard_progress(
 struct Translator {
     request: PreparedClientRequest,
     pending: Vec<u8>,
-    output: VecDeque<Bytes>,
+    output: VecDeque<Value>,
     tools: NativeTools,
     tool_barrier: Option<usize>,
     seen: HashSet<usize>,
@@ -138,10 +168,7 @@ impl Translator {
     fn emit(&mut self, mut event: Value) {
         event["sequence_number"] = json!(self.sequence);
         self.sequence += 1;
-        self.output.push_back(Bytes::from(format!(
-            "event: {}\ndata: {event}\n\n",
-            event["type"].as_str().unwrap_or("error")
-        )));
+        self.output.push_back(event);
     }
 
     fn reject(&mut self, parameter: &'static str) {
@@ -288,6 +315,20 @@ impl Translator {
         }
     }
 
+    fn push_normalized(&mut self, event: Value) {
+        if self.terminal {
+            return;
+        }
+        let result = match checked_normalized_event(event, MAX_FRAME_BYTES) {
+            Ok(event) if event.is_object() => self.event(event),
+            Ok(_) | Err(NormalizedEventError::Json) => Err("stream.event.json"),
+            Err(NormalizedEventError::Size) => Err("stream.frame_size"),
+        };
+        if let Err(parameter) = result {
+            self.reject(parameter);
+        }
+    }
+
     fn frame(&mut self, frame: &[u8]) {
         let data = sse_event_data(frame);
         if data.is_empty() {
@@ -331,19 +372,26 @@ impl Translator {
 }
 
 pub(super) fn translate_stream(
-    first: Bytes,
-    remaining: UpstreamStream,
+    mut input: StreamInput,
     request: PreparedClientRequest,
-) -> UpstreamStream {
+) -> ResponsesEventStream {
     let request = match request.into_response_context() {
         Ok(request) => request,
-        Err(error) => return Box::pin(stream::once(async move { Ok(adapter_failure(error)) })),
+        Err(error) => {
+            return Box::pin(stream::iter([Ok(initial_failure(adapter_failure_event(
+                error,
+            )))]));
+        }
     };
     let mut translator = Translator::new(request);
-    translator.push(&first);
-    let remaining = (!translator.terminal).then_some(remaining);
+    if let StreamInput::Wire { first, .. } = &mut input
+        && let Some(first) = first.take()
+    {
+        translator.push(&first);
+    }
+    let input = (!translator.terminal).then_some(input);
     Box::pin(stream::unfold(
-        (remaining, translator),
+        (input, translator),
         |(mut inner, mut translator)| async move {
             loop {
                 if translator.terminal {
@@ -351,14 +399,15 @@ pub(super) fn translate_stream(
                     // not the completed provider body, until downstream drains.
                     inner = None;
                 }
-                if let Some(bytes) = translator.output.pop_front() {
-                    return Some((Ok(bytes), (inner, translator)));
+                if let Some(event) = translator.output.pop_front() {
+                    return Some((Ok(event), (inner, translator)));
                 }
                 if translator.terminal {
                     return None;
                 }
                 match inner.as_mut()?.next().await {
-                    Some(Ok(bytes)) => translator.push(&bytes),
+                    Some(Ok(StreamChunk::Wire(bytes))) => translator.push(&bytes),
+                    Some(Ok(StreamChunk::Responses(event))) => translator.push_normalized(event),
                     Some(Err(error)) => {
                         translator.terminal = true;
                         return Some((Err(error), (None, translator)));

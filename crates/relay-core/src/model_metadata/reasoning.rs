@@ -97,13 +97,13 @@ pub(crate) fn enrich_reasoning_metadata_with_models_dev_details(
 ) -> Result<Value, ModelMetadataError> {
     // Extract compact reasoning evidence before consuming source records. It
     // must reflect each original source, not fields filled by the merge.
-    let primary: BTreeMap<String, ReasoningRecord> = super::validate_metadata_payload(&models_dev)
-        .unwrap_or_default()
+    let primary: BTreeMap<String, ReasoningRecord> = super::parsing::metadata_records(&models_dev)
         .into_iter()
+        .flat_map(|(_, records)| records)
         .map(|(id, model_record)| {
             let mut record = parse::parse_model_reasoning(model_record);
-            record.source_model_id = id.clone();
-            (normalize(&id), record)
+            record.source_model_id = id.to_owned();
+            (normalize(id), record)
         })
         .collect();
     let router: BTreeMap<String, ReasoningRecord> = openrouter

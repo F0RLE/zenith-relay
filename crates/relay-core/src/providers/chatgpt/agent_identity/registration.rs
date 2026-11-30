@@ -1,11 +1,12 @@
 use super::{
     AGENT_REGISTRATION_TIMEOUT, AgentIdentityCredential, AgentIdentityError,
     MAX_REGISTRATION_RESPONSE_BYTES, REGISTRATION_ATTEMPTS, TASK_REGISTRATION_BASE_URL,
-    TASK_REGISTRATION_TIMEOUT, curve_secret_key, encode_ssh_public_key, parse_key, sign,
+    TASK_REGISTRATION_TIMEOUT, curve_keypair, encode_ssh_public_key, parse_key, sign,
     validate_identifier,
 };
 use base64::{Engine as _, engine::general_purpose};
 use chrono::{SecondsFormat, Utc};
+use dryoc::dryocbox::VecBox;
 use futures_util::StreamExt;
 use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
 use serde::{Deserialize, Serialize};
@@ -168,8 +169,8 @@ impl AgentIdentityCredential {
             .decode(encrypted.trim())
             .map_err(|_| AgentIdentityError::InvalidEncryptedTask)?;
         let key = parse_key(&self.private_key)?;
-        let plaintext = curve_secret_key(&key)
-            .unseal(&ciphertext)
+        let plaintext = VecBox::from_sealed_bytes(&ciphertext)
+            .and_then(|sealed| sealed.open_to_vec(&curve_keypair(&key)))
             .map_err(|_| AgentIdentityError::InvalidEncryptedTask)?;
         let task_id = String::from_utf8(plaintext)
             .map_err(|_| AgentIdentityError::InvalidEncryptedTask)?

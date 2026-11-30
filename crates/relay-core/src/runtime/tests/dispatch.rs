@@ -3,6 +3,15 @@ use crate::providers::chatgpt::{BasisPointsCapturedHeaders, BasisPointsHeader};
 
 mod refresh_deadline;
 
+fn synthetic_agent_identity() -> AgentIdentityCredential {
+    AgentIdentityCredential::new(
+        "MC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g".into(),
+        "synthetic-runtime".into(),
+        "synthetic-task".into(),
+    )
+    .unwrap()
+}
+
 #[test]
 fn basis_points_headers_match_excel_client_contract() {
     let captured = BasisPointsCapturedHeaders::from_entries(vec![BasisPointsHeader {
@@ -76,13 +85,8 @@ fn ordinary_accounts_use_native_responses() {
     };
     assert_eq!(transport(), AccountTransport::NativeResponses);
 
-    let agent = AgentIdentityCredential::new(
-        "MC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g".into(),
-        "synthetic-runtime".into(),
-        "synthetic-task".into(),
-    )
-    .unwrap();
-    let identity_runtime = quota_runtime_with_agent(QuotaSnapshot::default(), Some(agent));
+    let identity_runtime =
+        quota_runtime_with_agent(QuotaSnapshot::default(), Some(synthetic_agent_identity()));
     let key = identity_runtime
         .authenticate_secret("local-secret")
         .unwrap();
@@ -221,12 +225,7 @@ async fn removed_and_readded_oauth_slot_rejects_pending_http_and_websocket_dispa
 async fn agent_task_replacement_and_aba_revoke_prepared_dispatch() {
     use crate::scheduler::rotation::{DispatchStartError, SharedRequestBudget};
 
-    let agent = AgentIdentityCredential::new(
-        "MC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g".into(),
-        "synthetic-runtime".into(),
-        "synthetic-task".into(),
-    )
-    .unwrap();
+    let agent = synthetic_agent_identity();
     let runtime = quota_runtime_with_agent(QuotaSnapshot::default(), Some(agent.clone()));
     let prepared = runtime
         .prepare_authorization("account-1", crate::unix_time_ms())
@@ -282,6 +281,89 @@ async fn agent_task_replacement_and_aba_revoke_prepared_dispatch() {
     assert_eq!(budget.dispatches(), 1);
     lease.settle_rotation_success(crate::unix_time_ms());
 }
+
+#[tokio::test]
+async fn agent_task_http_repair_requires_proven_rejection_and_remaining_budget() {
+    use crate::scheduler::rotation::SharedRequestBudget;
+    use axum::{Json, Router, routing::post};
+    use reqwest::StatusCode;
+    use serde_json::json;
+
+    let agent = synthetic_agent_identity();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (code, limit, replay) in [
+        ("invalid_task_id", 2, true),
+        ("invalid_task_id", 1, false),
+        ("token_invalidated", 2, false),
+    ] {
+        let runtime = Arc::new(quota_runtime_with_agent(
+            QuotaSnapshot::default(),
+            Some(agent.clone()),
+        ));
+        let initial_revision = runtime.account_state.executors["account-1"]
+            .agent_identity_revision
+            .load(Ordering::Acquire);
+        let upstream_runtime = Arc::clone(&runtime);
+        let replacement = agent.with_task_id("replacement-task".into()).unwrap();
+        let handler = move || {
+            let account = &upstream_runtime.account_state.executors["account-1"];
+            let mut identity = account.agent_identity.write().unwrap();
+            let reply = if identity.as_ref().and_then(AgentIdentityCredential::task_id)
+                == Some("synthetic-task")
+            {
+                // Simulate a concurrent repair; the retry must reuse its task.
+                *identity = Some(replacement.clone());
+                account
+                    .agent_identity_revision
+                    .fetch_add(1, Ordering::Release);
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error":{"code":code}})),
+                )
+            } else {
+                (StatusCode::OK, Json(json!({"synthetic":"ok"})))
+            };
+            std::future::ready(reply)
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/responses", post(handler)))
+                .await
+                .unwrap();
+        });
+        let budget = SharedRequestBudget::for_incoming_request(limit);
+        let result = runtime
+            .send_authorized_request(
+                "account-1",
+                client.post(format!("http://{address}/responses")),
+                AuthorizationDispatch {
+                    client_version: None,
+                    identity_policy: AuthorizationIdentityPolicy::PreserveUpstream,
+                    turn_scope: None,
+                    budget: Some(&budget),
+                    lease: None,
+                    usage_event: None,
+                },
+            )
+            .await;
+        server.abort();
+        let result = result.unwrap();
+        assert_eq!(budget.dispatches(), 1 + u8::from(replay));
+        assert_eq!(
+            result.authorization_incarnation,
+            AuthorizationIncarnation::Agent(initial_revision + u64::from(replay))
+        );
+        if replay {
+            assert_eq!(result.response.status(), StatusCode::OK);
+        } else {
+            assert_eq!(result.response.status(), StatusCode::UNAUTHORIZED);
+            let rejected = result.response.json::<serde_json::Value>().await.unwrap();
+            assert_eq!(rejected["error"]["code"], code);
+        }
+    }
+}
+
 #[tokio::test]
 async fn model_inventory_refresh_keeps_live_capacity_health_and_exact_dispatch_ownership() {
     use crate::scheduler::rotation::SharedRequestBudget;

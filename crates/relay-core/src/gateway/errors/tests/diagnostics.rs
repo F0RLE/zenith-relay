@@ -132,6 +132,7 @@ async fn proxy_error_response_prefixes_message_and_attaches_diagnostics() {
         ErrorOrigin::Provider,
         "upstream_invalid_request",
         Some("relay-request-2"),
+        None,
     );
 
     assert_eq!(
@@ -167,7 +168,6 @@ fn bad_request_affinity_recovery_requires_a_structured_missing_response_error() 
         assert!(recoverable_response_affinity_miss(
             StatusCode::BAD_REQUEST,
             true,
-            false,
             previous_response_not_found(payload),
         ));
     }
@@ -180,25 +180,21 @@ fn bad_request_affinity_recovery_requires_a_structured_missing_response_error() 
         assert!(!recoverable_response_affinity_miss(
             StatusCode::BAD_REQUEST,
             true,
-            false,
             previous_response_not_found(payload),
         ));
     }
-    assert!(recoverable_response_affinity_miss(
+    assert!(!recoverable_response_affinity_miss(
         StatusCode::BAD_REQUEST,
-        true,
-        true,
+        false,
         true,
     ));
     assert!(!recoverable_response_affinity_miss(
         StatusCode::BAD_REQUEST,
         true,
-        true,
         false,
     ));
     assert!(recoverable_response_affinity_miss(
         StatusCode::CONFLICT,
-        true,
         true,
         true,
     ));

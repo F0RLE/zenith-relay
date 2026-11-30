@@ -1,5 +1,6 @@
 use super::super::sanitization::*;
 use super::super::*;
+use super::credentials::ImportCredentialChoice;
 use super::identity::{ImportIdentity, ImportIdentityInput, stable_import_identity};
 use super::profile::ImportProfile;
 
@@ -11,23 +12,9 @@ pub(super) struct AssembleImport<'a> {
     pub(super) import_object: &'a Map<String, Value>,
     pub(super) meta: Option<&'a Map<String, Value>>,
     pub(super) tags_value: Option<&'a Value>,
-    pub(super) basis_points_headers: Option<crate::providers::chatgpt::BasisPointsCapturedHeaders>,
-    pub(super) oauth_client_kind: Option<OAuthClientKind>,
-    pub(super) siwc_registration: Option<crate::providers::chatgpt::SiwcRegistration>,
-    pub(super) use_api_key: bool,
-    pub(super) use_tokens: bool,
-    pub(super) use_agent_identity: bool,
-    pub(super) auth_mode: ImportAuthMode,
-    pub(super) explicit_auth_declared: bool,
-    pub(super) api_key: Option<String>,
-    pub(super) access_token: Option<String>,
-    pub(super) refresh_token: Option<String>,
-    pub(super) id_token: Option<String>,
-    pub(super) agent_private_key: Option<String>,
-    pub(super) agent_runtime_id: Option<String>,
-    pub(super) agent_task_id: Option<String>,
+    pub(super) choice: ImportCredentialChoice,
+    pub(super) secrets: ImportSecretMaterial,
     pub(super) profile: ImportProfile,
-    pub(super) warnings: Vec<ImportWarning>,
 }
 
 pub(super) fn assemble_parsed_item(
@@ -41,21 +28,13 @@ pub(super) fn assemble_parsed_item(
         import_object,
         meta,
         tags_value,
-        basis_points_headers,
-        oauth_client_kind,
-        siwc_registration,
-        use_api_key,
-        use_tokens,
-        use_agent_identity,
-        auth_mode,
-        explicit_auth_declared,
-        api_key,
-        access_token,
-        refresh_token,
-        id_token,
-        agent_private_key,
-        agent_runtime_id,
-        agent_task_id,
+        choice:
+            ImportCredentialChoice {
+                auth_mode,
+                explicit_auth_declared,
+                mut warnings,
+            },
+        secrets,
         profile:
             ImportProfile {
                 email,
@@ -76,7 +55,6 @@ pub(super) fn assemble_parsed_item(
                 account_is_fedramp,
                 metadata_rejected,
             },
-        mut warnings,
     } = import_input;
     let email_value = email.as_deref();
     let ImportIdentity {
@@ -85,19 +63,12 @@ pub(super) fn assemble_parsed_item(
     } = stable_import_identity(ImportIdentityInput {
         ordinal,
         source_file,
-        use_api_key,
-        use_agent_identity,
-        auth_mode: &auth_mode,
-        api_key: api_key.as_deref(),
-        access_token: access_token.as_deref(),
-        refresh_token: refresh_token.as_deref(),
-        id_token: id_token.as_deref(),
-        agent_private_key: agent_private_key.as_deref(),
+        auth_mode,
+        secrets: &secrets,
         account_id: account_id.as_deref(),
         chatgpt_user_id: chatgpt_user_id.as_deref(),
         email: email_value,
         base_url: base_url.as_deref(),
-        oauth_client_kind: oauth_client_kind.unwrap_or_default(),
     })?;
     let identity = email_value
         .map(mask_email)
@@ -130,11 +101,11 @@ pub(super) fn assemble_parsed_item(
             .map(url::Url::username)
             .filter(|s| !s.is_empty()),
         proxy.as_ref().and_then(url::Url::password),
-        api_key.as_deref(),
-        access_token.as_deref(),
-        refresh_token.as_deref(),
-        id_token.as_deref(),
-        agent_private_key.as_deref(),
+        secrets.api_key(),
+        secrets.access_token(),
+        secrets.refresh_token(),
+        secrets.id_token(),
+        secrets.agent_private_key(),
         email_value,
         phone.as_deref(),
         password.as_deref(),
@@ -155,68 +126,26 @@ pub(super) fn assemble_parsed_item(
 
     let source_name = match format {
         ImportFormat::PortableAccountBundleV1 => "portable_account_bundle",
+        ImportFormat::NineRouterBackup => "nine_router_backup",
         ImportFormat::ZenithV1 | ImportFormat::ZenithV2 => "zenith",
         _ if explicit_auth_declared => "codex_auth_json",
-        _ if use_api_key => "api_key_json",
+        _ if auth_mode == ImportAuthMode::ApiKey => "api_key_json",
         _ => "token_json",
     }
     .to_string();
-    let secrets = ImportSecretMaterial {
-        access_token: if use_tokens {
-            access_token.map(RedactedValue::new)
-        } else {
-            None
-        },
-        refresh_token: if use_tokens {
-            refresh_token.map(RedactedValue::new)
-        } else {
-            None
-        },
-        id_token: if use_tokens {
-            id_token.map(RedactedValue::new)
-        } else {
-            None
-        },
-        api_key: if use_api_key {
-            api_key.map(RedactedValue::new)
-        } else {
-            None
-        },
-        agent_private_key: if use_agent_identity {
-            agent_private_key.map(RedactedValue::new)
-        } else {
-            None
-        },
-        agent_runtime_id: if use_agent_identity {
-            agent_runtime_id.map(RedactedValue::new)
-        } else {
-            None
-        },
-        agent_task_id: if use_agent_identity {
-            agent_task_id.map(RedactedValue::new)
-        } else {
-            None
-        },
-        basis_points_headers: if use_tokens {
-            basis_points_headers
-        } else {
-            None
-        },
-        oauth_client_kind: if use_tokens { oauth_client_kind } else { None },
-        siwc_registration,
-    };
+    let secrets = secrets.retain_selected(auth_mode);
     let preview = ImportPreviewRow {
         item_id: item_id.clone(),
+        bundle_route: None,
+        restore_notes: None,
         bundle_proxy_endpoint: proxy.as_ref().map(|url| url.origin().ascii_serialization()),
         source_file: preview_source_file,
         label: label.clone(),
         identity,
         auth_mode,
-        oauth_client_kind: if use_tokens {
-            Some(oauth_client_kind.unwrap_or_default())
-        } else {
-            None
-        },
+        oauth_client_kind: secrets
+            .has_tokens()
+            .then(|| secrets.oauth_client_kind().unwrap_or_default()),
         source_name,
         quota_status: ImportQuotaStatus::Skipped,
         status: ImportPreviewStatus::Ready,
@@ -231,6 +160,15 @@ pub(super) fn assemble_parsed_item(
     };
     let parsed_import_item = ParsedImportItem {
         item_id,
+        bundle_proxy_hint: proxy.as_ref().and_then(|_| {
+            if format != ImportFormat::ZenithV2 {
+                return None;
+            }
+            let hint =
+                crate::accounts::AccountProxyHint::deserialize(import_object.get("proxyHint")?)
+                    .ok()?;
+            hint.normalized()
+        }),
         bundle_proxy_url: proxy.map(|url| RedactedValue::new(String::from(url))),
         identity_key,
         label,

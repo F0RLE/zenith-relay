@@ -1,6 +1,4 @@
-use super::super::super::request::ServiceTierPolicy;
 use super::super::basis_points::structured_output::requires_buffering;
-use super::super::compatibility::{RejectedRequest, record_adapter_rejection};
 use super::super::state::AttemptState;
 use super::completion::{BufferedCompletionInput, CompletionStep, complete_buffered_response};
 use super::dispatch::{
@@ -11,93 +9,72 @@ use super::prelude::*;
 use super::prepare::{
     PreparedRequestAttempt, RequestPrepare, RequestPrepareInput, prepare_request_attempt,
 };
-use super::recovery::{adapter_error_response, replay_native_tool_continuation};
+use super::recovery::replay_native_on_selected_route;
 use super::stream::{OpenStreamInput, OpenedStream, open_response_stream};
+use super::{HttpRequestContext, RequestTurn};
+use std::pin::Pin;
 use std::sync::Arc;
 
 pub(super) enum DrivenAttempt {
-    Continue(AttemptCarry),
-    Break(AttemptCarry),
+    Continue(RequestTurn),
+    Break(RequestTurn),
     Respond(Response<Body>),
-}
-
-/// Request identity owned by the attempt loop. A completed response consumes
-/// it; every other step hands it back so the caller can retry or settle.
-pub(super) struct AttemptCarry {
-    pub(super) request: Value,
-    pub(super) request_id: String,
-    pub(super) requested_model: String,
-    pub(super) prompt_affinity_key: Option<String>,
 }
 
 pub(super) struct DriveAttemptInput<'a> {
     pub(super) route: crate::runtime::ExecutorRoute,
     pub(super) selected: crate::Selection,
     pub(super) lease: CandidateLease,
-    pub(super) request: Value,
-    pub(super) request_id: String,
-    pub(super) requested_model: String,
-    pub(super) prompt_affinity_key: Option<String>,
+    pub(super) turn: RequestTurn,
+    pub(super) client: &'a HttpRequestContext<'a>,
     pub(super) runtime: &'a Arc<GatewayRuntime>,
-    pub(super) key: &'a AuthenticatedKey,
     pub(super) budget: &'a SharedRequestBudget,
-    pub(super) transport: crate::UsageTransport,
     pub(super) transport_fallback: Option<crate::usage::TransportFallbackReason>,
-    pub(super) resolved_model: &'a str,
-    pub(super) client_wire_api: WireApi,
     pub(super) stream: bool,
     pub(super) responses_lite: &'a Option<HeaderValue>,
-    pub(super) service_tier_policy: &'a ServiceTierPolicy,
     pub(super) tool_policy: &'a mut RequestToolPolicy,
-    pub(super) client_context_id: &'a Option<String>,
     pub(super) forwarded_headers: &'a HeaderMap,
     pub(super) state: &'a mut AttemptState,
     pub(super) has_previous_response_id: bool,
     pub(super) allow_previous_response_reset: bool,
 }
 
-fn carry(
-    request: Value,
-    request_id: String,
-    requested_model: String,
-    prompt_affinity_key: Option<String>,
-) -> AttemptCarry {
-    AttemptCarry {
-        request,
-        request_id,
-        requested_model,
-        prompt_affinity_key,
-    }
+/// Keep the per-attempt future off the caller's stack, including its creation
+/// when the HTTP executor is nested in a WebSocket recovery.
+pub(super) fn drive_selected_attempt(
+    drive_input: DriveAttemptInput<'_>,
+) -> Pin<Box<impl Future<Output = DrivenAttempt> + '_>> {
+    Box::pin(drive_attempt(drive_input))
 }
 
-/// Drive one reserved candidate from preparation through a client response.
-/// Continue and break return the same request identity the loop still owns.
-pub(super) async fn drive_selected_attempt(drive_input: DriveAttemptInput<'_>) -> DrivenAttempt {
+async fn drive_attempt(drive_input: DriveAttemptInput<'_>) -> DrivenAttempt {
     let DriveAttemptInput {
         route,
         selected,
         lease,
-        mut request,
-        request_id,
-        requested_model,
-        prompt_affinity_key,
+        mut turn,
+        client,
         runtime,
-        key,
         budget,
-        transport,
         transport_fallback,
-        resolved_model,
-        client_wire_api,
         stream,
         responses_lite,
-        service_tier_policy,
         tool_policy,
-        client_context_id,
         forwarded_headers,
         state,
         mut has_previous_response_id,
         allow_previous_response_reset,
     } = drive_input;
+    let &HttpRequestContext {
+        key,
+        resolved_model,
+        wire_api: client_wire_api,
+        transport,
+        service_tier_policy,
+        client_context_id,
+    } = client;
+    let request_id = turn.request_id.as_str();
+    let requested_model = turn.requested_model.as_str();
     if matches!(
         route.account_transport,
         AccountTransport::ExcelBasisPoints | AccountTransport::Siwc
@@ -109,10 +86,10 @@ pub(super) async fn drive_selected_attempt(drive_input: DriveAttemptInput<'_>) -
         // has already checked this predecessor's exact owner; materialize
         // its bounded history before preparation, including WS-to-HTTP turns.
         let started = Instant::now();
-        let replay = replay_native_tool_continuation(
+        let replay = replay_native_on_selected_route(
             runtime,
             &key.id,
-            &mut request,
+            &mut turn.request,
             &route,
             stream,
             &mut state.continuation.repairs.native_replay,
@@ -123,23 +100,11 @@ pub(super) async fn drive_selected_attempt(drive_input: DriveAttemptInput<'_>) -
                 .ok_or_else(AdapterError::continuation_missing)
         });
         if let Err(error) = replay {
-            record_adapter_rejection(
-                runtime,
-                RejectedRequest {
-                    request_id: &request_id,
-                    attempt: state.retry.attempt,
-                    local_key_id: &key.id,
-                    requested_model: &requested_model,
-                    resolved_model: Some(resolved_model),
-                    client_context_id: client_context_id.as_deref(),
-                    wire_api: client_wire_api,
-                    transport,
-                    service_tier: service_tier_policy.selected_tier(),
-                },
-                &error,
-                started.elapsed().as_millis() as u64,
+            return DrivenAttempt::Respond(
+                client
+                    .rejection(&turn, state.retry.attempt)
+                    .respond_adapter(runtime, error, started),
             );
-            return DrivenAttempt::Respond(adapter_error_response(error, Some(&request_id)));
         }
         state.continuation.clear_materialized();
         has_previous_response_id = false;
@@ -152,9 +117,9 @@ pub(super) async fn drive_selected_attempt(drive_input: DriveAttemptInput<'_>) -
         route,
         runtime,
         key,
-        request: &mut request,
+        request: &mut turn.request,
         resolved_model,
-        request_id: &request_id,
+        request_id,
         client_wire_api,
         stream,
         responses_lite,
@@ -172,31 +137,14 @@ pub(super) async fn drive_selected_attempt(drive_input: DriveAttemptInput<'_>) -
                 .retry
                 .preparation_exclusions
                 .insert(selected.candidate_id.clone());
-            return DrivenAttempt::Continue(carry(
-                request,
-                request_id,
-                requested_model,
-                prompt_affinity_key,
-            ));
+            return DrivenAttempt::Continue(turn);
         }
         RequestPrepare::Reject(error) => {
-            record_adapter_rejection(
-                runtime,
-                RejectedRequest {
-                    request_id: &request_id,
-                    attempt: state.retry.attempt,
-                    local_key_id: &key.id,
-                    requested_model: &requested_model,
-                    resolved_model: Some(resolved_model),
-                    client_context_id: client_context_id.as_deref(),
-                    wire_api: client_wire_api,
-                    transport,
-                    service_tier: service_tier_policy.selected_tier(),
-                },
-                &error,
-                preparation_clock.elapsed().as_millis() as u64,
+            return DrivenAttempt::Respond(
+                client
+                    .rejection(&turn, state.retry.attempt)
+                    .respond_adapter(runtime, error, preparation_clock),
             );
-            return DrivenAttempt::Respond(adapter_error_response(error, Some(&request_id)));
         }
         RequestPrepare::Respond(response) => return DrivenAttempt::Respond(response),
         RequestPrepare::Ready(prepared) => *prepared,
@@ -241,8 +189,8 @@ pub(super) async fn drive_selected_attempt(drive_input: DriveAttemptInput<'_>) -
         tool_use: &mut tool_use,
         basis_points_request: basis_points_request.as_ref(),
         siwc_catalog_request: siwc_catalog_request.as_ref(),
-        request_id: &request_id,
-        requested_model: &requested_model,
+        request_id,
+        requested_model,
         forwarded_headers,
         selected_error_origin,
         retry: &mut state.retry,
@@ -258,20 +206,10 @@ pub(super) async fn drive_selected_attempt(drive_input: DriveAttemptInput<'_>) -
                     .preparation_exclusions
                     .insert(selected.candidate_id.clone());
             }
-            return DrivenAttempt::Continue(carry(
-                request,
-                request_id,
-                requested_model,
-                prompt_affinity_key,
-            ));
+            return DrivenAttempt::Continue(turn);
         }
         RequestDispatch::Break => {
-            return DrivenAttempt::Break(carry(
-                request,
-                request_id,
-                requested_model,
-                prompt_affinity_key,
-            ));
+            return DrivenAttempt::Break(turn);
         }
         RequestDispatch::Respond(response) => return DrivenAttempt::Respond(response),
         RequestDispatch::Ready(dispatched) => *dispatched,
@@ -292,48 +230,30 @@ pub(super) async fn drive_selected_attempt(drive_input: DriveAttemptInput<'_>) -
             runtime,
             lease: &lease,
             route: &route,
-            source_model: &source_model,
-            request_id: &request_id,
-            attempt: state.retry.attempt,
-            key,
+            request_id,
+            local_key_id: &key.id,
             reasoning_effort: &reasoning_effort,
-            requested_model: &requested_model,
+            requested_model,
             tool_use: &tool_use,
             started,
             carry: RejectionCarry {
                 client_wire_api,
-                request: &mut request,
+                request: &mut turn.request,
                 adapter_is_passthrough,
                 has_previous_response_id,
                 state,
-                tool_policy,
                 stream,
                 resolved_model,
                 allow_previous_response_reset,
                 response_affinity_hit,
                 selected_error_origin,
-                account_route,
                 forwarded_headers,
             },
         })
         .await
         {
-            FailureStep::Continue => {
-                return DrivenAttempt::Continue(carry(
-                    request,
-                    request_id,
-                    requested_model,
-                    prompt_affinity_key,
-                ));
-            }
-            FailureStep::Break => {
-                return DrivenAttempt::Break(carry(
-                    request,
-                    request_id,
-                    requested_model,
-                    prompt_affinity_key,
-                ));
-            }
+            FailureStep::Continue => return DrivenAttempt::Continue(turn),
+            FailureStep::Break => return DrivenAttempt::Break(turn),
             FailureStep::Respond(response) => return DrivenAttempt::Respond(response),
         }
     }
@@ -342,15 +262,7 @@ pub(super) async fn drive_selected_attempt(drive_input: DriveAttemptInput<'_>) -
     // for a buffered client request.  Buffer based on the client contract,
     // then normalize either a JSON response or the completed SSE stream
     // into the same response path.
-    let upstream_sse = response_headers
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
-        });
+    let upstream_sse = crate::transport::has_event_stream_content_type(&response_headers);
     // Local JSON validation withholds the whole answer. It must never
     // expose invalid text through incremental deltas before terminal validation.
     let validate_output = basis_points_request
@@ -365,18 +277,18 @@ pub(super) async fn drive_selected_attempt(drive_input: DriveAttemptInput<'_>) -
             lease: &lease,
             route: &route,
             source_model: &source_model,
-            request_id: &request_id,
+            request_id,
             attempt: state.retry.attempt,
             key,
             reasoning_effort: &reasoning_effort,
-            requested_model: &requested_model,
+            requested_model,
             tool_use: &tool_use,
             started,
             status,
             response_headers: &response_headers,
             account_route,
             client_wire_api,
-            request: &mut request,
+            request: &mut turn.request,
             adapter_is_passthrough,
             state,
             has_previous_response_id,
@@ -385,21 +297,14 @@ pub(super) async fn drive_selected_attempt(drive_input: DriveAttemptInput<'_>) -
             adapter_request,
             selected_error_origin,
             response_affinity_hit,
-            prompt_affinity_key: &prompt_affinity_key,
+            prompt_affinity_key: &turn.prompt_affinity_key,
             summarize,
             client_stream,
             forwarded_headers,
         })
         .await
         {
-            CompletionStep::Continue => {
-                return DrivenAttempt::Continue(carry(
-                    request,
-                    request_id,
-                    requested_model,
-                    prompt_affinity_key,
-                ));
-            }
+            CompletionStep::Continue => return DrivenAttempt::Continue(turn),
             CompletionStep::Respond(response) => return DrivenAttempt::Respond(response),
         }
     }
@@ -414,12 +319,9 @@ pub(super) async fn drive_selected_attempt(drive_input: DriveAttemptInput<'_>) -
         lease,
         adapter_request,
         basis_points_request,
-        request,
-        request_id,
+        turn,
         key,
-        requested_model,
         source_model,
-        prompt_affinity_key,
         client_wire_api,
         reasoning_effort,
         tool_use,
@@ -437,11 +339,6 @@ pub(super) async fn drive_selected_attempt(drive_input: DriveAttemptInput<'_>) -
     .await
     {
         OpenedStream::Respond(response) => DrivenAttempt::Respond(response),
-        OpenedStream::Continue(kept) => DrivenAttempt::Continue(carry(
-            kept.request,
-            kept.request_id,
-            kept.requested_model,
-            kept.prompt_affinity_key,
-        )),
+        OpenedStream::Continue(next) => DrivenAttempt::Continue(next),
     }
 }

@@ -370,6 +370,106 @@ async fn shared_bps_rate_limit_does_not_cycle_known_accounts_or_block_other_mode
 }
 
 #[tokio::test]
+async fn repeated_organization_tpm_wait_keeps_the_owner_after_its_preference_expires() {
+    let server = AccessServer::start(json!([{"id":"gpt-test"}]), false).await;
+    server
+        .state
+        .stream_generations
+        .store(true, Ordering::SeqCst);
+    let refusal = json!({"type":"error", "error":rate_limit()["error"]});
+    let frame = format!("data: {refusal}\n\n").into_bytes();
+    crate::poison::mutex(&server.state.stream_bodies).extend([frame.clone(), frame]);
+    let events = Arc::new(Mutex::new(Vec::<crate::UsageEvent>::new()));
+    let captured = events.clone();
+    let mut runtime = retry_admission::pool_runtime(&server, 2, false).await;
+    runtime.usage = Arc::new(move |event| crate::poison::mutex(&captured).push(event));
+    runtime.set_route_recovery_enabled(true);
+    // The first 5s owner retry fits, the repeated quota pause does not.
+    runtime.set_route_recovery_window_ms(10_000);
+    let (base, task) = recovery::gateway(Arc::new(runtime)).await;
+    let response = reqwest::Client::new()
+        .post(format!("{base}/v1/responses"))
+        .timeout(Duration::from_secs(45))
+        .bearer_auth("local-secret")
+        .json(&json!({"model":"gpt-test","input":"synthetic input","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.bytes().await.unwrap();
+    assert_eq!(server.state.generation_requests.load(Ordering::SeqCst), 3);
+    let events = crate::poison::mutex(&events);
+    let sends: Vec<_> = events
+        .iter()
+        .filter(|e| !e.is_request_completion())
+        .collect();
+    assert_eq!(
+        sends.iter().map(|e| e.http_status).collect::<Vec<_>>(),
+        [429, 429, 200]
+    );
+    assert!(sends[0].candidate_id.is_some());
+    assert!(
+        sends
+            .iter()
+            .all(|e| e.candidate_id == sends[0].candidate_id)
+    );
+    assert_eq!(sends[1].cooldown_scope.as_deref(), Some("gpt-test"));
+    assert_eq!(
+        sends[1].upstream_error.as_ref().unwrap().http_status,
+        Some(200)
+    );
+    drop(events);
+    task.abort();
+}
+
+#[tokio::test]
+async fn automatic_retries_preserve_repeated_tpm_429_when_pause_wont_fit() {
+    let server = AccessServer::start(json!([{"id":"gpt-test"}]), false).await;
+    crate::poison::mutex(&server.state.generation_replies).extend(std::iter::repeat_n(
+        (StatusCode::TOO_MANY_REQUESTS, rate_limit()),
+        2,
+    ));
+    let mut runtime = retry_admission::pool_runtime(&server, 3, false).await;
+    let events = Arc::new(Mutex::new(Vec::<crate::UsageEvent>::new()));
+    let capture = events.clone();
+    runtime.usage = Arc::new(move |event| crate::poison::mutex(&capture).push(event));
+    runtime.set_route_recovery_window_ms(2_000);
+    runtime.set_route_recovery_enabled(false);
+    let runtime = Arc::new(runtime);
+    let (base, task) = recovery::gateway(runtime.clone()).await;
+    let response = retry_admission::bounded_client()
+        .post(format!("{base}/v1/responses"))
+        .bearer_auth("local-secret")
+        .json(&json!({"model":"gpt-test","input":"synthetic input"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after = response.headers()["retry-after"].to_str().unwrap();
+    assert!(retry_after.parse::<u64>().unwrap() >= 4);
+    assert_eq!(server.state.generation_requests.load(Ordering::SeqCst), 2);
+    let events = crate::poison::mutex(&events);
+    assert!(events.last().unwrap().is_request_completion());
+    assert_eq!(events.last().unwrap().http_status, 429);
+    let scheduler = runtime.lock_scheduler();
+    assert_eq!(
+        scheduler
+            .candidates()
+            .filter(|c| c.cooldowns.contains_key("gpt-test"))
+            .count(),
+        2
+    );
+    assert!(
+        scheduler
+            .candidates()
+            .all(|c| !c.cooldowns.contains_key("*"))
+    );
+    drop(scheduler);
+    drop(events);
+    task.abort();
+}
+
+#[tokio::test]
 async fn bps_allowance_limit_still_blocks_all_models() {
     let server = AccessServer::start(json!([{"id":"gpt-test"}, {"id":"gpt-other"}]), false).await;
     crate::poison::mutex(&server.state.generation_replies).push_back((

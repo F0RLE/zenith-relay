@@ -2,7 +2,7 @@ use super::{
     LITELLM_MODELS_SOURCE_URL, MODELS_DEV_DETAILS_SOURCE_URL, MODELS_DEV_SOURCE_URL,
     MetadataSourceStatus, ModelMetadataCatalog, ModelMetadataCatalogHandle,
     OPENROUTER_MODELS_SOURCE_URL, enrich_reasoning_metadata_with_models_dev_details,
-    metadata_payload_hash, validate_metadata_payload,
+    merged_metadata_payload_hash, metadata_payload_hash,
 };
 use crate::{
     catalog_io::{self, CatalogIoError},
@@ -107,13 +107,9 @@ impl ModelMetadataCatalogLoader {
                     serde_json::json!({})
                 }
             };
-        let catalog = catalog_from_payload(
-            &states,
-            &merged_catalog_payload,
-            metadata_payload_hash(&merged_catalog_payload).ok(),
-            now,
-            max_age_ms,
-        );
+        let revision = merged_metadata_payload_hash(&merged_catalog_payload).ok();
+        let catalog =
+            catalog_from_payload(&states, merged_catalog_payload, revision, now, max_age_ms);
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
@@ -309,7 +305,7 @@ impl ModelMetadataCatalogLoader {
         let revision = prepared.revision.clone();
         self.publish(
             updated_states,
-            (previous_revision.as_ref() != Some(&revision)).then_some(&prepared),
+            (previous_revision.as_ref() != Some(&revision)).then_some(prepared),
         );
         if successes == 0
             && let Some(error) = first_error
@@ -322,13 +318,13 @@ impl ModelMetadataCatalogLoader {
             CatalogRefreshOutcome::Updated { revision }
         })
     }
-    fn publish(&self, states: [SourceState; 4], prepared: Option<&PreparedCatalog>) {
+    fn publish(&self, states: [SourceState; 4], prepared: Option<PreparedCatalog>) {
         let now = crate::unix_time_ms();
         let catalog = match prepared {
             Some(prepared) => catalog_from_payload(
                 &states,
-                &prepared.payload,
-                Some(prepared.revision.clone()),
+                prepared.payload,
+                Some(prepared.revision),
                 now,
                 self.max_age_ms,
             ),

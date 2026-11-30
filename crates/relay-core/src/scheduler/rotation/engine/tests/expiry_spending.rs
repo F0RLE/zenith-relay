@@ -469,8 +469,8 @@ fn earlier_nonurgent_subscription_precedes_later_full_quota_and_reset_budgets() 
             valid_until_ms: 1_000,
         });
         let engine = engine_with([earlier, later]);
-        assert_eq!(engine.expiry_priority_band("earlier", 100), Some(2));
-        assert_eq!(engine.expiry_priority_band("later", 100), Some(5));
+        assert_eq!(engine.expiry_priority_key("earlier", 100), Some(2));
+        assert_eq!(engine.expiry_priority_key("later", 100), Some(5));
         let selected = engine.select(&request(1), 100).unwrap();
         assert_eq!(selected.candidate_id, "earlier");
         assert_eq!(selected.reason, RotationSelectionReason::SubscriptionExpiry);
@@ -593,10 +593,12 @@ fn linked_member(id: &str, remaining: u64, days: u64) -> RotationCandidate {
     member.quota_observed_at_ms = None;
     member.keep_unknown_quota_affinity = true;
     member.quota_reference = Some(crate::CandidateQuotaReference {
+        block_when_exhausted: false,
         source_account_id: "linked".into(),
         remaining_basis_points: remaining,
         observed_at_ms: 100,
         valid_until_ms: Some(200),
+        expected_reset_at_ms: None,
     });
     member
 }

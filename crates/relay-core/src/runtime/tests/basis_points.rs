@@ -28,6 +28,7 @@ mod routing;
 mod siwc;
 mod structured_output;
 mod structured_routing;
+mod websocket_discovery;
 
 struct AccessReply {
     status: StatusCode,
@@ -261,11 +262,7 @@ fn generation_reply(
     wire.extend(
         crate::poison::mutex(&state.stream_bodies)
             .pop_front()
-            .unwrap_or_else(|| {
-                crate::gateway::test_support::basis_points_stream(
-                    &serde_json::to_vec(&body).unwrap(),
-                )
-            }),
+            .unwrap_or_else(|| crate::gateway::test_support::basis_points_stream(&body)),
     );
     let mut pending = wire.clone();
     let mut split = wire.len();
@@ -447,7 +444,7 @@ fn expire_access(runtime: &GatewayRuntime) {
 #[tokio::test]
 async fn free_bps_uses_provider_access_and_all_dispatch_paths() {
     let server = AccessServer::start(json!([{"id":"gpt-test"}]), false).await;
-    let runtime = runtime(&server).await;
+    let runtime = Arc::new(runtime(&server).await);
     assert!(runtime.update_account_subscription_plan("account-1", Some("chatgpt_free_tier")));
     runtime
         .prepare_basis_points_authorization("account-1")

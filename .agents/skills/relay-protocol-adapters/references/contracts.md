@@ -8,8 +8,11 @@ changing behavior. Use the links below to locate those contracts.
 | OpenAI Responses | [API reference](https://developers.openai.com/api/reference/resources/responses/methods/create), [function calling](https://developers.openai.com/api/docs/guides/function-calling), [tool search](https://developers.openai.com/api/docs/guides/tools-tool-search), [streaming](https://developers.openai.com/api/docs/guides/streaming-responses) | Item ID versus call ID, namespaces, client versus server execution, terminal status, encrypted reasoning, continuation |
 | OpenAI Chat Completions | [API reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create), [streaming events](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events), [reasoning](https://developers.openai.com/api/docs/guides/reasoning) | Message/tool grouping, supported options, streamed argument fragments, requested usage chunks and finish reason |
 | Anthropic Messages | [Messages](https://platform.claude.com/docs/en/api/messages/create), [streaming](https://platform.claude.com/docs/en/build-with-claude/streaming), [thinking](https://platform.claude.com/docs/en/build-with-claude/thinking), [tool use](https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview) | Ordered content blocks, tool use/result IDs, signatures, stop reasons, input/output/cache usage |
-| Gemini Generate Content | [API reference](https://ai.google.dev/api/generate-content), [Schema SDK type](https://googleapis.github.io/js-genai/release_docs/interfaces/types.Schema.html), [function calling](https://ai.google.dev/gemini-api/docs/function-calling), [thought signatures](https://ai.google.dev/gemini-api/docs/thought-signatures) | Candidate/part order, function call IDs, native signatures, schema dialect, finish reason and usage metadata |
-| Gemini Interactions, native only | [API reference](https://ai.google.dev/api/interactions), [official Python SDK contract](https://github.com/googleapis/python-genai/tree/c0e9c54915970948258226e565bde6ef6d5c0b94/google/genai/_gaos/types/interactions) | Separate model-create contract; `event_type`, partial lifecycle resources, `previous_interaction_id`, native calls/results and usage. Inspected 2026-10-24. No Generate Content inference or foreign conversion. |
+| Anthropic Message Threads, native only | [Threads guide](https://platform.claude.com/docs/en/build-with-claude/message-threads), [beta Messages](https://platform.claude.com/docs/en/api/beta/messages/create), [API version](https://platform.claude.com/docs/en/api/migration-2026-10-21), [Python SDK v2.2.0](https://github.com/anthropics/anthropic-sdk-python/blob/v2.2.0/src/anthropic/resources/beta/messages/messages.py) | `thread` create/continue, `?beta=true`, fixed fields, owner/expiry, prompt-cache independence, terminal SSE and recovery codes |
+| Gemini Generate Content | [API reference](https://ai.google.dev/api/generate-content), [Schema SDK type](https://googleapis.github.io/js-genai/release_docs/interfaces/types.Schema.html), [function calling](https://ai.google.dev/gemini-api/docs/function-calling), [thought signatures](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures) | Candidate/part order, function call IDs, native signatures, schema dialect, finish reason and usage metadata |
+| Gemini Cached Contents | [Cache API](https://ai.google.dev/api/caching), [official service proto](https://github.com/googleapis/googleapis/blob/master/google/ai/generativelanguage/v1beta/cache_service.proto), [pricing](https://ai.google.dev/gemini-api/docs/pricing) | Resource model and owner, expiry-only updates, cached input tokens versus storage duration, and provider-specific availability |
+| Input token counting | [OpenAI Responses](https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count), [Claude Messages (2026-10-21)](https://platform.claude.com/docs/en/api/messages/count_tokens), [Gemini Developer REST (v1beta)](https://aistudio.google.com/api-reference/tokens/count-tokens) | Separate route verification; OpenAI returns `response.input_tokens`, Claude returns `input_tokens`, Gemini returns `totalTokens` |
+| Gemini Interactions | [API reference](https://ai.google.dev/api/interactions), [SSE](https://ai.google.dev/gemini-api/docs/streaming), [stateless functions](https://ai.google.dev/gemini-api/docs/function-calling#stateless-function-calling), [legacy Python SDK v1.60.0](https://github.com/googleapis/python-genai/tree/v1.60.0/google/genai/_interactions/types) | Separate model-create route; model steps, call/result IDs, `previous_interaction_id`, terminal usage. Generate Content evidence does not establish an Interactions endpoint. |
 
 Anthropic's official SDK defines `thinking.display` for
 [adaptive](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/thinking_config_adaptive_param.py)
@@ -110,6 +113,14 @@ explains that endpoint distinction; Generate Content uses the Part types in
 the API reference and protobuf below. Native Parts are not merged or reordered
 to reduce continuation size.
 
+Interactions uses `steps` and `step.*`; the legacy SDK uses `outputs`,
+`content.*` and `interaction.complete`. `thought_summary` adds a summary item;
+`arguments_delta` appends a fragment. Modern `requires_action` is not the
+terminal event. Output tokens and thought tokens are separate in its usage.
+Stateless requests replay original provider steps, including signatures, in
+order. The [Interactions overview](https://ai.google.dev/gemini-api/docs/interactions-overview#server-side-state-management)
+keeps tools, system instructions and generation settings scoped to one request.
+
 For response formats, the official
 [OpenAI structured-output guide](https://developers.openai.com/api/docs/guides/structured-outputs)
 distinguishes JSON mode from schema adherence. Do not silently drop schema or
@@ -120,7 +131,7 @@ wrong-type MIME values are not an absent setting.
 
 ## OpenAI model migrations
 
-Public API guidance checked on **2026-11-18**:
+Public API guidance checked on **2026-11-21**:
 [latest model](https://developers.openai.com/api/docs/guides/latest-model),
 [unchanged prefixes](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged),
 [reasoning](https://developers.openai.com/api/docs/guides/reasoning), and
@@ -150,6 +161,11 @@ Subscription entitlement and SIWC/Codex/BPS restrictions require their own evide
 
 ### Continuation without rewriting history
 
+- Starting with GPT-6.2, Responses places top-level `instructions` after `input`.
+  When authoring a new conversation, put reusable instructions in the first
+  `developer` message at `input[0]` so they can be cached. Keep guidance for
+  just this request in `instructions`. Do not move caller instructions when
+  forwarding a request or replaying existing history.
 - Preserve original messages, tool declarations/results, native item order and
   opaque reasoning. GPT-6.2 can discard reasoning after prefix edits, a model
   downgrade, or a change of end user/organization. Cache hits do not prove that

@@ -5,6 +5,7 @@ use super::super::{
 use crate::gateway::{
     now_ms,
     response::{emit_usage, proxy_sse_response},
+    terminal::settle_successful_attempt,
 };
 use crate::runtime::CandidateLease;
 use crate::{GatewayRuntime, UsageEvent, error_codes};
@@ -53,10 +54,7 @@ impl ImageCompletion {
         event.success = error.is_none();
         event.error_category = error.map(str::to_owned);
         if error.is_none() {
-            let recovered = self
-                .lease
-                .settle_rotation_success_with_latency(now_ms(), event.ttft_ms);
-            event.consecutive_failures = recovered.then_some(0);
+            settle_successful_attempt(&self.lease, &mut event);
         } else {
             event.http_status = 502;
             if let Some(routing) = event.routing.as_mut() {

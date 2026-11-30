@@ -1,5 +1,5 @@
 use super::*;
-use crate::accounts::{MAX_ACCOUNT_TAG_BYTES, MAX_ACCOUNT_TAG_CHARS, MAX_ACCOUNT_TAGS};
+use crate::accounts::transfer_tags::collect_transfer_tags;
 use crate::{is_http_endpoint, url_has_userinfo};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -179,46 +179,14 @@ pub(in crate::accounts::import) fn safe_import_tags(
         return (BTreeSet::new(), true);
     };
 
-    let mut tags = BTreeSet::new();
-    let mut total_bytes = 0usize;
-    let mut rejected = tag_values.len() > MAX_ACCOUNT_TAGS;
-    for raw_tag in tag_values.iter().take(MAX_ACCOUNT_TAGS) {
-        let Some(raw_tag) = raw_tag.as_str() else {
-            rejected = true;
-            continue;
-        };
-        let tag = raw_tag.trim();
-        if tag.is_empty()
-            || tag.chars().count() > MAX_ACCOUNT_TAG_CHARS
-            || tag.chars().any(char::is_control)
-            || sensitive_values
-                .iter()
-                .flatten()
-                .filter(|sensitive| sensitive.len() >= 4)
-                .any(|sensitive| tag.contains(sensitive))
-        {
-            rejected = true;
-            continue;
-        }
-        if tags.contains(tag) {
-            continue;
-        }
-        if total_bytes.saturating_add(tag.len()) > MAX_ACCOUNT_TAG_BYTES {
-            rejected = true;
-            continue;
-        }
-        total_bytes = total_bytes.saturating_add(tag.len());
-        tags.insert(tag.to_string());
-    }
-    (tags, rejected)
+    let (tags, rejected) =
+        collect_transfer_tags(tag_values.iter().map(Value::as_str), sensitive_values);
+    (tags.into_iter().map(str::to_owned).collect(), rejected)
 }
 
 pub(in crate::accounts::import) fn safe_label(label_value: Option<&str>) -> Option<String> {
     let label_text = label_value?.trim();
-    if label_text.is_empty()
-        || label_text.chars().count() > 80
-        || label_text.chars().any(char::is_control)
-    {
+    if !crate::providers::chatgpt::connector::import::valid_label(label_text) {
         return None;
     }
     Some(if label_text.contains('@') {

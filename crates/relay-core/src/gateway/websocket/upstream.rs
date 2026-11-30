@@ -2,7 +2,6 @@ mod connect;
 mod drive;
 mod handshake;
 mod initial_terminal;
-mod messages;
 mod open;
 mod recovery;
 mod selection_gap;
@@ -16,17 +15,14 @@ use super::super::execution::AttemptRepairs;
 use super::*;
 
 pub(in crate::gateway::websocket) use initial_terminal::{TerminalAction, handle_initial_terminal};
-#[cfg(test)]
-pub(in crate::gateway::websocket) use messages::initial_payloads_are_empty_incomplete;
-pub(in crate::gateway::websocket) use messages::{
-    initial_message_state, initial_messages_are_empty_incomplete, message_serves_rejected_model,
-};
 pub(in crate::gateway::websocket) use recovery::{ConnectPhase, ConnectRecovery};
 pub(in crate::gateway::websocket) use session::{
     await_while_client_connected, connect_transport_while_client_connected,
     connect_upstream_while_client_connected,
 };
-pub(in crate::gateway::websocket) use telemetry::record_connect_failure;
+pub(in crate::gateway::websocket) use telemetry::{
+    record_connect_rejection, settle_and_record_connect_failure,
+};
 
 pub(super) enum ConnectedTransport {
     Websocket(Box<Connected>),

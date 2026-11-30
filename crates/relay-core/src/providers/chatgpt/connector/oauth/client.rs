@@ -380,13 +380,7 @@ impl TokenRefreshAdapter for CodexOAuthClient {
     ) -> Pin<Box<dyn Future<Output = Result<TokenRefresh, TokenRefreshFailure>> + Send + 'a>> {
         Box::pin(async move {
             let tokens = self.exchange_refresh_token(refresh_token, now_ms).await?;
-            TokenRefresh::new(
-                tokens.access_token,
-                tokens.refresh_token,
-                tokens.id_token,
-                tokens.expires_at_ms,
-            )
-            .map_err(|_| {
+            TokenRefresh::from_material(tokens.tokens).map_err(|_| {
                 TokenRefreshFailure::new(TokenRefreshFailureKind::Transient, "invalid_response")
             })
         })

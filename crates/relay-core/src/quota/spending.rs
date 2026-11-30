@@ -38,10 +38,15 @@ impl QuotaSpendResets {
 impl QuotaSpendDeadline {
     /// Three-day priority bands for fresh, unexpired entitlement evidence.
     pub fn expiry_group(self, now_ms: u64) -> Option<u64> {
+        self.remaining_time_ms(now_ms)
+            .map(|remaining_ms| (remaining_ms - 1) / EXPIRY_GROUP_MS)
+    }
+
+    fn remaining_time_ms(self, now_ms: u64) -> Option<u64> {
         (self.observed_at_ms <= now_ms
-            && self.valid_until_ms >= now_ms
-            && self.expires_at_ms > now_ms)
-            .then(|| (self.expires_at_ms - now_ms - 1) / EXPIRY_GROUP_MS)
+            && now_ms <= self.valid_until_ms
+            && now_ms < self.expires_at_ms)
+            .then(|| self.expires_at_ms - now_ms)
     }
 
     pub fn from_subscription(
@@ -49,10 +54,11 @@ impl QuotaSpendDeadline {
         now_ms: u64,
         stale_after_ms: u64,
     ) -> Option<Self> {
+        let observed_at_ms = subscription.updated_at_ms?;
         Some(Self {
             expires_at_ms: subscription.active_deadline_ms(now_ms, stale_after_ms)?,
-            observed_at_ms: subscription.updated_at_ms?,
-            valid_until_ms: subscription.updated_at_ms?.saturating_add(stale_after_ms),
+            observed_at_ms,
+            valid_until_ms: observed_at_ms.saturating_add(stale_after_ms),
             reset_credits: None,
         })
     }
@@ -60,32 +66,42 @@ impl QuotaSpendDeadline {
     /// A bounded weekly-headroom/time signal, not a demand or token forecast.
     /// Keep ordinary fairness when the allowance is not at risk of expiring.
     pub fn weight(self, remaining_basis_points: u64, now_ms: u64) -> u32 {
-        if self.observed_at_ms > now_ms
-            || self.valid_until_ms < now_ms
-            || self.expires_at_ms <= now_ms
-            || !(1..=10_000).contains(&remaining_basis_points)
-        {
-            return 1;
-        }
-        let remaining_ms = self.expires_at_ms - now_ms;
-        let pressure = (u128::from(remaining_basis_points) * u128::from(WEEK_MS))
-            .div_ceil(10_000 * u128::from(remaining_ms));
-        u32::try_from(pressure.clamp(1, u128::from(MAX_EXPIRY_WEIGHT)))
-            .expect("bounded expiry weight")
+        self.spending_weight(remaining_basis_points, now_ms, false)
     }
 
     /// Reset inventory is a bounded scheduling estimate, never dispatch capacity.
     pub fn rotation_weight(self, remaining_basis_points: u64, now_ms: u64) -> u32 {
-        if self.expiry_group(now_ms).is_none() || !(1..=10_000).contains(&remaining_basis_points) {
+        self.spending_weight(remaining_basis_points, now_ms, true)
+    }
+
+    pub(crate) fn fresh_reset_count(self, now_ms: u64) -> Option<u32> {
+        self.reset_credits
+            .filter(|resets| (resets.observed_at_ms..=resets.valid_until_ms).contains(&now_ms))
+            .map(|resets| resets.count)
+    }
+
+    fn spending_weight(
+        self,
+        remaining_basis_points: u64,
+        now_ms: u64,
+        include_reset_credits: bool,
+    ) -> u32 {
+        let Some(remaining_ms) = self.remaining_time_ms(now_ms) else {
+            return 1;
+        };
+        if !(1..=10_000).contains(&remaining_basis_points) {
             return 1;
         }
-        let resets = self
-            .reset_credits
-            .filter(|resets| resets.observed_at_ms <= now_ms && now_ms <= resets.valid_until_ms)
-            .map_or(0, |resets| resets.count.min(MAX_EXPIRY_WEIGHT));
+        let resets = if include_reset_credits {
+            self.fresh_reset_count(now_ms)
+                .unwrap_or_default()
+                .min(MAX_EXPIRY_WEIGHT)
+        } else {
+            0
+        };
         let allowance = u128::from(remaining_basis_points) + u128::from(resets) * 10_000;
-        let pressure = (allowance * u128::from(WEEK_MS))
-            .div_ceil(10_000 * u128::from(self.expires_at_ms - now_ms));
+        let pressure =
+            (allowance * u128::from(WEEK_MS)).div_ceil(10_000 * u128::from(remaining_ms));
         u32::try_from(pressure.clamp(1, u128::from(MAX_EXPIRY_WEIGHT)))
             .expect("bounded expiry weight")
     }
@@ -155,7 +171,9 @@ mod tests {
                 valid_until_ms: 200,
             }),
         };
+        assert_eq!(deadline.weight(5_000, 100), 1);
         assert_eq!(deadline.rotation_weight(5_000, 100), 5);
+        assert_eq!(deadline.rotation_weight(5_000, 200), 5);
         assert_eq!(deadline.rotation_weight(0, 100), 1);
         assert_eq!(deadline.rotation_weight(5_000, 201), 1);
         assert_eq!(deadline.rotation_weight(5_000, 99), 1);

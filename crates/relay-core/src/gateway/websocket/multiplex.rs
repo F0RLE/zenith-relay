@@ -1,16 +1,19 @@
 use super::*;
-use futures_util::{FutureExt, future::BoxFuture, stream::FuturesUnordered};
+use futures_util::{FutureExt, Sink, SinkExt, Stream, future::BoxFuture, stream::FuturesUnordered};
 use std::collections::BTreeMap;
 use tokio::sync::{mpsc, watch};
 
 mod queue;
 mod socket;
+#[cfg(test)]
+mod tests;
 use queue::{Envelope, Lane, Pending, payload};
 pub(super) use socket::LaneSocket;
 use socket::{Activity, Inputs, Output};
 
 const MAX_ACTIVE: usize = MAX_ACTIVE_RESPONSES;
 const MAX_CONTROL_BYTES: usize = 16 * 1024;
+const MAX_LOCAL_OUTPUTS: usize = 16;
 
 struct Worker {
     id: u64,
@@ -109,8 +112,14 @@ impl Dispatcher {
                 );
                 self.workers.push(
                     async move {
-                        handle_connection(WebSocket::from_lane(socket), runtime, key, headers)
-                            .await;
+                        handle_connection(
+                            &mut WebSocket::from_lane(socket),
+                            runtime,
+                            key,
+                            headers,
+                            None,
+                        )
+                        .await;
                         (lane, id)
                     }
                     .boxed(),
@@ -166,12 +175,55 @@ impl Dispatcher {
 
 /// One physical reader/writer; each lane retains the existing HTTP request owner.
 pub(super) async fn serve_http(
-    mut downstream: WebSocket,
+    downstream: axum::extract::ws::WebSocket,
     runtime: Arc<GatewayRuntime>,
     key: AuthenticatedKey,
     headers: HeaderMap,
 ) {
-    let (output, mut outputs) = mpsc::channel(16);
+    let (mut writer, mut reader) = downstream.split();
+    match serve_http_io(&mut reader, &mut writer, runtime, key, headers).await {
+        Exit::PeerClose => {
+            // Axum queued the reply when it read Close. The owners are already drained.
+            let _ = timeout(io::CLOSE_TIMEOUT, writer.flush()).await;
+        }
+        Exit::InitialTimeout => {
+            if let Ok(downstream) = writer.reunite(reader) {
+                send_gateway_error(
+                    &mut WebSocket::new(downstream),
+                    &GatewayFailure::request_timeout(),
+                    None,
+                    None,
+                )
+                .await;
+            }
+        }
+        Exit::ConnectionLimit => {
+            if let Ok(downstream) = writer.reunite(reader) {
+                close_at_connection_limit(&mut WebSocket::new(downstream)).await;
+            }
+        }
+        Exit::Stopped => {}
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Exit {
+    Stopped,
+    PeerClose,
+    InitialTimeout,
+    ConnectionLimit,
+}
+
+async fn serve_http_io(
+    reader: &mut (impl Stream<Item = Result<Message, axum::Error>> + Unpin),
+    writer: &mut (impl Sink<Message> + Unpin),
+    runtime: Arc<GatewayRuntime>,
+    key: AuthenticatedKey,
+    headers: HeaderMap,
+) -> Exit {
+    let (output, outputs) = mpsc::channel(MAX_ACTIVE);
+    // Errors and heartbeat traffic cannot steal the lanes' output slots.
+    let (local, local_outputs) = mpsc::channel(MAX_LOCAL_OUTPUTS);
     let (activity, mut activities) = mpsc::channel(64);
     let (cancel, cancelled) = watch::channel(false);
     let mut dispatcher = Dispatcher {
@@ -183,7 +235,9 @@ pub(super) async fn serve_http(
         activity,
         cancelled,
     };
-    let initial_deadline = TokioInstant::now() + INITIAL_MESSAGE_TIMEOUT;
+    let opened = TokioInstant::now();
+    let initial_deadline = opened + INITIAL_MESSAGE_TIMEOUT;
+    let expires_at = opened + RESPONSES_WEBSOCKET_LIFETIME;
     let mut prepared = false;
     let mut last_activity = TokioInstant::now();
     let mut heartbeat = interval_at(
@@ -191,71 +245,74 @@ pub(super) async fn serve_http(
         WEBSOCKET_HEARTBEAT_INTERVAL,
     );
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    loop {
-        if !dispatcher.schedule(&runtime, &key, &headers) {
-            break;
-        }
-        tokio::select! {
-            _ = sleep_until(initial_deadline), if !prepared => {
-                send_gateway_error(&mut downstream, &GatewayFailure::request_timeout(), None, None).await;
-                break;
+    let mut writing = false;
+    let exit = {
+        // Keep a single write future across polls, so reading the next frame
+        // neither waits for this write nor cancels it.
+        let writes = socket::write_outputs(writer, outputs, local_outputs, &mut writing);
+        tokio::pin!(writes);
+        loop {
+            if TokioInstant::now() >= expires_at {
+                break Exit::ConnectionLimit;
             }
-            _ = sleep_until(last_activity + WEBSOCKET_IDLE_TIMEOUT), if dispatcher.active() == 0 => break,
-            _ = heartbeat.tick() => {
-                if send_message(&mut downstream, Message::Ping(Default::default())).await.is_err() { break; }
+            if !dispatcher.schedule(&runtime, &key, &headers) {
+                break Exit::Stopped;
             }
-            incoming = downstream.recv_live() => {
-                last_activity = TokioInstant::now();
-                match incoming {
-                    Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
-                        if let Err((failure, lane)) = dispatcher.admit(message)
-                            && failure::send_request_error(&mut downstream, &failure, None, lane.as_deref()).await.is_err()
-                        { break; }
+            tokio::select! {
+                () = &mut writes => break Exit::Stopped,
+                _ = sleep_until(expires_at) => break Exit::ConnectionLimit,
+                _ = sleep_until(initial_deadline), if !prepared => break Exit::InitialTimeout,
+                _ = sleep_until(last_activity + WEBSOCKET_IDLE_TIMEOUT), if dispatcher.active() == 0 => break Exit::Stopped,
+                _ = heartbeat.tick() => {
+                    if local.try_send(Message::Ping(Default::default())).is_err() {
+                        break Exit::Stopped;
                     }
-                    Some(Ok(Message::Ping(bytes))) => {
-                        if send_message(&mut downstream, Message::Pong(bytes)).await.is_err() { break; }
+                }
+                incoming = reader.next() => {
+                    last_activity = TokioInstant::now();
+                    match incoming {
+                        Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
+                            if let Err((failure, lane)) = dispatcher.admit(message) {
+                                let error = failure::gateway_error_event(&failure, None, lane.as_deref());
+                                if local.try_send(Message::Text(error.to_string().into())).is_err() {
+                                    break Exit::Stopped;
+                                }
+                            }
+                        }
+                        // The physical socket replies to Ping itself.
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        Some(Ok(Message::Close(_))) => break Exit::PeerClose,
+                        _ => break Exit::Stopped,
                     }
-                    Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(frame))) => {
-                        let _ = io::send_close_message(&mut downstream, Message::Close(frame)).await;
-                        break;
+                }
+                Some(activity) = activities.recv() => {
+                    last_activity = TokioInstant::now();
+                    match activity {
+                        Activity::Ready(id) => dispatcher.ready(id),
+                        Activity::Prepared => prepared = true,
                     }
-                    _ => break,
+                }
+                Some((lane, id)) = dispatcher.workers.next(), if !dispatcher.workers.is_empty() => {
+                    last_activity = TokioInstant::now();
+                    dispatcher.finished(lane, id);
                 }
             }
-            Some(output) = outputs.recv() => {
-                if output.acknowledged.is_closed() { continue; }
-                let known = dispatcher.lanes.values().flatten().any(|worker| worker.id == output.worker);
-                if !known {
-                    let _ = output.acknowledged.send(Err(()));
-                    continue;
-                }
-                let result = match output.message {
-                    Message::Close(_) | Message::Ping(_) | Message::Pong(_) => Ok(()),
-                    message => send_message(&mut downstream, message).await,
-                };
-                last_activity = TokioInstant::now();
-                let _ = output.acknowledged.send(result);
-                if result.is_err() { break; }
-            }
-            Some(activity) = activities.recv() => match activity {
-                Activity::Ready(id) => dispatcher.ready(id),
-                Activity::Prepared => prepared = true,
-            },
-            Some((lane, id)) = dispatcher.workers.next(), if !dispatcher.workers.is_empty() => {
-                dispatcher.finished(lane, id);
-            }
         }
-    }
-    // Let each request owner record cancellation and release its own lease.
-    // No queued request is dispatched after this point.
+    };
+    // Dropping the writer wakes every pending acknowledgement. Let each
+    // owner record cancellation and release its lease before closing.
     let _ = cancel.send(true);
     dispatcher.pending = Pending::default();
     while !dispatcher.workers.is_empty() {
         tokio::select! {
             _ = dispatcher.workers.next() => {}
-            Some(output) = outputs.recv() => { let _ = output.acknowledged.send(Err(())); }
             _ = activities.recv() => {}
         }
+    }
+    if writing {
+        // A partial write cannot be resumed to send an error or close frame.
+        Exit::Stopped
+    } else {
+        exit
     }
 }

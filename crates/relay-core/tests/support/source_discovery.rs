@@ -374,7 +374,7 @@ async fn native_responses_catalog_refreshes_after_models_are_split_to_a_messages
             api_key: SOURCE_KEY.into(),
             proxy_url: None,
             wire_api: WireApi::Responses,
-            models: vec!["gpt-test".into(), "claude-test".into()],
+            models: vec!["gpt-test".into(), "CLAUDE-test".into()],
         },
         &[
             SourceProtocolBinding {
@@ -382,7 +382,7 @@ async fn native_responses_catalog_refreshes_after_models_are_split_to_a_messages
                 adapter: SourceAdapter::Native,
                 reasoning_mode: MessagesReasoningMode::Disabled,
                 cache_write_ttl: Default::default(),
-                model_ids: vec!["gpt-test".into()],
+                model_ids: vec!["GPT-test".into()],
             },
             SourceProtocolBinding {
                 wire_api: WireApi::Messages,
@@ -632,7 +632,7 @@ async fn configured_discovery_hints_union_physical_catalogs_without_filtering_ru
                 .iter()
                 .filter(|route| route.model_ids.contains(model))
                 .count(),
-            WireApi::ALL.len()
+            WireApi::ALL_NATIVE.len()
         );
     }
 }

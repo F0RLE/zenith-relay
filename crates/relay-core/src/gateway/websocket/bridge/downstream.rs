@@ -1,7 +1,9 @@
 use super::super::*;
 use super::connection::{install_connected, send_request};
+use super::preparation::Preparation;
 use super::terminal::{clear_connection_responses, finish_incomplete};
 use super::{BridgeState, InFlight, LiveBridge, authorization};
+use crate::runtime::AdmissionRoute;
 
 pub(super) async fn handle_downstream_message(
     downstream: &mut WebSocket,
@@ -13,21 +15,11 @@ pub(super) async fn handle_downstream_message(
     message: Message,
 ) -> Result<bool, GatewayFailure> {
     match message {
-        Message::Text(text) => {
+        message @ (Message::Text(_) | Message::Binary(_)) => {
             return start_next_request(
-                downstream,
-                upstream,
-                runtime,
-                key,
-                headers,
-                state,
-                text.as_bytes(),
+                downstream, upstream, runtime, key, headers, state, &message,
             )
             .await;
-        }
-        Message::Binary(bytes) => {
-            return start_next_request(downstream, upstream, runtime, key, headers, state, &bytes)
-                .await;
         }
         Message::Ping(ping_payload) => {
             send_message(upstream, UpstreamMessage::Ping(ping_payload))
@@ -70,8 +62,13 @@ async fn start_next_request(
     key: &AuthenticatedKey,
     headers: &HeaderMap,
     state: &mut BridgeState,
-    request_bytes: &[u8],
+    message: &Message,
 ) -> Result<bool, GatewayFailure> {
+    let request_bytes = match message {
+        Message::Text(text) => text.as_bytes(),
+        Message::Binary(bytes) => bytes.as_ref(),
+        _ => unreachable!("matched a data frame"),
+    };
     if state.in_flight.is_some() {
         let failure = GatewayFailure::invalid_request("a response is already in progress");
         super::super::failure::send_request_error(
@@ -84,8 +81,38 @@ async fn start_next_request(
         .map_err(|_| GatewayFailure::client_closed())?;
         return Ok(true);
     }
-    let prepared =
-        ClientRequest::prepare(runtime, key, headers, request_bytes, Some(&state.responses)).await;
+    let parse = |state: &BridgeState| {
+        ClientRequest::parse_on_connection(
+            runtime,
+            key,
+            headers,
+            request_bytes,
+            Some(&state.responses),
+        )
+    };
+    let mut prepared = parse(state);
+    if ClientRequest::needs_model_discovery(&prepared) {
+        // Preserve this frame's place before reading more data. A sibling
+        // may require socket replacement before the model can be resolved.
+        downstream.hold_for_preparation(message)?;
+        let stream_id = downstream.request_lane(message);
+        match LiveBridge::new(downstream, upstream, runtime, key, headers, state)
+            .while_preparing(
+                None,
+                stream_id.as_deref(),
+                &mut None,
+                runtime.refresh_basis_points_access(key),
+            )
+            .await
+        {
+            Preparation::Ready(()) => prepared = parse(state),
+            Preparation::RetryFirst => {
+                downstream.defer_until_idle(message).await?;
+                return Ok(true);
+            }
+            Preparation::Closed => return Ok(false),
+        }
+    }
     let mut client_request = match prepared {
         Ok(request) => request,
         Err(failure) => {
@@ -124,15 +151,13 @@ async fn start_next_request(
     let response_affinity_key = client_request.response_affinity_key.clone();
     let model_switch = same_response_id
         && !client_request.has_unpaired_tool_output()
-        && response_affinity_key.as_deref().and_then(|affinity_key| {
-            runtime.response_affinity_owner_supports_route(
-                key,
-                affinity_key,
-                &client_request.resolved_model,
-                WEBSOCKET_PROTOCOLS,
-                now_ms(),
-            )
-        }) == Some(false);
+        && runtime.response_affinity_owner_lacks_route(
+            key,
+            response_affinity_key.as_deref(),
+            &client_request.resolved_model,
+            WEBSOCKET_PROTOCOLS,
+            now_ms(),
+        );
     let owner_should_yield = response_affinity_key
         .as_deref()
         .is_some_and(|affinity_key| {
@@ -146,7 +171,7 @@ async fn start_next_request(
             )
         });
     if concurrent && (model_switch || owner_should_yield) {
-        downstream.defer_until_idle(request_bytes).await?;
+        downstream.defer_until_idle(message).await?;
         return Ok(true);
     }
     let model_switch_reset =
@@ -157,23 +182,46 @@ async fn start_next_request(
     let quota_yield = owner_should_yield && client_request.yield_response_owner(runtime, &key.id);
     if (same_response_id || concurrent) && !model_switch_reset && !quota_yield {
         let (tried, mut admitted) = client_request.compatible_routes(runtime, key)?;
-        let selected = runtime
-            .select_and_reserve_with_budget(
-                key,
-                &client_request.resolved_model,
-                WEBSOCKET_PROTOCOLS,
-                &tried,
-                (
-                    client_request.response_affinity_key.as_deref(),
-                    client_request.prompt_affinity_key.as_deref(),
-                ),
-                now_ms(),
-                &client_request.budget,
+        client_request.account_retained_input();
+        client_request.budget.configure_retry_window(
+            runtime.route_recovery_window_ms(),
+            runtime.route_recovery_enabled(),
+        );
+        let select = runtime.select_and_reserve_with_budget(
+            key,
+            &client_request.resolved_model,
+            WEBSOCKET_PROTOCOLS,
+            &tried,
+            (
+                client_request.response_affinity_key.as_deref(),
+                client_request.prompt_affinity_key.as_deref(),
+            ),
+            now_ms(),
+            &client_request.budget,
+        );
+        // Capacity can depend on a terminal event from this very socket.
+        let selected = match LiveBridge::new(downstream, upstream, runtime, key, headers, state)
+            .while_preparing(
+                Some(&client_request.request_id),
+                client_request.stream_id.as_deref(),
+                &mut None,
+                select,
             )
-            .await;
+            .await
+        {
+            Preparation::Ready(selected) => selected,
+            Preparation::RetryFirst => {
+                authorization::defer(state, client_request);
+                return Ok(true);
+            }
+            Preparation::Closed => return Ok(false),
+        };
         let Some((selected, lease)) = selected else {
+            if let Some(reason) = client_request.budget.admission_stop_reason() {
+                return Err(GatewayFailure::admission(reason));
+            }
             if concurrent {
-                downstream.defer_until_idle(request_bytes).await?;
+                downstream.defer_until_idle(message).await?;
                 return Ok(true);
             }
             // The owner can become temporarily ineligible while this client
@@ -197,13 +245,15 @@ async fn start_next_request(
                 return Ok(install_connected(upstream, runtime, key, state, connected));
             }
             if let Some(retry_at_ms) = runtime.earliest_retry_at(
-                key,
-                &client_request.resolved_model,
-                WEBSOCKET_PROTOCOLS,
-                &tried,
-                client_request.response_affinity_key.as_deref(),
+                AdmissionRoute {
+                    key,
+                    model: &client_request.resolved_model,
+                    protocols: WEBSOCKET_PROTOCOLS,
+                    tried: &tried,
+                    response_affinity: client_request.response_affinity_key.as_deref(),
+                    operation: crate::scheduler::rotation::RotationOperation::Text,
+                },
                 now_ms(),
-                crate::scheduler::rotation::RotationOperation::Text,
             ) {
                 return Err(GatewayFailure::cooldown(retry_at_ms));
             }
@@ -212,7 +262,7 @@ async fn start_next_request(
         if selected.candidate_id != state.upstream_candidate_id {
             if concurrent {
                 drop(lease);
-                downstream.defer_until_idle(request_bytes).await?;
+                downstream.defer_until_idle(message).await?;
                 return Ok(true);
             }
             return Err(GatewayFailure::unavailable());
@@ -224,7 +274,7 @@ async fn start_next_request(
         if !authorization::route_matches(state, &route, &client_request) {
             drop(lease);
             if concurrent {
-                downstream.defer_until_idle(request_bytes).await?;
+                downstream.defer_until_idle(message).await?;
                 return Ok(true);
             }
             let connected = connect_upstream_while_client_connected(
@@ -353,18 +403,18 @@ async fn start_next_request(
             0,
         );
         state.upstream_origin = upstream_origin;
+        let recovery = super::super::upstream::ConnectRecovery::reused(&route.candidate_id);
         state.in_flight = Some(InFlight {
             lease,
-            request: client_request.clone(),
-            route: route.clone(),
+            request: client_request,
+            route,
             event,
             usage_snapshot: None,
             started,
             response_id: None,
-            prompt_affinity_key: client_request.prompt_affinity_key,
             client_visible_output: false,
             prelude: Some(super::bootstrap::PendingResponse::new(
-                super::super::upstream::ConnectRecovery::reused(&route.candidate_id),
+                recovery,
                 response_affinity_hit,
                 false,
             )),

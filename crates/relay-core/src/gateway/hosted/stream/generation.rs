@@ -1,3 +1,4 @@
+use crate::usage::measured_generation_output_tokens;
 use ring::digest::{Context, SHA256, digest};
 use serde_json::Value;
 use std::time::Instant;
@@ -6,6 +7,7 @@ use std::time::Instant;
 pub struct HostedGeneration {
     pub duration_ms: i32,
     pub output_tokens: i64,
+    pub first_token_at: Instant,
 }
 
 #[derive(Default)]
@@ -78,18 +80,14 @@ impl Generation {
         output: Option<i64>,
     ) -> Option<HostedGeneration> {
         let d = self.deltas.take().filter(|_| !self.ambiguous)?;
-        let reasoning = response["usage"]["output_tokens_details"]["reasoning_tokens"]
-            .as_i64()
-            .filter(|n| *n >= 0)?;
+        let reasoning = response["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64()?;
         let duration_ms =
-            i32::try_from(d.last.checked_duration_since(d.first)?.as_millis()).ok()?;
-        // Use Relay's visible-output estimate after the first token. Reject buffered bursts.
-        let output_tokens = output?.checked_sub(reasoning)?.checked_sub(1)?;
-        if !(1..=30000).contains(&duration_ms)
-            || !(1..=i64::from(duration_ms)).contains(&output_tokens)
-        {
+            u64::try_from(d.last.checked_duration_since(d.first)?.as_millis()).ok()?;
+        if duration_ms > 30_000 {
             return None;
         }
+        let output_tokens =
+            measured_generation_output_tokens(output?.try_into().ok()?, reasoning, duration_ms)?;
         let items = response["output"].as_array()?;
         let message = items.get(d.index)?;
         if message["id"].as_str() != Some(&d.item)
@@ -114,8 +112,9 @@ impl Generation {
             return None;
         }
         Some(HostedGeneration {
-            duration_ms,
-            output_tokens,
+            duration_ms: duration_ms.try_into().ok()?,
+            output_tokens: output_tokens.try_into().ok()?,
+            first_token_at: d.first,
         })
     }
 }

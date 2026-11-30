@@ -31,11 +31,11 @@ pub(super) struct RequestState {
 
 pub(super) struct Checkpoint {
     pub(super) catalog_approval: Option<super::CatalogCheckpointApproval>,
+    pub(super) response_id: String,
     request: RequestState,
     output: Vec<CompletedItem>,
     function_projections: Vec<(usize, Fingerprint, SocketOutputReconciliation)>,
     output_proofs: Vec<output_proof::OutputProof>,
-    response_id: String,
 }
 
 pub(super) struct Plan {
@@ -147,6 +147,10 @@ pub(super) fn parse(bytes: &[u8]) -> Option<PreparedRequest> {
 }
 
 impl PreparedRequest {
+    pub(super) fn web_search_enabled(&self) -> bool {
+        crate::tool_policy::responses_web_search_enabled(&self.request)
+    }
+
     pub(super) fn session_key(
         &self,
         local_key: &str,

@@ -141,6 +141,56 @@ fn physical_aliases_never_get_an_extra_fallback_vote() {
 }
 
 #[test]
+fn trace_and_reserve_share_physical_capacity_and_weighted_credit() {
+    let mut engine = engine_with([
+        candidate("a", 0, 3).with_capacity("shared", 2),
+        candidate("a-alias", 0, 3).with_capacity("shared", 1),
+        candidate("b", 0, 2),
+    ]);
+    engine.set_mode(RotationMode::WeightedRoundRobin);
+    let first = engine.reserve(&request(1), NOW).unwrap();
+    assert_eq!(first.candidate_id, "a");
+
+    let next = request(2);
+    let busy = engine.decision_trace(&next, NOW);
+    assert_eq!(busy.selected_candidate_id.as_deref(), Some("b"));
+    assert_eq!(busy.candidates.len(), 3);
+    for row in &busy.candidates[1..] {
+        assert_eq!(row.block_reason, Some(CandidateBlockReason::CapacityBusy));
+        assert_eq!(row.in_flight, 1);
+        assert_eq!(row.effective_capacity, 1);
+    }
+    let second = engine.reserve(&next, NOW).unwrap();
+    assert_eq!(Some(second.candidate_id), busy.selected_candidate_id);
+    assert!(engine.release_unstarted(first.lease_id));
+    assert!(engine.release_unstarted(second.lease_id));
+
+    let next = request(3);
+    let trace = engine.decision_trace(&next, NOW);
+    assert_eq!(engine.active_leases(), 0);
+    assert_eq!(trace.selected_candidate_id.as_deref(), Some("b"));
+    assert_eq!(
+        trace
+            .candidates
+            .iter()
+            .map(|row| (row.candidate_id.as_str(), row.rotation_score))
+            .collect::<Vec<_>>(),
+        [("b", Some(4)), ("a", Some(1)), ("a-alias", None)]
+    );
+    assert_eq!(
+        trace.candidates[2].eliminated_at,
+        Some(RotationDecisionStageKind::PhysicalMember)
+    );
+    assert_eq!(
+        engine.select(&next, NOW).map(|result| result.candidate_id),
+        trace.selected_candidate_id
+    );
+    let lease = engine.reserve(&next, NOW).unwrap();
+    assert_eq!(Some(lease.candidate_id), trace.selected_candidate_id);
+    assert!(engine.release_unstarted(lease.lease_id));
+}
+
+#[test]
 fn manual_modes_report_their_real_order_and_do_not_apply_expiry_weights() {
     for mode in [
         RotationMode::Failover,
@@ -176,23 +226,30 @@ fn manual_modes_report_their_real_order_and_do_not_apply_expiry_weights() {
 }
 
 #[test]
-fn stale_reset_inventory_is_not_reported_as_a_zero_balance() {
-    let mut value = expiring("near", 2, 2);
-    value
-        .spend_deadline
-        .as_mut()
-        .unwrap()
-        .reset_credits
-        .as_mut()
-        .unwrap()
-        .valid_until_ms = NOW - 1;
-    let engine = engine_with([value]);
-    let trace = engine.decision_trace(&request(1), NOW);
-    assert_eq!(
-        trace.candidates[0].expiry.as_ref().unwrap().reset_credits,
-        None
-    );
-    assert_eq!(trace.candidates[0].effective_weight, Some(4));
+fn expiry_trace_and_rotation_weight_use_the_same_reset_observation() {
+    for (observed_at_ms, valid_until_ms, count, weight) in [
+        (NOW - 1, NOW - 1, None, 4),
+        (NOW + 1, NOW + DAY, None, 4),
+        (NOW, NOW, Some(14), 8),
+    ] {
+        let mut member = expiring("near", 2, 14);
+        let resets = member
+            .spend_deadline
+            .as_mut()
+            .unwrap()
+            .reset_credits
+            .as_mut()
+            .unwrap();
+        resets.observed_at_ms = observed_at_ms;
+        resets.valid_until_ms = valid_until_ms;
+
+        let trace = engine_with([member]).decision_trace(&request(1), NOW);
+        let decision = &trace.candidates[0];
+        let expiry = decision.expiry.as_ref().unwrap();
+        assert_eq!(expiry.reset_credits, count);
+        assert_eq!(expiry.urgency_multiplier, weight);
+        assert_eq!(decision.effective_weight, Some(weight));
+    }
 }
 
 #[test]

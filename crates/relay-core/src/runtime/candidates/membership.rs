@@ -98,41 +98,15 @@ impl GatewayRuntime {
 
     pub fn remove_candidate(&self, candidate_id: &str) -> bool {
         self.invalidate_account_quota_reference_source(candidate_id);
-        let candidate_ids = {
-            let source_routes = self
-                .source_state
-                .candidate_bindings
-                .iter()
-                .filter(|(_, binding)| binding.source_id == candidate_id)
-                .map(|(route_id, _)| route_id.clone())
-                .collect::<Vec<_>>();
-            if source_routes.is_empty() {
-                vec![candidate_id.to_string()]
-            } else {
-                source_routes
-            }
-        };
         // Scheduler removal is graceful when a lease is active: keep the
         // executor alive until the request reaches its terminal outcome.
         let (removed, deferred) = {
             let mut scheduler = self.lock_scheduler();
-            let mut removed = false;
-            let mut deferred = BTreeSet::new();
-            for route_id in &candidate_ids {
-                removed |= scheduler.remove(route_id).is_some();
-                if scheduler.candidate(route_id).is_some() {
-                    deferred.insert(route_id.clone());
-                }
-            }
-            (removed, deferred)
+            let removed = scheduler.remove(candidate_id).is_some();
+            (removed, scheduler.candidate(candidate_id).is_some())
         };
-        {
-            let mut manifests = crate::poison::mutex(&self.provider_metadata.codex_manifests);
-            for route_id in &candidate_ids {
-                manifests.remove(route_id);
-            }
-        }
-        if !deferred.contains(candidate_id) {
+        crate::poison::mutex(&self.provider_metadata.codex_manifests).remove(candidate_id);
+        if !deferred {
             crate::poison::mutex(&self.account_state.passive_quotas).remove(candidate_id);
             if let Some(account) = self.account_state.executors.get(candidate_id) {
                 account.active.store(false, Ordering::Release);
@@ -140,9 +114,7 @@ impl GatewayRuntime {
             }
         }
         if let Some(store) = self.response_affinity_store.as_ref() {
-            for route_id in &candidate_ids {
-                let _ = store.delete_candidate(route_id);
-            }
+            let _ = store.delete_candidate(candidate_id);
         }
         if removed {
             self.candidate_availability.notify_waiters();

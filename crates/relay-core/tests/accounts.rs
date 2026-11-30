@@ -193,6 +193,10 @@ enum WebSocketBehavior {
     Success,
     GatedSuccess(Arc<Barrier>),
     StopReadingAfterSuccess(Arc<Notify>),
+    Completed {
+        first_id: &'static str,
+        output: Value,
+    },
     Events(Arc<Vec<Value>>),
     Frames(Arc<Vec<AxumWsMessage>>),
     Sequence(Arc<Mutex<VecDeque<Vec<Value>>>>),
@@ -579,13 +583,11 @@ async fn spawn_websocket_upstream() -> (TestServer, WebSocketUpstreamState) {
 }
 
 async fn spawn_replayable_websocket_upstream() -> (TestServer, WebSocketUpstreamState) {
-    spawn_websocket_upstream_with_behavior(WebSocketBehavior::Events(Arc::new(vec![
-        json!({"type":"response.completed","response":{
-            "id":"replayable-ws-response",
-            "status":"completed",
-            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"synthetic answer"}]}]
-        }}),
-    ]))).await
+    spawn_websocket_upstream_with_behavior(WebSocketBehavior::Completed {
+        first_id: "replayable-ws-response",
+        output: json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"synthetic answer"}]}]),
+    })
+    .await
 }
 
 async fn spawn_websocket_upstream_with_behavior(
@@ -932,7 +934,12 @@ async fn upstream_websocket(
             let Ok(request) = request else {
                 break;
             };
-            state.requests.lock().unwrap().push(request);
+            let index = {
+                let mut requests = state.requests.lock().unwrap();
+                let index = requests.len();
+                requests.push(request);
+                index
+            };
             if let WebSocketBehavior::GatedSuccess(barrier) = &state.behavior {
                 barrier.wait().await;
             }
@@ -951,7 +958,7 @@ async fn upstream_websocket(
                     json!({
                         "type": "response.completed",
                         "response": {
-                            "id": "ws-response",
+                            "id": fixture_response_id("ws-response", index),
                             "status": "completed",
                             "output": [],
                             "usage": {
@@ -985,6 +992,14 @@ async fn upstream_websocket(
                 WebSocketBehavior::SuccessThenSetupClose(_) => {
                     vec![json!({"type": "response.created", "response": {"id": "setup-only"}})]
                 }
+                WebSocketBehavior::Completed { first_id, output } => vec![json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": fixture_response_id(first_id, index),
+                        "status": "completed",
+                        "output": output
+                    }
+                })],
                 WebSocketBehavior::Events(events) => events.as_ref().clone(),
                 WebSocketBehavior::Frames(frames) => {
                     for frame in frames.iter() {
@@ -1013,7 +1028,7 @@ async fn upstream_websocket(
                     vec![json!({
                         "type": "response.completed",
                         "response": {
-                            "id": "ws-held-response",
+                            "id": fixture_response_id("ws-held-response", index),
                             "status": "completed",
                             "output": [],
                             "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
@@ -1051,6 +1066,14 @@ async fn upstream_websocket(
             }
         }
     })
+}
+
+fn fixture_response_id(first_id: &str, index: usize) -> String {
+    if index == 0 {
+        first_id.to_owned()
+    } else {
+        format!("{first_id}-{index}")
+    }
 }
 
 async fn upstream_websocket_models(

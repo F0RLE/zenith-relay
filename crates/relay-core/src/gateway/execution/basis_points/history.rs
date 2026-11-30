@@ -86,6 +86,7 @@ pub(super) fn transport_call(
 #[cfg(test)]
 pub(super) fn translate_input_items(input_items: Vec<Value>) -> Result<Vec<Value>, AdapterError> {
     translate_input_items_with_context(input_items, &serde_json::json!({}))
+        .map(|history| history.items)
 }
 
 struct HistoricalCall {
@@ -93,13 +94,26 @@ struct HistoricalCall {
     result_seen: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CatalogHistory {
+    Absent,
+    Empty,
+    Rendered,
+}
+
+pub(super) struct TranslatedHistory {
+    pub(super) items: Vec<Value>,
+    pub(super) catalog: CatalogHistory,
+}
+
 pub(super) fn translate_input_items_with_context(
     input_items: Vec<Value>,
     request: &Value,
-) -> Result<Vec<Value>, AdapterError> {
+) -> Result<TranslatedHistory, AdapterError> {
     let input_items = super::batch::collapse_history(input_items)?;
     let mut translated_items = Vec::with_capacity(input_items.len());
     let mut transport_calls = std::collections::HashMap::new();
+    let mut catalog = CatalogHistory::Absent;
     for input_item in input_items {
         let mut input_item = messages::normalize_message(input_item)?;
         let Some(input_object) = input_item.as_object() else {
@@ -212,6 +226,7 @@ pub(super) fn translate_input_items_with_context(
             "additional_tools" | "tool_search_output" => {
                 let declared = super::catalog::declared_tools(input_object.get("tools"))?;
                 if !declared.is_empty() {
+                    catalog = CatalogHistory::Rendered;
                     // Render the declared batch at its original position. A later batch
                     // cannot change it; current schemas still validate executable calls.
                     translated_items.push(super::codec::text_message(
@@ -219,13 +234,18 @@ pub(super) fn translate_input_items_with_context(
                         "input_text",
                         super::prepare::historical_catalog(&declared, request),
                     ));
+                } else if catalog == CatalogHistory::Absent {
+                    catalog = CatalogHistory::Empty;
                 }
             }
             _ => translated_items.push(input_item),
         }
     }
     identifiers::limit_responses_identifiers(&mut translated_items)?;
-    Ok(translated_items)
+    Ok(TranslatedHistory {
+        items: translated_items,
+        catalog,
+    })
 }
 
 /// Drop a ciphertext blob and the id bound to it. Visible summary text stays.

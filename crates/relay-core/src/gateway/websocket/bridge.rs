@@ -4,6 +4,7 @@ mod bootstrap;
 mod connection;
 mod downstream;
 mod events;
+mod preparation;
 mod terminal;
 mod upstream_item;
 
@@ -25,7 +26,6 @@ pub(super) struct InFlight {
     usage_snapshot: Option<Value>,
     started: Instant,
     response_id: Option<String>,
-    prompt_affinity_key: Option<String>,
     client_visible_output: bool,
     prelude: Option<bootstrap::PendingResponse>,
     tool_call_capture: crate::gateway::request::ToolCallCapture,
@@ -35,7 +35,7 @@ pub(super) struct InFlight {
 pub(super) struct BridgeState {
     connection: ConnectionState,
     http_handoff: Option<connection::HttpHandoff>,
-    pending_admission: Option<authorization::PendingAdmission>,
+    pending_preparation: Option<preparation::PendingPreparation>,
     credential_fingerprint: [u8; 32],
     authorization_incarnation: AuthorizationIncarnation,
     local_key_id: String,
@@ -57,6 +57,11 @@ enum ConnectionState {
 
 impl BridgeState {
     fn accept_event_scope(&mut self, scope: &super::event_scope::EventScope<'_>) -> bool {
+        // A cached response may be the parent of this turn, not its output.
+        let response_id = scope.response_id();
+        if response_id.is_some_and(|id| self.responses.contains(id)) {
+            return false;
+        }
         if self.active_count() == 1 {
             self.focus_remaining_request();
         }
@@ -64,7 +69,7 @@ impl BridgeState {
             if !self.focus_lane(Some(lane)) {
                 return false;
             }
-        } else if let Some(response_id) = scope.response_id() {
+        } else if let Some(response_id) = response_id {
             if !self.focus_response(response_id)
                 && !self.focus_lane(None)
                 && self.active_count() > 1
@@ -74,18 +79,7 @@ impl BridgeState {
         } else if self.active_count() > 1 && !self.focus_lane(None) {
             return false;
         }
-        if scope.response_id().is_some_and(|id| {
-            self.responses.contains(id)
-                && !self
-                    .responses
-                    .contains_on_lane(self.request_stream_id(), id)
-                && !self
-                    .active_requests()
-                    .any(|request| request.response_id.as_deref() == Some(id))
-        }) {
-            return false;
-        }
-        if scope.response_id().is_some_and(|response_id| {
+        if response_id.is_some_and(|response_id| {
             self.other_requests
                 .values()
                 .any(|request| request.response_id.as_deref() == Some(response_id))
@@ -101,10 +95,10 @@ impl BridgeState {
             return false;
         }
         let Some(in_flight) = self.in_flight.as_mut() else {
-            return scope.response_id().is_none();
+            return response_id.is_none();
         };
         if in_flight.response_id.is_none() {
-            in_flight.response_id = scope.response_id().map(str::to_owned);
+            in_flight.response_id = response_id.map(str::to_owned);
         }
         true
     }
@@ -184,12 +178,30 @@ impl RetryHandoff {
     }
 }
 
+struct SessionSettlement {
+    state: BridgeState,
+    runtime: Arc<GatewayRuntime>,
+    expires_at: Option<TokioInstant>,
+}
+
+impl Drop for SessionSettlement {
+    fn drop(&mut self) {
+        let category = if self.expires_at.is_some_and(|at| TokioInstant::now() >= at) {
+            error_codes::WEBSOCKET_CONNECTION_LIMIT
+        } else {
+            error_codes::CLIENT_CANCELLED
+        };
+        finish_incomplete(&self.runtime, &mut self.state, category);
+    }
+}
+
 pub(super) async fn bridge(
-    mut downstream: WebSocket,
+    downstream: &mut WebSocket,
     runtime: Arc<GatewayRuntime>,
     key: AuthenticatedKey,
     headers: HeaderMap,
     connected: Connected,
+    expires_at: Option<TokioInstant>,
 ) {
     let mut upstream = connected.upstream;
     let initial_event = usage_event(
@@ -209,23 +221,25 @@ pub(super) async fn bridge(
     );
     let upstream_candidate_id = connected.route.candidate_id.clone();
     let upstream_origin = route_error_origin(&connected.route);
-    let prompt_affinity_key = connected.request.prompt_affinity_key.clone();
-    let mut bridge_state = BridgeState {
+    let upstream_responses_lite =
+        connected.route.account_id.is_some() && connected.request.responses_lite;
+    let responses =
+        super::connection_responses::ConnectionResponses::new(connected.request.stream_id.clone());
+    let state = BridgeState {
         connection: ConnectionState::Native,
         http_handoff: None,
-        pending_admission: None,
+        pending_preparation: None,
         credential_fingerprint: connected.credential_fingerprint,
         authorization_incarnation: connected.authorization_incarnation,
         local_key_id: key.id.clone(),
         in_flight: Some(InFlight {
             lease: connected.lease,
-            request: connected.request.clone(),
+            request: connected.request,
             route: connected.route.clone(),
             event: initial_event,
             usage_snapshot: None,
             started: connected.started,
             response_id: None,
-            prompt_affinity_key,
             client_visible_output: false,
             prelude: Some(bootstrap::PendingResponse::new(
                 connected.recovery,
@@ -238,15 +252,18 @@ pub(super) async fn bridge(
         other_requests: Default::default(),
         pending_retries: Default::default(),
         upstream_candidate_id,
-        upstream_responses_lite: connected.route.account_id.is_some()
-            && connected.request.responses_lite,
+        upstream_responses_lite,
         upstream_search_declared: connected.native_search_declared,
-        upstream_route: connected.route.clone(),
+        upstream_route: connected.route,
         upstream_origin,
-        responses: super::connection_responses::ConnectionResponses::new(
-            connected.request.stream_id.clone(),
-        ),
+        responses,
     };
+    let mut session = SessionSettlement {
+        state,
+        runtime: runtime.clone(),
+        expires_at,
+    };
+    let bridge_state = &mut session.state;
     let mut last_activity = TokioInstant::now();
     let mut heartbeat = interval_at(
         TokioInstant::now() + WEBSOCKET_HEARTBEAT_INTERVAL,
@@ -260,12 +277,12 @@ pub(super) async fn bridge(
             && !handoff
                 .retry(
                     &mut LiveBridge::new(
-                        &mut downstream,
+                        downstream,
                         &mut upstream,
                         &runtime,
                         &key,
                         &headers,
-                        &mut bridge_state,
+                        bridge_state,
                     ),
                     request,
                 )
@@ -274,7 +291,7 @@ pub(super) async fn bridge(
             break;
         }
         if let Some(handoff) = bridge_state.http_handoff.take() {
-            terminal::clear_connection_responses(&runtime, &mut bridge_state);
+            terminal::clear_connection_responses(&runtime, bridge_state);
             bridge_state.connection = ConnectionState::Http(handoff.request.stream_id.clone());
             if bridge_state.pending_retries.is_empty() {
                 drop(upstream);
@@ -283,7 +300,7 @@ pub(super) async fn bridge(
                 return;
             }
             if !super::fallback::serve_http_fallback_once(
-                &mut downstream,
+                downstream,
                 runtime.clone(),
                 &headers,
                 handoff,
@@ -307,20 +324,20 @@ pub(super) async fn bridge(
         tokio::select! {
             // Reap an unused connection, never a provider's active generation.
             _ = sleep_until(idle_deadline), if bridge_state.active_count() == 0 => {
-                let _ = send_message(&mut downstream, Message::Close(Some(CloseFrame {
+                let _ = send_message(downstream, Message::Close(Some(CloseFrame {
                     code: close_code::AWAY,
                     reason: "idle timeout".into(),
                 }))).await;
                 break;
             }
             _ = heartbeat.tick() => {
-                if send_message(&mut downstream, Message::Ping(Default::default())).await.is_err() {
-                    finish_incomplete(&runtime, &mut bridge_state, error_codes::CLIENT_CANCELLED);
+                if send_message(downstream, Message::Ping(Default::default())).await.is_err() {
+                    finish_incomplete(&runtime, bridge_state, error_codes::CLIENT_CANCELLED);
                     break;
                 }
                 if send_message(&mut upstream, UpstreamMessage::Ping(Default::default())).await.is_err() {
                     let failure = GatewayFailure::transport(bridge_state.upstream_origin);
-                    connection::finish_connection_failure(&mut downstream, &runtime, &mut bridge_state, &failure).await;
+                    connection::finish_connection_failure(downstream, &runtime, bridge_state, &failure).await;
                     break;
                 }
             }
@@ -330,18 +347,14 @@ pub(super) async fn bridge(
             ) => {
                 last_activity = TokioInstant::now();
                 let Some((message, queued)) = message else {
-                    finish_incomplete(&runtime, &mut bridge_state, error_codes::CLIENT_CANCELLED);
+                    finish_incomplete(&runtime, bridge_state, error_codes::CLIENT_CANCELLED);
                     break;
                 };
                 let Ok(message) = message else {
-                    finish_incomplete(&runtime, &mut bridge_state, "client_websocket");
+                    finish_incomplete(&runtime, bridge_state, "client_websocket");
                     break;
                 };
-                let lane = match &message {
-                    Message::Text(text) => ClientRequest::error_stream_id(text.as_bytes()),
-                    Message::Binary(bytes) => ClientRequest::error_stream_id(bytes),
-                    _ => None,
-                };
+                let lane = downstream.request_lane(&message);
                 if !queued && (!bridge_state.can_start_lane(lane.as_deref())
                     || (bridge_state.active_count() > 0 && downstream.waits_for_idle())
                     || downstream.has_pending_lane(lane.as_deref()))
@@ -350,7 +363,7 @@ pub(super) async fn bridge(
                         Ok(true) => continue,
                         Ok(false) => {}
                         Err(failure) => {
-                            finish_incomplete(&runtime, &mut bridge_state, failure.category);
+                            finish_incomplete(&runtime, bridge_state, failure.category);
                             break;
                         }
                     }
@@ -358,31 +371,33 @@ pub(super) async fn bridge(
                 if matches!(message, Message::Text(_) | Message::Binary(_)) {
                     bridge_state.park_current_request();
                 }
-                match handle_downstream_message(
-                    &mut downstream,
+                let handled = handle_downstream_message(
+                    downstream,
                     &mut upstream,
                     &runtime,
                     &key,
                     &headers,
-                    &mut bridge_state,
+                    bridge_state,
                     message,
-                ).await {
+                ).await;
+                downstream.finish_selected();
+                match handled {
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(failure) => {
                         if bridge_state.in_flight.is_none()
                             && super::failure::send_request_error(
-                                &mut downstream, &failure, None, lane.as_deref(),
+                                downstream, &failure, None, lane.as_deref(),
                             ).await.is_ok() {
                                 continue;
                         }
                         let request_id = bridge_state.request_id().map(str::to_owned);
                         let stream_id = bridge_state.request_stream_id().map(str::to_owned);
                         let can_send_error = bridge_state.can_send_gateway_error();
-                        finish_incomplete(&runtime, &mut bridge_state, failure.category);
+                        finish_incomplete(&runtime, bridge_state, failure.category);
                         if can_send_error {
                             send_gateway_error(
-                                &mut downstream,
+                                downstream,
                                 &failure,
                                 request_id.as_deref(),
                                 stream_id.as_deref(),
@@ -397,12 +412,12 @@ pub(super) async fn bridge(
             message = upstream.next() => {
                 last_activity = TokioInstant::now();
                 if !handle_upstream_item(
-                    &mut downstream,
+                    downstream,
                     &mut upstream,
                     &runtime,
                     &key,
                     &headers,
-                    &mut bridge_state,
+                    bridge_state,
                     message,
                 )
                 .await
@@ -412,5 +427,4 @@ pub(super) async fn bridge(
             }
         }
     }
-    finish_incomplete(&runtime, &mut bridge_state, error_codes::CLIENT_CANCELLED);
 }

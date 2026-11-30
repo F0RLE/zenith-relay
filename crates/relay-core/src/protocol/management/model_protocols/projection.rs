@@ -1,4 +1,4 @@
-use super::{ModelProtocolRoute, SourceSummary};
+use super::ModelProtocolRoute;
 use crate::model_metadata::ModelCapabilities;
 use crate::{
     CapabilityStatus, MessagesReasoningMode, ModelEndpointCapability, ModelTokenLimits,
@@ -12,16 +12,13 @@ type RouteKey = (WireApi, WireApi);
 type RouteObservations = BTreeMap<RouteKey, Vec<EndpointEvidence>>;
 type SourceEndpoints = BTreeMap<String, BTreeMap<WireApi, Arc<ModelEndpointCapability>>>;
 
-pub(super) fn source_endpoints(source: &SourceSummary) -> SourceEndpoints {
+pub(super) fn source_endpoints(endpoints: &[ModelEndpointCapability]) -> SourceEndpoints {
     let mut indexed = SourceEndpoints::new();
-    for endpoint in source
-        .protocol_config
-        .effective_capabilities(&source.base_url, &source.models)
-    {
+    for endpoint in endpoints {
         indexed
             .entry(crate::model_id_key(&endpoint.model_id))
             .or_default()
-            .insert(endpoint.upstream_wire_api, Arc::new(endpoint));
+            .insert(endpoint.upstream_wire_api, Arc::new(endpoint.clone()));
     }
     indexed
 }

@@ -73,19 +73,24 @@ fn tool_search_control_entry_is_not_counted_as_a_client_tool() {
 
 #[test]
 fn web_search_evidence_only_recognizes_native_responses_declarations() {
-    use super::responses_web_search_declared as declared;
+    use super::{
+        responses_web_search_declared as declared, responses_web_search_enabled as enabled,
+    };
     for kind in [
         "web_search",
         "web_search_2025_08_26",
         "web_search_preview",
         "web_search_preview_2025_03_11",
     ] {
-        assert!(declared(&json!({"tools":[{"type":kind}]})));
+        let current = json!({"tools":[{"type":kind}]});
+        assert!(declared(&current) && enabled(&current));
     }
     for kind in ["additional_tools", "tool_search_output"] {
-        assert!(declared(&json!({"tools":[], "input":[
-            {"type":kind,"tools":[{"type":"web_search"}]}
-        ]})));
+        let mut discovery = json!({"input":[{"type":kind,"tools":[{"type":"web_search"}]}]});
+        assert!(enabled(&discovery));
+        discovery["tools"] = json!([]);
+        assert!(declared(&discovery));
+        assert!(!enabled(&discovery));
     }
     let not_declarations = json!({
         "tools":[{"type":"function","name":"web_search"},{"type":"tool_search"},
@@ -96,6 +101,7 @@ fn web_search_evidence_only_recognizes_native_responses_declarations() {
             {"role":"user","content":"web_search","tools":[{"type":"web_search"}]}]
     });
     assert!(!declared(&not_declarations));
+    assert!(!enabled(&not_declarations));
 }
 
 #[test]

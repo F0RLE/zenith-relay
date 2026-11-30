@@ -12,24 +12,35 @@ impl StoredCodexCredentials {
         password: Option<String>,
         totp_secret: Option<String>,
     ) -> Self {
-        self.phone = phone.and_then(|phone_value| normalize_login_phone(&phone_value));
-        self.password =
+        self.profile.phone = phone.and_then(|phone_value| normalize_login_phone(&phone_value));
+        self.profile.password =
             password.and_then(|password_value| normalize_login_password(&password_value));
-        self.totp_secret = totp_secret
+        self.profile.totp_secret = totp_secret
             .and_then(|totp_secret_value| normalize_login_totp_secret(&totp_secret_value));
         self
     }
 
     pub fn fill_missing_login_from(mut self, previous_login: &Self) -> Self {
-        if self.phone.is_none() {
-            self.phone = previous_login.phone.clone();
+        let profile = &mut self.profile;
+        let previous = &previous_login.profile;
+        if profile.phone.is_none() {
+            profile.phone.clone_from(&previous.phone);
         }
-        if self.password.is_none() {
-            self.password = previous_login.password.clone();
+        if profile.password.is_none() {
+            profile.password.clone_from(&previous.password);
         }
-        if self.totp_secret.is_none() {
-            self.totp_secret = previous_login.totp_secret.clone();
+        if profile.totp_secret.is_none() {
+            profile.totp_secret.clone_from(&previous.totp_secret);
         }
+        self
+    }
+
+    pub fn inherit_login_notes_from(mut self, previous: &Self) -> Self {
+        let before = &previous.profile;
+        self.profile.email.clone_from(&before.email);
+        self.profile.phone.clone_from(&before.phone);
+        self.profile.password.clone_from(&before.password);
+        self.profile.totp_secret.clone_from(&before.totp_secret);
         self
     }
 
@@ -40,10 +51,10 @@ impl StoredCodexCredentials {
         password: String,
         totp_secret: String,
     ) -> Result<Self, CredentialError> {
-        self.email = required_note(&email, normalize_login_email)?;
-        self.phone = required_note(&phone, normalize_login_phone)?;
-        self.password = required_note(&password, normalize_login_password)?;
-        self.totp_secret = required_note(&totp_secret, normalize_login_totp_secret)?;
+        self.profile.email = required_note(&email, normalize_login_email)?;
+        self.profile.phone = required_note(&phone, normalize_login_phone)?;
+        self.profile.password = required_note(&password, normalize_login_password)?;
+        self.profile.totp_secret = required_note(&totp_secret, normalize_login_totp_secret)?;
         Ok(self)
     }
 }

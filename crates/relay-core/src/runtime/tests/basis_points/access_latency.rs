@@ -1,5 +1,92 @@
 use super::*;
 
+struct PausedRefresh {
+    started: Notify,
+    release: Semaphore,
+    result: RecoveryRefresh,
+}
+
+impl TokenRefreshAdapter for PausedRefresh {
+    fn refresh<'a>(
+        &'a self,
+        account_id: &'a str,
+        refresh_token: &'a str,
+        now_ms: u64,
+    ) -> BoxFuture<'a, std::result::Result<TokenRefresh, TokenRefreshFailure>> {
+        Box::pin(async move {
+            self.started.notify_one();
+            self.release.acquire().await.unwrap().forget();
+            self.result.refresh(account_id, refresh_token, now_ms).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn cancelled_discovery_finishes_started_token_renewal_without_reading_catalog() {
+    let server = AccessServer::start(json!([]), false).await;
+    let mut runtime = runtime(&server).await;
+    let refresh = Arc::new(PausedRefresh {
+        started: Notify::new(),
+        release: Semaphore::new(0),
+        result: RecoveryRefresh {
+            calls: AtomicUsize::new(0),
+        },
+    });
+    let account = runtime
+        .account_state
+        .executors
+        .get_mut("account-1")
+        .unwrap();
+    account.refresh_adapter = refresh.clone();
+    let now = crate::unix_time_ms();
+    account
+        .token_authority
+        .register(
+            "account-1",
+            TokenSet::new(
+                "synthetic-access",
+                Some("synthetic-refresh".into()),
+                None,
+                Some(now - 1),
+                now - 1,
+                2,
+            )
+            .unwrap(),
+            AccountAuthState::Active,
+        )
+        .await
+        .unwrap();
+    let runtime = Arc::new(runtime);
+    let key = runtime.authenticate_secret("local-secret").unwrap();
+    {
+        let discovery = runtime.refresh_basis_points_access(&key);
+        tokio::pin!(discovery);
+        tokio::select! {
+            _ = discovery.as_mut() => panic!("discovery finished before renewal"),
+            started = tokio::time::timeout(Duration::from_secs(2), refresh.started.notified()) => {
+                started.expect("discovery should start token renewal");
+                assert!(runtime.account_state.executors["account-1"]
+                    .basis_points_access_refresh.try_lock().is_err());
+            }
+        }
+    }
+    let account = &runtime.account_state.executors["account-1"];
+    refresh.release.add_permits(1);
+    let guard = tokio::time::timeout(
+        Duration::from_secs(2),
+        account.basis_points_access_refresh.lock(),
+    )
+    .await
+    .expect("the started renewal must finish after dropping discovery");
+    drop(guard);
+    let tokens = account.token_authority.tokens("account-1").await.unwrap();
+    assert_eq!(tokens.access_token(), "synthetic-new-access");
+    assert_eq!(tokens.generation(), 3);
+    assert_eq!(refresh.result.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.access_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(server.state.generation_requests.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn generation_access_prioritizes_the_required_owner_before_slow_peers() {
     let fast = AccessServer::start(json!([{"id":"gpt-test"}]), false).await;

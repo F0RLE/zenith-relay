@@ -71,16 +71,24 @@ impl PreparedAdapterRequest {
     }
 
     pub fn translate_response_bytes(self, bytes: &[u8]) -> AdapterResult<Option<AdapterResponse>> {
+        if self.is_passthrough() {
+            return Ok(None);
+        }
+        let upstream =
+            serde_json::from_slice(bytes).map_err(|_| AdapterError::upstream_response_invalid())?;
+        self.translate_response(&upstream)
+    }
+
+    pub(crate) fn translate_response(
+        self,
+        upstream: &Value,
+    ) -> AdapterResult<Option<AdapterResponse>> {
         match self {
             Self::Native { .. } => Ok(None),
-            Self::Translated { request } => {
-                let upstream = serde_json::from_slice::<Value>(bytes)
-                    .map_err(|_| AdapterError::upstream_response_invalid())?;
-                request
-                    .translate(&upstream)
-                    .map(AdapterResponse::Translated)
-                    .map(Some)
-            }
+            Self::Translated { request } => request
+                .translate(upstream)
+                .map(AdapterResponse::Translated)
+                .map(Some),
         }
     }
 

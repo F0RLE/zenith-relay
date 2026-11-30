@@ -1,7 +1,75 @@
 use super::*;
+use crate::ModelContextPolicy;
 
 #[path = "policy/source_updates.rs"]
 mod source_updates;
+
+#[test]
+fn startup_and_live_updates_use_the_same_model_policy() {
+    let options = GatewayRuntimeOptions {
+        hidden_models: vec![" MODEL-C ".into(), "".into()],
+        model_reasoning_allowed_levels: BTreeMap::from([(
+            " MODEL-A ".into(),
+            vec![" HIGH ".into(), "high".into()],
+        )]),
+        model_context_policies: BTreeMap::from([(
+            " MODEL-A ".into(),
+            ModelContextPolicy::Extended,
+        )]),
+        model_service_tier_overrides: BTreeMap::from([(
+            " MODEL-A ".into(),
+            DefaultServiceTier::Fast,
+        )]),
+        model_display_order: vec![" model-b ".into(), "MODEL-B".into(), "model-a".into()],
+        ..Default::default()
+    };
+    let build = |options| {
+        GatewayRuntime::from_pool(
+            vec![RuntimeSource::unrestricted(source(
+                "source-1",
+                "synthetic-upstream",
+                &["model-a", "model-b", "model-c"],
+            ))],
+            vec![RuntimeLocalKey::unrestricted(key(
+                "key-1",
+                "synthetic-local",
+            ))],
+            options,
+            Arc::new(|_| {}),
+        )
+        .unwrap()
+    };
+    let startup = build(options.clone());
+    let live = build(GatewayRuntimeOptions::default());
+    live.set_hidden_models(options.hidden_models);
+    live.set_model_reasoning_allowed_levels(options.model_reasoning_allowed_levels)
+        .unwrap();
+    live.set_model_context_policies(options.model_context_policies)
+        .unwrap();
+    live.set_model_service_tier_overrides(options.model_service_tier_overrides)
+        .unwrap();
+    live.set_model_display_order(options.model_display_order);
+
+    for runtime in [&startup, &live] {
+        assert_eq!(
+            runtime.visible_models_for_secret("synthetic-local", &[WireApi::Responses], 1_000),
+            ["model-b", "model-a"]
+        );
+        let policies = &runtime.model_state;
+        assert_eq!(
+            *crate::poison::mutex(&policies.reasoning_allowed_levels),
+            BTreeMap::from([("model-a".into(), vec!["high".into()])])
+        );
+        assert_eq!(
+            *crate::poison::mutex(&policies.context_policies),
+            BTreeMap::from([("model-a".into(), ModelContextPolicy::Extended)])
+        );
+        assert_eq!(
+            *crate::poison::mutex(&policies.service_tier_overrides),
+            BTreeMap::from([("model-a".into(), DefaultServiceTier::Fast)])
+        );
+    }
+}
 
 #[test]
 fn hidden_models_do_not_expand_a_keys_closed_model_allow_list() {

@@ -1,5 +1,5 @@
 //! Fresh BPS access is bound to the executor's proxy and exact credential incarnation.
-use super::{AuthenticatedKey, GatewayRuntime, PreparedAuthorization};
+use super::{AuthenticatedKey, ExecutorPrepareError, GatewayRuntime, PreparedAuthorization};
 use crate::accounts::TokenDispatchRevision;
 use crate::providers::chatgpt::{
     BASIS_POINTS_RATE_LIMIT_COOLDOWN_MS, BasisPointsModelAccess, MAX_BASIS_POINTS_ACCESS_BYTES,
@@ -166,8 +166,21 @@ impl GatewayRuntime {
         &self,
         candidate_id: &str,
     ) -> Result<PreparedAuthorization, super::AuthorizedRequestError> {
-        let mut prepared = self
-            .prepare_authorization(candidate_id, super::runtime_now_ms())
+        self.prepare_basis_points_authorization_with(candidate_id, |rejected| {
+            self.prepare_basis_points_token(candidate_id, rejected)
+        })
+        .await
+    }
+
+    async fn prepare_basis_points_authorization_with<F>(
+        &self,
+        candidate_id: &str,
+        authorize: impl Fn(Option<PreparedAuthorization>) -> F,
+    ) -> Result<PreparedAuthorization, super::AuthorizedRequestError>
+    where
+        F: Future<Output = Result<PreparedAuthorization, ExecutorPrepareError>> + Send,
+    {
+        let mut prepared = authorize(None)
             .await
             .map_err(super::AuthorizedRequestError::Prepare)?;
         let mut access = self.read_basis_points_access(candidate_id, &prepared).await;
@@ -178,12 +191,7 @@ impl GatewayRuntime {
         {
             // Discovery is management I/O, so a proven 401 can be repaired
             // without spending a generation or replaying an accepted request.
-            prepared = self
-                .refresh_authorization_after_unauthorized(
-                    candidate_id,
-                    &prepared,
-                    super::runtime_now_ms(),
-                )
+            prepared = authorize(Some(prepared))
                 .await
                 .map_err(super::AuthorizedRequestError::Prepare)?;
             access = self.read_basis_points_access(candidate_id, &prepared).await;
@@ -192,8 +200,68 @@ impl GatewayRuntime {
         Ok(prepared)
     }
 
-    pub(crate) async fn refresh_basis_points_access(&self, key: &AuthenticatedKey) {
-        self.refresh_scoped_basis_points_access(key, None).await;
+    async fn prepare_basis_points_token(
+        &self,
+        candidate_id: &str,
+        rejected: Option<PreparedAuthorization>,
+    ) -> Result<PreparedAuthorization, ExecutorPrepareError> {
+        let now = super::runtime_now_ms();
+        match rejected {
+            Some(rejected) => {
+                self.refresh_authorization_after_unauthorized(candidate_id, &rejected, now)
+                    .await
+            }
+            None => self.prepare_authorization(candidate_id, now).await,
+        }
+    }
+
+    pub(crate) async fn refresh_basis_points_access(self: &Arc<Self>, key: &AuthenticatedKey) {
+        let candidate_ids = self.scoped_basis_points_candidates(key, None);
+        let refreshes =
+            stream::iter(candidate_ids).for_each_concurrent(4, |candidate_id| async move {
+                self.refresh_missing_basis_points_access(&candidate_id)
+                    .await;
+            });
+        let _ = tokio::time::timeout(Duration::from_secs(12), refreshes).await;
+    }
+
+    async fn refresh_missing_basis_points_access(self: &Arc<Self>, candidate_id: &str) {
+        if self.cached_basis_points_access(candidate_id).is_none() {
+            let _ = self
+                .prepare_basis_points_authorization_with(candidate_id, |rejected| {
+                    self.prepare_discovery_token(candidate_id, rejected)
+                })
+                .await;
+        }
+    }
+
+    async fn prepare_discovery_token(
+        self: &Arc<Self>,
+        candidate_id: &str,
+        rejected: Option<PreparedAuthorization>,
+    ) -> Result<PreparedAuthorization, ExecutorPrepareError> {
+        let account = self
+            .account_state
+            .executors
+            .get(candidate_id)
+            .ok_or(ExecutorPrepareError::Authentication)?;
+        // Wait in the request, not in a detached task. One authorization per
+        // account may finish durable rotation after a lookup is cancelled.
+        let guard = account
+            .basis_points_access_refresh
+            .clone()
+            .lock_owned()
+            .await;
+        let runtime = self.clone();
+        let candidate_id = candidate_id.to_owned();
+        tokio::spawn(async move {
+            let _guard = guard;
+            runtime
+                .prepare_basis_points_token(&candidate_id, rejected)
+                .await
+        })
+        .await
+        .map_err(|_| ExecutorPrepareError::Transient)?
     }
 
     /// Known generation routes need access checks only for their own model.
@@ -264,11 +332,9 @@ impl GatewayRuntime {
         let mut refreshes = stream::iter(pending.into_iter().map(move |candidate_id| {
             let runtime = runtime.clone();
             async move {
-                if runtime.cached_basis_points_access(&candidate_id).is_none() {
-                    let _ = runtime
-                        .prepare_basis_points_authorization(&candidate_id)
-                        .await;
-                }
+                runtime
+                    .refresh_missing_basis_points_access(&candidate_id)
+                    .await;
             }
         }))
         .buffer_unordered(4)
@@ -290,23 +356,6 @@ impl GatewayRuntime {
                 let _ = tokio::time::timeout_at(deadline, refreshes.collect::<Vec<_>>()).await;
             });
         }
-    }
-
-    async fn refresh_scoped_basis_points_access(
-        &self,
-        key: &AuthenticatedKey,
-        model: Option<(&str, &[crate::WireApi])>,
-    ) {
-        let candidate_ids = self.scoped_basis_points_candidates(key, model);
-        // Cancellation drops pending reads and their per-account locks.
-        let refreshes = stream::iter(candidate_ids.into_iter().map(|candidate_id| async move {
-            if self.cached_basis_points_access(&candidate_id).is_none() {
-                let _ = self.prepare_basis_points_authorization(&candidate_id).await;
-            }
-        }))
-        .buffer_unordered(4)
-        .collect::<Vec<_>>();
-        let _ = tokio::time::timeout(Duration::from_secs(12), refreshes).await;
     }
 
     fn scoped_basis_points_candidates(

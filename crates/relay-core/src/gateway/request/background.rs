@@ -1,4 +1,37 @@
-use super::*;
+use crate::runtime::CodexBackgroundTask;
+use axum::http::HeaderMap;
+use serde_json::{Value, json};
+
+pub(in crate::gateway) const CODEX_MEMORY_DISABLED_MESSAGE: &str =
+    "This memory stage is disabled in Relay";
+
+impl CodexBackgroundTask {
+    pub(in crate::gateway) fn blocked_response(self, request_id: &str) -> Value {
+        json!({
+            "id": format!("resp_relay_blocked_{request_id}"),
+            "object": "response",
+            "status": "completed",
+            "output": [],
+            "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            "metadata": {"zenith_relay": {"blocked": true, "request_type": self.origin()}}
+        })
+    }
+
+    pub(in crate::gateway) fn blocked_completion(
+        self,
+        request_id: &str,
+        stream_id: Option<&str>,
+    ) -> Value {
+        let mut event = json!({
+            "type": "response.completed",
+            "response": self.blocked_response(request_id),
+        });
+        if let Some(stream_id) = stream_id {
+            event["stream_id"] = json!(stream_id);
+        }
+        event
+    }
+}
 
 /// Classifies only explicit ChatGPT/Codex background operations. A model name,
 /// reasoning effort, or ordinary client originator is deliberately insufficient
@@ -6,7 +39,7 @@ use super::*;
 pub(in crate::gateway) fn codex_background_request_kind(
     headers: &HeaderMap,
     request: &Value,
-) -> Option<&'static str> {
+) -> Option<CodexBackgroundTask> {
     let metadata = background_metadata(headers, request);
     let has_codex_identity = codex_background_client(headers) || !metadata.is_empty();
     if !has_codex_identity {
@@ -31,10 +64,10 @@ pub(in crate::gateway) fn codex_background_request_kind(
     if metadata.is_empty() && !headers.contains_key("x-openai-subagent") {
         return None;
     }
-    let mut strings = Vec::new();
-    collect_request_strings(request.get("input"), &mut strings);
-    collect_request_strings(request.get("instructions"), &mut strings);
-    strings.iter().find_map(|text| prompt_background_kind(text))
+    ["input", "instructions"]
+        .into_iter()
+        .filter_map(|key| request.get(key))
+        .find_map(prompt_background_kind_in_value)
 }
 
 fn codex_background_client(headers: &HeaderMap) -> bool {
@@ -114,7 +147,9 @@ fn metadata_operation_key(key: &str) -> bool {
 fn parse_metadata_text(metadata_text: &str) -> Option<Value> {
     serde_json::from_str::<Value>(metadata_text)
         .ok()
-        .or_else(|| metadata_kind_text(metadata_text).map(|kind| Value::String(kind.to_string())))
+        .or_else(|| {
+            metadata_kind_text(metadata_text).map(|kind| Value::String(kind.origin().into()))
+        })
 }
 
 fn parse_metadata_value(metadata_value: &Value) -> Option<Value> {
@@ -125,19 +160,19 @@ fn parse_metadata_value(metadata_value: &Value) -> Option<Value> {
     }
 }
 
-fn metadata_kind_value(metadata_value: &Value) -> Option<&'static str> {
+fn metadata_kind_value(metadata_value: &Value) -> Option<CodexBackgroundTask> {
     match metadata_value {
-        Value::String(_) => metadata_kind(metadata_value),
+        Value::String(text) => metadata_kind_text(text),
         // Codex extraction also declares thread_source=memory_consolidation;
         // the explicit request kind distinguishes phase 1 from phase 2.
         Value::Object(object)
             if object.get("request_kind").and_then(Value::as_str) == Some("memory") =>
         {
-            Some(CODEX_MEMORY_EXTRACTION)
+            Some(CodexBackgroundTask::MemoryExtraction)
         }
         Value::Object(object) => object.iter().find_map(|(key, nested_value)| {
             let relevant = metadata_operation_key(key);
-            if relevant && let Some(kind) = metadata_kind(nested_value) {
+            if relevant && let Some(kind) = nested_value.as_str().and_then(metadata_kind_text) {
                 return Some(kind);
             }
             if nested_value.is_object() || nested_value.is_array() {
@@ -157,31 +192,24 @@ fn metadata_kind_value(metadata_value: &Value) -> Option<&'static str> {
     }
 }
 
-fn metadata_kind(metadata_value: &Value) -> Option<&'static str> {
-    let Value::String(text) = metadata_value else {
-        return None;
-    };
-    metadata_kind_text(text)
-}
-
-fn metadata_kind_text(text: &str) -> Option<&'static str> {
+fn metadata_kind_text(text: &str) -> Option<CodexBackgroundTask> {
     let normalized = text.trim().to_ascii_lowercase().replace('-', "_");
     let normalized = normalized.replace(' ', "_");
     match normalized.as_str() {
-        "memory_consolidation" => Some(CODEX_MEMORY_CONSOLIDATION),
+        "memory_consolidation" => Some(CodexBackgroundTask::MemoryConsolidation),
         "activity_summary" | "summarize_activity" | "thread_summary" | "thread_description" => {
-            Some(CODEX_ACTIVITY_SUMMARY)
+            Some(CodexBackgroundTask::ActivitySummary)
         }
         "task_title"
         | "generate_title"
         | "title_generation"
         | "thread_title"
-        | "thread_title_reconsideration" => Some(CODEX_TASK_TITLE),
+        | "thread_title_reconsideration" => Some(CodexBackgroundTask::TaskTitle),
         _ => None,
     }
 }
 
-fn prompt_background_kind(text: &str) -> Option<&'static str> {
+fn prompt_background_kind(text: &str) -> Option<CodexBackgroundTask> {
     let normalized = text.trim().to_ascii_lowercase();
     const ACTIVITY_PREFIXES: &[&str] = &[
         "summarize the activity",
@@ -193,7 +221,7 @@ fn prompt_background_kind(text: &str) -> Option<&'static str> {
         .iter()
         .any(|prefix| normalized.starts_with(prefix))
     {
-        return Some(CODEX_ACTIVITY_SUMMARY);
+        return Some(CodexBackgroundTask::ActivitySummary);
     }
     const TITLE_PREFIXES: &[&str] = &[
         "generate a concise title for this task",
@@ -206,20 +234,18 @@ fn prompt_background_kind(text: &str) -> Option<&'static str> {
         .iter()
         .any(|prefix| normalized.starts_with(prefix))
     {
-        return Some(CODEX_TASK_TITLE);
+        return Some(CodexBackgroundTask::TaskTitle);
     }
     None
 }
 
-fn collect_request_strings(request_value: Option<&Value>, strings: &mut Vec<String>) {
+fn prompt_background_kind_in_value(request_value: &Value) -> Option<CodexBackgroundTask> {
     match request_value {
-        Some(Value::String(text)) => strings.push(text.clone()),
-        Some(Value::Array(array_values)) => array_values
+        Value::String(text) => prompt_background_kind(text),
+        Value::Array(array_values) => array_values
             .iter()
-            .for_each(|nested_value| collect_request_strings(Some(nested_value), strings)),
-        Some(Value::Object(object)) => object
-            .values()
-            .for_each(|nested_value| collect_request_strings(Some(nested_value), strings)),
-        _ => {}
+            .find_map(prompt_background_kind_in_value),
+        Value::Object(object) => object.values().find_map(prompt_background_kind_in_value),
+        _ => None,
     }
 }

@@ -1,3 +1,4 @@
+use crate::json_fingerprint::Sha256Writer;
 use crate::usage::{
     CacheContextSection, CacheHistoryComparison, CacheHistoryDiagnostics, CacheInputKind,
     CachePolicyDiagnostics, LeadingContextAlignment,
@@ -5,9 +6,9 @@ use crate::usage::{
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io::{self, BufWriter, Write};
+use std::io::{BufWriter, Write};
 
-const MAX_FINGERPRINT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_FINGERPRINT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_INPUT_ITEMS: usize = 1_024;
 
 pub(super) type Fingerprint = [u8; 32];
@@ -37,7 +38,7 @@ impl RequestFingerprint {
         salt: &[u8; 32],
         relay_prefix: std::ops::Range<usize>,
     ) -> Option<Self> {
-        let mut fingerprints = JsonFingerprinter::new(salt);
+        let mut fingerprints = JsonFingerprinter::new(salt, MAX_FINGERPRINT_BYTES);
         let mut sections = Vec::new();
         for (section, field) in [
             (CacheContextSection::Model, "model"),
@@ -237,57 +238,25 @@ pub(super) fn identity(salt: &[u8; 32], parts: &[&[u8]]) -> Fingerprint {
 
 struct JsonFingerprinter<'a> {
     salt: &'a [u8; 32],
-    writer: BufWriter<FingerprintWriter>,
+    writer: BufWriter<Sha256Writer>,
 }
 
 impl<'a> JsonFingerprinter<'a> {
-    fn new(salt: &'a [u8; 32]) -> Self {
+    fn new(salt: &'a [u8; 32], max_bytes: usize) -> Self {
         Self {
             salt,
-            writer: BufWriter::with_capacity(
-                8 * 1024,
-                FingerprintWriter {
-                    digest: Sha256::new(),
-                    bytes: 0,
-                    remaining: MAX_FINGERPRINT_BYTES,
-                },
-            ),
+            writer: Sha256Writer::buffered(max_bytes),
         }
     }
 
     fn fingerprint(&mut self, value: &impl Serialize) -> Option<(Fingerprint, u64)> {
         // Reuse one small buffer across sections/items. Flush before finalizing
         // each digest so boundaries, byte counts and the shared budget stay exact.
-        self.writer.get_mut().digest.update(self.salt);
+        self.writer.get_mut().update_prefix(self.salt);
         serde_json::to_writer(&mut self.writer, value).ok()?;
         self.writer.flush().ok()?;
-        let inner = self.writer.get_mut();
-        Some((
-            std::mem::take(&mut inner.digest).finalize().into(),
-            std::mem::take(&mut inner.bytes),
-        ))
-    }
-}
-
-struct FingerprintWriter {
-    digest: Sha256,
-    bytes: u64,
-    remaining: u64,
-}
-
-impl Write for FingerprintWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() as u64 > self.remaining {
-            return Err(io::Error::other("fingerprint budget exceeded"));
-        }
-        self.digest.update(bytes);
-        self.bytes += bytes.len() as u64;
-        self.remaining -= bytes.len() as u64;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        let (digest, bytes) = self.writer.get_mut().finish();
+        Some((digest, bytes as u64))
     }
 }
 
@@ -332,8 +301,7 @@ mod tests {
     #[test]
     fn buffered_fingerprints_match_original_json_bytes_and_boundaries() {
         let salt = [7; 32];
-        let mut fingerprints = JsonFingerprinter::new(&salt);
-        let mut bytes = 0;
+        let mut fingerprints = JsonFingerprinter::new(&salt, MAX_FINGERPRINT_BYTES);
         for value in [
             Value::Null,
             json!({"text":"Synthetic \"quotes\", \\paths,\n\tкириллица\u{0}"}),
@@ -351,25 +319,18 @@ mod tests {
                 fingerprints.fingerprint(&value),
                 Some((expected, serialized.len() as u64))
             );
-            bytes += serialized.len() as u64;
-            assert_eq!(
-                fingerprints.writer.get_ref().remaining,
-                MAX_FINGERPRINT_BYTES - bytes
-            );
         }
     }
 
     #[test]
     fn buffering_does_not_bypass_aggregate_byte_limits_or_serialization_errors() {
         let salt = [7; 32];
-        let mut fingerprints = JsonFingerprinter::new(&salt);
-        fingerprints.writer.get_mut().remaining = 8;
+        let mut fingerprints = JsonFingerprinter::new(&salt, 8);
         assert!(fingerprints.fingerprint(&Value::Null).is_some());
         assert!(fingerprints.fingerprint(&Value::Null).is_some());
         assert!(fingerprints.fingerprint(&Value::Null).is_none());
 
-        let mut fingerprints = JsonFingerprinter::new(&salt);
-        fingerprints.writer.get_mut().remaining = 1;
+        let mut fingerprints = JsonFingerprinter::new(&salt, 1);
         assert!(fingerprints.fingerprint(&json!("x")).is_none());
 
         struct Invalid;
@@ -379,7 +340,7 @@ mod tests {
             }
         }
         assert!(
-            JsonFingerprinter::new(&salt)
+            JsonFingerprinter::new(&salt, MAX_FINGERPRINT_BYTES)
                 .fingerprint(&Invalid)
                 .is_none()
         );

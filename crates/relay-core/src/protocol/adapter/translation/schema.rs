@@ -9,6 +9,7 @@ mod tests;
 enum Direction {
     FromGemini,
     ToGemini,
+    ToInteractions,
 }
 
 pub(super) fn from_gemini(schema: &Value) -> AdapterResult<Value> {
@@ -24,6 +25,11 @@ pub(super) fn to_gemini_owned(mut schema: Value) -> AdapterResult<Value> {
     Ok(schema)
 }
 
+pub(super) fn to_interactions(mut schema: Value) -> AdapterResult<Value> {
+    transform(&mut schema, Direction::ToInteractions)?;
+    Ok(schema)
+}
+
 fn convert(schema: &Value, direction: Direction) -> AdapterResult<Value> {
     let mut result = schema.clone();
     transform(&mut result, direction)?;
@@ -36,7 +42,30 @@ fn transform(schema: &mut Value, direction: Direction) -> AdapterResult<()> {
     };
     let mut nullable = false;
     match direction {
-        Direction::ToGemini => {
+        Direction::ToGemini | Direction::ToInteractions => {
+            if matches!(direction, Direction::ToInteractions)
+                && [
+                    "minLength",
+                    "maxLength",
+                    "minProperties",
+                    "maxProperties",
+                    "uniqueItems",
+                    "contains",
+                    "minContains",
+                    "maxContains",
+                    "min_length",
+                    "max_length",
+                    "min_properties",
+                    "max_properties",
+                    "unique_items",
+                    "min_contains",
+                    "max_contains",
+                ]
+                .iter()
+                .any(|keyword| fields.contains_key(*keyword))
+            {
+                return Err(AdapterError::parameter_unsupported_for("schema"));
+            }
             // A harness annotation, not a JSON Schema constraint.
             fields.shift_remove("encrypted");
         }

@@ -1,9 +1,8 @@
 use crate::{
-    ApiEquivalentSummary, DefaultServiceTier, ErrorOrigin, ObservedServiceTier, PriceSource,
-    PricingMetadata, RoutingDiagnostics, ToolUseDiagnostics, UsageTransport, WireApi,
+    ApiEquivalentSummary, DefaultServiceTier, ErrorOrigin, ObservedServiceTier, PricingMetadata,
+    RoutingDiagnostics, ToolUseDiagnostics, UsageTransport, WireApi,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 define_usage_request_contract! {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -138,19 +137,6 @@ pub struct UsageGroup {
 pub struct UsageBucket {
     pub start_ms: u64,
     pub totals: UsageTotals,
-}
-
-/// Merges model estimates after each store has decoded its own SQL rows.
-pub fn merge_model_equivalents(
-    rows: impl IntoIterator<Item = (String, ApiEquivalentSummary, PriceSource)>,
-) -> (HashMap<String, ApiEquivalentSummary>, Vec<PriceSource>) {
-    let mut equivalents = HashMap::<String, ApiEquivalentSummary>::new();
-    let mut sources = Vec::new();
-    for (model, estimate, source) in rows {
-        equivalents.entry(model).or_default().merge(estimate);
-        sources.push(source);
-    }
-    (equivalents, sources)
 }
 
 /// Usage totals for one time bucket.
@@ -319,8 +305,7 @@ impl UsageQuery {
 
 #[cfg(test)]
 mod tests {
-    use super::{UsageQuery, UsageRange, UsageTotals, merge_model_equivalents};
-    use crate::{ApiEquivalentSummary, PriceSource};
+    use super::{UsageQuery, UsageRange, UsageTotals};
 
     #[test]
     fn daily_usage_uses_a_rolling_24_hour_window() {
@@ -438,32 +423,5 @@ mod tests {
                 .ttft_ms,
             0
         );
-    }
-
-    #[test]
-    fn equivalent_rows_merge_by_model() {
-        let (models, sources) = merge_model_equivalents([
-            ("gpt".to_string(), summary(2, 3), PriceSource::Provider),
-            ("gpt".to_string(), summary(4, 0), PriceSource::Manual),
-            ("opus".to_string(), summary(1, 1), PriceSource::Unpriced),
-        ]);
-        assert_eq!(models["gpt"], summary(6, 3));
-        assert_eq!(models["opus"], summary(1, 1));
-        assert_eq!(
-            sources,
-            vec![
-                PriceSource::Provider,
-                PriceSource::Manual,
-                PriceSource::Unpriced
-            ]
-        );
-    }
-
-    fn summary(micro_usd: u64, priced_tokens: u64) -> ApiEquivalentSummary {
-        ApiEquivalentSummary {
-            micro_usd,
-            priced_tokens,
-            unpriced_tokens: 0,
-        }
     }
 }

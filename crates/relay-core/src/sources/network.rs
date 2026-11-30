@@ -118,7 +118,7 @@ pub async fn check_source_connection(
     bindings: &[SourceProtocolBinding],
 ) -> Result<SourceConnectionDiagnostics> {
     source.validate()?;
-    let bindings = super::runtime_source_protocol_bindings(
+    let bindings = super::normalize_source_protocol_bindings(
         bindings.to_vec(),
         source.wire_api,
         &source.models,
@@ -139,10 +139,11 @@ pub async fn check_source_connection(
         let (response, _permit) = management_http_gate()
             .send(
                 &client,
-                client
-                    .get(connector.models_endpoint_for_binding(binding).clone())
-                    .headers(headers.clone())
-                    .header(authorization_name.clone(), authorization.clone()),
+                connector.model_catalog_request(
+                    &client,
+                    binding,
+                    connector.models_endpoint_for_binding(binding).clone(),
+                ),
                 HttpClass::Ordinary,
             )
             .await

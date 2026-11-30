@@ -51,11 +51,7 @@ pub fn merge_codex_quota_headers(
     if let Some(window) = secondary {
         merged.secondary = merge_window(previous_snapshot.secondary.as_ref(), window);
     }
-    let observed_limit = merged
-        .primary
-        .iter()
-        .chain(merged.secondary.iter())
-        .any(|window| window.available_basis_points == Some(0));
+    let observed_limit = merged.standard_remaining_basis_points() == Some(0);
     merged.limit_reached = observed_limit || (previous_snapshot.limit_reached && !new_cycle);
     merged.updated_at_ms = Some(
         previous_snapshot

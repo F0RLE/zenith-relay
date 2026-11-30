@@ -2,11 +2,11 @@ mod authorization;
 mod client;
 mod error;
 mod exchange;
-mod identity;
 mod parse;
 mod session;
 pub mod siwc;
 
+pub use super::claims::OAuthIdentityClaims;
 #[cfg(test)]
 pub use crate::providers::chatgpt::CODEX_OAUTH_CLIENT_ID;
 pub use crate::providers::chatgpt::{BASIS_POINTS_OAUTH_REDIRECT_URI, OAuthClientKind};
@@ -26,7 +26,7 @@ pub const CODEX_OAUTH_CALLBACK_PORTS: [u16; 2] = [1455, 1457];
 
 const CALLBACK_PATH: &str = "/auth/callback";
 const MAX_CALLBACK_URL_BYTES: usize = 8 * 1024;
-const MAX_TOKEN_BYTES: usize = 64 * 1024;
+const MAX_CALLBACK_CODE_BYTES: usize = 64 * 1024;
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 const PENDING_TTL_MS: u64 = 15 * 60 * 1_000;
 

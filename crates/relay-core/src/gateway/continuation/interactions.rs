@@ -2,7 +2,10 @@
 use crate::{GatewayRuntime, WireApi};
 use serde_json::Value;
 
-use crate::protocol::interactions::reference;
+use crate::protocol::completion::ResponseCompletion;
+use crate::protocol::interactions::{
+    completion, reference, resource, resumable_checkpoint_id, resume_reference,
+};
 
 pub(in crate::gateway) fn prepare(
     runtime: &GatewayRuntime,
@@ -10,43 +13,49 @@ pub(in crate::gateway) fn prepare(
     request: &Value,
     now_ms: u64,
 ) -> Result<super::ContinuationState, ()> {
-    let key = crate::protocol::interactions::previous_id(request)
+    let resume = resume_reference(local_key, request)?;
+    let previous = crate::protocol::interactions::previous_id(request)
         .map_err(|_| ())?
-        .map(|id| {
-            reference(local_key, id)
-                .and_then(|reference| runtime.response_affinity_key(Some(&reference)).ok_or(()))
-        })
+        .map(|id| reference(local_key, id))
         .transpose()?;
-    if key
-        .as_ref()
-        .is_some_and(|key| !runtime.has_response_affinity_binding(key, now_ms))
-    {
-        return Err(());
+    let previous = super::prepare_native_reference(runtime, previous, now_ms)?;
+    match resume {
+        Some(resume) => super::prepare_native_reference(runtime, Some(resume), now_ms),
+        None => Ok(previous),
     }
-    Ok(super::ContinuationState {
-        requires_affinity_owner: key.is_some(),
-        response_affinity_key: key,
-        has_unpaired_tool_output: false,
-    })
 }
 
 pub(in crate::gateway) fn bind_response(
     runtime: &GatewayRuntime,
     local_key: &str,
     route: &crate::runtime::ExecutorRoute,
+    store: bool,
     response: &Value,
     now_ms: u64,
 ) {
-    if route.client_wire_api != WireApi::GeminiInteractions
-        || !route.adapter.is_passthrough()
-        || crate::protocol::interactions::completion(response)
-            != crate::protocol::completion::ResponseCompletion::Completed
-    {
+    if route.client_wire_api != WireApi::GeminiInteractions || !route.adapter.is_passthrough() {
         return;
     }
-    if let Some(id) = crate::protocol::interactions::resource(response)
-        .get("id")
-        .and_then(Value::as_str)
+    let interaction = resource(response);
+    // A checkpoint can resume decoding even if no terminal arrives.
+    let checkpoint = resumable_checkpoint_id(response);
+    let outcome = completion(response);
+    let mut resumable = false;
+    if (checkpoint.is_some()
+        || outcome == ResponseCompletion::Incomplete
+            && matches!(
+                interaction["status"].as_str(),
+                Some("requires_continuation" | "incomplete")
+            ))
+        && let Ok(Some(reference)) = resume_reference(local_key, interaction)
+    {
+        runtime.bind_response_route_affinity(Some(&reference), route, now_ms);
+        resumable = true;
+    }
+    // Stored long-decode hops resume with both their ID and their token.
+    if store
+        && (outcome == ResponseCompletion::Completed || resumable)
+        && let Some(id) = checkpoint.or_else(|| interaction["id"].as_str())
         && let Ok(reference) = reference(local_key, id)
     {
         runtime.bind_response_route_affinity(Some(&reference), route, now_ms);

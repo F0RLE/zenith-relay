@@ -46,9 +46,7 @@ impl PendingSiwcRefresh {
         self.registration.validate().map_err(|_| invalid())?;
         if before.requires_reauthentication
             || self.registration.requires_reauthentication
-            || before.client_id != self.registration.client_id
-            || before.host_id != self.registration.host_id
-            || before.subject != self.registration.subject
+            || before.registration_identity() != self.registration.registration_identity()
             || before.issuer != self.registration.issuer
             || self.expires_at_ms <= self.received_at_ms
         {
@@ -66,10 +64,12 @@ impl PendingSiwcRefresh {
         self.validate_for(&self.registration)?;
         Ok((
             OAuthTokenSet {
-                access_token: self.access_token,
-                refresh_token: Some(self.refresh_token),
-                id_token: self.id_token,
-                expires_at_ms: Some(self.expires_at_ms),
+                tokens: crate::accounts::TokenMaterial {
+                    access_token: self.access_token,
+                    refresh_token: Some(self.refresh_token),
+                    id_token: self.id_token,
+                    expires_at_ms: Some(self.expires_at_ms),
+                },
                 verified_identity: None,
                 siwc: None,
             },

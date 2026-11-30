@@ -23,7 +23,7 @@ fn buffered(events: Vec<Value>, output: Value) -> Result<Value, ()> {
 fn buffered_wire(
     events: Vec<Value>,
     output: Value,
-) -> Result<Vec<u8>, Box<crate::gateway::streaming::StreamBootstrapFailure>> {
+) -> Result<Vec<u8>, Box<crate::gateway::response::UpstreamBodyFailure>> {
     let terminal = json!({"type":"response.completed","response":{
         "id":"resp_synthetic","status":"completed","output":output}});
     let bytes = events
@@ -65,7 +65,7 @@ fn buffered_snapshot_failures_keep_safe_field_reasons_without_payload() {
         assert_eq!(failure.validation_parameter, Some(parameter));
         assert_eq!(failure.failure.category, crate::error_codes::STREAM_INVALID);
         assert_eq!(
-            failure.execution.certainty,
+            failure.failure.execution.certainty,
             crate::scheduler::rotation::ExecutionCertainty::Unknown
         );
         let details = failure.upstream_error.unwrap();

@@ -27,6 +27,7 @@ pub enum ImportFormat {
     JsonArray,
     JsonLines,
     PortableAccountBundleV1,
+    NineRouterBackup,
     ZenithV1,
     ZenithV2,
 }
@@ -116,10 +117,12 @@ pub enum ImportIssueCode {
     BasisPointsFreeAccountUnsupported,
     DuplicateItem,
     InvalidCredentials,
+    InvalidProxyUrl,
     MalformedJson,
     MissingCredentials,
     QuotaProbeFailed,
     RefreshExchangeFailed,
+    SiwcSignInRequired,
     UnsupportedValue,
 }
 
@@ -179,6 +182,10 @@ impl std::error::Error for ImportError {}
 #[serde(rename_all = "camelCase")]
 pub struct ImportPreviewRow {
     pub item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_route: Option<super::BundleRouteHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_notes: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_proxy_endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -348,6 +355,7 @@ pub struct ParsedImportItem {
     pub account_is_fedramp: bool,
     /// Safe, non-secret labels imported from a portable account format.
     pub tags: BTreeSet<String>,
+    pub bundle_proxy_hint: Option<super::AccountProxyHint>,
     email: Option<RedactedValue>,
     phone: Option<RedactedValue>,
     password: Option<RedactedValue>,

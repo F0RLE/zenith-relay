@@ -31,8 +31,8 @@ pub fn copy_route_settings<A: ManagedAccount>(destination: &mut A, source: &A) {
     destination.set_route_settings(source.route_settings());
 }
 
-/// Plan on copies so validation failure never leaves a partially changed inventory.
-/// The host must keep its mutation lock and dispatch fences through commit/rollback.
+/// Validate before editing the affected records. The host keeps its mutation
+/// lock and dispatch fences through commit/rollback.
 pub fn select_route_records<A: ManagedAccount>(
     accounts: &mut [A],
     groups: &mut Vec<AccountRouteGroup>,
@@ -40,13 +40,15 @@ pub fn select_route_records<A: ManagedAccount>(
     current: &str,
     next_kind: OAuthClientKind,
     group: AccountRouteGroup,
-) -> Result<Vec<String>, &'static str> {
+) -> Result<(), &'static str> {
     super::validate_account_route_groups(std::slice::from_ref(&group))?;
-    if !group.account_ids.iter().any(|id| id == current)
-        || group
-            .account_ids
+    let index_of = |id: &str| {
+        accounts
             .iter()
-            .any(|id| !accounts.iter().any(|account| account.account().id == *id))
+            .position(|account| account.account().id == id)
+    };
+    if !group.account_ids.iter().any(|id| id == current)
+        || group.account_ids.iter().any(|id| index_of(id).is_none())
     {
         return Err("Account route was not found");
     }
@@ -55,23 +57,20 @@ pub fn select_route_records<A: ManagedAccount>(
     }) {
         return Err("The selected account route changed; refresh and try again");
     }
-    let mut proposed = accounts.to_vec();
-    let source = proposed
-        .iter()
-        .find(|a| a.account().id == current)
-        .cloned()
-        .ok_or("Account route was not found")?;
-    let destination = proposed
-        .iter_mut()
-        .find(|a| a.account().id == group.selected_account_id)
-        .ok_or("Account route was not found")?;
-    if source.requires_recovery() || destination.requires_recovery() {
+    let source = index_of(current).ok_or("Account route was not found")?;
+    let destination = index_of(&group.selected_account_id).ok_or("Account route was not found")?;
+    if accounts[source].requires_recovery() || accounts[destination].requires_recovery() {
         return Err("Recover the account before changing its route");
     }
-    copy_route_settings(destination, &source);
-    destination.set_images_enabled(false);
-    destination.account_mut().in_pool &= next_kind != OAuthClientKind::Codex;
-    for account in &mut proposed {
+    if source != destination {
+        let [source, destination] = accounts
+            .get_disjoint_mut([source, destination])
+            .map_err(|_| "Account route was not found")?;
+        copy_route_settings(destination, source);
+        destination.set_images_enabled(false);
+        destination.account_mut().in_pool &= next_kind != OAuthClientKind::Codex;
+    }
+    for account in accounts {
         if group.account_ids.contains(&account.account().id)
             && account.account().id != group.selected_account_id
         {
@@ -88,30 +87,31 @@ pub fn select_route_records<A: ManagedAccount>(
             .iter()
             .any(|id| group.account_ids.contains(id))
     });
-    let ids = group.account_ids.clone();
     groups.push(group);
-    accounts.clone_from_slice(&proposed);
-    Ok(ids)
+    Ok(())
 }
 
 pub fn restore_route_records<A: ManagedAccount>(
     current: &mut [A],
     previous: &[A],
 ) -> Result<(), &'static str> {
-    let mut restored = current.to_vec();
-    for previous in previous {
-        let destination = restored
-            .iter_mut()
-            .find(|record| {
-                record.account().id == previous.account().id
-                    && record.account().identity.identity_hash
-                        == previous.account().identity.identity_hash
-            })
-            .ok_or("Account changed during route rollback")?;
-        copy_route_settings(destination, previous);
-        destination.set_images_enabled(previous.images_enabled());
+    let targets = previous
+        .iter()
+        .map(|record| {
+            current
+                .iter()
+                .position(|current| {
+                    current.account().id == record.account().id
+                        && current.account().identity.identity_hash
+                            == record.account().identity.identity_hash
+                })
+                .ok_or("Account changed during route rollback")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for (index, previous) in targets.into_iter().zip(previous) {
+        copy_route_settings(&mut current[index], previous);
+        current[index].set_images_enabled(previous.images_enabled());
     }
-    current.clone_from_slice(&restored);
     Ok(())
 }
 

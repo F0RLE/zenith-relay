@@ -1,5 +1,6 @@
 use super::super::super::{AuthenticatedKey, GatewayRuntime, ResponseAffinityBinding};
-use crate::{NativeResponsesReplayState, RESPONSE_AFFINITY_TTL_MS};
+use crate::protocol::previous_response_id;
+use crate::{AdapterResult, NativeResponsesReplayState, RESPONSE_AFFINITY_TTL_MS};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -36,12 +37,14 @@ impl GatewayRuntime {
             }
             Ok(_) => Err(crate::AdapterError::continuation_mismatch()),
             Err(error)
-                if (route.client_wire_api != crate::WireApi::Responses
-                    || request
-                        .get("previous_response_id")
-                        .and_then(Value::as_str)
-                        .is_none_or(|id| id.trim().is_empty()))
-                    && error == crate::AdapterError::continuation_missing() =>
+                if !match route.client_wire_api {
+                    crate::WireApi::Responses => previous_response_id(request).is_some(),
+                    crate::WireApi::GeminiInteractions => {
+                        crate::protocol::interactions::previous_id(request)
+                            .is_ok_and(|id| id.is_some())
+                    }
+                    _ => false,
+                } && error == crate::AdapterError::continuation_missing() =>
             {
                 Ok(None)
             }
@@ -64,32 +67,6 @@ impl GatewayRuntime {
         )
     }
 
-    pub(crate) fn save_adapter_response(
-        &self,
-        local_key_id: &str,
-        candidate_id: &str,
-        response: &crate::TranslatedResponse,
-        now_ms: u64,
-    ) {
-        if !response.continuation.is_reusable()
-            || crate::protocol::completion::ResponseCompletion::from_body(&response.response_body)
-                != crate::protocol::completion::ResponseCompletion::Completed
-        {
-            return;
-        }
-        let storage_key = response.continuation.storage_key(&response.response_id);
-        let stored = crate::poison::mutex(&self.continuation_state.adapters).insert_if_stored(
-            local_key_id,
-            storage_key,
-            candidate_id,
-            response.continuation.clone(),
-            now_ms,
-        );
-        if stored {
-            self.bind_response_affinity(Some(&response.response_id), candidate_id, now_ms);
-        }
-    }
-
     pub(crate) fn load_native_responses_replay(
         &self,
         local_key_id: &str,
@@ -103,6 +80,25 @@ impl GatewayRuntime {
             candidate_id,
             now_ms,
         )
+    }
+
+    /// Build a complete request from the predecessor kept for this key and owner.
+    /// No retained history is different from history that fails validation.
+    pub(crate) fn materialize_native_responses_request(
+        &self,
+        local_key_id: &str,
+        candidate_id: &str,
+        request: &Value,
+        model: &str,
+        stream: bool,
+        now_ms: u64,
+    ) -> AdapterResult<Option<Value>> {
+        let Some(response_id) = previous_response_id(request) else {
+            return Ok(None);
+        };
+        self.load_native_responses_replay(local_key_id, response_id, candidate_id, now_ms)
+            .map(|replay| replay.replay_request(request, model, stream))
+            .transpose()
     }
 
     /// Captures a completed native Responses turn as a bounded, materialized
@@ -120,26 +116,17 @@ impl GatewayRuntime {
         now_ms: u64,
     ) {
         self.bind_response_tool_ownership(local_key_id, candidate_id, model, upstream, now_ms);
-        let materialized_request = request
-            .get("previous_response_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|response_id| !response_id.is_empty())
-            .and_then(|response_id| {
-                self.load_native_responses_replay(local_key_id, response_id, candidate_id, now_ms)
-            })
-            .and_then(|previous_response| {
-                previous_response
-                    .replay_request(
-                        request,
-                        model,
-                        request
-                            .get("stream")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                    )
-                    .ok()
-            });
+        let materialized_request = self
+            .materialize_native_responses_request(
+                local_key_id,
+                candidate_id,
+                request,
+                model,
+                request.get("stream") == Some(&Value::Bool(true)),
+                now_ms,
+            )
+            .ok()
+            .flatten();
         // A full request is already materialized. Borrow it instead of cloning
         // the complete history and tool catalog before copying replay input.
         let materialized_request = materialized_request.as_ref().unwrap_or(request);
@@ -209,14 +196,18 @@ impl GatewayRuntime {
             .response_affinity_candidate(key, now_ms)
     }
 
-    pub(crate) fn response_affinity_owner_supports_route(
+    /// Unknown ownership and temporary unavailability must not reset a pinned turn.
+    pub(crate) fn response_affinity_owner_lacks_route(
         &self,
         key: &AuthenticatedKey,
-        affinity_key: &str,
+        affinity_key: Option<&str>,
         model: &str,
         allowed_protocols: &[crate::WireApi],
         now_ms: u64,
-    ) -> Option<bool> {
+    ) -> bool {
+        let Some(affinity_key) = affinity_key else {
+            return false;
+        };
         let scope = key.scope_snapshot();
         self.lock_scheduler()
             .response_affinity_owner_supports_route(
@@ -226,24 +217,7 @@ impl GatewayRuntime {
                 &scope,
                 now_ms,
             )
-    }
-
-    pub(crate) fn response_affinity_owner_is_eligible(
-        &self,
-        key: &AuthenticatedKey,
-        affinity_key: &str,
-        model: &str,
-        allowed_protocols: &[crate::WireApi],
-        now_ms: u64,
-    ) -> Option<bool> {
-        let scope = key.scope_snapshot();
-        self.lock_scheduler().response_affinity_owner_is_eligible(
-            affinity_key,
-            model,
-            allowed_protocols,
-            &scope,
-            now_ms,
-        )
+            == Some(false)
     }
 
     pub(crate) fn response_affinity_owner_supports_model(
@@ -270,29 +244,18 @@ impl GatewayRuntime {
         excluded_candidates: &HashSet<String>,
         now_ms: u64,
     ) -> bool {
-        let owner_is_excluded = affinity_key
-            .as_deref()
-            .and_then(|key| self.response_affinity_candidate(key, now_ms))
-            .is_some_and(|candidate| excluded_candidates.contains(&candidate));
-        let owner_is_eligible = affinity_key.as_deref().and_then(|affinity_key| {
-            self.response_affinity_owner_is_eligible(
-                key,
-                affinity_key,
-                model,
-                allowed_protocols,
-                now_ms,
-            )
-        });
-        let supports_route = affinity_key.as_deref().and_then(|affinity_key| {
-            self.response_affinity_owner_supports_route(
-                key,
-                affinity_key,
-                model,
-                allowed_protocols,
-                now_ms,
-            )
-        });
-        if !owner_is_excluded && owner_is_eligible != Some(false) && supports_route != Some(false) {
+        let Some(affinity) = affinity_key.as_deref() else {
+            return false;
+        };
+        let scope = key.scope_snapshot();
+        if !self.lock_scheduler().soft_response_affinity_is_unroutable(
+            affinity,
+            model,
+            allowed_protocols,
+            &scope,
+            excluded_candidates,
+            now_ms,
+        ) {
             return false;
         }
         // Other branches may still need this owner or its cached replay.
@@ -301,6 +264,7 @@ impl GatewayRuntime {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn bind_response_affinity(
         &self,
         response_id: Option<&str>,
@@ -330,6 +294,7 @@ impl GatewayRuntime {
             .then_some(key)
     }
 
+    #[cfg(test)]
     pub(crate) fn bind_tool_call_affinity(
         &self,
         local_key_id: &str,
@@ -342,7 +307,7 @@ impl GatewayRuntime {
         }
     }
 
-    fn bind_affinity_key(&self, key: &str, candidate_id: &str, now_ms: u64) {
+    pub(super) fn bind_affinity_key(&self, key: &str, candidate_id: &str, now_ms: u64) {
         if self
             .lock_scheduler()
             .bind_response_affinity(key.to_string(), candidate_id, now_ms)

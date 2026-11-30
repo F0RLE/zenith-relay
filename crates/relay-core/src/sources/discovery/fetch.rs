@@ -1,7 +1,8 @@
 use super::{
-    SourceCatalogFailure, SourceConnector, SourceDiscovery, SourceProtocolBinding,
-    SourceProtocolBindingKey, SourceReadHints, detected_model_price, normalized_model_ids,
+    CatalogModelFilter, SourceCatalogFailure, SourceConnector, SourceDiscovery,
+    SourceProtocolBinding, SourceProtocolBindingKey, SourceReadHints, detected_model_price,
     pages::{CATALOG_TIMEOUT, read_binding_catalog},
+    pricing::merge_route_model_price,
 };
 use crate::scheduler::refresh::http::ManagementHttpScope;
 use crate::{ApiModelPriceOverride, Error, Result, UpstreamProtocol};
@@ -21,12 +22,14 @@ pub(crate) async fn discover_models_with_client(
         client,
         source,
         bindings,
-        &[],
-        &BTreeSet::new(),
+        &BTreeMap::new(),
         &SourceReadHints::default(),
         &ManagementHttpScope::default(),
     )
     .await?;
+    if discovery.failures.is_empty() {
+        return Ok(discovery.models);
+    }
     let mut seen = BTreeSet::new();
     let previous = bindings
         .iter()
@@ -41,8 +44,7 @@ pub(super) async fn discover_protocol_bindings_with_client(
     client: &reqwest::Client,
     source: &SourceConnector,
     bindings: &[SourceProtocolBinding],
-    configured_bindings: &[SourceProtocolBinding],
-    automatic_catalog_routes: &BTreeSet<SourceProtocolBindingKey>,
+    model_filters: &BTreeMap<SourceProtocolBindingKey, CatalogModelFilter>,
     hints: &SourceReadHints,
     scope: &ManagementHttpScope,
 ) -> Result<SourceDiscovery> {
@@ -54,7 +56,6 @@ pub(super) async fn discover_protocol_bindings_with_client(
     let mut discovered_bindings = Vec::new();
     let mut detected_model_prices = BTreeMap::new();
     let mut conflicting_model_prices = HashSet::new();
-    let mut successful_responses = 0usize;
     let mut capabilities = Vec::new();
     let mut reads = Vec::new();
     let mut remaining_budgets = Vec::<std::time::Duration>::new();
@@ -109,24 +110,22 @@ pub(super) async fn discover_protocol_bindings_with_client(
                 continue;
             }
         };
-        let upstream_models = catalog.models;
-        if partial {
+        let mut raw_inventory = partial.then(|| {
             catalog_models
-                .entry(
-                    binding
-                        .adapter
-                        .upstream_protocol(binding.wire_api)
-                        .wire_api(),
-                )
+                .entry(binding.upstream_protocol().wire_api())
                 .or_default()
-                .extend(upstream_models.iter().map(|(model, _)| model.clone()));
-        }
-        successful_responses += 1;
+        });
+        let filter = model_filters.get(&binding.key());
         capabilities.extend(catalog.capabilities);
 
         // Inventory and price metadata are independent of legacy route lists.
-        for (model, price) in &upstream_models {
-            let model_key = crate::model_id_key(model);
+        let mut binding_models = Vec::new();
+        let mut binding_keys = HashSet::new();
+        for (model, price) in catalog.models {
+            let model_key = crate::model_id_key(&model);
+            if let Some(observed) = &mut raw_inventory {
+                observed.push(model.clone());
+            }
             if discovered_model_keys.insert(model_key.clone()) {
                 discovered_models.push(model.clone());
             }
@@ -134,72 +133,27 @@ pub(super) async fn discover_protocol_bindings_with_client(
                 record_discovered_model_price(
                     &mut detected_model_prices,
                     &mut conflicting_model_prices,
-                    model_key,
-                    *price,
+                    &model_key,
+                    price,
                 );
+            }
+            if filter.is_none_or(|filter| filter.includes(&model_key))
+                && binding_keys.insert(model_key)
+            {
+                binding_models.push(model);
             }
         }
 
-        // An explicitly supplied model list is scoped to this protocol unless
-        // the route is a source-wide catalog fallback. The normalized legacy
-        // binding may contain source.models after expansion, so use the
-        // original configured binding to distinguish an allow-list from the
-        // legacy "discover everything" form.
-        let explicit_models = (!automatic_catalog_routes.contains(&binding.key()))
-            .then(|| {
-                configured_bindings
-                    .iter()
-                    .find(|configured| configured.key() == binding.key())
-                    .and_then(|configured| {
-                        let models = configured
-                            .model_ids
-                            .iter()
-                            .map(|model| crate::model_id_key(model))
-                            .filter(|model| !model.is_empty())
-                            .collect::<HashSet<_>>();
-                        (!models.is_empty()).then_some(models)
-                    })
-            })
-            .flatten();
-        let automatic_route_exclusions =
-            automatic_catalog_routes.contains(&binding.key()).then(|| {
-                bindings
-                    .iter()
-                    .filter(|candidate| {
-                        candidate.wire_api == binding.wire_api && candidate.key() != binding.key()
-                    })
-                    .flat_map(|candidate| normalized_model_ids(&candidate.model_ids))
-                    .collect::<HashSet<_>>()
-            });
-        let models = upstream_models
-            .into_iter()
-            .filter(|(model, _)| {
-                if automatic_route_exclusions
-                    .as_ref()
-                    .is_some_and(|excluded| excluded.contains(&crate::model_id_key(model)))
-                {
-                    return false;
-                }
-                explicit_models
-                    .as_ref()
-                    .is_none_or(|allowed| allowed.contains(&crate::model_id_key(model)))
-            })
-            .collect::<Vec<_>>();
-        let mut binding_models = HashSet::new();
         discovered_bindings.push(SourceProtocolBinding {
             wire_api: binding.wire_api,
             adapter: binding.adapter,
             reasoning_mode: binding.reasoning_mode,
             cache_write_ttl: binding.cache_write_ttl,
-            model_ids: models
-                .into_iter()
-                .map(|(model, _)| model)
-                .filter(|model| binding_models.insert(crate::model_id_key(model)))
-                .collect(),
+            model_ids: binding_models,
         });
     }
 
-    if successful_responses == 0 {
+    if discovered_bindings.is_empty() {
         return Err(last_error.unwrap_or(Error::InvalidUpstreamResponse(
             "source did not return a valid model catalog",
         )));
@@ -218,97 +172,25 @@ pub(super) async fn discover_protocol_bindings_with_client(
 fn record_discovered_model_price(
     detected_model_prices: &mut BTreeMap<String, ApiModelPriceOverride>,
     conflicting_model_prices: &mut HashSet<String>,
-    model_key: String,
+    model_key: &str,
     price: ApiModelPriceOverride,
 ) {
-    if conflicting_model_prices.contains(&model_key) {
+    if conflicting_model_prices.contains(model_key) {
         return;
     }
-    if let Some(existing) = detected_model_prices.get(&model_key) {
-        if existing != &price {
-            if let Some(merged) = merge_route_model_price(*existing, price) {
-                detected_model_prices.insert(model_key, merged);
-            } else {
-                detected_model_prices.remove(&model_key);
-                conflicting_model_prices.insert(model_key);
+    match detected_model_prices.get_mut(model_key) {
+        Some(existing) if *existing == price => {}
+        Some(existing) => match merge_route_model_price(*existing, price) {
+            Some(merged) => *existing = merged,
+            None => {
+                detected_model_prices.remove(model_key);
+                conflicting_model_prices.insert(model_key.to_owned());
             }
-        }
-        return;
-    }
-    detected_model_prices.insert(model_key, price);
-}
-
-/// A model may be exposed by both a generic OpenAI-compatible route and an
-/// Anthropic Messages route in one source. Merge compatible prices while
-/// preserving explicit TTL fields from either catalog endpoint.
-pub(super) fn merge_route_model_price(
-    left: ApiModelPriceOverride,
-    right: ApiModelPriceOverride,
-) -> Option<ApiModelPriceOverride> {
-    if left.input_micro_usd_per_million != right.input_micro_usd_per_million
-        || left.cached_input_micro_usd_per_million != right.cached_input_micro_usd_per_million
-        || left.output_micro_usd_per_million != right.output_micro_usd_per_million
-        || (!left.flex.is_empty() && !right.flex.is_empty() && left.flex != right.flex)
-        || (!left.priority.is_empty()
-            && !right.priority.is_empty()
-            && left.priority != right.priority)
-    {
-        return None;
-    }
-    let short_cache_write_price = match (
-        left.cache_write_5m_micro_usd_per_million,
-        right.cache_write_5m_micro_usd_per_million,
-    ) {
-        (Some(left), Some(right)) if left != right => return None,
-        (Some(price), _) | (_, Some(price)) => Some(price),
-        (None, None) => None,
-    };
-    let long_cache_write_price = match (
-        left.cache_write_1h_micro_usd_per_million,
-        right.cache_write_1h_micro_usd_per_million,
-    ) {
-        (Some(left), Some(right)) if left != right => return None,
-        (Some(price), _) | (_, Some(price)) => Some(price),
-        (None, None) => None,
-    };
-    let generic_cache_write_price = match (
-        left.cache_write_micro_usd_per_million,
-        right.cache_write_micro_usd_per_million,
-    ) {
-        (Some(left), Some(right)) if left != right => return None,
-        (Some(price), _) | (_, Some(price)) => Some(price),
-        (None, None) => None,
-    };
-    let mut merged = ApiModelPriceOverride {
-        cache_write_micro_usd_per_million: generic_cache_write_price,
-        cache_write_5m_micro_usd_per_million: short_cache_write_price,
-        cache_write_1h_micro_usd_per_million: long_cache_write_price,
-        flex: if left.flex.is_empty() {
-            right.flex
-        } else {
-            left.flex
         },
-        priority: if left.priority.is_empty() {
-            right.priority
-        } else {
-            left.priority
-        },
-        ..left
-    };
-    for (target, incoming) in [
-        (&mut merged.above_100k, right.above_100k),
-        (&mut merged.above_128k, right.above_128k),
-        (&mut merged.above_200k, right.above_200k),
-        (&mut merged.above_272k, right.above_272k),
-        (&mut merged.above_512k, right.above_512k),
-    ] {
-        if target.is_empty() {
-            *target = incoming;
-        } else if !incoming.is_empty() && *target != incoming {
-            return None;
+        None => {
+            detected_model_prices.insert(model_key.to_owned(), price);
         }
     }
-    Some(merged)
 }
 
 pub(super) fn parse_upstream_models(

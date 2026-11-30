@@ -24,12 +24,9 @@ impl CandidateQuota {
         if quota.limit_reached && !fresh_credits {
             return Self::Exhausted;
         }
-        if quota.quota_observed_at_ms().is_some()
-            && !crate::quota::observation_is_fresh(
-                quota.quota_observed_at_ms(),
-                now_ms,
-                stale_after_ms,
-            )
+        let observed_at_ms = quota.quota_observed_at_ms();
+        if observed_at_ms.is_some()
+            && !crate::quota::observation_is_fresh(observed_at_ms, now_ms, stale_after_ms)
         {
             return if fresh_credits {
                 Self::CreditFallback
@@ -40,17 +37,10 @@ impl CandidateQuota {
         // Keep percentage quota separate from provider credits. A credit-only
         // account remains schedulable, but must not look like it has one basis
         // point of actual quota when automatic routing ranks candidates.
-        let window_remaining = quota
-            .primary
-            .iter()
-            .chain(quota.secondary.iter())
-            .filter_map(|window| window.available_basis_points)
-            .map(u64::from)
-            .min();
-        match window_remaining {
+        match quota.standard_remaining_basis_points() {
             Some(0) if fresh_credits => Self::CreditFallback,
             Some(0) => Self::Exhausted,
-            Some(remaining) => Self::Available(remaining),
+            Some(remaining) => Self::Available(u64::from(remaining)),
             None if fresh_credits => Self::CreditFallback,
             None => Self::Unknown,
         }

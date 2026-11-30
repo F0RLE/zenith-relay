@@ -1,6 +1,7 @@
 use super::errors::AttemptFailure;
 use super::request::codex_client_version;
-use super::streaming::{NativeReplayCapture, TerminalOutcome, parse_sse_event};
+use super::streaming::{NativeReplayCapture, parse_sse_event};
+use super::terminal::TerminalOutcome;
 use crate::GatewayRuntime;
 use crate::error_codes;
 use crate::protocol::{ensure_compaction_trigger, sse_event_end};
@@ -67,7 +68,7 @@ fn compact_output(mut bytes: &[u8]) -> Result<Vec<u8>, Box<AttemptFailure>> {
     let mut completed_response = None;
     let mut capture = NativeReplayCapture::default();
     while let Some(end) = sse_event_end(bytes) {
-        let event = parse_sse_event(&bytes[..end]);
+        let mut event = parse_sse_event(&bytes[..end]);
         bytes = &bytes[end..];
         if event.has_data && !event.valid {
             return Err(invalid_stream());
@@ -92,9 +93,8 @@ fn compact_output(mut bytes: &[u8]) -> Result<Vec<u8>, Box<AttemptFailure>> {
                 event.cooldown_hint,
             )));
         }
-        if let Some(event_response) = event
-            .response
-            .filter(|_| event.outcome == Some(TerminalOutcome::Success))
+        if event.outcome == Some(TerminalOutcome::Success)
+            && let Some(event_response) = event.take_response()
         {
             if completed_response.is_some() {
                 return Err(invalid_stream());
@@ -120,14 +120,14 @@ fn compact_output(mut bytes: &[u8]) -> Result<Vec<u8>, Box<AttemptFailure>> {
             .finish(Some(compact_response), None)
             .ok_or_else(invalid_stream)?;
     }
-    compaction_document(&compact_response)
+    encode_compaction_document(compact_response)
 }
 
 /// Codex compact response. Retained tail items stay in `output`; exactly one
 /// encrypted compaction checkpoint is required.
-pub(super) fn compaction_document(
+pub(super) fn validate_compaction_output(
     compaction_response: &Value,
-) -> Result<Vec<u8>, Box<AttemptFailure>> {
+) -> Result<(), Box<AttemptFailure>> {
     if compaction_response
         .get("status")
         .is_some_and(|status_value| status_value != "completed")
@@ -139,25 +139,38 @@ pub(super) fn compaction_document(
         .and_then(Value::as_array)
         .filter(|output_items| !output_items.is_empty())
         .ok_or_else(invalid_stream)?;
-    let compaction_items = response_items
-        .iter()
-        .filter(|output_item| output_item.get("type").and_then(Value::as_str) == Some("compaction"))
-        .collect::<Vec<_>>();
-    if compaction_items.len() != 1
-        || compaction_items[0]
+    let mut checkpoints = response_items.iter().filter(|output_item| {
+        output_item.get("type").and_then(Value::as_str) == Some("compaction")
+    });
+    let checkpoint = checkpoints.next().ok_or_else(invalid_stream)?;
+    if checkpoints.next().is_some()
+        || checkpoint
             .get("encrypted_content")
             .and_then(Value::as_str)
             .is_none_or(str::is_empty)
     {
         return Err(invalid_stream());
     }
-    let mut compaction_json = json!({"object": "response.compaction", "output": response_items});
-    for key in ["id", "created_at", "usage"] {
-        if let Some(metadata_value) = compaction_response.get(key) {
-            compaction_json[key] = metadata_value.clone();
+    Ok(())
+}
+
+pub(super) fn compaction_document(
+    mut compaction_response: Value,
+) -> Result<Value, Box<AttemptFailure>> {
+    validate_compaction_output(&compaction_response)?;
+    let mut compaction_json = json!({"object": "response.compaction"});
+    for key in ["output", "id", "created_at", "usage"] {
+        if let Some(value) = compaction_response.get_mut(key) {
+            compaction_json[key] = value.take();
         }
     }
-    serde_json::to_vec(&compaction_json).map_err(|_| invalid_stream())
+    Ok(compaction_json)
+}
+
+pub(super) fn encode_compaction_document(
+    compaction_response: Value,
+) -> Result<Vec<u8>, Box<AttemptFailure>> {
+    serde_json::to_vec(&compaction_document(compaction_response)?).map_err(|_| invalid_stream())
 }
 
 /// Makes a non-account `/v1/responses/compact` body an ordinary Responses
@@ -273,13 +286,13 @@ mod tests {
             "usage": {"input_tokens": 12, "output_tokens": 3},
             "output": [{"type": "compaction", "encrypted_content": "zenith-relay-compact-v1:test"}]
         });
-        let encoded = compaction_document(&completed).ok().unwrap();
+        let encoded = encode_compaction_document(completed).ok().unwrap();
         let response_json: Value = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(response_json["object"], "response.compaction");
         assert_eq!(response_json["id"], "resp_compact");
         assert_eq!(response_json["usage"]["input_tokens"], 12);
         assert_eq!(response_json["output"][0]["type"], "compaction");
-        assert!(compaction_document(&json!({"status": "incomplete", "output": []})).is_err());
+        assert!(compaction_document(json!({"status": "incomplete", "output": []})).is_err());
     }
 
     #[test]

@@ -123,7 +123,7 @@ fn mixed_empty_protocol_bindings_stay_unconfirmed() {
 
 #[test]
 fn runtime_keeps_native_messages_without_an_implicit_responses_route() {
-    let bindings = runtime_source_protocol_bindings(
+    let bindings = normalize_source_protocol_bindings(
         vec![SourceProtocolBinding {
             wire_api: WireApi::Messages,
             adapter: SourceAdapter::Native,
@@ -161,7 +161,7 @@ fn runtime_does_not_shadow_explicit_responses_or_bridge_routes() {
             model_ids: vec!["claude-test".to_string()],
         },
     ];
-    let bindings = runtime_source_protocol_bindings(
+    let bindings = normalize_source_protocol_bindings(
         explicit,
         WireApi::Responses,
         &["gpt-test".to_string(), "claude-test".to_string()],
@@ -184,7 +184,7 @@ fn runtime_does_not_shadow_explicit_responses_or_bridge_routes() {
         ]
     );
 
-    let already_bridged = runtime_source_protocol_bindings(
+    let already_bridged = normalize_source_protocol_bindings(
         vec![
             SourceProtocolBinding {
                 wire_api: WireApi::Messages,
@@ -218,7 +218,7 @@ fn runtime_does_not_shadow_explicit_responses_or_bridge_routes() {
 
 #[test]
 fn runtime_preserves_an_explicit_messages_bridge_without_changing_its_policy() {
-    let bindings = runtime_source_protocol_bindings(
+    let bindings = normalize_source_protocol_bindings(
         vec![
             SourceProtocolBinding {
                 wire_api: WireApi::Messages,
@@ -419,25 +419,32 @@ fn source_validation_rejects_unsafe_urls_and_redacts_secrets() {
 }
 
 #[test]
-fn source_protocol_helpers_preserve_canonical_models_and_loopback_rules() {
-    let source_models = ["gpt-test".to_string(), "claude-test".to_string()];
+fn resolved_models_keep_catalog_order_without_leaking_unrouted_models() {
+    let source_models = ["  Claude-Test ", "GPT-Test", "claude-test", "unrouted"].map(String::from);
     let bindings = [
-        SourceProtocolBinding {
-            wire_api: WireApi::Responses,
-            adapter: SourceAdapter::Native,
-            reasoning_mode: MessagesReasoningMode::Disabled,
-            cache_write_ttl: Default::default(),
-            model_ids: vec!["gpt-test".to_string()],
-        },
-        SourceProtocolBinding {
-            wire_api: WireApi::Responses,
-            adapter: SourceAdapter::ResponsesToMessages,
-            reasoning_mode: MessagesReasoningMode::Disabled,
-            cache_write_ttl: Default::default(),
-            model_ids: vec!["claude-test".to_string()],
-        },
+        SourceProtocolBinding::legacy(
+            WireApi::Responses,
+            &["gpt-test".into(), "outside-catalog".into()],
+        ),
+        SourceProtocolBinding::legacy(WireApi::Messages, &["claude-test".into()]),
+        SourceProtocolBinding::legacy(WireApi::Gemini, &[]),
     ];
 
+    for (client, expected) in [
+        (Some(WireApi::Responses), &["GPT-Test"][..]),
+        (Some(WireApi::Messages), &["Claude-Test"][..]),
+        (Some(WireApi::Gemini), &[][..]),
+        (None, &["Claude-Test", "GPT-Test"][..]),
+    ] {
+        assert_eq!(
+            models_from_resolved_bindings(&source_models, &bindings, client),
+            expected,
+        );
+    }
+}
+
+#[test]
+fn wire_api_storage_names_and_loopback_addresses_are_stable() {
     assert_eq!(WireApi::Responses.as_str(), "responses");
     assert_eq!(WireApi::ChatCompletions.as_str(), "chat_completions");
     assert_eq!(WireApi::Messages.as_str(), "messages");
@@ -447,34 +454,6 @@ fn source_protocol_helpers_preserve_canonical_models_and_loopback_rules() {
         Some(WireApi::ChatCompletions)
     );
     assert_eq!(WireApi::from_storage_value("unknown"), None);
-    assert_eq!(
-        source_models_for_wire_api(
-            &bindings,
-            WireApi::Responses,
-            &source_models,
-            WireApi::Responses,
-        )
-        .unwrap(),
-        ["gpt-test", "claude-test"]
-    );
-    assert_eq!(
-        runtime_source_models_for_any_wire_api(&bindings, WireApi::Responses, &source_models,)
-            .unwrap(),
-        ["gpt-test", "claude-test"]
-    );
-    assert!(
-        runtime_source_supports_wire_api(
-            &bindings,
-            WireApi::Responses,
-            &source_models,
-            WireApi::Responses,
-        )
-        .unwrap()
-    );
-    assert!(
-        runtime_source_supports_any_wire_api(&bindings, WireApi::Responses, &source_models,)
-            .unwrap()
-    );
     assert!(is_loopback_url(&Url::parse("http://localhost").unwrap()));
     assert!(is_loopback_url(&Url::parse("http://[::1]").unwrap()));
     assert!(!is_loopback_url(

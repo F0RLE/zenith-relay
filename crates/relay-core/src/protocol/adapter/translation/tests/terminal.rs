@@ -87,6 +87,64 @@ fn oversized_sse_events_terminate_each_upstream_protocol_without_false_completio
         assert!(bridge.pop_output().is_none());
         assert!(bridge.completed().is_none());
     }
+
+    let mut bridge = prepare(
+        WireApi::Messages,
+        WireApi::Responses,
+        &input(WireApi::Messages),
+        true,
+    )
+    .into_stream_bridge()
+    .unwrap();
+    let mut event = json!({"type":"response.completed","response":output(WireApi::Responses)});
+    event["extension"] = Value::String(String::from_utf8(oversized).unwrap());
+    bridge.push_responses_event(event);
+    assert!(bridge.is_terminal());
+    assert!(bridge.completed().is_none());
+    let failure = bridge.pop_output().unwrap();
+    assert!(
+        std::str::from_utf8(&failure)
+            .unwrap()
+            .contains("stream.event_size")
+    );
+    assert!(bridge.pop_output().is_none());
+}
+
+#[test]
+fn synthetic_responses_events_keep_wire_json_parser_boundaries() {
+    let number_marker = Value::Object(serde_json::Map::from_iter([(
+        "$serde_json::private::Number".into(),
+        json!("not a number"),
+    )]));
+    let nested = |depth| (0..depth).fold(Value::Null, |value, _| Value::Array(vec![value]));
+    for (extension, valid) in [
+        (nested(126), true),
+        (nested(127), false),
+        (number_marker, false),
+    ] {
+        let event = json!({
+            "type":"response.completed",
+            "response":output(WireApi::Responses),
+            "extension":extension
+        });
+        let adapter = prepare(
+            WireApi::Messages,
+            WireApi::Responses,
+            &input(WireApi::Messages),
+            true,
+        );
+        let mut wire = adapter.clone().into_stream_bridge().unwrap();
+        let mut parsed = adapter.into_stream_bridge().unwrap();
+        wire.push(format!("event: response.completed\ndata: {event}\n\n").as_bytes());
+        parsed.push_responses_event(event);
+        assert!(wire.is_terminal() && parsed.is_terminal());
+        assert_eq!(wire.completed().is_some(), valid);
+        assert_eq!(parsed.completed().is_some(), valid);
+        assert_eq!(
+            std::iter::from_fn(|| wire.pop_output()).collect::<Vec<_>>(),
+            std::iter::from_fn(|| parsed.pop_output()).collect::<Vec<_>>()
+        );
+    }
 }
 
 #[test]
@@ -222,7 +280,11 @@ fn responses_stream_failures_name_the_stage_without_echoing_provider_content() {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(error["error"]["param"], parameter);
+        assert_eq!(error["error"]["type"], "api_error");
+        assert_eq!(
+            error["error"]["details"]["error_code"],
+            "adapter_upstream_stream_invalid"
+        );
         assert!(
             error["error"]["message"]
                 .as_str()
@@ -286,10 +348,7 @@ fn messages_server_tool_pause_is_not_reported_as_token_exhaustion() {
                 .collect(),
         )
         .unwrap();
-        assert!(
-            wire.contains("\"param\":\"stop_reason\""),
-            "{client:?}: {wire}"
-        );
+        assert_adapter_stream_failure(client, &wire, "stop_reason");
         assert!(!wire.contains("max_output_tokens"));
         assert!(!wire.contains("MAX_TOKENS"));
     }
@@ -510,10 +569,7 @@ fn converted_tool_calls_must_agree_with_the_terminal_reason_in_json_and_sse() {
                         .collect(),
                 )
                 .unwrap();
-                assert!(
-                    wire.contains("\"param\":\"finish_reason\""),
-                    "{client:?} -> {upstream:?}: {wire}"
-                );
+                assert_adapter_stream_failure(client, &wire, "finish_reason");
             }
         }
     }
@@ -666,7 +722,7 @@ fn gemini_prompt_block_without_candidates_keeps_filtered_terminal_in_json_and_st
             WireApi::Messages,
         ] {
             let request = input(client);
-            let expected_input = (client != WireApi::Responses).then_some(3);
+            let expected_input = (client == WireApi::Messages).then_some(3);
             let completed = prepare(client, WireApi::Gemini, &request, false)
                 .translate_response_bytes(&serde_json::to_vec(&blocked).unwrap())
                 .unwrap()
@@ -680,8 +736,7 @@ fn gemini_prompt_block_without_candidates_keeps_filtered_terminal_in_json_and_st
             assert!(decoded.blocks.iter().all(
                 |block| matches!(block, Block::Text(text) | Block::Refusal(text) if text.is_empty())
             ));
-            // A Responses client gets complete usage or null; a prompt-only
-            // count is incomplete, so it stays unknown rather than invented.
+            // An OpenAI usage object requires all three counters.
             assert_eq!(decoded.usage.input, expected_input, "{client:?}");
 
             let mut bridge = prepare(client, WireApi::Gemini, &request, true)
@@ -997,15 +1052,8 @@ fn responses_terminal_diagnostics_distinguish_mismatches_without_echoing_content
                 .collect(),
         )
         .unwrap();
-        let error = wire
-            .lines()
-            .filter_map(|line| line.strip_prefix("data: "))
-            .map(|data| serde_json::from_str::<Value>(data).unwrap())
-            .find(|event| event["type"] == "error")
-            .unwrap();
-        assert_eq!(error["error"]["param"], parameter);
+        assert_adapter_stream_failure(WireApi::Messages, &wire, parameter);
         assert!(!wire.contains("synthetic-private"));
-        assert!(!wire.contains("event: message_stop"));
     }
 }
 

@@ -81,32 +81,25 @@ pub(crate) fn prepare_bridged_compaction(request_body: &Value) -> AdapterResult<
             "content": [{"type": "input_text", "text": SUMMARY_INSTRUCTION}]
         }));
     }
-    let mut rewritten_request = request_body.clone();
-    let request_object = rewritten_request
-        .as_object_mut()
-        .ok_or_else(AdapterError::invalid_request)?;
-    request_object.insert("input".into(), Value::Array(rewritten_input));
-    // Server-side context management has no equivalent on a bridged route.
-    // Removing it does not invent a provider checkpoint.
-    request_object.remove("context_management");
-    if summarize {
-        request_object.remove("tools");
-        request_object.remove("tool_choice");
-        request_object.remove("parallel_tool_calls");
-    }
+    let rewritten_request = request_body
+        .as_object()
+        .ok_or_else(AdapterError::invalid_request)?
+        .iter()
+        .filter_map(|(name, value)| match name.as_str() {
+            "input" => Some((
+                name.clone(),
+                Value::Array(std::mem::take(&mut rewritten_input)),
+            )),
+            // Server-side context management cannot cross protocols.
+            "context_management" => None,
+            "tools" | "tool_choice" | "parallel_tool_calls" if summarize => None,
+            _ => Some((name.clone(), value.clone())),
+        })
+        .collect();
     Ok(BridgedCompaction::Rewritten {
-        rewritten_request,
+        rewritten_request: Value::Object(rewritten_request),
         summarize,
     })
-}
-
-pub(crate) fn wrap_compaction_response_bytes(bytes: &mut Vec<u8>) -> AdapterResult<()> {
-    let mut upstream_response: Value =
-        serde_json::from_slice(bytes).map_err(|_| AdapterError::upstream_response_invalid())?;
-    wrap_compaction_response(&mut upstream_response)?;
-    *bytes = serde_json::to_vec(&upstream_response)
-        .map_err(|_| AdapterError::upstream_response_invalid())?;
-    Ok(())
 }
 
 pub(crate) fn wrap_compaction_response(upstream_response: &mut Value) -> AdapterResult<()> {
@@ -154,10 +147,10 @@ pub(crate) fn wrap_compaction_response(upstream_response: &mut Value) -> Adapter
     Ok(())
 }
 
-fn compaction_items(input_value: Option<&Value>) -> Option<Vec<Value>> {
+fn compaction_items(input_value: Option<&Value>) -> Option<&[Value]> {
     match input_value? {
-        Value::Array(items) => Some(items.clone()),
-        Value::Object(_) => Some(vec![input_value?.clone()]),
+        Value::Array(items) => Some(items),
+        object @ Value::Object(_) => Some(std::slice::from_ref(object)),
         _ => None,
     }
 }
@@ -322,10 +315,39 @@ mod tests {
 
     #[test]
     fn ordinary_requests_are_not_copied() {
-        let request = json!({"input": "hello", "tools": []});
-        assert!(matches!(
-            prepare_bridged_compaction(&request).unwrap(),
-            BridgedCompaction::Unchanged
-        ));
+        for input in [
+            json!("hello"),
+            json!({"role":"user", "content":"hello"}),
+            json!([{"role":"user", "content":"synthetic prefix ".repeat(10_000)}]),
+        ] {
+            let request = json!({"input":input, "tools":[]});
+            let prepared = prepare_bridged_compaction(&request).unwrap();
+            assert!(matches!(prepared, BridgedCompaction::Unchanged));
+            assert!(std::ptr::eq(prepared.request(&request), &request));
+        }
+    }
+
+    #[test]
+    fn handles_object_input_without_reordering_unrelated_fields() {
+        let request = json!({
+            "model":"vendor/model",
+            "input":{"type":"compaction_summary","encrypted_content":encode_summary("Prior turn")},
+            "tools":[],
+            "context_management":[{"type":"compaction"}],
+            "metadata":{"key":"value"}
+        });
+        let prepared = prepare_bridged_compaction(&request).unwrap();
+        let native = prepared.request(&request);
+        assert_eq!(native["input"], json!([summary_message("Prior turn")]));
+        assert_eq!(
+            native
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["model", "input", "tools", "metadata"]
+        );
+        assert!(!prepared.summarize());
     }
 }

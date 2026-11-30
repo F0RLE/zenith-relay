@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::RuntimeHttpClients;
 use std::sync::atomic::AtomicUsize;
 
 mod fixture;
@@ -38,19 +39,20 @@ fn tls_runtime(
         Arc::new(move |event| crate::poison::mutex(&captured).push(event)),
     )
     .unwrap();
-    let candidates = runtime
-        .source_state
-        .candidate_bindings
-        .keys()
-        .cloned()
-        .collect::<Vec<_>>();
-    for candidate in candidates {
+    for candidate in runtime.api_source_candidate_ids() {
         let configured_proxy = runtime.request_proxy(&candidate);
         assert_eq!(configured_proxy.is_some(), proxy.is_some());
         // Trust only this in-memory certificate; keep the production retry and
         // source-proxy policies. No prior knowledge or certificate bypass is used.
         let client = peer.client(configured_proxy, false);
-        runtime.source_state.http_clients.insert(candidate, client);
+        runtime
+            .source_state
+            .sources
+            .get_mut(&candidate)
+            .unwrap()
+            .proxy_clients
+            .get_or_insert_with(|| Box::new(RuntimeHttpClients::new(None).unwrap()))
+            .http = client;
     }
     runtime
 }

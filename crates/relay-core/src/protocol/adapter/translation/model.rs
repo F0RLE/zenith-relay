@@ -1,4 +1,4 @@
-//! Portable conversation semantics shared by the four protocol codecs.
+//! Portable conversation semantics shared by the protocol codecs.
 //! Provider-owned blocks stay in `Response::native_output`, never in text.
 
 use super::{ClientToolTarget, ToolChoice, WireApi, citations};
@@ -34,13 +34,32 @@ pub(in crate::protocol::adapter) enum Block {
         name: String,
         content: Vec<Block>,
         is_error: bool,
-        /// Client output is literal text, even when it looks like JSON. Only
-        /// native structured results and Relay-owned discovery use JSON objects.
-        raw_text: bool,
+        format: ToolResultFormat,
     },
     Reasoning(String),
     Refusal(String),
     WebSearch(super::web_search::SearchCall),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub(in crate::protocol::adapter) enum ToolResultFormat {
+    Text,
+    Parts,
+    JsonObject,
+}
+
+impl ToolResultFormat {
+    pub(super) fn content(value: &Value) -> Self {
+        if value.is_object() {
+            Self::JsonObject
+        } else if value.as_array().is_some_and(|items| {
+            items.is_empty() || items.iter().any(|item| item.get("type").is_some())
+        }) {
+            Self::Parts
+        } else {
+            Self::Text
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]

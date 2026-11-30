@@ -10,7 +10,10 @@ use crate::{
         is_agent_identity_task_invalid_failure, merge_subscription_metadata_at,
         subscription_refresh_due,
     },
-    quota::{QuotaRefreshFailure, Subscription, SubscriptionInput, SubscriptionStatus},
+    quota::{
+        QuotaRefreshFailure, Subscription, SubscriptionInput, SubscriptionStatus,
+        subscription_plan_changed,
+    },
     scheduler::refresh::RefreshKind,
 };
 use std::{
@@ -133,9 +136,13 @@ pub async fn refresh_quota<H: QuotaMonitorHost>(
         quota = read_quota(host, &auth, &subscription).await?;
     }
     host.validate()?;
-    if let QuotaRefreshOutcome::Updated(result) = &quota
-        && let Some(input) = &result.quota.subscription
-    {
+    let quota_subscription = match &quota {
+        QuotaRefreshOutcome::Updated(result) => result.quota.subscription.as_ref(),
+        QuotaRefreshOutcome::Failed { .. } => None,
+    };
+    let prioritize_quota_plan = H::client_kind(&auth) == OAuthClientKind::ExcelBps
+        && quota_subscription.is_some_and(|input| input.plan_type.is_some());
+    if let Some(input) = quota_subscription {
         subscription = Subscription::normalize(input.clone());
     }
     let mut successful_subscription = false;
@@ -155,23 +162,34 @@ pub async fn refresh_quota<H: QuotaMonitorHost>(
         host.validate()?;
         match metadata {
             Ok(Some(read)) => {
-                if let Some(failure) = read.fallback_failure {
-                    partial_subscription = true;
-                    apply_partial_subscription_read(
-                        &mut quota,
-                        &mut subscription,
-                        read.metadata,
-                        observed_at_ms,
+                // The Excel quota reply identifies the plan for these windows.
+                // A contradictory subscription lookup cannot supply its expiry.
+                let conflicting_plan = prioritize_quota_plan
+                    && subscription_plan_changed(
+                        subscription.plan_type.as_deref(),
+                        read.metadata.plan_type.as_deref(),
                     );
+                if let Some(failure) = read.fallback_failure {
+                    if !conflicting_plan {
+                        partial_subscription = true;
+                        apply_partial_subscription_read(
+                            &mut quota,
+                            &mut subscription,
+                            read.metadata,
+                            observed_at_ms,
+                        );
+                    }
                     host.subscription_failed(&auth, &failure, started.elapsed())
                         .await?;
                 } else {
-                    apply_subscription_read(
-                        &mut quota,
-                        &mut subscription,
-                        read.metadata,
-                        observed_at_ms,
-                    );
+                    if !conflicting_plan {
+                        apply_subscription_read(
+                            &mut quota,
+                            &mut subscription,
+                            read.metadata,
+                            observed_at_ms,
+                        );
+                    }
                     successful_subscription = true;
                 }
             }
@@ -308,7 +326,7 @@ pub fn apply_partial_subscription_read(
     metadata: CodexSubscriptionMetadata,
     observed_at_ms: u64,
 ) {
-    let plan_changed = crate::quota::subscription_plan_changed(
+    let plan_changed = subscription_plan_changed(
         subscription.plan_type.as_deref(),
         metadata.plan_type.as_deref(),
     );

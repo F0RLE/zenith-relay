@@ -14,7 +14,8 @@ fn fresh_exact_scope_wins_over_stale_primary_and_retains_gap_provenance() {
         None,
     ];
     let payload = merge_payloads(sources.clone(), [true, false, false, false]).unwrap();
-    let catalog = ModelMetadataCatalog::from_metadata_payload(&payload, None, None, false).unwrap();
+    let catalog =
+        ModelMetadataCatalog::from_metadata_payload(payload, None, &BTreeMap::new()).unwrap();
     let model = catalog.resolve("maker/future").unwrap();
     assert_eq!(model.capabilities.tool_call, Some(true));
     assert_eq!(model.capabilities.interleaved_system, Some(true));

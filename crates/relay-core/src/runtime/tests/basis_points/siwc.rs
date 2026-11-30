@@ -147,13 +147,17 @@ async fn siwc_compaction_summarizes_without_tools_and_reuses_the_checkpoint() {
         let siwc = AccessServer::start(json!([]), false).await;
         let native = AccessServer::start(json!([]), false).await;
         siwc.state.stream_generations.store(true, Ordering::SeqCst);
-        *crate::poison::mutex(&siwc.state.generation_body) = json!({
+        let summary = json!({
             "id":"synthetic-siwc-summary","status":"completed","output":[{
                 "type":"message","role":"assistant","content":[{
                     "type":"output_text","text":"Keep the synthetic task and its next step."
                 }]
             }], "usage":{"input_tokens":40,"output_tokens":10}
         });
+        let mut followup = summary.clone();
+        followup["id"] = json!("synthetic-siwc-followup");
+        crate::poison::mutex(&siwc.state.generation_replies)
+            .extend([(StatusCode::OK, summary), (StatusCode::OK, followup)]);
         let runtime = runtime(&siwc, &native).await;
         let (base, task) = recovery::gateway(runtime).await;
         let client = retry_admission::bounded_client();
@@ -287,6 +291,52 @@ async fn siwc_compaction_rejects_foreign_state_and_never_falls_back_after_dispat
 }
 
 #[tokio::test]
+async fn siwc_compact_empty_summary_preserves_usage_without_redispatch() {
+    let siwc = AccessServer::start(json!([]), false).await;
+    let native = AccessServer::start(json!([]), false).await;
+    *crate::poison::mutex(&siwc.state.generation_body) = json!({
+        "id":"synthetic-empty-summary","status":"completed","output":[],
+        "usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15}
+    });
+    let usage = Arc::new(Mutex::new(Vec::<crate::UsageEvent>::new()));
+    let captured = usage.clone();
+    let mut runtime = runtime(&siwc, &native).await;
+    Arc::get_mut(&mut runtime).unwrap().usage =
+        Arc::new(move |event| crate::poison::mutex(&captured).push(event));
+    runtime.set_route_recovery_enabled(true);
+    let (base, task) = recovery::gateway(runtime).await;
+
+    let response = retry_admission::bounded_client()
+        .post(format!("{base}/v1/responses/compact"))
+        .bearer_auth("local-secret")
+        .json(&json!({
+            "model":"gpt-test","input":[{"role":"user","content":"Summarize"}],"stream":false
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.json::<Value>().await.unwrap();
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(
+        body["error"]["code"],
+        crate::error_codes::COMPACTION_RESPONSE_INVALID
+    );
+    assert_eq!(siwc.state.generation_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(native.state.generation_requests.load(Ordering::SeqCst), 0);
+
+    let usage = crate::poison::mutex(&usage);
+    assert_eq!(usage.len(), 1);
+    assert!(!usage[0].success);
+    assert_eq!(usage[0].total_tokens, Some(15));
+    assert_eq!(
+        usage[0].error_category.as_deref(),
+        Some(crate::error_codes::COMPACTION_RESPONSE_INVALID)
+    );
+    task.abort();
+}
+
+#[tokio::test]
 async fn siwc_quota_rejection_before_output_rotates_to_the_next_pool_account() {
     for client_stream in [false, true] {
         for rejection in ["http", "sse"] {
@@ -360,12 +410,36 @@ async fn siwc_quota_rejection_before_output_rotates_to_the_next_pool_account() {
                 .unwrap();
             assert!(!waiting.available);
             assert!(waiting.quota_wait);
-            assert_eq!(
-                runtime
-                    .lock_scheduler()
-                    .candidate("synthetic-account-0")
+            let retry_at_ms = waiting.next_retry_at_ms.unwrap();
+            let observed_at_ms = crate::unix_time_ms();
+            runtime.set_account_scheduling_resources(crate::AccountSchedulingResources {
+                quota_references: std::collections::BTreeMap::from([(
+                    "synthetic-account-0".into(),
+                    crate::CandidateQuotaReference {
+                        block_when_exhausted: false,
+                        source_account_id: "synthetic-linked-codex".into(),
+                        remaining_basis_points: 8_400,
+                        observed_at_ms,
+                        valid_until_ms: Some(retry_at_ms + 60_000),
+                        expected_reset_at_ms: None,
+                    },
+                )]),
+                ..Default::default()
+            });
+            let scheduler = runtime.lock_scheduler();
+            let candidate_at = |now| {
+                scheduler
+                    .runtime_order(now)
+                    .into_iter()
+                    .find(|candidate| candidate.candidate_id == "synthetic-account-0")
                     .unwrap()
-                    .health,
+            };
+            assert!(candidate_at(retry_at_ms - 1).quota_wait);
+            let recovered = candidate_at(retry_at_ms);
+            assert!(recovered.available);
+            assert!(!recovered.quota_wait);
+            assert_eq!(
+                scheduler.candidate("synthetic-account-0").unwrap().health,
                 CandidateHealth::Healthy
             );
             task.abort();

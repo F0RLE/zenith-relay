@@ -382,15 +382,30 @@ async fn protobuf_empty_model_pages_preserve_pagination_and_reject_error_objects
 }
 
 #[tokio::test]
-async fn overlapping_pages_preserve_inventory_order_without_duplicate_binding_models() {
+async fn overlapping_pages_keep_first_spelling_and_full_price_evidence() {
     let router = Router::new().route(
         "/v1/models",
         get(|uri: Uri| async move {
             let query = query(&uri);
             if query.contains_key("after_id") {
-                Json(json!({"data": [{"id": "second"}, {"id": "third"}], "has_more": false}))
+                Json(json!({"data": [
+                    {"id": "SECOND", "pricing": {
+                        "inputMicroUsdPerMillion": 2_000_000,
+                        "outputMicroUsdPerMillion": 4_000_000
+                    }},
+                    {"id": "third", "pricing": {
+                        "inputMicroUsdPerMillion": 1_000_000,
+                        "outputMicroUsdPerMillion": 4_000_000
+                    }}
+                ], "has_more": false}))
             } else {
-                Json(json!({"data": [{"id": "first"}, {"id": "second"}], "has_more": true, "last_id": "next"}))
+                Json(json!({"data": [
+                    {"id": "first"},
+                    {"id": "second", "pricing": {
+                        "inputMicroUsdPerMillion": 1_000_000,
+                        "outputMicroUsdPerMillion": 4_000_000
+                    }}
+                ], "has_more": true, "last_id": "next"}))
             }
         }),
     );
@@ -415,6 +430,11 @@ async fn overlapping_pages_preserve_inventory_order_without_duplicate_binding_mo
     assert_eq!(
         discovery.protocol_bindings[0].model_ids,
         ["first", "second"]
+    );
+    assert!(!discovery.detected_model_prices.contains_key("second"));
+    assert_eq!(
+        discovery.detected_model_prices["third"].input_micro_usd_per_million,
+        1_000_000
     );
     server.abort();
 }

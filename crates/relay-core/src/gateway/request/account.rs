@@ -140,7 +140,7 @@ async fn routed_compaction_response(upstream_response: Response<Body>) -> Respon
     let Ok(response_json) = serde_json::from_slice::<Value>(&response_bytes) else {
         return compaction_invalid();
     };
-    match super::super::compaction::compaction_document(&response_json) {
+    match super::super::compaction::encode_compaction_document(response_json) {
         Ok(compaction_document) => Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/json")
@@ -231,7 +231,7 @@ pub(in crate::gateway) async fn alpha_search(
 }
 
 async fn read_account_request(
-    runtime: &GatewayRuntime,
+    runtime: &Arc<GatewayRuntime>,
     request: Request<Body>,
 ) -> Result<(HeaderMap, AuthenticatedKey, Map<String, Value>), Box<Response<Body>>> {
     let (parts, body) = request.into_parts();

@@ -11,7 +11,7 @@ fn route(client: WireApi, upstream: WireApi, features: serde_json::Value) -> Mod
 
 #[test]
 fn client_projection_combines_only_usable_scoped_alternatives() {
-    let routes = [
+    let mut routes = vec![
         route(
             WireApi::Responses,
             WireApi::Responses,
@@ -27,11 +27,6 @@ fn client_projection_combines_only_usable_scoped_alternatives() {
             WireApi::Messages,
             serde_json::json!({"function_tools":"confirmed"}),
         ),
-        route(
-            WireApi::Responses,
-            WireApi::GeminiInteractions,
-            serde_json::json!({"function_tools":"confirmed"}),
-        ),
     ];
     let reference = ModelCapabilities::unknown_model();
     let projected = capabilities_for_client(&routes, WireApi::Responses, &reference).unwrap();
@@ -39,6 +34,14 @@ fn client_projection_combines_only_usable_scoped_alternatives() {
     assert_eq!(projected.parallel_tool_call, Some(false));
     assert!(capabilities_for_client(&routes, WireApi::Gemini, &reference).is_none());
     assert!(capabilities_for_client(&[], WireApi::Responses, &reference).is_none());
+
+    routes.push(route(
+        WireApi::Responses,
+        WireApi::GeminiInteractions,
+        serde_json::json!({"function_tools":"confirmed"}),
+    ));
+    let projected = capabilities_for_client(&routes, WireApi::Responses, &reference).unwrap();
+    assert_eq!(projected.tool_call, Some(true));
 }
 
 #[test]

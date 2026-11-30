@@ -54,6 +54,50 @@ fn ordinary_text_has_no_invented_instructions_or_tools() {
 }
 
 #[test]
+fn bps_instruction_placement_counts_only_disjoint_input_edges() {
+    let rules = json!({"role":"developer","content":"synthetic rules: \"🦜\"\n"});
+    let system = json!({"role":"system","content":"synthetic policy"});
+    let bytes = |value: &Value| serde_json::to_vec(value).unwrap().len() as u64;
+    let (d, s) = (bytes(&rules), bytes(&system));
+    let request = json!({"input":[rules, system, {"type":"reasoning"}, rules,
+        {"type":"function_call_output","output":"synthetic result"}, rules, system]});
+    let measured = RequestContextSize::capture_bps_upstream(&request);
+    assert_eq!(measured.instruction_bytes, 3 * d + 2 * s);
+    assert_eq!(measured.body_bytes, bytes(&request));
+    let split = measured.instruction_placement.unwrap();
+    assert_eq!((split.leading_bytes, split.trailing_bytes), (d + s, d + s));
+    let encoded = serde_json::to_value(measured).unwrap();
+    assert_eq!(
+        encoded["instructionPlacement"],
+        json!({"leadingBytes":d+s,"trailingBytes":d+s})
+    );
+    assert!(!encoded.to_string().contains("synthetic"));
+    assert!(
+        RequestContextSize::capture(&request)
+            .instruction_placement
+            .is_none()
+    );
+
+    for (items, expected) in [
+        (json!([]), (0, 0)),
+        (json!([{"role":"user","content":"hi"}]), (0, 0)),
+        (json!([rules, system]), (d + s, 0)),
+        (json!([{"type":"function_call"}, rules]), (0, d)),
+    ] {
+        let size = RequestContextSize::capture_bps_upstream(&json!({"input":items}));
+        let split = size.instruction_placement.unwrap();
+        assert_eq!((split.leading_bytes, split.trailing_bytes), expected);
+    }
+    for request in [json!({}), json!({"input":null}), json!({"input":"text"})] {
+        assert!(
+            RequestContextSize::capture_bps_upstream(&request)
+                .instruction_placement
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn size_matches_json_for_empty_null_escaped_and_large_inputs() {
     let requests = [
         json!(null),
@@ -84,7 +128,7 @@ fn category_sizes_preserve_null_items_and_omit_array_delimiters() {
         "input":[instruction,message,null,{"type":"additional_tools","tools":tools}],
         "contents":[],
     });
-    let bytes = crate::tool_policy::serialized_bytes;
+    let bytes = serialized_bytes;
     let size = RequestContextSize::capture(&request);
     assert_eq!(
         size.instruction_bytes,

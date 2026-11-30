@@ -379,6 +379,20 @@ fn forwarded_messages_headers_keep_protocol_metadata_and_drop_client_credentials
 }
 
 #[test]
+fn messages_version_is_forwarded_only_as_a_single_end_to_end_header() {
+    let mut headers = HeaderMap::new();
+    let name = "anthropic-version";
+    assert!(!forwarded_messages_headers(&headers).contains_key(name));
+    headers.insert(name, HeaderValue::from_static("2026-10-21"));
+    assert_eq!(forwarded_messages_headers(&headers)[name], "2026-10-21");
+    headers.append(name, HeaderValue::from_static("2023-06-01"));
+    assert!(!forwarded_messages_headers(&headers).contains_key(name));
+    headers.insert(name, HeaderValue::from_static("2026-10-21"));
+    headers.insert("connection", HeaderValue::from_static("anthropic-version"));
+    assert!(!forwarded_messages_headers(&headers).contains_key(name));
+}
+
+#[test]
 fn bridged_messages_headers_do_not_forward_codex_metadata() {
     let mut client_headers = HeaderMap::new();
     client_headers.insert("user-agent", HeaderValue::from_static("codex-test"));

@@ -1,23 +1,22 @@
 use super::super::auth::{client_api_forbidden, invalid_host, unauthorized, valid_local_host};
-use super::super::continuation::{
-    RESPONSE_CONTINUATION_UNAVAILABLE_CODE, RESPONSE_CONTINUATION_UNAVAILABLE_MESSAGE,
-    prepare_response_continuation,
-};
+use super::super::continuation::prepare_response_continuation;
 use super::super::errors::api_error;
 use super::super::now_ms;
 use super::super::request::{
-    CODEX_RESPONSES_LITE_HEADER, RequestToolPolicy, ServiceTierPolicy, candidate_protocols,
-    chat_request_has_supported_content, client_request_identity, codex_background_request_kind,
-    forwarded_codex_headers, forwarded_messages_headers, is_managed_codex_client,
+    CODEX_MEMORY_DISABLED_MESSAGE, CODEX_RESPONSES_LITE_HEADER, GROK_CACHE_HEADER,
+    RequestToolPolicy, ServiceTierPolicy, candidate_protocols, chat_request_has_supported_content,
+    client_request_identity, codex_background_request_kind, forwarded_codex_headers,
+    forwarded_messages_headers, grok_cache_header, is_managed_codex_client,
     normalize_codex_reasoning_placeholder, request_id,
 };
-use super::compatibility::{RejectedRequest, record_continuation_rejection};
+use super::rejection::{RejectedRequest, adapter_error_response};
 use super::request::{RequestExecution, ReservedCandidate, execute_request};
 use super::state::{AttemptState, ContinuationRecovery};
 use crate::error_codes;
 use crate::protocol::ClientWireApi;
+use crate::runtime::CodexBackgroundTask;
 use crate::scheduler::rotation::SharedRequestBudget;
-use crate::{GatewayRuntime, UsageTransport, WireApi};
+use crate::{AdapterError, GatewayRuntime, UsageTransport, WireApi};
 use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{Request, Response, StatusCode};
@@ -151,7 +150,7 @@ async fn execute_client_request_inner(
             .agent_message_context(&key.id)
             .restore_request(&mut request_json)
     {
-        return super::request::adapter_error_response(error, None);
+        return adapter_error_response(error, None);
     }
     let mut tool_policy = parts
         .extensions
@@ -209,6 +208,26 @@ async fn execute_client_request_inner(
             error_codes::INVALID_REQUEST,
         );
     };
+    let message_thread = if client_wire_api == WireApi::Messages {
+        match crate::protocol::message_threads::MessageThread::parse(
+            &request_json,
+            &headers,
+            &key.id,
+            &requested_model,
+        ) {
+            Ok(thread) => thread,
+            Err(message) => {
+                return super::super::continuation::messages::error_response(
+                    StatusCode::BAD_REQUEST,
+                    message,
+                    None,
+                    None,
+                );
+            }
+        }
+    } else {
+        None
+    };
     if client_wire_api == WireApi::Gemini {
         // Bind path-only continuations to their public model; native encoding removes this field.
         request_json["model"] = Value::String(requested_model.clone());
@@ -248,21 +267,23 @@ async fn execute_client_request_inner(
         None => false,
     } || force_stream;
     if let Some(kind) = background_kind {
-        runtime.mark_request_origin(&request_id, kind);
-        if !runtime.codex_background_request_enabled(kind) {
+        runtime.mark_request_origin(&request_id, kind.origin());
+        if !runtime.codex_background_request_enabled(kind.origin()) {
             runtime.blocked_codex_background_event(
                 &request_id,
                 &key.id,
                 &requested_model,
-                client_wire_api,
                 UsageTransport::Http,
                 kind,
             );
-            return blocked_background_response(client_wire_api, stream, &request_id, kind);
+            return blocked_background_response(stream, &request_id, kind);
         }
     }
     let mut client_identity = client_request_identity(&headers, &request_json);
-    if client_identity.affinity_id.is_none()
+    if message_thread
+        .as_ref()
+        .is_none_or(|thread| thread.previous().is_none())
+        && client_identity.affinity_id.is_none()
         && !request_json
             .get("prompt_cache_key")
             .and_then(Value::as_str)
@@ -288,89 +309,92 @@ async fn execute_client_request_inner(
             cache_started.map(|start| start.elapsed().as_millis() as u64);
     }
     let continuation = match client_wire_api {
-        WireApi::GeminiInteractions => Some(crate::gateway::continuation::interactions::prepare(
+        WireApi::GeminiInteractions => crate::gateway::continuation::interactions::prepare(
             &runtime,
             &key.id,
             &request_json,
             now_ms(),
-        )),
-        WireApi::Responses => Some(prepare_response_continuation(
-            &runtime,
-            &key.id,
-            &mut request_json,
-            now_ms(),
-            None,
-        )),
-        WireApi::Gemini => Some(crate::gateway::continuation::gemini::prepare(
+        ),
+        WireApi::Responses => {
+            prepare_response_continuation(&runtime, &key.id, &mut request_json, now_ms(), None)
+        }
+        WireApi::Gemini => crate::gateway::continuation::gemini::prepare(
             &runtime,
             &key.id,
             &request_json,
             now_ms(),
-        )),
-        _ => None,
-    }
-    .transpose();
+        ),
+        WireApi::ChatCompletions | WireApi::Messages => Ok(Default::default()),
+    };
     let continuation = match continuation {
         Ok(continuation) => continuation,
         Err(()) => {
-            record_continuation_rejection(
-                &runtime,
-                RejectedRequest {
-                    request_id: &request_id,
-                    attempt: 0,
-                    local_key_id: &key.id,
-                    requested_model: &requested_model,
-                    resolved_model: None,
-                    client_context_id: client_context_id.as_deref(),
-                    wire_api: client_wire_api,
-                    transport,
-                    service_tier: service_tier_policy.selected_tier(),
-                },
-                started.elapsed().as_millis() as u64,
-            );
-            return api_error(
-                StatusCode::CONFLICT,
-                RESPONSE_CONTINUATION_UNAVAILABLE_MESSAGE,
-                RESPONSE_CONTINUATION_UNAVAILABLE_CODE,
-            );
+            return RejectedRequest {
+                request_id: &request_id,
+                attempt: 0,
+                local_key_id: &key.id,
+                requested_model: &requested_model,
+                resolved_model: None,
+                client_context_id: client_context_id.as_deref(),
+                wire_api: client_wire_api,
+                transport,
+                service_tier: service_tier_policy.selected_tier(),
+            }
+            .respond_continuation(&runtime, started);
         }
     };
 
     let protocols = candidate_protocols(client_wire_api);
-    let access_started = detailed.then(std::time::Instant::now);
-    let access_owner = continuation
-        .as_ref()
-        .filter(|continuation| continuation.requires_affinity_owner)
-        .and_then(|continuation| continuation.response_affinity_key.as_deref())
-        .and_then(|affinity| runtime.response_affinity_candidate(affinity, now_ms()));
-    runtime
-        .refresh_basis_points_access_for_request(
-            &key,
-            &requested_model,
-            protocols,
-            access_owner.as_deref(),
-        )
-        .await;
-    ingress_timing.bps_access_refresh_ms =
-        access_started.map(|start| start.elapsed().as_millis() as u64);
-    let resolved_model = runtime
-        .resolve_visible_model(&key, &requested_model, protocols, now_ms())
-        .or_else(|| {
-            runtime.resolve_retained_continuation_model(
+    let resolved_model = if message_thread.is_some() {
+        // Thread admission checks the exact Messages owner after resolving
+        // model permissions, independent of preference or temporary health.
+        runtime.resolve_configured_model(&key, &requested_model, protocols)
+    } else {
+        let access_started = detailed.then(std::time::Instant::now);
+        let access_owner = continuation
+            .response_affinity_key
+            .as_deref()
+            .filter(|_| continuation.requires_affinity_owner)
+            .and_then(|affinity| runtime.response_affinity_candidate(affinity, now_ms()));
+        runtime
+            .refresh_basis_points_access_for_request(
                 &key,
                 &requested_model,
                 protocols,
-                &request_json,
-                now_ms(),
+                access_owner.as_deref(),
             )
-        })
-        .or_else(|| {
-            let resolved = runtime.resolve_configured_model(&key, &requested_model, protocols)?;
-            (runtime.route_recovery_enabled()
-                || runtime.basis_points_access_failed_for_model(&key, &resolved, protocols))
-            .then_some(resolved)
-        });
+            .await;
+        ingress_timing.bps_access_refresh_ms =
+            access_started.map(|start| start.elapsed().as_millis() as u64);
+        runtime
+            .resolve_visible_model(&key, &requested_model, protocols, now_ms())
+            .or_else(|| {
+                runtime.resolve_retained_continuation_model(
+                    &key,
+                    &requested_model,
+                    protocols,
+                    &request_json,
+                    now_ms(),
+                )
+            })
+            .or_else(|| {
+                let resolved =
+                    runtime.resolve_configured_model(&key, &requested_model, protocols)?;
+                (runtime.route_recovery_enabled()
+                    || runtime.basis_points_access_failed_for_model(&key, &resolved, protocols))
+                .then_some(resolved)
+            })
+    };
     let Some(resolved_model) = resolved_model else {
+        if message_thread
+            .as_ref()
+            .is_some_and(|thread| thread.previous().is_some())
+        {
+            return adapter_error_response(
+                AdapterError::message_thread_unavailable(true),
+                Some(&request_id),
+            );
+        }
         return api_error(
             StatusCode::NOT_FOUND,
             "model is not available in this managed pool",
@@ -390,7 +414,12 @@ async fn execute_client_request_inner(
     let forwarded_headers = match client_wire_api {
         WireApi::Messages => forwarded_messages_headers(&headers),
         WireApi::Responses | WireApi::ChatCompletions => {
-            forwarded_codex_headers(&headers, &request_id)
+            let mut forwarded = forwarded_codex_headers(&headers, &request_id);
+            if let Some(cache_key) = grok_cache_header(&headers) {
+                // Retain the hint until dispatch can qualify the exact endpoint.
+                forwarded.insert(GROK_CACHE_HEADER, cache_key);
+            }
+            forwarded
         }
         WireApi::Gemini | WireApi::GeminiInteractions => {
             super::super::request::forwarded_bridge_gemini_headers(&headers)
@@ -398,17 +427,7 @@ async fn execute_client_request_inner(
     };
     let (state, allow_previous_response_reset) = match recovery {
         Some(recovery) => recovery.into_state(u16::from(budget.dispatches())),
-        None => (
-            AttemptState::new(
-                0,
-                continuation
-                    .as_ref()
-                    .and_then(|continuation| continuation.response_affinity_key.clone()),
-                continuation.is_some_and(|continuation| continuation.requires_affinity_owner),
-                &request_json,
-            ),
-            true,
-        ),
+        None => (AttemptState::from_prepared(continuation), true),
     };
     execute_request(RequestExecution {
         started: request_started,
@@ -431,6 +450,7 @@ async fn execute_client_request_inner(
             .and_then(|identity| identity.siwc_socket_context.clone()),
         state,
         client_wire_api,
+        message_thread,
         responses_lite,
         allow_previous_response_reset,
         budget,
@@ -442,52 +462,24 @@ async fn execute_client_request_inner(
 }
 
 fn blocked_background_response(
-    client_wire_api: WireApi,
     stream: bool,
     request_id: &str,
-    kind: &str,
+    kind: CodexBackgroundTask,
 ) -> Response<Body> {
-    // Empty success would let the client mark a memory job complete without data.
-    let code = match kind {
-        "memory_extraction" => Some(error_codes::CODEX_BACKGROUND_BLOCKED_MEMORY_EXTRACTION),
-        "memory_consolidation" => Some(error_codes::CODEX_BACKGROUND_BLOCKED_MEMORY_CONSOLIDATION),
-        _ => None,
-    };
-    if let Some(code) = code {
-        return api_error(
-            StatusCode::FORBIDDEN,
-            "This memory stage is disabled in Relay",
-            code,
-        );
+    let status = kind.blocked_status();
+    if !status.is_success() {
+        return api_error(status, CODEX_MEMORY_DISABLED_MESSAGE, kind.blocked_code());
     }
-    let response_id = format!("resp_relay_blocked_{request_id}");
     let response_body = if stream {
         format!(
             "event: response.completed\ndata: {}\n\n",
-            serde_json::json!({
-                "type": "response.completed",
-                "response": {"id": response_id, "object": "response", "status": "completed", "output": [], "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}, "metadata": {"zenith_relay": {"blocked": true, "request_type": kind}}}
-            })
+            kind.blocked_completion(request_id, None)
         )
     } else {
-        match client_wire_api {
-            WireApi::Responses => serde_json::json!({
-                "id": response_id,
-                "object": "response",
-                "status": "completed",
-                "output": [],
-                "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
-                "metadata": {"zenith_relay": {"blocked": true, "request_type": kind}}
-            })
-            .to_string(),
-            WireApi::ChatCompletions => serde_json::json!({"id": response_id, "object": "chat.completion", "choices": [], "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}).to_string(),
-            WireApi::Messages => serde_json::json!({"id": response_id, "type": "message", "role": "assistant", "content": [], "stop_reason": "end_turn", "usage": {"input_tokens": 0, "output_tokens": 0}}).to_string(),
-            WireApi::Gemini => serde_json::json!({"candidates": [], "usageMetadata": {"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 0}}).to_string(),
-            WireApi::GeminiInteractions => serde_json::json!({"id":response_id,"status":"completed","outputs":[],"usage":{"total_input_tokens":0,"total_output_tokens":0,"total_tokens":0}}).to_string(),
-        }
+        kind.blocked_response(request_id).to_string()
     };
     Response::builder()
-        .status(StatusCode::OK)
+        .status(status)
         .header(
             CONTENT_TYPE,
             if stream {

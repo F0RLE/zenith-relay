@@ -2,7 +2,7 @@ use futures_util::{Sink, SinkExt};
 use std::time::Duration;
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+pub(super) const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 pub(super) const MAX_OUTBOUND_FRAME_BYTES: usize = 1024 * 1024;
 
 pub(super) async fn send_request_message<S>(socket: &mut S, payload: String) -> Result<(), ()>

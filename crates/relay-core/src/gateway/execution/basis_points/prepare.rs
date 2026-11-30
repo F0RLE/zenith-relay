@@ -3,23 +3,27 @@ use super::codec::{
     as_input_items, basis_points_metadata, basis_points_reasoning_effort,
     encode_function_arguments, text_message,
 };
-use super::history::{separate_tool_images, translate_input_items_with_context};
+use super::history::{CatalogHistory, separate_tool_images, translate_input_items_with_context};
 use super::response::has_encrypted_agent_message;
 use super::schema::{PROMPT_SCHEMA_NOTATION, matches as schema_matches, parameter_schema};
+use super::structured_output::StructuredOutput;
 use super::{FUNCTION_RELAY_ENCODING, TRANSPORT_TOOL, TRANSPORT_TOOL_ALIAS, is_transport_tool};
 use crate::protocol::AdapterError;
 use serde_json::{Map, Value, json};
 
-pub(super) fn tool_instructions(tools: &[ClientTool], request: &Value) -> String {
-    if tools.is_empty() {
-        // No callable client tool means the transport must not be taught.
-        // Mentioning run_officejs here invites a call the proxy cannot route.
-        return concat!(
-            "This request is relayed by an external Responses API client, not by the live Excel workbook. ",
-            "Do not call server-injected Excel, Office, connector, or workbook tools. ",
-            "Return the answer as assistant text.",
-        )
-        .to_string();
+const TEXT_ONLY_TOOL_INSTRUCTIONS: &str = concat!(
+    "This request is relayed by an external Responses API client, not by the live Excel workbook. ",
+    "Do not call server-injected Excel, Office, connector, or workbook tools. ",
+    "Return the answer as assistant text.",
+);
+
+pub(super) fn tool_instructions(
+    tools: &[ClientTool],
+    request: &Value,
+    catalog_history: CatalogHistory,
+) -> String {
+    if tools.is_empty() && catalog_history != CatalogHistory::Rendered {
+        return TEXT_ONLY_TOOL_INSTRUCTIONS.to_owned();
     }
     // Explicit declaration history supplies its own append-only catalog timeline.
     // Root-only catalogs keep their original prefix placement: moving an unchanged
@@ -63,32 +67,34 @@ pub(super) fn tool_instructions(tools: &[ClientTool], request: &Value) -> String
           The current client tool catalog and turn restrictions are authoritative. \
           Earlier declarations are historical context, not permission to call a removed or disallowed tool.",
     );
-    if !super::catalog::has_historical_declarations(request) {
+    if catalog_history == CatalogHistory::Absent {
         text.push('\n');
         text.push_str(&current_catalog(tools, request));
+        if let Some(contracts) = super::presentation::root_preload_names(tools, request)
+            .and_then(|names| super::presentation::describe_named_contracts(tools, &names, None))
+        {
+            text.push('\n');
+            text.push_str(&contracts);
+        }
     }
     text
 }
 
 pub(super) fn historical_catalog(tools: &[ClientTool], request: &Value) -> String {
-    let mut ordered = tools.iter().collect::<Vec<_>>();
-    ordered.sort_by_cached_key(|tool| tool.key());
-    let notation = if super::presentation::uses_discovery(tools, request)
-        || super::presentation::requested_mode(request)
-            == Ok(super::presentation::CatalogMode::Full)
-    {
-        ""
-    } else {
-        PROMPT_SCHEMA_NOTATION
-    };
+    let (notation, examples, description) = catalog_parts(tools, request);
     format!(
-        "Client tool declaration update (later declarations and current policy override it):\n{notation}{}{}",
-        tool_relay_examples(&ordered),
-        super::presentation::describe_catalog(&ordered, request)
+        "Client tool declaration update (later declarations and current policy override it):\n{notation}{examples}{description}"
     )
 }
 
 fn current_catalog(tools: &[ClientTool], request: &Value) -> String {
+    let (notation, examples, description) = catalog_parts(tools, request);
+    format!(
+        "Current client tool catalog (authoritative for this request, subject to Client tool_choice):{examples}\n{notation}{description}"
+    )
+}
+
+fn catalog_parts(tools: &[ClientTool], request: &Value) -> (&'static str, String, String) {
     let mut ordered: Vec<_> = tools.iter().collect();
     ordered.sort_by_cached_key(|tool| tool.key());
     let notation = if super::presentation::uses_discovery(tools, request)
@@ -99,10 +105,10 @@ fn current_catalog(tools: &[ClientTool], request: &Value) -> String {
     } else {
         PROMPT_SCHEMA_NOTATION
     };
-    format!(
-        "Current client tool catalog (authoritative for this request, subject to Client tool_choice):{}\n{notation}{}",
+    (
+        notation,
         tool_relay_examples(&ordered),
-        super::presentation::describe_catalog(&ordered, request)
+        super::presentation::describe_catalog(&ordered, request),
     )
 }
 
@@ -186,7 +192,7 @@ fn is_named_tool(tool: &ClientTool, bare: &str) -> bool {
     tool.name == bare || tool.name.ends_with(&suffix)
 }
 
-fn tool_instruction_index(request: &Value) -> usize {
+pub(super) fn tool_instruction_index(request: &Value) -> usize {
     usize::from(
         request["instructions"]
             .as_str()
@@ -208,8 +214,11 @@ pub(super) fn prepared_tool_instructions<'a>(
 /// Keep a scoped historical catalog in context without restoring tool authority.
 pub(super) fn restore_text_only_prefix(request: &Value, upstream: &mut Value, prefix: String) {
     let index = tool_instruction_index(request);
-    let guard = tool_instructions(&[], request);
-    let expected = text_message("developer", "input_text", guard.clone());
+    let expected = text_message(
+        "developer",
+        "input_text",
+        TEXT_ONLY_TOOL_INSTRUCTIONS.to_owned(),
+    );
     let Some(input) = upstream["input"].as_array_mut() else {
         return;
     };
@@ -222,7 +231,7 @@ pub(super) fn restore_text_only_prefix(request: &Value, upstream: &mut Value, pr
         "developer",
         "input_text",
         format!(
-            "{guard} Earlier client tool declarations are historical context only. \
+            "{TEXT_ONLY_TOOL_INSTRUCTIONS} Earlier client tool declarations are historical context only. \
              No client tools are available for this request. Do not call any tools."
         ),
     ));
@@ -274,10 +283,7 @@ pub(in crate::gateway::execution) fn prepare_request_with_catalog(
         ));
     }
     let schema_started = diagnostics_enabled.then(std::time::Instant::now);
-    let structured = super::structured_output::prepare(request)?;
-    if structured.is_none() {
-        validate_text_format(request_object.get("text"))?;
-    }
+    let structured = prepare_output_format(request)?;
     let all_tools = catalog.tools(request)?;
     super::presentation::requested_mode(request)?;
     if all_tools.iter().any(|tool| is_transport_tool(&tool.key())) {
@@ -337,8 +343,8 @@ pub(in crate::gateway::execution) fn prepare_request_with_catalog(
     // Transport-generated user messages (agent context and tool images) must
     // not create a new logical user turn or reset agent_iteration.
     let metadata = basis_points_metadata(request_object, &input_items);
-    let mut input_items =
-        separate_tool_images(translate_input_items_with_context(input_items, request)?);
+    let history = translate_input_items_with_context(input_items, request)?;
+    let mut input_items = separate_tool_images(history.items);
     let mut prologue = Vec::new();
     if let Some(instructions) = request_object.get("instructions").and_then(Value::as_str)
         && !instructions.trim().is_empty()
@@ -352,7 +358,7 @@ pub(in crate::gateway::execution) fn prepare_request_with_catalog(
     prologue.push(text_message(
         "developer",
         "input_text",
-        tool_instructions(all_tools, request),
+        tool_instructions(all_tools, request, history.catalog),
     ));
     if let Some(structured) = structured {
         prologue.push(text_message(
@@ -362,10 +368,9 @@ pub(in crate::gateway::execution) fn prepare_request_with_catalog(
         ));
     }
     input_items.splice(0..0, prologue);
-    if super::catalog::has_historical_declarations(request)
-        && request["tools"]
-            .as_array()
-            .is_some_and(|tools| !tools.is_empty())
+    if history.catalog != CatalogHistory::Absent
+        && request_object.contains_key("tools")
+        && !all_tools.is_empty()
     {
         input_items.push(text_message(
             "developer",
@@ -374,8 +379,7 @@ pub(in crate::gateway::execution) fn prepare_request_with_catalog(
         ));
     }
     if let Some(contracts) = super::presentation::loaded_contracts(all_tools, &callable, request) {
-        // Newly needed contracts belong after history, never in the stable
-        // index prefix. Loading one tool must not rewrite that prefix.
+        // Turn-local contracts must not rewrite the stable catalog prefix.
         input_items.push(text_message("developer", "input_text", contracts));
     }
     let mut turn_policy = String::new();
@@ -385,8 +389,7 @@ pub(in crate::gateway::execution) fn prepare_request_with_catalog(
     {
         turn_policy.push_str(&format!("Client tool_choice: {choice}."));
     }
-    if callable.is_empty()
-        && (!all_tools.is_empty() || super::catalog::has_historical_declarations(request))
+    if callable.is_empty() && (!all_tools.is_empty() || history.catalog == CatalogHistory::Rendered)
     {
         turn_policy.push_str(
             " No client tools are permitted this turn. Do not call any tools, including the transport or catalog lookup. Return the answer as assistant text.",
@@ -434,11 +437,15 @@ pub(in crate::gateway::execution) fn prepare_request_with_catalog(
 /// Structured `text.format` needs local validation or native support. Dropping it
 /// and returning ordinary text would look like a successful JSON response.
 pub(in crate::gateway::execution) fn output_format_error(request: &Value) -> Option<AdapterError> {
-    match super::structured_output::prepare(request) {
-        Ok(Some(_)) => None,
-        Ok(None) => validate_text_format(request.get("text")).err(),
-        Err(error) => Some(error),
+    prepare_output_format(request).err()
+}
+
+fn prepare_output_format(request: &Value) -> Result<Option<StructuredOutput>, AdapterError> {
+    let structured = super::structured_output::prepare(request)?;
+    if structured.is_none() {
+        validate_text_format(request.get("text"))?;
     }
+    Ok(structured)
 }
 
 fn validate_text_format(text_value: Option<&Value>) -> Result<(), AdapterError> {

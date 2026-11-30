@@ -7,6 +7,7 @@ fn runtime_snapshot_keeps_the_management_wire_shape() {
         kind: CandidateKind::ApiSource,
         available: true,
         quota_wait: false,
+        linked_quota_wait: false,
         capacity_wait: false,
         next_for_new_request: false,
         selection_rank: None,
@@ -19,6 +20,7 @@ fn runtime_snapshot_keeps_the_management_wire_shape() {
         model_retries: Vec::new(),
         last_used_at_ms: None,
         next_retry_at_ms: None,
+        recovery_at_ms: None,
         half_open: false,
         dispatches: 0,
     };
@@ -30,10 +32,12 @@ fn runtime_snapshot_keeps_the_management_wire_shape() {
     assert_eq!(value["modelRetries"], serde_json::json!([]));
     assert!(value.get("active_request_count").is_none());
     assert!(value.get("resourceHeadroom").is_none());
+    assert!(value.get("linkedQuotaWait").is_none());
     value.as_object_mut().unwrap().remove("quotaWait");
     value.as_object_mut().unwrap().remove("capacityWait");
     let restored: CandidateRuntimeSnapshot = serde_json::from_value(value).unwrap();
     assert!(!restored.quota_wait);
+    assert!(!restored.linked_quota_wait);
     assert!(!restored.capacity_wait);
     assert!(restored.resource_headroom.is_none());
     assert!(restored.selection_rank.is_none());

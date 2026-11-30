@@ -117,7 +117,8 @@ fn messages_deferred_tools_keep_forced_selection_and_explicit_revocation() {
         request["tool_choice"] = json!({"type":"tool","name":"lookup"});
         let adapter = converted(&request, stream);
         let body = adapter.upstream_body().clone();
-        let (prepared, _) = PreparedClientRequest::prepare(body.clone(), &mut None, false).unwrap();
+        let (prepared, baseline) =
+            PreparedClientRequest::prepare(body.clone(), &mut None, false).unwrap();
         let reply = tool_reply("lookup_1", "lookup", &json!({"id":7}));
         assert!(prepared.translate_value(reply.clone()).is_ok());
         assert!(
@@ -133,7 +134,18 @@ fn messages_deferred_tools_keep_forced_selection_and_explicit_revocation() {
         revoked["tools"] = json!([]);
         revoked["tool_choice"] = json!("auto");
         let (prepared, wire) = PreparedClientRequest::prepare(revoked, &mut None, false).unwrap();
-        assert!(!prompt_text(&wire).contains("Native run_officejs is intercepted"));
+        let input = wire["input"].as_array().unwrap();
+        let (guard, historical) = input.split_last().unwrap();
+        assert_eq!(
+            historical,
+            &baseline["input"].as_array().unwrap()[..historical.len()]
+        );
+        assert!(
+            guard["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("No client tools are permitted this turn")
+        );
         assert!(prepared.translate_value(reply).is_err());
     }
 }

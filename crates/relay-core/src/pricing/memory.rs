@@ -11,7 +11,8 @@ impl PricingCatalog {
             prices += size_of::<(String, CatalogEntry)>()
                 + key.capacity()
                 + entry.model_id.capacity()
-                + entry.provider.as_ref().map_or(0, String::capacity);
+                + entry.provider.as_ref().map_or(0, String::capacity)
+                + entry.token.as_ref().map_or(0, |token| token.heap_bytes());
         }
         let (mut index_entries, mut indices) = self.lookup.memory_usage();
         for (alias, key) in self.unique.iter() {
@@ -47,7 +48,7 @@ mod tests {
     #[test]
     fn price_payload_is_shared_and_diagnostics_never_expose_labels() {
         let catalog = PricingCatalog::from_litellm_json(
-            r#"{"synthetic-private-label":{"input_cost_per_token":0.000001,"output_cost_per_token":0.000002}}"#,
+            r#"{"synthetic-private-label":{"input_cost_per_token":0.000001,"output_cost_per_token":0.000002,"input_cost_per_token_flex":0}}"#,
         )
         .unwrap();
         let copy = catalog.clone();
@@ -65,6 +66,7 @@ mod tests {
                     + key.capacity()
                     + entry.model_id.capacity()
                     + entry.provider.as_ref().map_or(0, String::capacity)
+                    + size_of::<crate::pricing::TokenRateSet>()
             )
         );
         assert!(measured.iter().all(|region| region.bytes.unwrap() > 0));

@@ -225,6 +225,8 @@ pub struct PendingSnapshot {
     pub notes_account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in_proxy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_proxy_hint: Option<crate::accounts::AccountProxyHint>,
     pub pending: OAuthPendingSession,
 }
 

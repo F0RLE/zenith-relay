@@ -127,13 +127,7 @@ impl RotationEngine {
             provider_credits_micro_units: credits.filter(|value| *value != u64::MAX),
             provider_credits_unlimited: credits == Some(u64::MAX),
             in_flight: self.capacity_in_flight(&runtime.candidate.capacity_key),
-            effective_capacity: self
-                .capacity_limits
-                .get(&runtime.candidate.capacity_key)
-                .copied()
-                .filter(|limit| *limit > 0)
-                .unwrap_or(self.max_in_flight)
-                .min(self.max_in_flight),
+            effective_capacity: self.effective_capacity(&runtime.candidate.capacity_key),
         })
     }
 }

@@ -1,14 +1,20 @@
 use super::*;
 use crate::WireApi;
+use crate::runtime::provider_state::RuntimeSourceExecutor;
+use std::time::Duration;
 
 pub(super) fn build_sources(
     sources: Vec<RuntimeSource>,
     registry: &mut ModelRegistry,
     scheduler: &mut PoolScheduler,
     reference_catalog: Option<&crate::model_metadata::ModelMetadataCatalog>,
-) -> Result<SourceRuntimeParts> {
+) -> Result<RuntimeSourceState> {
+    let discovery_client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     let mut executors = BTreeMap::new();
-    let mut candidate_bindings = BTreeMap::new();
     let mut recovery_delays_ms = BTreeMap::new();
     for source in sources {
         source.source.validate()?;
@@ -25,86 +31,45 @@ pub(super) fn build_sources(
         if executors.contains_key(&source.source.id) {
             return Err(Error::Validation("source ids must be unique".to_string()));
         }
-        let bindings = source.protocol_config.resolve_with_catalog(
+        let resolved = source.protocol_config.resolve_snapshot(
             &source.source.base_url,
             &source.source.models,
             &source.protocol_bindings,
             source.source.wire_api,
             reference_catalog,
-        )?;
+        );
         let source_id = source.source.id.clone();
-        let connector = SourceConnector::new(&source.source, &bindings)?;
-        let discovered_capabilities = source
-            .protocol_config
-            .effective_capabilities(&source.source.base_url, &source.source.models);
-        let rules = model_rules(&source.allowed_models, &source.excluded_models);
-        let mut routes = Vec::new();
+        let connector = SourceConnector::with_owned_bindings(&source.source, resolved.bindings?)?;
+        let executor = RuntimeSourceExecutor::new(connector, resolved.config.capabilities)?;
         let mut model_protocols = BTreeMap::<String, BTreeSet<WireApi>>::new();
-        for binding in &bindings {
-            let models = normalized_set(binding.model_ids.iter());
-            if models.is_empty() {
-                continue;
-            }
-            for model in &models {
+        for binding in executor.connector.protocol_bindings() {
+            for model in &binding.model_ids {
                 model_protocols
                     .entry(crate::model_id_key(model))
                     .or_default()
                     .insert(binding.wire_api);
             }
-            routes.push(SourceCandidateRoute {
-                binding_key: binding.key(),
-                wire_api: binding.wire_api,
-                adapter: binding.adapter,
-                reasoning_mode: binding.reasoning_mode,
-                cache_write_ttl: binding.cache_write_ttl,
-                models: models
-                    .iter()
-                    .map(|model| crate::model_id_key(model))
-                    .collect(),
-                capabilities: discovered_capabilities
-                    .iter()
-                    .filter(|capability| {
-                        capability.upstream_wire_api
-                            == binding
-                                .adapter
-                                .upstream_protocol(binding.wire_api)
-                                .wire_api()
-                            && binding.model_ids.iter().any(|model| {
-                                crate::model_id_key(model)
-                                    == crate::model_id_key(&capability.model_id)
-                            })
-                    })
-                    .map(|capability| {
-                        (
-                            crate::model_id_key(&capability.model_id),
-                            capability.clone(),
-                        )
-                    })
-                    .collect(),
-            });
         }
-        if !routes.is_empty() {
-            let executable_models = normalized_set(
-                source
-                    .source
-                    .models
-                    .iter()
-                    .filter(|model| model_protocols.contains_key(&crate::model_id_key(model))),
-            );
+        if executor.is_routable() {
+            let models = crate::sources::catalog_models_with_route(&source.source.models, |key| {
+                model_protocols.contains_key(key)
+            })
+            .into_iter()
+            .collect();
             let candidate = RuntimeCandidate {
                 id: source_id.clone(),
                 kind: CandidateKind::ApiSource,
                 source_id: source_id.clone(),
                 account_id: None,
                 protocol: source.source.wire_api,
-                models: executable_models,
+                models,
                 native_images: false,
                 model_protocols,
                 enabled: source.enabled,
                 draining: source.draining,
                 priority: source.priority,
                 weight: source.weight,
-                model_rules: rules.clone(),
+                model_rules: model_rules(&source.allowed_models, &source.excluded_models),
                 health: CandidateHealth::Healthy,
                 quota: CandidateQuota::Unknown,
                 provider_credits_micro_units: None,
@@ -125,19 +90,12 @@ pub(super) fn build_sources(
                     source.recovery_delay_seconds.saturating_mul(1_000),
                 );
             }
-            candidate_bindings.insert(
-                source_id.clone(),
-                SourceCandidateBinding {
-                    source_id: source_id.clone(),
-                    routes,
-                },
-            );
         }
-        executors.insert(source_id, connector);
+        executors.insert(source_id, executor);
     }
-    Ok(SourceRuntimeParts {
-        executors,
-        candidate_bindings,
-        recovery_delays_ms,
+    Ok(RuntimeSourceState {
+        discovery_client,
+        sources: executors,
+        recovery_delays_ms: Mutex::new(recovery_delays_ms),
     })
 }

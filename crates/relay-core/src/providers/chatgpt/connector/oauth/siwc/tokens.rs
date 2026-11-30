@@ -1,4 +1,5 @@
 use super::{OAuthError, OAuthErrorCode, SiwcRegistration, timing};
+use crate::accounts::TokenMaterial;
 use crate::providers::chatgpt::connector::oauth::{OAuthTokenSet, parse::validate_token};
 use serde::Deserialize;
 
@@ -72,10 +73,12 @@ pub(super) fn parse(
     Ok(OAuthTokenSet {
         // The existing credential wire represents absent OAuth material with an
         // empty access token. Only the validated identity-only constructor accepts it.
-        access_token: response.access_token.unwrap_or_default(),
-        refresh_token: response.refresh_token,
-        id_token: response.id_token,
-        expires_at_ms,
+        tokens: TokenMaterial {
+            access_token: response.access_token.unwrap_or_default(),
+            refresh_token: response.refresh_token,
+            id_token: response.id_token,
+            expires_at_ms,
+        },
         verified_identity: None,
         siwc: None,
     })

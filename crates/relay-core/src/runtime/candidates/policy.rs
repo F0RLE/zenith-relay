@@ -8,10 +8,6 @@ use std::sync::atomic::Ordering;
 
 impl GatewayRuntime {
     /// Applies source routing rules without rebuilding its HTTP executor.
-    ///
-    /// A source can have more than one protocol binding, so every matching
-    /// candidate must receive the same policy atomically from the scheduler's
-    /// point of view.
     pub fn update_source_policy(
         &self,
         source_id: &str,
@@ -25,67 +21,51 @@ impl GatewayRuntime {
         }])
     }
 
-    /// Applies several source policies as one scheduler update. This keeps a
-    /// reordered fallback group consistent even when its sources expose
-    /// multiple protocol bindings.
+    /// Applies a whole group of source policies as one scheduler update.
     pub fn update_source_policies(&self, updates: &[RuntimeSourcePolicyUpdate]) -> bool {
+        let mut seen = BTreeSet::new();
         if updates.iter().any(|update| {
             update.policy.weight == 0
                 || update.recovery_delay_seconds > crate::MAX_SOURCE_RECOVERY_DELAY_SECONDS
+                || !seen.insert(update.source_id.as_str())
+                || self.source_state.candidate(&update.source_id).is_none()
         }) {
-            return false;
-        }
-        let mut seen = BTreeSet::new();
-        if updates
-            .iter()
-            .any(|update| !seen.insert(update.source_id.as_str()))
-        {
             return false;
         }
 
         let mut scheduler = self.lock_scheduler();
-        let mut candidates = Vec::new();
-        let mut recovery_updates = Vec::new();
+        let mut prepared = Vec::with_capacity(updates.len());
         for update in updates {
+            let source_id = update.source_id.as_str();
+            let Some(mut candidate) = scheduler
+                .candidate_for_update(source_id)
+                .filter(|candidate| {
+                    candidate.kind == CandidateKind::ApiSource && candidate.source_id == source_id
+                })
+                .cloned()
+            else {
+                return false;
+            };
             let rules = model_rules(
                 &update.policy.allowed_models,
                 &update.policy.excluded_models,
             );
-            let mut matched = false;
-            for (candidate_id, binding) in &self.source_state.candidate_bindings {
-                if binding.source_id != update.source_id {
-                    continue;
-                }
-                matched = true;
-                let Some(mut candidate) = scheduler.candidate_for_update(candidate_id).cloned()
-                else {
-                    return false;
-                };
-                if candidate.kind != CandidateKind::ApiSource
-                    || candidate.source_id != update.source_id
-                {
-                    return false;
-                }
-                apply_candidate_policy(&mut candidate, &update.policy, &rules);
-                recovery_updates.push((candidate_id.clone(), update.recovery_delay_seconds));
-                candidates.push(candidate);
-            }
-            if !matched {
-                return false;
-            }
+            apply_candidate_policy(&mut candidate, &update.policy, &rules);
+            prepared.push((
+                candidate,
+                update.recovery_delay_seconds.saturating_mul(1_000),
+            ));
         }
         // Publish both halves under scheduler -> recovery-delay lock order.
         // Releasing the scheduler first lets a newer edit overtake this delay.
         let mut recovery_delays = crate::poison::mutex(&self.source_state.recovery_delays_ms);
-        for candidate in candidates {
-            scheduler.upsert(candidate);
-        }
-        for (candidate_id, recovery_delay_seconds) in recovery_updates {
-            if recovery_delay_seconds == 0 {
-                recovery_delays.remove(&candidate_id);
+        for (candidate, delay_ms) in prepared {
+            if delay_ms == 0 {
+                recovery_delays.remove(&candidate.id);
             } else {
-                recovery_delays.insert(candidate_id, recovery_delay_seconds.saturating_mul(1_000));
+                recovery_delays.insert(candidate.id.clone(), delay_ms);
             }
+            scheduler.upsert(candidate);
         }
         drop(recovery_delays);
         drop(scheduler);
@@ -101,14 +81,10 @@ impl GatewayRuntime {
         }
         let rules = model_rules(&policy.allowed_models, &policy.excluded_models);
         let mut scheduler = self.lock_scheduler();
-        let Some(mut candidate) = scheduler.candidate_for_update(account_id).cloned() else {
+        let Some(mut candidate) = scheduler.account_candidate_for_update(account_id).cloned()
+        else {
             return false;
         };
-        if candidate.kind != CandidateKind::OAuthAccount
-            || candidate.account_id.as_deref() != Some(account_id)
-        {
-            return false;
-        }
         apply_candidate_policy(&mut candidate, &policy, &rules);
         scheduler.upsert(candidate);
         drop(scheduler);

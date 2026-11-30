@@ -9,26 +9,29 @@ pub(super) fn function(tool: &Function, protocol: WireApi) -> AdapterResult<Valu
         WireApi::Messages => "input_schema",
         WireApi::Gemini => "parametersJsonSchema",
         _ => "parameters",
-    }] = if protocol == WireApi::Gemini {
-        super::super::schema::to_gemini(&tool.parameters)?
-    } else {
-        tool.parameters.clone()
+    }] = match protocol {
+        WireApi::Gemini => super::super::schema::to_gemini(&tool.parameters)?,
+        WireApi::GeminiInteractions => {
+            super::super::schema::to_interactions(tool.parameters.clone())?
+        }
+        _ => tool.parameters.clone(),
     };
     // Responses auto-normalizes omitted strict; foreign best-effort tools must opt out.
     if let Some(strict) = tool
         .strict
         .or((protocol == WireApi::Responses).then_some(false))
     {
-        if protocol == WireApi::Gemini && strict {
-            return Err(AdapterError::parameter_unsupported());
-        }
-        if protocol != WireApi::Gemini {
+        if matches!(protocol, WireApi::Gemini | WireApi::GeminiInteractions) {
+            if strict {
+                return Err(AdapterError::parameter_unsupported_for("tools.strict"));
+            }
+        } else {
             definition["strict"] = strict.into();
         }
     }
     Ok(match protocol {
         WireApi::ChatCompletions => json!({"type":"function","function":definition}),
-        WireApi::Responses => {
+        WireApi::Responses | WireApi::GeminiInteractions => {
             definition["type"] = "function".into();
             definition
         }
@@ -38,11 +41,12 @@ pub(super) fn function(tool: &Function, protocol: WireApi) -> AdapterResult<Valu
 
 pub(super) fn tool_choice(choice: &ToolChoice, protocol: WireApi) -> AdapterResult<Value> {
     Ok(match protocol {
-        WireApi::GeminiInteractions => {
-            return Err(AdapterError::parameter_unsupported_for(
-                "gemini_interactions.native_only",
-            ));
-        }
+        WireApi::GeminiInteractions => match choice {
+            ToolChoice::Auto => "auto".into(),
+            ToolChoice::None => "none".into(),
+            ToolChoice::Required => "any".into(),
+            ToolChoice::Function(name) => json!({"allowed_tools":{"mode":"any","tools":[name]}}),
+        },
         WireApi::Responses | WireApi::ChatCompletions => match choice {
             ToolChoice::Auto => "auto".into(),
             ToolChoice::None => "none".into(),
@@ -73,9 +77,25 @@ pub(super) fn output_format(
 ) -> AdapterResult<()> {
     match protocol {
         WireApi::GeminiInteractions => {
-            return Err(AdapterError::parameter_unsupported_for(
-                "gemini_interactions.native_only",
-            ));
+            let mut value = json!({"type":"text", "mime_type":"application/json"});
+            if let OutputFormat::JsonSchema {
+                schema,
+                description,
+                strict,
+                ..
+            } = format
+            {
+                if *strict == Some(true) {
+                    return Err(AdapterError::parameter_unsupported_for(
+                        "response_format.strict",
+                    ));
+                }
+                value["schema"] = super::super::schema::to_interactions(described_schema(
+                    schema,
+                    description.as_deref(),
+                ))?;
+            }
+            request_fields.insert("response_format".into(), value);
         }
         WireApi::Responses | WireApi::ChatCompletions => {
             let mut format_value = match format {
@@ -177,7 +197,7 @@ pub(super) fn thinking(
     explicit_max_tokens: bool,
     capabilities: Option<&crate::model_metadata::ModelCapabilities>,
 ) -> AdapterResult<()> {
-    let fields = if protocol == WireApi::Gemini {
+    let fields = if matches!(protocol, WireApi::Gemini | WireApi::GeminiInteractions) {
         generation
     } else {
         request_fields
@@ -212,6 +232,16 @@ pub(super) fn thinking_display(
                 .entry("thinkingConfig")
                 .or_insert_with(|| json!({}))["includeThoughts"] = json!(true);
         }
+        WireApi::GeminiInteractions => {
+            generation.insert(
+                "thinking_summaries".into(),
+                match display {
+                    ReasoningDisplay::Summarized => "auto",
+                    ReasoningDisplay::Omitted => "none",
+                }
+                .into(),
+            );
+        }
         WireApi::Messages => match request_fields.get_mut("thinking") {
             Some(thinking) if matches!(thinking["type"].as_str(), Some("enabled" | "adaptive")) => {
                 thinking["display"] = json!(match display {
@@ -234,6 +264,9 @@ pub(super) fn thinking_display(
 }
 
 pub(super) fn message_value(message: &Message, protocol: WireApi) -> AdapterResult<Vec<Value>> {
+    if protocol == WireApi::GeminiInteractions {
+        return interactions_message(message);
+    }
     let role = match message.role {
         Role::User => "user",
         Role::Assistant => "assistant",
@@ -266,11 +299,12 @@ pub(super) fn message_value(message: &Message, protocol: WireApi) -> AdapterResu
                     id,
                     content: output,
                     is_error,
+                    format,
                     ..
                 },
             ) => {
                 flush_responses_content(&mut encoded_items, &mut content, role);
-                encoded_items.push(json!({"type":"function_call_output","call_id":id,"output":tool_output(output, *is_error, protocol)?}));
+                encoded_items.push(json!({"type":"function_call_output","call_id":id,"output":tool_output(output, *is_error, *format, protocol)?}));
             }
             (
                 WireApi::ChatCompletions,
@@ -288,13 +322,14 @@ pub(super) fn message_value(message: &Message, protocol: WireApi) -> AdapterResu
                     id,
                     content: output,
                     is_error,
+                    format,
                     ..
                 },
             ) => {
                 if !content.is_empty() || !calls.is_empty() {
                     return Err(AdapterError::parameter_unsupported());
                 }
-                encoded_items.push(json!({"role":"tool","tool_call_id":id,"content":tool_output(output, *is_error, protocol)?}));
+                encoded_items.push(json!({"role":"tool","tool_call_id":id,"content":tool_output(output, *is_error, *format, protocol)?}));
             }
             _ => content.push(content_block(block, protocol, message.role)?),
         }
@@ -314,15 +349,107 @@ pub(super) fn message_value(message: &Message, protocol: WireApi) -> AdapterResu
     Ok(encoded_items)
 }
 
-fn tool_output(content: &[Block], is_error: bool, protocol: WireApi) -> AdapterResult<Value> {
-    if let Some(text) = tool_output_text(content) {
+fn interactions_message(message: &Message) -> AdapterResult<Vec<Value>> {
+    let kind = match message.role {
+        Role::Assistant => "model_output",
+        Role::User => "user_input",
+        _ => {
+            return Err(AdapterError::parameter_unsupported_for(
+                "system_instruction",
+            ));
+        }
+    };
+    let protocol = WireApi::GeminiInteractions;
+    let mut steps = Vec::new();
+    let mut content = Vec::new();
+    let flush = |steps: &mut Vec<Value>, content: &mut Vec<Value>| {
+        if !content.is_empty() {
+            steps.push(json!({"type":kind,"content":std::mem::take(content)}));
+        }
+    };
+    for block in &message.blocks {
+        match block {
+            Block::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                flush(&mut steps, &mut content);
+                let args = super::super::interactions::arguments_object(arguments)
+                    .map_err(|_| AdapterError::invalid_request().with_parameter("arguments"))?;
+                steps.push(json!({"type":"function_call","id":id,"name":name,"arguments":args}));
+            }
+            Block::ToolResult {
+                id,
+                name,
+                content: output,
+                is_error,
+                format,
+            } => {
+                flush(&mut steps, &mut content);
+                let invalid = || AdapterError::parameter_unsupported_for("input.result");
+                let result = match format {
+                    ToolResultFormat::Text => tool_output_text(output).ok_or_else(invalid)?.into(),
+                    ToolResultFormat::JsonObject => match tool_output_text(output) {
+                        Some(text) => serde_json::from_str::<Value>(&text)
+                            .ok()
+                            .filter(Value::is_object)
+                            .ok_or_else(invalid)?,
+                        // Generate Content can send a JSON payload and media together.
+                        None => interactions_tool_parts(output)?,
+                    },
+                    ToolResultFormat::Parts => interactions_tool_parts(output)?,
+                };
+                let mut step =
+                    json!({"type":"function_result","call_id":id,"name":name,"result":result});
+                if *is_error {
+                    step["is_error"] = true.into();
+                }
+                steps.push(step);
+            }
+            _ => content.push(content_block(block, protocol, message.role)?),
+        }
+    }
+    flush(&mut steps, &mut content);
+    Ok(steps)
+}
+
+fn interactions_tool_parts(output: &[Block]) -> AdapterResult<Value> {
+    output
+        .iter()
+        .map(|block| {
+            let part = content_block(block, WireApi::GeminiInteractions, Role::User)?;
+            if part["type"] == "image"
+                && part["mime_type"]
+                    .as_str()
+                    .is_some_and(|mime| !matches!(mime, "image/png" | "image/jpeg" | "image/webp"))
+            {
+                return Err(AdapterError::parameter_unsupported_for("input.result"));
+            }
+            Ok(part)
+        })
+        .collect::<AdapterResult<Vec<_>>>()
+        .map(Value::Array)
+}
+
+fn tool_output(
+    content: &[Block],
+    is_error: bool,
+    format: ToolResultFormat,
+    protocol: WireApi,
+) -> AdapterResult<Value> {
+    if (format != ToolResultFormat::Parts || content.is_empty())
+        && let Some(text) = tool_output_text(content)
+    {
         return Ok(Value::String(if is_error {
             json!({"error":text}).to_string()
         } else {
             text
         }));
     }
-    if protocol == WireApi::ChatCompletions {
+    if protocol == WireApi::ChatCompletions
+        && content.iter().any(|block| !matches!(block, Block::Text(_)))
+    {
         return Err(AdapterError::parameter_unsupported_for("input.output"));
     }
     let mut parts = Vec::new();
@@ -383,11 +510,7 @@ pub(super) fn content_block(block: &Block, protocol: WireApi, role: Role) -> Ada
             _ => json!({"type":"text","text":text}),
         },
         Block::Image { url, detail } => match protocol {
-            WireApi::GeminiInteractions => {
-                return Err(AdapterError::parameter_unsupported_for(
-                    "gemini_interactions.native_only",
-                ));
-            }
+            WireApi::GeminiInteractions => interactions_media("image", url, detail.as_deref())?,
             WireApi::Responses => {
                 let mut responses_image = json!({"type":"input_image","image_url":url});
                 if let Some(detail) = detail {
@@ -435,9 +558,10 @@ pub(super) fn content_block(block: &Block, protocol: WireApi, role: Role) -> Ada
             let data = url.strip_prefix("data:application/pdf;base64,");
             match protocol {
                 WireApi::GeminiInteractions => {
-                    return Err(AdapterError::parameter_unsupported_for(
-                        "gemini_interactions.native_only",
-                    ));
+                    if filename.is_some() {
+                        return Err(AdapterError::parameter_unsupported_for("document.filename"));
+                    }
+                    interactions_media("document", url, detail.as_deref())?
                 }
                 WireApi::Responses => {
                     let mut file = json!({"type":"input_file"});
@@ -512,10 +636,10 @@ pub(super) fn content_block(block: &Block, protocol: WireApi, role: Role) -> Ada
             name,
             content,
             is_error,
-            raw_text,
+            format,
         } => match protocol {
             WireApi::Messages => {
-                let mut result = json!({"type":"tool_result","tool_use_id":id,"content":tool_output(content, false, protocol)?});
+                let mut result = json!({"type":"tool_result","tool_use_id":id,"content":tool_output(content, false, *format, protocol)?});
                 if *is_error {
                     result["is_error"] = true.into();
                 }
@@ -532,7 +656,7 @@ pub(super) fn content_block(block: &Block, protocol: WireApi, role: Role) -> Ada
                         }
                     })
                     .collect::<String>();
-                let parsed = (!raw_text)
+                let parsed = (*format == ToolResultFormat::JsonObject)
                     .then(|| serde_json::from_str::<Value>(&text).ok())
                     .flatten()
                     .filter(Value::is_object);
@@ -554,8 +678,9 @@ pub(super) fn content_block(block: &Block, protocol: WireApi, role: Role) -> Ada
                     let part = content_block(block, protocol, Role::User)?;
                     if !matches!(
                         part.pointer("/inlineData/mimeType").and_then(Value::as_str),
-                        Some("image/png" | "image/jpeg" | "image/webp")
-                    ) {
+                        Some("image/png" | "image/jpeg" | "image/webp" | "application/pdf")
+                    ) || part.pointer("/inlineData/displayName").is_some()
+                    {
                         return Err(AdapterError::parameter_unsupported_for("input.output"));
                     }
                     media.push(part);
@@ -571,4 +696,39 @@ pub(super) fn content_block(block: &Block, protocol: WireApi, role: Role) -> Ada
         // with its real signature and source/model owner intact.
         Block::Reasoning(_) => return Err(AdapterError::reasoning_unsupported()),
     })
+}
+
+fn interactions_media(kind: &str, url: &str, detail: Option<&str>) -> AdapterResult<Value> {
+    if detail.is_some_and(|detail| detail != "auto") {
+        return Err(AdapterError::parameter_unsupported_for("input.detail"));
+    }
+    if let Some((mime, data)) = url
+        .strip_prefix("data:")
+        .and_then(|url| url.split_once(";base64,"))
+    {
+        if kind == "image"
+            && !matches!(
+                mime,
+                "image/png"
+                    | "image/jpeg"
+                    | "image/webp"
+                    | "image/heic"
+                    | "image/heif"
+                    | "image/gif"
+                    | "image/bmp"
+                    | "image/tiff"
+            )
+        {
+            return Err(AdapterError::parameter_unsupported_for("input.mime_type"));
+        }
+        return Ok(json!({"type":kind,"mime_type":mime,"data":data}));
+    }
+    if url.starts_with("https://") {
+        let mut part = json!({"type":kind,"uri":url});
+        if kind == "document" {
+            part["mime_type"] = "application/pdf".into();
+        }
+        return Ok(part);
+    }
+    Err(AdapterError::parameter_unsupported_for("input.uri"))
 }

@@ -77,7 +77,7 @@ impl PoolScheduler {
             first_output_latency_ms,
             observation_owner_current,
         )?;
-        self.rotation_leases.remove(&reservation_id);
+        self.forget_rotation_lease(reservation_id);
         Ok(settlement)
     }
 
@@ -107,8 +107,16 @@ impl PoolScheduler {
         };
         let released = self.rotation.release_unstarted(lease.lease_id);
         if released {
-            self.rotation_leases.remove(&reservation_id);
+            self.forget_rotation_lease(reservation_id);
         }
         released
+    }
+
+    fn forget_rotation_lease(&mut self, reservation: ReservationId) {
+        if let Some(lease) = self.rotation_leases.remove(&reservation)
+            && lease.route_key.ends_with(":Image")
+        {
+            self.candidates.mark_for_rotation(&lease.candidate_id);
+        }
     }
 }

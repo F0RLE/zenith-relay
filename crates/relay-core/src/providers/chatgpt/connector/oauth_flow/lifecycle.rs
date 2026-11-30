@@ -1,4 +1,5 @@
 use super::*;
+use crate::accounts::AccountProxyHint;
 
 /// The mutation guard serializes callback, exchange claim, checkpoint and
 /// cancellation for this host. Implementations must not leak callback material.
@@ -33,6 +34,16 @@ pub fn accept_callback(
     login_id: &str,
     url: &str,
     now_ms: u64,
+) -> Result<(), OAuthFlowError> {
+    accept_callback_with_proxy_hint(host, login_id, url, now_ms, None)
+}
+
+pub fn accept_callback_with_proxy_hint(
+    host: &impl AttemptHost,
+    login_id: &str,
+    url: &str,
+    now_ms: u64,
+    window_proxy_hint: Option<AccountProxyHint>,
 ) -> Result<(), OAuthFlowError> {
     let _guard = host.lock();
     let mut snapshot = host.read(login_id)?;
@@ -70,6 +81,8 @@ pub fn accept_callback(
     }
     host.save_secret(&snapshot.callback_secret_ref, url)?;
     snapshot.status = OAuthFlowStatus::CallbackReceived;
+    snapshot.callback_proxy_hint =
+        window_proxy_hint.filter(|hint| matches!(hint, AccountProxyHint::LastSignIn { .. }));
     if let Err(error) = host.write(&snapshot) {
         host.delete_secret(&snapshot.callback_secret_ref)
             .map_err(|_| {
@@ -255,6 +268,7 @@ pub fn new_attempt(
         target_account_id: target.map(str::to_owned),
         notes_account_id: notes.map(str::to_owned),
         sign_in_proxy_id: proxy.map(str::to_owned),
+        callback_proxy_hint: None,
         pending: start.into_pending(),
     })
 }

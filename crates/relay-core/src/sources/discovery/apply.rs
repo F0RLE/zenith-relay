@@ -1,5 +1,6 @@
 use super::*;
 use crate::{CapabilityOrigin, CapabilityStatus, WireApi};
+use std::collections::BTreeSet;
 
 struct PartialInventory {
     models: Vec<String>,

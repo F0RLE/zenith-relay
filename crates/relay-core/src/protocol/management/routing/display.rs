@@ -1,4 +1,4 @@
-use super::super::{AccountSummary, OperationalStatus, RefreshStatus, SourceSummary};
+use super::super::{AccountRoutingBlockReason, AccountSummary, OperationalStatus, SourceSummary};
 use crate::{
     CandidateKind, CandidateRuntimeSnapshot, PoolMemberKind, PoolRoutingPolicy, RotationPreset,
 };
@@ -16,6 +16,15 @@ pub struct PoolRotationView {
     pub member_order: Vec<String>,
     #[serde(default)]
     pub member_statuses: BTreeMap<String, OperationalStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_order: Vec<PoolMemberRecovery>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolMemberRecovery {
+    pub member_key: String,
+    pub at_ms: u64,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -24,7 +33,7 @@ struct DisplayMember {
     id: String,
     status: OperationalStatus,
     runtime_recoverable: bool,
-    weekly_exhausted_until: Option<u64>,
+    can_forecast: bool,
 }
 
 /// Compact inventory captured by a full snapshot. Activity refreshes reuse it
@@ -42,7 +51,7 @@ pub fn pool_rotation_view(
     runtime_order: &[CandidateRuntimeSnapshot],
     now_ms: u64,
 ) -> PoolRotationView {
-    PoolRotationProjection::new(policy, sources, accounts, now_ms).view(runtime_order, now_ms)
+    PoolRotationProjection::new(policy, sources, accounts).view(runtime_order, now_ms)
 }
 
 impl PoolRotationProjection {
@@ -50,7 +59,6 @@ impl PoolRotationProjection {
         policy: &PoolRoutingPolicy,
         sources: &[SourceSummary],
         accounts: &[AccountSummary],
-        now_ms: u64,
     ) -> Self {
         let accounts: BTreeMap<_, _> = accounts
             .iter()
@@ -64,62 +72,40 @@ impl PoolRotationProjection {
             .members
             .iter()
             .filter_map(|member| {
-                let (status, runtime_recoverable, weekly_exhausted_until) = match member.kind {
+                let (status, runtime_recoverable, can_forecast) = match member.kind {
                     PoolMemberKind::Account => {
                         let account = accounts
                             .get(member.id.as_str())
                             .filter(|account| account.in_pool && !account.route_inactive)?;
-                        let exhausted_until = account
-                            .quota
-                            .secondary
-                            .as_ref()
-                            .filter(|window| {
-                                account.refresh_state.quota == RefreshStatus::Fresh
-                                    && account.quota.error.is_none()
-                                    && window.available_basis_points == Some(0)
-                                    && crate::quota::observation_is_fresh(
-                                        Some(window.observed_at_ms),
-                                        now_ms,
-                                        crate::QUOTA_STALE_AFTER_MS,
-                                    )
-                                    && window.reset_at_ms.is_none_or(|reset| now_ms < reset)
-                            })
-                            .map(|window| {
-                                window
-                                    .observed_at_ms
-                                    .saturating_add(crate::QUOTA_STALE_AFTER_MS)
-                                    .min(
-                                        window
-                                            .reset_at_ms
-                                            .map_or(u64::MAX, |reset| reset.saturating_sub(1)),
-                                    )
-                            });
+                        let can_recover = super::account_candidate_enabled(
+                            account.enabled,
+                            account.routing_block_reason,
+                        ) && !account.draining
+                            && account.secret_available
+                            && account.proxy_available
+                            && !account.recovery_required
+                            && account.operational_status != OperationalStatus::Disabled
+                            && account.last_error_code.as_deref() != Some("siwc_plan_use_disabled");
+                        // The retry clock can refer to a window that is not exhausted.
+                        let unscoped_limit = account.routing_block_reason
+                            == Some(AccountRoutingBlockReason::QuotaExhausted)
+                            && account.quota.limit_reached
+                            && account.quota.standard_remaining_basis_points() != Some(0);
                         (
                             account.operational_status,
-                            account.enabled
-                                && !account.draining
-                                && account.secret_available
-                                && account.proxy_available
-                                && !account.recovery_required
-                                && account.operational_status != OperationalStatus::Disabled
-                                && account.routing_block_reason.is_none()
-                                && account.last_error_code.as_deref()
-                                    != Some("siwc_plan_use_disabled"),
-                            exhausted_until,
+                            can_recover && account.routing_block_reason.is_none(),
+                            can_recover && !unscoped_limit,
                         )
                     }
                     PoolMemberKind::Source => {
                         let source = sources
                             .get(member.id.as_str())
                             .filter(|source| source.in_pool)?;
-                        (
-                            source.operational_status,
-                            source.enabled
-                                && !source.draining
-                                && source.secret_available
-                                && source.operational_status != OperationalStatus::Disabled,
-                            None,
-                        )
+                        let can_forecast = source.enabled
+                            && !source.draining
+                            && source.secret_available
+                            && source.operational_status != OperationalStatus::Disabled;
+                        (source.operational_status, can_forecast, can_forecast)
                     }
                 };
                 Some(DisplayMember {
@@ -127,7 +113,7 @@ impl PoolRotationProjection {
                     id: member.id.clone(),
                     status,
                     runtime_recoverable,
-                    weekly_exhausted_until,
+                    can_forecast,
                 })
             })
             .collect();
@@ -201,39 +187,58 @@ impl PoolRotationProjection {
             let status_rank = match status {
                 OperationalStatus::Rotation if waiting => 1,
                 OperationalStatus::Rotation => 0,
-                OperationalStatus::QuotaWait if available => 0,
                 OperationalStatus::QuotaWait => 1,
-                OperationalStatus::Unavailable if waiting => 1,
+                OperationalStatus::Unavailable if waiting && member.can_forecast => 1,
                 OperationalStatus::Unavailable => 2,
                 OperationalStatus::Disabled => 3,
             };
             let runtime_rank = candidates.first().map_or(usize::MAX, |(rank, _)| *rank);
-            let retry = candidates
-                .iter()
-                .filter_map(|(_, candidate)| candidate.next_retry_at_ms)
-                .min()
-                .unwrap_or(u64::MAX);
-            let exhausted_week = member
-                .weekly_exhausted_until
-                .is_some_and(|until| now_ms <= until);
+            let recovery_at_ms =
+                if member.can_forecast && status_rank == 1 && !available && !capacity_wait {
+                    candidates
+                        .iter()
+                        .filter_map(|(_, candidate)| candidate.recovery_at_ms)
+                        .filter(|&at| at > now_ms)
+                        .min()
+                } else {
+                    None
+                };
             rows.push((
                 (
-                    !active,
                     status_rank,
-                    status_rank == 1 && exhausted_week,
-                    if status_rank == 1 { retry } else { 0 },
+                    recovery_at_ms.unwrap_or(u64::MAX),
                     runtime_rank,
                     saved_rank,
                 ),
+                active,
                 key,
+                recovery_at_ms,
             ));
         }
-        rows.sort_by_key(|(rank, _)| *rank);
+        rows.sort_unstable_by_key(|(rank, ..)| *rank);
+        let mut member_order = Vec::with_capacity(rows.len());
+        let mut idle = Vec::new();
+        let mut recovery_order = Vec::new();
+        for (_, active, key, recovery_at_ms) in rows {
+            if let Some(at_ms) = recovery_at_ms {
+                recovery_order.push(PoolMemberRecovery {
+                    member_key: key.clone(),
+                    at_ms,
+                });
+            }
+            if active {
+                member_order.push(key);
+            } else {
+                idle.push(key);
+            }
+        }
+        member_order.append(&mut idle);
         PoolRotationView {
             inventory_revision: 0,
             preset: self.policy.rotation_preset(),
-            member_order: rows.into_iter().map(|(_, key)| key).collect(),
+            member_order,
             member_statuses,
+            recovery_order,
         }
     }
 }

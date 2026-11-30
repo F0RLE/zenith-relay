@@ -1,21 +1,4 @@
 use super::*;
-
-#[test]
-fn cache_maintenance_does_not_initialize_or_wait_on_busy_caches() {
-    let cache = std::sync::OnceLock::new();
-    assert_eq!(
-        try_with_cache(&cache, |value: &mut Vec<u8>| value.len()),
-        Some(0)
-    );
-    assert!(cache.get().is_none());
-    let guard = cache
-        .get_or_init(|| std::sync::Mutex::new(vec![1, 2, 3]))
-        .lock()
-        .unwrap();
-    assert_eq!(try_with_cache(&cache, |value| value.len()), None);
-    drop(guard);
-    assert_eq!(try_with_cache(&cache, |value| value.len()), Some(3));
-}
 use serde_json::{Value, json};
 
 mod agent_messages;

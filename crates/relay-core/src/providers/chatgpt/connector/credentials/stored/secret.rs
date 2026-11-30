@@ -1,5 +1,7 @@
 use super::super::error::{CredentialError, CredentialErrorCode};
-use super::super::wire::{CREDENTIAL_VERSION, CredentialWire, MAX_SECRET_JSON_BYTES};
+use super::super::wire::{
+    AgentIdentityWire, CREDENTIAL_VERSION, CredentialWire, CredentialWireRef, MAX_SECRET_JSON_BYTES,
+};
 use super::StoredCodexCredentials;
 use crate::providers::chatgpt::{AgentIdentityCredential, OAuthClientKind};
 
@@ -7,16 +9,13 @@ impl StoredCodexCredentials {
     pub(in crate::providers::chatgpt::connector::credentials) fn to_secret_json(
         &self,
     ) -> Result<String, CredentialError> {
-        self.clone().with_siwc_registration(self.siwc.clone())?;
-        if self.oauth_client_kind() == OAuthClientKind::ExcelBps
-            && (self.agent_identity().is_some() || !self.has_oauth())
-        {
-            return Err(CredentialError::new(
-                CredentialErrorCode::InvalidSecret,
-                "Excel OAuth requires its own access token and cannot use Agent Identity",
-            ));
-        }
-        let wire = CredentialWire::from(self);
+        self.validate_siwc_registration(self.siwc.as_ref())?;
+        validate_client_credentials(
+            self.oauth_client_kind(),
+            self.has_oauth(),
+            self.agent_identity().is_some(),
+        )?;
+        let wire = CredentialWireRef::from(self);
         let secret_json = serde_json::to_string(&wire).map_err(|_| {
             CredentialError::new(
                 CredentialErrorCode::InvalidSecret,
@@ -53,14 +52,11 @@ impl StoredCodexCredentials {
                 "stored ChatGPT credential version is unsupported",
             ));
         }
-        if wire.oauth_client_kind == OAuthClientKind::ExcelBps
-            && (wire.agent_identity.is_some() || wire.access_token.is_empty())
-        {
-            return Err(CredentialError::new(
-                CredentialErrorCode::InvalidSecret,
-                "Excel OAuth requires its own access token and cannot use Agent Identity",
-            ));
-        }
+        validate_client_credentials(
+            wire.oauth_client_kind,
+            !wire.access_token.is_empty(),
+            wire.agent_identity.is_some(),
+        )?;
         let agent_identity = wire
             .agent_identity
             .map(|agent| match agent.task_id {
@@ -158,4 +154,54 @@ impl StoredCodexCredentials {
             .and_then(|credentials| credentials.with_basis_points_headers(basis_points_headers))
             .and_then(|credentials| credentials.with_siwc_registration(wire.siwc))
     }
+}
+
+impl<'a> From<&'a StoredCodexCredentials> for CredentialWireRef<'a> {
+    fn from(credentials: &'a StoredCodexCredentials) -> Self {
+        let profile = &credentials.profile;
+        Self {
+            version: profile.version,
+            oauth_client_kind: credentials.oauth_client_kind(),
+            siwc: credentials.siwc_registration(),
+            local_account_id: credentials.local_account_id(),
+            access_token: credentials.access_token(),
+            refresh_token: credentials.refresh_token(),
+            id_token: credentials.id_token(),
+            expires_at_ms: credentials.expires_at_ms(),
+            issued_at_ms: credentials.issued_at_ms,
+            generation: credentials.generation,
+            refresh_retry: credentials.refresh_retry,
+            email: credentials.email(),
+            phone: credentials.phone(),
+            password: credentials.password(),
+            totp_secret: credentials.totp_secret(),
+            provider_account_id: credentials.provider_account_id(),
+            provider_user_id: credentials.provider_user_id(),
+            organization_id: credentials.organization_id(),
+            plan_type: credentials.plan_type(),
+            account_is_fedramp: profile.account_is_fedramp,
+            proxy_url: credentials.proxy_url(),
+            bypass_common_proxy: credentials.bypass_common_proxy(),
+            agent_identity: credentials.agent_identity().map(|agent| AgentIdentityWire {
+                private_key: agent.private_key(),
+                runtime_id: agent.runtime_id(),
+                task_id: agent.task_id(),
+            }),
+            basis_points_headers: credentials.basis_points_headers(),
+        }
+    }
+}
+
+fn validate_client_credentials(
+    kind: OAuthClientKind,
+    has_oauth: bool,
+    has_agent_identity: bool,
+) -> Result<(), CredentialError> {
+    if kind == OAuthClientKind::ExcelBps && (!has_oauth || has_agent_identity) {
+        return Err(CredentialError::new(
+            CredentialErrorCode::InvalidSecret,
+            "Excel OAuth requires its own access token and cannot use Agent Identity",
+        ));
+    }
+    Ok(())
 }

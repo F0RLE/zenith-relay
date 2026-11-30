@@ -34,21 +34,7 @@ pub(in crate::gateway) fn prepare(
     request: &Value,
     now_ms: u64,
 ) -> Result<super::ContinuationState, ()> {
-    let key = match request_reference(local_key, request)? {
-        Some(reference) => {
-            let key = runtime.response_affinity_key(Some(&reference)).ok_or(())?;
-            if !runtime.has_response_affinity_binding(&key, now_ms) {
-                return Err(());
-            }
-            Some(key)
-        }
-        None => None,
-    };
-    Ok(super::ContinuationState {
-        requires_affinity_owner: key.is_some(),
-        response_affinity_key: key,
-        has_unpaired_tool_output: false,
-    })
+    super::prepare_native_reference(runtime, request_reference(local_key, request)?, now_ms)
 }
 
 pub(in crate::gateway) fn bind_response(

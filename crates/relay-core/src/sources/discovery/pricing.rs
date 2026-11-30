@@ -1,4 +1,7 @@
-use crate::ApiModelPriceOverride;
+use crate::{
+    ApiModelPriceOverride, pricing::PricingError, usd_per_request_to_micro_usd,
+    usd_per_token_to_micro_usd_per_million,
+};
 use serde_json::Value;
 
 /// Explicit window prices carry their own TTL evidence. A compatible endpoint
@@ -7,7 +10,7 @@ pub(super) fn detected_model_price(model_record: &Value) -> Option<ApiModelPrice
     let pricing_record = model_record
         .get("pricing")
         .filter(|pricing_value| pricing_value.is_object());
-    let input_price = price_component(
+    let input_price = token_price_component(
         model_record,
         pricing_record,
         &[
@@ -18,7 +21,7 @@ pub(super) fn detected_model_price(model_record: &Value) -> Option<ApiModelPrice
         ],
         &["inputCostPerToken", "input_cost_per_token", "prompt"],
     )?;
-    let output_price = price_component(
+    let output_price = token_price_component(
         model_record,
         pricing_record,
         &[
@@ -37,7 +40,7 @@ pub(super) fn detected_model_price(model_record: &Value) -> Option<ApiModelPrice
     {
         return None;
     }
-    let cache_read_price = price_component(
+    let cache_read_price = token_price_component(
         model_record,
         pricing_record,
         &[
@@ -53,7 +56,7 @@ pub(super) fn detected_model_price(model_record: &Value) -> Option<ApiModelPrice
         ],
     )
     .or_else(|| uniform_ttl_price(model_record, pricing_record, "promptCacheReadCostsByTtl"));
-    let short_cache_write_price = price_component(
+    let short_cache_write_price = token_price_component(
         model_record,
         pricing_record,
         &[
@@ -72,7 +75,7 @@ pub(super) fn detected_model_price(model_record: &Value) -> Option<ApiModelPrice
             "5m",
         )
     });
-    let long_cache_write_price = price_component(
+    let long_cache_write_price = token_price_component(
         model_record,
         pricing_record,
         &[
@@ -101,7 +104,7 @@ pub(super) fn detected_model_price(model_record: &Value) -> Option<ApiModelPrice
     .ok()
     .flatten()?;
     // Preserve a quoted generic rate independently, including an explicit zero.
-    price.cache_write_micro_usd_per_million = price_component(
+    price.cache_write_micro_usd_per_million = token_price_component(
         model_record,
         pricing_record,
         &[
@@ -119,27 +122,86 @@ pub(super) fn detected_model_price(model_record: &Value) -> Option<ApiModelPrice
     // Relay's explicit microUSD schedules can be supplied by a compatible
     // catalog too. Never infer tier multipliers from a provider/model name.
     let schedules = pricing_record.unwrap_or(model_record);
-    for (field, target) in [
-        ("flex", &mut price.flex),
-        ("priority", &mut price.priority),
-        ("ultrafast", &mut price.ultrafast),
-    ] {
-        if let Some(schedule) = schedules.get(field) {
-            *target = serde_json::from_value(schedule.clone()).ok()?;
-        }
-    }
-    for (field, target) in [
-        ("above100k", &mut price.above_100k),
-        ("above128k", &mut price.above_128k),
-        ("above200k", &mut price.above_200k),
-        ("above272k", &mut price.above_272k),
-        ("above512k", &mut price.above_512k),
-    ] {
-        if let Some(schedule) = schedules.get(field) {
-            *target = serde_json::from_value(schedule.clone()).ok()?;
-        }
-    }
+    let fields = price.extra_schedules_mut();
+    read_schedules(schedules, fields.tiers)?;
+    read_schedules(
+        schedules,
+        fields.contexts.map(|field| (field.json_field, field.rates)),
+    )?;
     price.is_valid().then_some(price)
+}
+
+fn read_schedules<T: serde::de::DeserializeOwned, const N: usize>(
+    schedules: &Value,
+    fields: [(&str, &mut T); N],
+) -> Option<()> {
+    for (field, target) in fields {
+        if let Some(schedule) = schedules.get(field) {
+            *target = serde_json::from_value(schedule.clone()).ok()?;
+        }
+    }
+    Some(())
+}
+
+/// Join complementary catalog evidence for the same model across bindings.
+/// Required rates must agree; conflicting optional rates invalidate the quote.
+pub(super) fn merge_route_model_price(
+    mut left: ApiModelPriceOverride,
+    mut right: ApiModelPriceOverride,
+) -> Option<ApiModelPriceOverride> {
+    if left.input_micro_usd_per_million != right.input_micro_usd_per_million
+        || left.cached_input_micro_usd_per_million != right.cached_input_micro_usd_per_million
+        || left.output_micro_usd_per_million != right.output_micro_usd_per_million
+    {
+        return None;
+    }
+    for (known, incoming) in [
+        (
+            &mut left.cache_write_micro_usd_per_million,
+            right.cache_write_micro_usd_per_million,
+        ),
+        (
+            &mut left.cache_write_5m_micro_usd_per_million,
+            right.cache_write_5m_micro_usd_per_million,
+        ),
+        (
+            &mut left.cache_write_1h_micro_usd_per_million,
+            right.cache_write_1h_micro_usd_per_million,
+        ),
+    ] {
+        merge_optional_rate(known, incoming)?;
+    }
+    let left_schedules = left.extra_schedules_mut();
+    let right_schedules = right.extra_schedules_mut();
+    merge_schedules(
+        left_schedules.tiers.map(|(_, rates)| rates),
+        right_schedules.tiers.map(|(_, rates)| rates),
+    )?;
+    merge_schedules(
+        left_schedules.contexts.map(|field| field.rates),
+        right_schedules.contexts.map(|field| field.rates),
+    )?;
+    Some(left)
+}
+
+fn merge_schedules<T: Copy + Default + Eq, const N: usize>(
+    known: [&mut T; N],
+    incoming: [&mut T; N],
+) -> Option<()> {
+    for (known, incoming) in known.into_iter().zip(incoming) {
+        merge_optional_rate(known, *incoming)?;
+    }
+    Some(())
+}
+
+fn merge_optional_rate<T: Default + Eq>(known: &mut T, incoming: T) -> Option<()> {
+    let empty = T::default();
+    if *known == empty {
+        *known = incoming;
+    } else if incoming != empty && *known != incoming {
+        return None;
+    }
+    Some(())
 }
 
 /// Read counters do not identify a retention window. Use a TTL map only when
@@ -158,40 +220,44 @@ fn uniform_ttl_price(
     rates.all(|rate| rate == Some(first)).then_some(first)
 }
 
-fn price_component(
-    model_record: &Value,
-    pricing_record: Option<&Value>,
+fn token_price_component(
+    model: &Value,
+    pricing: Option<&Value>,
     micro_usd_fields: &[&str],
     usd_per_token_fields: &[&str],
 ) -> Option<u64> {
-    micro_usd_field(model_record, micro_usd_fields)
-        .or_else(|| {
-            pricing_record
-                .and_then(|pricing_value| micro_usd_field(pricing_value, micro_usd_fields))
-        })
-        .or_else(|| usd_per_token_field(model_record, usd_per_token_fields))
-        .or_else(|| {
-            pricing_record
-                .and_then(|pricing_value| usd_per_token_field(pricing_value, usd_per_token_fields))
-        })
+    catalog_price(
+        model,
+        pricing,
+        micro_usd_fields,
+        usd_per_token_fields,
+        usd_per_token_to_micro_usd_per_million,
+    )
 }
 
-fn micro_usd_field(price_record: &Value, fields: &[&str]) -> Option<u64> {
-    fields
-        .iter()
-        .find_map(|field| unsigned_integer(price_record.get(*field)?))
+fn catalog_price(
+    model: &Value,
+    pricing: Option<&Value>,
+    micro_usd_fields: &[&str],
+    usd_fields: &[&str],
+    convert_usd: impl Fn(&Value) -> Result<u64, PricingError>,
+) -> Option<u64> {
+    // Prefer exact microUSD fields, then decimal USD. Within either unit,
+    // the model record wins over nested pricing; invalid aliases are skipped.
+    let records = [Some(model), pricing];
+    find_price_field(records, micro_usd_fields, unsigned_integer)
+        .or_else(|| find_price_field(records, usd_fields, |value| convert_usd(value).ok()))
 }
 
-fn usd_per_token_field(price_record: &Value, fields: &[&str]) -> Option<u64> {
-    fields
-        .iter()
-        .find_map(|field| usd_per_token_to_micro_usd_per_million(price_record.get(*field)?))
-}
-
-fn usd_per_request_field(price_record: &Value, fields: &[&str]) -> Option<u64> {
-    fields
-        .iter()
-        .find_map(|field| usd_per_request_to_micro_usd(price_record.get(*field)?))
+fn find_price_field(
+    records: [Option<&Value>; 2],
+    fields: &[&str],
+    parse: impl Fn(&Value) -> Option<u64>,
+) -> Option<u64> {
+    records
+        .into_iter()
+        .flatten()
+        .find_map(|record| fields.iter().find_map(|field| parse(record.get(*field)?)))
 }
 
 fn ttl_price(model: &Value, pricing: Option<&Value>, field: &str, ttl: &str) -> Option<u64> {
@@ -208,27 +274,22 @@ fn ttl_price(model: &Value, pricing: Option<&Value>, field: &str, ttl: &str) -> 
 }
 
 fn request_price(model: &Value, pricing: Option<&Value>) -> Option<u64> {
-    let micro_usd_fields = [
-        "requestCostMicrousd",
-        "requestCostMicroUsd",
-        "request_cost_microusd",
-        "request_micro_usd",
-    ];
-    let usd_per_request_fields = [
-        "requestCostPerRequest",
-        "request_cost_per_request",
-        "request",
-    ];
-    micro_usd_field(model, &micro_usd_fields)
-        .or_else(|| {
-            pricing.and_then(|pricing_value| micro_usd_field(pricing_value, &micro_usd_fields))
-        })
-        .or_else(|| usd_per_request_field(model, &usd_per_request_fields))
-        .or_else(|| {
-            pricing.and_then(|pricing_value| {
-                usd_per_request_field(pricing_value, &usd_per_request_fields)
-            })
-        })
+    catalog_price(
+        model,
+        pricing,
+        &[
+            "requestCostMicrousd",
+            "requestCostMicroUsd",
+            "request_cost_microusd",
+            "request_micro_usd",
+        ],
+        &[
+            "requestCostPerRequest",
+            "request_cost_per_request",
+            "request",
+        ],
+        usd_per_request_to_micro_usd,
+    )
 }
 
 fn unsigned_integer(numeric_value: &Value) -> Option<u64> {
@@ -237,14 +298,6 @@ fn unsigned_integer(numeric_value: &Value) -> Option<u64> {
             .as_str()
             .and_then(|number_text| number_text.trim().parse::<u64>().ok())
     })
-}
-
-fn usd_per_token_to_micro_usd_per_million(price_value: &Value) -> Option<u64> {
-    crate::usd_per_token_to_micro_usd_per_million(price_value).ok()
-}
-
-fn usd_per_request_to_micro_usd(price_value: &Value) -> Option<u64> {
-    crate::usd_per_request_to_micro_usd(price_value).ok()
 }
 
 #[cfg(test)]
@@ -272,6 +325,27 @@ mod tests {
                 ..Default::default()
             })
         );
+    }
+
+    #[test]
+    fn prefers_microusd_over_decimal_and_skips_invalid_token_price_aliases() {
+        let price = detected_model_price(&json!({
+            "inputCostMicrousdPerMillion": null,
+            "inputMicroUsdPerMillion": "1",
+            "inputCostPerToken": "0.000009",
+            "outputCostPerToken": "0.000008",
+            "cachedInputCostPerToken": "0",
+            "pricing": {
+                "inputCostMicrousdPerMillion": 2,
+                "outputCostMicrousdPerMillion": 3,
+                "input_cache_read": "0.000004"
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(price.input_micro_usd_per_million, 1);
+        assert_eq!(price.output_micro_usd_per_million, 3);
+        assert_eq!(price.cached_input_micro_usd_per_million, Some(0));
     }
 
     #[test]
@@ -444,9 +518,24 @@ mod tests {
         assert!(
             detected_model_price(&json!({
                 "id": "image-model-openrouter",
+                "requestCostPerRequest": "0",
                 "pricing": { "prompt": "0", "completion": "0", "request": "0.5" },
             }))
             .is_none()
         );
+    }
+
+    #[test]
+    fn explicit_request_microusd_zero_wins_over_a_nested_positive_price() {
+        let price = detected_model_price(&json!({
+            "inputCostMicrousdPerMillion": 0,
+            "outputCostMicrousdPerMillion": 0,
+            "requestCostMicrousd": null,
+            "requestCostMicroUsd": 0,
+            "pricing": { "requestCostMicrousd": 500_000, "request": "0.5" },
+        }))
+        .unwrap();
+
+        assert_eq!(price, ApiModelPriceOverride::default());
     }
 }

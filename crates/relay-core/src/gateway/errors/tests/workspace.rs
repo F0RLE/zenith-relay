@@ -69,13 +69,13 @@ fn workspace_header_is_bounded_strict_and_subordinate_to_the_body_code() {
         b"malformed",
     ] {
         assert_ne!(
-            classify_upstream_error_with_headers(StatusCode::FORBIDDEN, Some(body), &headers)
+            AttemptFailure::status_with_headers(StatusCode::FORBIDDEN, Some(body), &headers)
                 .category,
             error_codes::UPSTREAM_INVALID_WORKSPACE
         );
     }
     assert_ne!(
-        classify_upstream_error_with_headers(StatusCode::UNAUTHORIZED, None, &headers).category,
+        AttemptFailure::status_with_headers(StatusCode::UNAUTHORIZED, None, &headers).category,
         error_codes::UPSTREAM_INVALID_WORKSPACE
     );
     for value in [
@@ -89,7 +89,7 @@ fn workspace_header_is_bounded_strict_and_subordinate_to_the_body_code() {
     ] {
         headers.insert("x-error-json", value.parse().unwrap());
         assert_ne!(
-            classify_upstream_error_with_headers(StatusCode::FORBIDDEN, None, &headers).category,
+            AttemptFailure::status_with_headers(StatusCode::FORBIDDEN, None, &headers).category,
             error_codes::UPSTREAM_INVALID_WORKSPACE
         );
     }
@@ -101,7 +101,7 @@ fn workspace_header_is_bounded_strict_and_subordinate_to_the_body_code() {
     );
     headers.append("x-error-json", "ambiguous".parse().unwrap());
     assert_ne!(
-        classify_upstream_error_with_headers(StatusCode::FORBIDDEN, None, &headers).category,
+        AttemptFailure::status_with_headers(StatusCode::FORBIDDEN, None, &headers).category,
         error_codes::UPSTREAM_INVALID_WORKSPACE
     );
 }

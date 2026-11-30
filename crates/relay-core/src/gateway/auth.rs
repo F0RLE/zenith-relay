@@ -1,5 +1,6 @@
 use super::errors::api_error;
 use crate::error_codes;
+use crate::transport::{is_connection_header, single_header};
 use axum::body::Body;
 use axum::http::header::{HOST, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
@@ -52,17 +53,20 @@ pub(super) fn authenticate_client(
     headers: &axum::http::HeaderMap,
     protocol: crate::WireApi,
 ) -> Option<crate::runtime::AuthenticatedKey> {
-    runtime
-        .authenticate(headers.get(axum::http::header::AUTHORIZATION))
-        .or_else(|| {
-            let header = match protocol {
-                crate::WireApi::Messages => "x-api-key",
-                crate::WireApi::Gemini | crate::WireApi::GeminiInteractions => "x-goog-api-key",
-                _ => return None,
-            };
-            headers
-                .get(header)
-                .and_then(|header_value| header_value.to_str().ok())
-                .and_then(|secret| runtime.authenticate_secret(secret))
-        })
+    let mut credentials = ["authorization", "x-api-key", "x-goog-api-key"]
+        .into_iter()
+        .filter(|name| headers.contains_key(*name));
+    let name = credentials.next()?;
+    if credentials.next().is_some() || is_connection_header(headers, name) {
+        return None;
+    }
+    let value = single_header(headers, name)?;
+    match (name, protocol) {
+        ("authorization", _) => runtime.authenticate(Some(value)),
+        ("x-api-key", crate::WireApi::Messages)
+        | ("x-goog-api-key", crate::WireApi::Gemini | crate::WireApi::GeminiInteractions) => {
+            runtime.authenticate_secret(value.to_str().ok()?)
+        }
+        _ => None,
+    }
 }

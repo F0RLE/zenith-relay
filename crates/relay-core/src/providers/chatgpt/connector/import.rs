@@ -1,11 +1,12 @@
 //! Account import orchestration. Credential resolution and transactional storage
 //! are host ports; admission, metadata preservation and probe order live here.
-use super::{credentials::StoredCodexCredentials, observations::QuotaReadOutcome};
+pub use super::claims::{ImportedIdentity, imported_identity};
+use super::credentials::StoredCodexCredentials;
 use crate::{
     ProxyConfig,
     accounts::{
-        AccountAuthMode, AccountHealthState, AccountRecord, ImportAuthMode, ParsedImportItem,
-        management::ManagedAccount,
+        AccountAuthMode, AccountHealthState, AccountQuotaOutcome, AccountRecord, ImportAuthMode,
+        ParsedImportItem, management::ManagedAccount,
     },
     error_codes,
     providers::chatgpt::OAuthClientKind,
@@ -47,6 +48,12 @@ pub struct ResolvedImport<A> {
     pub identity_is_registered: bool,
 }
 
+pub struct ImportedAccount<A> {
+    pub account: A,
+    pub quota: AccountQuotaOutcome,
+    pub created: bool,
+}
+
 pub trait ImportRecord: ManagedAccount + Send + Sync {
     fn configured_models(&self) -> &[String];
     fn discovered_models(&self) -> Option<&[String]>;
@@ -83,7 +90,7 @@ pub trait ImportHost: Sync {
         &self,
         account: &mut Self::Account,
         resolved: &ResolvedImport<Self::Account>,
-    ) -> impl Future<Output = QuotaReadOutcome> + Send;
+    ) -> impl Future<Output = AccountQuotaOutcome> + Send;
     /// Fence and compare the original credential snapshot under the account
     /// lock. Persist secrets/record, publish, and conditionally roll back on error.
     fn commit(
@@ -144,7 +151,7 @@ pub async fn import_account<H: ImportHost>(
     item: ParsedImportItem,
     mode: ImportAuthMode,
     options: AccountImportOptions<'_>,
-) -> Result<(H::Account, QuotaReadOutcome), H::Error> {
+) -> Result<ImportedAccount<H::Account>, H::Error> {
     if item.secrets().api_key().is_some() {
         return Err(H::error(
             error_codes::USE_SOURCE_IMPORT,
@@ -217,8 +224,12 @@ pub async fn import_account<H: ImportHost>(
     let quota = if options.probe_quota && resolved.identity_is_registered && !is_siwc {
         host.probe_quota(&mut account, &resolved).await
     } else {
-        QuotaReadOutcome::Skipped
+        AccountQuotaOutcome::Skipped
     };
     host.commit(&account, &resolved).await?;
-    Ok((account, quota))
+    Ok(ImportedAccount {
+        account,
+        quota,
+        created: existing.is_none(),
+    })
 }

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::scheduler::refresh::http::ManagementHttpScope;
 use crate::{ApiModelPriceOverride, Result};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 mod apply;
@@ -23,24 +23,28 @@ pub async fn discover_source_models(source: &ProviderSource) -> Result<Vec<Strin
 
 /// Hosted qualification supplies a pinned client. Return observed IDs only, never
 /// a declared allow-list or a previous snapshot when a read fails.
-pub async fn observed_responses_models(
+pub async fn observed_hosted_models(
     client: &reqwest::Client,
     source: &ProviderSource,
 ) -> Result<Vec<String>> {
+    use super::WireApi;
     source.validate()?;
-    if source.wire_api != super::WireApi::Responses {
+    if !matches!(
+        source.wire_api,
+        WireApi::Responses | WireApi::Messages | WireApi::Gemini
+    ) {
         return Err(crate::Error::Validation(
-            "expected a native Responses source".into(),
+            "expected a native Hosted text source".into(),
         ));
     }
     let bindings = [SourceProtocolBinding::legacy(source.wire_api, &[])];
-    let connector = SourceConnector::new(source, &bindings)?;
+    let connector = SourceConnector::new(source, &bindings)?
+        .with_messages_version(crate::gateway::hosted::MESSAGES_VERSION);
     let read = fetch::discover_protocol_bindings_with_client(
         client,
         &connector,
         &bindings,
-        &[],
-        &BTreeSet::new(),
+        &BTreeMap::new(),
         &SourceReadHints::default(),
         &ManagementHttpScope::default(),
     )
@@ -185,14 +189,21 @@ pub async fn read_source_models_with_scope(
 ) -> SourceRead<Result<SourceDiscovery>> {
     let hints = SourceReadHints::default();
     let mut catalog_source = source.clone();
-    catalog_source.wire_api = config
-        .endpoint_hint
-        .or_else(|| super::endpoint_url_protocol(&source.base_url))
+    let pinned = config.pinned_upstream(&source.base_url);
+    catalog_source.wire_api = pinned
         .or_else(|| service_protocol(&source.base_url))
         .unwrap_or(source.wire_api);
-    // Stored bindings are discovery hints for providers that expose distinct
-    // catalogs per physical protocol. Runtime routes are still recomputed from
-    // the resulting catalog and capability evidence.
+    let pinned_bindings;
+    let bindings = if let Some(protocol) = pinned {
+        pinned_bindings = bindings
+            .iter()
+            .filter(|binding| binding.upstream_protocol().wire_api() == protocol)
+            .cloned()
+            .collect::<Vec<_>>();
+        pinned_bindings.as_slice()
+    } else {
+        bindings
+    };
     let discovery_result = read_bindings(&catalog_source, bindings, &hints, &scope).await;
     SourceRead {
         read_value: discovery_result,
@@ -240,11 +251,7 @@ async fn read_bindings(
         source.wire_api,
         &source.models,
     )?;
-    // A source-wide route is an automatic catalog binding, not a snapshot
-    // allow-list. The native Responses route can retain that role when the
-    // remaining Responses models are explicitly assigned to a bridge.
-    let automatic_catalog_routes =
-        automatic_catalog_routes(protocol_bindings, &bindings, &source.models);
+    let model_filters = catalog_model_filters(protocol_bindings, &bindings, &source.models);
     let client_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
@@ -260,14 +267,16 @@ async fn read_bindings(
         &client,
         &SourceConnector::new(source, &bindings)?,
         &bindings,
-        protocol_bindings,
-        &automatic_catalog_routes,
+        &model_filters,
         hints,
         scope,
     )
     .await?;
-    if bindings.len() == 1
-        && automatic_catalog_routes.contains(&bindings[0].key())
+    if let [binding] = bindings.as_slice()
+        && matches!(
+            model_filters.get(&binding.key()),
+            Some(CatalogModelFilter::Automatic(_))
+        )
         && let Some(binding) = discovery.protocol_bindings.first_mut()
     {
         binding.model_ids.clear();
@@ -275,53 +284,85 @@ async fn read_bindings(
     Ok(discovery)
 }
 
-fn automatic_catalog_routes(
+enum CatalogModelFilter {
+    Explicit(HashSet<String>),
+    Automatic(HashSet<String>),
+}
+
+impl CatalogModelFilter {
+    fn includes(&self, model_key: &str) -> bool {
+        match self {
+            Self::Explicit(allowed) => allowed.contains(model_key),
+            Self::Automatic(claimed) => !claimed.contains(model_key),
+        }
+    }
+}
+
+/// Decide once which routes follow the live catalog and which retain an allow-list.
+fn catalog_model_filters(
     configured_bindings: &[SourceProtocolBinding],
     bindings: &[SourceProtocolBinding],
     source_models: &[String],
-) -> BTreeSet<SourceProtocolBindingKey> {
-    let mut automatic = BTreeSet::new();
-    let Some(binding) = bindings.first() else {
-        return automatic;
+) -> BTreeMap<SourceProtocolBindingKey, CatalogModelFilter> {
+    let Some(first) = bindings.first() else {
+        return BTreeMap::new();
     };
+    let legacy_automatic =
+        || BTreeMap::from([(first.key(), CatalogModelFilter::Automatic(HashSet::new()))]);
     if configured_bindings.is_empty()
-        || (configured_bindings.len() == 1
-            && (configured_bindings[0].model_ids.is_empty()
-                || (!source_models.is_empty()
-                    && normalized_model_ids(&configured_bindings[0].model_ids)
-                        == normalized_model_ids(source_models))))
+        || matches!(configured_bindings, [only] if only.model_ids.is_empty())
     {
-        automatic.insert(binding.key());
-        return automatic;
+        return legacy_automatic();
     }
 
-    let source_models = normalized_model_ids(source_models);
-    for binding in bindings
-        .iter()
-        .filter(|binding| binding.adapter == SourceAdapter::Native)
+    let source_keys = catalog_model_keys(source_models);
+    if let [only] = configured_bindings
+        && !source_keys.is_empty()
+        && catalog_model_keys(&only.model_ids) == source_keys
     {
-        let assigned_elsewhere = bindings
+        return legacy_automatic();
+    }
+
+    let mut filters = BTreeMap::new();
+    for binding in bindings {
+        let key = binding.key();
+        if binding.adapter == SourceAdapter::Native && !binding.model_ids.is_empty() {
+            let claimed = catalog_model_keys(
+                bindings
+                    .iter()
+                    .filter(|other| other.wire_api == binding.wire_api && other.key() != key)
+                    .flat_map(|other| &other.model_ids),
+            );
+            // Normalized bindings contain distinct known keys when the source
+            // has a saved catalog. Match its exact unclaimed remainder.
+            if source_keys.difference(&claimed).count() == binding.model_ids.len()
+                && binding
+                    .model_ids
+                    .iter()
+                    .all(|model| !claimed.contains(&crate::model_id_key(model)))
+            {
+                filters.insert(key, CatalogModelFilter::Automatic(claimed));
+                continue;
+            }
+        }
+        if let Some(configured) = configured_bindings
             .iter()
-            .filter(|candidate| {
-                candidate.wire_api == binding.wire_api && candidate.key() != binding.key()
-            })
-            .flat_map(|candidate| normalized_model_ids(&candidate.model_ids))
-            .collect::<HashSet<_>>();
-        let expected = source_models
-            .difference(&assigned_elsewhere)
-            .cloned()
-            .collect::<HashSet<_>>();
-        if !expected.is_empty() && normalized_model_ids(&binding.model_ids) == expected {
-            automatic.insert(binding.key());
+            .find(|configured| configured.key() == key)
+        {
+            let allowed = catalog_model_keys(&configured.model_ids);
+            if !allowed.is_empty() {
+                filters.insert(key, CatalogModelFilter::Explicit(allowed));
+            }
         }
     }
-    automatic
+    filters
 }
 
-fn normalized_model_ids(models: &[String]) -> HashSet<String> {
-    crate::catalog::normalize_model_ids(models.to_vec())
+fn catalog_model_keys<'a>(models: impl IntoIterator<Item = &'a String>) -> HashSet<String> {
+    models
         .into_iter()
-        .map(|model| crate::model_id_key(&model))
+        .map(|model| crate::model_id_key(model))
+        .filter(|key| !key.is_empty())
         .collect()
 }
 

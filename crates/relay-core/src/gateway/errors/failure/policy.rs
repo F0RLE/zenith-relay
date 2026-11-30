@@ -44,7 +44,6 @@ pub(crate) fn retryable_failure(
                 | error_codes::UPSTREAM_QUOTA_EXHAUSTED
                 | error_codes::UPSTREAM_MODEL_UNSUPPORTED
                 | error_codes::UPSTREAM_MODEL_CAPACITY
-                | error_codes::UPSTREAM_WEBSOCKET_CONNECTION_LIMIT
                 | error_codes::UPSTREAM_RATE_LIMITED
                 | error_codes::UPSTREAM_REFRESH_TOKEN_REUSED
                 | error_codes::UPSTREAM_REQUEST_TIMEOUT
@@ -98,28 +97,37 @@ pub(crate) fn failure_category_affects_account_state(category: &str) -> bool {
         )
 }
 
-pub(crate) fn failure_category_is_request_terminal(category: &str) -> bool {
+/// These explicit admission refusals take precedence over body-based repairs.
+pub(in crate::gateway) fn blocks_rejection_repair(category: &str) -> bool {
     matches!(
         category,
-        error_codes::UPSTREAM_TOOL_CALL_MISMATCH
-            | error_codes::HTTP_HEADERS_TIMEOUT
-            | error_codes::HTTP_SEND_START_TIMEOUT
-            | error_codes::SIWC_WEBSOCKET_REQUIRED
-            | error_codes::STREAM_EVENT_TOO_LARGE
-            | error_codes::UPSTREAM_TURN_RATE_LIMITED
+        error_codes::UPSTREAM_TURN_RATE_LIMITED
             | error_codes::UPSTREAM_SESSION_BUDGET_EXCEEDED
-            | error_codes::UPSTREAM_SIWC_NOT_ELIGIBLE
-            | error_codes::UPSTREAM_CONTEXT_TOO_LARGE
-            | error_codes::UPSTREAM_ENCRYPTED_CONTENT_INVALID
-            | error_codes::UPSTREAM_INSTRUCTIONS_REQUIRED
-            | error_codes::UPSTREAM_CONTENT_POLICY
-            | error_codes::UPSTREAM_PAYLOAD_TOO_LARGE
-            | error_codes::UPSTREAM_UNSUPPORTED_REQUEST
-            | error_codes::UPSTREAM_WEBSOCKET_UNSUPPORTED
-            | error_codes::UPSTREAM_WEBSOCKET_HANDSHAKE_REJECTED
-            | error_codes::UPSTREAM_INVALID_REQUEST
             | error_codes::UPSTREAM_INVALID_WORKSPACE
             | error_codes::UPSTREAM_ACCESS_PROGRAM_INVALID
             | error_codes::UPSTREAM_ACCESS_PROGRAM_NOT_ENABLED
     )
+}
+
+pub(crate) fn failure_category_is_request_terminal(category: &str) -> bool {
+    blocks_rejection_repair(category)
+        || matches!(
+            category,
+            error_codes::UPSTREAM_TOOL_CALL_MISMATCH
+                | error_codes::HTTP_HEADERS_TIMEOUT
+                | error_codes::HTTP_SEND_START_TIMEOUT
+                | error_codes::SIWC_WEBSOCKET_REQUIRED
+                | error_codes::STREAM_EVENT_TOO_LARGE
+                | error_codes::UPSTREAM_SIWC_NOT_ELIGIBLE
+                | error_codes::UPSTREAM_CONTEXT_TOO_LARGE
+                | error_codes::UPSTREAM_ENCRYPTED_CONTENT_INVALID
+                | error_codes::UPSTREAM_INSTRUCTIONS_REQUIRED
+                | error_codes::UPSTREAM_CONTENT_POLICY
+                | error_codes::UPSTREAM_PAYLOAD_TOO_LARGE
+                | error_codes::UPSTREAM_UNSUPPORTED_REQUEST
+                | error_codes::UPSTREAM_WEBSOCKET_UNSUPPORTED
+                | error_codes::UPSTREAM_WEBSOCKET_CONNECTION_LIMIT
+                | error_codes::UPSTREAM_WEBSOCKET_HANDSHAKE_REJECTED
+                | error_codes::UPSTREAM_INVALID_REQUEST
+        )
 }

@@ -1,6 +1,8 @@
 use super::{ExecutorRoute, GatewayFailure, request_scope};
 use crate::error_codes;
+use crate::gateway::execution::rejection::RejectedRequest;
 use crate::gateway::request::{RequestToolPolicy, ServiceTierPolicy};
+use crate::runtime::CodexBackgroundTask;
 use crate::scheduler::rotation::SharedRequestBudget;
 use crate::usage::ReasoningEffortDiagnostics;
 use crate::{DefaultServiceTier, GatewayRuntime, ToolUseDiagnostics, WireApi};
@@ -10,8 +12,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
 mod continuation;
+mod envelope;
 mod parse;
-pub(super) use parse::valid_stream_id;
+pub(super) use envelope::RequestEnvelope;
 
 #[derive(Clone)]
 pub(super) struct WebsocketAuthorization {
@@ -27,13 +30,13 @@ pub(super) struct PreparedPayload {
     pub(super) native_search_declared: Option<bool>,
 }
 
-#[derive(Clone)]
 pub(super) struct ClientRequest {
     local_key_id: String,
     pub(super) upstream_protocol: crate::UpstreamProtocolPolicy,
     pub(super) tool_policy: RequestToolPolicy,
     pub(super) request_id: String,
     pub(super) budget: SharedRequestBudget,
+    // WebSocket envelope fields are kept separately from the request body.
     request_body: Value,
     pub(super) requested_model: String,
     pub(super) resolved_model: String,
@@ -45,7 +48,7 @@ pub(super) struct ClientRequest {
     pub(super) has_unpaired_tool_output: bool,
     pub(super) prompt_affinity_key: Option<String>,
     pub(super) client_context_id: Option<String>,
-    pub(super) background_kind: Option<&'static str>,
+    pub(super) background_kind: Option<CodexBackgroundTask>,
     pub(super) websocket_authorization: Option<WebsocketAuthorization>,
 }
 
@@ -125,17 +128,13 @@ impl ClientRequest {
         use crate::gateway::execution::compatibility::{RouteCompatibility, incompatible_routes};
         let key = self.key_snapshot(key);
         let started = Instant::now();
-        let mut request = self.request_body.clone();
-        if let Some(object) = request.as_object_mut() {
-            object.remove("type");
-            object.remove("stream_id");
-        }
         let (excluded, admitted, error) = incompatible_routes(RouteCompatibility {
             runtime,
             key: &key,
             model: &self.resolved_model,
             client: WireApi::Responses,
-            request: &request,
+            request: &self.request_body,
+            message_thread: None,
             stream: true,
             tier_policy: &self.service_tier_policy,
             now_ms: crate::unix_time_ms(),
@@ -157,24 +156,18 @@ impl ClientRequest {
         error: crate::AdapterError,
         started: Instant,
     ) -> GatewayFailure {
-        use crate::gateway::execution::compatibility::{RejectedRequest, record_adapter_rejection};
-
-        record_adapter_rejection(
-            runtime,
-            RejectedRequest {
-                request_id: &self.request_id,
-                attempt: 0,
-                local_key_id: &self.local_key_id,
-                requested_model: &self.requested_model,
-                resolved_model: Some(&self.resolved_model),
-                client_context_id: self.client_context_id.as_deref(),
-                wire_api: WireApi::Responses,
-                transport: crate::UsageTransport::Websocket,
-                service_tier: self.service_tier(),
-            },
-            &error,
-            started.elapsed().as_millis() as u64,
-        );
+        RejectedRequest {
+            request_id: &self.request_id,
+            attempt: 0,
+            local_key_id: &self.local_key_id,
+            requested_model: &self.requested_model,
+            resolved_model: Some(&self.resolved_model),
+            client_context_id: self.client_context_id.as_deref(),
+            wire_api: WireApi::Responses,
+            transport: crate::UsageTransport::Websocket,
+            service_tier: self.service_tier(),
+        }
+        .record_adapter(runtime, &error, started);
         GatewayFailure::adapter(error)
     }
 
@@ -264,8 +257,6 @@ impl ClientRequest {
         let request_object = request_body
             .as_object_mut()
             .expect("request object was validated before routing");
-        request_object.remove("type");
-        request_object.remove("stream_id");
         request_object.insert("stream".to_string(), Value::Bool(true));
         serde_json::to_vec(&request_body)
             .map_err(|_| GatewayFailure::invalid_request("request could not be serialized"))
@@ -289,6 +280,9 @@ impl ClientRequest {
             "type".to_string(),
             Value::String("response.create".to_string()),
         );
+        if let Some(stream_id) = &self.stream_id {
+            routed_object.insert("stream_id".to_string(), Value::String(stream_id.clone()));
+        }
         routed_object.insert(
             "model".to_string(),
             Value::String(route.source_model.clone()),

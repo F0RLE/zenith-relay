@@ -1,14 +1,13 @@
 use super::super::continuation::{
     ContinuationState as PreparedContinuation, clear_materialized_continuation,
+    retain_materialized_continuation_owner,
 };
 use super::super::errors::{AttemptFailure, PreservedUpstreamError};
-use super::super::request::unpaired_tool_output_ids;
 use super::{
     AttemptRepairs, detach_encrypted_context_repair_owner, release_encrypted_context_repair_owner,
 };
 use crate::protocol::AdapterError;
 use crate::{ErrorOrigin, GatewayRuntime};
-use serde_json::Value;
 use std::collections::HashSet;
 
 /// Mutable facts owned by one logical request across its candidate attempts.
@@ -30,6 +29,13 @@ pub(super) struct RetryState {
     pub(super) last_adapter_error: Option<AdapterError>,
     pub(super) last_preserved_upstream_error: Option<PreservedUpstreamError>,
     pub(super) window_expired: bool,
+}
+
+impl RetryState {
+    pub(super) fn remember_failure(&mut self, failure: AttemptFailure, origin: ErrorOrigin) {
+        self.last_failure = Some(failure);
+        self.last_failure_origin = origin;
+    }
 }
 
 #[derive(Clone)]
@@ -84,6 +90,13 @@ impl ContinuationState {
         );
     }
 
+    pub(super) fn retain_materialized_owner(&mut self) {
+        retain_materialized_continuation_owner(
+            &mut self.requires_affinity_owner,
+            &mut self.has_unpaired_tool_output,
+        );
+    }
+
     pub(super) fn release_repair_owner(&mut self, runtime: &GatewayRuntime) {
         release_encrypted_context_repair_owner(
             &mut self.repairs,
@@ -115,24 +128,6 @@ impl From<PreparedContinuation> for ContinuationState {
 }
 
 impl AttemptState {
-    pub(super) fn new(
-        attempt_offset: u16,
-        response_affinity_key: Option<String>,
-        requires_affinity_owner: bool,
-        request: &Value,
-    ) -> Self {
-        Self::with_continuation(
-            attempt_offset,
-            ContinuationState {
-                response_affinity_key,
-                requires_affinity_owner,
-                has_unpaired_tool_output: !unpaired_tool_output_ids(request).is_empty(),
-                confirmed_response_missing: false,
-                repairs: AttemptRepairs::default(),
-            },
-        )
-    }
-
     pub(super) fn from_prepared(continuation: PreparedContinuation) -> Self {
         Self::with_continuation(0, continuation.into())
     }

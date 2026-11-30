@@ -5,6 +5,36 @@ use serde_json::json;
 mod catalog_paths;
 
 #[test]
+fn snapshot_keeps_endpoint_evidence_when_a_saved_binding_is_invalid() {
+    let models = ["synthetic-model".into()];
+    let config = SourceProtocolConfig {
+        revision: 17,
+        endpoint_hint: Some(WireApi::Responses),
+        ..Default::default()
+    };
+    let mut binding = SourceProtocolBinding::legacy(WireApi::Responses, &models);
+    binding.cache_write_ttl = CacheWriteTtl::FiveMinutes;
+
+    let snapshot = config.resolve_snapshot(
+        "https://source.example.test/v1",
+        &models,
+        &[binding],
+        WireApi::Responses,
+        None,
+    );
+
+    assert!(snapshot.bindings.is_err());
+    assert_eq!(snapshot.config.revision, config.revision);
+    assert_eq!(snapshot.config.endpoint_hint, config.endpoint_hint);
+    let [endpoint] = snapshot.config.capabilities.as_slice() else {
+        panic!("expected the pinned endpoint observation");
+    };
+    assert_eq!(endpoint.model_id, models[0]);
+    assert_eq!(endpoint.origin, CapabilityOrigin::EndpointUrl);
+    assert_eq!(endpoint.status, CapabilityStatus::Declared);
+}
+
+#[test]
 fn explicit_endpoint_exclusions_survive_refresh_reload_and_timestamp_order() {
     let model = "synthetic-model";
     for (manual_status, catalog_status) in [
@@ -229,27 +259,38 @@ fn explicit_feature_exclusions_survive_discovery_and_reload() {
 }
 
 #[test]
-fn interactions_is_an_explicit_native_contract_not_a_generate_content_alias() {
+fn interactions_is_an_explicit_upstream_contract_not_a_generate_content_alias() {
     let models = vec!["synthetic-model".into()];
     let generate_url = "https://example.test/v1beta/models/synthetic-model:generateContent";
     let generate = SourceProtocolConfig::automatic(generate_url)
         .resolve(generate_url, &models, &[], WireApi::Gemini)
         .unwrap();
+    assert!(generate.iter().all(
+        |route| route.adapter.upstream_protocol(route.wire_api).wire_api() == WireApi::Gemini
+    ));
     assert!(
         generate
             .iter()
-            .all(|route| route.wire_api != WireApi::GeminiInteractions)
+            .any(|route| route.wire_api == WireApi::GeminiInteractions)
     );
     let interactions_url = "https://example.test/v1beta/interactions";
     let interactions = SourceProtocolConfig::automatic(interactions_url)
         .resolve(interactions_url, &models, &[], WireApi::GeminiInteractions)
         .unwrap();
-    assert_eq!(interactions.len(), 1);
-    assert_eq!(interactions[0].wire_api, WireApi::GeminiInteractions);
-    assert!(interactions[0].adapter.is_passthrough());
-    for other in WireApi::ALL {
-        assert!(SourceAdapter::between(other, WireApi::GeminiInteractions).is_none());
-        assert!(SourceAdapter::between(WireApi::GeminiInteractions, other).is_none());
+    assert_eq!(interactions.len(), WireApi::ALL_NATIVE.len());
+    for client in WireApi::ALL_NATIVE {
+        let route = interactions
+            .iter()
+            .find(|route| route.wire_api == client)
+            .unwrap();
+        assert_eq!(
+            route.adapter.upstream_protocol(client).wire_api(),
+            WireApi::GeminiInteractions
+        );
+        assert_eq!(
+            route.adapter.is_passthrough(),
+            client == WireApi::GeminiInteractions
+        );
     }
 }
 
@@ -260,7 +301,7 @@ fn catalog_models_are_routable_without_generation_probes() {
     let routes = config
         .resolve("https://example.test/v1", &models, &[], WireApi::Responses)
         .unwrap();
-    assert_eq!(routes.len(), 4);
+    assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());
     assert!(routes.iter().all(|route| route.model_ids == models));
     assert!(
         catalog_capabilities(
@@ -297,7 +338,7 @@ fn legacy_configuration_uses_automatic_routes() {
             WireApi::Responses,
         )
         .unwrap();
-    assert_eq!(routes.len(), WireApi::ALL.len());
+    assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());
     assert!(routes.iter().all(|route| route.model_ids == ["gpt-test"]));
 }
 
@@ -354,7 +395,7 @@ fn legacy_bridge_supplies_physical_protocol_without_restricting_clients() {
         let routes = SourceProtocolConfig::automatic(url)
             .resolve(url, &["future-model".into()], &legacy, WireApi::Responses)
             .unwrap();
-        assert_eq!(routes.len(), WireApi::ALL.len());
+        assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());
         assert!(routes.iter().all(|route| {
             route.model_ids == ["future-model"]
                 && route.adapter.upstream_protocol(route.wire_api).wire_api() == upstream
@@ -409,7 +450,7 @@ fn endpoint_metadata_and_gemini_methods_are_scoped_declarations() {
             WireApi::Gemini,
         )
         .unwrap();
-    assert_eq!(routes.len(), 4);
+    assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());
     assert!(routes.iter().all(|route| route.model_ids == ["test"]));
 }
 
@@ -428,7 +469,7 @@ fn one_model_retains_all_declared_upstream_contracts_across_clients() {
     let routes = config
         .resolve("https://example.test/v1", &models, &[], WireApi::Responses)
         .unwrap();
-    assert_eq!(routes.len(), WireApi::ALL.len() * 2);
+    assert_eq!(routes.len(), WireApi::ALL_NATIVE.len() * 2);
     let upstreams = routes
         .iter()
         .map(|route| route.adapter.upstream_protocol(route.wire_api).wire_api())
@@ -509,7 +550,7 @@ fn failed_generation_probe_does_not_remove_catalog_models() {
     let resolved = config
         .resolve("https://example.test/v1", &models, &[], WireApi::Responses)
         .unwrap();
-    assert_eq!(resolved.len(), 4);
+    assert_eq!(resolved.len(), WireApi::ALL_NATIVE.len());
     assert!(resolved.iter().all(|route| route.model_ids == ["test"]));
     assert!(
         resolved
@@ -589,7 +630,7 @@ fn stored_participant_features_do_not_override_endpoint_identity() {
             WireApi::Responses,
         )
         .unwrap();
-    assert_eq!(routes.len(), 4);
+    assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());
     assert!(routes.iter().all(
         |route| route.adapter.upstream_protocol(route.wire_api).wire_api() == WireApi::Messages
     ));
@@ -643,6 +684,44 @@ fn explicit_endpoint_and_service_profile_do_not_match_lookalikes() {
 }
 
 #[test]
+fn protocol_specific_roots_require_the_documented_origin_and_path() {
+    for (url, expected) in [
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            Some(WireApi::ChatCompletions),
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/models",
+            Some(WireApi::ChatCompletions),
+        ),
+        (
+            "https://api.deepseek.com/anthropic",
+            Some(WireApi::Messages),
+        ),
+        (
+            "https://api.deepseek.com/anthropic/v1/",
+            Some(WireApi::Messages),
+        ),
+        ("https://generativelanguage.googleapis.com/v1beta", None),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/other",
+            None,
+        ),
+        (
+            "https://generativelanguage.googleapis.com:8443/v1beta/openai/",
+            None,
+        ),
+        (
+            "https://generativelanguage.googleapis.com.example.test/v1beta/openai/",
+            None,
+        ),
+        ("https://example.test/anthropic", None),
+    ] {
+        assert_eq!(endpoint_url_protocol(url), expected, "{url}");
+    }
+}
+
+#[test]
 fn known_multi_protocol_service_declares_its_generation_endpoints() {
     let models = vec![
         "gpt-5.6-sol".into(),
@@ -672,8 +751,8 @@ fn known_multi_protocol_service_declares_its_generation_endpoints() {
         )
         .unwrap();
 
-    assert_eq!(routes.len(), WireApi::ALL.len() * WireApi::ALL.len());
-    for client in WireApi::ALL {
+    assert_eq!(routes.len(), WireApi::ALL.len() * WireApi::ALL_NATIVE.len());
+    for client in WireApi::ALL_NATIVE {
         let client_routes = routes
             .iter()
             .filter(|route| route.wire_api == client)
@@ -702,7 +781,7 @@ fn direct_anthropic_service_uses_messages_for_every_client_contract() {
         )
         .unwrap();
 
-    assert_eq!(routes.len(), WireApi::ALL.len());
+    assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());
     assert!(routes.iter().all(|route| {
         route.adapter.upstream_protocol(route.wire_api).wire_api() == WireApi::Messages
     }));
@@ -722,7 +801,7 @@ fn direct_gemini_service_uses_generate_content_for_every_client_contract() {
         )
         .unwrap();
 
-    assert_eq!(routes.len(), WireApi::ALL.len());
+    assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());
     assert!(routes.iter().all(|route| {
         route.adapter.upstream_protocol(route.wire_api).wire_api() == WireApi::Gemini
     }));
@@ -779,7 +858,7 @@ fn catalog_preferences_never_create_support_on_an_unknown_reseller() {
             .filter(|route| route.model_ids.iter().any(|id| id == model))
             .map(|route| route.wire_api)
             .collect::<BTreeSet<_>>();
-        assert_eq!(clients.len(), WireApi::ALL.len(), "{model}");
+        assert_eq!(clients.len(), WireApi::ALL_NATIVE.len(), "{model}");
     }
 }
 
@@ -818,7 +897,7 @@ fn explicit_source_endpoint_takes_priority_over_manufacturer_hint() {
         upstreams(&routes, "claude-test"),
         BTreeSet::from([WireApi::ChatCompletions])
     );
-    assert_eq!(routes.len(), WireApi::ALL.len());
+    assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());
 }
 
 #[test]

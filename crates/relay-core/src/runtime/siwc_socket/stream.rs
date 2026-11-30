@@ -85,12 +85,14 @@ impl PendingSocket {
                             .map_err(|_| SiwcStreamError::Heartbeat)?;
                         continue;
                     }
-                    Message::Close { .. } => return Err(SiwcStreamError::PeerClosed),
+                    Message::Close { .. } => {
+                        state.peer_close.observe();
+                        return Err(SiwcStreamError::PeerClosed);
+                    }
                     Message::Binary(_) => return Err(SiwcStreamError::UnexpectedFrame),
                 };
                 let event =
                     crate::strict_json::parse(&text).map_err(|_| SiwcStreamError::InvalidJson)?;
-                state.observe_response_identity(&event)?;
                 let kind = event
                     .get("type")
                     .and_then(Value::as_str)
@@ -100,6 +102,9 @@ impl PendingSocket {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
                 {
                     return Err(SiwcStreamError::InvalidEventType);
+                }
+                if !state.accept_response_identity(&event)? {
+                    continue;
                 }
                 state
                     .completed_output
@@ -155,7 +160,8 @@ impl PendingSocket {
         Ok(response)
     }
 
-    fn observe_response_identity(&mut self, event: &Value) -> Result<(), SiwcStreamError> {
+    fn accept_response_identity(&mut self, event: &Value) -> Result<bool, SiwcStreamError> {
+        let mut observed = None;
         for id in [
             event.get("response_id"),
             event
@@ -169,15 +175,30 @@ impl PendingSocket {
                 .as_str()
                 .filter(|id| !id.is_empty() && id.len() <= 256)
                 .ok_or(SiwcStreamError::InvalidResponseId)?;
-            if self
-                .response_id
-                .as_ref()
-                .is_some_and(|expected| expected != id)
-            {
+            if observed.replace(id).is_some_and(|first| first != id) {
                 return Err(SiwcStreamError::ResponseIdChanged);
             }
-            self.response_id.get_or_insert_with(|| id.to_owned());
         }
-        Ok(())
+        let Some(id) = observed else {
+            return Ok(true);
+        };
+        // A late frame from the previous turn cannot own this stream or its replay state.
+        if self
+            .connection
+            .checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| checkpoint.response_id == id)
+        {
+            return Ok(false);
+        }
+        if self
+            .response_id
+            .as_deref()
+            .is_some_and(|expected| expected != id)
+        {
+            return Err(SiwcStreamError::ResponseIdChanged);
+        }
+        self.response_id.get_or_insert_with(|| id.to_owned());
+        Ok(true)
     }
 }

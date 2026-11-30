@@ -18,6 +18,7 @@ pub enum ReauthReason {
     InvalidatedRefreshToken,
     AccessTokenExpired,
     TokenRotationRecoveryRequired,
+    ImportedConnection,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

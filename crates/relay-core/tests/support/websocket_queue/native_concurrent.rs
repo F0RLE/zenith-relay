@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "native_concurrent/authorization.rs"]
 mod authorization;
+#[path = "native_concurrent/capacity.rs"]
+mod capacity;
 #[path = "native_concurrent/default_errors.rs"]
 mod default_errors;
 #[path = "native_concurrent/notifications.rs"]
@@ -18,6 +20,7 @@ struct NativeProbe {
     requests: Arc<Mutex<Vec<Value>>>,
     sockets: Arc<Mutex<Vec<EventSender>>>,
     reject_upgrades: Arc<std::sync::atomic::AtomicBool>,
+    next_upgrade_error: Arc<Mutex<Option<(StatusCode, Value)>>>,
     http_requests: Arc<Mutex<Vec<Value>>>,
     headers: Arc<Mutex<Vec<HeaderMap>>>,
 }
@@ -82,6 +85,11 @@ async fn fixture_with_startup(eager_startup: bool) -> (TestServer, NativeProbe) 
         move |upgrade: WebSocketUpgrade, headers: HeaderMap| {
             let probe = probe.clone();
             async move {
+                if let Some((status, error)) = probe.next_upgrade_error.lock().unwrap().take() {
+                    return Response::builder().status(status)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(error.to_string())).unwrap();
+                }
                 if probe.reject_upgrades.load(Ordering::SeqCst) {
                     return Response::builder().status(StatusCode::METHOD_NOT_ALLOWED).body(Body::empty()).unwrap();
                 }
@@ -214,8 +222,17 @@ async fn websocket_native_bootstrap_disconnect_releases_all_unacknowledged_owner
 }
 
 async fn gateway_for(upstream: &TestServer) -> (TestServer, Arc<Mutex<Vec<UsageEvent>>>) {
+    gateway_for_models(upstream, &[MODEL]).await
+}
+
+async fn gateway_for_models(
+    upstream: &TestServer,
+    models: &[&str],
+) -> (TestServer, Arc<Mutex<Vec<UsageEvent>>>) {
+    let mut upstream_source = source("native-concurrent", upstream, "synthetic-key", 10);
+    upstream_source.source.models = models.iter().map(|model| (*model).into()).collect();
     let (gateway, events, _, _) = spawn_mixed_gateway(
-        vec![source("native-concurrent", upstream, "synthetic-key", 10)],
+        vec![upstream_source],
         vec![],
         vec![mixed_key(None, None)],
         Arc::new(TokenAuthority::new(4).unwrap()),
@@ -224,6 +241,83 @@ async fn gateway_for(upstream: &TestServer) -> (TestServer, Arc<Mutex<Vec<UsageE
     )
     .await;
     (gateway, events)
+}
+
+#[tokio::test]
+async fn websocket_missing_parent_repair_distinguishes_upgrade_and_dispatched_attempts() {
+    for after_dispatch in [false, true] {
+        let (upstream, probe) = fixture_with_startup(false).await;
+        let (gateway, events) = gateway_for(&upstream).await;
+        let mut socket = connect(&gateway).await;
+        socket.send(create(0, Some("source"))).await.unwrap();
+        probe.wait_requests(1).await;
+        probe.complete(Some("source"), "native-0", 2);
+        assert_eq!(
+            receive_websocket_json(&mut socket).await["type"],
+            "response.completed"
+        );
+        probe.wait_settled(&gateway).await;
+
+        let mut rejection = json!({"error":{
+            "code":"previous_response_not_found",
+            "message":"Synthetic missing parent"
+        }});
+        if !after_dispatch {
+            drop(socket);
+            *probe.next_upgrade_error.lock().unwrap() =
+                Some((StatusCode::CONFLICT, rejection.clone()));
+            socket = connect(&gateway).await;
+        }
+        continuation(&mut socket, "source", "synthetic continuation").await;
+        if after_dispatch {
+            probe.wait_requests(2).await;
+            assert_eq!(
+                probe.requests.lock().unwrap()[1]["previous_response_id"],
+                "native-0"
+            );
+            rejection["type"] = json!("error");
+            rejection["status"] = json!(400);
+            rejection["stream_id"] = json!("source");
+            rejection["usage"] = json!({"input_tokens":3,"output_tokens":0});
+            probe.emit(rejection);
+        }
+
+        let attempts = 2 + usize::from(after_dispatch);
+        probe.wait_requests(attempts).await;
+        {
+            let requests = probe.requests.lock().unwrap();
+            let replay = &requests[attempts - 1];
+            assert!(
+                replay
+                    .get("previous_response_id")
+                    .is_none_or(Value::is_null)
+            );
+            let input = replay["input"].as_array().unwrap();
+            assert_eq!(input.len(), 3);
+            assert_eq!(input[1]["role"], "assistant");
+            assert_eq!(input[2]["content"], "synthetic continuation");
+        }
+        probe.complete(Some("source"), "recovered", 5);
+        assert_eq!(
+            receive_websocket_json(&mut socket).await["response"]["id"],
+            "recovered"
+        );
+        probe.wait_settled(&gateway).await;
+        assert_eq!(probe.requests.lock().unwrap().len(), attempts);
+        assert!(probe.http_requests.lock().unwrap().is_empty());
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events[1].error_category.as_deref(),
+            Some("response_affinity_miss")
+        );
+        assert_eq!(events[1].request_id, events[2].request_id);
+        assert_eq!(events[1].attempt, u16::from(after_dispatch));
+        assert_eq!(events[1].input_tokens, after_dispatch.then_some(3));
+        assert!(events[2].success);
+        assert_eq!(events[2].attempt, 1 + u16::from(after_dispatch));
+        assert_eq!(events[2].input_tokens, Some(5));
+    }
 }
 
 #[tokio::test]
@@ -333,8 +427,13 @@ async fn websocket_native_bootstrap_bounds_setup_frames_and_releases_all_owners(
         socket.send(create(index, Some(lane))).await.unwrap();
     }
     probe.wait_requests(2).await;
-    for _ in 0..=1024 {
-        probe.emit(json!({"type":"response.created","stream_id":"a","response":{"id":"native-0","status":"in_progress","output":[]}}));
+    for index in 0..=1024 {
+        probe.emit(
+            json!({"type":"response.created","stream_id":"a","response":{
+                "id":"native-0","status":"in_progress","output":[],
+                "usage":{"input_tokens":index,"output_tokens":0}
+            }}),
+        );
     }
     let mut lanes = BTreeSet::new();
     for _ in 0..2 {
@@ -345,7 +444,15 @@ async fn websocket_native_bootstrap_bounds_setup_frames_and_releases_all_owners(
     assert_eq!(lanes, BTreeSet::from(["a".into(), "b".into()]));
     probe.wait_settled(&gateway).await;
     assert_eq!(probe.requests.lock().unwrap().len(), 2);
-    assert_eq!(events.lock().unwrap().len(), 2);
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|event| event.input_tokens)
+            .collect::<Vec<_>>(),
+        [1024]
+    );
 }
 
 #[tokio::test]
@@ -968,4 +1075,66 @@ async fn websocket_native_concurrent_late_parent_cannot_claim_an_unidentified_si
     assert_eq!(events[0].input_tokens, Some(2));
     assert_eq!(events[1].input_tokens, Some(4));
     assert!(events.iter().all(|event| event.success));
+}
+
+#[tokio::test]
+async fn websocket_native_late_parent_cannot_claim_a_same_lane_continuation() {
+    for lane in [None, Some("source")] {
+        let (upstream, probe) = fixture_with_startup(false).await;
+        let (gateway, events) = gateway_for(&upstream).await;
+        let mut socket = connect(&gateway).await;
+        socket.send(create(0, lane)).await.unwrap();
+        probe.wait_requests(1).await;
+        probe.complete(lane, "native-0", 2);
+        assert_eq!(
+            receive_websocket_json(&mut socket).await["response"]["id"],
+            "native-0"
+        );
+
+        let mut request = json!({
+            "type":"response.create", "model":MODEL, "store":false,
+            "previous_response_id":"native-0",
+            "input":[{"role":"user","content":"synthetic continuation"}]
+        });
+        if let Some(lane) = lane {
+            request["stream_id"] = json!(lane);
+        }
+        socket
+            .send(ClientWsMessage::Text(request.to_string()))
+            .await
+            .unwrap();
+        probe.wait_requests(2).await;
+        assert_eq!(
+            probe.requests.lock().unwrap()[1]["previous_response_id"],
+            "native-0"
+        );
+        probe.complete(lane, "native-0", 999);
+        let mut child = json!({"type":"response.created", "response":{
+            "id":"native-1", "status":"in_progress", "output":[]
+        }});
+        if let Some(lane) = lane {
+            child["stream_id"] = json!(lane);
+        }
+        probe.emit(child);
+        probe.complete(lane, "native-1", 4);
+        created(&mut socket, lane, 1).await;
+        assert_eq!(
+            receive_websocket_json(&mut socket).await["response"]["id"],
+            "native-1"
+        );
+        probe.wait_settled(&gateway).await;
+        assert_eq!(probe.requests.lock().unwrap().len(), 2);
+        assert_eq!(probe.sockets.lock().unwrap().len(), 1);
+        assert!(probe.http_requests.lock().unwrap().is_empty());
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_ne!(events[0].request_id, events[1].request_id);
+        assert_eq!(events[0].input_tokens, Some(2));
+        assert_eq!(events[1].input_tokens, Some(4));
+        assert!(
+            events
+                .iter()
+                .all(|event| event.success && event.attempt == 1)
+        );
+    }
 }

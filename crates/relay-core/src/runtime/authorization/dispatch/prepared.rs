@@ -57,7 +57,7 @@ impl PreparedAuthorization {
                 _plan: None,
             });
         }
-        runtime.source_state.candidate_bindings.get(candidate_id)?;
+        runtime.source_state.candidate(candidate_id)?;
         Some(PreparedAuthorizationDispatchGuard {
             _token: None,
             _agent: None,

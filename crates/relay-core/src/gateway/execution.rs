@@ -2,62 +2,35 @@ mod account;
 pub(in crate::gateway) mod basis_points;
 mod client;
 pub(in crate::gateway) mod compatibility;
+mod dispatch;
+pub(in crate::gateway) mod rejection;
+mod repair;
 mod request;
+mod selection;
 mod state;
 
 pub(super) use account::{AccountExecution, execute_account_endpoint};
 pub(super) use client::execute_reserved_client_request;
 pub(super) use client::{RoutedCompactionRequest, RoutedRequestIdentity};
 pub(super) use client::{execute_client_request, execute_gemini_client_request};
+pub(super) use repair::{AttemptRepairs, HistoryStream, settle_repaired_candidate};
 pub(super) use request::ReservedCandidate;
+pub(super) use selection::CandidateRecovery;
 pub(super) use state::ContinuationRecovery;
 
 use super::errors::{
     AttemptFailure, PreservedUpstreamError, api_error_with_origin_and_category, cooldown_error,
 };
-use super::errors::{
-    responses_custom_tool_item_id_requires_ctc_prefix,
-    responses_function_item_id_requires_fc_prefix, responses_message_item_id_requires_msg_prefix,
-    responses_tool_search_item_id_requires_tsc_prefix,
-};
 use super::now_ms;
 use super::request::response_tool_call_ids;
-use super::response::response_id_from_bytes;
+use super::response::response_id;
 use crate::ErrorOrigin;
 use crate::WireApi;
 use crate::error_codes;
-use crate::protocol::{
-    remove_item_prefixed_message_ids, repair_call_prefixed_function_item_ids,
-    repair_custom_tool_item_ids, repair_tool_search_item_ids,
-};
-use crate::runtime::{AuthenticatedKey, GatewayRuntime};
-use crate::scheduler::rotation::RotationOperation;
+use crate::runtime::{AdmissionRoute, GatewayRuntime};
 use axum::body::Body;
 use axum::http::{HeaderValue, Response, StatusCode};
 use serde_json::Value;
-use std::collections::HashSet;
-
-/// One-shot request repairs shared by ordinary and account execution.
-///
-/// Each flag records that its repair already ran for this request. The attempt
-/// loop owns the value; failure, selection, and stream steps borrow it.
-#[derive(Clone, Default)]
-pub(super) struct AttemptRepairs {
-    pub(super) native_replay: bool,
-    pub(super) function_item_id: bool,
-    pub(super) custom_tool_item_id: bool,
-    pub(super) tool_search_item_id: bool,
-    pub(super) message_item_id: bool,
-    pub(super) legacy_call_id: bool,
-    pub(super) model_switch_reset: bool,
-    pub(super) stale_tool_history: bool,
-    pub(super) quota_yield: bool,
-    /// An account rejected encrypted Responses history and received one cleanup retry.
-    pub(super) encrypted_context: bool,
-    /// Volatile owner binding used to keep that cleanup retry on the same
-    /// account when the incoming history has no response id of its own.
-    pub(super) encrypted_context_repair_key: Option<String>,
-}
 
 /// Keep an encrypted-history cleanup retry on the account that rejected the
 /// foreign ciphertext. Provider history may not carry a Relay response id, so
@@ -224,96 +197,14 @@ pub(super) fn reset_materialized_continuation_for_owner_retry(
     true
 }
 
-/// Accepts one pre-output request repair and lets the same candidate be selected again.
-///
-/// The predicate and mutation stay with the caller so a failed repair does not
-/// consume the one-shot flag. A successful repair only permits the same member
-/// again. The caller closes a started lease with `settle_rotation_repair`
-/// before continuing; dropping it records an unknown outcome and stops retry.
-pub(super) fn repair_once(
-    attempted: &mut bool,
-    eligible: bool,
-    tried: &mut HashSet<String>,
-    candidate_id: &str,
-    lease: &crate::runtime::CandidateLease,
-    repair: impl FnOnce() -> bool,
-) -> bool {
-    if *attempted || !eligible || !repair() {
-        return false;
-    }
-    *attempted = true;
-    tried.remove(candidate_id);
-    lease.allow_rotation_repair();
-    true
-}
-
-/// One-shot flags for Responses item-id repairs.
-pub(super) struct ResponsesItemPrefixRepairs<'a> {
-    pub(super) function_ids: &'a mut bool,
-    pub(super) custom_tool_ids: &'a mut bool,
-    pub(super) tool_search_ids: &'a mut bool,
-    pub(super) message_ids: &'a mut bool,
-}
-
-/// Repairs call/search/message item IDs, at most one namespace per rejection.
-///
-/// `enabled` is false for an adapted ordinary request. Account execution and
-/// WebSocket are already native Responses, so they pass true. The caller still
-/// settles the lease: a proven repair is not a route failure, so it must be
-/// closed with `settle_rotation_repair` before any rejection settlement.
-pub(super) fn repair_responses_item_prefixes(
-    request: &mut Value,
-    error_response_body: &[u8],
-    enabled: bool,
-    repairs: &mut ResponsesItemPrefixRepairs<'_>,
-    tried: &mut HashSet<String>,
-    candidate_id: &str,
-    lease: &crate::runtime::CandidateLease,
-) -> bool {
-    enabled
-        && (repair_once(
-            repairs.function_ids,
-            responses_function_item_id_requires_fc_prefix(error_response_body),
-            tried,
-            candidate_id,
-            lease,
-            || repair_call_prefixed_function_item_ids(request),
-        ) || repair_once(
-            repairs.custom_tool_ids,
-            responses_custom_tool_item_id_requires_ctc_prefix(error_response_body),
-            tried,
-            candidate_id,
-            lease,
-            || repair_custom_tool_item_ids(request),
-        ) || repair_once(
-            repairs.tool_search_ids,
-            responses_tool_search_item_id_requires_tsc_prefix(error_response_body),
-            tried,
-            candidate_id,
-            lease,
-            || repair_tool_search_item_ids(request),
-        ) || repair_once(
-            repairs.message_ids,
-            responses_message_item_id_requires_msg_prefix(error_response_body),
-            tried,
-            candidate_id,
-            lease,
-            || remove_item_prefixed_message_ids(request),
-        ))
-}
-
 /// Builds the final response after all pre-output route attempts are exhausted.
 /// Account and ordinary client execution use the same cooldown and preserved
 /// provider-error policy; keeping it here prevents the two retry loops from
 /// drifting apart.
 pub(super) struct RequestFailureInput<'a> {
     pub(super) runtime: &'a GatewayRuntime,
-    pub(super) key: &'a AuthenticatedKey,
-    pub(super) resolved_model: &'a str,
-    pub(super) protocols: &'a [crate::WireApi],
-    pub(super) operation: RotationOperation,
-    pub(super) exclusions: &'a HashSet<String>,
-    pub(super) response_affinity_key: Option<&'a str>,
+    pub(super) budget: &'a crate::scheduler::rotation::SharedRequestBudget,
+    pub(super) route: AdmissionRoute<'a>,
     pub(super) failure: AttemptFailure,
     pub(super) preserved: Option<&'a PreservedUpstreamError>,
     pub(super) failure_origin: ErrorOrigin,
@@ -325,35 +216,36 @@ pub(super) fn finish_request_failure(
 ) -> Response<Body> {
     let RequestFailureInput {
         runtime,
-        key,
-        resolved_model,
-        protocols,
-        operation,
-        exclusions,
-        response_affinity_key,
+        budget,
+        route,
         failure,
         preserved,
         failure_origin,
         request_id,
     } = request_failure_input;
+    if failure.category == error_codes::UPSTREAM_RATE_LIMITED
+        && let Some(due) = budget.repeated_tpm_not_before()
+    {
+        let mut response = attempt_error_response(failure, preserved, failure_origin, request_id);
+        let delay = due.saturating_duration_since(tokio::time::Instant::now());
+        let seconds = delay
+            .as_secs()
+            .saturating_add(u64::from(delay.subsec_nanos() > 0));
+        extend_response_retry_after(&mut response, seconds.max(1));
+        return response;
+    }
     if failure.status == StatusCode::TOO_MANY_REQUESTS
         && super::errors::failure_category_requires_cooldown(failure.category)
-        && let Some((retry_at, reason)) = runtime.all_applicable_cooldown(
-            key,
-            resolved_model,
-            protocols,
-            exclusions,
-            response_affinity_key,
-            now_ms(),
-            operation,
-        )
+        && let Some((retry_at, reason)) = runtime.all_applicable_cooldown(route, now_ms())
     {
-        return cooldown_error(
+        let mut response = cooldown_error(
             retry_at,
             Some(&failure),
             reason.is_rate_limit(),
             failure_origin,
         );
+        apply_attempt_retry_headers(&mut response, &failure, failure_origin);
+        return response;
     }
     attempt_error_response(failure, preserved, failure_origin, request_id)
 }
@@ -391,156 +283,69 @@ pub(super) fn attempt_error_response(
             Some(request_id),
         )
     };
-    // A request-local limit can carry Retry-After without creating any pool cooldown.
-    if failure.status == StatusCode::TOO_MANY_REQUESTS
-        && let Some(clock) = failure
-            .cooldown_hint
-            .retry_clock_for_account(failure_origin == ErrorOrigin::Account)
-    {
-        let delay = clock.not_before_ms.saturating_sub(now_ms());
-        let seconds = delay
-            .saturating_add(999)
-            .checked_div(1_000)
-            .unwrap_or(0)
-            .max(1);
-        if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
-            response
-                .headers_mut()
-                .insert(axum::http::header::RETRY_AFTER, value);
-        }
-    }
+    apply_attempt_retry_headers(&mut response, &failure, failure_origin);
     response
 }
 
-pub(super) struct CandidateRetryContext<'a> {
-    pub(super) runtime: &'a GatewayRuntime,
-    pub(super) key: &'a AuthenticatedKey,
-    pub(super) resolved_model: &'a str,
-    pub(super) protocols: &'a [crate::WireApi],
-    pub(super) operation: RotationOperation,
-    pub(super) exclusions: &'a HashSet<String>,
+fn apply_attempt_retry_headers(
+    response: &mut Response<Body>,
+    failure: &AttemptFailure,
+    origin: ErrorOrigin,
+) {
+    let hint = &failure.cooldown_hint;
+    if let Some(retry_at_ms) = hint.client_retry_at_ms(
+        failure.status == StatusCode::TOO_MANY_REQUESTS,
+        origin == ErrorOrigin::Account,
+    ) {
+        let delay = retry_at_ms.saturating_sub(now_ms());
+        extend_response_retry_after(response, delay.div_ceil(1_000));
+    }
+    super::response::attach_retry_advice(response, failure.downstream_retry_advice());
 }
 
-/// Await the sole scheduler's next actionable event without a reservation.
-/// Attempt counts and the monotonic window belong to the incoming request,
-/// not a second recovery state machine created by each transport driver.
-pub(super) async fn wait_for_recovery(
-    budget: &crate::scheduler::rotation::SharedRequestBudget,
-    context: &CandidateRetryContext<'_>,
-    tried: &mut HashSet<String>,
-    response_affinity_key: Option<&str>,
-) -> bool {
-    if !budget.can_dispatch() {
-        return false;
-    }
-    // Only an actionable recovery opens the retry window. A plain no-route
-    // result must not start it before the first safe rejection/wait.
-    if context
-        .runtime
-        .recovery_retry_at(
-            context.key,
-            context.resolved_model,
-            context.protocols,
-            context.exclusions,
-            response_affinity_key,
-            now_ms(),
-            context.operation,
-        )
-        .is_none()
+fn extend_response_retry_after(response: &mut Response<Body>, seconds: u64) {
+    use axum::http::header::RETRY_AFTER;
+    let headers = response.headers_mut();
+    if headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+        .is_none_or(|current| current < seconds)
     {
-        return false;
+        headers.insert(RETRY_AFTER, HeaderValue::from(seconds));
     }
-    let deadline = budget.retry_wait_deadline(context.runtime.route_recovery_window_ms());
-    if !context
-        .runtime
-        .wait_for_recovery_event(
-            context.key,
-            context.resolved_model,
-            context.protocols,
-            context.exclusions,
-            response_affinity_key,
-            context.operation,
-            budget,
-            Some(deadline),
-            false,
-        )
-        .await
-    {
-        return false;
-    }
-    tried.clone_from(context.exclusions);
-    budget.begin_recovery_pass();
-    true
-}
-
-pub(super) async fn wait_for_candidate_retry(
-    budget: &crate::scheduler::rotation::SharedRequestBudget,
-    context: &CandidateRetryContext<'_>,
-    tried: &mut HashSet<String>,
-    response_affinity_key: Option<&str>,
-) -> bool {
-    tried.clone_from(context.exclusions);
-    let ready = context
-        .runtime
-        .wait_for_recovery_event(
-            context.key,
-            context.resolved_model,
-            context.protocols,
-            context.exclusions,
-            response_affinity_key,
-            context.operation,
-            budget,
-            None,
-            true,
-        )
-        .await;
-    if ready {
-        budget.begin_recovery_pass();
-    }
-    ready
 }
 
 /// Records affinity for one completed Responses body.
 ///
-/// The body is parsed once. Replay capture is optional: a native passthrough
-/// keeps the materialized turn, and an adapted body still records tool-call
-/// and response affinity. Account execution always captures because that route
-/// is already native Responses. Usage emission and lease settlement stay with
-/// the caller; those two paths close the lease in opposite orders.
+/// A native passthrough can keep the materialized turn. An adapted turn still
+/// records the response and tool-call owners.
 pub(super) fn bind_responses_turn(
     runtime: &GatewayRuntime,
     local_key_id: &str,
     route: &crate::runtime::ExecutorRoute,
     request: &Value,
     source_model: &str,
-    response_body: &[u8],
+    response: &Value,
     capture_replay: bool,
 ) {
-    if let Ok(response) = serde_json::from_slice::<Value>(response_body) {
-        if crate::protocol::completion::ResponseCompletion::for_protocol(
-            WireApi::Responses,
-            &response,
-        ) != crate::protocol::completion::ResponseCompletion::Completed
-        {
-            return;
-        }
-        if capture_replay {
-            runtime.capture_native_responses_replay(
-                local_key_id,
-                &route.candidate_id,
-                request,
-                source_model,
-                &response,
-                now_ms(),
-            );
-        }
-        for call_id in response_tool_call_ids(&response) {
-            runtime.bind_tool_call_route_affinity(local_key_id, &call_id, route, now_ms());
-        }
-        runtime.bind_response_route_affinity(
-            response_id_from_bytes(response_body).as_deref(),
-            route,
-            now_ms(),
+    if crate::protocol::completion::ResponseCompletion::for_protocol(WireApi::Responses, response)
+        != crate::protocol::completion::ResponseCompletion::Completed
+    {
+        return;
+    }
+    let now = now_ms();
+    if capture_replay {
+        runtime.capture_native_responses_replay(
+            local_key_id,
+            &route.candidate_id,
+            request,
+            source_model,
+            response,
+            now,
         );
     }
+    for call_id in response_tool_call_ids(response) {
+        runtime.bind_tool_call_route_affinity(local_key_id, call_id, route, now);
+    }
+    runtime.bind_response_route_affinity(response_id(response), route, now);
 }

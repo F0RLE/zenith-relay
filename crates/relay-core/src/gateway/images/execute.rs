@@ -2,7 +2,7 @@ use super::super::errors::{AttemptFailure, api_error_with_origin_and_category, c
 use super::super::now_ms;
 use super::super::request::request_id;
 use super::{IMAGE_PROTOCOLS, ImageEndpoint, PreparedImageRequest};
-use crate::runtime::AuthenticatedKey;
+use crate::runtime::{AdmissionRoute, AuthenticatedKey};
 use crate::{ErrorOrigin, GatewayRuntime};
 use attempt::SelectedImageRoute;
 use attempt::run_selected_attempt;
@@ -36,11 +36,7 @@ pub(super) async fn execute_prepared(
     let response =
         execute_attempts(&runtime, &key, &prepared, endpoint, &request_id, &budget).await;
     let streaming = response.status().is_success()
-        && response
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("text/event-stream"));
+        && crate::transport::has_event_stream_content_type(response.headers());
     scope.finish(response.status().as_u16(), streaming);
     response
 }
@@ -134,13 +130,15 @@ async fn execute_attempts(
     let failure = last_failure.unwrap_or_else(AttemptFailure::no_candidate);
     if failure.status == StatusCode::TOO_MANY_REQUESTS
         && let Some((retry_at, reason)) = runtime.all_applicable_cooldown(
-            key,
-            &prepared.resolved_model,
-            IMAGE_PROTOCOLS,
-            &HashSet::new(),
-            None,
+            AdmissionRoute {
+                key,
+                model: &prepared.resolved_model,
+                protocols: IMAGE_PROTOCOLS,
+                tried: &HashSet::new(),
+                response_affinity: None,
+                operation: crate::scheduler::rotation::RotationOperation::Image,
+            },
             now_ms(),
-            crate::scheduler::rotation::RotationOperation::Image,
         )
     {
         return cooldown_error(

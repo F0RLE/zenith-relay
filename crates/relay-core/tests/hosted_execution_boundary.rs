@@ -16,9 +16,11 @@ use zenith_relay_core::{ProviderSource, WireApi};
 
 const SOURCE: &str = "fixture-source";
 const MODEL: &str = "fixture-model";
+const OUTPUT_TOKENS: u32 = 16;
 
-fn body_for(request_id: &str) -> String {
-    json!({"model":MODEL,"input":request_id,"max_output_tokens":16}).to_string()
+fn body_for(request_id: &str, stream: bool) -> String {
+    json!({"model":MODEL,"input":request_id,"max_output_tokens":OUTPUT_TOKENS,"stream":stream})
+        .to_string()
 }
 
 fn admission(id: &str) -> HostedAttempt {
@@ -26,16 +28,18 @@ fn admission(id: &str) -> HostedAttempt {
     HostedAttempt {
         workspace_id: format!("workspace-{id}"),
         key_id: format!("key-{id}"),
-        body_binding: HostedBodyBinding::from_bytes(body_for(&request_id).as_bytes()),
+        body_binding: HostedBodyBinding::from_bytes(body_for(&request_id, false).as_bytes()),
         request_id,
         attempt_id: format!("attempt-{id}"),
         authority_revision: 1,
         tariff_revision: 4,
         bound_micro_usd: 100,
         max_input_bytes: 128,
-        max_output_tokens: 32,
+        max_output_tokens: OUTPUT_TOKENS,
+        gemini_cache: None,
         source_id: SOURCE.into(),
         model_id: MODEL.into(),
+        wire_api: WireApi::Responses,
     }
 }
 
@@ -90,6 +94,7 @@ enum Reply {
     Interrupted,
     WrongModel,
     NotTerminal,
+    EventStream(&'static [&'static str]),
 }
 
 struct Provider {
@@ -125,6 +130,21 @@ async fn upstream(
             }),
         ),
     };
+    let mut response = Response::builder().status(status);
+    let body = if let Reply::EventStream(types) = s.reply {
+        for content_type in types {
+            response = response.header("content-type", *content_type);
+        }
+        let event = json!({
+            "type":"response.created",
+            "sequence_number":0,
+            "response":{"id":"resp_fixture","model":MODEL,"status":"in_progress"}
+        });
+        format!("data: {event}\n\n")
+    } else {
+        response = response.header("content-type", "application/json");
+        reply.to_string()
+    };
     // Headers may arrive immediately; keep the physical request active until the body.
     let data = stream::once(async move {
         s.release.acquire().await.unwrap().forget();
@@ -132,14 +152,10 @@ async fn upstream(
         if matches!(s.reply, Reply::Interrupted) {
             Err(std::io::Error::other("fixture disconnect"))
         } else {
-            Ok(axum::body::Bytes::from(reply.to_string()))
+            Ok(axum::body::Bytes::from(body))
         }
     });
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .body(Body::from_stream(data))
-        .unwrap()
+    response.body(Body::from_stream(data)).unwrap()
 }
 
 struct Fixture {
@@ -223,13 +239,16 @@ impl Fixture {
     }
 
     async fn run(&self, a: &HostedAttempt) -> Result<Value, HostedExecutionError> {
-        let body = body_for(&a.request_id);
+        let body = body_for(&a.request_id, false);
         let request = Request::post("/v1/responses")
             .header("x-workspace-id", "workspace-b")
             .header("authorization", "Bearer not-an-upstream-key")
             .body(body.as_bytes())
             .unwrap();
-        self.runtime.execute(a, request, self.host.as_ref()).await
+        self.runtime
+            .execute(a, request, self.host.as_ref())
+            .await
+            .map(|reply| reply.body)
     }
 
     fn open(&self) {
@@ -248,6 +267,50 @@ async fn reached(gate: &Semaphore) {
         .expect("barrier")
         .unwrap()
         .forget()
+}
+
+#[tokio::test]
+async fn hosted_stream_requires_one_exact_event_stream_content_type() {
+    for (types, accepted) in [
+        (&["Text/Event-Stream; charset=utf-8"][..], true),
+        (&["text/event-stream", "text/event-stream"][..], false),
+        (&["text/event-stream-other"][..], false),
+    ] {
+        let f = Fixture::new(Reply::EventStream(types), false).await;
+        let mut attempt = admission("a");
+        let body = body_for(&attempt.request_id, true);
+        attempt.body_binding = HostedBodyBinding::from_bytes(body.as_bytes());
+        f.host
+            .records
+            .lock()
+            .unwrap()
+            .approved
+            .insert(attempt.attempt_id.clone(), attempt.clone());
+        f.open();
+        let response = f
+            .runtime
+            .start_stream(
+                &attempt,
+                Request::post("/v1/responses")
+                    .body(body.as_bytes())
+                    .unwrap(),
+                f.host.as_ref(),
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+        if accepted {
+            let frame = response.unwrap().next_frame().await.unwrap().unwrap();
+            assert_eq!(frame.observation, HostedStreamObservation::None);
+        } else {
+            assert_eq!(
+                response.err(),
+                Some(HostedExecutionError::OutcomeUnknown(
+                    HostedUnknown::InvalidResponse
+                )),
+                "{types:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -303,26 +366,33 @@ async fn refusal_and_unoffered_operations_never_send() {
         f.run(&a).await,
         Err(HostedExecutionError::Claim(ClaimError::Denied))
     );
-    let substituted = body_for("different input");
+    let substituted = body_for("different input", false);
     let request = Request::post("/v1/responses")
         .body(substituted.as_bytes())
         .unwrap();
     assert_eq!(
-        f.runtime.execute(&a, request, f.host.as_ref()).await,
-        Err(HostedExecutionError::InvalidRequest)
+        f.runtime.execute(&a, request, f.host.as_ref()).await.err(),
+        Some(HostedExecutionError::InvalidRequest)
     );
     for (path, extra) in [
         ("/v1/images/generations", json!({})),
         ("/v1/responses", json!({"stream":true})),
         ("/v1/responses", json!({"tools":[]})),
-        ("/v1/responses", json!({"max_output_tokens":33})),
+        (
+            "/v1/responses",
+            json!({"max_output_tokens":OUTPUT_TOKENS + 1}),
+        ),
+        (
+            "/v1/responses",
+            json!({"max_output_tokens":OUTPUT_TOKENS - 1}),
+        ),
         (
             "/v1/responses",
             json!({"input":"x".repeat(a.max_input_bytes + 1)}),
         ),
         ("/v1/responses", json!({"workspace_id":"workspace-a"})),
     ] {
-        let mut body = json!({"model":MODEL,"max_output_tokens":16,"input":"fixture"});
+        let mut body = json!({"model":MODEL,"max_output_tokens":OUTPUT_TOKENS,"input":"fixture"});
         body.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
@@ -331,8 +401,11 @@ async fn refusal_and_unoffered_operations_never_send() {
         let mut attempt = a.clone();
         attempt.body_binding = HostedBodyBinding::from_bytes(&bytes);
         assert_eq!(
-            f.runtime.execute(&attempt, req, f.host.as_ref()).await,
-            Err(HostedExecutionError::InvalidRequest)
+            f.runtime
+                .execute(&attempt, req, f.host.as_ref())
+                .await
+                .err(),
+            Some(HostedExecutionError::InvalidRequest)
         );
     }
     assert_eq!(f.host.claims.load(SeqCst), 1);

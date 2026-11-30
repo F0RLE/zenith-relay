@@ -56,11 +56,7 @@ impl Fixture {
             .await
             .unwrap();
         Self {
-            connection: Some(IdleConnection {
-                socket,
-                opened: Instant::now(),
-                checkpoint: None,
-            }),
+            connection: Some(IdleConnection::new(socket, false)),
             events: received,
             server,
         }

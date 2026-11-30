@@ -1,6 +1,20 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OrganizationMinuteLimit {
+    Tokens([u8; 32]),
+    Requests([u8; 32]),
+}
+
+impl OrganizationMinuteLimit {
+    pub(crate) fn bucket(self) -> [u8; 32] {
+        match self {
+            Self::Tokens(bucket) | Self::Requests(bucket) => bucket,
+        }
+    }
+}
+
 /// Normalized provider clock evidence, independent of local recovery policy.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]

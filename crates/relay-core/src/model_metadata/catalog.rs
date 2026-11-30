@@ -1,6 +1,10 @@
 use super::{
     MAX_MODELS_DEV_JSON_BYTES, ModelCapabilities, ModelMetadata, ModelMetadataCatalog,
-    ModelMetadataError, order, parsing, reference,
+    ModelMetadataError,
+    display_projection::sort_and_merge_models,
+    order, parsing,
+    provenance::{OriginFormat, SourceRevisions},
+    reference,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -95,16 +99,29 @@ impl ModelMetadataCatalog {
         let catalog_payload =
             crate::bounded_json::from_slice_with_limit::<_, MAX_MODELS_DEV_JSON_BYTES>(input)
                 .map_err(|_| ModelMetadataError::InvalidCatalog)?;
-        Self::from_metadata_payload(&catalog_payload, None, None, false)
+        Self::build(
+            catalog_payload,
+            None,
+            &SourceRevisions::new(),
+            OriginFormat::Expanded,
+        )
     }
 
     pub(super) fn from_metadata_payload(
-        metadata_payload: &Value,
+        metadata_payload: Value,
         revision: Option<String>,
-        fetched_at_ms: Option<u64>,
-        stale: bool,
+        revisions: &SourceRevisions<'_>,
     ) -> Result<Self, ModelMetadataError> {
-        let metadata_records = parsing::validate_metadata_payload(metadata_payload)?;
+        Self::build(metadata_payload, revision, revisions, OriginFormat::Merged)
+    }
+
+    fn build(
+        metadata_payload: Value,
+        revision: Option<String>,
+        revisions: &SourceRevisions<'_>,
+        origin_format: OriginFormat,
+    ) -> Result<Self, ModelMetadataError> {
+        let metadata_records = parsing::into_metadata_records(metadata_payload)?;
         let mut metadata_entries = BTreeMap::new();
         let mut leaf_matches = BTreeMap::new();
         let mut ambiguous_leaves = BTreeSet::new();
@@ -112,18 +129,17 @@ impl ModelMetadataCatalog {
         let mut family_providers = BTreeMap::<String, Option<String>>::new();
 
         for (source_id, metadata_record) in metadata_records {
-            let provider_namespace = source_id
-                .split_once('/')
-                .map_or("", |(provider, _)| provider);
+            let normalized_model_id = order::normalize(&source_id);
+            let priority = reference::identity_priority(&metadata_record);
             let Some(mut metadata) =
-                parsing::parse_metadata(&source_id, provider_namespace, metadata_record)
+                parsing::parse_metadata(source_id, &metadata_record, revisions, origin_format)
             else {
                 continue;
             };
+            drop(metadata_record);
             super::protocol_policy::apply(&mut metadata);
-            let normalized_model_id = order::normalize(&source_id);
+            metadata.field_provenance.shrink_to_fit();
             let leaf = order::model_leaf(&normalized_model_id).to_string();
-            let priority = reference::identity_priority(metadata_record);
             // Only the primary identity catalog can establish the owner of a
             // family. Hosting records may supply a canonical ID for their own
             // model, but must not redefine a whole family's manufacturer.
@@ -214,8 +230,8 @@ impl ModelMetadataCatalog {
 
         Ok(Self {
             revision,
-            fetched_at_ms,
-            stale,
+            fetched_at_ms: None,
+            stale: false,
             sources: BTreeMap::new(),
             entries: metadata_entries.into(),
             leaf_matches: leaf_matches.into(),
@@ -258,17 +274,21 @@ impl ModelMetadataCatalog {
     /// Name-based fallback is limited to unresolved familiar model IDs. It
     /// must never choose a protocol, grant a route, or merge model identities.
     pub fn display_provider_for(&self, model: &str) -> Option<String> {
-        let Some(metadata) = self.resolve(model) else {
-            let normalized = order::normalize(model);
-            if self
-                .ambiguous_leaves
-                .contains(order::model_leaf(&normalized))
-            {
-                return None;
-            }
-            return order::inferred_provider(model);
-        };
-        self.resolved_provider(metadata)
+        self.display_provider(model, self.resolve(model))
+    }
+
+    fn display_provider(&self, model: &str, resolved: Option<&ModelMetadata>) -> Option<String> {
+        if let Some(metadata) = resolved {
+            return self.resolved_provider(metadata);
+        }
+        let normalized = order::normalize(model);
+        if self
+            .ambiguous_leaves
+            .contains(order::model_leaf(&normalized))
+        {
+            return None;
+        }
+        order::inferred_provider(model)
     }
 
     /// Publisher identity from reference records and unambiguous registered
@@ -338,28 +358,6 @@ impl ModelMetadataCatalog {
             .unwrap_or_default()
     }
 
-    pub(super) fn bind_field_revisions(&mut self) {
-        // A source revision is shared by thousands of fields. Keep one string
-        // allocation per source rather than cloning its hash into every field.
-        let revisions: BTreeMap<_, Option<std::sync::Arc<str>>> = self
-            .sources
-            .iter()
-            .map(|(source, status)| (source.as_str(), status.revision.as_deref().map(Into::into)))
-            .collect();
-        for metadata in std::sync::Arc::make_mut(&mut self.entries).values_mut() {
-            for origin in metadata.field_provenance.values_mut() {
-                if let Some(revision) = revisions.get(origin.source.as_ref()) {
-                    origin.revision = revision.clone();
-                }
-                for conflict in &mut origin.conflicts {
-                    if let Some(revision) = revisions.get(conflict.source.as_ref()) {
-                        conflict.revision = revision.clone();
-                    }
-                }
-            }
-        }
-    }
-
     pub fn reasoning_effort_levels(&self, model: &str) -> Option<Vec<String>> {
         self.resolve(model)
             .map(|metadata| metadata.capabilities.reasoning_effort_levels.clone())
@@ -375,7 +373,7 @@ impl ModelMetadataCatalog {
             metadata
                 .and_then(|metadata| metadata.canonical_model_id.as_deref())
                 .unwrap_or(model),
-            self.display_provider_for(model),
+            self.display_provider(model, metadata),
             metadata.and_then(|metadata| metadata.family.as_deref()),
             metadata.and_then(|metadata| metadata.name.as_deref()),
             metadata.and_then(|metadata| metadata.release_date.as_deref()),
@@ -389,19 +387,7 @@ impl ModelMetadataCatalog {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut models = crate::normalize_model_ids(models)
-            .into_iter()
-            .map(|model| {
-                let key = self.display_order_key(&model);
-                (model, key)
-            })
-            .collect::<Vec<_>>();
-        models.sort_by(|(left, left_key), (right, right_key)| {
-            left_key
-                .compare(right_key)
-                .then_with(|| crate::model_id_key(left).cmp(&crate::model_id_key(right)))
-        });
-        models.into_iter().map(|(model, _)| model).collect()
+        self.merge_display_order(models, &[])
     }
 
     /// Preserve the relative order explicitly saved by the user. Newly
@@ -412,21 +398,11 @@ impl ModelMetadataCatalog {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let models = self.order_model_ids(models);
-        if saved_order.is_empty() {
-            return models;
-        }
-        let groups = models
-            .iter()
-            .map(|model| {
-                (
-                    crate::model_id_key(model),
-                    self.display_provider_for(model)
-                        .unwrap_or_else(|| "other".to_string()),
-                )
-            })
-            .collect();
-        crate::catalog::merge_model_display_order_with_groups(models, saved_order, &groups)
+        let models = crate::normalize_model_ids(models).into_iter().map(|model| {
+            let key = self.display_order_key(&model);
+            (model, key)
+        });
+        sort_and_merge_models(models, saved_order)
     }
 }
 
@@ -436,14 +412,28 @@ impl ModelMetadataCatalog {
 /// equivalent only when they point at the same canonical model (or both omit
 /// that relation).
 fn equivalent_reference_metadata(left: &ModelMetadata, right: &ModelMetadata) -> bool {
-    let mut left = left.clone();
-    let mut right = right.clone();
-    left.source_model_id.clear();
-    right.source_model_id.clear();
-    left.provider = right.provider.clone();
-    left.field_provenance.clear();
-    right.field_provenance.clear();
-    left.aliases.clear();
-    right.aliases.clear();
-    left == right
+    let ModelMetadata {
+        source_model_id: _,
+        provider: _,
+        field_provenance: _,
+        aliases: _,
+        canonical_model_id,
+        protocol_preferences,
+        family,
+        name,
+        release_date,
+        last_updated,
+        status,
+        knowledge,
+        capabilities,
+    } = left;
+    canonical_model_id == &right.canonical_model_id
+        && protocol_preferences == &right.protocol_preferences
+        && family == &right.family
+        && name == &right.name
+        && release_date == &right.release_date
+        && last_updated == &right.last_updated
+        && status == &right.status
+        && knowledge == &right.knowledge
+        && capabilities == &right.capabilities
 }

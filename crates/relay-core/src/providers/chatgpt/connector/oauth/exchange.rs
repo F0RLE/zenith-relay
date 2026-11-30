@@ -1,7 +1,9 @@
+use super::OAuthIdentityClaims;
 use super::error::OAuthError;
-use super::identity::OAuthIdentityClaims;
 use super::parse::parse_identity_claims;
 use super::session::OAuthPendingSession;
+use super::siwc::SiwcRegistration;
+use crate::accounts::TokenMaterial;
 use std::fmt;
 use url::Url;
 
@@ -61,65 +63,58 @@ impl fmt::Debug for OAuthCallback {
 }
 
 pub struct OAuthTokenSet {
-    pub(super) access_token: String,
-    pub(super) refresh_token: Option<String>,
-    pub(super) id_token: Option<String>,
-    pub(super) expires_at_ms: Option<u64>,
+    pub(super) tokens: TokenMaterial,
     pub(super) verified_identity: Option<OAuthIdentityClaims>,
-    pub(super) siwc: Option<super::siwc::SiwcRegistration>,
+    pub(super) siwc: Option<SiwcRegistration>,
 }
 
 impl OAuthTokenSet {
-    pub fn siwc_registration(&self) -> Option<&super::siwc::SiwcRegistration> {
+    pub fn siwc_registration(&self) -> Option<&SiwcRegistration> {
         self.siwc.as_ref()
     }
     pub fn access_token(&self) -> &str {
-        &self.access_token
+        &self.tokens.access_token
     }
 
     pub fn refresh_token(&self) -> Option<&str> {
-        self.refresh_token.as_deref()
+        self.tokens.refresh_token.as_deref()
     }
 
     pub fn id_token(&self) -> Option<&str> {
-        self.id_token.as_deref()
+        self.tokens.id_token.as_deref()
     }
 
     pub fn expires_at_ms(&self) -> Option<u64> {
-        self.expires_at_ms
+        self.tokens.expires_at_ms
     }
 
     pub fn identity_claims(&self) -> Result<Option<OAuthIdentityClaims>, OAuthError> {
         if self.siwc.is_some() {
             return Ok(self.verified_identity.clone());
         }
-        self.id_token
-            .as_deref()
-            .map(parse_identity_claims)
-            .transpose()
+        self.id_token().map(parse_identity_claims).transpose()
     }
 
     pub fn into_secret_parts(self) -> (String, Option<String>, Option<String>, Option<u64>) {
         (
-            self.access_token,
-            self.refresh_token,
-            self.id_token,
-            self.expires_at_ms,
+            self.tokens.access_token,
+            self.tokens.refresh_token,
+            self.tokens.id_token,
+            self.tokens.expires_at_ms,
         )
+    }
+
+    pub(in crate::providers::chatgpt::connector) fn into_refresh_parts(
+        self,
+    ) -> (TokenMaterial, Option<SiwcRegistration>) {
+        (self.tokens, self.siwc)
     }
 }
 
 impl fmt::Debug for OAuthTokenSet {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("OAuthTokenSet")
-            .field("access_token", &"[redacted]")
-            .field(
-                "refresh_token",
-                &self.refresh_token.as_ref().map(|_| "[redacted]"),
-            )
-            .field("id_token", &self.id_token.as_ref().map(|_| "[redacted]"))
-            .field("expires_at_ms", &self.expires_at_ms)
-            .finish()
+        let mut debug = formatter.debug_struct("OAuthTokenSet");
+        self.tokens.debug_fields(&mut debug);
+        debug.finish()
     }
 }

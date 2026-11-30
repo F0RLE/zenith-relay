@@ -254,7 +254,7 @@ fn generated_usage_prevents_replaying_json_and_buffered_stream_failures() {
             .err()
             .unwrap();
         assert_eq!(
-            failure.execution.certainty,
+            failure.failure.execution.certainty,
             crate::scheduler::rotation::ExecutionCertainty::Accepted
         );
         let terminal = serde_json::json!({"type":"response.failed","response":response});
@@ -263,7 +263,7 @@ fn generated_usage_prevents_replaying_json_and_buffered_stream_failures() {
                 .err()
                 .unwrap();
         assert_eq!(
-            failure.execution.certainty,
+            failure.failure.execution.certainty,
             crate::scheduler::rotation::ExecutionCertainty::Accepted
         );
     }
@@ -278,7 +278,9 @@ fn duplicate_buffered_error_codes_do_not_authorize_basis_points_replay() {
         reqwest::StatusCode::TOO_MANY_REQUESTS
     );
     assert_eq!(
-        failure.execution_for_transport(crate::runtime::AccountTransport::ExcelBasisPoints),
+        failure
+            .attempt_for_transport(crate::runtime::AccountTransport::ExcelBasisPoints)
+            .execution,
         crate::scheduler::rotation::ExecutionObservation::unknown()
     );
 }
@@ -406,7 +408,7 @@ async fn buffered_collectors_time_fragmented_output_and_keep_partial_failures() 
                 "usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6}
             });
             if outcome == "json" {
-                let body = response.to_string();
+                let body = serde_json::to_string_pretty(&response).unwrap();
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
                 return;
             }
@@ -479,9 +481,20 @@ async fn buffered_collectors_time_fragmented_output_and_keep_partial_failures() 
         server.abort();
         let result = result.expect("collector must stop without waiting for EOF");
         let bytes = match result {
-            Ok(bytes) => {
+            Ok(body) => {
                 assert!(matches!(outcome, "completed" | "json" | "snapshot"));
-                bytes
+                let json = body.json.unwrap();
+                if outcome == "json" {
+                    assert_eq!(
+                        body.original,
+                        Some(serde_json::to_vec_pretty(&json).unwrap())
+                    );
+                } else {
+                    assert!(body.original.is_none());
+                }
+                assert_eq!(json["usage"]["input_tokens"], 4);
+                body.original
+                    .unwrap_or_else(|| serde_json::to_vec(&json).unwrap())
             }
             Err(failure) => {
                 assert!(matches!(
@@ -538,6 +551,48 @@ fn buffered_json_and_account_stream_keep_original_failure_details() {
             assert_eq!(failure.preserved.unwrap().message, expected_message);
         }
     }
+}
+
+#[test]
+fn discovery_completion_observes_json_usage_before_rejecting_the_terminal() {
+    use crate::gateway::response::{CollectedResponse, populate_decoded_tokens};
+
+    let bytes =
+        br#"{"status":"in_progress","output":[],"usage":{"input_tokens":17,"output_tokens":3}}"#;
+    let mut event = test_usage_event();
+    event.success = false;
+    let failure = CollectedResponse::from_bytes(bytes.to_vec())
+        .complete_account_json(None, |raw, json| {
+            assert_eq!(raw, bytes);
+            assert!(json.is_some());
+            populate_decoded_tokens(&mut event, raw, json);
+        })
+        .unwrap_err();
+    assert_eq!(failure.validation_parameter, Some("response.terminal"));
+    assert_eq!(event.input_tokens, Some(17));
+    assert_eq!(event.output_tokens, Some(3));
+    assert!(!event.success);
+}
+
+#[test]
+fn discovery_completion_can_assemble_sse_without_a_content_type() {
+    use crate::gateway::response::{CollectedResponse, populate_decoded_tokens};
+
+    let bytes = concat!(
+        "data: {\"type\":\"response.in_progress\",\"response\":{\"usage\":{\"input_tokens\":17}}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_synthetic\",\"status\":\"completed\",\"output\":[]}}\n\n",
+    );
+    let mut event = test_usage_event();
+    let response = CollectedResponse::from_bytes(bytes.as_bytes().to_vec())
+        .complete_account_json(None, |raw, json| {
+            assert!(json.is_none());
+            populate_decoded_tokens(&mut event, raw, json);
+        })
+        .unwrap_or_else(|error| panic!("{}", error.failure.category));
+    assert_eq!(response["id"], "resp_synthetic");
+    assert!(response.get("usage").is_none());
+    assert_eq!(event.input_tokens, Some(17));
+    assert_eq!(event.output_tokens, None);
 }
 
 #[test]
@@ -695,6 +750,27 @@ fn gemini_cached_input_and_thoughts_are_counted_once_for_json_and_sse() {
 }
 
 #[test]
+fn gemini_output_distinguishes_missing_zero_and_overflow() {
+    use serde_json::json;
+
+    let mut event = test_usage_event();
+    for (metadata, output, reasoning) in [
+        (json!({"candidatesTokenCount":0}), Some(0), None),
+        (json!({"thoughtsTokenCount":0}), Some(0), Some(0)),
+        (
+            json!({"candidatesTokenCount":u64::MAX,"thoughtsTokenCount":1}),
+            None,
+            Some(1),
+        ),
+    ] {
+        let payload = json!({"usageMetadata":metadata});
+        populate_tokens(&mut event, payload.to_string().as_bytes());
+        assert_eq!(event.output_tokens, output, "{metadata}");
+        assert_eq!(event.reasoning_tokens, reasoning, "{metadata}");
+    }
+}
+
+#[test]
 fn deepseek_cache_hits_are_part_of_prompt_tokens_not_additional_input() {
     let mut event = test_usage_event();
     populate_tokens(
@@ -728,6 +804,21 @@ fn anthropic_usage_adds_cache_read_and_creation_to_total_input() {
     assert_eq!(event.cache_write_input_tokens, Some(20));
     assert_eq!(event.output_tokens, Some(10));
     assert_eq!(event.total_tokens, Some(170));
+}
+
+#[test]
+fn deepseek_messages_thinking_tokens_are_a_subset_of_output_tokens() {
+    let mut event = test_usage_event();
+    populate_tokens(
+        &mut event,
+        br#"{"usage":{"input_tokens":40,"cache_read_input_tokens":60,"cache_creation_input_tokens":0,"output_tokens":10,"output_tokens_details":{"thinking_tokens":7}}}"#,
+    );
+    assert_eq!(event.input_tokens, Some(100));
+    assert_eq!(event.cached_input_tokens, Some(60));
+    assert_eq!(event.cache_write_input_tokens, Some(0));
+    assert_eq!(event.output_tokens, Some(10));
+    assert_eq!(event.reasoning_tokens, Some(7));
+    assert_eq!(event.total_tokens, Some(110));
 }
 
 #[test]
@@ -845,7 +936,7 @@ fn buffered_success_with_a_degraded_model_stays_retryable_only_while_blocking() 
     let failure = completed_upstream_response(body, false, Some("gpt-6-astra")).unwrap_err();
     assert_eq!(failure.failure.category, "upstream_route_degraded");
     assert_eq!(
-        failure.execution.certainty,
+        failure.failure.execution.certainty,
         crate::scheduler::rotation::ExecutionCertainty::NotSent
     );
     assert!(completed_upstream_response(body, false, None).is_ok());
@@ -859,75 +950,115 @@ fn buffered_model_mismatch_is_rejected_but_generated_output_is_not_replayed() {
     ] {
         let failure = completed_upstream_response(body, true, Some("gpt-6-astra")).unwrap_err();
         assert_eq!(failure.failure.category, "upstream_route_degraded");
-        assert_eq!(failure.execution.certainty, crate::scheduler::rotation::ExecutionCertainty::Accepted);
+        assert_eq!(
+            failure.failure.execution.certainty,
+            crate::scheduler::rotation::ExecutionCertainty::Accepted
+        );
         assert!(completed_upstream_response(body, true, None).is_ok());
     }
 }
 #[tokio::test]
-async fn buffered_account_collectors_stop_at_terminal_without_waiting_for_upstream_eof() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    for basis_points in [false, true] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0; 1024];
-            assert!(socket.read(&mut request).await.unwrap() > 0);
-            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
-            let frame = concat!(
-                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"model\":\"gpt-6-astra\",\"status\":\"completed\",\"output\":[]}}\n\n",
-                "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"ignored_tail\"}}}\n\n",
-            );
-            socket
-                .write_all(format!("{:x}\r\n{frame}\r\n", frame.len()).as_bytes())
-                .await
-                .unwrap();
-            std::future::pending::<()>().await;
-        });
-        let upstream = reqwest::get(format!("http://{address}/")).await.unwrap();
-        let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            if basis_points {
-                let mut timing = BufferedResponseTiming::default();
-                let bytes = super::collect_basis_points_response(
-                    upstream,
-                    Some("gpt-6-astra"),
-                    std::time::Instant::now(),
-                    &mut timing,
-                    None,
-                )
-                .await;
-                let mut event = test_usage_event();
-                timing.apply(&mut event);
-                assert_eq!(event.ttft_ms, None);
-                assert_eq!(event.generation_ms, None);
-                bytes
+async fn buffered_account_collectors_resume_a_split_frame_and_stop_at_terminal() {
+    use crate::error_codes;
+    use crate::scheduler::rotation::ExecutionCertainty::{Accepted, Unknown};
+    use futures_util::StreamExt;
+    use std::time::{Duration, Instant};
+
+    const PREFIX: &str = concat!(
+        "data: {\"type\":\"response.in_progress\",\"response\":{\"usage\":{\"input_tokens\":4,\"output_tokens\":2}}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"synthetic\"}\n\n",
+    );
+    const ITEM: &str = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_test\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"synthetic\"}],\"extension\":{\"opaque\":\"synthetic\"}}}\n\n";
+    const COMPLETED: &str = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"model\":\"gpt-6-astra\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":4,\"output_tokens\":2}}}\n\n";
+    let wrong_model = COMPLETED.replace("gpt-6-astra", "other-model");
+    let expected_model = Some("gpt-6-astra");
+    for (terminal, failure) in [
+        (COMPLETED, None),
+        (
+            &wrong_model,
+            Some((error_codes::UPSTREAM_ROUTE_DEGRADED, Accepted)),
+        ),
+        (
+            "data: [DONE]\n\n",
+            Some((error_codes::STREAM_INCOMPLETE, Unknown)),
+        ),
+    ] {
+        // The live read stops at a bare marker; the offline decoder can still
+        // use the following response if it already received the whole body.
+        let tail = if terminal == COMPLETED {
+            "data: invalid\n\n"
+        } else {
+            COMPLETED
+        };
+        let wire = format!("{PREFIX}{ITEM}{terminal}{tail}");
+        let terminal_end = wire.len() - tail.len();
+        let split = PREFIX.len() + ITEM.len() / 2;
+        let offline = completed_upstream_response(wire.as_bytes(), true, expected_model);
+        for basis_points in [false, true] {
+            let chunks = [&wire.as_bytes()[..split], &wire.as_bytes()[split..]]
+                .map(|chunk| Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(chunk)));
+            let upstream = axum::http::Response::builder()
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(reqwest::Body::wrap_stream(
+                    futures_util::stream::iter(chunks).chain(futures_util::stream::pending()),
+                ))
+                .unwrap()
+                .into();
+            let started = Instant::now();
+            let mut timing = BufferedResponseTiming::default();
+            let result = tokio::time::timeout(Duration::from_secs(2), async {
+                if basis_points {
+                    collect_basis_points_response(
+                        upstream,
+                        expected_model,
+                        started,
+                        &mut timing,
+                        None,
+                    )
+                    .await
+                } else {
+                    collect_upstream_response(
+                        upstream,
+                        true,
+                        expected_model,
+                        false,
+                        started,
+                        &mut timing,
+                        None,
+                    )
+                    .await
+                }
+            })
+            .await
+            .expect("collector must stop without waiting for EOF");
+            let mut event = test_usage_event();
+            timing.apply(&mut event);
+            let first_output = event.ttft_ms.expect("bootstrap observed the first delta");
+            assert_eq!(event.generation_ms, Some(event.latency_ms - first_output));
+            if let Some((category, certainty)) = failure {
+                let rejected = result.unwrap_err();
+                assert_eq!(rejected.failure.category, category);
+                assert_eq!(rejected.failure.execution.certainty, certainty);
+                assert_eq!(rejected.partial_body, wire.as_bytes()[..terminal_end]);
+                populate_tokens(&mut event, &rejected.partial_body);
+                assert_eq!(event.input_tokens, Some(4));
+                assert_eq!(event.output_tokens, Some(2));
             } else {
-                super::collect_upstream_response(
-                    upstream,
-                    true,
-                    Some("gpt-6-astra"),
-                    false,
-                    std::time::Instant::now(),
-                    &mut BufferedResponseTiming::default(),
-                    None,
-                )
-                .await
+                let body = result.unwrap_or_else(|error| panic!("{}", error.failure.category));
+                assert!(body.original.is_none());
+                let response = body.json.unwrap();
+                assert_eq!(
+                    &serde_json::to_vec(&response).unwrap(),
+                    offline.as_ref().ok().unwrap()
+                );
+                assert_eq!(response["output"][0]["id"], "msg_test");
+                assert_eq!(response["output"][0]["extension"]["opaque"], "synthetic");
+                assert_eq!(response["usage"]["output_tokens"], 2);
             }
-        })
-        .await;
-        server.abort();
-        let bytes = result
-            .expect("terminal event must not wait for EOF")
-            .unwrap_or_else(|failure| {
-                panic!(
-                    "unexpected buffered response failure: {}",
-                    failure.failure.category
-                )
-            });
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["id"],
-            "resp_test"
-        );
+        }
+        if terminal == "data: [DONE]\n\n" {
+            assert!(offline.is_ok());
+        }
     }
 }
 
@@ -951,7 +1082,7 @@ fn failed_terminal_with_output_does_not_authorize_replay() {
             crate::error_codes::UPSTREAM_PREVIOUS_RESPONSE_NOT_FOUND
         );
         assert_eq!(
-            failure.execution.certainty,
+            failure.failure.execution.certainty,
             crate::scheduler::rotation::ExecutionCertainty::Accepted
         );
     }

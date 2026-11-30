@@ -1,4 +1,4 @@
-use crate::GatewayRuntime;
+use crate::{GatewayRuntime, NativeResponsesReplayState};
 use serde_json::{Map, Value};
 
 enum ReplayPurpose {
@@ -51,18 +51,7 @@ fn materialize_previous_response(
     if super::compacted::reset_compacted_history(request) {
         return true;
     }
-    let Some(previous_id) = request.get("previous_response_id").and_then(Value::as_str) else {
-        return false;
-    };
-    let Some(owner) = runtime
-        .response_affinity_key(Some(previous_id))
-        .and_then(|key| runtime.response_affinity_candidate(&key, now_ms))
-    else {
-        return false;
-    };
-    let Some(replay) =
-        runtime.load_native_responses_replay(local_key_id, previous_id, &owner, now_ms)
-    else {
+    let Some(replay) = load_owned_previous_response(runtime, local_key_id, request, now_ms) else {
         return false;
     };
     let Ok(mut materialized) = replay.replay_request(
@@ -81,11 +70,7 @@ fn materialize_previous_response(
     let native_owner_change =
         matches!(purpose, ReplayPurpose::OwnerChange) && replay.model().eq_ignore_ascii_case(model);
     if (!native_owner_change && !has_materialized_plaintext_history(&materialized))
-        || request
-            .get("conversation")
-            .is_some_and(|conversation_value| !conversation_value.is_null())
-        || request.get("context_management").is_some()
-        || request.get("truncation").is_some()
+        || has_provider_context_controls(request)
     {
         return false;
     }
@@ -107,27 +92,15 @@ pub(in crate::gateway) fn recover_stale_tool_history(
     upstream_error: &[u8],
 ) -> bool {
     if !super::super::errors::responses_tool_call_is_missing_output(upstream_error)
-        || request.get("context_management").is_some()
-        || request.get("truncation").is_some()
+        || has_provider_context_controls(request)
         || contains_encrypted_content(request)
     {
         return false;
     }
-    let Some(previous_id) = request.get("previous_response_id").and_then(Value::as_str) else {
-        return false;
-    };
     let Some(current_input_item_count) = replay_input_item_count(request) else {
         return false;
     };
-    let Some(owner) = runtime
-        .response_affinity_key(Some(previous_id))
-        .and_then(|key| runtime.response_affinity_candidate(&key, now_ms))
-    else {
-        return false;
-    };
-    let Some(replay) =
-        runtime.load_native_responses_replay(local_key_id, previous_id, &owner, now_ms)
-    else {
+    let Some(replay) = load_owned_previous_response(runtime, local_key_id, request, now_ms) else {
         return false;
     };
     let Ok(mut materialized) = replay.replay_request(request, replay.model(), stream) else {
@@ -154,6 +127,32 @@ pub(in crate::gateway) fn recover_stale_tool_history(
     true
 }
 
+fn load_owned_previous_response(
+    runtime: &GatewayRuntime,
+    local_key_id: &str,
+    request: &Value,
+    now_ms: u64,
+) -> Option<NativeResponsesReplayState> {
+    // The replay is indexed by the original response ID, not the trimmed
+    // identifier used to classify an incoming continuation.
+    let previous_id = request.get("previous_response_id")?.as_str()?;
+    let affinity = runtime.response_affinity_key(Some(previous_id))?;
+    let owner = runtime.response_affinity_candidate(&affinity, now_ms)?;
+    runtime.load_native_responses_replay(local_key_id, previous_id, &owner, now_ms)
+}
+
+fn has_provider_context_controls(request: &Value) -> bool {
+    request.get("context_management").is_some()
+        || request.get("truncation").is_some()
+        || request
+            .get("conversation")
+            .is_some_and(|conversation_value| !conversation_value.is_null())
+}
+
+fn is_replay_message_role(role: &str) -> bool {
+    matches!(role, "user" | "assistant" | "developer" | "system")
+}
+
 fn replay_input_item_count(request: &Value) -> Option<usize> {
     match request.get("input")? {
         Value::Array(input_items) => Some(input_items.len()),
@@ -163,13 +162,7 @@ fn replay_input_item_count(request: &Value) -> Option<usize> {
 }
 
 fn has_materialized_tool_history(request: &Value) -> bool {
-    if request.get("context_management").is_some()
-        || request.get("truncation").is_some()
-        || contains_encrypted_content(request)
-        || request
-            .get("conversation")
-            .is_some_and(|conversation_value| !conversation_value.is_null())
-    {
+    if has_provider_context_controls(request) || contains_encrypted_content(request) {
         return false;
     }
     let Some(input_items) = request.get("input").and_then(Value::as_array) else {
@@ -184,9 +177,7 @@ fn has_materialized_tool_history(request: &Value) -> bool {
                 Some("message") | None => item_object
                     .get("role")
                     .and_then(Value::as_str)
-                    .is_some_and(|role| {
-                        matches!(role, "user" | "assistant" | "developer" | "system")
-                    }),
+                    .is_some_and(is_replay_message_role),
                 Some(
                     "function_call"
                     | "function_call_output"
@@ -200,13 +191,9 @@ fn has_materialized_tool_history(request: &Value) -> bool {
 }
 
 fn has_materialized_plaintext_history(request: &Value) -> bool {
-    if request.get("context_management").is_some()
-        || request.get("truncation").is_some()
+    if has_provider_context_controls(request)
         || contains_encrypted_content(request)
         || contains_tool_state(request)
-        || request
-            .get("conversation")
-            .is_some_and(|conversation_value| !conversation_value.is_null())
     {
         return false;
     }
@@ -230,9 +217,7 @@ fn has_materialized_plaintext_history(request: &Value) -> bool {
         let Some(role) = message_object.get("role").and_then(Value::as_str) else {
             return false;
         };
-        if !matches!(role, "user" | "assistant" | "developer" | "system")
-            || !message_has_plaintext_content(message_object)
-        {
+        if !is_replay_message_role(role) || !message_has_plaintext_content(message_object) {
             return false;
         }
     }

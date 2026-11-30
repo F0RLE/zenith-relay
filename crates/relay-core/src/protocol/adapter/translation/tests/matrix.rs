@@ -8,9 +8,15 @@ fn all_protocol_paths_include_each_instruction_and_history_text_once() {
     const QUESTION: &str = "SYNTHETIC_QUESTION_SENTINEL";
     const ANSWER: &str = "SYNTHETIC_ANSWER_SENTINEL";
     const NEXT: &str = "SYNTHETIC_NEXT_SENTINEL";
-    for client in WireApi::ALL {
+    for client in WireApi::ALL_NATIVE {
         let request = match client {
-            WireApi::GeminiInteractions => unreachable!("native-only fixture is separate"),
+            WireApi::GeminiInteractions => json!({
+                "model":"test","system_instruction":format!("{POLICY_A}\n\n{POLICY_B}"),"input":[
+                    {"type":"user_input","content":[{"type":"text","text":QUESTION}]},
+                    {"type":"model_output","content":[{"type":"text","text":ANSWER}]},
+                    {"type":"user_input","content":[{"type":"text","text":NEXT}]}
+                ]
+            }),
             WireApi::Responses => json!({"model":"test","instructions":POLICY_A,"input":[
                 {"role":"developer","content":POLICY_B},
                 {"role":"user","content":QUESTION},{"role":"assistant","content":ANSWER},{"role":"user","content":NEXT}
@@ -29,7 +35,7 @@ fn all_protocol_paths_include_each_instruction_and_history_text_once() {
             }
         };
         let original = request.clone();
-        for upstream in WireApi::ALL {
+        for upstream in WireApi::ALL_NATIVE {
             let prepared = prepare(client, upstream, &request, false);
             let serialized = prepared.upstream_body().to_string();
             for text in [POLICY_A, POLICY_B, QUESTION, ANSWER, NEXT] {
@@ -73,14 +79,14 @@ pub(super) fn prepare_portable_tool_history(
 }
 
 #[test]
-fn all_sixteen_request_and_json_contracts() {
-    for client in WireApi::ALL {
-        for upstream in WireApi::ALL {
+fn all_twenty_five_request_and_json_contracts() {
+    for client in WireApi::ALL_NATIVE {
+        for upstream in WireApi::ALL_NATIVE {
             let request = input(client);
             let prepared = prepare(client, upstream, &request, false);
             let body = prepared.upstream_body();
             let key = match upstream {
-                WireApi::Responses => "input",
+                WireApi::Responses | WireApi::GeminiInteractions => "input",
                 WireApi::Gemini => "contents",
                 _ => "messages",
             };
@@ -94,7 +100,9 @@ fn all_sixteen_request_and_json_contracts() {
             }
             let translated = translated.unwrap();
             let text = match client {
-                WireApi::GeminiInteractions => unreachable!("native-only fixture is separate"),
+                WireApi::GeminiInteractions => translated
+                    .response_body()
+                    .pointer("/steps/0/content/0/text"),
                 WireApi::Responses => translated
                     .response_body()
                     .pointer("/output/0/content/0/text"),
@@ -116,10 +124,14 @@ fn all_sixteen_request_and_json_contracts() {
 }
 #[test]
 fn image_schema_and_reasoning_survive_all_protocol_pairs() {
-    let schema = json!({"type":"object","properties":{"caption":{"type":"string","minLength":2}},"required":["caption"],"additionalProperties":false});
-    for client in WireApi::ALL {
+    let schema = json!({"type":"object","properties":{"caption":{"type":"string"}},"required":["caption"],"additionalProperties":false});
+    for client in WireApi::ALL_NATIVE {
         let request = match client {
-            WireApi::GeminiInteractions => unreachable!("native-only fixture is separate"),
+            WireApi::GeminiInteractions => json!({
+                "model":"test","input":[{"type":"user_input","content":[{"type":"image","mime_type":"image/png","data":"AA=="}]}],
+                "response_format":{"type":"text","mime_type":"application/json","schema":schema},
+                "generation_config":{"max_output_tokens":128,"thinking_level":"high"}
+            }),
             WireApi::Responses => {
                 json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}],"max_output_tokens":128,"text":{"format":{"type":"json_schema","name":"caption","schema":schema}},"reasoning":{"effort":"high"}})
             }
@@ -133,10 +145,16 @@ fn image_schema_and_reasoning_survive_all_protocol_pairs() {
                 json!({"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"image/png","data":"AA=="}}]}],"generationConfig":{"maxOutputTokens":128,"responseMimeType":"application/json","responseJsonSchema":schema,"thinkingConfig":{"thinkingLevel":"high"}}})
             }
         };
-        for upstream in WireApi::ALL {
+        for upstream in WireApi::ALL_NATIVE {
             let prepared = prepare(client, upstream, &request, false);
             let (image, format, tokens, effort, expected_image) = match upstream {
-                WireApi::GeminiInteractions => unreachable!("native-only fixture is separate"),
+                WireApi::GeminiInteractions => (
+                    "/input/0/content/0/data",
+                    "/response_format/schema",
+                    "/generation_config/max_output_tokens",
+                    "/generation_config/thinking_level",
+                    "AA==",
+                ),
                 WireApi::Responses => (
                     "/input/0/content/0/image_url",
                     "/text/format/schema",
@@ -184,20 +202,8 @@ fn image_schema_and_reasoning_survive_all_protocol_pairs() {
 }
 #[test]
 fn claude_cache_write_ttl_is_applied_for_every_client_protocol() {
-    for client in WireApi::ALL {
-        let request = match client {
-            WireApi::GeminiInteractions => unreachable!("native-only fixture is separate"),
-            WireApi::Responses => json!({"model":"test","input":"Hello"}),
-            WireApi::ChatCompletions => {
-                json!({"model":"test","messages":[{"role":"user","content":"Hello"}]})
-            }
-            WireApi::Messages => {
-                json!({"model":"test","max_tokens":64,"messages":[{"role":"user","content":"Hello"}]})
-            }
-            WireApi::Gemini => {
-                json!({"contents":[{"role":"user","parts":[{"text":"Hello"}]}]})
-            }
-        };
+    for client in WireApi::ALL_NATIVE {
+        let request = input(client);
         for (ttl, expected) in [
             (CacheWriteTtl::FiveMinutes, "5m"),
             (CacheWriteTtl::OneHour, "1h"),
@@ -224,10 +230,57 @@ fn claude_cache_write_ttl_is_applied_for_every_client_protocol() {
         }
     }
 }
+
 #[test]
-fn all_sixteen_stream_contracts_handle_fragmented_frames_and_completion() {
-    for client in WireApi::ALL {
-        for upstream in WireApi::ALL {
+fn native_messages_cache_ttl_keeps_automatic_and_explicit_breakpoints_consistent() {
+    let request = json!({
+        "model":"test",
+        "max_tokens":64,
+        "cache_control":{"type":"ephemeral","ttl":"5m"},
+        "system":[{"type":"text","text":"policy","cache_control":{"type":"ephemeral","ttl":"5m"}}],
+        "messages":[
+            {"role":"user","content":"first"},
+            {"role":"assistant","content":[
+                {"type":"thinking","thinking":"synthetic","signature":"opaque"},
+                {"type":"text","text":"reply"}
+            ]},
+            {"role":"user","content":"next"}
+        ]
+    });
+    for explicit in [false, true] {
+        let mut request = request.clone();
+        if !explicit {
+            request["system"][0]
+                .as_object_mut()
+                .unwrap()
+                .shift_remove("cache_control");
+        }
+        let prepared = SourceAdapter::Native
+            .prepare_request(AdapterRequestContext {
+                client_wire_api: WireApi::Messages,
+                request: &request,
+                model: "test",
+                stream: false,
+                reasoning_mode: MessagesReasoningMode::Adaptive,
+                cache_write_ttl: CacheWriteTtl::OneHour,
+                previous: None,
+                response_scope: "source-test",
+                response_id_seed: "cache-test",
+            })
+            .unwrap();
+        let mut expected = request;
+        expected["cache_control"]["ttl"] = json!("1h");
+        if explicit {
+            expected["system"][0]["cache_control"]["ttl"] = json!("1h");
+        }
+        assert_eq!(prepared.upstream_body(), &expected);
+    }
+}
+
+#[test]
+fn all_twenty_five_stream_contracts_handle_fragmented_frames_and_completion() {
+    for client in WireApi::ALL_NATIVE {
+        for upstream in WireApi::ALL_NATIVE {
             let request = input(client);
             let prepared = prepare(client, upstream, &request, true);
             let Some(mut bridge) = prepared.into_stream_bridge() else {
@@ -255,8 +308,8 @@ fn all_sixteen_stream_contracts_handle_fragmented_frames_and_completion() {
 }
 #[test]
 fn every_stream_conversion_emits_text_before_completion() {
-    for client in WireApi::ALL {
-        for upstream in WireApi::ALL {
+    for client in WireApi::ALL_NATIVE {
+        for upstream in WireApi::ALL_NATIVE {
             let prepared = prepare(client, upstream, &input(client), true);
             let Some(mut bridge) = prepared.into_stream_bridge() else {
                 assert_eq!(client, upstream);
@@ -287,8 +340,8 @@ fn every_stream_conversion_emits_text_before_completion() {
 
 #[test]
 fn every_stream_conversion_keeps_tool_ids_order_arguments_and_actual_usage() {
-    for client in WireApi::ALL {
-        for upstream in WireApi::ALL {
+    for client in WireApi::ALL_NATIVE {
+        for upstream in WireApi::ALL_NATIVE {
             let Some(mut bridge) =
                 prepare_portable_tool_history(client, upstream, true).into_stream_bridge()
             else {
@@ -342,7 +395,7 @@ fn every_stream_conversion_keeps_tool_ids_order_arguments_and_actual_usage() {
 }
 #[test]
 fn unsupported_parameters_fail_before_transport_but_native_extensions_survive() {
-    for client in WireApi::ALL {
+    for client in WireApi::ALL_NATIVE {
         let mut value = input(client);
         value["provider_extension"] = json!({"must_preserve":true});
         let native = prepare(client, client, &value, false);
@@ -350,7 +403,7 @@ fn unsupported_parameters_fail_before_transport_but_native_extensions_survive() 
             native.upstream_body()["provider_extension"],
             value["provider_extension"]
         );
-        for upstream in WireApi::ALL {
+        for upstream in WireApi::ALL_NATIVE {
             if client == upstream || client == WireApi::Responses {
                 continue;
             }
@@ -383,19 +436,20 @@ fn absent_usage_remains_unknown() {
         WireApi::ChatCompletions,
         &json!({"usage":{"completion_tokens":7}}),
     );
-    for protocol in WireApi::ALL {
+    for protocol in WireApi::ALL_NATIVE {
         let value = response::usage_value(protocol, &usage);
         assert!(value.get("input_tokens").is_none());
         assert!(value.get("prompt_tokens").is_none());
         assert!(value.get("promptTokenCount").is_none());
         assert!(value.get("total_tokens").is_none());
         assert!(value.get("totalTokenCount").is_none());
+        assert!(value.get("total_input_tokens").is_none());
     }
 }
 #[test]
-fn all_sixteen_paths_preserve_multi_turn_tool_history_and_instructions() {
-    for client in WireApi::ALL {
-        for upstream in WireApi::ALL {
+fn all_twenty_five_paths_preserve_multi_turn_tool_history_and_instructions() {
+    for client in WireApi::ALL_NATIVE {
+        for upstream in WireApi::ALL_NATIVE {
             let prepared = prepare_portable_tool_history(client, upstream, false);
             let mut request = decode::request(upstream, prepared.upstream_body())
                 .unwrap_or_else(|error| panic!("{client:?} -> {upstream:?}: {error}"));

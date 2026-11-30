@@ -125,6 +125,8 @@ pub struct RotationCandidate {
     pub quota_reference: Option<crate::CandidateQuotaReference>,
     /// A warm route can keep chat affinity without a direct quota measurement.
     pub(crate) keep_unknown_quota_affinity: bool,
+    /// Desktop SIWC without a direct or linked plan.
+    pub(crate) siwc_plan_unreported: bool,
     /// Fresh subscription deadlines guide independent adaptive selections.
     pub spend_deadline: Option<crate::quota::QuotaSpendDeadline>,
     /// Provider-reported balance in millionths of one credit. This is a
@@ -135,7 +137,28 @@ pub struct RotationCandidate {
     pub rate: RateState,
 }
 
+const MAX_ROTATION_ROUTES: usize = 4_096;
+
+fn valid_rotation_route(key: &str, model: &str) -> bool {
+    // Desktop composes the key from a model ID and its operation suffix.
+    !key.is_empty()
+        && key.len() <= 256 + ":Compaction".len()
+        && key.trim() == key
+        && !key.chars().any(char::is_control)
+        && crate::is_valid_model_id(model)
+        && model.trim() == model
+}
+
 impl RotationCandidate {
+    pub(super) fn linked_quota_wait_until(&self, now_ms: u64, stale_after_ms: u64) -> Option<u64> {
+        if self.quota != QuotaState::Unknown {
+            return None;
+        }
+        self.quota_reference
+            .as_ref()?
+            .exhaustion_wait_until(now_ms, stale_after_ms)
+    }
+
     pub fn new(
         candidate_id: impl Into<String>,
         route_key: impl Into<String>,
@@ -167,6 +190,7 @@ impl RotationCandidate {
             quota_observed_at_ms: None,
             quota_reference: None,
             keep_unknown_quota_affinity: false,
+            siwc_plan_unreported: false,
             spend_deadline: None,
             provider_credits_micro_units: None,
             provider_credits_unlimited: false,
@@ -194,17 +218,11 @@ impl RotationCandidate {
             return Err("rotation candidate weight is invalid");
         }
         if self.routes.is_empty()
-            || self.routes.len() > 4096
-            || self.routes.iter().any(|(key, route)| {
-                [key.as_str(), route.model.as_str()]
-                    .into_iter()
-                    .any(|route_identifier| {
-                        route_identifier.trim().is_empty()
-                            || route_identifier.trim() != route_identifier
-                            || route_identifier.len() > 256
-                            || route_identifier.chars().any(char::is_control)
-                    })
-            })
+            || self.routes.len() > MAX_ROTATION_ROUTES
+            || self
+                .routes
+                .iter()
+                .any(|(key, route)| !valid_rotation_route(key, &route.model))
         {
             return Err("rotation candidate route or model is invalid");
         }
@@ -241,6 +259,21 @@ impl RotationCandidate {
         self.route_rates
             .entry(route_key)
             .or_insert(RateState::Ready);
+    }
+
+    /// An explicit request must not invalidate or overwrite configured routes.
+    pub(crate) fn add_optional_route(
+        &mut self,
+        key: String,
+        model: &str,
+        operation: RotationOperation,
+    ) {
+        if self.routes.len() < MAX_ROTATION_ROUTES
+            && !self.routes.contains_key(&key)
+            && valid_rotation_route(&key, model)
+        {
+            self.add_route(key, model, operation);
+        }
     }
 
     pub(super) fn supports(&self, request: &RotationRequest) -> Result<(), CandidateBlockReason> {
@@ -294,6 +327,7 @@ pub enum CandidateBlockReason {
     AuthRequired,
     AuthBlocked,
     QuotaExhausted,
+    LinkedQuotaExhausted,
     RateLimited,
     CircuitOpen,
     RecoveryBusy,
@@ -381,6 +415,8 @@ pub enum RotationSelectionReason {
     ProviderCredits,
     /// Independent work uses the nearest at-risk subscription expiry group.
     SubscriptionExpiry,
+    /// Automatic mode preferred ready SIWC accounts whose plan was not reported.
+    SubscriptionPlan,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -293,10 +293,9 @@ fn parses_reasoning_method_and_filters_unrecognized_efforts() {
         "supported_parameters": ["reasoning"]
     }]});
     let catalog = ModelMetadataCatalog::from_metadata_payload(
-        &enrich_reasoning_metadata(&models, Some(&openrouter), None),
+        enrich_reasoning_metadata(&models, Some(&openrouter), None),
         None,
-        None,
-        false,
+        &Default::default(),
     )
     .unwrap();
     let capabilities = catalog.capabilities_for("openrouter/provider/model");
@@ -431,10 +430,9 @@ fn recognizes_litellm_camel_case_effort_flags_without_openrouter() {
         "supportsMaxReasoningEffort": false
     }});
     let catalog = ModelMetadataCatalog::from_metadata_payload(
-        &enrich_reasoning_metadata(&models, None, Some(&litellm)),
+        enrich_reasoning_metadata(&models, None, Some(&litellm)),
         None,
-        None,
-        false,
+        &Default::default(),
     )
     .unwrap();
     let capabilities = catalog.capabilities_for("provider/model");
@@ -474,10 +472,9 @@ fn matches_decimal_and_dashed_model_versions_before_litellm_fallback() {
     });
 
     let catalog = ModelMetadataCatalog::from_metadata_payload(
-        &enrich_reasoning_metadata(&models, Some(&openrouter), Some(&litellm)),
+        enrich_reasoning_metadata(&models, Some(&openrouter), Some(&litellm)),
         None,
-        None,
-        false,
+        &Default::default(),
     )
     .unwrap();
 

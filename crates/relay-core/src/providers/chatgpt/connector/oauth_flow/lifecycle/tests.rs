@@ -124,6 +124,35 @@ fn callback_and_code_exchange_are_consumed_once() {
 }
 
 #[test]
+fn only_an_accepted_window_callback_can_save_its_proxy_hint() {
+    let host = Host::new();
+    let login_id = "synthetic-login";
+    let hint = Some(AccountProxyHint::LastSignIn {
+        country_code: Some("DE".into()),
+    });
+    assert!(
+        accept_callback_with_proxy_hint(&host, login_id, "not a callback", 11_000, hint.clone())
+            .is_err()
+    );
+    assert!(host.read(login_id).unwrap().callback_proxy_hint.is_none());
+
+    let callback = host.callback();
+    accept_callback_with_proxy_hint(&host, login_id, &callback, 11_000, hint.clone()).unwrap();
+    assert!(accept_callback(&host, login_id, &callback, 11_000).is_err());
+    assert_eq!(host.read(login_id).unwrap().callback_proxy_hint, hint);
+
+    let loopback = Host::new();
+    accept_callback(&loopback, login_id, &loopback.callback(), 11_000).unwrap();
+    assert!(
+        loopback
+            .read(login_id)
+            .unwrap()
+            .callback_proxy_hint
+            .is_none()
+    );
+}
+
+#[test]
 fn cancellation_fences_late_token_reply_and_diagnostics() {
     let host = Host::new();
     accept_callback(&host, "synthetic-login", &host.callback(), 11_000).unwrap();

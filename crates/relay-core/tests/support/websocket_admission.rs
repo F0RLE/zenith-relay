@@ -400,7 +400,15 @@ async fn responses_websocket_fallback_reports_interruption_without_replaying_out
     let failure = failure.expect("fallback closed without an explicit terminal failure");
     assert_eq!(failure["response"]["id"], "partial-response");
     assert_eq!(failure["response"]["status"], "failed");
-    assert_eq!(failure["response"]["error"]["code"], "stream_incomplete");
+    let error = failure["response"]["error"].as_object().unwrap();
+    assert_eq!(error.len(), 2);
+    assert_eq!(error["code"], "stream_incomplete");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("response.completed")
+    );
     assert!(!saw_completed, "interruption was presented as completion");
     assert_eq!(
         state.requests.lock().unwrap().len(),

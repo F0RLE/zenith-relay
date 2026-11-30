@@ -46,18 +46,14 @@ pub(crate) fn set_codex_service_tiers(model: &mut Value, supported: &[DefaultSer
     };
     let mut tiers = Vec::new();
     let mut aliases = Vec::new();
-    for (tier, id, alias, name, description) in [
+    for (tier, name, description) in [
         (
             DefaultServiceTier::Fast,
-            "priority",
-            "fast",
             "Fast",
             "Priority processing for faster responses.",
         ),
         (
             DefaultServiceTier::Ultrafast,
-            "ultrafast",
-            "ultrafast",
             "Ultrafast",
             "Ultrafast processing for latency-sensitive work.",
         ),
@@ -67,8 +63,8 @@ pub(crate) fn set_codex_service_tiers(model: &mut Value, supported: &[DefaultSer
         }
         // Codex displays the catalog description for Ultrafast verbatim;
         // an empty string suppresses its built-in fallback text.
-        tiers.push(json!({"id": id, "name": name, "description": description}));
-        aliases.push(alias);
+        tiers.push(json!({"id": tier.as_openai_value(), "name": name, "description": description}));
+        aliases.push(tier.as_str());
     }
     model_fields.insert("service_tiers".into(), json!(tiers));
     // Older Codex clients consume this field instead of service_tiers.

@@ -1,3 +1,5 @@
+use crate::protocol::response_events::ResponsesDeltaKind;
+use crate::usage::TransportDiagnostics;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
@@ -10,9 +12,17 @@ pub(in crate::gateway) struct FastResponseDelta {
     pub(in crate::gateway) output_index: Option<u64>,
     pub(in crate::gateway) sequence_number: Option<u64>,
     pub(in crate::gateway) nonempty_text: bool,
-    pub(in crate::gateway) output_text: bool,
-    pub(in crate::gateway) reasoning_text: bool,
-    pub(in crate::gateway) tool_arguments: bool,
+    kind: ResponsesDeltaKind,
+}
+
+impl FastResponseDelta {
+    pub(super) fn observe_sse_timing(&self, transport: &mut TransportDiagnostics, elapsed_ms: u64) {
+        let timing = transport.stream_response.get_or_insert_default();
+        timing.observe_event(true, self.nonempty_text, elapsed_ms);
+        if self.nonempty_text {
+            timing.observe_responses_delta(self.kind, elapsed_ms);
+        }
+    }
 }
 
 /// Classifies one complete JSON payload without building a `serde_json::Value`.
@@ -33,33 +43,18 @@ pub(in crate::gateway) fn fast_response_delta_json(
     if parsed.has_slow_fields() {
         return None;
     }
-    let event_type = parsed.event_type?;
-    // Same text-delta names as `has_output_delta`. Other `response.*.delta`
-    // events, including compaction, can change route ownership or replay and
-    // stay on the full parser.
-    if !super::is_responses_output_delta_type(event_type) {
-        return None;
-    }
+    // Other events, including compaction, stay on the full parser.
+    let kind = ResponsesDeltaKind::from_event_type(parsed.event_type?)?;
     Some(FastResponseDelta {
         output_index: parsed.output_index,
         sequence_number: parsed.sequence_number,
         nonempty_text: parsed.delta_text.is_some_and(|delta| !delta.0.is_empty()),
-        output_text: event_type == "response.output_text.delta",
-        reasoning_text: matches!(
-            event_type,
-            "response.reasoning_text.delta" | "response.reasoning_summary_text.delta"
-        ),
-        tool_arguments: matches!(
-            event_type,
-            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta"
-        ),
+        kind,
     })
 }
 
 /// `frame` must be one complete SSE event, including its blank-line terminator.
-pub(in crate::gateway::streaming) fn fast_response_delta(
-    frame: &[u8],
-) -> Option<FastResponseDelta> {
+pub(in crate::gateway) fn fast_response_delta(frame: &[u8]) -> Option<FastResponseDelta> {
     fast_response_delta_json(single_json_data(frame)?)
 }
 
@@ -179,6 +174,56 @@ fn trim_ascii(bytes: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::{fast_response_delta, fast_response_delta_json};
+    use crate::usage::TransportDiagnostics;
+    use serde_json::json;
+
+    #[test]
+    fn fast_and_full_sse_observers_record_the_same_delta_timings() {
+        for (kind, text, reasoning, tool) in [
+            ("response.output_text.delta", true, false, false),
+            ("response.reasoning_text.delta", false, true, false),
+            ("response.reasoning_summary_text.delta", false, true, false),
+            ("response.function_call_arguments.delta", false, false, true),
+            ("response.custom_tool_call_input.delta", false, false, true),
+            ("response.refusal.delta", false, false, false),
+            ("response.mcp_call_arguments.delta", false, false, false),
+            (
+                "response.code_interpreter_call_code.delta",
+                false,
+                false,
+                false,
+            ),
+        ] {
+            let mut fast: TransportDiagnostics =
+                serde_json::from_value(json!({"upstream":"http","mode":"native"})).unwrap();
+            let mut full = fast.clone();
+            for (delta, ms) in [("", 0), ("synthetic", 7), ("later", 19)] {
+                let event = json!({"type":kind,"delta":delta});
+                let frame = format!("data: {event}\n\n");
+                fast_response_delta(frame.as_bytes())
+                    .unwrap()
+                    .observe_sse_timing(&mut fast, ms);
+                super::super::parse_sse_event(frame.as_bytes()).observe_sse_timing(&mut full, ms);
+                assert_eq!(fast.stream_response, full.stream_response, "{event}");
+            }
+            let timing = fast.stream_response.unwrap();
+            assert_eq!(timing.sse_json_first_ms, Some(0), "{kind}");
+            assert_eq!(timing.upstream_output_first_ms, Some(7), "{kind}");
+            assert_eq!(timing.upstream_text_first_ms, text.then_some(7), "{kind}");
+            assert_eq!(
+                timing.upstream_reasoning_first_ms,
+                reasoning.then_some(7),
+                "{kind}"
+            );
+            assert_eq!(
+                timing.upstream_reasoning_text_first_ms,
+                reasoning.then_some(7),
+                "{kind}"
+            );
+            assert_eq!(timing.upstream_tool_first_ms, tool.then_some(7), "{kind}");
+            assert_eq!(timing.upstream_tool_first_complete_ms, None);
+        }
+    }
 
     #[test]
     fn recognizes_a_flushed_response_text_delta() {

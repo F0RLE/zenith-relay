@@ -37,26 +37,33 @@ impl PoolScheduler {
         let mut rotation_candidate =
             RotationCandidate::new(&candidate.id, primary_route_key, primary_model);
         rotation_candidate.capacity_key = members::member_key(candidate);
-        rotation_candidate.priority = self
-            .member_policy(candidate)
-            .map_or(candidate.priority, |(rank, _)| {
-                -i32::try_from(rank).unwrap_or(i32::MAX)
-            });
-        rotation_candidate.weight = self.member_weight(candidate).clamp(1, 100);
-        rotation_candidate.capacity_limit = self
-            .member_policy(candidate)
-            .and_then(|(_, member)| (member.max_concurrency > 0).then_some(member.max_concurrency))
-            .unwrap_or_default();
+        if let Some((rank, member)) = self.member_policy(candidate) {
+            rotation_candidate.priority = -i32::try_from(rank).unwrap_or(i32::MAX);
+            rotation_candidate.weight = member.weight;
+            rotation_candidate.capacity_limit = member.max_concurrency;
+        } else {
+            rotation_candidate.priority = candidate.priority;
+            rotation_candidate.weight = candidate.weight.clamp(1, 100);
+        }
         rotation_candidate.provider_credits_micro_units = candidate.provider_credits_micro_units;
         rotation_candidate.provider_credits_unlimited = candidate.provider_credits_unlimited;
         rotation_candidate.provider_credits_observed_at_ms =
             candidate.provider_credits_observed_at_ms;
         rotation_candidate.enabled = candidate.enabled;
         rotation_candidate.draining = candidate.draining;
-        rotation_candidate.quota_reference = self.quota_references.get(&candidate.id).cloned();
+        let account_resources = &self.account_resources;
+        rotation_candidate.quota_reference = account_resources
+            .quota_references
+            .get(&candidate.id)
+            .cloned();
         rotation_candidate.keep_unknown_quota_affinity =
             self.keep_unknown_quota_affinity.contains(&candidate.id);
-        rotation_candidate.spend_deadline = self.spend_deadlines.get(&candidate.id).copied();
+        rotation_candidate.siwc_plan_unreported =
+            account_resources.siwc_without_plan.contains(&candidate.id);
+        rotation_candidate.spend_deadline = account_resources
+            .spend_deadlines
+            .get(&candidate.id)
+            .copied();
         rotation_candidate.routes.clear();
         rotation_candidate.route_rates.clear();
         for model in &candidate.models {
@@ -94,7 +101,11 @@ impl PoolScheduler {
                 if let Some(model) = lease.route_key.strip_suffix(":Image")
                     && candidate.supports_model(model)
                 {
-                    rotation_candidate.add_route(&lease.route_key, model, RotationOperation::Image);
+                    rotation_candidate.add_optional_route(
+                        lease.route_key.clone(),
+                        model,
+                        RotationOperation::Image,
+                    );
                 }
             }
         }
@@ -102,145 +113,140 @@ impl PoolScheduler {
     }
 
     pub(super) fn sync_all_rotation_candidates(&mut self) {
-        self.sync_rotation_candidates_for(None);
+        let image_model = self.projected_image_model.clone();
+        for id in self.candidates.take_rotation_updates() {
+            self.sync_rotation_candidate(&id, image_model.as_deref());
+        }
     }
 
     pub(super) fn sync_rotation_candidates_for(
         &mut self,
-        requested: Option<(&str, RotationOperation)>,
+        model: &str,
+        operation: RotationOperation,
     ) {
-        self.rotation
-            .set_quota_stale_after_ms(self.quota_stale_after_ms);
-        let current_candidate_ids = self.candidates.keys().cloned().collect::<BTreeSet<_>>();
-        let leased_candidate_ids = self
-            .rotation_leases
-            .values()
-            .map(|lease| lease.candidate_id.clone())
-            .collect::<BTreeSet<_>>();
-        for candidate in self.candidates.values() {
-            if self.retired_candidates.contains(&candidate.id) {
-                continue;
+        let image_model = (operation == RotationOperation::Image
+            && crate::is_valid_model_id(model)
+            && model.trim() == model
+            && crate::runtime::is_image_model_id(model))
+        .then_some(model);
+        let previous = self.projected_image_model.as_deref();
+        let same_model = match (previous, image_model) {
+            (Some(previous), Some(next)) => previous.eq_ignore_ascii_case(next),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_model {
+            // The request can add one explicit route; all other extra image
+            // routes belong to live leases, not to saved model inventory.
+            self.candidates.mark_where(|candidate| {
+                candidate.native_images
+                    && previous.into_iter().chain(image_model).any(|model| {
+                        !candidate.models.contains(model) && candidate.supports_model(model)
+                    })
+            });
+            self.projected_image_model = image_model.map(str::to_owned);
+        }
+        self.sync_all_rotation_candidates();
+    }
+
+    fn sync_rotation_candidate(&mut self, id: &str, image_model: Option<&str>) {
+        let Some(candidate) = self
+            .candidates
+            .get(id)
+            .filter(|_| !self.retired_candidates.contains(id))
+        else {
+            return;
+        };
+        let Some(mut projected) = self.rotation_candidate(candidate) else {
+            self.rotation.remove(id);
+            return;
+        };
+        if let Some(model) = image_model
+            && candidate.native_images
+            && candidate.supports_model(model)
+        {
+            projected.add_optional_route(
+                Self::rotation_route_key(model, RotationOperation::Image),
+                model,
+                RotationOperation::Image,
+            );
+        }
+        let auth = if candidate.health.is_eligible() {
+            RotationAuthState::Ready
+        } else {
+            RotationAuthState::Blocked
+        };
+        let reset_at_ms = candidate.quota_reset_at_ms;
+        let (quota, remaining) = match self.routing_quota(candidate) {
+            CandidateQuota::Unknown => (RotationQuotaState::Unknown, None),
+            CandidateQuota::CreditFallback => {
+                (RotationQuotaState::CreditFallback { reset_at_ms }, None)
             }
-            let Some(mut rotation_candidate) = self.rotation_candidate(candidate) else {
-                continue;
-            };
-            if let Some((model, RotationOperation::Image)) = requested
-                && candidate.native_images
-                && candidate.supports_model(model)
-            {
-                rotation_candidate.add_route(
-                    Self::rotation_route_key(model, RotationOperation::Image),
-                    model,
-                    RotationOperation::Image,
-                );
+            CandidateQuota::Available(0) | CandidateQuota::Exhausted => {
+                (RotationQuotaState::Exhausted { reset_at_ms }, None)
             }
-            let candidate_id = rotation_candidate.id.clone();
-            let projected_models = rotation_candidate
-                .routes
-                .values()
-                .map(|route| route.model.clone())
-                .collect::<BTreeSet<_>>();
-            let _ = self.rotation.upsert(rotation_candidate);
-            let auth_state = if candidate.health.is_eligible() {
-                RotationAuthState::Ready
-            } else {
-                RotationAuthState::Blocked
-            };
-            let routing_quota = self.routing_quota(candidate);
-            let (quota, remaining) = match routing_quota {
-                CandidateQuota::Unknown => (RotationQuotaState::Unknown, None),
-                CandidateQuota::CreditFallback => (
-                    RotationQuotaState::CreditFallback {
-                        reset_at_ms: candidate.quota_reset_at_ms,
-                    },
-                    None,
-                ),
-                CandidateQuota::Available(0) => (
-                    RotationQuotaState::Exhausted {
-                        reset_at_ms: candidate.quota_reset_at_ms,
-                    },
-                    None,
-                ),
-                CandidateQuota::Available(remaining) => {
-                    (RotationQuotaState::Available, Some(remaining))
-                }
-                CandidateQuota::Stale => (RotationQuotaState::Stale, None),
-                CandidateQuota::Exhausted => (
-                    RotationQuotaState::Exhausted {
-                        reset_at_ms: candidate.quota_reset_at_ms,
-                    },
-                    None,
-                ),
-            };
-            let global_not_before_ms = candidate.cooldowns.get("*").copied().filter(|_| {
+            CandidateQuota::Available(remaining) => {
+                (RotationQuotaState::Available, Some(remaining))
+            }
+            CandidateQuota::Stale => (RotationQuotaState::Stale, None),
+        };
+        let cooldowns = candidate
+            .cooldowns
+            .iter()
+            .filter(|(scope, _)| {
                 self.cooldown_metadata
-                    .get(&(candidate_id.clone(), "*".into()))
+                    .get(&(id.to_owned(), (*scope).clone()))
                     .and_then(|metadata| metadata.reason)
                     != Some(CooldownReason::Transient)
-            });
-            let global_rate = global_not_before_ms
-                .map_or(RotationRateState::Ready, |not_before_ms| {
-                    RotationRateState::Limited { not_before_ms }
-                });
-            let _ = self.rotation.sync_candidate_state(
-                &candidate_id,
-                candidate.enabled,
-                candidate.draining,
-                auth_state,
-                quota,
-                global_rate,
-            );
-            let _ = self.rotation.set_quota_remaining(
-                &candidate_id,
-                remaining,
-                candidate.quota_updated_at_ms,
-            );
-            let _ = self.rotation.set_provider_credits(
-                &candidate_id,
-                candidate.provider_credits_micro_units,
-                candidate.provider_credits_unlimited,
-                candidate.provider_credits_observed_at_ms,
-            );
-            for model in &projected_models {
-                let not_before_ms = candidate
-                    .cooldowns
-                    .iter()
-                    .filter(|(scope, _)| scope.as_str() == "*" || scope.eq_ignore_ascii_case(model))
-                    .filter(|(scope, _)| {
-                        self.cooldown_metadata
-                            .get(&(candidate_id.clone(), (*scope).clone()))
-                            .and_then(|metadata| metadata.reason)
-                            != Some(CooldownReason::Transient)
-                    })
-                    .map(|(_, not_before_ms)| *not_before_ms)
-                    .max();
-                let route_rate = not_before_ms.map_or(RotationRateState::Ready, |not_before_ms| {
-                    RotationRateState::Limited { not_before_ms }
-                });
-                for operation in [
-                    RotationOperation::Text,
-                    RotationOperation::Compaction,
-                    RotationOperation::Image,
-                ] {
-                    let route_key = Self::rotation_route_key(model, operation);
-                    let _ = self.rotation.sync_candidate_route_rate(
-                        &candidate_id,
-                        &route_key,
-                        route_rate,
-                    );
-                }
-            }
-        }
-        for stale in self
-            .rotation
-            .candidate_ids()
-            .filter(|candidate_id| {
-                !current_candidate_ids.contains(candidate_id)
-                    && !leased_candidate_ids.contains(candidate_id)
             })
-            .collect::<Vec<_>>()
-        {
-            let _ = self.rotation.remove(&stale);
+            .collect::<Vec<_>>();
+        let rate_state = |deadline: Option<u64>| {
+            deadline.map_or(RotationRateState::Ready, |not_before_ms| {
+                RotationRateState::Limited { not_before_ms }
+            })
+        };
+        let global_rate = rate_state(
+            cooldowns
+                .iter()
+                .find_map(|(scope, at)| (scope.as_str() == "*").then_some(**at)),
+        );
+        let route_rates = projected
+            .routes
+            .iter()
+            .map(|(key, route)| {
+                let deadline = cooldowns
+                    .iter()
+                    .filter(|(scope, _)| {
+                        scope.as_str() == "*" || scope.eq_ignore_ascii_case(&route.model)
+                    })
+                    .map(|(_, at)| **at)
+                    .max();
+                (key.clone(), rate_state(deadline))
+            })
+            .collect::<Vec<_>>();
+        if self.rotation.upsert(projected).is_err() {
+            self.rotation.remove(id);
+            return;
+        }
+        let _ = self.rotation.sync_candidate_state(
+            id,
+            candidate.enabled,
+            candidate.draining,
+            auth,
+            quota,
+            global_rate,
+        );
+        let _ = self
+            .rotation
+            .set_quota_remaining(id, remaining, candidate.quota_updated_at_ms);
+        let _ = self.rotation.set_provider_credits(
+            id,
+            candidate.provider_credits_micro_units,
+            candidate.provider_credits_unlimited,
+            candidate.provider_credits_observed_at_ms,
+        );
+        for (key, rate) in route_rates {
+            let _ = self.rotation.sync_candidate_route_rate(id, &key, rate);
         }
     }
 
@@ -273,13 +279,12 @@ impl PoolScheduler {
         if self.retired {
             return None;
         }
-        self.sync_rotation_candidates_for(Some((selection_request.model, operation)));
+        self.sync_rotation_candidates_for(selection_request.model, operation);
         self.rotation_request_from_synced_state(selection_request, operation)
     }
 
-    /// Build a request from an already synchronized projection. Read-only
-    /// catalog previews can prepare many routes against the same fixed clone;
-    /// dispatch must still synchronize through `prepare_rotation_request`.
+    /// Build a request from a synchronized projection without rebuilding
+    /// candidates between routes in a read-only catalog preview.
     pub(super) fn rotation_request_from_synced_state(
         &mut self,
         selection_request: &SelectionRequest<'_>,
@@ -288,7 +293,15 @@ impl PoolScheduler {
         if self.retired {
             return None;
         }
+        let affinity_candidate_id = selection_request.response_affinity_key.and_then(|key| {
+            self.response_affinity
+                .get(key, selection_request.now_ms)
+                .map(str::to_owned)
+        });
         let mut allowed_candidate_ids = BTreeSet::new();
+        let mut members = BTreeMap::<_, &RuntimeCandidate>::new();
+        // One physical member has one vote. Routes arrive in ID order, so
+        // equal preferences keep the smallest ID without a second route set.
         for candidate in self.candidates.values() {
             if selection_request.tried.contains(&candidate.id)
                 || !self.rotation_visible(
@@ -301,33 +314,23 @@ impl PoolScheduler {
             {
                 continue;
             }
-            allowed_candidate_ids.insert(candidate.id.clone());
+            if affinity_candidate_id.is_some() {
+                allowed_candidate_ids.insert(candidate.id.clone());
+            }
+            members
+                .entry(members::identity(candidate))
+                .and_modify(|preferred| {
+                    if self.compare_member_routes(candidate, preferred).is_gt() {
+                        *preferred = candidate;
+                    }
+                })
+                .or_insert(candidate);
         }
-        let affinity_candidate_id = selection_request.response_affinity_key.and_then(|key| {
-            self.response_affinity
-                .get(key, selection_request.now_ms)
-                .map(str::to_owned)
-        });
         if affinity_candidate_id
             .as_deref()
             .is_some_and(|candidate_id| !allowed_candidate_ids.contains(candidate_id))
         {
             return None;
-        }
-        // One physical member has one vote; prefer its native protocol route
-        // before engine selection so aliases cannot alter weight or capacity.
-        let mut members = BTreeMap::new();
-        for candidate_id in &allowed_candidate_ids {
-            let candidate = &self.candidates[candidate_id];
-            let preferred_candidate = members
-                .entry(members::member_key(candidate))
-                .or_insert(candidate);
-            if self
-                .compare_member_routes(candidate, preferred_candidate)
-                .is_gt()
-            {
-                *preferred_candidate = candidate;
-            }
         }
         // Soft cache affinity follows the admitted physical member, not a
         // protocol alias removed by deduplication. Opaque ownership stays exact.
@@ -335,7 +338,7 @@ impl PoolScheduler {
             .prompt_affinity_key
             .and_then(|key| self.prompt_affinity.get(key, selection_request.now_ms))
             .and_then(|candidate_id| self.candidates.get(candidate_id))
-            .and_then(|candidate| members.get(&members::member_key(candidate)))
+            .and_then(|candidate| members.get(&members::identity(candidate)))
             .map(|candidate| candidate.id.clone());
         let mut warm_fallbacks = Vec::new();
         if let Some(key) = selection_request.prompt_affinity_key {
@@ -346,7 +349,7 @@ impl PoolScheduler {
                 let Some(candidate) = self
                     .candidates
                     .get(&candidate_id)
-                    .and_then(|candidate| members.get(&members::member_key(candidate)))
+                    .and_then(|candidate| members.get(&members::identity(candidate)))
                 else {
                     continue;
                 };
@@ -407,9 +410,10 @@ impl PoolScheduler {
         if self.execution_fences.contains_key(&candidate.id) {
             return Some(Block::ExecutionFence);
         }
-        if self
-            .capability_blocks
-            .contains(&(candidate.id.clone(), crate::model_id_key(model)))
+        if !self.capability_blocks.is_empty()
+            && self
+                .capability_blocks
+                .contains(&(candidate.id.clone(), crate::model_id_key(model)))
         {
             return Some(Block::CapabilityBlocked);
         }

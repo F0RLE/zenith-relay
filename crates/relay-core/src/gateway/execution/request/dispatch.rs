@@ -1,7 +1,15 @@
+use super::super::super::request::GROK_CACHE_HEADER;
+use super::super::basis_points::discovery::execution::DiscoveryRun;
+use super::super::basis_points::dispatch::{
+    InitialDispatchContext, PreparedDispatch, prepare_initial_dispatch,
+};
+use super::super::dispatch::{TextDispatch, TextPreparation};
+use super::super::rejection::adapter_error_response_for_origin;
 use super::super::state::RetryState;
 use super::prelude::*;
-use crate::runtime::ExecutorRoute;
+use crate::runtime::{AuthorizedRequestError, ExecutorRoute};
 use crate::usage::{RequestPreparationDiagnostics, ToolUseDiagnostics};
+use std::borrow::Cow;
 
 pub(super) enum RequestDispatch {
     Continue,
@@ -11,8 +19,7 @@ pub(super) enum RequestDispatch {
 }
 
 pub(super) struct DispatchedRequestAttempt {
-    pub(super) discovery:
-        Option<super::super::basis_points::discovery::execution::StreamingDiscovery>,
+    pub(super) discovery: Option<DiscoveryRun>,
     pub(super) route: ExecutorRoute,
     pub(super) upstream: reqwest::Response,
     pub(super) status: StatusCode,
@@ -79,128 +86,77 @@ pub(super) async fn dispatch_request_attempt(
     if crate::transport::permits_image_generation(adapter_request.upstream_body()) {
         budget.mark_image_generation();
     }
-    let RetryState {
-        attempt,
-        last_failure,
-        last_failure_origin,
-        ..
-    } = retry;
-    let catalog_started = preparation_started.map(|_| Instant::now());
-    preparation.body_ms = preparation_started
-        .zip(catalog_started)
-        .map(|(start, end)| end.duration_since(start).as_millis() as u64);
-    let mut discovery_body = None;
-    let mut discovery_session = None;
-    if let Some(original) = basis_points_request {
-        let (body, session) =
-            match super::super::basis_points::discovery::execution::prepare_dispatch_with_catalog(
+    let mut body_preparation = TextPreparation::new(preparation_started, &mut preparation);
+    let (request_body, discovery_body, discovery_session, attachment_owner) =
+        if let Some(original) = basis_points_request {
+            match prepare_initial_dispatch(
                 (original, original.catalog_snapshot()),
                 // Response conversion retains its codec/continuation state, not
                 // a second copy of the already prepared upstream request body.
                 std::mem::take(adapter_request.upstream_body_mut()),
+                InitialDispatchContext {
+                    runtime,
+                    route: &route,
+                    budget,
+                    local_key_id: &key.id,
+                    tool_use,
+                },
+                &mut body_preparation,
+            )
+            .await
+            {
+                Ok(PreparedDispatch {
+                    body,
+                    encoded,
+                    session,
+                    attachment_owner,
+                }) => {
+                    runtime.observe_basis_points_dispatch(&route, &body);
+                    (encoded, Some(body), session, attachment_owner)
+                }
+                Err(error) => {
+                    return error
+                        .respond_or_retry(retry, selected_error_origin, request_id)
+                        .map_or(RequestDispatch::Continue, RequestDispatch::Respond);
+                }
+            }
+        } else if let Some(original) = siwc_catalog_request {
+            let super::super::basis_points::discovery::native::PreparedDiscovery {
+                mut body,
+                session,
+                relay_prefix_items,
+            } = match super::super::basis_points::discovery::native::prepare_dispatch(
+                original,
+                adapter_request.upstream_body(),
                 budget,
                 tool_use,
-                runtime,
-                &key.id,
-                route.client_context_id.as_deref(),
             ) {
-                Ok(body) => body,
+                Ok(prepared) => prepared,
                 Err(error) => {
-                    return RequestDispatch::Respond(super::adapter_error_response_for_origin(
+                    return RequestDispatch::Respond(adapter_error_response_for_origin(
                         error,
                         selected_error_origin,
                         Some(request_id),
                     ));
                 }
             };
-        discovery_body = Some(body);
-        discovery_session = session;
-    }
-    if let Some(original) = siwc_catalog_request {
-        match super::super::basis_points::discovery::native::prepare_dispatch(
-            original,
-            adapter_request.upstream_body(),
-            budget,
-            tool_use,
-        ) {
-            Ok(super::super::basis_points::discovery::native::PreparedDiscovery {
-                mut body,
-                session,
-                relay_prefix_items,
-            }) => {
-                route.cache_context_relay_prefix = 0..relay_prefix_items;
-                if let Some(observation) = route.cache_context_observation.clone() {
-                    runtime.observe_cache_context(&observation, &mut route, &mut body);
-                }
-                discovery_body = Some(body);
-                discovery_session = session;
+            route.cache_context_relay_prefix = 0..relay_prefix_items;
+            if let Some(observation) = route.cache_context_observation.clone() {
+                runtime.observe_cache_context(&observation, &mut route, &mut body);
             }
-            Err(error) => {
-                return RequestDispatch::Respond(super::adapter_error_response_for_origin(
-                    error,
-                    selected_error_origin,
-                    Some(request_id),
-                ));
-            }
-        }
-    }
-    if basis_points_request.is_some() || siwc_catalog_request.is_some() {
-        preparation.catalog_ms = catalog_started.map(|start| start.elapsed().as_millis() as u64);
-    }
-    let attachments_started = preparation_started.map(|_| Instant::now());
-    let mut attachment_owner = None;
-    let request_body = if let Some(body) = discovery_body.as_mut() {
-        if basis_points_route {
-            preparation.attachments = attachments_started.map(|_| Default::default());
-            match super::super::basis_points::attach_input_images(
-                runtime,
-                &route.candidate_id,
-                &route.upstream_url,
-                &route.upstream_headers,
-                body,
-                preparation.attachments.as_mut(),
-            )
-            .await
-            {
-                Ok(owner) => attachment_owner = owner,
-                Err(super::super::basis_points::AttachmentFailure::Reject(failure)) => {
-                    return RequestDispatch::Respond(attempt_error_response(
-                        *failure,
-                        None,
-                        selected_error_origin,
-                        request_id,
-                    ));
-                }
-                Err(super::super::basis_points::AttachmentFailure::Retry(failure)) => {
-                    *last_failure = Some(*failure);
-                    *last_failure_origin = selected_error_origin;
-                    return RequestDispatch::Continue;
-                }
-            }
-            preparation.attachments_ms =
-                attachments_started.map(|start| start.elapsed().as_millis() as u64);
-        }
-        let context_started = preparation_started.map(|_| Instant::now());
-        if let Some(original) = basis_points_request {
-            super::super::basis_points::discovery::capture_prepared_context(
-                original, body, tool_use,
-            );
+            body_preparation.finish_catalog();
+            let encoded = body_preparation.encode_body(&body, |body| {
+                tool_use.capture_upstream_context(body);
+            });
+            (encoded, Some(body), session, None)
         } else {
-            tool_use.capture_upstream_context(body);
-        }
-        preparation.context_accounting_ms =
-            context_started.map(|start| start.elapsed().as_millis() as u64);
-        let encoding_started = preparation_started.map(|_| Instant::now());
-        let encoded = serde_json::to_vec(body).expect("prepared JSON is serializable");
-        preparation.serialization_ms =
-            encoding_started.map(|start| start.elapsed().as_millis() as u64);
-        encoded
-    } else {
-        request_body.expect("non-BPS requests are serialized during preparation")
-    };
-    if let Some(body) = discovery_body.as_ref().filter(|_| basis_points_route) {
-        runtime.observe_basis_points_dispatch(&route, body);
-    }
+            (
+                request_body.expect("non-BPS requests are serialized during preparation"),
+                None,
+                None,
+                None,
+            )
+        };
     let upstream_stream = stream || (account_route && !basis_points_route);
     let started = Instant::now();
     if let Some(preparation_started) = preparation_started {
@@ -210,6 +166,21 @@ pub(super) async fn dispatch_request_attempt(
         );
     }
     let request_client = runtime.request_client(&route.candidate_id);
+    let mut upstream_url = route.upstream_url.clone();
+    if let Some(thread) = &route.message_thread {
+        if thread.previous().is_some_and(|reference| {
+            runtime
+                .message_thread_owner(reference, now_ms())
+                .is_none_or(|owner| !runtime.message_thread_route_matches(&route, &owner))
+        }) {
+            return RequestDispatch::Respond(adapter_error_response_for_origin(
+                AdapterError::message_thread_unavailable(true),
+                selected_error_origin,
+                Some(request_id),
+            ));
+        }
+        upstream_url.query_pairs_mut().append_pair("beta", "true");
+    }
     let mut upstream_headers = upstream_headers_for_route(
         account_route,
         basis_points_route,
@@ -218,8 +189,19 @@ pub(super) async fn dispatch_request_attempt(
         forwarded_headers,
     );
     for (name, header_value) in &route.upstream_headers {
+        if name == "anthropic-version" && upstream_headers.contains_key(name) {
+            // A native caller's version takes precedence over the source default.
+            continue;
+        }
         upstream_headers.insert(name.clone(), header_value.clone());
     }
+    apply_provider_cache_header(
+        &mut upstream_headers,
+        forwarded_headers,
+        &upstream_url,
+        client_wire_api,
+        account_route,
+    );
     let turn_scope = (account_route
         && !basis_points_route
         && client_wire_api == WireApi::Responses
@@ -245,7 +227,7 @@ pub(super) async fn dispatch_request_attempt(
         );
     }
     let mut upstream_request = request_client
-        .post(route.upstream_url.clone())
+        .post(upstream_url)
         .header(CONTENT_TYPE, "application/json")
         .headers(upstream_headers);
     if upstream_stream {
@@ -262,62 +244,35 @@ pub(super) async fn dispatch_request_attempt(
         upstream_request =
             upstream_request.header(CODEX_RESPONSES_LITE_HEADER, responses_lite_header);
     }
-    let authorization_event = usage_event(
-        UsageAttempt {
-            request_id,
-            attempt: *attempt,
-            local_key_id: &key.id,
-            route: &route,
-            reasoning_effort: Some(reasoning_effort),
-            requested_model,
-            tool_use: tool_use.clone(),
-        },
-        false,
-        401,
-        None,
-        started.elapsed().as_millis() as u64,
-    );
-    let upstream = runtime
-        .send_authorized_request_for_route(
+    let dispatch = TextDispatch {
+        runtime,
+        lease,
+        budget,
+        client_headers: forwarded_headers,
+        request_id,
+        key,
+        requested_model,
+        reasoning_effort,
+        selected_error_origin,
+        started,
+    };
+    let upstream = dispatch
+        .send(
             &route,
             upstream_request.body(request_body),
-            crate::runtime::AuthorizationDispatch {
-                client_version: (!basis_points_route)
-                    .then(|| codex_client_version(forwarded_headers))
-                    .flatten(),
-                identity_policy: if basis_points_route {
-                    AuthorizationIdentityPolicy::PreserveUpstream
-                } else {
-                    AuthorizationIdentityPolicy::RelayCodex
-                },
-                turn_scope: turn_scope.as_ref(),
-                budget: Some(budget),
-                lease: Some(lease),
-                usage_event: Some(
-                    crate::runtime::DispatchUsage::tracked(&authorization_event, started)
-                        .with_siwc_socket_context(route.siwc_socket_context.as_deref())
-                        .with_siwc_catalog(
-                            discovery_session.as_ref().and_then(|s| s.siwc_catalog()),
-                        ),
-                ),
-            },
+            tool_use,
+            turn_scope.as_ref(),
             attachment_owner.as_ref(),
+            discovery_session.as_ref().and_then(|s| s.siwc_catalog()),
         )
         .await;
     // Includes internal auth replay; repair and recovery cannot refund a
     // real upstream dispatch just by changing their visible attempt count.
-    *attempt = u16::from(budget.dispatches());
+    retry.attempt = u16::from(budget.dispatches());
+    route.observe_authorized_dispatch(&upstream, started);
     let mut discovery = None;
     let upstream = match upstream {
         Ok(mut upstream) => {
-            route.observe_http_payload(&upstream.response);
-            route.account_token_generation = upstream.account_token_generation;
-            route.account_token_revision =
-                upstream.authorization_incarnation.token_revision().cloned();
-            route.observe_http_response(
-                upstream.response.headers(),
-                started.elapsed().as_millis() as u64,
-            );
             if stream || account_route {
                 upstream.response = crate::gateway::response::normalize_event_stream(
                     upstream.response,
@@ -343,27 +298,13 @@ pub(super) async fn dispatch_request_attempt(
                 match super::super::basis_points::discovery::resolve(
                     upstream,
                     original,
-                    body,
-                    super::super::basis_points::discovery::DiscoveryExecution {
-                        session: discovery_session,
-                        allow_streaming: stream,
-                        runtime,
-                        key,
-                        lease,
-                        budget,
-                        route: &mut route,
-                        request_id,
-                        requested_model,
-                        reasoning_effort,
-                        tool_use,
-                        selected_error_origin,
-                        started,
-                    },
+                    Cow::Owned(body),
+                    dispatch.discovery_execution(discovery_session, stream, &mut route, tool_use),
                 )
                 .await
                 {
                     Ok(response) => {
-                        *attempt = u16::from(budget.dispatches());
+                        retry.attempt = u16::from(budget.dispatches());
                         discovery = response.streaming;
                         response.response
                     }
@@ -374,69 +315,24 @@ pub(super) async fn dispatch_request_attempt(
             }
         }
         Err(error) => {
-            let uncertain = error.execution_certainty() == ExecutionCertainty::Unknown;
-            route.observe_authorized_dispatch_failure(&error);
-            let attachment_changed = attachment_owner.is_some()
-                && matches!(error, AuthorizedRequestError::NotReplayable);
-            let exhausted = matches!(error, AuthorizedRequestError::DispatchBudgetExhausted);
-            if exhausted && last_failure.is_some() {
+            if matches!(error, AuthorizedRequestError::DispatchBudgetExhausted)
+                && retry.last_failure.is_some()
+            {
                 // Preparation may outlive the retry deadline. Nothing was sent
                 // on this lease: finalize the earlier provider rejection rather
                 // than inventing another attempt or replacing its 429 with 503.
                 return RequestDispatch::Break;
             }
-            let failure = AttemptFailure::authorized_request(error);
-            let mut event = usage_event(
-                UsageAttempt {
-                    request_id,
-                    attempt: *attempt,
-                    local_key_id: &key.id,
-                    route: &route,
-                    reasoning_effort: Some(reasoning_effort),
-                    requested_model,
-                    tool_use: tool_use.clone(),
-                },
-                false,
-                failure.status.as_u16(),
-                Some(failure.category.to_string()),
-                started.elapsed().as_millis() as u64,
-            );
-            // Unknown remote acceptance is neither a health vote nor a
-            // replayable error. A local exhausted budget is not a source
-            // failure either.
-            if uncertain
-                || exhausted
-                || attachment_changed
-                || route.account_transport == crate::runtime::AccountTransport::Siwc
-            {
-                if let Some(routing) = event.routing.as_mut() {
-                    routing.attempt_outcome = Some(if uncertain {
-                        crate::AttemptOutcome::ExecutionUncertain
-                    } else {
-                        crate::AttemptOutcome::ReturnedFailure
-                    });
-                }
-                if uncertain {
-                    lease.settle_rotation_unknown(now_ms());
-                }
-                emit_usage(runtime, event);
-                return RequestDispatch::Respond(attempt_error_response(
-                    failure,
-                    None,
-                    selected_error_origin,
-                    request_id,
-                ));
-            }
-            let failure_state =
-                settle_route_failure(runtime, lease, &route, &failure, &HeaderMap::new());
-            apply_failure_state(&mut event, failure_state);
-            if let Some(routing) = event.routing.as_mut() {
-                routing.attempt_outcome = Some(crate::AttemptOutcome::RetrySelection);
-            }
-            emit_usage(runtime, event);
-            *last_failure = Some(failure);
-            *last_failure_origin = selected_error_origin;
-            return RequestDispatch::Continue;
+            let attempt = retry.attempt;
+            return dispatch
+                .respond_or_retry(
+                    &route,
+                    error,
+                    attachment_owner.is_some(),
+                    retry,
+                    |failure| dispatch.failure_usage(&route, attempt, tool_use, failure),
+                )
+                .map_or(RequestDispatch::Continue, RequestDispatch::Respond);
         }
     };
     let upstream_status = upstream.status();
@@ -449,6 +345,25 @@ pub(super) async fn dispatch_request_attempt(
         response_headers,
         started,
     }))
+}
+
+fn apply_provider_cache_header(
+    outgoing: &mut HeaderMap,
+    forwarded: &HeaderMap,
+    endpoint: &url::Url,
+    client: WireApi,
+    account_route: bool,
+) {
+    use crate::sources::TextCacheContract;
+
+    outgoing.remove(GROK_CACHE_HEADER);
+    if !account_route
+        && matches!(client, WireApi::Responses | WireApi::ChatCompletions)
+        && TextCacheContract::for_endpoint(endpoint) == Some(TextCacheContract::Xai)
+        && let Some(value) = forwarded.get(GROK_CACHE_HEADER)
+    {
+        outgoing.insert(GROK_CACHE_HEADER, value.clone());
+    }
 }
 
 /// Forward client metadata only within the selected protocol. Source
@@ -500,9 +415,65 @@ fn upstream_headers_for_route(
 
 #[cfg(test)]
 mod tests {
-    use super::upstream_headers_for_route;
+    use super::{
+        GROK_CACHE_HEADER, WireApi, apply_provider_cache_header, upstream_headers_for_route,
+    };
     use crate::UpstreamProtocol;
     use axum::http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn grok_cache_hint_is_sent_only_to_the_selected_xai_text_endpoint() {
+        let mut incoming = HeaderMap::new();
+        incoming.insert(GROK_CACHE_HEADER, HeaderValue::from_static("conversation"));
+        for (url, wire, account, expected) in [
+            (
+                "https://api.x.ai/v1/responses",
+                WireApi::Responses,
+                false,
+                true,
+            ),
+            (
+                "https://us.api.x.ai/v1/chat/completions",
+                WireApi::ChatCompletions,
+                false,
+                true,
+            ),
+            (
+                "https://api.x.ai/v1/responses",
+                WireApi::Responses,
+                true,
+                false,
+            ),
+            (
+                "https://api.x.ai/v1/responses",
+                WireApi::Gemini,
+                false,
+                false,
+            ),
+            (
+                "https://api.openai.com/v1/responses",
+                WireApi::Responses,
+                false,
+                false,
+            ),
+            (
+                "https://api.x.ai.example.test/v1/responses",
+                WireApi::Responses,
+                false,
+                false,
+            ),
+        ] {
+            let mut outgoing = incoming.clone();
+            apply_provider_cache_header(
+                &mut outgoing,
+                &incoming,
+                &url::Url::parse(url).unwrap(),
+                wire,
+                account,
+            );
+            assert_eq!(outgoing.contains_key(GROK_CACHE_HEADER), expected);
+        }
+    }
 
     const CLAUDE_CODE_SESSION_HEADER: &str = "x-claude-code-session-id";
 

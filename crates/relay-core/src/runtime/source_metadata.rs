@@ -1,6 +1,8 @@
 use super::{AuthenticatedKey, ExecutorRoute, GatewayRuntime};
-use crate::catalog::{normalize_model_reasoning_allowed_levels, reasoning_policy_levels};
-use crate::{Error, Result, WireApi};
+use crate::WireApi;
+use crate::catalog::reasoning_policy_levels;
+use crate::protocol::ModelSummary;
+use crate::providers::chatgpt::OAuthClientKind;
 use std::collections::{BTreeMap, HashSet};
 
 impl GatewayRuntime {
@@ -20,10 +22,7 @@ impl GatewayRuntime {
                 };
                 self.account_state.executors.values().any(|account| {
                     let inventory = crate::poison::read(&account.model_inventory);
-                    inventory
-                        .configured_models
-                        .iter()
-                        .any(|configured| configured.eq_ignore_ascii_case(&model))
+                    inventory.canonical_id(&model).is_some()
                         && basis_points_models.model_available(&account.id, &model)
                         && scheduler.candidate(&account.id).is_some_and(|candidate| {
                             candidate.is_catalog_visible(&model, &[WireApi::Responses], &scope)
@@ -38,22 +37,7 @@ impl GatewayRuntime {
         key: &AuthenticatedKey,
         model: &str,
     ) -> Vec<String> {
-        let scope = key.scope_snapshot();
-        let scheduler = self.lock_scheduler();
-        self.account_state
-            .executors
-            .values()
-            .filter(|account| {
-                crate::poison::read(&account.model_inventory)
-                    .configured_models
-                    .iter()
-                    .any(|candidate| candidate.eq_ignore_ascii_case(model))
-                    && scheduler.candidate(&account.id).is_some_and(|candidate| {
-                        candidate.is_configured(model, &[WireApi::Responses], &scope)
-                    })
-            })
-            .map(|account| account.id.clone())
-            .collect()
+        self.configured_account_ids(key, model, None)
     }
 
     /// Returns only account routes that speak the native Responses contract.
@@ -68,19 +52,27 @@ impl GatewayRuntime {
         let Some(model) = self.resolve_model(key, model) else {
             return Vec::new();
         };
+        self.configured_account_ids(key, &model, Some(OAuthClientKind::Codex))
+    }
+
+    fn configured_account_ids(
+        &self,
+        key: &AuthenticatedKey,
+        model: &str,
+        kind: Option<OAuthClientKind>,
+    ) -> Vec<String> {
         let scope = key.scope_snapshot();
         let scheduler = self.lock_scheduler();
         self.account_state
             .executors
             .values()
             .filter(|account| {
-                account.oauth_client_kind == crate::providers::chatgpt::OAuthClientKind::Codex
+                kind.is_none_or(|kind| account.oauth_client_kind == kind)
                     && crate::poison::read(&account.model_inventory)
-                        .configured_models
-                        .iter()
-                        .any(|candidate| candidate.eq_ignore_ascii_case(&model))
+                        .canonical_id(model)
+                        .is_some()
                     && scheduler.candidate(&account.id).is_some_and(|candidate| {
-                        candidate.is_configured(&model, &[WireApi::Responses], &scope)
+                        candidate.is_configured(model, &[WireApi::Responses], &scope)
                     })
             })
             .map(|account| account.id.clone())
@@ -89,9 +81,10 @@ impl GatewayRuntime {
 
     pub(crate) fn api_source_candidate_ids(&self) -> HashSet<String> {
         self.source_state
-            .candidate_bindings
-            .keys()
-            .cloned()
+            .sources
+            .iter()
+            .filter(|(_, source)| source.is_routable())
+            .map(|(id, _)| id.clone())
             .collect()
     }
 
@@ -145,6 +138,51 @@ impl GatewayRuntime {
                         != Some(&crate::CapabilityStatus::Unsupported)
             })
             .collect()
+    }
+
+    /// Limit a prepared profile catalog to routes configured for its live key.
+    /// This does not reserve capacity or consult temporary quota and cooldowns.
+    pub fn retain_streaming_profile_models(
+        &self,
+        key_id: &str,
+        secret: &str,
+        models: &mut Vec<ModelSummary>,
+    ) -> bool {
+        let Some(key) = self
+            .authenticate_secret(secret)
+            .filter(|key| key.id == key_id)
+        else {
+            models.clear();
+            return false;
+        };
+        let protocols = key.client_wire_apis.as_deref().map_or_else(
+            super::all_native_wire_apis,
+            super::client_wire_apis_to_native,
+        );
+        models.retain_mut(|model| {
+            if !model.enabled {
+                return false;
+            }
+            let Some(id) = self.resolve_model(&key, &model.id) else {
+                return false;
+            };
+            let mut upstreams_by_client = BTreeMap::<WireApi, Vec<WireApi>>::new();
+            model.protocol_routes.retain(|route| {
+                let client = route.client_wire_api;
+                protocols.contains(&client)
+                    && upstreams_by_client
+                        .entry(client)
+                        .or_insert_with(|| {
+                            self.client_catalog_routes(&key, &id, client, true)
+                                .into_iter()
+                                .map(|route| route.adapter.upstream_protocol(client).wire_api())
+                                .collect()
+                        })
+                        .contains(&route.upstream_wire_api)
+            });
+            !model.protocol_routes.is_empty()
+        });
+        true
     }
 
     /// Most restrictive known limits among the supplied routes. This projection
@@ -202,15 +240,5 @@ impl GatewayRuntime {
             );
         }
         crate::canonicalize_reasoning_levels(levels)
-    }
-
-    pub fn set_model_reasoning_allowed_levels(
-        &self,
-        allowed_levels: BTreeMap<String, Vec<String>>,
-    ) -> Result<()> {
-        let allowed_levels = normalize_model_reasoning_allowed_levels(allowed_levels)
-            .map_err(|message| Error::Validation(message.to_string()))?;
-        *crate::poison::mutex(&self.model_state.reasoning_allowed_levels) = allowed_levels;
-        Ok(())
     }
 }

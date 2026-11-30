@@ -144,7 +144,7 @@ fn shared_provider_evidence_keeps_its_bucket_and_expires_before_local_backoff() 
         scheduler.upsert(candidate(id));
     }
     let shared = |scheduler: &mut PoolScheduler, id: &str, bucket, now, provider: Option<u64>| {
-        scheduler.observe_shared_rate_limit(
+        let pause = scheduler.observe_shared_rate_limit(
             id,
             [bucket; 32],
             CooldownRequest {
@@ -155,6 +155,7 @@ fn shared_provider_evidence_keeps_its_bucket_and_expires_before_local_backoff() 
             },
             now,
         );
+        assert!(pause.is_some());
     };
     shared(&mut scheduler, "a", 1, 1_000, Some(8_000));
     // A later ungrouped hint for the same model is not evidence for this bucket.

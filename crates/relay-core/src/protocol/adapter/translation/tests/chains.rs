@@ -7,8 +7,8 @@ fn every_adapter_preserves_long_parallel_tool_chains_and_reversed_results() {
         interleaved_system: Some(true),
         ..Default::default()
     };
-    for client in WireApi::ALL {
-        for upstream in WireApi::ALL
+    for client in WireApi::ALL_NATIVE {
+        for upstream in WireApi::ALL_NATIVE
             .into_iter()
             .filter(|upstream| *upstream != client)
         {
@@ -50,7 +50,12 @@ fn every_adapter_preserves_long_parallel_tool_chains_and_reversed_results() {
                             );
                         }
                     }
-                    if client == WireApi::Messages {
+                    if client == WireApi::Messages && upstream == WireApi::GeminiInteractions {
+                        assert_eq!(
+                            prepared.upstream_body()["system_instruction"],
+                            "Synthetic root policy.\n\nSynthetic initial attachment."
+                        );
+                    } else if client == WireApi::Messages {
                         assert_eq!(
                             decoded
                                 .messages

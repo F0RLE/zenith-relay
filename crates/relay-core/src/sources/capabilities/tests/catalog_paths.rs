@@ -128,3 +128,36 @@ fn existing_endpoint_fields_take_precedence_over_published_path_aliases() {
         );
     }
 }
+
+#[test]
+fn catalog_declares_interactions_separately_from_generate_content() {
+    let base = "https://source.example.test/v1";
+    let models = vec!["gemini-test".into()];
+    let catalog = reference_catalog();
+    for (row, expected) in [
+        (
+            json!({"id":"gemini-test","endpoints":["/v1/interactions"]}),
+            WireApi::GeminiInteractions,
+        ),
+        (
+            json!({"id":"gemini-test","supportedEndpointTypes":["/v1beta/interactions"],
+                "supportedGenerationMethods":["generateContent"]}),
+            WireApi::GeminiInteractions,
+        ),
+        (
+            json!({"name":"models/gemini-test","supportedGenerationMethods":["generateContent"]}),
+            WireApi::Gemini,
+        ),
+    ] {
+        let mut config = SourceProtocolConfig::automatic(base);
+        config.merge_catalog(catalog_capabilities(&json!({"models":[row]}), 42));
+        let routes = config
+            .resolve_with_catalog(base, &models, &[], WireApi::Responses, Some(&catalog))
+            .unwrap();
+        assert_eq!(
+            upstreams(&routes, "gemini-test"),
+            BTreeSet::from([expected])
+        );
+        assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());
+    }
+}

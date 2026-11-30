@@ -1,3 +1,4 @@
+use crate::providers::chatgpt::OAuthClientKind;
 use crate::{Error, Result, is_valid_model_id};
 
 /// Native Codex Images routes supported by Relay, not account entitlement evidence.
@@ -24,10 +25,9 @@ pub enum ImageGenerationRestriction {
 }
 
 pub fn account_image_restriction(
-    kind: crate::providers::chatgpt::OAuthClientKind,
+    kind: OAuthClientKind,
     plan_type: Option<&str>,
 ) -> Option<ImageGenerationRestriction> {
-    use crate::providers::chatgpt::OAuthClientKind;
     let free = crate::quota::Subscription {
         plan_type: plan_type.map(str::to_owned),
         ..Default::default()
@@ -44,33 +44,12 @@ pub fn account_image_restriction(
 
 /// Provider restriction for the native Codex image route. Unknown plans do not
 /// imply Free, and this does not restrict text or another client's transport.
-pub fn account_images_available(
-    kind: crate::providers::chatgpt::OAuthClientKind,
-    plan_type: Option<&str>,
-) -> bool {
+pub fn account_images_available(kind: OAuthClientKind, plan_type: Option<&str>) -> bool {
     supports_account_images(kind) && account_image_restriction(kind, plan_type).is_none()
 }
 
-/// Keep text inventory intact while excluding unavailable account image routes,
-/// including IDs restored from older discovery snapshots.
-pub fn account_model_enabled(
-    kind: crate::providers::chatgpt::OAuthClientKind,
-    model: &str,
-    plan_type: Option<&str>,
-) -> bool {
-    !matches!(
-        kind,
-        crate::providers::chatgpt::OAuthClientKind::ExcelBps
-            | crate::providers::chatgpt::OAuthClientKind::Codex
-    ) || account_images_available(kind, plan_type)
-        || !is_image_model_id(model)
-}
-
 /// Advertised account image IDs, not an allowlist or account entitlement proof.
-pub fn account_image_models(
-    kind: crate::providers::chatgpt::OAuthClientKind,
-) -> impl Iterator<Item = &'static str> {
-    use crate::providers::chatgpt::OAuthClientKind;
+pub fn account_image_models(kind: OAuthClientKind) -> impl Iterator<Item = &'static str> {
     CODEX_IMAGE_MODELS
         .iter()
         .copied()
@@ -78,8 +57,58 @@ pub fn account_image_models(
         .chain((kind == OAuthClientKind::ExcelBps && BPS_IMAGES_ENABLED).then_some("gpt-image-2"))
 }
 
-pub(crate) fn supports_account_images(kind: crate::providers::chatgpt::OAuthClientKind) -> bool {
-    use crate::providers::chatgpt::OAuthClientKind;
+/// Account model inventory projected through the local text and image policy.
+/// Candidate health, key scope and access evidence are checked separately.
+pub struct AccountPoolCatalog<'a> {
+    configured_models: &'a [String],
+    kind: OAuthClientKind,
+    pub(super) images_only: bool,
+    pub(super) native_images: bool,
+}
+
+impl<'a> AccountPoolCatalog<'a> {
+    pub fn new(
+        configured_models: &'a [String],
+        kind: OAuthClientKind,
+        plan_type: Option<&str>,
+        codex_text_models_enabled: bool,
+    ) -> Self {
+        Self {
+            configured_models,
+            kind,
+            images_only: kind == OAuthClientKind::Codex && !codex_text_models_enabled,
+            native_images: account_images_available(kind, plan_type),
+        }
+    }
+
+    pub fn model_ids(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        let configured = if self.images_only {
+            &[]
+        } else {
+            self.configured_models
+        };
+        let exclude_images = matches!(
+            self.kind,
+            OAuthClientKind::Codex | OAuthClientKind::ExcelBps
+        ) && !self.native_images;
+        let native_images = self.native_images;
+        let native = account_image_models(self.kind)
+            .filter(move |image| {
+                native_images
+                    && !configured
+                        .iter()
+                        .any(|model| model.eq_ignore_ascii_case(image))
+            })
+            .map(|image| -> &'a str { image });
+        configured
+            .iter()
+            .map(String::as_str)
+            .filter(move |model| !exclude_images || !is_image_model_id(model))
+            .chain(native)
+    }
+}
+
+pub(crate) fn supports_account_images(kind: OAuthClientKind) -> bool {
     kind == OAuthClientKind::Codex || (kind == OAuthClientKind::ExcelBps && BPS_IMAGES_ENABLED)
 }
 

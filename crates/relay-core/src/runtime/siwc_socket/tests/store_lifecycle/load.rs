@@ -1,5 +1,45 @@
 use super::*;
 
+#[test]
+#[ignore = "local contention measurement"]
+fn measure_siwc_warm_lane_lookup_under_contention() {
+    const LOOKUPS: usize = 25_000;
+    let store = &SocketStore::default();
+    for key in 0..MAX_SESSIONS {
+        drop(store.acquire([key as u8; 32]).unwrap());
+    }
+    for workers in [1, 8] {
+        let mut samples = [Duration::ZERO; 3];
+        for elapsed in &mut samples {
+            let start = &std::sync::Barrier::new(workers + 1);
+            *elapsed = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|worker| {
+                        scope.spawn(move || {
+                            let key = [worker as u8; 32];
+                            start.wait();
+                            for _ in 0..LOOKUPS {
+                                drop(std::hint::black_box(store.acquire(key).unwrap()));
+                            }
+                        })
+                    })
+                    .collect();
+                let started = Instant::now();
+                start.wait();
+                for handle in handles {
+                    handle.join().unwrap();
+                }
+                started.elapsed()
+            });
+        }
+        samples.sort_unstable();
+        println!(
+            "siwc_warm_lookup lanes={MAX_SESSIONS} workers={workers} median_ns_per_lookup={}",
+            samples[1].as_nanos() / (workers * LOOKUPS) as u128
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn repeated_full_capacity_waves_release_cancelled_waiters_without_losing_lanes() {
     let store = SocketStore::default();
@@ -44,7 +84,7 @@ async fn repeated_full_capacity_waves_release_cancelled_waiters_without_losing_l
             completed += 1;
         }
         {
-            let lanes = crate::poison::mutex(&store.lanes);
+            let lanes = crate::poison::read(&store.lanes);
             assert_eq!(lanes.len(), MAX_SESSIONS);
             assert!(lanes.values().all(|lane| Arc::strong_count(lane) == 1));
         }
@@ -57,5 +97,5 @@ async fn repeated_full_capacity_waves_release_cancelled_waiters_without_losing_l
     }
     assert_eq!(completed, 672);
     assert_eq!(cancelled, 352);
-    assert_eq!(crate::poison::mutex(&store.lanes).len(), MAX_SESSIONS);
+    assert_eq!(crate::poison::read(&store.lanes).len(), MAX_SESSIONS);
 }

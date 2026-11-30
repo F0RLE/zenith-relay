@@ -3,7 +3,7 @@ use crate::error_codes;
 
 mod rate_limit;
 
-pub(crate) use rate_limit::{RateLimitBodyHint, rate_limit_body_hint, rate_limit_body_hint_value};
+pub(crate) use rate_limit::{RateLimitBodyHint, rate_limit_body_hint_value};
 #[cfg(test)]
 pub(crate) use rate_limit::{rate_limit_body_hint_at, retry_after_ms};
 
@@ -15,13 +15,40 @@ pub(crate) fn settle_attempt_failure(
     headers: &reqwest::header::HeaderMap,
 ) -> FailureState {
     let category = runtime.effective_upstream_category(failure.category);
+    settle_with_cooldown(runtime, lease, model, failure, category, headers)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn settle_classified_failure(
+    runtime: &GatewayRuntime,
+    lease: &crate::runtime::CandidateLease,
+    model: &str,
+    status: StatusCode,
+    category: &'static str,
+    headers: &reqwest::header::HeaderMap,
+    hint: RateLimitBodyHint,
+) -> FailureState {
+    let category = runtime.effective_upstream_category(category);
+    let failure = AttemptFailure::classified_with_hint(status, category, hint);
+    settle_with_cooldown(runtime, lease, model, &failure, category, headers)
+}
+
+fn settle_with_cooldown(
+    runtime: &GatewayRuntime,
+    lease: &crate::runtime::CandidateLease,
+    model: &str,
+    failure: &AttemptFailure,
+    cooldown_category: &str,
+    headers: &reqwest::header::HeaderMap,
+) -> FailureState {
+    // Operator policy sets the cooldown scope without rewriting observed execution.
     let now = SystemTime::now();
     let cooldown = failure_cooldown(CooldownInput {
         runtime,
         candidate_id: lease.candidate_id(),
         model,
         status: failure.status,
-        category,
+        category: cooldown_category,
         headers,
         hint: failure.cooldown_hint,
         now,
@@ -72,17 +99,10 @@ pub(crate) fn failure_cooldown(cooldown_input: CooldownInput<'_>) -> Option<Cool
     let relayed_subscription = status == StatusCode::TOO_MANY_REQUESTS
         && hint.chatgpt_subscription
         && !runtime.is_chatgpt_account(candidate_id);
-    let (category, hint) = if relayed_subscription {
-        (
-            error_codes::UPSTREAM_RATE_LIMITED,
-            RateLimitBodyHint {
-                retry_clock: hint.explicit_retry_clock,
-                global: false,
-                ..hint
-            },
-        )
+    let category = if relayed_subscription {
+        error_codes::UPSTREAM_RATE_LIMITED
     } else {
-        (category, hint)
+        category
     };
     if status == StatusCode::UNAUTHORIZED
         && category == error_codes::UPSTREAM_UNAUTHORIZED
@@ -96,7 +116,7 @@ pub(crate) fn failure_cooldown(cooldown_input: CooldownInput<'_>) -> Option<Cool
     let now = crate::unix_time_ms_at(now_system);
     let provider_clock = hint
         .with_retry_headers_at(headers, now_system)
-        .retry_clock_for_account(true);
+        .retry_clock_for_account(!relayed_subscription);
     let explicit = provider_clock.is_some() || category == error_codes::UPSTREAM_ROUTE_DEGRADED;
     let reason = failure_cooldown_reason(status, category, explicit);
     if reason == CooldownReason::Transient {
@@ -108,12 +128,11 @@ pub(crate) fn failure_cooldown(cooldown_input: CooldownInput<'_>) -> Option<Cool
         && category == error_codes::UPSTREAM_MODEL_UNAVAILABLE
         && runtime.is_basis_points_account(candidate_id);
     let scope = if status == StatusCode::TOO_MANY_REQUESTS {
-        rate_limit_scope(category, hint.global, model)
+        rate_limit_scope(category, hint.global && !relayed_subscription, model)
     } else if category.starts_with("upstream_model_")
         || matches!(
             category,
-            error_codes::UPSTREAM_WEBSOCKET_CONNECTION_LIMIT
-                | error_codes::UPSTREAM_OVERLOADED
+            error_codes::UPSTREAM_OVERLOADED
                 | error_codes::UPSTREAM_CANDIDATE_REJECTED
                 | error_codes::IMAGE_GENERATION_NOT_ENABLED
         )
@@ -163,37 +182,6 @@ pub(crate) fn failure_cooldown(cooldown_input: CooldownInput<'_>) -> Option<Cool
         reason,
         provider_clock,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn settle_classified_failure(
-    runtime: &GatewayRuntime,
-    lease: &crate::runtime::CandidateLease,
-    model: &str,
-    status: StatusCode,
-    category: &'static str,
-    headers: &reqwest::header::HeaderMap,
-    hint: RateLimitBodyHint,
-) -> FailureState {
-    let category = runtime.effective_upstream_category(category);
-    let now = SystemTime::now();
-    let cooldown = failure_cooldown(CooldownInput {
-        runtime,
-        candidate_id: lease.candidate_id(),
-        model,
-        status,
-        category,
-        headers,
-        hint,
-        now,
-    });
-    AttemptFailure::classified_with_hint(status, category, hint).settle_rotation_rejection(
-        runtime,
-        lease,
-        cooldown,
-        crate::unix_time_ms_at(now),
-    );
-    current_failure_state(runtime, lease.candidate_id(), model)
 }
 
 pub(crate) fn current_failure_state(
@@ -250,7 +238,6 @@ pub(crate) fn failure_cooldown_reason(
                 | error_codes::UPSTREAM_MODEL_CAPACITY
                 | error_codes::UPSTREAM_CANDIDATE_REJECTED
                 | error_codes::IMAGE_GENERATION_NOT_ENABLED
-                | error_codes::UPSTREAM_WEBSOCKET_CONNECTION_LIMIT
         )
     {
         CooldownReason::Mandatory

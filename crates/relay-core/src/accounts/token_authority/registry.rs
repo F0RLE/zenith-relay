@@ -7,16 +7,9 @@ impl TokenAuthority {
         tokens: TokenSet,
         auth_state: AccountAuthState,
     ) -> Result<(), TokenAuthorityError> {
-        match self.prepare_slot(account_id, TokenSlot::fresh(tokens, auth_state))? {
-            PreparedTokenSlot::Inserted => Ok(()),
-            PreparedTokenSlot::Existing { slot, candidate } => {
-                let mut slot_state = slot.lock().await;
-                let _slots = self.current_slots(account_id, &slot)?;
-                slot.bump();
-                *slot_state = candidate;
-                Ok(())
-            }
-        }
+        self.register_when(account_id, tokens, auth_state, |_, _| true)
+            .await
+            .map(|_| ())
     }
 
     /// Registers a credential snapshot only when it is newer than the
@@ -30,19 +23,8 @@ impl TokenAuthority {
         tokens: TokenSet,
         auth_state: AccountAuthState,
     ) -> Result<bool, TokenAuthorityError> {
-        match self.prepare_slot(account_id, TokenSlot::fresh(tokens, auth_state))? {
-            PreparedTokenSlot::Inserted => Ok(true),
-            PreparedTokenSlot::Existing { slot, candidate } => {
-                let mut existing = slot.lock().await;
-                let _slots = self.current_slots(account_id, &slot)?;
-                if !token_set_is_newer(&candidate.tokens, &existing.tokens) {
-                    return Ok(false);
-                }
-                slot.bump();
-                *existing = candidate;
-                Ok(true)
-            }
-        }
+        self.register_when(account_id, tokens, auth_state, token_set_is_newer)
+            .await
     }
 
     /// Registers a token snapshot unless an in-memory refresh has already
@@ -55,12 +37,25 @@ impl TokenAuthority {
         tokens: TokenSet,
         auth_state: AccountAuthState,
     ) -> Result<bool, TokenAuthorityError> {
+        self.register_when(account_id, tokens, auth_state, |candidate, existing| {
+            !token_set_is_newer(existing, candidate)
+        })
+        .await
+    }
+
+    async fn register_when(
+        &self,
+        account_id: &str,
+        tokens: TokenSet,
+        auth_state: AccountAuthState,
+        replace: impl FnOnce(&TokenSet, &TokenSet) -> bool,
+    ) -> Result<bool, TokenAuthorityError> {
         match self.prepare_slot(account_id, TokenSlot::fresh(tokens, auth_state))? {
             PreparedTokenSlot::Inserted => Ok(true),
             PreparedTokenSlot::Existing { slot, candidate } => {
                 let mut existing = slot.lock().await;
                 let _slots = self.current_slots(account_id, &slot)?;
-                if token_set_is_newer(&existing.tokens, &candidate.tokens) {
+                if !replace(&candidate.tokens, &existing.tokens) {
                     return Ok(false);
                 }
                 slot.bump();
@@ -87,8 +82,7 @@ impl TokenAuthority {
         if account_id.is_empty() {
             return Err(TokenAuthorityError::InvalidAccountId);
         }
-        let slot_handle = { lock(&self.slots).get(account_id).cloned() };
-        let Some(slot_handle) = slot_handle else {
+        let Some(slot_handle) = self.registered_slot(account_id) else {
             return Ok(false);
         };
         let mut slot = slot_handle.lock().await;
@@ -97,23 +91,11 @@ impl TokenAuthority {
         }
         // A failed mutation's rollback is a new authorization incarnation,
         // even when it restores the same persisted generation and bearer.
-        {
-            let slots = lock(&self.slots);
-            if slots
-                .get(account_id)
-                .is_none_or(|registered_slot| !Arc::ptr_eq(registered_slot, &slot_handle))
-            {
-                return Ok(false);
-            }
-            slot_handle.bump();
-        }
-        *slot = TokenSlot {
-            tokens: replacement_tokens,
-            auth_state: replacement_auth_state,
-            persistence_pending: false,
-            auth_state_persistence_pending: false,
-            refresh_deferred_until_ms: None,
+        let Ok(_slots) = self.current_slots(account_id, &slot_handle) else {
+            return Ok(false);
         };
+        slot_handle.bump();
+        *slot = TokenSlot::fresh(replacement_tokens, replacement_auth_state);
         Ok(true)
     }
 
@@ -130,8 +112,7 @@ impl TokenAuthority {
         if account_id.is_empty() {
             return Err(TokenAuthorityError::InvalidAccountId);
         }
-        let slot = { lock(&self.slots).get(account_id).cloned() };
-        let Some(slot) = slot else {
+        let Some(slot) = self.registered_slot(account_id) else {
             return Ok(false);
         };
         let slot_guard = slot.lock().await;
@@ -141,13 +122,9 @@ impl TokenAuthority {
         // All authority operations take the map lock only long enough to copy
         // an Arc, then await the slot lock. Holding this slot lock while
         // checking the Arc therefore prevents a remove/re-register race.
-        let mut slots = lock(&self.slots);
-        if slots
-            .get(account_id)
-            .is_none_or(|registered_slot| !Arc::ptr_eq(registered_slot, &slot))
-        {
+        let Ok(mut slots) = self.current_slots(account_id, &slot) else {
             return Ok(false);
-        }
+        };
         slot.retire();
         slots.remove(account_id);
         Ok(true)
@@ -182,17 +159,24 @@ impl TokenAuthority {
     }
 
     pub async fn auth_state(&self, account_id: &str) -> Option<AccountAuthState> {
-        let slot = lock(&self.slots).get(account_id).cloned()?;
-        let slot_state = slot.lock().await;
-        let _slots = self.current_slots(account_id, &slot).ok()?;
-        Some(slot_state.auth_state)
+        self.read_current_slot(account_id, |slot| slot.auth_state)
+            .await
     }
 
     pub async fn tokens(&self, account_id: &str) -> Option<TokenSet> {
-        let slot = lock(&self.slots).get(account_id).cloned()?;
+        self.read_current_slot(account_id, |slot| slot.tokens.clone())
+            .await
+    }
+
+    async fn read_current_slot<T>(
+        &self,
+        account_id: &str,
+        read: impl FnOnce(&TokenSlot) -> T,
+    ) -> Option<T> {
+        let slot = self.registered_slot(account_id)?;
         let slot_state = slot.lock().await;
         let _slots = self.current_slots(account_id, &slot).ok()?;
-        Some(slot_state.tokens.clone())
+        Some(read(&slot_state))
     }
 
     /// Apply a synchronous observation only to the still-current credential.
@@ -204,7 +188,7 @@ impl TokenAuthority {
         revision: &TokenDispatchRevision,
         observe: impl FnOnce(AccountAuthState) -> T,
     ) -> Option<T> {
-        let entry = lock(&self.slots).get(account_id.trim()).cloned()?;
+        let entry = self.registered_slot(account_id.trim())?;
         let slot = entry.try_lock()?;
         if slot.tokens.generation() != generation || *revision != entry.snapshot() {
             return None;
@@ -295,38 +279,25 @@ impl TokenAuthority {
         now_ms: u64,
         persistence: &dyn TokenPersistenceAdapter,
     ) -> Result<bool, TokenAuthorityError> {
-        let slot_handle = lock(&self.slots)
-            .get(account_id)
-            .cloned()
+        let slot_handle = self
+            .registered_slot(account_id)
             .ok_or(TokenAuthorityError::AccountNotFound)?;
         let mut slot = slot_handle.lock().await;
-        if failed_generation.is_some_and(|generation| slot.tokens.generation != generation)
+        if failed_generation.is_some_and(|generation| slot.tokens.generation() != generation)
             || rejected_tokens.is_some_and(|tokens| slot.tokens != *tokens)
             || rejected_revision.is_some_and(|revision| *revision != slot_handle.snapshot())
         {
             return Ok(false);
         }
         {
-            let slots = lock(&self.slots);
-            if slots
-                .get(account_id)
-                .is_none_or(|registered_slot| !Arc::ptr_eq(registered_slot, &slot_handle))
-            {
+            let Ok(_slots) = self.current_slots(account_id, &slot_handle) else {
                 return Ok(false);
-            }
+            };
             slot_handle.bump();
+            slot.tokens.invalidate_at(now_ms);
         }
-        slot.tokens.expires_at_ms = Some(now_ms);
-        slot.tokens.issued_at_ms = now_ms;
-        slot.tokens.generation = slot.tokens.generation.saturating_add(1);
-        slot.persistence_pending = true;
-        let revision = slot_handle.snapshot();
-        persistence
-            .persist_fenced(account_id, &slot.tokens, &revision)
-            .await
-            .map_err(|failure| TokenAuthorityError::PersistenceFailed(failure.code))?;
-        self.ensure_current_slot(account_id, &slot_handle)?;
-        slot.persistence_pending = false;
+        self.persist_tokens(account_id, &slot_handle, &mut slot, persistence)
+            .await?;
         Ok(true)
     }
 }

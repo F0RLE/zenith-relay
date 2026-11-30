@@ -196,13 +196,8 @@ fn parse_json(
     request_body_bytes: &[u8],
     endpoint: ImageEndpoint,
 ) -> Result<ParsedImageFields, Response<Body>> {
-    let Ok(Value::Object(request_fields)) = serde_json::from_slice(request_body_bytes) else {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "request body must be a JSON object",
-            error_codes::INVALID_REQUEST,
-        ));
-    };
+    use super::super::request_body::{invalid_json_body, parse_json_object};
+    let request_fields = parse_json_object(request_body_bytes).map_err(invalid_json_body)?;
     if endpoint == ImageEndpoint::Generations {
         return Ok((request_fields, Vec::new(), None));
     }

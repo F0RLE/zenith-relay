@@ -38,7 +38,8 @@ async fn websocket_queue_keeps_native_requests_fifo_without_extra_dispatches() {
             .send(ClientWsMessage::Text(
                 json!({
                     "type":"response.create", "model":MODEL,
-                    "input":format!("synthetic-{index}"), "previous_response_id":"ws-held-response"
+                    "input":format!("synthetic-{index}"),
+                    "previous_response_id":fixture_response_id("ws-held-response", index - 1)
                 })
                 .to_string(),
             ))
@@ -47,6 +48,14 @@ async fn websocket_queue_keeps_native_requests_fifo_without_extra_dispatches() {
     }
     // An invalid independent lane need not wait for the default lane's terminal.
     assert_missing_continuation(&mut socket).await;
+    assert_duplicate_json_rejected(
+        &mut socket,
+        ClientWsMessage::Text(
+            r#"{"type":"response.create","stream_id":"synthetic-first","\u0073tream_id":"synthetic-second","input":"synthetic"}"#
+                .into(),
+        ),
+    )
+    .await;
     reject_marker(&mut socket).await;
     assert_eq!(observed.requests.lock().unwrap().len(), 1);
     {
@@ -61,7 +70,11 @@ async fn websocket_queue_keeps_native_requests_fifo_without_extra_dispatches() {
             1
         );
         release.notify_one();
-        receive_websocket_completion(&mut socket).await;
+        let completed = receive_websocket_completion(&mut socket).await;
+        assert_eq!(
+            completed["response"]["id"],
+            fixture_response_id("ws-held-response", index)
+        );
         if index < 2 {
             assert_eq!(
                 receive_websocket_json(&mut socket).await["type"],
@@ -518,6 +531,14 @@ async fn websocket_queue_recovers_from_invalid_initial_frames_without_reconnecti
         )
         .await;
         let mut socket = connect(&gateway).await;
+        let duplicated = format!(
+            r#"{{"type":"response.create","model":"{MODEL}","input":[{{"role":"user","\u0072ole":"assistant","content":"synthetic"}}]}}"#
+        );
+        assert_duplicate_json_rejected(
+            &mut socket,
+            ClientWsMessage::Binary(duplicated.into_bytes().into()),
+        )
+        .await;
         socket
             .send(ClientWsMessage::Text(
                 json!({"type":"response.create", "stream_id":"bad-first", "input":"missing model"})
@@ -550,6 +571,24 @@ async fn websocket_queue_recovers_from_invalid_initial_frames_without_reconnecti
             0
         );
     }
+}
+
+async fn assert_duplicate_json_rejected(
+    socket: &mut reqwest_websocket::WebSocket,
+    message: ClientWsMessage,
+) {
+    socket.send(message).await.unwrap();
+    let error = receive_websocket_json(socket).await;
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["status"], 400);
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("JSON object fields must be unique")
+    );
+    assert!(error.get("stream_id").is_none());
 }
 
 fn missing_continuation() -> ClientWsMessage {

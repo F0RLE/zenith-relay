@@ -1,12 +1,11 @@
-use super::super::compatibility::{
-    RejectedRequest, RouteCompatibility, incompatible_routes, record_adapter_rejection,
-};
-use super::RequestExecution;
-use super::drive::{AttemptCarry, DriveAttemptInput, DrivenAttempt, drive_selected_attempt};
+use super::super::compatibility::{RouteCompatibility, incompatible_routes};
+use super::drive::{DriveAttemptInput, DrivenAttempt, drive_selected_attempt};
 use super::prelude::*;
-use super::recovery::{adapter_error_response, request_has_previous_response_id};
+use super::recovery::request_has_previous_response_id;
 use super::selection::{SelectionMiss, SelectionMissInput, handle_selection_miss};
+use super::{HttpRequestContext, RequestExecution, RequestTurn};
 use crate::gateway::response::attach_request_id;
+use crate::runtime::AdmissionRoute;
 
 pub(in crate::gateway::execution) async fn execute_request(
     context: RequestExecution,
@@ -21,11 +20,7 @@ pub(in crate::gateway::execution) async fn execute_request(
     let mut response = execute_request_inner(context).await;
     attach_request_id(&mut response, &request_id);
     let streaming = response.status().is_success()
-        && response
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("text/event-stream"));
+        && crate::transport::has_event_stream_content_type(response.headers());
     scope.finish(response.status().as_u16(), streaming);
     response
 }
@@ -38,18 +33,19 @@ async fn execute_request_inner(context: RequestExecution) -> Response<Body> {
         mut tool_policy,
         runtime,
         key,
-        mut request,
+        request,
         service_tier_policy,
-        mut requested_model,
+        requested_model,
         resolved_model,
         stream,
-        mut request_id,
+        request_id,
         forwarded_headers,
         client_context_id,
         client_affinity_id,
         siwc_socket_context,
         mut state,
         client_wire_api,
+        message_thread,
         responses_lite,
         allow_previous_response_reset,
         budget,
@@ -57,15 +53,35 @@ async fn execute_request_inner(context: RequestExecution) -> Response<Body> {
         transport_fallback,
         mut reserved_candidate,
     } = context;
-    let mut prompt_affinity_key = runtime.prompt_affinity_key(
-        &key.id,
-        &resolved_model,
-        request.get("prompt_cache_key").and_then(Value::as_str),
-        client_affinity_id.as_deref(),
-    );
+    let prompt_affinity_key = message_thread
+        .as_ref()
+        .is_none_or(|thread| thread.previous().is_none())
+        .then(|| {
+            runtime.prompt_affinity_key(
+                &key.id,
+                &resolved_model,
+                request.get("prompt_cache_key").and_then(Value::as_str),
+                client_affinity_id.as_deref(),
+            )
+        })
+        .flatten();
+    let mut turn = RequestTurn {
+        request,
+        request_id,
+        requested_model,
+        prompt_affinity_key,
+    };
+    let client = HttpRequestContext {
+        key: &key,
+        resolved_model: &resolved_model,
+        wire_api: client_wire_api,
+        transport,
+        service_tier_policy: &service_tier_policy,
+        client_context_id: &client_context_id,
+    };
     loop {
         budget.retain_input_bytes(crate::gateway::request_body::retained_request_bytes(
-            &request,
+            &turn.request,
         ));
         budget.configure_retry_window(
             runtime.route_recovery_window_ms(),
@@ -88,7 +104,7 @@ async fn execute_request_inner(context: RequestExecution) -> Response<Body> {
                 && prepare_response_owner_change(
                     &runtime,
                     &key.id,
-                    &mut request,
+                    &mut turn.request,
                     &resolved_model,
                     state.continuation.requires_affinity_owner,
                     now_ms(),
@@ -100,7 +116,8 @@ async fn execute_request_inner(context: RequestExecution) -> Response<Body> {
         // Recovery can deliberately remove an unusable opaque response id.
         // Derive continuation semantics from the request that will actually be
         // sent on this attempt, rather than from its original payload.
-        let has_previous_response_id = request_has_previous_response_id(client_wire_api, &request);
+        let has_previous_response_id =
+            request_has_previous_response_id(client_wire_api, &turn.request);
         // The gateway setting is live for every text protocol. Turning it off
         // wakes an already-waiting request on its next availability event.
         let retry_until_available = runtime.route_recovery_enabled();
@@ -125,25 +142,21 @@ async fn execute_request_inner(context: RequestExecution) -> Response<Body> {
                 key: &key,
                 model: &resolved_model,
                 client: client_wire_api,
-                request: &request,
+                request: &turn.request,
+                message_thread: message_thread.as_ref(),
                 stream,
                 tier_policy: &service_tier_policy,
                 now_ms: now_ms(),
             });
-        incompatible.extend(state.retry.preparation_exclusions.iter().cloned());
-        let retry_context = CandidateRetryContext {
-            runtime: &runtime,
-            key: &key,
-            resolved_model: &resolved_model,
-            protocols: candidate_protocols(client_wire_api),
-            operation: crate::scheduler::rotation::RotationOperation::Text,
-            exclusions: &incompatible,
-        };
-        let mut selection_exclusions = state.retry.tried.clone();
-        selection_exclusions.extend(incompatible.iter().cloned());
         if admission_error.is_some() {
             state.retry.last_adapter_error = admission_error;
         }
+        if message_thread.is_some() && admitted.is_empty() && state.retry.last_failure.is_none() {
+            break;
+        }
+        incompatible.extend(state.retry.preparation_exclusions.iter().cloned());
+        let mut selection_exclusions = state.retry.tried.clone();
+        selection_exclusions.extend(incompatible.iter().cloned());
         // Revalidate HTTP compatibility and identity, but keep the existing
         // reservation. Releasing it and selecting again advances rotation twice
         // and can silently move an HTTP-only account to another pool member.
@@ -165,7 +178,7 @@ async fn execute_request_inner(context: RequestExecution) -> Response<Body> {
                     &selection_exclusions,
                     (
                         state.continuation.response_affinity_key.as_deref(),
-                        prompt_affinity_key.as_deref(),
+                        turn.prompt_affinity_key.as_deref(),
                     ),
                     now_ms(),
                     &budget,
@@ -179,17 +192,21 @@ async fn execute_request_inner(context: RequestExecution) -> Response<Body> {
             // members, out of the set that can recover.
             let has_compatible_route = admitted.keys().any(|id| !incompatible.contains(id));
             match handle_selection_miss(SelectionMissInput {
-                budget: &budget,
-                runtime: &runtime,
-                key: &key,
-                resolved_model: &resolved_model,
+                recovery: CandidateRecovery {
+                    runtime: &runtime,
+                    key: &key,
+                    resolved_model: &resolved_model,
+                    protocols: candidate_protocols(client_wire_api),
+                    operation: crate::scheduler::rotation::RotationOperation::Text,
+                    exclusions: &incompatible,
+                    budget: &budget,
+                },
                 client_wire_api,
                 stream,
-                request_json: &mut request,
+                request_json: &mut turn.request,
                 state: &mut state,
                 allow_previous_response_reset,
                 has_previous_response_id,
-                retry_context: &retry_context,
                 retry_until_available,
                 has_compatible_route,
             })
@@ -203,23 +220,9 @@ async fn execute_request_inner(context: RequestExecution) -> Response<Body> {
                     break;
                 }
                 SelectionMiss::AdapterError(error) => {
-                    record_adapter_rejection(
-                        &runtime,
-                        RejectedRequest {
-                            request_id: &request_id,
-                            attempt: state.retry.attempt,
-                            local_key_id: &key.id,
-                            requested_model: &requested_model,
-                            resolved_model: Some(&resolved_model),
-                            client_context_id: client_context_id.as_deref(),
-                            wire_api: client_wire_api,
-                            transport,
-                            service_tier: service_tier_policy.selected_tier(),
-                        },
-                        &error,
-                        started.elapsed().as_millis() as u64,
-                    );
-                    return adapter_error_response(error, Some(&request_id));
+                    return client
+                        .rejection(&turn, state.retry.attempt)
+                        .respond_adapter(&runtime, error, started);
                 }
                 SelectionMiss::Respond(response) => return response,
             }
@@ -238,66 +241,52 @@ async fn execute_request_inner(context: RequestExecution) -> Response<Body> {
             route.siwc_socket_context.clone_from(&siwc_socket_context);
         }
         if let Some(started) = selection_started {
-            runtime.record_request_selection(&request_id, started);
+            runtime.record_request_selection(&turn.request_id, started);
         }
         let driven = drive_selected_attempt(DriveAttemptInput {
             route,
             selected,
             lease,
-            request,
-            request_id,
-            requested_model,
-            prompt_affinity_key,
+            turn,
+            client: &client,
             runtime: &runtime,
-            key: &key,
             budget: &budget,
-            transport,
             transport_fallback,
-            resolved_model: &resolved_model,
-            client_wire_api,
             stream,
             responses_lite: &responses_lite,
-            service_tier_policy: &service_tier_policy,
             tool_policy: &mut tool_policy,
-            client_context_id: &client_context_id,
             forwarded_headers: &forwarded_headers,
             state: &mut state,
             has_previous_response_id,
             allow_previous_response_reset,
         })
         .await;
-        let kept = match driven {
+        match driven {
             DrivenAttempt::Respond(response) => {
                 state.continuation.release_repair_owner(&runtime);
                 return response;
             }
-            DrivenAttempt::Continue(kept) => kept,
-            DrivenAttempt::Break(AttemptCarry {
-                request: next_request,
-                request_id: next_request_id,
-                requested_model: next_requested_model,
-                prompt_affinity_key: _,
-            }) => {
+            DrivenAttempt::Continue(next) => turn = next,
+            DrivenAttempt::Break(next) => {
                 state.continuation.release_repair_owner(&runtime);
-                request = next_request;
-                request_id = next_request_id;
-                requested_model = next_requested_model;
+                turn = next;
                 break;
             }
-        };
-        request = kept.request;
-        request_id = kept.request_id;
-        requested_model = kept.requested_model;
-        prompt_affinity_key = kept.prompt_affinity_key;
+        }
     }
 
     state.continuation.release_repair_owner(&runtime);
 
     if allow_previous_response_reset
-        && request_has_previous_response_id(client_wire_api, &request)
+        && request_has_previous_response_id(client_wire_api, &turn.request)
         && state.continuation.confirmed_response_missing
     {
-        let mut reset_request = request;
+        let RequestTurn {
+            request: mut reset_request,
+            request_id,
+            requested_model,
+            ..
+        } = turn;
         if drop_materialized_previous_response_id(
             &runtime,
             &key.id,
@@ -326,6 +315,7 @@ async fn execute_request_inner(context: RequestExecution) -> Response<Body> {
                 siwc_socket_context,
                 state,
                 client_wire_api,
+                message_thread,
                 responses_lite,
                 allow_previous_response_reset: false,
                 budget,
@@ -345,23 +335,9 @@ async fn execute_request_inner(context: RequestExecution) -> Response<Body> {
     if state.retry.last_failure.is_none()
         && let Some(error) = state.retry.last_adapter_error
     {
-        record_adapter_rejection(
-            &runtime,
-            RejectedRequest {
-                request_id: &request_id,
-                attempt: state.retry.attempt,
-                local_key_id: &key.id,
-                requested_model: &requested_model,
-                resolved_model: Some(&resolved_model),
-                client_context_id: client_context_id.as_deref(),
-                wire_api: client_wire_api,
-                transport,
-                service_tier: service_tier_policy.selected_tier(),
-            },
-            &error,
-            started.elapsed().as_millis() as u64,
-        );
-        return adapter_error_response(error, Some(&request_id));
+        return client
+            .rejection(&turn, state.retry.attempt)
+            .respond_adapter(&runtime, error, started);
     }
     if let Some(error) = crate::gateway::errors::admission_error(&budget) {
         return error;
@@ -372,15 +348,18 @@ async fn execute_request_inner(context: RequestExecution) -> Response<Body> {
     );
     finish_request_failure(RequestFailureInput {
         runtime: &runtime,
-        key: &key,
-        resolved_model: &resolved_model,
-        protocols: candidate_protocols(client_wire_api),
-        operation: crate::scheduler::rotation::RotationOperation::Text,
-        exclusions: &HashSet::new(),
-        response_affinity_key: state.continuation.response_affinity_key.as_deref(),
+        budget: &budget,
+        route: AdmissionRoute {
+            key: &key,
+            model: &resolved_model,
+            protocols: candidate_protocols(client_wire_api),
+            tried: &HashSet::new(),
+            response_affinity: state.continuation.response_affinity_key.as_deref(),
+            operation: crate::scheduler::rotation::RotationOperation::Text,
+        },
         failure,
         preserved: state.retry.last_preserved_upstream_error.as_ref(),
         failure_origin: state.retry.last_failure_origin,
-        request_id: &request_id,
+        request_id: &turn.request_id,
     })
 }

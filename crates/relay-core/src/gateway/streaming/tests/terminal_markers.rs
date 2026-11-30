@@ -69,7 +69,7 @@ fn all_responses_error_terminal_types_are_failures() {
 }
 
 #[test]
-fn bridge_failure_rewrite_preserves_the_upstream_type_and_event_name() {
+fn bridge_failure_rewrite_uses_responses_error_fields_without_changing_the_event_name() {
     let preserved = PreservedUpstreamError {
         status: StatusCode::SERVICE_UNAVAILABLE,
         category: "upstream_unavailable",
@@ -78,6 +78,7 @@ fn bridge_failure_rewrite_preserves_the_upstream_type_and_event_name() {
         error_type: None,
     };
     let rewritten = String::from_utf8(rewrite_bridge_failure(
+        WireApi::Responses,
         br#"event: response.cancelled
 data: {"type":"response.cancelled","response":{"error":{"type":"invalid_request_error","code":"adapter_upstream_stream_invalid","message":"adapter message"}}}
 
@@ -88,9 +89,15 @@ data: {"type":"response.cancelled","response":{"error":{"type":"invalid_request_
     .unwrap();
 
     assert!(rewritten.starts_with("event: response.cancelled\ndata: "));
-    assert!(rewritten.contains("\"type\":\"server_error\""));
-    assert!(rewritten.contains("\"code\":\"service_unavailable\""));
-    assert!(rewritten.contains("\"message\":\"safe upstream message\""));
+    let payload: Value =
+        serde_json::from_slice(&crate::protocol::sse_data(rewritten.as_bytes())).unwrap();
+    assert_eq!(
+        payload["response"]["error"],
+        json!({
+            "code":"service_unavailable",
+            "message":"safe upstream message"
+        })
+    );
 }
 
 type EmptyGeminiUsageStream = UsageStream<futures_util::stream::Empty<Result<Bytes, Infallible>>>;
@@ -408,10 +415,14 @@ async fn native_gemini_foreign_terminal_markers_do_not_complete_generation() {
 }
 
 #[test]
-fn bridge_rewrite_keeps_unknown_provider_codes_and_error_types() {
+fn bridge_rewrite_keeps_unknown_provider_codes_and_chat_error_types() {
     let value = json!({"error": {"code": "future_constraint", "type": "future_provider_type", "message": "Constraint check failed"}});
     let preserved = preserved_stream_error(&value).unwrap();
-    let bytes = rewrite_bridge_failure(b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"adapter_upstream_stream_invalid\"}}}\n\n".to_vec(), Some(&preserved));
+    let bytes = rewrite_bridge_failure(
+        WireApi::ChatCompletions,
+        b"data: {\"error\":{\"code\":\"adapter_upstream_stream_invalid\"}}\n\n".to_vec(),
+        Some(&preserved),
+    );
     let details = parse_sse_event(&bytes).upstream_error.unwrap();
     assert_eq!(details.code.as_deref(), Some("future_constraint"));
     assert_eq!(details.error_type.as_deref(), Some("future_provider_type"));

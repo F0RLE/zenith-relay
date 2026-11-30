@@ -1,4 +1,4 @@
-use super::formats::{malformed_import_value, parse_entries};
+use super::formats::{ImportDocument, ParsedEntries, malformed_import_value};
 use super::item::parse_item;
 use super::sanitization::{redact_file_name, sha256_hex};
 use super::{
@@ -20,26 +20,16 @@ pub fn parse_import(
             "import content is empty",
         ));
     }
-    if input.len() > MAX_IMPORT_BYTES {
-        return Err(ImportError::new(
-            ImportErrorCode::InputTooLarge,
-            "import content exceeds the size limit",
-        ));
-    }
+    check_byte_count(input.len())?;
     let source_file = validate_source_file(source_file)?;
-    let (format, input_entries, warnings, description) = parse_entries(input)?;
-    if input_entries.len() > MAX_IMPORT_ITEMS {
-        return Err(ImportError::new(
-            ImportErrorCode::TooManyItems,
-            "import content exceeds the item limit",
-        ));
-    }
+    let document = ImportDocument::read(input)?;
+    let ParsedEntries {
+        format,
+        entries: input_entries,
+        warnings,
+        description,
+    } = document.entries()?;
 
-    let existing = existing_identity_keys
-        .iter()
-        .map(|identity_key| identity_key.trim().to_ascii_lowercase())
-        .filter(|identity_key| !identity_key.is_empty())
-        .collect::<HashSet<_>>();
     let mut seen = HashSet::new();
     let mut rows = Vec::with_capacity(input_entries.len());
     let mut parsed_items = Vec::with_capacity(input_entries.len());
@@ -56,9 +46,20 @@ pub fn parse_import(
                     input_entry.proxy,
                 ) {
                     Ok(mut parsed) => {
-                        let identity_key = parsed.parsed_item.identity_key.to_ascii_lowercase();
-                        if !seen.insert(identity_key.clone()) {
+                        parsed.preview.bundle_route = input_entry.bundle_route.filter(|_| {
+                            matches!(
+                                parsed.preview.auth_mode,
+                                ImportAuthMode::OAuth | ImportAuthMode::ImportedToken
+                            )
+                        });
+                        if !seen.insert(parsed.parsed_item.identity_key.clone()) {
                             parsed.preview.status = ImportPreviewStatus::Invalid;
+                            parsed.preview.item_id = invalid_row_id(
+                                input_entry.ordinal,
+                                format,
+                                source_file.as_deref(),
+                                ImportIssueCode::DuplicateItem,
+                            );
                             parsed.preview.error = Some(ImportIssue::new(
                                 ImportIssueCode::DuplicateItem,
                                 "duplicate import item",
@@ -67,9 +68,6 @@ pub fn parse_import(
                             parsed.preview.selectable = false;
                             rows.push(parsed.preview);
                             continue;
-                        }
-                        if existing.contains(&identity_key) {
-                            parsed.preview.mark_existing();
                         }
                         rows.push(parsed.preview);
                         parsed_items.push(parsed.parsed_item);
@@ -86,14 +84,15 @@ pub fn parse_import(
                 input_entry.ordinal,
                 format,
                 source_file.as_deref(),
-                input_entry.issue.unwrap_or_else(|| {
-                    ImportIssue::new(ImportIssueCode::MalformedJson, "malformed JSON item")
-                }),
+                ImportIssue::new(
+                    ImportIssueCode::MalformedJson,
+                    "malformed JSON or access token line",
+                ),
             )),
         }
     }
 
-    Ok(ParsedImport {
+    let mut parsed = ParsedImport {
         preview: ImportPreview {
             format,
             description,
@@ -101,7 +100,35 @@ pub fn parse_import(
             warnings,
         },
         items: parsed_items,
-    })
+    };
+    parsed.mark_existing_identities(existing_identity_keys);
+    Ok(parsed)
+}
+
+impl ParsedImport {
+    /// Apply inventory to parsed rows after the inventory-independent preview
+    /// has been saved or verified. The credential document is not reparsed.
+    pub fn mark_existing_identities(&mut self, identity_keys: &[String]) {
+        if identity_keys.is_empty() {
+            return;
+        }
+        let existing: HashSet<_> = identity_keys
+            .iter()
+            .map(|key| key.trim().to_ascii_lowercase())
+            .filter(|key| !key.is_empty())
+            .collect();
+        for (row, item) in self
+            .preview
+            .rows
+            .iter_mut()
+            .filter(|row| row.selectable)
+            .zip(&self.items)
+        {
+            if row.item_id == item.item_id && existing.contains(item.identity_key.as_str()) {
+                row.mark_existing();
+            }
+        }
+    }
 }
 
 pub fn combine_import_documents(documents: &[String]) -> Result<String, ImportError> {
@@ -116,27 +143,12 @@ pub fn combine_import_documents(documents: &[String]) -> Result<String, ImportEr
     let mut import_values = Vec::new();
     let mut total_items = 0;
     for document in documents {
-        total_bytes = total_bytes.checked_add(document.len()).ok_or_else(|| {
-            ImportError::new(
-                ImportErrorCode::InputTooLarge,
-                "import content exceeds the size limit",
-            )
-        })?;
-        if total_bytes > MAX_IMPORT_BYTES {
-            return Err(ImportError::new(
-                ImportErrorCode::InputTooLarge,
-                "import content exceeds the size limit",
-            ));
-        }
-        if document.trim().is_empty() {
-            import_values.push(malformed_import_value());
-            total_items += 1;
-            check_item_count(total_items)?;
-            continue;
-        }
-
-        let document_entries = match parse_entries(document) {
-            Ok((_, parsed_entries, _, _)) => parsed_entries,
+        total_bytes = total_bytes.saturating_add(document.len());
+        check_byte_count(total_bytes)?;
+        total_items += match ImportDocument::read(document)
+            .and_then(|document| document.append_to(&mut import_values))
+        {
+            Ok(count) => count,
             Err(error)
                 if matches!(
                     error.code,
@@ -144,30 +156,11 @@ pub fn combine_import_documents(documents: &[String]) -> Result<String, ImportEr
                 ) =>
             {
                 import_values.push(malformed_import_value());
-                total_items += 1;
-                check_item_count(total_items)?;
-                continue;
+                1
             }
             Err(error) => return Err(error),
         };
-        total_items += document_entries.len();
         check_item_count(total_items)?;
-        // Keep bundle-scoped credentials, proxy indices and platform checks attached to their file.
-        if let Ok(value) = serde_json::from_str::<Value>(document) {
-            match value {
-                Value::Array(items) => import_values.extend(items),
-                value => import_values.push(value),
-            }
-            continue;
-        }
-        for input_entry in document_entries {
-            import_values.push(
-                input_entry
-                    .import_value
-                    .unwrap_or_else(malformed_import_value),
-            );
-            check_item_count(import_values.len())?;
-        }
     }
 
     let combined = serde_json::to_string(&import_values).map_err(|_| {
@@ -176,13 +169,30 @@ pub fn combine_import_documents(documents: &[String]) -> Result<String, ImportEr
             "failed to combine import documents",
         )
     })?;
-    if combined.len() > MAX_IMPORT_BYTES {
-        return Err(ImportError::new(
+    check_byte_count(combined.len())?;
+    Ok(combined)
+}
+
+fn check_byte_count(count: usize) -> Result<(), ImportError> {
+    if count > MAX_IMPORT_BYTES {
+        Err(ImportError::new(
             ImportErrorCode::InputTooLarge,
             "import content exceeds the size limit",
-        ));
+        ))
+    } else {
+        Ok(())
     }
-    Ok(combined)
+}
+
+fn invalid_row_id(
+    ordinal: usize,
+    format: ImportFormat,
+    source_file: Option<&str>,
+    code: ImportIssueCode,
+) -> String {
+    let source = source_file.unwrap_or("pasted");
+    let seed = format!("{source}:{ordinal}:{format:?}:{code:?}");
+    format!("import_{}", &sha256_hex(&seed, None, None)[..16])
 }
 
 fn invalid_row(
@@ -191,15 +201,10 @@ fn invalid_row(
     source_file: Option<&str>,
     issue: ImportIssue,
 ) -> ImportPreviewRow {
-    let seed = format!(
-        "{}:{}:{:?}:{:?}",
-        source_file.unwrap_or("pasted"),
-        ordinal,
-        format,
-        issue.code
-    );
     ImportPreviewRow {
-        item_id: format!("import_{}", &sha256_hex(&seed, None, None)[..16]),
+        item_id: invalid_row_id(ordinal, format, source_file, issue.code),
+        bundle_route: None,
+        restore_notes: None,
         source_file: source_file.map(redact_file_name),
         label: format!("Item {}", ordinal + 1),
         identity: "unknown".to_string(),
@@ -283,6 +288,7 @@ fn format_name(import_format: ImportFormat) -> &'static str {
         ImportFormat::JsonArray => "json_array",
         ImportFormat::JsonLines => "json_lines",
         ImportFormat::PortableAccountBundleV1 => "portable_account_bundle",
+        ImportFormat::NineRouterBackup => "nine_router_backup",
         ImportFormat::ZenithV1 | ImportFormat::ZenithV2 => "zenith",
     }
 }

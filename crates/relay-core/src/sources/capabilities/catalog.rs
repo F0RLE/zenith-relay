@@ -25,11 +25,13 @@ pub(crate) fn catalog_capabilities(
         if model_id.is_empty() {
             continue;
         }
-        let endpoints = model
+        let explicit_endpoints = model
             .get("supported_endpoint_types")
             .or_else(|| model.get("supportedEndpointTypes"))
-            .or_else(|| model.get("supported_endpoints"))
-            .or_else(|| model.get("supportedGenerationMethods"))
+            .or_else(|| model.get("supported_endpoints"));
+        let generation_methods = model.get("supportedGenerationMethods");
+        let endpoints = explicit_endpoints
+            .or(generation_methods)
             .or_else(|| model.get("endpoints"))
             .and_then(Value::as_array);
         let mut protocols = Vec::new();
@@ -43,12 +45,14 @@ pub(crate) fn catalog_capabilities(
                 protocols.push(endpoint);
             }
         }
-        let advertised_protocols: &[WireApi] = if model.get("supportedGenerationMethods").is_some()
-        {
-            &[WireApi::Gemini]
-        } else {
-            &WireApi::ALL
-        };
+        let advertised_protocols: &[WireApi] =
+            if explicit_endpoints.is_none() && generation_methods.is_some() {
+                &[WireApi::Gemini]
+            } else if protocols.contains(&WireApi::GeminiInteractions) {
+                &WireApi::ALL_NATIVE
+            } else {
+                &WireApi::ALL
+            };
         let declared_service_tiers = model
             .get("service_tiers")
             .and_then(Value::as_array)

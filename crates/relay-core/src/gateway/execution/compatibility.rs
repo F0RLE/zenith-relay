@@ -1,4 +1,5 @@
 use crate::gateway::request::{ServiceTierPolicy, candidate_protocols, requested_reasoning_effort};
+use crate::protocol::message_threads::MessageThread;
 use crate::runtime::{AccountTransport, AuthenticatedKey, DefaultServiceTier, ExecutorRoute};
 use crate::{
     AdapterError, AdapterRequestContext, CapabilityStatus, GatewayRuntime, ProtocolFeature, WireApi,
@@ -13,6 +14,7 @@ pub(in crate::gateway) struct RouteCompatibility<'a> {
     pub(in crate::gateway) model: &'a str,
     pub(in crate::gateway) client: WireApi,
     pub(in crate::gateway) request: &'a Value,
+    pub(in crate::gateway) message_thread: Option<&'a MessageThread>,
     pub(in crate::gateway) stream: bool,
     pub(in crate::gateway) tier_policy: &'a ServiceTierPolicy,
     pub(in crate::gateway) now_ms: u64,
@@ -31,6 +33,7 @@ pub(in crate::gateway) fn incompatible_routes(
         model,
         client,
         request,
+        message_thread,
         stream,
         tier_policy,
         now_ms,
@@ -38,6 +41,16 @@ pub(in crate::gateway) fn incompatible_routes(
     let mut excluded = HashSet::new();
     let mut admitted = BTreeMap::new();
     let mut last_error = None;
+    let thread_previous = message_thread.and_then(MessageThread::previous);
+    let thread_owner = thread_previous.and_then(|id| runtime.message_thread_owner(id, now_ms));
+    if thread_previous.is_some() && thread_owner.is_none() {
+        return (
+            excluded,
+            admitted,
+            Some(AdapterError::message_thread_unavailable(true)),
+        );
+    }
+    let mut has_thread_route = false;
     let features = requested_features(request, stream);
     let effort = requested_reasoning_effort(request, client);
     // A picker is not an enforcement boundary. Check the same model policy
@@ -51,7 +64,7 @@ pub(in crate::gateway) fn incompatible_routes(
                     .any(|level| level.eq_ignore_ascii_case(effort))
             })
     });
-    for route in runtime.configured_executor_routes_unfiltered(
+    for mut route in runtime.configured_executor_routes_unfiltered(
         key,
         model,
         candidate_protocols(client),
@@ -60,22 +73,36 @@ pub(in crate::gateway) fn incompatible_routes(
         if admitted.contains_key(&route.candidate_id) {
             continue;
         }
+        if let Some(thread) = message_thread {
+            if !route.supports_message_threads()
+                || thread_owner.as_deref().map_or_else(
+                    || !key.upstream_protocol.allows(WireApi::Messages),
+                    |owner| !runtime.message_thread_route_matches(&route, owner),
+                )
+            {
+                excluded.insert(route.candidate_id);
+                continue;
+            }
+            has_thread_route = true;
+            route.message_thread = Some(thread.clone());
+        }
         let validate = || {
             if effort_denied_by_pool {
                 return Err(AdapterError::reasoning_unsupported());
             }
-            runtime.validate_continuation_route(&route, &key.id, request, now_ms)?;
-            runtime.validate_key_upstream_protocol(key, &route, request, now_ms)?;
+            // The scoped predecessor, not a global hint from an unrelated tool
+            // call ID, determines where a native thread result may be sent.
+            if thread_previous.is_none() {
+                runtime.validate_continuation_route(&route, &key.id, request, now_ms)?;
+                runtime.validate_key_upstream_protocol(key, &route, request, now_ms)?;
+            }
             let capability = runtime
                 .model_capabilities(&route.source_model)
                 .for_route(route.route_capability.as_ref());
             route
                 .adapter
                 .validate_model_controls(client, request, &capability)?;
-            let selected = tier_policy.selected_tier();
-            if !GatewayRuntime::route_supports_service_tier(&route, selected) {
-                return Err(AdapterError::parameter_unsupported_for("service_tier"));
-            }
+            let selected = tier_policy.validate_route(&route)?;
             if route.account_transport == AccountTransport::ExcelBasisPoints
                 && let Some(error) =
                     basis_points_route_error(request, stream, tier_policy, selected)
@@ -89,10 +116,10 @@ pub(in crate::gateway) fn incompatible_routes(
             {
                 if capability.temperature == Some(false)
                     && request
-                        .pointer(if client == WireApi::Gemini {
-                            "/generationConfig/temperature"
-                        } else {
-                            "/temperature"
+                        .pointer(match client {
+                            WireApi::Gemini => "/generationConfig/temperature",
+                            WireApi::GeminiInteractions => "/generation_config/temperature",
+                            _ => "/temperature",
                         })
                         .is_some_and(|value| !value.is_null())
                 {
@@ -145,7 +172,9 @@ pub(in crate::gateway) fn incompatible_routes(
             // request during preparation. Avoid cloning a large request for
             // every candidate; execution still prepares it after reservation.
             // Messages must validate its configured cache TTL before admission.
-            if route.adapter.is_passthrough() && client != WireApi::Messages {
+            if route.adapter.is_passthrough()
+                && (client != WireApi::Messages || message_thread.is_some())
+            {
                 if route.account_transport == AccountTransport::Siwc {
                     crate::providers::chatgpt::validate_siwc_client_request(request)?;
                 }
@@ -158,11 +187,7 @@ pub(in crate::gateway) fn incompatible_routes(
             let continuation_state =
                 runtime.load_adapter_continuation(&route, &key.id, request, now_ms)?;
             let mut candidate_request = request.clone();
-            tier_policy.prepare_for_candidate(
-                &mut candidate_request,
-                tier_policy.selected_tier(),
-                client,
-            );
+            tier_policy.prepare_for_candidate(&mut candidate_request, selected, client);
             let prepared = route.adapter.prepare_request_with_capabilities(
                 AdapterRequestContext {
                     client_wire_api: client,
@@ -203,120 +228,12 @@ pub(in crate::gateway) fn incompatible_routes(
             }
         }
     }
-    (excluded, admitted, last_error)
-}
-
-pub(in crate::gateway) struct RejectedRequest<'a> {
-    pub request_id: &'a str,
-    pub attempt: u16,
-    pub local_key_id: &'a str,
-    pub requested_model: &'a str,
-    pub resolved_model: Option<&'a str>,
-    pub client_context_id: Option<&'a str>,
-    pub wire_api: WireApi,
-    pub transport: crate::UsageTransport,
-    pub service_tier: DefaultServiceTier,
-}
-
-/// Preparation can fail before a route is reserved. Record the logical request
-/// without inventing a provider attempt, tokens, or a health/quota failure.
-pub(in crate::gateway) fn record_adapter_rejection(
-    runtime: &GatewayRuntime,
-    request: RejectedRequest<'_>,
-    error: &AdapterError,
-    latency_ms: u64,
-) {
-    let http_status = if error.is_upstream_failure() {
-        502
-    } else {
-        400
-    };
-    let message = error
-        .parameter()
-        .map(|parameter| format!("{error} (parameter: {parameter})"))
-        .unwrap_or_else(|| error.to_string());
-    let mut event = local_rejection_event(request, http_status, error.code(), latency_ms);
-    event.upstream_error = Some(crate::usage::UpstreamErrorDetails::from_value(
-        Some(http_status),
-        &serde_json::json!({"error": {
-            "code": error.code(), "type": "relay_adapter", "message": message,
-            "param": error.parameter()
-        }}),
-    ));
-    crate::gateway::response::emit_usage(runtime, event);
-}
-
-pub(in crate::gateway) fn record_continuation_rejection(
-    runtime: &GatewayRuntime,
-    request: RejectedRequest<'_>,
-    latency_ms: u64,
-) {
-    use crate::gateway::continuation::{
-        RESPONSE_CONTINUATION_UNAVAILABLE_CODE, RESPONSE_CONTINUATION_UNAVAILABLE_MESSAGE,
-    };
-    let mut event = local_rejection_event(
-        request,
-        409,
-        RESPONSE_CONTINUATION_UNAVAILABLE_CODE,
-        latency_ms,
-    );
-    event.upstream_error = Some(crate::usage::UpstreamErrorDetails::from_value(
-        Some(409),
-        &serde_json::json!({"error": {
-            "code": RESPONSE_CONTINUATION_UNAVAILABLE_CODE,
-            "type": "relay_continuation",
-            "message": RESPONSE_CONTINUATION_UNAVAILABLE_MESSAGE
-        }}),
-    ));
-    crate::gateway::response::emit_usage(runtime, event);
-}
-
-fn local_rejection_event(
-    request: RejectedRequest<'_>,
-    http_status: u16,
-    code: &str,
-    latency_ms: u64,
-) -> crate::UsageEvent {
-    crate::UsageEvent {
-        request_id: request.request_id.to_owned(),
-        attempt: request.attempt,
-        local_key_id: request.local_key_id.to_owned(),
-        source_id: "relay".to_owned(),
-        candidate_id: None,
-        account_id: None,
-        account_token_generation: None,
-        account_token_revision: None,
-        client_context_id: request.client_context_id.map(str::to_owned),
-        routing: None,
-        requested_model: Some(request.requested_model.to_owned()),
-        resolved_model: request.resolved_model.map(str::to_owned),
-        requested_reasoning_effort: None,
-        effective_reasoning_effort: None,
-        wire_api: request.wire_api,
-        transport: request.transport,
-        service_tier: request.service_tier,
-        applied_service_tier: None,
-        success: false,
-        http_status,
-        error_category: Some(code.to_owned()),
-        tool_use: Default::default(),
-        cooldown_scope: None,
-        retry_at_ms: None,
-        consecutive_failures: None,
-        latency_ms,
-        ttft_ms: None,
-        generation_ms: None,
-        input_tokens: None,
-        cached_input_tokens: None,
-        cache_write_input_tokens: None,
-        cache_write_ttl: None,
-        reasoning_tokens: None,
-        output_tokens: None,
-        total_tokens: None,
-        upstream_error: None,
-        quota_snapshot: None,
-        image_usage: None,
+    if message_thread.is_some() && !has_thread_route {
+        last_error = Some(AdapterError::message_thread_unavailable(
+            thread_previous.is_some(),
+        ));
     }
+    (excluded, admitted, last_error)
 }
 
 pub(super) fn basis_points_route_error(
@@ -370,13 +287,22 @@ fn requested_features(request: &Value, stream: bool) -> Vec<ProtocolFeature> {
     }
     let present =
         |field_value: Option<&Value>| field_value.is_some_and(|field_value| !field_value.is_null());
-    if present(request.get("tool_choice")) || present(request.get("toolConfig")) {
+    if present(request.get("tool_choice"))
+        || present(request.get("toolConfig"))
+        || present(request.pointer("/generation_config/tool_choice"))
+    {
         requested_features.push(ProtocolFeature::ToolChoice);
     }
-    let structured = |format_value: Option<&Value>| {
-        format_value.is_some_and(|format_value| {
-            !format_value.is_null()
-                && format_value.get("type").and_then(Value::as_str) != Some("text")
+    let structured_format = |value: &Value| {
+        !value.is_null()
+            && (value["type"] != "text"
+                || value["mime_type"] == "application/json"
+                || present(value.get("schema")))
+    };
+    let structured = |format: Option<&Value>| {
+        format.is_some_and(|value| match value.as_array() {
+            Some(formats) => formats.iter().any(structured_format),
+            None => structured_format(value),
         })
     };
     if structured(request.get("response_format"))
@@ -386,6 +312,11 @@ fn requested_features(request: &Value, stream: bool) -> Vec<ProtocolFeature> {
             .pointer("/generationConfig/responseMimeType")
             .is_some_and(|response_mime_type| {
                 !response_mime_type.is_null() && response_mime_type != "text/plain"
+            })
+        || request
+            .pointer("/generationConfig/responseFormat/text")
+            .is_some_and(|text| {
+                text["mimeType"] == "APPLICATION_JSON" || present(text.get("schema"))
             })
     {
         requested_features.push(ProtocolFeature::StructuredOutput);
@@ -400,6 +331,11 @@ fn requested_features(request: &Value, stream: bool) -> Vec<ProtocolFeature> {
     };
     if active_effort(request.pointer("/reasoning/effort"))
         || active_effort(request.get("reasoning_effort"))
+        || active_effort(request.pointer("/generation_config/thinking_level"))
+        || request
+            .pointer("/generation_config/thinking_summaries")
+            .and_then(Value::as_str)
+            == Some("auto")
         || request.get("thinking").is_some_and(|thinking| {
             !thinking.is_null() && thinking.get("type").and_then(Value::as_str) != Some("disabled")
         })
@@ -431,7 +367,13 @@ fn has_tool(request_value: &Value) -> bool {
                 || request_object.get("role").and_then(Value::as_str) == Some("tool")
                 || matches!(
                     request_object.get("type").and_then(Value::as_str),
-                    Some("function_call" | "function_call_output" | "tool_use" | "tool_result")
+                    Some(
+                        "function_call"
+                            | "function_call_output"
+                            | "function_result"
+                            | "tool_use"
+                            | "tool_result"
+                    )
                 )
                 || ["content", "parts"]
                     .iter()
@@ -457,6 +399,18 @@ fn has_image(request_value: &Value) -> bool {
             ) || ["content", "parts"]
                 .iter()
                 .any(|field_name| request_object.get(*field_name).is_some_and(has_image))
+                || request_object
+                    .get("functionResponse")
+                    .and_then(|response| response.get("parts"))
+                    .is_some_and(has_image)
+                || match request_object.get("type").and_then(Value::as_str) {
+                    Some("function_result") => request_object.get("result"),
+                    Some("function_call_output" | "custom_tool_call_output") => {
+                        request_object.get("output")
+                    }
+                    _ => None,
+                }
+                .is_some_and(|parts| parts.is_array() && has_image(parts))
         }
         _ => false,
     }
@@ -517,6 +471,7 @@ mod tests {
                     model: "temperature-test",
                     client: WireApi::Gemini,
                     request: &request,
+                    message_thread: None,
                     stream: false,
                     tier_policy: &tier_policy,
                     now_ms: 1,
@@ -538,6 +493,7 @@ mod tests {
             json!({"reasoning":null,"tool_choice":null,"text":{"format":{"type":"text"}}}),
             json!({"reasoning":{},"response_format":{"type":"text"}}),
             json!({"generationConfig":{"responseMimeType":"text/plain","thinkingConfig":null}}),
+            json!({"generationConfig":{"responseFormat":{"text":{"mimeType":"TEXT_PLAIN"}}}}),
             json!({"reasoning":{"effort":"none"}}),
             json!({"reasoning_effort":"NONE"}),
             json!({"thinking":{"type":"disabled"}}),
@@ -555,6 +511,28 @@ mod tests {
         assert!(features.contains(&ProtocolFeature::StructuredOutput));
         assert!(features.contains(&ProtocolFeature::Reasoning));
         assert!(features.contains(&ProtocolFeature::Streaming));
+        assert_eq!(
+            requested_features(
+                &json!({"generationConfig":{"responseFormat":{"text":{"mimeType":"APPLICATION_JSON"}}}}),
+                false,
+            ),
+            [ProtocolFeature::Text, ProtocolFeature::StructuredOutput]
+        );
+    }
+
+    #[test]
+    fn tool_result_images_require_image_capability_without_scanning_json_objects() {
+        for request in [
+            json!({"input":[{"type":"function_call_output","output":[{"type":"input_image"}]}]}),
+            json!({"input":[{"type":"function_result","result":[{"type":"image"}]}]}),
+            json!({"contents":[{"parts":[{"functionResponse":{"parts":[
+                {"inlineData":{"mimeType":"image/png"}}
+            ]}}]}]}),
+        ] {
+            assert!(requested_features(&request, false).contains(&ProtocolFeature::Images));
+        }
+        let request = json!({"input":[{"type":"function_result","result":{"type":"image"}}]});
+        assert!(!requested_features(&request, false).contains(&ProtocolFeature::Images));
     }
 
     #[test]

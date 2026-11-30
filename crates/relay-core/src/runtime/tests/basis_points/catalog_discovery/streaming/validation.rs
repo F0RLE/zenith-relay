@@ -1,6 +1,57 @@
 use super::*;
 
 #[tokio::test]
+async fn discovery_checks_the_served_model_before_releasing_a_late_delta() {
+    let server = AccessServer::start(json!([{"id":"gpt-test"}]), false).await;
+    server
+        .state
+        .stream_generations
+        .store(true, Ordering::SeqCst);
+    let frames = [
+        json!({"type":"response.created","response":{"id":"resp_synthetic_final",
+            "status":"in_progress","model":"gpt-test"}}),
+        json!({"type":"response.output_text.delta","output_index":0,"delta":"Visible prefix"}),
+        json!({"type":"response.output_text.delta","output_index":0,"delta":"Withhold this delta",
+            "model":"gpt-different","usage":{"input_tokens":17,"output_tokens":3}}),
+        json!({"type":"response.completed","response":final_response()}),
+    ];
+    let wire = frames
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n"))
+        .collect::<String>();
+    crate::poison::mutex(&server.state.stream_bodies).push_back(wire.into_bytes());
+    let events = Arc::new(Mutex::new(Vec::<crate::UsageEvent>::new()));
+    let captured = events.clone();
+    let mut runtime = runtime(&server).await;
+    runtime.set_block_degraded_routes_enabled(true);
+    runtime.usage = Arc::new(move |event| crate::poison::mutex(&captured).push(event));
+    let (base, task) = recovery::gateway(Arc::new(runtime)).await;
+    let response = reqwest::Client::new()
+        .post(format!("{base}/v1/responses"))
+        .bearer_auth("local-secret")
+        .json(&catalog_request(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("Visible prefix"), "{body}");
+    assert!(!body.contains("Withhold this delta"), "{body}");
+    assert!(!body.contains("response.completed"), "{body}");
+    assert_eq!(server.state.generation_requests.load(Ordering::SeqCst), 1);
+    let events = crate::poison::mutex(&events);
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!(
+        event.error_category.as_deref(),
+        Some(crate::error_codes::UPSTREAM_ROUTE_DEGRADED)
+    );
+    assert_eq!(event.input_tokens, Some(17));
+    assert_eq!(event.output_tokens, Some(3));
+    task.abort();
+}
+
+#[tokio::test]
 async fn hosted_search_metadata_enrichment_reaches_the_client_terminal() {
     for stream in [false, true] {
         let server = AccessServer::start(json!([{"id":"gpt-test"}]), false).await;

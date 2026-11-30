@@ -1,5 +1,5 @@
 use super::{ModelDisplayIdentity, ModelMetadataCatalog, order::ModelOrderKey};
-use std::collections::BTreeMap;
+use std::{borrow::Borrow, collections::BTreeMap};
 
 /// Presentation work shared only inside one immutable catalog projection.
 /// This never retains routing, entitlement, quota, or a mutable catalog handle.
@@ -37,38 +37,46 @@ impl<'a> DisplayProjection<'a> {
         for model in &models {
             self.entry(model);
         }
-        let mut keyed = models
-            .into_iter()
-            .map(|model| {
-                let entry = &self.entries[&model];
-                let normalized = crate::model_id_key(&model);
-                (model, entry, normalized)
-            })
-            .collect::<Vec<_>>();
-        keyed.sort_by(|left, right| left.1.compare(right.1).then_with(|| left.2.cmp(&right.2)));
-        let ordered = keyed
-            .into_iter()
-            .map(|(model, _, _)| model)
-            .collect::<Vec<_>>();
-        if saved_order.is_empty() {
-            return ordered;
-        }
-        let groups = ordered
+        let models = models.into_iter().map(|model| {
+            let key = &self.entries[&model];
+            (model, key)
+        });
+        sort_and_merge_models(models, saved_order)
+    }
+}
+
+/// Use the same ordering for one-shot catalogs and cached member inventories.
+/// Only the classification is shared across members; anchors are per inventory.
+pub(super) fn sort_and_merge_models<K: Borrow<ModelOrderKey>>(
+    models: impl Iterator<Item = (String, K)>,
+    saved_order: &[String],
+) -> Vec<String> {
+    let mut keyed = models
+        .map(|(model, key)| {
+            let id = crate::model_id_key(&model);
+            (model, key, id)
+        })
+        .collect::<Vec<_>>();
+    keyed.sort_by(|(_, left, left_id), (_, right, right_id)| {
+        left.borrow()
+            .compare(right.borrow())
+            .then_with(|| left_id.cmp(right_id))
+    });
+    let groups = (!saved_order.is_empty()).then(|| {
+        keyed
             .iter()
-            .map(|model| {
-                (
-                    crate::model_id_key(model),
-                    self.entries[model]
-                        .identity
-                        .provider
-                        .clone()
-                        .unwrap_or_else(|| "other".into()),
-                )
+            .map(|(_, key, id)| {
+                let provider = key.borrow().identity.provider.as_deref().unwrap_or("other");
+                (id.clone(), provider.to_owned())
             })
-            .collect();
-        // Merge anchors separately for each member. A shared global rank is
-        // not equivalent when different inventories omit saved anchors.
-        crate::catalog::merge_model_display_order_with_groups(ordered, saved_order, &groups)
+            .collect()
+    });
+    let ordered = keyed.into_iter().map(|(model, _, _)| model).collect();
+    match groups {
+        Some(groups) => {
+            crate::catalog::merge_model_display_order_with_groups(ordered, saved_order, &groups)
+        }
+        None => ordered,
     }
 }
 

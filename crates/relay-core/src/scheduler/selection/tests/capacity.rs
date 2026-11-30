@@ -25,16 +25,22 @@ fn busy_image_lane_does_not_offer_an_immediate_retry_or_block_text() {
         |pool: &mut PoolScheduler| pool.recovery_retry_at_for(request("gpt-image-2"), image);
     assert_eq!(image_retry(&mut scheduler), None);
     assert!(scheduler.capacity_blocked_for(request("gpt-image-2"), image));
+    assert!(!scheduler.admission_ready_for(request("gpt-image-2"), image));
+    assert!(scheduler.can_wait_for_turn(request("gpt-image-2"), image));
     assert_eq!(
         scheduler.recovery_retry_at_for(request("gpt-5"), RotationOperation::Text),
         Some(100)
     );
     scheduler.set_cooldown("account", "gpt-image-2", 300);
     assert_eq!(image_retry(&mut scheduler), Some(300));
+    assert!(!scheduler.can_wait_for_turn(request("gpt-image-2"), image));
     assert!(scheduler.release_reservation(lease));
     assert_eq!(image_retry(&mut scheduler), Some(300));
     scheduler.clear_cooldown("account", "gpt-image-2");
     assert_eq!(image_retry(&mut scheduler), Some(100));
+    assert!(scheduler.admission_ready_for(request("gpt-image-2"), image));
+    assert!(!scheduler.capacity_blocked_for(request("gpt-image-2"), image));
+    assert!(scheduler.can_wait_for_turn(request("gpt-image-2"), image));
 }
 
 #[test]

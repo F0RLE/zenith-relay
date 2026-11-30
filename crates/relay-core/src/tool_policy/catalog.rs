@@ -1,41 +1,54 @@
 use super::CatalogStats;
+use crate::json_size::serialized_bytes;
 use serde_json::Value;
-use std::io::{self, Write};
 
 const MAX_NAMESPACE_DEPTH: usize = 16;
 
-/// Declarations present in this Responses payload, not calls or an inherited catalog.
-pub(crate) fn responses_web_search_declared(request: &Value) -> bool {
-    let declares_search = |container: &Value| {
-        container
-            .get("tools")
-            .and_then(Value::as_array)
-            .is_some_and(|tools| {
-                tools.iter().any(|tool| {
-                    matches!(
-                        tool.get("type").and_then(Value::as_str),
-                        Some(
-                            "web_search"
-                                | "web_search_2025_08_26"
-                                | "web_search_preview"
-                                | "web_search_preview_2025_03_11"
-                        )
+fn tools_declare_web_search(container: &Value) -> bool {
+    container
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                matches!(
+                    tool.get("type").and_then(Value::as_str),
+                    Some(
+                        "web_search"
+                            | "web_search_2025_08_26"
+                            | "web_search_preview"
+                            | "web_search_preview_2025_03_11"
                     )
-                })
+                )
             })
-    };
+        })
+}
+
+fn input_declares_web_search(request: &Value) -> bool {
     let declares_in_input = |item: &Value| {
         matches!(
             item.get("type").and_then(Value::as_str),
             Some("additional_tools" | "tool_search_output")
-        ) && declares_search(item)
+        ) && tools_declare_web_search(item)
     };
-    declares_search(request)
-        || match request.get("input") {
-            Some(Value::Array(items)) => items.iter().any(declares_in_input),
-            Some(item) => declares_in_input(item),
-            None => false,
-        }
+    match request.get("input") {
+        Some(Value::Array(items)) => items.iter().any(declares_in_input),
+        Some(item) => declares_in_input(item),
+        None => false,
+    }
+}
+
+/// Declarations present in this Responses payload, not calls or an inherited catalog.
+pub(crate) fn responses_web_search_declared(request: &Value) -> bool {
+    tools_declare_web_search(request) || input_declares_web_search(request)
+}
+
+/// For socket selection, an explicit current catalog takes precedence over history.
+pub(crate) fn responses_web_search_enabled(request: &Value) -> bool {
+    if request.get("tools").is_none_or(Value::is_null) {
+        input_declares_web_search(request)
+    } else {
+        tools_declare_web_search(request)
+    }
 }
 
 fn arrays(request_payload: &Value, visit_array: &mut impl FnMut(&Value)) {
@@ -123,31 +136,8 @@ pub(crate) fn catalog_stats_with_sizes(
     }
     arrays(request_payload, &mut |tool_array| {
         if tool_array.is_array() {
-            let mut counter = ByteCounter(0);
-            if serde_json::to_writer(&mut counter, tool_array).is_ok() {
-                stats.bytes = stats.bytes.saturating_add(counter.0);
-            }
+            stats.bytes = stats.bytes.saturating_add(serialized_bytes(tool_array));
         }
     });
     stats
-}
-
-pub(crate) fn serialized_bytes(value: &impl serde::Serialize) -> u64 {
-    let mut counter = ByteCounter(0);
-    // Callers pass parsed JSON values or object maps; the writer cannot fail.
-    let _ = serde_json::to_writer(&mut counter, value);
-    counter.0
-}
-
-struct ByteCounter(u64);
-
-impl Write for ByteCounter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 = self.0.saturating_add(bytes.len() as u64);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }

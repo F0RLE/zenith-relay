@@ -1,9 +1,8 @@
 use super::super::*;
-use super::CandidateLease;
 use super::{
-    RotationAttemptId, RotationAttemptObservation, RotationDispatchStartError,
-    RotationExecutionObservation, RotationHealthObservation, RotationSettlement,
-    RotationSettlementError,
+    CandidateLease, DispatchedAttempt, ExecutionCertainty, RequestBudget, RotationAttemptId,
+    RotationAttemptObservation, RotationDispatchStartError, RotationExecutionObservation,
+    RotationHealthObservation, RotationSettlement, RotationSettlementError, SiwcPeerClose,
 };
 
 impl CandidateLease {
@@ -20,7 +19,7 @@ impl CandidateLease {
     }
 
     pub(crate) fn prefer_transient_retry(&self, allow_fallback: bool, window_ms: u64) {
-        let revision = crate::poison::mutex(&self.dispatched_token_revision).clone();
+        let revision = self.dispatched_token_revision();
         self.rotation_budget.prefer_retry_candidate(
             &self.candidate_id,
             &self.model,
@@ -32,7 +31,14 @@ impl CandidateLease {
     }
 
     pub(crate) fn retain_wire_authorization(&self, prepared: &PreparedAuthorization) {
-        *crate::poison::mutex(&self.dispatched_token_revision) = prepared.token_revision.clone();
+        crate::poison::mutex(&self.dispatched_attempt).token_revision =
+            prepared.token_revision.clone();
+    }
+
+    fn dispatched_token_revision(&self) -> Option<TokenDispatchRevision> {
+        crate::poison::mutex(&self.dispatched_attempt)
+            .token_revision
+            .clone()
     }
 
     pub(crate) fn has_transient_retry(&self) -> bool {
@@ -45,7 +51,7 @@ impl CandidateLease {
     pub(crate) fn begin_rotation_dispatch(
         &self,
     ) -> std::result::Result<RotationAttemptId, RotationDispatchStartError> {
-        self.begin_rotation_dispatch_with_wire(false, None, || Some(()))
+        self.begin_rotation_dispatch_with_wire(false, None, None, || Some(()))
     }
 
     pub(crate) fn begin_rotation_dispatch_for(
@@ -53,9 +59,21 @@ impl CandidateLease {
         prepared: &PreparedAuthorization,
         runtime: &GatewayRuntime,
     ) -> std::result::Result<RotationAttemptId, RotationDispatchStartError> {
-        self.begin_rotation_dispatch_with_wire(false, prepared.token_revision.as_ref(), || {
-            prepared.dispatch_guard(runtime, &self.candidate_id)
-        })
+        self.begin_rotation_websocket_dispatch_for(prepared, runtime, None)
+    }
+
+    pub(in crate::runtime) fn begin_rotation_websocket_dispatch_for(
+        &self,
+        prepared: &PreparedAuthorization,
+        runtime: &GatewayRuntime,
+        siwc_peer_close: Option<SiwcPeerClose>,
+    ) -> std::result::Result<RotationAttemptId, RotationDispatchStartError> {
+        self.begin_rotation_dispatch_with_wire(
+            false,
+            prepared.token_revision.as_ref(),
+            siwc_peer_close,
+            || prepared.dispatch_guard(runtime, &self.candidate_id),
+        )
     }
 
     /// HTTP has no separate handshake: a rejected per-dispatch fence must
@@ -65,7 +83,7 @@ impl CandidateLease {
     pub(crate) fn begin_rotation_http_dispatch(
         &self,
     ) -> std::result::Result<RotationAttemptId, RotationDispatchStartError> {
-        self.begin_rotation_dispatch_with_wire(true, None, || Some(()))
+        self.begin_rotation_dispatch_with_wire(true, None, None, || Some(()))
     }
 
     pub(crate) fn begin_rotation_http_dispatch_for(
@@ -73,7 +91,7 @@ impl CandidateLease {
         prepared: &PreparedAuthorization,
         runtime: &GatewayRuntime,
     ) -> std::result::Result<RotationAttemptId, RotationDispatchStartError> {
-        self.begin_rotation_dispatch_with_wire(true, prepared.token_revision.as_ref(), || {
+        self.begin_rotation_dispatch_with_wire(true, prepared.token_revision.as_ref(), None, || {
             prepared.dispatch_guard(runtime, &self.candidate_id)
         })
     }
@@ -82,6 +100,7 @@ impl CandidateLease {
         &self,
         charge_wire: bool,
         token_revision: Option<&TokenDispatchRevision>,
+        siwc_peer_close: Option<SiwcPeerClose>,
         guard_authorization: impl FnOnce() -> Option<G>,
     ) -> std::result::Result<RotationAttemptId, RotationDispatchStartError> {
         let budget = &self.rotation_budget;
@@ -152,7 +171,10 @@ impl CandidateLease {
                     .start_wire_attempt()
                     .expect("wire capacity was checked under the budget lock");
             }
-            *crate::poison::mutex(&self.dispatched_token_revision) = token_revision.cloned();
+            *crate::poison::mutex(&self.dispatched_attempt) = DispatchedAttempt {
+                token_revision: token_revision.cloned(),
+                siwc_peer_close,
+            };
             Ok(rotation_attempt)
         });
         if dispatch_result.is_ok() {
@@ -167,7 +189,7 @@ impl CandidateLease {
         observation: RotationAttemptObservation,
         now_ms: u64,
     ) -> std::result::Result<Option<RotationSettlement>, RotationSettlementError> {
-        self.settle_rotation_with(observation, now_ms, |_| {})
+        self.settle_rotation_with(observation, now_ms, |_, _| {})
     }
 
     /// Reduce mandatory observations before making a released rotation permit
@@ -177,17 +199,17 @@ impl CandidateLease {
         &self,
         observation: RotationAttemptObservation,
         now_ms: u64,
-        apply: impl FnOnce(&mut PoolScheduler),
+        apply: impl FnOnce(&mut PoolScheduler, &mut RequestBudget),
     ) -> std::result::Result<Option<RotationSettlement>, RotationSettlementError> {
         self.settle_rotation_with_latency(observation, now_ms, None, apply)
     }
 
     fn settle_rotation_with_latency(
         &self,
-        observation: RotationAttemptObservation,
+        mut observation: RotationAttemptObservation,
         now_ms: u64,
         first_output_latency_ms: Option<u64>,
-        apply: impl FnOnce(&mut PoolScheduler),
+        apply: impl FnOnce(&mut PoolScheduler, &mut RequestBudget),
     ) -> std::result::Result<Option<RotationSettlement>, RotationSettlementError> {
         let budget = &self.rotation_budget;
         if self.rotation_settled.load(Ordering::Acquire) {
@@ -198,7 +220,22 @@ impl CandidateLease {
                 return Ok(None);
             }
             request_budget.observe_execution(observation.execution);
-            let revision = crate::poison::mutex(&self.dispatched_token_revision).clone();
+            let revision = {
+                let dispatched = crate::poison::mutex(&self.dispatched_attempt);
+                // A peer close counts against route health, not replay certainty.
+                if observation.health == RotationHealthObservation::Unknown
+                    && observation.execution.certainty != ExecutionCertainty::NotSent
+                    && dispatched
+                        .siwc_peer_close
+                        .as_ref()
+                        .is_some_and(SiwcPeerClose::observed)
+                {
+                    observation.health = RotationHealthObservation::CountableTransient {
+                        provider_not_before_ms: None,
+                    };
+                }
+                dispatched.token_revision.clone()
+            };
             let authorization = revision.as_ref().and_then(TokenDispatchRevision::guard);
             let observation_owner_current = revision.is_none() || authorization.is_some();
             let mut scheduler = crate::poison::mutex(&self.scheduler);
@@ -211,13 +248,22 @@ impl CandidateLease {
                 observation_owner_current,
             )?;
             if settlement.observation_current {
-                apply(&mut scheduler);
+                apply(&mut scheduler, request_budget);
             }
             self.rotation_settled.store(true, Ordering::Release);
             Ok(Some(settlement))
         });
         let settlement_result = settlement_result?;
         self.release();
+        if matches!(
+            observation.health,
+            RotationHealthObservation::CountableTransient { .. }
+        ) && settlement_result
+            .as_ref()
+            .is_some_and(|settlement| settlement.observation_current)
+        {
+            self.availability.notify_waiters();
+        }
         Ok(settlement_result)
     }
 
@@ -241,7 +287,7 @@ impl CandidateLease {
             },
             now_ms,
             first_output_latency_ms,
-            |scheduler| {
+            |scheduler, _| {
                 scheduler.reset_shared_rate_limit_backoff(&self.candidate_id, &self.model, now_ms);
                 recovered = scheduler.record_success(&self.candidate_id, &self.model, now_ms);
             },
@@ -317,7 +363,7 @@ impl CandidateLease {
             let budget = &self.rotation_budget;
             if !self.rotation_settled.swap(true, Ordering::AcqRel) {
                 budget.with_budget(|request_budget| {
-                    let revision = crate::poison::mutex(&self.dispatched_token_revision).clone();
+                    let revision = self.dispatched_token_revision();
                     let authorization = revision.as_ref().and_then(TokenDispatchRevision::guard);
                     let observation_owner_current = revision.is_none() || authorization.is_some();
                     let mut scheduler = crate::poison::mutex(&self.scheduler);
@@ -355,7 +401,7 @@ impl CandidateLease {
             }
         };
         if let Some(runtime_activity) = runtime_activity {
-            self.availability.notify_waiters();
+            self.availability.capacity_released();
             let callback = self
                 .activity_callback
                 .lock()

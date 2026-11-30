@@ -2,6 +2,9 @@ use super::MAX_IMPORT_ITEMS;
 use std::collections::HashSet;
 
 pub fn normalize_selected_item_ids(item_ids: Vec<String>) -> Result<Vec<String>, &'static str> {
+    if item_ids.is_empty() {
+        return Err("select at least one import item");
+    }
     if item_ids.len() > MAX_IMPORT_ITEMS {
         return Err("selected import item count exceeds the supported limit");
     }
@@ -42,6 +45,7 @@ mod tests {
 
     #[test]
     fn selection_rejects_paths_and_excessive_raw_input() {
+        assert!(normalize_selected_item_ids(vec![]).is_err());
         assert!(normalize_selected_item_ids(vec!["../credentials".into()]).is_err());
         assert!(
             normalize_selected_item_ids(vec![

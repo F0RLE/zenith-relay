@@ -2,6 +2,12 @@ use serde_json::Value;
 
 pub const PROXY_TIMEZONE_MAX_AGE_MS: u64 = 15 * 60_000;
 
+pub fn proxy_timezone_is_current(observed_at_ms: u64, now_ms: u64) -> bool {
+    now_ms
+        .checked_sub(observed_at_ms)
+        .is_some_and(|age| age < PROXY_TIMEZONE_MAX_AGE_MS)
+}
+
 /// Validated timezone observed at the proxy's egress IP.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProxyTimezone {
@@ -11,10 +17,7 @@ pub struct ProxyTimezone {
 
 impl ProxyTimezone {
     pub fn current(&self, now_ms: u64) -> Option<&str> {
-        now_ms
-            .checked_sub(self.observed_at_ms)
-            .filter(|age| *age < PROXY_TIMEZONE_MAX_AGE_MS)
-            .map(|_| self.timezone.as_str())
+        proxy_timezone_is_current(self.observed_at_ms, now_ms).then_some(self.timezone.as_str())
     }
 }
 

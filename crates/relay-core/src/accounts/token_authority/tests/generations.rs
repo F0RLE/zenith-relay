@@ -127,7 +127,7 @@ async fn conditional_registration_never_replaces_a_newer_refresh_generation() {
     .unwrap();
     assert!(
         authority
-            .register_if_not_stale("account", newest, AccountAuthState::Active)
+            .register_if_not_stale("account", newest.clone(), AccountAuthState::Active)
             .await
             .unwrap()
     );
@@ -135,6 +135,14 @@ async fn conditional_registration_never_replaces_a_newer_refresh_generation() {
         authority.tokens("account").await.unwrap().access_token(),
         "newest-access"
     );
+    let auth_state = AccountAuthState::RequiresReauth(ReauthReason::InvalidGrant);
+    assert!(
+        authority
+            .register_if_not_stale("account", newest, auth_state)
+            .await
+            .unwrap()
+    );
+    assert_eq!(authority.auth_state("account").await, Some(auth_state));
 }
 
 #[tokio::test]

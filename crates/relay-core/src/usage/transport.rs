@@ -1,7 +1,9 @@
 use super::UsageTransport;
-use crate::runtime::{AccountTransport, ExecutorRoute};
-use axum::http::{HeaderMap, header::CONTENT_TYPE};
+use crate::runtime::{AccountTransport, AuthorizedRequestError, AuthorizedResponse, ExecutorRoute};
+use crate::transport::{content_media_type, is_event_stream_media_type};
+use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 
 mod payload;
 mod server_timing;
@@ -139,6 +141,7 @@ pub enum ConnectionResetReason {
     AuthorizationChanged,
     ConnectionExpired,
     ConnectionClosed,
+    WebSearchActivated,
     PendingFrame,
     HeartbeatFailed,
     ResponseInterrupted,
@@ -174,12 +177,50 @@ pub enum TransportResponseFormat {
     WebsocketFrames,
 }
 
+impl TransportDiagnostics {
+    fn for_dispatch(upstream: UsageTransport, mode: TransportMode) -> Self {
+        Self {
+            upstream_http_status: None,
+            downstream_http_status: None,
+            failure_kind: None,
+            upstream,
+            mode,
+            fallback_reason: None,
+            response_format: None,
+            http_version: None,
+            handshake_ms: None,
+            connection_reused: None,
+            session_wait_ms: None,
+            connection_reset_reason: None,
+            reauth: None,
+            response_headers_ms: None,
+            stream_response: None,
+            request_preparation_ms: None,
+            request_preparation: None,
+            request_payload: None,
+            upstream_response_ms: None,
+            client_first_output_ms: None,
+            client_response_ready_ms: None,
+            codex_server_timing: None,
+        }
+    }
+}
+
 impl ExecutorRoute {
-    pub(crate) fn observe_authorized_dispatch_failure(
+    pub(crate) fn observe_authorized_dispatch(
         &mut self,
-        error: &crate::runtime::AuthorizedRequestError,
+        result: &Result<AuthorizedResponse, AuthorizedRequestError>,
+        started: Instant,
     ) {
-        use crate::runtime::AuthorizedRequestError;
+        match result {
+            Ok(upstream) => {
+                self.observe_authorized_response(upstream, started.elapsed().as_millis() as u64);
+            }
+            Err(error) => self.observe_authorized_dispatch_failure(error),
+        }
+    }
+
+    fn observe_authorized_dispatch_failure(&mut self, error: &AuthorizedRequestError) {
         if let Some(transport) = self
             .routing
             .as_mut()
@@ -227,28 +268,8 @@ impl ExecutorRoute {
             });
         if let Some(routing) = self.routing.as_mut() {
             routing.transport = Some(TransportDiagnostics {
-                upstream_http_status: None,
-                downstream_http_status: None,
-                failure_kind: None,
-                upstream: UsageTransport::Http,
-                mode,
                 fallback_reason,
-                response_format: None,
-                http_version: None,
-                handshake_ms: None,
-                connection_reused: None,
-                session_wait_ms: None,
-                connection_reset_reason: None,
-                reauth: None,
-                response_headers_ms: None,
-                stream_response: None,
-                request_preparation_ms: None,
-                request_preparation: None,
-                request_payload: None,
-                upstream_response_ms: None,
-                client_first_output_ms: None,
-                client_response_ready_ms: None,
-                codex_server_timing: None,
+                ..TransportDiagnostics::for_dispatch(UsageTransport::Http, mode)
             });
         }
     }
@@ -268,6 +289,13 @@ impl ExecutorRoute {
         }
     }
 
+    fn observe_authorized_response(&mut self, upstream: &AuthorizedResponse, elapsed_ms: u64) {
+        self.account_token_generation = upstream.account_token_generation;
+        self.account_token_revision = upstream.authorization_incarnation.token_revision().cloned();
+        self.observe_http_payload(&upstream.response);
+        self.observe_http_response(upstream.response.headers(), elapsed_ms);
+    }
+
     pub(crate) fn observe_http_response(&mut self, headers: &HeaderMap, elapsed_ms: u64) {
         let Some(transport) = self
             .routing
@@ -282,10 +310,7 @@ impl ExecutorRoute {
             return;
         }
         transport.response_headers_ms.get_or_insert(elapsed_ms);
-        transport.response_format = headers
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(response_format);
+        transport.response_format = response_format(headers);
     }
 
     pub(crate) fn observe_websocket_dispatch(&mut self, handshake_ms: Option<u64>) {
@@ -294,28 +319,12 @@ impl ExecutorRoute {
         }
         if let Some(routing) = self.routing.as_mut() {
             routing.transport = Some(TransportDiagnostics {
-                upstream_http_status: None,
-                downstream_http_status: None,
-                failure_kind: None,
-                upstream: UsageTransport::Websocket,
-                mode: TransportMode::Native,
-                fallback_reason: None,
-                response_format: None,
-                http_version: None,
                 handshake_ms,
                 connection_reused: Some(false),
-                session_wait_ms: None,
-                connection_reset_reason: None,
-                reauth: None,
-                response_headers_ms: None,
-                stream_response: None,
-                request_preparation_ms: None,
-                request_preparation: None,
-                request_payload: None,
-                upstream_response_ms: None,
-                client_first_output_ms: None,
-                client_response_ready_ms: None,
-                codex_server_timing: None,
+                ..TransportDiagnostics::for_dispatch(
+                    UsageTransport::Websocket,
+                    TransportMode::Native,
+                )
             });
         }
     }
@@ -350,9 +359,9 @@ impl ExecutorRoute {
     }
 }
 
-fn response_format(content_type: &str) -> Option<TransportResponseFormat> {
-    let media_type = content_type.split(';').next()?.trim();
-    if media_type.eq_ignore_ascii_case("text/event-stream") {
+fn response_format(headers: &HeaderMap) -> Option<TransportResponseFormat> {
+    let media_type = content_media_type(headers)?;
+    if is_event_stream_media_type(media_type) {
         Some(TransportResponseFormat::Sse)
     } else if media_type.eq_ignore_ascii_case("application/json")
         || media_type.to_ascii_lowercase().ends_with("+json")
@@ -371,6 +380,7 @@ mod tests {
         GatewayRuntime, GatewayRuntimeOptions, LocalGatewayKey, ProviderSource, RuntimeLocalKey,
         RuntimeSource, WireApi,
     };
+    use axum::http::header::CONTENT_TYPE;
     use serde_json::json;
     use std::sync::Arc;
 
@@ -551,19 +561,26 @@ mod tests {
 
     #[test]
     fn response_format_uses_actual_media_type_not_client_stream_flag() {
-        assert_eq!(
-            response_format("Text/Event-Stream; charset=utf-8"),
-            Some(TransportResponseFormat::Sse)
-        );
-        assert_eq!(
-            response_format("application/problem+json"),
-            Some(TransportResponseFormat::Json)
-        );
-        assert_eq!(
-            response_format("application/json; charset=utf-8"),
-            Some(TransportResponseFormat::Json)
-        );
-        assert_eq!(response_format("text/html"), None);
+        let mut headers = HeaderMap::new();
+        for (content_type, expected) in [
+            (
+                "Text/Event-Stream; charset=utf-8",
+                Some(TransportResponseFormat::Sse),
+            ),
+            (
+                "application/problem+json",
+                Some(TransportResponseFormat::Json),
+            ),
+            (
+                "application/json; charset=utf-8",
+                Some(TransportResponseFormat::Json),
+            ),
+            ("text/event-stream-foo", None),
+            ("text/html", None),
+        ] {
+            headers.insert(CONTENT_TYPE, content_type.parse().unwrap());
+            assert_eq!(response_format(&headers), expected);
+        }
     }
 
     #[test]
@@ -678,8 +695,14 @@ mod tests {
                 session_wait_ms: Some(75),
                 reset_reason: None,
             });
-        route.observe_http_payload(&response);
-        route.observe_http_response(response.headers(), 15);
+        route.account_token_generation = Some(9);
+        let mut upstream = AuthorizedResponse {
+            response,
+            account_token_generation: None,
+            authorization_incarnation: crate::runtime::AuthorizationIncarnation::Source,
+        };
+        route.observe_authorized_response(&upstream, 15);
+        assert_eq!(route.account_token_generation, None);
         let transport = route.routing.as_ref().unwrap().transport.as_ref().unwrap();
         assert_eq!(transport.upstream, UsageTransport::Websocket);
         assert_eq!(
@@ -692,11 +715,11 @@ mod tests {
         assert_eq!(transport.upstream_http_status, None);
         assert_eq!(transport.response_headers_ms, None);
         assert_eq!(transport.request_preparation_ms, Some(9));
-        response
+        upstream
+            .response
             .extensions_mut()
             .remove::<crate::runtime::siwc_socket::SocketDiagnostics>();
-        route.observe_http_payload(&response);
-        route.observe_http_response(response.headers(), 20);
+        route.observe_authorized_response(&upstream, 20);
         let transport = route.routing.as_ref().unwrap().transport.as_ref().unwrap();
         assert_eq!(transport.upstream, UsageTransport::Http);
         assert_eq!(transport.connection_reused, None);

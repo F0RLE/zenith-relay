@@ -32,6 +32,8 @@ pub struct CandidateRuntimeSnapshot {
     /// All usable routes are waiting for quota or a provider rate limit.
     #[serde(default)]
     pub quota_wait: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub linked_quota_wait: bool,
     /// Admission is waiting for a physical capacity or recovery lease.
     #[serde(default)]
     pub capacity_wait: bool,
@@ -59,6 +61,9 @@ pub struct CandidateRuntimeSnapshot {
     pub model_retries: Vec<ModelRetryRuntime>,
     pub last_used_at_ms: Option<u64>,
     pub next_retry_at_ms: Option<u64>,
+    /// Input to the member-level display projection, not a scheduler wakeup.
+    #[serde(skip)]
+    pub(crate) recovery_at_ms: Option<u64>,
     pub half_open: bool,
     pub dispatches: u64,
 }
@@ -164,8 +169,9 @@ pub struct RequestTimingPhases {
 }
 
 impl RequestTimingPhases {
-    pub(crate) fn executor_offset_ms(&self) -> Option<u64> {
-        // Older observations stored the final executor offset in preAttemptMs.
+    /// Latest executor start relative to request ingress. Older observations
+    /// stored this offset directly in `pre_attempt_ms`.
+    pub fn executor_offset_ms(&self) -> Option<u64> {
         self.pre_attempt_ms
             .checked_add(self.prior_attempts_ms.unwrap_or(0))
     }
@@ -228,9 +234,13 @@ impl PoolScheduler {
             .map(|candidate| {
                 let mut available = false;
                 let mut quota_wait = false;
+                let mut linked_quota_wait = false;
                 let mut capacity_wait = false;
                 let mut half_open = false;
                 let mut retries = BTreeMap::<String, u64>::new();
+                let linked_quota_wait_reference =
+                    self.rotation.active_linked_quota_wait(&candidate.id, now_ms);
+                let mut recovery_at_ms: Option<u64> = None;
                 for model in &candidate.models {
                     if !allows_model(model)
                         || !self.rotation_visible(candidate, model, protocols, scope, now_ms)
@@ -266,7 +276,10 @@ impl PoolScheduler {
                             at_ms,
                             reason,
                         } => {
-                            quota_wait |= reason
+                            let linked = reason
+                                == super::super::rotation::CandidateBlockReason::LinkedQuotaExhausted;
+                            linked_quota_wait |= linked;
+                            quota_wait |= linked || reason
                                 == super::super::rotation::CandidateBlockReason::QuotaExhausted
                                 || (reason
                                     == super::super::rotation::CandidateBlockReason::RateLimited
@@ -276,6 +289,16 @@ impl PoolScheduler {
                                 .entry(model.clone())
                                 .and_modify(|at| *at = (*at).max(at_ms))
                                 .or_insert(at_ms);
+                            let recovery = match linked_quota_wait_reference {
+                                // Expiring link evidence only schedules a recheck.
+                                Some(reference) => {
+                                    reference.expected_reset_at_ms.map(|reset| at_ms.max(reset))
+                                }
+                                None => Some(at_ms),
+                            };
+                            if let Some(at) = recovery {
+                                recovery_at_ms = Some(recovery_at_ms.map_or(at, |first| first.min(at)));
+                            }
                         }
                         super::super::rotation::CandidateAvailability::Blocked(
                             super::super::rotation::CandidateBlockReason::QuotaExhausted,
@@ -294,6 +317,7 @@ impl PoolScheduler {
                     kind: candidate.kind,
                     available,
                     quota_wait: quota_wait && !available,
+                    linked_quota_wait: linked_quota_wait && !available,
                     capacity_wait: capacity_wait && !available,
                     next_for_new_request: selection_order.first() == Some(&candidate.id),
                     selection_rank: selection_ranks
@@ -314,6 +338,7 @@ impl PoolScheduler {
                     active_request_count: self.active_request_count(&candidate.id),
                     active_models: self.active_models_for(&candidate.id),
                     next_retry_at_ms: model_retries.first().map(|retry| retry.retry_at_ms),
+                    recovery_at_ms: if available || capacity_wait { None } else { recovery_at_ms },
                     model_retries,
                     last_used_at_ms: candidate.last_used_at,
                     half_open,
@@ -325,6 +350,7 @@ impl PoolScheduler {
             .pool_routing
             .as_ref()
             .is_none_or(|policy| policy.mode.is_adaptive());
+        let prioritize_unreported_siwc = self.rotation.mode() == RotationMode::Automatic;
         snapshots.sort_by_cached_key(|snapshot| {
             let resources = snapshot.resource_headroom.as_ref();
             let quota = resources
@@ -341,6 +367,12 @@ impl PoolScheduler {
                 !snapshot.active_request_count.gt(&0),
                 !snapshot.available,
                 snapshot.selection_rank.unwrap_or(usize::MAX),
+                !(prioritize_unreported_siwc
+                    && snapshot.available
+                    && self
+                        .account_resources
+                        .siwc_without_plan
+                        .contains(&snapshot.candidate_id)),
                 if automatic {
                     self.rotation
                         .expiry_priority_key(&snapshot.candidate_id, now_ms)

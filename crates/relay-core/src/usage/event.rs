@@ -156,6 +156,14 @@ pub struct UsageEvent {
 }
 
 impl UsageEvent {
+    pub(crate) fn record_text_stream_timing(&mut self, latency_ms: u64) {
+        self.latency_ms = latency_ms;
+        self.generation_ms = self
+            .ttft_ms
+            .and_then(|first_output| latency_ms.checked_sub(first_output))
+            .filter(|duration| *duration > 0);
+    }
+
     /// Canonical internal cancellation telemetry, preserving reported usage.
     pub(crate) fn normalize_client_cancellation(&mut self) {
         if !self.success && self.error_category.as_deref() == Some(error_codes::CLIENT_CANCELLED) {

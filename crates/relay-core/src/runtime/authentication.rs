@@ -10,8 +10,15 @@ impl GatewayRuntime {
         key: &str,
         source: &str,
         model: &str,
+        wire: WireApi,
     ) -> Option<AuthenticatedKey> {
-        self.source_state.connectors.get(source)?;
+        self.source_state.sources.get(source)?;
+        let client = match wire {
+            WireApi::Responses => ClientWireApi::Responses,
+            WireApi::Messages => ClientWireApi::Messages,
+            WireApi::Gemini => ClientWireApi::Gemini,
+            _ => return None,
+        };
         Some(AuthenticatedKey {
             id: format!("{workspace}:{key}"),
             upstream_protocol: UpstreamProtocolPolicy::Auto,
@@ -23,7 +30,7 @@ impl GatewayRuntime {
             scope_revision: Arc::new(AtomicU64::new(0)),
             model_rules: ModelRules::default(),
             model_prefix: None,
-            client_wire_apis: Some(vec![ClientWireApi::Responses]),
+            client_wire_apis: Some(vec![client]),
         })
     }
 

@@ -31,6 +31,15 @@ fn project(
     accounts: &[AccountSummary],
     catalog: &ModelMetadataCatalog,
 ) -> ModelSummary {
+    project_with_mode(sources, accounts, catalog, false)
+}
+
+fn project_with_mode(
+    sources: &[SourceSummary],
+    accounts: &[AccountSummary],
+    catalog: &ModelMetadataCatalog,
+    streaming_only: bool,
+) -> ModelSummary {
     let mut models = pool_model_summaries(sources, accounts, &[]);
     apply_model_metadata(&mut models, catalog);
     apply_pool_model_configuration_with_context(
@@ -43,6 +52,7 @@ fn project(
             model_context_policies: &BTreeMap::new(),
             model_service_tier_overrides: &BTreeMap::new(),
             runtime: None,
+            streaming_only,
         },
     );
     models
@@ -59,6 +69,54 @@ fn route(model: &ModelSummary, upstream: WireApi) -> &ModelProtocolRoute {
             route.client_wire_api == WireApi::Responses && route.upstream_wire_api == upstream
         })
         .unwrap()
+}
+
+#[test]
+fn catalog_reuses_resolved_endpoint_observations_and_respects_empty_routes() {
+    let mut legacy = source(
+        "mixed-evidence",
+        WireApi::Messages,
+        json!({"function_tools":"confirmed"}),
+        &["high"],
+    );
+    let mut excluded = legacy.protocol_config.capabilities[0].clone();
+    excluded.origin = crate::CapabilityOrigin::Manual;
+    excluded.checked_at_ms += 1;
+    excluded.features.insert(
+        ProtocolFeature::FunctionTools,
+        CapabilityStatus::Unsupported,
+    );
+    legacy.protocol_config.capabilities.push(excluded);
+    let catalog = reference();
+    let expected = project(std::slice::from_ref(&legacy), &[], &catalog);
+
+    let protocols = legacy.protocol_config.resolve_snapshot(
+        &legacy.base_url,
+        &legacy.models,
+        &legacy.protocol_bindings,
+        legacy.wire_api,
+        Some(&catalog),
+    );
+    let mut resolved = SourceSummary {
+        protocol_config: protocols.config,
+        resolved_protocol_bindings: Some(protocols.bindings.unwrap()),
+        ..legacy
+    };
+    let actual = project(std::slice::from_ref(&resolved), &[], &catalog);
+    assert_eq!(actual.protocol_routes, expected.protocol_routes);
+    assert_eq!(
+        route(&actual, WireApi::Messages).features[&ProtocolFeature::FunctionTools],
+        CapabilityStatus::Unsupported,
+    );
+    assert_eq!(resolved.models_for_any_wire_api(), ["opaque-model"]);
+
+    resolved.resolved_protocol_bindings = Some(Vec::new());
+    assert!(resolved.models_for_any_wire_api().is_empty());
+    assert!(
+        project(&[resolved], &[], &catalog)
+            .protocol_routes
+            .is_empty()
+    );
 }
 
 #[test]
@@ -155,24 +213,15 @@ fn streaming_projection_filters_members_before_features_efforts_and_numeric_limi
     for enabled in [true, false] {
         streaming.enabled = enabled;
         let sources = [buffered.clone(), streaming.clone()];
-        let original = project(&sources, &[], &reference());
+        let reference = reference();
+        let mut original = project(&sources, &[], &reference);
         assert_eq!(
             route(&original, WireApi::Responses).token_limits.context,
             Some(1000)
         );
-        let mut projected = [original.clone()];
-        apply_streaming_model_protocol_routes(&mut projected, &sources, &[], &BTreeMap::new());
-        assert_eq!(projected[0].id, original.id);
-        assert_eq!(
-            projected[0].catalog_capabilities,
-            original.catalog_capabilities
-        );
-        assert_eq!(
-            projected[0].reasoning_allowed_levels,
-            original.reasoning_allowed_levels
-        );
+        let mut projected = project_with_mode(&sources, &[], &reference, true);
         if enabled {
-            let route = route(&projected[0], WireApi::Responses);
+            let route = route(&projected, WireApi::Responses);
             assert_eq!(
                 route.features[&ProtocolFeature::FunctionTools],
                 CapabilityStatus::Unsupported
@@ -184,9 +233,12 @@ fn streaming_projection_filters_members_before_features_efforts_and_numeric_limi
             assert_eq!(route.reasoning_efforts, ["high"]);
             assert_eq!(route.token_limits.context, Some(2000));
         } else {
-            assert!(projected[0].protocol_routes.is_empty());
+            assert!(projected.protocol_routes.is_empty());
             assert!(!original.protocol_routes.is_empty());
         }
+        projected.protocol_routes.clear();
+        original.protocol_routes.clear();
+        assert_eq!(projected, original);
     }
 }
 
@@ -202,11 +254,10 @@ fn reference_streaming_exclusion_is_not_overridden_by_a_declared_endpoint() {
         &[],
     )];
     let original = project(&sources, &[], &catalog);
-    let mut models = [original.clone()];
-    apply_streaming_model_protocol_routes(&mut models, &sources, &[], &BTreeMap::new());
-    assert!(models[0].protocol_routes.is_empty());
+    let projected = project_with_mode(&sources, &[], &catalog, true);
+    assert!(projected.protocol_routes.is_empty());
     assert_eq!(
-        models[0].catalog_capabilities,
+        projected.catalog_capabilities,
         original.catalog_capabilities
     );
     assert!(!original.protocol_routes.is_empty());

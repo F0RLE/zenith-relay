@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn siwc_web_search_evidence_survives_a_warm_catalog_rejection() {
+async fn siwc_web_search_rejection_on_a_fresh_socket_is_returned_once() {
     let siwc = AccessServer::start(json!([]), false).await;
     let native = AccessServer::start(json!([]), false).await;
     *crate::poison::mutex(&siwc.state.generation_body) = super::super::json::completed_response();
@@ -33,7 +33,11 @@ async fn siwc_web_search_evidence_survives_a_warm_catalog_rejection() {
             .await
             .unwrap();
         assert_eq!(response.status(), status);
-        response.bytes().await.unwrap();
+        let body = response.json::<Value>().await.unwrap();
+        if status == StatusCode::BAD_REQUEST {
+            assert_eq!(body["error"]["code"], "unsupported_request");
+            assert_eq!(body["error"]["zenith_relay"]["origin"], "account");
+        }
     }
     let frames = crate::poison::mutex(&siwc.state.websocket_bodies);
     let events = crate::poison::mutex(&events);
@@ -42,11 +46,26 @@ async fn siwc_web_search_evidence_survives_a_warm_catalog_rejection() {
         .filter(|event| !event.is_request_completion())
         .collect();
     assert_eq!((frames.len(), attempts.len()), (2, 2));
+    assert_eq!(siwc.state.websocket_requests.load(Ordering::SeqCst), 2);
     for (i, (frame, event)) in frames.iter().zip(attempts).enumerate() {
         let declared = i == 1;
         let wire = event.routing.as_ref().unwrap().transport.as_ref().unwrap();
-        assert_eq!(wire.connection_reused, Some(declared));
+        assert_eq!(wire.connection_reused, Some(false));
+        assert_eq!(
+            wire.connection_reset_reason,
+            Some(if declared {
+                crate::usage::ConnectionResetReason::WebSearchActivated
+            } else {
+                crate::usage::ConnectionResetReason::NewSession
+            })
+        );
         assert_eq!(event.success, !declared);
+        if declared {
+            assert_eq!(
+                event.upstream_error.as_ref().unwrap().code.as_deref(),
+                Some("unsupported_parameter")
+            );
+        }
         assert!(event.tool_use.basis_points_catalog.is_some());
         let tools = frame["tools"].as_array().unwrap();
         assert_eq!(tools.iter().any(|t| t["type"] == "web_search"), declared);

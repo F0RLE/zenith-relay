@@ -16,6 +16,42 @@ async fn rejected_owner(
 }
 
 #[tokio::test(start_paused = true)]
+async fn disabling_wait_during_a_repeated_tpm_pause_preserves_the_rejection() {
+    let runtime = runtime();
+    runtime.set_route_recovery_enabled(true);
+    runtime.set_route_recovery_window_ms(1_000);
+    let budget = SharedRequestBudget::for_incoming_request(4);
+    budget.configure_retry_window(1_000, true);
+    assert!(budget.start_dispatch().is_some());
+    budget.observe_rejection();
+    budget.limit_rate_limit_recovery(1_000);
+    budget.with_budget(|inner| inner.defer_repeated_tpm(crate::unix_time_ms() + 60_000));
+    let pending_runtime = runtime.clone();
+    let pending_budget = budget.clone();
+    let pending = tokio::spawn(async move {
+        pending_runtime
+            .select_and_reserve_with_budget(
+                &key(&pending_runtime),
+                "model-a",
+                &[WireApi::Responses],
+                &HashSet::new(),
+                (None, None),
+                crate::unix_time_ms(),
+                &pending_budget,
+            )
+            .await
+    });
+    tokio::task::yield_now().await;
+    assert!(budget.wait_diagnostics().unwrap().recovery.is_some());
+    runtime.set_route_recovery_enabled(false);
+    assert!(pending.await.unwrap().is_none());
+    assert!(budget.admission_stop_reason().is_none());
+    assert!(!budget.can_dispatch());
+    assert_eq!(budget.dispatches(), 1);
+    assert!(budget.repeated_tpm_not_before().is_some());
+}
+
+#[tokio::test(start_paused = true)]
 async fn transient_retry_waits_for_its_owner_instead_of_advancing_rotation() {
     let runtime = runtime();
     runtime.set_route_recovery_enabled(true);

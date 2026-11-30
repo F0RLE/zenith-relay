@@ -16,6 +16,50 @@ mod capacity;
 #[path = "tests/catalog_validation.rs"]
 mod catalog_validation;
 
+#[test]
+#[ignore = "read-only local public catalog probe; requires RELAY_MEMORY_CATALOG_DIR"]
+fn profile_cached_metadata_stages() {
+    use std::time::Instant;
+
+    let root = PathBuf::from(
+        std::env::var_os("RELAY_MEMORY_CATALOG_DIR").expect("explicit public catalog directory"),
+    );
+    // Force the same freshness partition in every run, even across an expiry.
+    let now = u64::MAX;
+    let age = REFRESH_INTERVAL_MS;
+    let started = Instant::now();
+    let (states, parsed) = cache::read_states(&root.join("models-dev.json"), now, age);
+    let read = started.elapsed();
+    assert!(states.iter().all(|state| state.error.is_none()));
+    let payload = merge_payloads(parsed, source::stale_sources(&states, now, age)).unwrap();
+    let merged = started.elapsed();
+    let revision = merged_metadata_payload_hash(&payload).unwrap();
+    let hashed = started.elapsed();
+    let catalog = catalog_from_payload(&states, payload, Some(revision), now, age);
+    let built = started.elapsed();
+    assert!(!catalog.entries.is_empty());
+    let (snapshot_hash, _) = catalog_io::json_fingerprint(&(
+        &catalog.entries,
+        &catalog.leaf_matches,
+        &catalog.ambiguous_leaves,
+        &catalog.alias_matches,
+        &catalog.family_providers,
+    ))
+    .unwrap();
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "readMillis": read.as_millis(),
+            "mergeMillis": (merged - read).as_millis(),
+            "hashMillis": (hashed - merged).as_millis(),
+            "buildMillis": (built - hashed).as_millis(),
+            "models": catalog.entries.len(),
+            "revision": catalog.revision,
+            "snapshotHash": snapshot_hash,
+        })
+    );
+}
+
 struct CacheDir(PathBuf);
 impl CacheDir {
     fn new() -> Self {

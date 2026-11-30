@@ -162,20 +162,10 @@ pub(super) async fn run_selected_attempt(
         )
         .await;
     let attempt = u16::from(budget.dispatches());
+    route.observe_authorized_dispatch(&upstream_result, started);
     let upstream = match upstream_result {
-        Ok(upstream) => {
-            route.observe_http_payload(&upstream.response);
-            route.observe_http_response(
-                upstream.response.headers(),
-                started.elapsed().as_millis() as u64,
-            );
-            route.account_token_generation = upstream.account_token_generation;
-            route.account_token_revision =
-                upstream.authorization_incarnation.token_revision().cloned();
-            upstream.response
-        }
+        Ok(upstream) => upstream.response,
         Err(error) => {
-            route.observe_authorized_dispatch_failure(&error);
             let observed = ImageAttempt {
                 request_id,
                 attempt,

@@ -58,10 +58,7 @@ impl ImageAttempt<'_> {
     }
 }
 
-pub(super) fn image_capability_unavailable(bytes: &[u8]) -> bool {
-    let Ok(payload) = serde_json::from_slice::<Value>(bytes) else {
-        return false;
-    };
+pub(super) fn image_capability_unavailable(payload: &Value) -> bool {
     let Some(error) = payload.get("error") else {
         return false;
     };

@@ -248,7 +248,8 @@ pub(in crate::gateway) fn translate_response(
     )
 }
 
-pub(in crate::gateway::execution) fn translate_response_bytes_with_catalog(
+#[cfg(test)]
+pub(super) fn translate_response_bytes_with_catalog(
     upstream_response_body: &[u8],
     request_body: &Value,
     catalog: &mut super::catalog::RequestCatalog,

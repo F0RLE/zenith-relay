@@ -43,9 +43,7 @@ pub struct WeeklyValueCalibration {
 /// not present a different allowance as the weekly subscription value.
 pub fn api_equivalent_projection_window(quota: &QuotaSnapshot) -> Option<&QuotaWindow> {
     quota
-        .primary
-        .iter()
-        .chain(quota.secondary.iter())
+        .standard_windows()
         .filter(|window| {
             window.window_minutes.is_some_and(|minutes| {
                 (MIN_WEEKLY_WINDOW_MINUTES..=MAX_WEEKLY_WINDOW_MINUTES).contains(&minutes)

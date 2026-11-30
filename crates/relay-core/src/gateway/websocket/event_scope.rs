@@ -75,12 +75,14 @@ impl<'a> EventScope<'a> {
         self.is_error()
             && self.stream_id.is_none()
             && self.response_id().is_none()
-            && (!has_unscoped_owner
-                || self
-                    .code
-                    .iter()
-                    .chain(self.error.iter().filter_map(|error| error.code.as_ref()))
-                    .any(|code| code.0 == "websocket_connection_limit_reached"))
+            && (!has_unscoped_owner || self.is_connection_limit())
+    }
+
+    pub(super) fn is_connection_limit(&self) -> bool {
+        self.code
+            .iter()
+            .chain(self.error.iter().filter_map(|error| error.code.as_ref()))
+            .any(|code| code.0 == crate::error_codes::WEBSOCKET_CONNECTION_LIMIT)
     }
 
     pub(super) fn is_response_event(&self) -> bool {

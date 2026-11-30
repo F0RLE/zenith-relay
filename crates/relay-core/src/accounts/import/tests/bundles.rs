@@ -113,6 +113,75 @@ fn zenith_bundle_preserves_description_and_nested_account_data() {
 }
 
 #[test]
+fn zenith_proxy_and_route_positions_are_scoped_to_each_file() {
+    let bundle = |name: &str, routes: Value| {
+        serde_json::json!({
+            "format": "zenith",
+            "version": 2,
+            "proxies": [format!("http://{name}.example.test:8123/")],
+            "routes": routes,
+            "accounts": [
+                {"account_id": format!("{name}-one"), "access_token": format!("{name}-one-token"), "proxyIndex": 0},
+                {"account_id": format!("{name}-two"), "access_token": format!("{name}-two-token")},
+            ]
+        })
+        .to_string()
+    };
+    let first = bundle(
+        "first",
+        serde_json::json!([{"members": [0, 1], "selected": 1}]),
+    );
+    let second = bundle(
+        "second",
+        serde_json::json!([{"members": [0, 1], "selected": 0}]),
+    );
+    let combined = combine_import_documents(&[first, second]).unwrap();
+    let parsed = parse_import(&combined, None, &[]).unwrap();
+    assert_eq!(
+        parsed
+            .items
+            .iter()
+            .map(ParsedImportItem::bundle_proxy_url)
+            .collect::<Vec<_>>(),
+        [
+            Some("http://first.example.test:8123/"),
+            None,
+            Some("http://second.example.test:8123/"),
+            None
+        ]
+    );
+    assert_eq!(
+        parsed
+            .preview
+            .rows
+            .iter()
+            .map(|row| row.bundle_route.map(|route| (route.group, route.selected)))
+            .collect::<Vec<_>>(),
+        [
+            Some((0, false)),
+            Some((0, true)),
+            Some((2, true)),
+            Some((2, false))
+        ]
+    );
+    for routes in [
+        serde_json::json!([{"members": [0, 2], "selected": 0}]),
+        serde_json::json!([{"members": [0, 1], "selected": 2}]),
+        serde_json::json!([{"members": [0, 0], "selected": 0}]),
+        serde_json::json!([
+            {"members": [0, 1], "selected": 0},
+            {"members": [0, 1], "selected": 1}
+        ]),
+    ] {
+        let invalid = bundle("invalid", routes);
+        assert_eq!(
+            parse_import(&invalid, None, &[]).unwrap_err().code,
+            ImportErrorCode::MalformedJson
+        );
+    }
+}
+
+#[test]
 fn parses_login_notes_and_keeps_them_out_of_debug() {
     let parsed = parse_import(
         r#"{"account_id":"acct_login","access_token":"access-super-secret","email":"person@example.test","phone":"950-000-000","password":"synthetic-password","2fa":"gezd gnbv-gy3t qojq"}"#,
@@ -274,4 +343,61 @@ fn parses_mixed_cockpit_array_and_sub2api_failure_rows() {
             .map(|error| error.code),
         Some(ImportIssueCode::MissingCredentials)
     );
+}
+
+#[test]
+fn desktop_and_hosted_zenith_transfer_contract() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/zenith-transfer.json"
+    ))
+    .unwrap();
+    let parse = |value: &serde_json::Value| parse_import(&value.to_string(), None, &[]);
+    let group = &fixture["group"];
+    assert_eq!(parse(&fixture["legacy"]).unwrap().items.len(), 1);
+    let parsed = parse(group).unwrap();
+    assert_eq!(parsed.items.len(), 2);
+    assert_eq!(
+        parsed.items[0].password(),
+        group["accounts"][0]["password"].as_str()
+    );
+    assert_eq!(
+        parsed.items[0].bundle_proxy_url(),
+        group["proxies"][0].as_str()
+    );
+    assert!(parsed.preview.rows[1].bundle_route.unwrap().selected);
+    assert!(
+        parsed.items[1]
+            .secrets()
+            .siwc_registration()
+            .unwrap()
+            .requires_reauthentication
+    );
+    for url in fixture["proxySpellings"].as_array().unwrap() {
+        let mut doc = group.clone();
+        doc["proxies"][0] = url.clone();
+        assert!(parse(&doc).unwrap().items[0].bundle_proxy_url().is_some());
+    }
+    for patch in fixture["invalidSiwcRows"].as_array().unwrap() {
+        let mut doc = group.clone();
+        doc["accounts"][1]
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        assert!(!parse(&doc).unwrap().preview.rows[1].selectable);
+    }
+    for patch in fixture["invalidBindings"].as_array().unwrap() {
+        let mut doc = group.clone();
+        doc.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        assert!(parse(&doc).is_err());
+    }
+    for index in fixture["invalidProxyIndices"].as_array().unwrap() {
+        let mut doc = group.clone();
+        doc["accounts"][0]["proxyIndex"] = index.clone();
+        assert!(parse(&doc).is_err());
+    }
+    for raw in fixture["invalidRaw"].as_array().unwrap() {
+        assert!(parse_import(raw.as_str().unwrap(), None, &[]).is_err());
+    }
 }

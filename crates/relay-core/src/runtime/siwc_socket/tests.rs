@@ -224,7 +224,7 @@ async fn busy_lanes_wait_then_isolate_and_store_is_bounded() {
         at_capacity.reset_reason,
         Some(ConnectionResetReason::SessionCapacityExceeded)
     );
-    assert_eq!(crate::poison::mutex(&store.lanes).len(), MAX_SESSIONS);
+    assert_eq!(crate::poison::read(&store.lanes).len(), MAX_SESSIONS);
     drop(guards);
     assert!(store.acquire(planner::fingerprint(&json!(0))).is_some());
 }
@@ -242,7 +242,7 @@ fn capacity_reclaims_the_oldest_idle_lane_without_touching_busy_owners() {
     drop(guards[1].take());
     let new_key = planner::fingerprint(&json!("new"));
     let new_lane = store.acquire(new_key).expect("reclaim an idle lane");
-    let lanes = crate::poison::mutex(&store.lanes);
+    let lanes = crate::poison::read(&store.lanes);
     assert_eq!(lanes.len(), MAX_SESSIONS);
     assert!(!lanes.contains_key(&oldest));
     assert!(lanes.contains_key(&recent));

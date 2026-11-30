@@ -1,11 +1,13 @@
 use super::super::super::errors::{
-    AttemptFailure, TRANSIENT_COOLDOWN_MS, api_error, apply_failure_state, retryable_route_failure,
-    route_forbids_fallback, settle_attempt_failure, settle_image_capability_failure,
+    AttemptFailure, RejectionBody, TRANSIENT_COOLDOWN_MS, api_error, apply_failure_state,
+    retryable_route_failure, route_forbids_fallback, settle_attempt_failure,
+    settle_image_capability_failure,
 };
 use super::super::super::now_ms;
 use super::super::super::response::{
-    emit_usage, populate_tokens, proxy_json_response, route_error_origin,
+    emit_usage, populate_decoded_tokens, proxy_json_response, route_error_origin,
 };
+use super::super::super::terminal::settle_successful_attempt;
 use super::super::account::{ImageAttempt, image_capability_unavailable};
 use super::super::{
     PreparedImageRequest,
@@ -13,7 +15,6 @@ use super::super::{
 };
 use super::ImageAttemptStep;
 use crate::GatewayRuntime;
-use crate::UsageEvent;
 use crate::error_codes;
 use crate::runtime::{CandidateLease, ExecutorRoute};
 use axum::body::Body;
@@ -31,10 +32,8 @@ pub(super) fn handle_collected_image(
     bytes: Vec<u8>,
 ) -> ImageAttemptStep {
     if !status.is_success() {
-        let upstream_error =
-            crate::usage::UpstreamErrorDetails::from_response_body(Some(status.as_u16()), &bytes);
-        let mut failure =
-            AttemptFailure::status_with_headers(status, Some(&bytes), &response_headers);
+        let body = RejectionBody::new(&bytes);
+        let mut failure = AttemptFailure::from_rejection(status, &body, Some(&response_headers));
         let envelope = serde_json::from_slice::<ImageEnvelope<'_>>(&bytes).ok();
         if envelope
             .as_ref()
@@ -49,7 +48,7 @@ pub(super) fn handle_collected_image(
             failure.execution = crate::scheduler::rotation::ExecutionObservation::unknown();
         }
         super::super::super::errors::apply_degraded_route_policy(runtime, &mut failure);
-        let capability_failure = image_capability_unavailable(&bytes);
+        let capability_failure = body.json().is_some_and(image_capability_unavailable);
         let capability_rejection = capability_failure
             && failure.execution.certainty
                 == crate::scheduler::rotation::ExecutionCertainty::NotSent;
@@ -83,7 +82,7 @@ pub(super) fn handle_collected_image(
                 failure.category.to_string()
             }),
         );
-        populate_tokens(&mut event, &bytes);
+        populate_decoded_tokens(&mut event, body.bytes(), body.json());
         super::super::diagnostics::observe_response(runtime, &mut event, &bytes);
         if let Some(envelope) = envelope {
             envelope.observe_usage(&mut event);
@@ -91,7 +90,7 @@ pub(super) fn handle_collected_image(
                 image_usage.generated_images = envelope.output_count() as u64;
             }
         }
-        event.upstream_error = Some(upstream_error);
+        event.upstream_error = Some(body.error_details(Some(status.as_u16())));
         apply_failure_state(&mut event, failure_state);
         if !retry && let Some(routing) = event.routing.as_mut() {
             routing.attempt_outcome = Some(crate::AttemptOutcome::ReturnedFailure);
@@ -111,6 +110,7 @@ pub(super) fn handle_collected_image(
             origin,
             failure.category,
             Some(observed.request_id),
+            failure.downstream_retry_advice(),
         );
         return ImageAttemptStep::Respond(error_response);
     }
@@ -183,12 +183,7 @@ pub(super) fn handle_collected_image(
         transport.downstream_http_status = Some(status.as_u16());
         transport.client_response_ready_ms = Some(observed.started.elapsed().as_millis() as u64);
     }
-    finish_image_success(runtime, lease, event);
-    ImageAttemptStep::Respond(response)
-}
-
-fn finish_image_success(runtime: &GatewayRuntime, lease: &CandidateLease, mut event: UsageEvent) {
-    let recovered = lease.settle_rotation_success_with_latency(now_ms(), event.ttft_ms);
-    event.consecutive_failures = recovered.then_some(0);
+    settle_successful_attempt(lease, &mut event);
     emit_usage(runtime, event);
+    ImageAttemptStep::Respond(response)
 }

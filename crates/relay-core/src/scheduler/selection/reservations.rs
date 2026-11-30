@@ -80,11 +80,12 @@ impl PoolScheduler {
         } else {
             InFlightLane::Text
         };
-        let candidate = self.candidates.get(candidate_id)?.clone();
-        if !self.lane_allows(&candidate, lane) {
+        let candidate = self.candidates.get(candidate_id)?;
+        if !self.lane_allows(candidate, lane) {
             return None;
         }
-        self.sync_rotation_candidates_for(Some((model, operation)));
+        let member_key = members::member_key(candidate);
+        self.sync_rotation_candidates_for(model, operation);
         let mut prepared_rotation_request = rotation_request.cloned().unwrap_or_else(|| {
             self.rotation_request(
                 request_id,
@@ -105,7 +106,6 @@ impl PoolScheduler {
             self.rotation.release_unstarted(rotation_lease.lease_id);
             return None;
         }
-        let member_key = members::member_key(&candidate);
         let Some(reservation) = self.reservations.reserve(Reservation {
             candidate_id: candidate_id.to_owned(),
             member_key: member_key.clone(),
@@ -127,9 +127,8 @@ impl PoolScheduler {
                 .record_dispatch(&reservation.candidate_id, reservation.lane);
             self.member_activity
                 .record_dispatch(&reservation.member_key, reservation.lane);
-            if let Some(candidate) = self.candidates.get_mut(&reservation.candidate_id) {
-                candidate.last_used_at = Some(crate::unix_time_ms());
-            }
+            self.candidates
+                .record_used(&reservation.candidate_id, crate::unix_time_ms());
         }
     }
 

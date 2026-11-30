@@ -25,17 +25,20 @@ pub(super) enum AccountPrepare {
 
 pub(super) struct PreparedAccountAttempt {
     pub(super) preparation: RequestPreparationDiagnostics,
-    pub(super) bps_catalog: super::super::basis_points::RequestCatalog,
     pub(super) route: ExecutorRoute,
-    pub(super) basis_points_route: bool,
     pub(super) route_responses_lite: Option<HeaderValue>,
     pub(super) selected_error_origin: ErrorOrigin,
     pub(super) upstream_url: url::Url,
     pub(super) upstream_body: Value,
-    /// BPS is encoded only after catalog preparation and image resolution.
-    pub(super) request_body: Option<Vec<u8>>,
+    pub(super) payload: AccountPayload,
     pub(super) reasoning_effort: ReasoningEffortDiagnostics,
     pub(super) tool_use: ToolUseDiagnostics,
+}
+
+pub(super) enum AccountPayload {
+    Encoded(Vec<u8>),
+    /// Encoded at dispatch after catalog preparation and image resolution.
+    BasisPoints(super::super::basis_points::RequestCatalog),
 }
 
 pub(super) struct AccountPrepareInput<'a> {
@@ -101,24 +104,16 @@ pub(super) fn prepare_account_attempt(
         *last_adapter_error = Some(error);
         return AccountPrepare::Continue;
     }
-    let selected_service_tier = service_tier_policy.selected_tier();
-    if !GatewayRuntime::route_supports_service_tier(&route, selected_service_tier) {
-        *last_adapter_error = Some(AdapterError::parameter_unsupported_for("service_tier"));
-        return AccountPrepare::Continue;
-    }
-    service_tier_policy.prepare_for_candidate(
-        request,
-        selected_service_tier,
-        crate::WireApi::Responses,
-    );
+    let selected_service_tier = match service_tier_policy.prepare_route(request, &mut route) {
+        Ok(tier) => tier,
+        Err(error) => {
+            *last_adapter_error = Some(error);
+            return AccountPrepare::Continue;
+        }
+    };
     route.half_open_probe = half_open_probe;
     route.routing = Some(diagnostics);
     route.client_context_id = client_context_id.clone();
-    route.service_tier = service_tier_policy.effective_tier(
-        request,
-        selected_service_tier,
-        crate::WireApi::Responses,
-    );
     let basis_points_route = route.account_transport == AccountTransport::ExcelBasisPoints;
     let siwc_route = route.account_transport == AccountTransport::Siwc;
     if siwc_route && endpoint == AccountEndpoint::AlphaSearch {
@@ -205,54 +200,53 @@ pub(super) fn prepare_account_attempt(
             client_context_id.as_deref(),
         );
     }
-    let mut bps_catalog = super::super::basis_points::RequestCatalog::default();
-    if basis_points_route {
+    let (payload, reasoning_effort) = if basis_points_route {
+        let mut catalog = super::super::basis_points::RequestCatalog::default();
         match rewrite_account_basis_points_body(
             &upstream_body,
             last_adapter_error,
             &mut preparation.schema_validation_ms,
             tool_policy.diagnostics.client_context.is_some(),
-            &mut bps_catalog,
+            &mut catalog,
         ) {
             Ok(prepared) => upstream_body = Cow::Owned(prepared),
             Err(step) => return step,
         }
-    }
-    let reasoning_effort = if basis_points_route {
-        ReasoningEffortDiagnostics::from_basis_points_bodies(
-            request,
-            &upstream_body,
-            crate::WireApi::Responses,
+        (
+            AccountPayload::BasisPoints(catalog),
+            ReasoningEffortDiagnostics::from_basis_points_bodies(
+                request,
+                &upstream_body,
+                crate::WireApi::Responses,
+            ),
         )
     } else {
-        ReasoningEffortDiagnostics::from_bodies(
-            request,
-            &upstream_body,
-            crate::WireApi::Responses,
-            crate::WireApi::Responses,
+        let Ok(encoded) = serde_json::to_vec(&upstream_body) else {
+            return AccountPrepare::Respond(api_error(
+                StatusCode::BAD_REQUEST,
+                "request body could not be serialized",
+                error_codes::INVALID_REQUEST,
+            ));
+        };
+        (
+            AccountPayload::Encoded(encoded),
+            ReasoningEffortDiagnostics::from_bodies(
+                request,
+                &upstream_body,
+                crate::WireApi::Responses,
+                crate::WireApi::Responses,
+            ),
         )
-    };
-    let Ok(request_body) = (!basis_points_route)
-        .then(|| serde_json::to_vec(&upstream_body))
-        .transpose()
-    else {
-        return AccountPrepare::Respond(api_error(
-            StatusCode::BAD_REQUEST,
-            "request body could not be serialized",
-            error_codes::INVALID_REQUEST,
-        ));
     };
     let tool_use = tool_policy.diagnostics.clone();
     AccountPrepare::Ready(Box::new(PreparedAccountAttempt {
         preparation,
-        bps_catalog,
         route,
-        basis_points_route,
         route_responses_lite,
         selected_error_origin,
         upstream_url,
         upstream_body: upstream_body.into_owned(),
-        request_body,
+        payload,
         reasoning_effort,
         tool_use,
     }))

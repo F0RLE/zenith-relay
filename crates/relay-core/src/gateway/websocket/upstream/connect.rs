@@ -2,6 +2,7 @@ use super::super::*;
 use super::drive::{DriveCandidateInput, DrivenConnect, drive_selected_candidate};
 use super::selection_gap::{GapAction, SelectionGap, recover_without_candidate};
 use super::{ConnectPhase, ConnectRecovery, ConnectedTransport};
+use crate::runtime::AdmissionRoute;
 
 pub(super) async fn connect_upstream(
     runtime: &GatewayRuntime,
@@ -162,13 +163,15 @@ pub(super) async fn connect_upstream(
     }
     let incompatible = request.service_tier_exclusions(runtime, key)?;
     if let Some(retry_at_ms) = runtime.earliest_retry_at(
-        key,
-        &request.resolved_model,
-        WEBSOCKET_PROTOCOLS,
-        &incompatible,
-        request.response_affinity_key.as_deref(),
+        AdmissionRoute {
+            key,
+            model: &request.resolved_model,
+            protocols: WEBSOCKET_PROTOCOLS,
+            tried: &incompatible,
+            response_affinity: request.response_affinity_key.as_deref(),
+            operation: crate::scheduler::rotation::RotationOperation::Text,
+        },
         now_ms(),
-        crate::scheduler::rotation::RotationOperation::Text,
     ) {
         return Err(GatewayFailure::cooldown(retry_at_ms));
     }

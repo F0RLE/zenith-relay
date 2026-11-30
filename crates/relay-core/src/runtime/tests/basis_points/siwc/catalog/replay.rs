@@ -147,9 +147,13 @@ async fn siwc_catalog_replay_sends_only_new_results_after_private_lookup() {
         if repeat {
             replies.push((StatusCode::OK, lookup("resp_repeated_lookup")));
         }
-        replies.push((StatusCode::OK, calls()));
+        let followup = response("resp_native_followup", answer()["output"].clone());
+        replies.extend([
+            (StatusCode::OK, calls()),
+            (StatusCode::OK, answer()),
+            (StatusCode::OK, followup),
+        ]);
         crate::poison::mutex(&siwc.state.generation_replies).extend(replies);
-        *crate::poison::mutex(&siwc.state.generation_body) = answer();
         let (base, task) = recovery::gateway(runtime(&siwc, &native).await).await;
         let client = retry_admission::bounded_client();
         let mut body = request(stream);
@@ -244,9 +248,18 @@ async fn siwc_catalog_replay_keeps_full_history_for_unproven_changes() {
                 .unwrap()
                 .push(lookup("resp_hidden_mixed")["output"][0].clone());
         }
-        crate::poison::mutex(&siwc.state.generation_replies)
-            .extend([(StatusCode::OK, search), (StatusCode::OK, final_response)]);
-        *crate::poison::mutex(&siwc.state.generation_body) = answer();
+        let mut replies = vec![
+            (StatusCode::OK, search),
+            (StatusCode::OK, final_response),
+            (StatusCode::OK, answer()),
+        ];
+        if change == "later_contract" {
+            replies.push((
+                StatusCode::OK,
+                response("resp_native_followup", answer()["output"].clone()),
+            ));
+        }
+        crate::poison::mutex(&siwc.state.generation_replies).extend(replies);
         let (base, task) = recovery::gateway(runtime(&siwc, &native).await).await;
         let client = retry_admission::bounded_client();
         let mut body = request(false);

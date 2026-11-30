@@ -10,7 +10,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 pub(crate) use catalog::{
-    catalog_stats, catalog_stats_with_sizes, responses_web_search_declared, serialized_bytes,
+    catalog_stats, catalog_stats_with_sizes, responses_web_search_declared,
+    responses_web_search_enabled,
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

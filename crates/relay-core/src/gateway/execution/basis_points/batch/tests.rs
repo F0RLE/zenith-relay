@@ -705,8 +705,7 @@ fn messages_bridge_replays_batch_aliases_with_owned_reasoning_and_next_answer() 
         .unwrap()
         .insert(0, reasoning.clone());
     let translated = translate_response_value(native, prepared.upstream_body()).unwrap();
-    let bytes = super::super::response::synthetic_stream(&serde_json::to_vec(&translated).unwrap())
-        .unwrap();
+    let bytes = super::super::response::synthetic_stream(&translated).unwrap();
     let mut bridge = prepared.into_stream_bridge().unwrap();
     for chunk in bytes.chunks(13) {
         bridge.push(chunk);

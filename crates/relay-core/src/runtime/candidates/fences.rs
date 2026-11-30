@@ -61,14 +61,13 @@ impl GatewayRuntime {
         })
     }
 
-    /// Fence every physical protocol route of one API source while its host
-    /// changes the source's credential, endpoint or permission policy.
+    /// Fence the candidate shared by all protocol routes of this API source.
     pub fn fence_source_dispatch(&self, source_id: &str) -> Vec<ExecutionFence> {
-        self.source_state
-            .candidate_bindings
-            .iter()
-            .filter(|(_, binding)| binding.source_id == source_id)
-            .filter_map(|(candidate_id, _)| self.fence_candidate_dispatch(candidate_id))
+        if self.source_state.candidate(source_id).is_none() {
+            return Vec::new();
+        }
+        self.fence_candidate_dispatch(source_id)
+            .into_iter()
             .collect()
     }
 

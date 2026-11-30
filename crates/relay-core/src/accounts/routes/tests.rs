@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 fn identity(kind: OAuthClientKind, workspace: &str, user: &str) -> AccountRouteIdentity {
     AccountRouteIdentity {
@@ -17,10 +18,27 @@ fn group(ids: &[&str], selected: &str) -> AccountRouteGroup {
     }
 }
 
+fn associate_with(
+    groups: &[AccountRouteGroup],
+    current: &str,
+    next: &str,
+    identities: &BTreeMap<String, AccountRouteIdentity>,
+) -> Result<AccountRouteGroup, &'static str> {
+    associate_account_route_groups(
+        groups,
+        current,
+        next,
+        |id| identities.get(id).ok_or("Missing synthetic identity"),
+        std::convert::identity,
+    )
+}
+
 #[test]
 fn route_identity_preserves_client_principal_and_workspace_boundaries() {
     let native = identity(OAuthClientKind::Codex, "workspace", "user");
-    assert!(native.same_owner(&identity(OAuthClientKind::ExcelBps, "workspace", "user")));
+    let mut bps = identity(OAuthClientKind::ExcelBps, "workspace", "user");
+    bps.original_login_email = Some("renamed@example.test".into());
+    assert!(native.same_owner(&bps));
     assert!(!native.same_owner(&identity(OAuthClientKind::ExcelBps, "other", "user")));
     assert!(!native.same_owner(&identity(OAuthClientKind::ExcelBps, "workspace", "other")));
     assert!(!native.same_owner(&native));
@@ -29,6 +47,23 @@ fn route_identity_preserves_client_principal_and_workspace_boundaries() {
     assert!(!native.same_owner(&missing));
     missing.provider_account_id = None;
     assert!(!native.same_owner(&missing));
+}
+
+#[test]
+fn same_siwc_registration_remains_associable_after_email_changes() {
+    let original = identity(OAuthClientKind::Siwc, "pinned-registration", "subject");
+    let mut updated = identity(OAuthClientKind::Siwc, "pinned-registration", "subject");
+    updated.original_login_email = Some("renamed@example.test".into());
+    assert!(original.same_principal(&updated));
+
+    // Neither the raw subject nor the registration key links to another client or workspace.
+    updated.provider_account_id = Some("another-registration".into());
+    assert!(!original.same_principal(&updated));
+    updated
+        .provider_account_id
+        .clone_from(&original.provider_account_id);
+    updated.client_kind = OAuthClientKind::ExcelBps;
+    assert!(!original.same_principal(&updated));
 }
 
 #[test]
@@ -149,7 +184,7 @@ fn explicit_association_preserves_duplicate_siwc_grants_and_checks_every_identit
             identity(OAuthClientKind::ExcelBps, "workspace", "user"),
         ),
     ]);
-    let merged = associate_account_route_groups(
+    let merged = associate_with(
         std::slice::from_ref(&existing),
         "siwc-expired",
         "bps",
@@ -164,7 +199,7 @@ fn explicit_association_preserves_duplicate_siwc_grants_and_checks_every_identit
         .unwrap()
         .original_login_email = Some("another@example.test".into());
     assert!(
-        associate_account_route_groups(
+        associate_with(
             std::slice::from_ref(&existing),
             "siwc-expired",
             "bps",
@@ -173,9 +208,7 @@ fn explicit_association_preserves_duplicate_siwc_grants_and_checks_every_identit
         .is_err()
     );
     identities.remove("siwc-live");
-    assert!(
-        associate_account_route_groups(&[existing], "siwc-expired", "bps", &identities).is_err()
-    );
+    assert!(associate_with(&[existing], "siwc-expired", "bps", &identities).is_err());
 }
 
 #[test]
@@ -202,11 +235,11 @@ fn merging_groups_keeps_native_workspace_boundaries_and_rejects_stale_selection(
             identity(OAuthClientKind::Siwc, "registration-two", "subject-two"),
         ),
     ]);
-    assert!(associate_account_route_groups(&groups, "codex", "bps", &identities).is_err());
+    assert!(associate_with(&groups, "codex", "bps", &identities).is_err());
     identities.get_mut("bps").unwrap().provider_account_id = Some("workspace".into());
-    let merged = associate_account_route_groups(&groups, "codex", "bps", &identities).unwrap();
+    let merged = associate_with(&groups, "codex", "bps", &identities).unwrap();
     assert_eq!(merged.account_ids, ["codex", "siwc-one", "bps", "siwc-two"]);
-    assert!(associate_account_route_groups(&groups, "siwc-one", "bps", &identities).is_err());
+    assert!(associate_with(&groups, "siwc-one", "bps", &identities).is_err());
 }
 
 #[test]

@@ -1,39 +1,174 @@
 use super::super::structured_output::requires_buffering;
-use super::{DiscoverySession, capture};
+use super::{DiscoverySession, MAX_DISCOVERY_RESPONSE_BYTES, capture};
 use crate::gateway::errors::{
-    AttemptFailure, PreservedUpstreamError, apply_failure_state, settle_route_failure,
+    AttemptFailure, PreservedUpstreamError, RejectionBody, apply_failure_state,
+    settle_route_failure,
 };
-use crate::gateway::execution::{
-    attempt_error_response, request::adapter_error_response_for_origin,
+use crate::gateway::execution::attempt_error_response;
+use crate::gateway::execution::rejection::{
+    adapter_error_response_for_origin, mark_adapter_failure,
 };
 use crate::gateway::response::{
-    UsageAttempt, completed_upstream_response, emit_usage, populate_tokens, usage_event,
+    UsageAttempt, collect_observed_account_body, emit_usage, populate_decoded_tokens,
+    populate_tokens, usage_event,
 };
 use crate::runtime::{
     AuthenticatedKey, AuthorizationDispatch, AuthorizationIdentityPolicy, AuthorizedResponse,
     CandidateLease, DispatchUsage, ExecutorRoute, siwc_socket::CatalogCheckpointApproval,
 };
 use crate::scheduler::rotation::SharedRequestBudget;
-use crate::usage::{ReasoningEffortDiagnostics, ToolUseDiagnostics, UsageEvent};
+use crate::usage::{
+    ReasoningEffortDiagnostics, ToolUseDiagnostics, UpstreamErrorDetails, UsageEvent,
+};
 use crate::{ErrorOrigin, GatewayRuntime};
 use axum::body::{Body, Bytes};
-use axum::http::{Response, StatusCode, header};
+use axum::http::{HeaderMap, Response, StatusCode, header};
 use serde_json::Value;
-use std::time::Instant;
+use std::borrow::Cow;
+use std::time::{Duration, Instant};
 
-const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub(in crate::gateway) fn discovery_http_rejection(
+    status: StatusCode,
+    body: &RejectionBody<'_>,
+    headers: &HeaderMap,
+) -> (AttemptFailure, UpstreamErrorDetails) {
+    // Discovery recognizes timing headers without using them to reclassify errors.
+    let failure = AttemptFailure::from_rejection(status, body, None).with_retry_headers(headers);
+    let details = body
+        .error_details(Some(status.as_u16()))
+        .with_response_headers(headers);
+    (failure, details)
+}
 
-pub(in crate::gateway) struct StreamingDiscovery {
-    pub session: DiscoverySession,
-    pub upstream: Value,
-    pub owner: crate::runtime::AuthorizationIncarnation,
+pub(in crate::gateway) struct DiscoveryRun {
+    session: DiscoverySession,
+    upstream: Value,
+    owner: crate::runtime::AuthorizationIncarnation,
     pub budget: SharedRequestBudget,
     pub catalog_approval: Option<CatalogCheckpointApproval>,
 }
 
+impl DiscoveryRun {
+    pub(in crate::gateway) fn session(&self) -> &DiscoverySession {
+        &self.session
+    }
+
+    pub(in crate::gateway) fn progress_timeout(&self) -> Option<Duration> {
+        if self.session.is_native() {
+            None
+        } else {
+            crate::transport::basis_points_progress_timeout()
+        }
+    }
+
+    pub(in crate::gateway) fn advance(
+        &mut self,
+        terminal: &Value,
+        tool_use: &mut ToolUseDiagnostics,
+    ) -> Result<bool, crate::AdapterError> {
+        let needs_lookup = self.session.advance(terminal, &mut self.upstream)?;
+        self.session.record(tool_use);
+        Ok(needs_lookup)
+    }
+
+    pub(in crate::gateway) fn finish_response(
+        &self,
+        runtime: &GatewayRuntime,
+        local_key_id: &str,
+        terminal: &mut Value,
+        released: Option<usize>,
+    ) {
+        self.session
+            .finish_preserving_native_call(terminal, released);
+        self.session.remember(runtime, local_key_id, terminal);
+    }
+
+    pub(in crate::gateway) fn prepare_next_round(
+        &self,
+        runtime: &GatewayRuntime,
+        tool_use: &mut ToolUseDiagnostics,
+        event: &mut UsageEvent,
+    ) -> Result<(), crate::AdapterError> {
+        // A completed lookup remains reusable even if no send remains.
+        record_lookup(runtime, &self.session, tool_use, event);
+        if !self.budget.can_dispatch() {
+            return Err(super::super::response::invalid_tool_output(
+                "output.relay.catalog.budget",
+            ));
+        }
+        emit_usage(runtime, event.clone());
+        self.budget
+            .retain_input_bytes(crate::gateway::request_body::retained_request_bytes(
+                &self.upstream,
+            ));
+        self.session
+            .capture_continuation_context(&self.upstream, tool_use);
+        Ok(())
+    }
+
+    pub(in crate::gateway) async fn dispatch_next(
+        &self,
+        runtime: &GatewayRuntime,
+        lease: &CandidateLease,
+        route: &ExecutorRoute,
+        event: &UsageEvent,
+    ) -> Result<reqwest::Response, crate::runtime::AuthorizedRequestError> {
+        let upstream = &self.upstream;
+        let url = route.account_request_url()?;
+        runtime.observe_basis_points_dispatch(route, upstream);
+        let streaming = upstream["stream"] == true;
+        let request = runtime
+            .request_client(&route.candidate_id)
+            .post(url)
+            .headers(route.upstream_headers.clone())
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(
+                header::ACCEPT,
+                if streaming {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            )
+            .body(serde_json::to_vec(upstream).expect("prepared JSON is serializable"));
+        let response = runtime
+            .send_account_request_with_owner(
+                &route.candidate_id,
+                request,
+                AuthorizationDispatch {
+                    client_version: None,
+                    identity_policy: AuthorizationIdentityPolicy::PreserveUpstream,
+                    turn_scope: None,
+                    budget: Some(&self.budget),
+                    lease: Some(lease),
+                    // Settlement belongs to discovery, not a second usage tracker.
+                    usage_event: Some(
+                        DispatchUsage::observed(event)
+                            .with_siwc_catalog(self.session.siwc_catalog())
+                            .with_siwc_socket_context(route.siwc_socket_context.as_deref()),
+                    ),
+                },
+                &self.owner,
+            )
+            .await?
+            .response;
+        if streaming {
+            Ok(crate::gateway::response::normalize_event_stream(
+                response,
+                Instant::now(),
+                None,
+                self.progress_timeout(),
+            )
+            .await)
+        } else {
+            Ok(response)
+        }
+    }
+}
+
 pub(in crate::gateway::execution) struct DiscoveryResponse {
     pub response: reqwest::Response,
-    pub streaming: Option<StreamingDiscovery>,
+    pub streaming: Option<DiscoveryRun>,
 }
 
 impl From<reqwest::Response> for DiscoveryResponse {
@@ -149,44 +284,35 @@ pub(in crate::gateway::execution) struct DiscoveryExecution<'a> {
 pub(in crate::gateway::execution) async fn resolve(
     mut first: AuthorizedResponse,
     original: &Value,
-    mut upstream: Value,
+    upstream: Cow<'_, Value>,
     mut context: DiscoveryExecution<'_>,
 ) -> Result<DiscoveryResponse, Response<Body>> {
     context.route.basis_points_discovery = context.session.is_some();
     if !first.response.status().is_success() {
         return Ok(first.response.into());
     }
-    let Some(mut session) = context.session.take() else {
+    let Some(session) = context.session.take() else {
         return Ok(first.response.into());
     };
-    let streamed = first
-        .response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|mime| {
-            mime.split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
-        });
+    let mut run = DiscoveryRun {
+        session,
+        upstream: upstream.into_owned(),
+        owner: first.authorization_incarnation,
+        budget: context.budget.clone(),
+        catalog_approval: None,
+    };
+    let streamed = crate::transport::has_event_stream_content_type(first.response.headers());
     if context.allow_streaming
         && streamed
         && original.get("stream").and_then(Value::as_bool) == Some(true)
-        && (session.is_native() || !requires_buffering(original))
+        && (run.session.is_native() || !requires_buffering(original))
     {
-        let catalog_approval = first.response.extensions_mut().remove();
+        run.catalog_approval = first.response.extensions_mut().remove();
         return Ok(DiscoveryResponse {
             response: first.response,
-            streaming: Some(StreamingDiscovery {
-                session,
-                upstream,
-                owner: first.authorization_incarnation,
-                budget: context.budget.clone(),
-                catalog_approval,
-            }),
+            streaming: Some(run),
         });
     }
-    let expected_owner = first.authorization_incarnation;
     let mut response = first.response;
     loop {
         let catalog_approval = response
@@ -200,30 +326,26 @@ pub(in crate::gateway::execution) async fn resolve(
             .observe_http_response(&headers, context.started.elapsed().as_millis() as u64);
         context.tool_use.upstream_tool_call_count = None;
         let mut event = context.event(status);
-        let mut pending_usage =
-            crate::gateway::response::PendingUsageObservation::new(context.runtime, event.clone());
+        let mut pending_usage = crate::gateway::response::PendingUsageObservation::new(
+            context.runtime,
+            context.request_id,
+            event.attempt,
+        );
         let expected_model = context
             .runtime
             .block_degraded_routes_enabled()
             .then_some(context.route.source_model.as_str());
         let mut timing = crate::gateway::response::BufferedResponseTiming::default();
-        let collected = crate::transport::collect_with_progress_limit(
+        let collected = collect_observed_account_body(
             response,
-            if session.is_native() {
-                None
-            } else {
-                crate::transport::basis_points_progress_timeout()
-            },
-            MAX_RESPONSE_BYTES,
-            |frame| {
-                pending_usage.observe(frame);
-                let observed = crate::gateway::streaming::parse_sse_event(frame);
-                timing.observe(&observed, context.started.elapsed().as_millis() as u64);
-                crate::gateway::response::should_stop_basis_points_event(&observed, expected_model)
-            },
+            run.progress_timeout(),
+            MAX_DISCOVERY_RESPONSE_BYTES,
+            expected_model,
+            context.started,
+            &mut timing,
+            Some(&mut pending_usage),
         )
         .await;
-        timing.finish(context.started.elapsed().as_millis() as u64);
         timing.apply(&mut event);
         let raw = match collected {
             Ok(raw) => raw,
@@ -237,40 +359,32 @@ pub(in crate::gateway::execution) async fn resolve(
                 return Err(context.fail(event, failure, &headers, None));
             }
         };
-        populate_tokens(&mut event, &raw);
         if !status.is_success() {
             // A continuation's rejected response is terminal for this logical
             // request. Do not replay earlier accepted generations elsewhere.
-            let failure =
-                AttemptFailure::status_with_body(status, Some(&raw)).with_retry_headers(&headers);
-            event.upstream_error = Some(crate::usage::UpstreamErrorDetails::from_response(
-                Some(status.as_u16()),
-                &raw,
-                &headers,
-            ));
+            let body = RejectionBody::new(raw.as_bytes());
+            populate_decoded_tokens(&mut event, body.bytes(), body.json());
+            let (failure, details) = discovery_http_rejection(status, &body, &headers);
+            event.upstream_error = Some(details);
             return Err(context.fail(event, failure, &headers, None));
         }
-        let bytes = match completed_upstream_response(&raw, true, expected_model) {
-            Ok(bytes) => bytes,
+        let mut terminal = match raw.complete_account_json(expected_model, |bytes, json| {
+            populate_decoded_tokens(&mut event, bytes, json);
+        }) {
+            Ok(json) => json,
             Err(failure) => {
+                let attempt = failure.attempt_for_transport(context.route.account_transport);
                 event.upstream_error = failure.upstream_error.map(|mut details| {
                     details.http_status = Some(status.as_u16());
                     details
                 });
                 return Err(context.fail(
                     event,
-                    failure.failure,
+                    attempt,
                     &headers,
                     // Provider text keeps its existing canonical client message.
                     failure.validation_parameter.and(failure.preserved.as_ref()),
                 ));
-            }
-        };
-        let mut terminal: Value = match serde_json::from_slice(&bytes) {
-            Ok(value) => value,
-            Err(_) => {
-                return Err(context
-                    .adapter_failure(event, crate::AdapterError::upstream_response_invalid()));
             }
         };
         event.tool_use.observe_upstream_response(&terminal);
@@ -278,14 +392,12 @@ pub(in crate::gateway::execution) async fn resolve(
         event.tool_use.tool_call_count = 0;
         event.tool_use.text_output = false;
         event.tool_use.finish();
-        let continue_lookup = match session.advance(&terminal, &mut upstream) {
+        let continue_lookup = match run.advance(&terminal, context.tool_use) {
             Ok(continue_lookup) => continue_lookup,
             Err(error) => return Err(context.adapter_failure(event, error)),
         };
-        session.record(context.tool_use);
         if !continue_lookup {
-            session.finish(&mut terminal);
-            session.remember(context.runtime, &context.key.id, &terminal);
+            run.finish_response(context.runtime, &context.key.id, &mut terminal, None);
             // Keep the final generation's actual counters. Earlier lookup
             // usage has its own charged attempt and explicit diagnostics.
             let bytes = serde_json::to_vec(&terminal).map_err(|_| {
@@ -315,23 +427,9 @@ pub(in crate::gateway::execution) async fn resolve(
             }
             return Ok(reqwest::Response::from(completed).into());
         }
-        record_lookup(context.runtime, &session, context.tool_use, &mut event);
-        if !context.budget.can_dispatch() {
-            return Err(context.adapter_failure(
-                event,
-                super::super::response::invalid_tool_output("output.relay.catalog.budget"),
-            ));
+        if let Err(error) = run.prepare_next_round(context.runtime, context.tool_use, &mut event) {
+            return Err(context.adapter_failure(event, error));
         }
-        emit_usage(context.runtime, event.clone());
-        if session.is_native() {
-            super::native::capture_wire_catalog(context.tool_use, &upstream);
-        }
-        context
-            .budget
-            .retain_input_bytes(crate::gateway::request_body::retained_request_bytes(
-                &upstream,
-            ));
-        context.tool_use.capture_upstream_context(&upstream);
         if let Some(transport) = context
             .route
             .routing
@@ -340,25 +438,18 @@ pub(in crate::gateway::execution) async fn resolve(
         {
             transport.request_payload = None;
         }
-        let before = context.budget.dispatches();
+        let before = run.budget.dispatches();
         if let Some(approval) = catalog_approval {
             approval.approve();
         }
-        response = match dispatch_continuation(
-            context.runtime,
-            context.lease,
-            context.route,
-            context.budget,
-            &expected_owner,
-            DispatchUsage::observed(&event).with_siwc_catalog(session.siwc_catalog()),
-            &upstream,
-        )
-        .await
+        response = match run
+            .dispatch_next(context.runtime, context.lease, context.route, &event)
+            .await
         {
-            Ok(response) => response.response,
+            Ok(response) => response,
             Err(error) => {
                 let failure = AttemptFailure::authorized_request(error);
-                if context.budget.dispatches() != before {
+                if run.budget.dispatches() != before {
                     event = context.event(failure.status);
                 }
                 return Err(context.fail(event, failure, &Default::default(), None));
@@ -367,69 +458,7 @@ pub(in crate::gateway::execution) async fn resolve(
     }
 }
 
-pub(in crate::gateway) async fn dispatch_continuation(
-    runtime: &GatewayRuntime,
-    lease: &CandidateLease,
-    route: &ExecutorRoute,
-    budget: &SharedRequestBudget,
-    owner: &crate::runtime::AuthorizationIncarnation,
-    usage: DispatchUsage<'_>,
-    upstream: &Value,
-) -> Result<AuthorizedResponse, crate::runtime::AuthorizedRequestError> {
-    let basis_points =
-        route.account_transport == crate::runtime::AccountTransport::ExcelBasisPoints;
-    let url = route.account_request_url()?;
-    runtime.observe_basis_points_dispatch(route, upstream);
-    let request = runtime
-        .request_client(&route.candidate_id)
-        .post(url)
-        .headers(route.upstream_headers.clone())
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(
-            header::ACCEPT,
-            if upstream["stream"] == true {
-                "text/event-stream"
-            } else {
-                "application/json"
-            },
-        )
-        .body(serde_json::to_vec(upstream).expect("prepared JSON is serializable"));
-    let mut response = runtime
-        .send_account_request_with_owner(
-            &route.candidate_id,
-            request,
-            AuthorizationDispatch {
-                client_version: None,
-                identity_policy: AuthorizationIdentityPolicy::PreserveUpstream,
-                turn_scope: None,
-                budget: Some(budget),
-                lease: Some(lease),
-                // The discovery loop settles this attempt. Keep the chat lane
-                // and wire diagnostics without installing another usage tracker.
-                usage_event: Some(
-                    usage.with_siwc_socket_context(route.siwc_socket_context.as_deref()),
-                ),
-            },
-            owner,
-        )
-        .await?;
-    if upstream["stream"] == true {
-        response.response = crate::gateway::response::normalize_event_stream(
-            response.response,
-            Instant::now(),
-            None,
-            if basis_points {
-                crate::transport::basis_points_progress_timeout()
-            } else {
-                None
-            },
-        )
-        .await;
-    }
-    Ok(response)
-}
-
-pub(in crate::gateway) fn record_lookup(
+fn record_lookup(
     runtime: &GatewayRuntime,
     session: &DiscoverySession,
     tool_use: &mut ToolUseDiagnostics,
@@ -534,13 +563,9 @@ impl DiscoveryExecution<'_> {
     }
 
     fn adapter_failure(&self, event: UsageEvent, error: crate::AdapterError) -> Response<Body> {
-        let mut event = crate::gateway::execution::request::mark_adapter_failure(event, &error);
-        if let Some(routing) = event.routing.as_mut() {
-            routing.attempt_outcome = Some(crate::AttemptOutcome::ReturnedFailure);
-        }
         self.lease
             .settle_rotation_terminal(crate::gateway::now_ms());
-        emit_usage(self.runtime, event);
+        emit_usage(self.runtime, mark_adapter_failure(event, &error));
         let origin = match error.parameter() {
             Some(
                 "output.relay.catalog.budget"

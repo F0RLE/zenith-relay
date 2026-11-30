@@ -11,6 +11,73 @@ async fn wait_active(gateway: &TestServer, count: u32) {
 }
 
 #[tokio::test]
+async fn websocket_native_queued_socket_replacement_keeps_its_place_in_the_lane() {
+    const OTHER_MODEL: &str = "gpt-synthetic-other";
+    let (upstream, probe) = fixture_with_startup(false).await;
+    let (gateway, events) = gateway_for_models(&upstream, &[MODEL, OTHER_MODEL]).await;
+    let mut socket = connect(&gateway).await;
+    for (index, lane) in ["changing", "sibling"].into_iter().enumerate() {
+        socket.send(create(index, Some(lane))).await.unwrap();
+        probe.wait_requests(index + 1).await;
+    }
+    socket
+        .send(ClientWsMessage::Text(
+            json!({
+                "type":"response.create", "model":OTHER_MODEL,
+                "stream_id":"changing", "input":"synthetic-2"
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    socket.send(create(3, Some("changing"))).await.unwrap();
+    reject_marker(&mut socket).await;
+
+    probe.complete(Some("changing"), "native-0", 2);
+    assert_eq!(
+        receive_websocket_json(&mut socket).await["stream_id"],
+        "changing"
+    );
+    // Let Relay inspect the queue head and discover that it needs a new
+    // upstream socket, while the sibling still owns the current one.
+    reject_marker(&mut socket).await;
+    assert_eq!(probe.requests.lock().unwrap().len(), 2);
+    probe.complete(Some("sibling"), "native-1", 3);
+    assert_eq!(
+        receive_websocket_json(&mut socket).await["stream_id"],
+        "sibling"
+    );
+
+    for index in 2..4 {
+        probe.wait_requests(index + 1).await;
+        assert_eq!(
+            probe.requests.lock().unwrap()[index]["input"],
+            format!("synthetic-{index}"),
+            "a socket replacement must not move past its own lane's next turn"
+        );
+        probe.complete(
+            Some("changing"),
+            &format!("native-{index}"),
+            index as u64 + 2,
+        );
+        assert_eq!(
+            receive_websocket_json(&mut socket).await["response"]["id"],
+            format!("native-{index}")
+        );
+    }
+    probe.wait_settled(&gateway).await;
+    assert_eq!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.success)
+            .count(),
+        4
+    );
+}
+
+#[tokio::test]
 async fn websocket_native_default_retry_exhaustion_preserves_the_queued_next_request() {
     let (upstream, probe) = fixture_with_startup(false).await;
     let (gateway, events) = gateway_for(&upstream).await;

@@ -2,32 +2,29 @@ use super::super::super::continuation::{
     RESPONSE_CONTINUATION_UNAVAILABLE_CODE, RESPONSE_CONTINUATION_UNAVAILABLE_MESSAGE,
 };
 use super::super::super::errors::{
-    AttemptFailure, api_error, apply_failure_state, is_deactivated_workspace,
-    preserved_upstream_error, previous_response_not_found, prompt_cache_write_rejected,
-    recoverable_response_affinity_miss, recoverable_response_model_switch, retryable_route_failure,
-    route_forbids_fallback, settle_route_failure,
+    AttemptFailure, RejectionBody, api_error, apply_failure_state, blocks_rejection_repair,
+    is_deactivated_workspace_value, previous_response_not_found, prompt_cache_write_rejected,
+    recoverable_response_affinity_miss, recoverable_response_model_switch,
+    responses_tool_call_links_rejected, retryable_route_failure, route_forbids_fallback,
+    settle_route_failure,
 };
 use super::super::super::now_ms;
-use super::super::super::response::{
-    UsageAttempt, emit_repair, emit_usage, populate_tokens, proxy_error_response, usage_event,
-};
+use super::super::super::response::{emit_repair, emit_usage, proxy_error_response};
 use super::super::super::turn_state::relay_account_response_header;
-use super::super::request::recover_stale_tool_history;
+use super::super::rejection::observe_upstream_rejection;
 use super::super::state::{AttemptState, ContinuationState, RetryState};
 use super::super::{
-    ContinuationReset, ResponsesItemPrefixRepairs, bind_encrypted_context_repair_owner,
-    repair_once, repair_responses_item_prefixes, reset_materialized_continuation,
-    reset_materialized_continuation_for_owner_retry,
+    ContinuationReset, HistoryStream, bind_encrypted_context_repair_owner,
+    reset_materialized_continuation, reset_materialized_continuation_for_owner_retry,
+    settle_repaired_candidate,
 };
+use super::ReturnedAccountAttempt;
 use crate::error_codes;
 use crate::gateway::request::AccountEndpoint;
-use crate::runtime::{AuthenticatedKey, CandidateLease, ExecutorRoute};
-use crate::usage::{ReasoningEffortDiagnostics, ToolUseDiagnostics};
-use crate::{ErrorOrigin, GatewayRuntime};
+use crate::scheduler::rotation::ExecutionCertainty;
 use axum::body::Body;
-use axum::http::{HeaderMap, Response, StatusCode};
+use axum::http::{Response, StatusCode};
 use serde_json::Value;
-use std::time::Instant;
 
 pub(super) enum AccountStatusFailure {
     Continue,
@@ -35,24 +32,9 @@ pub(super) enum AccountStatusFailure {
 }
 
 pub(super) struct AccountStatusFailureInput<'a> {
-    pub(super) status: StatusCode,
-    pub(super) bytes: Vec<u8>,
-    pub(super) endpoint: AccountEndpoint,
-    pub(super) response_headers: &'a HeaderMap,
-    pub(super) runtime: &'a GatewayRuntime,
-    pub(super) lease: &'a CandidateLease,
-    pub(super) route: &'a ExecutorRoute,
-    pub(super) attempt: u16,
-    pub(super) request_id: &'a str,
-    pub(super) key: &'a AuthenticatedKey,
-    pub(super) reasoning_effort: &'a ReasoningEffortDiagnostics,
-    pub(super) requested_model: &'a str,
-    pub(super) tool_use: &'a ToolUseDiagnostics,
-    pub(super) started: Instant,
+    pub(super) response: ReturnedAccountAttempt<'a>,
     pub(super) request: &'a mut Value,
     pub(super) resolved_model: &'a str,
-    pub(super) client_headers: &'a HeaderMap,
-    pub(super) selected_error_origin: ErrorOrigin,
     pub(super) response_affinity_hit: bool,
     pub(super) has_previous_response_id: bool,
     pub(super) state: &'a mut AttemptState,
@@ -60,7 +42,6 @@ pub(super) struct AccountStatusFailureInput<'a> {
 
 struct ClassifiedAccountFailure {
     failure: AttemptFailure,
-    event: crate::usage::UsageEvent,
     cache_write_rejected: bool,
 }
 
@@ -69,228 +50,148 @@ struct ClassifiedAccountFailure {
 pub(super) fn handle_account_status_failure(
     mut input: AccountStatusFailureInput<'_>,
 ) -> AccountStatusFailure {
-    let mut classified = classify_account_failure(&mut input);
-    if matches!(
-        classified.failure.category,
-        error_codes::UPSTREAM_TURN_RATE_LIMITED
-            | error_codes::UPSTREAM_SESSION_BUDGET_EXCEEDED
-            | error_codes::UPSTREAM_INVALID_WORKSPACE
-            | error_codes::UPSTREAM_ACCESS_PROGRAM_INVALID
-            | error_codes::UPSTREAM_ACCESS_PROGRAM_NOT_ENABLED
-    ) {
+    let classified = classify_account_failure(&mut input);
+    if blocks_rejection_repair(classified.failure.category) {
+        let mut response = input.response;
         let state = settle_route_failure(
-            input.runtime,
-            input.lease,
-            input.route,
+            response.runtime,
+            response.lease,
+            response.route,
             &classified.failure,
-            input.response_headers,
+            response.response_headers,
         );
-        apply_failure_state(&mut classified.event, state);
-        emit_usage(input.runtime, classified.event);
+        apply_failure_state(&mut response.event, state);
+        emit_usage(response.runtime, response.event);
         return AccountStatusFailure::Respond(super::super::attempt_error_response(
             classified.failure,
             input.state.retry.last_preserved_upstream_error.as_ref(),
-            input.selected_error_origin,
-            input.request_id,
+            response.selected_error_origin,
+            response.request_id,
         ));
     }
-    if let Some(step) = repair_account_body(&mut input, &mut classified) {
-        return step;
-    }
-    if let Some(step) = repair_classified_account_failure(&mut input, &mut classified) {
-        return step;
+    if classified.failure.execution.certainty == ExecutionCertainty::NotSent
+        && (repair_account_body(&mut input)
+            || repair_account_history(&mut input, classified.failure.category))
+    {
+        let response = input.response;
+        emit_repair(response.runtime, response.event);
+        input
+            .state
+            .retry
+            .remember_failure(classified.failure, response.selected_error_origin);
+        return AccountStatusFailure::Continue;
     }
     settle_account_failure(input, classified)
 }
 
-fn repair_account_body(
-    input: &mut AccountStatusFailureInput<'_>,
-    classified: &mut ClassifiedAccountFailure,
-) -> Option<AccountStatusFailure> {
-    if classified.failure.execution.certainty
-        != crate::scheduler::rotation::ExecutionCertainty::NotSent
+fn repair_account_body(input: &mut AccountStatusFailureInput<'_>) -> bool {
+    let ContinuationState {
+        repairs,
+        has_unpaired_tool_output,
+        requires_affinity_owner,
+        ..
+    } = &mut input.state.continuation;
+    if repairs.repair_legacy_tool_links(
+        input.request,
+        || responses_tool_call_links_rejected(&input.response.bytes),
+        has_unpaired_tool_output,
+        requires_affinity_owner,
+    ) || repairs.repair_item_ids(input.request, &input.response.bytes)
     {
-        return None;
+        settle_repaired_candidate(&mut input.state.retry.tried, input.response.lease);
+        return true;
     }
-    {
-        let request_body = &mut *input.request;
-        let tried = &mut input.state.retry.tried;
-        let candidate_id = input.route.candidate_id.as_str();
-        if repair_once(
-            &mut input.state.continuation.repairs.legacy_call_id,
-            crate::gateway::errors::responses_tool_call_links_rejected(&input.bytes),
-            tried,
-            candidate_id,
-            input.lease,
-            || repair_legacy_call_ids(request_body),
-        ) {
-            input.state.continuation.has_unpaired_tool_output =
-                !super::super::super::request::unpaired_tool_output_ids(request_body).is_empty();
-            input.state.continuation.requires_affinity_owner =
-                super::request_has_previous_response_id(request_body)
-                    || input.state.continuation.has_unpaired_tool_output;
-            // The provider rejected the body before doing the work. Close that
-            // attempt as not sent so the repaired request can use the same
-            // account without a cooldown or an unknown cancellation.
-            input.lease.settle_rotation_repair(now_ms());
-            record_account_repair(input, classified);
-            return Some(AccountStatusFailure::Continue);
-        }
-    }
-    let request_body = &mut *input.request;
-    let tried = &mut input.state.retry.tried;
-    let candidate_id = input.route.candidate_id.as_str();
-    if repair_responses_item_prefixes(
-        request_body,
-        &input.bytes,
-        true,
-        &mut ResponsesItemPrefixRepairs {
-            function_ids: &mut input.state.continuation.repairs.function_item_id,
-            custom_tool_ids: &mut input.state.continuation.repairs.custom_tool_item_id,
-            tool_search_ids: &mut input.state.continuation.repairs.tool_search_item_id,
-            message_ids: &mut input.state.continuation.repairs.message_item_id,
-        },
-        tried,
-        candidate_id,
-        input.lease,
-    ) {
-        input.lease.settle_rotation_repair(now_ms());
-        record_account_repair(input, classified);
-        return Some(AccountStatusFailure::Continue);
-    }
-    None
+    false
 }
 
 fn classify_account_failure(input: &mut AccountStatusFailureInput<'_>) -> ClassifiedAccountFailure {
-    let mut failure = AttemptFailure::status_with_headers(
-        input.status,
-        Some(&input.bytes),
-        input.response_headers,
-    );
-    super::super::super::errors::apply_degraded_route_policy(input.runtime, &mut failure);
-    if input.status == StatusCode::PAYMENT_REQUIRED
-        && input.route.account_id.is_some()
-        && is_deactivated_workspace(&input.bytes)
+    let response = &mut input.response;
+    let body = RejectionBody::new(&response.bytes);
+    let mut failure =
+        AttemptFailure::from_rejection(response.status, &body, Some(response.response_headers));
+    super::super::super::errors::apply_degraded_route_policy(response.runtime, &mut failure);
+    if response.status == StatusCode::PAYMENT_REQUIRED
+        && response.route.account_id.is_some()
+        && body.json().is_some_and(is_deactivated_workspace_value)
     {
-        input
+        response
             .runtime
-            .trip_chatgpt_team_breaker(&input.route.candidate_id, now_ms());
+            .trip_chatgpt_team_breaker(&response.route.candidate_id, now_ms());
     }
-    input.state.retry.last_preserved_upstream_error =
-        preserved_upstream_error(&failure, &input.bytes);
-    let upstream_error = crate::usage::UpstreamErrorDetails::from_response(
-        Some(input.status.as_u16()),
-        &input.bytes,
-        input.response_headers,
+    input.state.retry.last_preserved_upstream_error = observe_upstream_rejection(
+        &mut response.event,
+        &body,
+        &failure,
+        response.response_headers,
     );
-    let mut event = usage_event(
-        UsageAttempt {
-            request_id: input.request_id,
-            attempt: input.attempt,
-            local_key_id: &input.key.id,
-            route: input.route,
-            reasoning_effort: Some(input.reasoning_effort),
-            requested_model: input.requested_model,
-            tool_use: input.tool_use.clone(),
-        },
-        false,
-        input.status.as_u16(),
-        Some(failure.category.to_string()),
-        input.started.elapsed().as_millis() as u64,
-    );
-    if let Some(routing) = event.routing.as_mut() {
-        routing.attempt_outcome = Some(crate::AttemptOutcome::ReturnedFailure);
-    }
-    populate_tokens(&mut event, &input.bytes);
-    event.upstream_error = Some(upstream_error.clone());
     ClassifiedAccountFailure {
-        cache_write_rejected: prompt_cache_write_rejected(&input.bytes),
+        cache_write_rejected: prompt_cache_write_rejected(&response.bytes),
         failure,
-        event,
     }
 }
 
-fn repair_classified_account_failure(
-    input: &mut AccountStatusFailureInput<'_>,
-    classified: &mut ClassifiedAccountFailure,
-) -> Option<AccountStatusFailure> {
-    if classified.failure.execution.certainty
-        != crate::scheduler::rotation::ExecutionCertainty::NotSent
+fn repair_account_history(input: &mut AccountStatusFailureInput<'_>, category: &str) -> bool {
+    let response = &input.response;
+    let supports_responses_history = matches!(
+        response.endpoint,
+        AccountEndpoint::Compact | AccountEndpoint::Wake
+    );
+    let continuation = &mut input.state.continuation;
+    if supports_responses_history
+        && category == error_codes::UPSTREAM_ENCRYPTED_CONTENT_INVALID
+        && continuation
+            .repairs
+            .repair_encrypted_context(input.request, &response.bytes)
     {
-        return None;
-    }
-    {
-        let request_body = &mut *input.request;
-        let tried = &mut input.state.retry.tried;
-        let candidate_id = input.route.candidate_id.as_str();
-        let supports_responses_history = matches!(
-            input.endpoint,
-            AccountEndpoint::Compact | AccountEndpoint::Wake
+        bind_encrypted_context_repair_owner(
+            &mut continuation.repairs,
+            &mut continuation.response_affinity_key,
+            &mut continuation.requires_affinity_owner,
+            response.runtime,
+            response.request_id,
+            &response.route.candidate_id,
         );
-        if supports_responses_history
-            && repair_once(
-                &mut input.state.continuation.repairs.encrypted_context,
-                classified.failure.category == error_codes::UPSTREAM_ENCRYPTED_CONTENT_INVALID,
-                tried,
-                candidate_id,
-                input.lease,
-                || super::drop_rejected_encrypted_context(request_body, &input.bytes),
-            )
-        {
-            bind_encrypted_context_repair_owner(
-                &mut input.state.continuation.repairs,
-                &mut input.state.continuation.response_affinity_key,
-                &mut input.state.continuation.requires_affinity_owner,
-                input.runtime,
-                input.request_id,
-                candidate_id,
-            );
-            input.lease.settle_rotation_repair(now_ms());
-            record_account_repair(input, classified);
-            return Some(AccountStatusFailure::Continue);
-        }
+        settle_repaired_candidate(&mut input.state.retry.tried, response.lease);
+        return true;
     }
     if input.has_previous_response_id
-        && recover_stale_tool_history(
-            input.runtime,
-            &input.key.id,
+        && continuation.repairs.recover_stale_tool_history(
+            response.runtime,
+            response.local_key_id,
             input.request,
             input.resolved_model,
-            &input.bytes,
-            &mut input.state.continuation.repairs.stale_tool_history,
+            &response.bytes,
+            HistoryStream::FromRequest,
         )
     {
-        input.state.continuation.clear_materialized();
-        input.state.retry.tried.remove(&input.route.candidate_id);
-        input.lease.settle_rotation_repair(now_ms());
-        record_account_repair(input, classified);
-        return Some(AccountStatusFailure::Continue);
+        continuation.clear_materialized();
+        settle_repaired_candidate(&mut input.state.retry.tried, response.lease);
+        return true;
     }
-    if !input.state.continuation.repairs.model_switch_reset
+    if !continuation.repairs.model_switch_reset
         && reset_materialized_continuation(
             &mut ContinuationReset {
-                attempted: &mut input.state.continuation.repairs.model_switch_reset,
-                response_affinity_key: &mut input.state.continuation.response_affinity_key,
-                requires_affinity_owner: &mut input.state.continuation.requires_affinity_owner,
+                attempted: &mut continuation.repairs.model_switch_reset,
+                response_affinity_key: &mut continuation.response_affinity_key,
+                requires_affinity_owner: &mut continuation.requires_affinity_owner,
             },
             recoverable_response_model_switch(
-                input.status,
-                classified.failure.category,
+                response.status,
+                category,
                 input.has_previous_response_id,
-                input.state.continuation.has_unpaired_tool_output,
-                &input.bytes,
+                continuation.has_unpaired_tool_output,
+                &response.bytes,
             ),
-            input.runtime,
-            &input.key.id,
+            response.runtime,
+            response.local_key_id,
             input.request,
             input.resolved_model,
         )
     {
-        input.lease.settle_rotation_repair(now_ms());
-        record_account_repair(input, classified);
-        return Some(AccountStatusFailure::Continue);
+        response.lease.settle_rotation_repair(now_ms());
+        return true;
     }
-    None
+    false
 }
 
 fn settle_account_failure(
@@ -298,18 +199,23 @@ fn settle_account_failure(
     classified: ClassifiedAccountFailure,
 ) -> AccountStatusFailure {
     let AccountStatusFailureInput {
-        status,
-        bytes,
-        response_headers,
-        runtime,
-        lease,
-        route,
-        request_id,
-        key,
+        response:
+            ReturnedAccountAttempt {
+                status,
+                bytes,
+                response_headers,
+                runtime,
+                lease,
+                route,
+                request_id,
+                local_key_id,
+                client_headers,
+                selected_error_origin,
+                mut event,
+                ..
+            },
         request,
         resolved_model,
-        client_headers,
-        selected_error_origin,
         response_affinity_hit,
         has_previous_response_id,
         state,
@@ -332,14 +238,11 @@ fn settle_account_failure(
             },
     } = state;
     let failure = classified.failure;
-    let mut event = classified.event;
-    let not_sent =
-        failure.execution.certainty == crate::scheduler::rotation::ExecutionCertainty::NotSent;
+    let not_sent = failure.execution.certainty == ExecutionCertainty::NotSent;
     let affinity_miss = not_sent
         && recoverable_response_affinity_miss(
             status,
             has_previous_response_id,
-            response_affinity_hit,
             previous_response_not_found(&bytes),
         );
     if affinity_miss {
@@ -349,13 +252,12 @@ fn settle_account_failure(
             response_affinity_key,
             requires_affinity_owner,
             runtime,
-            &key.id,
+            local_key_id,
             request,
             resolved_model,
         ) {
-            tried.remove(&route.candidate_id);
-            lease.settle_rotation_repair(now_ms());
-            emit_repair(runtime, &mut event);
+            settle_repaired_candidate(tried, lease);
+            emit_repair(runtime, event);
             *last_failure = Some(failure);
             *last_failure_origin = selected_error_origin;
             return AccountStatusFailure::Continue;
@@ -381,7 +283,6 @@ fn settle_account_failure(
         if response_affinity_hit && !*requires_affinity_owner && !lease.has_transient_retry() {
             *response_affinity_key = None;
         }
-        let rejection_state = rejection_state.clone();
         apply_failure_state(&mut event, rejection_state);
         if let Some(routing) = event.routing.as_mut() {
             routing.attempt_outcome = Some(crate::AttemptOutcome::RetrySelection);
@@ -400,22 +301,10 @@ fn settle_account_failure(
         origin,
         failure.category,
         Some(request_id),
+        failure.downstream_retry_advice(),
     );
     if route.account_id.is_some() {
         relay_account_response_header(client_headers, response_headers, &mut error_response);
     }
     AccountStatusFailure::Respond(error_response)
-}
-
-fn record_account_repair(
-    input: &mut AccountStatusFailureInput<'_>,
-    classified: &mut ClassifiedAccountFailure,
-) {
-    emit_repair(input.runtime, &mut classified.event);
-    input.state.retry.last_failure = Some(classified.failure);
-    input.state.retry.last_failure_origin = input.selected_error_origin;
-}
-
-fn repair_legacy_call_ids(request: &mut Value) -> bool {
-    super::super::super::request::repair_legacy_responses_call_ids(request)
 }

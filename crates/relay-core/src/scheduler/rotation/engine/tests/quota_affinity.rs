@@ -202,10 +202,12 @@ fn warm_owner_with_linked_quota_does_not_rebalance_early() {
         let mut owner = quota_candidate("owner", 900);
         owner.quota = quota;
         owner.quota_reference = Some(crate::CandidateQuotaReference {
+            block_when_exhausted: false,
             source_account_id: "synthetic-linked".into(),
             remaining_basis_points: remaining,
             observed_at_ms: 100,
             valid_until_ms: Some(valid_until),
+            expected_reset_at_ms: None,
         });
         let engine = engine_with([owner, quota_candidate("other", 9_800)]);
         let warm = preferred_request(1, "owner");
@@ -250,10 +252,12 @@ fn warm_siwc_quota_comparison_distinguishes_missing_evidence_from_fresh_zero() {
             owner.keep_unknown_quota_affinity = true;
             owner.quota_reference =
                 reference.map(|(remaining, valid_until)| crate::CandidateQuotaReference {
+                    block_when_exhausted: false,
                     source_account_id: "synthetic-linked".into(),
                     remaining_basis_points: remaining,
                     observed_at_ms: 100,
                     valid_until_ms: Some(valid_until),
+                    expected_reset_at_ms: None,
                 });
             let mut engine = engine_with([owner, quota_candidate("other", 9_800)]);
             engine.set_mode(mode);
@@ -281,10 +285,12 @@ fn low_siwc_estimate_is_not_an_admission_block() {
     let mut owner = candidate("owner", 10, 1);
     owner.keep_unknown_quota_affinity = true;
     owner.quota_reference = Some(crate::CandidateQuotaReference {
+        block_when_exhausted: false,
         source_account_id: "synthetic-linked".into(),
         remaining_basis_points: 100,
         observed_at_ms: 100,
         valid_until_ms: Some(200),
+        expected_reset_at_ms: None,
     });
     for (remaining, expected) in [(1_099, "owner"), (1_100, "other"), (7_700, "other")] {
         let engine = engine_with([owner.clone(), quota_candidate("other", remaining)]);
@@ -308,10 +314,12 @@ fn quota_wait_with_spare(
     let mut spare = candidate("spare", 0, 1);
     spare.keep_unknown_quota_affinity = siwc;
     spare.quota_reference = linked.map(|(remaining, until)| crate::CandidateQuotaReference {
+        block_when_exhausted: false,
         source_account_id: "linked".into(),
         remaining_basis_points: remaining,
         observed_at_ms: 100,
         valid_until_ms: Some(until),
+        expected_reset_at_ms: None,
     });
     let mut cold = quota_candidate("cold", 9_400);
     cold.spend_deadline = Some(crate::quota::QuotaSpendDeadline {

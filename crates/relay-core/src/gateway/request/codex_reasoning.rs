@@ -1,5 +1,6 @@
 use super::is_managed_codex_client;
 use crate::model_metadata::ReasoningMethod;
+use crate::protocol::request_controls::explicit_reasoning_effort;
 use crate::runtime::AuthenticatedKey;
 use crate::{GatewayRuntime, WireApi};
 use axum::http::HeaderMap;
@@ -15,7 +16,7 @@ pub(in crate::gateway) fn normalize_codex_reasoning_placeholder(
     request: &mut Value,
 ) {
     if !is_managed_codex_client(headers)
-        || request.pointer("/reasoning/effort").and_then(Value::as_str) != Some("none")
+        || explicit_reasoning_effort(request, WireApi::Responses) != Some("none")
     {
         return;
     }

@@ -1,4 +1,5 @@
 use super::{PriceEvidence, PricingCatalog, ResolvedPrice, SourcePricingMetadata, TokenPrice};
+use crate::{ApiModelPriceOverride, model_id_key};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::collections::BTreeMap;
@@ -19,6 +20,37 @@ pub struct PricingContext {
 }
 
 impl PricingContext {
+    pub fn from_global_manual_prices(prices: &BTreeMap<String, ApiModelPriceOverride>) -> Self {
+        Self {
+            global_manual_prices: prices
+                .iter()
+                .map(|(model, price)| (model_id_key(model), (*price).into()))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Index a source's prices by model without merging discovered and manual rates.
+    pub fn insert_source_model_prices(
+        &mut self,
+        source_id: String,
+        detected: &BTreeMap<String, ApiModelPriceOverride>,
+        manual: &BTreeMap<String, ApiModelPriceOverride>,
+    ) {
+        let mut evidence = BTreeMap::<String, PriceEvidence>::new();
+        for (model, price) in detected {
+            evidence.entry(model_id_key(model)).or_default().provider = Some((*price).into());
+        }
+        for (model, price) in manual {
+            evidence.entry(model_id_key(model)).or_default().manual = Some((*price).into());
+        }
+        self.source_evidence.insert(source_id, evidence);
+    }
+
+    fn account_family(&self, id: &str) -> &str {
+        candidate_entry(&self.account_provider_families, id).map_or("openai", String::as_str)
+    }
+
     pub fn candidate_image_price(
         &self,
         catalog: &PricingCatalog,
@@ -27,22 +59,9 @@ impl PricingContext {
         model: &str,
     ) -> (Option<super::ImageModelPrice>, super::PriceSource) {
         if kind.eq_ignore_ascii_case("account") {
-            return catalog.resolve_image(
-                model,
-                true,
-                None,
-                self.account_provider_families
-                    .get(id)
-                    .or_else(|| self.account_provider_families.get(&super::normalize(id)))
-                    .map(String::as_str)
-                    .or(Some("openai")),
-            );
+            return catalog.resolve_image(model, true, None, Some(self.account_family(id)));
         }
-        let id = source_context_id(id);
-        let metadata = self
-            .source_metadata
-            .get(&id)
-            .or_else(|| self.source_metadata.get(&super::normalize(&id)));
+        let metadata = candidate_entry(&self.source_metadata, source_context_id(id));
         catalog.resolve_image(
             model,
             false,
@@ -66,33 +85,18 @@ impl PricingContext {
         if crate::runtime::is_image_model_id(model) || catalog.is_image_generation(model) {
             return ResolvedPrice::unpriced(catalog.metadata());
         }
+        if candidate_kind.eq_ignore_ascii_case("account") {
+            return catalog.resolve_account(model, Some(self.account_family(candidate_id)));
+        }
         let context_id = if candidate_kind.eq_ignore_ascii_case("source") {
             source_context_id(candidate_id)
         } else {
-            candidate_id.to_string()
+            candidate_id
         };
-        let evidence = self
-            .source_evidence
-            .get(&context_id)
-            .or_else(|| self.source_evidence.get(&super::normalize(&context_id)))
-            .and_then(|prices| prices.get(&super::normalize(model)).copied());
-        if candidate_kind.eq_ignore_ascii_case("account") {
-            return catalog.resolve_account(
-                model,
-                self.account_provider_families
-                    .get(candidate_id)
-                    .or_else(|| {
-                        self.account_provider_families
-                            .get(&super::normalize(candidate_id))
-                    })
-                    .map(String::as_str)
-                    .or(Some("openai")),
-            );
-        }
-        let metadata = self
-            .source_metadata
-            .get(&context_id)
-            .or_else(|| self.source_metadata.get(&super::normalize(&context_id)));
+        let model_key = model_id_key(model);
+        let evidence = candidate_entry(&self.source_evidence, context_id)
+            .and_then(|prices| prices.get(&model_key));
+        let metadata = candidate_entry(&self.source_metadata, context_id);
         let mut resolved = catalog.resolve_source(
             model,
             metadata.and_then(|source_metadata| source_metadata.pricing_provider.as_deref()),
@@ -101,17 +105,10 @@ impl PricingContext {
             evidence.and_then(|price_evidence| price_evidence.provider),
             evidence
                 .and_then(|price_evidence| price_evidence.manual)
-                .or_else(|| {
-                    self.global_manual_prices
-                        .get(&super::normalize(model))
-                        .copied()
-                }),
+                .or_else(|| self.global_manual_prices.get(&model_key).copied()),
         );
-        let cache_write_allowed = metadata.is_some_and(|source_metadata| {
-            source_metadata
-                .cache_write_models
-                .contains(&super::normalize(model))
-        });
+        let cache_write_allowed = metadata
+            .is_some_and(|source_metadata| source_metadata.cache_write_models.contains(&model_key));
         if !cache_write_allowed && let Some(quote) = resolved.quote.as_mut() {
             *quote = quote.clear_messages_cache_writes();
         }
@@ -135,9 +132,15 @@ impl PricingContext {
     }
 }
 
-fn source_context_id(candidate_id: &str) -> String {
+fn candidate_entry<'a, T>(entries: &'a BTreeMap<String, T>, id: &str) -> Option<&'a T> {
+    entries
+        .get(id)
+        .or_else(|| entries.get(&super::normalize(id)))
+}
+
+fn source_context_id(candidate_id: &str) -> &str {
     let Some((source_id, suffix)) = candidate_id.rsplit_once("::") else {
-        return candidate_id.to_string();
+        return candidate_id;
     };
     let known_route = suffix == "bridge"
         || crate::WireApi::ALL_NATIVE.iter().any(|client| {
@@ -146,9 +149,5 @@ fn source_context_id(candidate_id: &str) -> String {
                     .is_some_and(|adapter| adapter.route_suffix(*client) == suffix)
             })
         });
-    if known_route {
-        source_id.to_string()
-    } else {
-        candidate_id.to_string()
-    }
+    if known_route { source_id } else { candidate_id }
 }

@@ -41,7 +41,7 @@ async fn queued_wire_burst_preserves_every_predecessor_without_cold_sends() {
     }
     let sent = fixture.requests();
     assert_eq!(sent.len(), TURNS);
-    assert_eq!(crate::poison::mutex(&store.lanes).len(), 1);
+    assert_eq!(crate::poison::read(&store.lanes).len(), 1);
     for (turn, event) in sent.iter().enumerate().skip(1) {
         assert_eq!(
             event["previous_response_id"],

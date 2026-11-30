@@ -502,8 +502,16 @@ async fn account_websocket_retries_rejection_but_stops_after_unknown_disconnect(
         Some("upstream_quota_exhausted")
     );
     assert_eq!(events[0].cooldown_scope.as_deref(), Some("*"));
-    assert!(events[0].retry_at_ms.is_some());
+    assert_eq!(events[0].retry_at_ms, Some(reset_at * 1_000));
     assert_eq!(events[0].consecutive_failures, Some(0));
+    let routing = events[0].routing.as_ref().unwrap();
+    assert_eq!(
+        routing.attempt_outcome,
+        Some(zenith_relay_core::AttemptOutcome::RetrySelection)
+    );
+    let provider_backoff = routing.provider_backoff.as_ref().unwrap();
+    assert_eq!(provider_backoff.scope, "*");
+    assert_eq!(provider_backoff.not_before_ms, reset_at * 1_000);
     assert_eq!(
         events[1].error_category.as_deref(),
         Some("upstream_websocket_closed")
@@ -632,7 +640,7 @@ async fn websocket_unknown_terminal_transport_error_is_not_replayed() {
         })])))
         .await;
     let authority = ready_authority("terminal-toggle-account", "terminal-toggle-access").await;
-    let (gateway, _events, _, _) = spawn_mixed_gateway(
+    let (gateway, events, _, _) = spawn_mixed_gateway(
         Vec::new(),
         vec![account(
             "terminal-toggle-account",
@@ -667,6 +675,16 @@ async fn websocket_unknown_terminal_transport_error_is_not_replayed() {
     assert_eq!(failure["type"], "error");
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(upstream_state.requests.lock().unwrap().len(), 1);
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert!(!event.success);
+    assert_eq!(event.attempt, 1);
+    assert_eq!(event.http_status, StatusCode::BAD_GATEWAY.as_u16());
+    assert_eq!(
+        event.routing.as_ref().unwrap().attempt_outcome,
+        Some(zenith_relay_core::AttemptOutcome::ReturnedFailure)
+    );
 }
 
 #[tokio::test]

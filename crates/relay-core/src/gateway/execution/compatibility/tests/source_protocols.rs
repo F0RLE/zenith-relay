@@ -86,6 +86,7 @@ fn application_protocol_selects_the_exact_upstream_before_rotation() {
         model: "glm-test",
         client: WireApi::Responses,
         request: &request,
+        message_thread: None,
         stream: false,
         tier_policy: &policy,
         now_ms: 2,
@@ -359,6 +360,7 @@ fn source_output_limits_filter_only_the_owning_route_before_execution() {
             model: "glm-test",
             client: WireApi::Responses,
             request: &request,
+            message_thread: None,
             stream,
             tier_policy: &policy,
             now_ms: 2,
@@ -391,6 +393,7 @@ fn reasoning_conflicts_reject_controls_but_preserve_native_provider_defaults() {
             model: "glm-test",
             client: WireApi::Responses,
             request: &request,
+            message_thread: None,
             stream: false,
             tier_policy: &policy,
             now_ms: 2,
@@ -500,12 +503,41 @@ fn admitted(runtime: &GatewayRuntime, request: &Value, stream: bool) -> Vec<Exec
         model: "glm-test",
         client: WireApi::Responses,
         request,
+        message_thread: None,
         stream,
         tier_policy: &tier_policy,
         now_ms: 2,
     });
     assert!(excluded.is_empty() || admitted.is_empty(), "{error:?}");
     admitted.into_values().collect()
+}
+
+#[test]
+fn http_tier_preparation_validates_before_mutating_the_attempt() {
+    for supported in [false, true] {
+        let mut source = source(Some((CapabilityStatus::Declared, CapabilityOrigin::Manual)));
+        source.protocol_config.capabilities[0].service_tiers = Some(vec![if supported {
+            DefaultServiceTier::Fast
+        } else {
+            DefaultServiceTier::Standard
+        }]);
+        let runtime = runtime_with_source(source);
+        let mut request = json!({"input":"Synthetic"});
+        let mut route = admitted(&runtime, &request, false).pop().unwrap();
+        let policy = ServiceTierPolicy::pool_owned(&json!({"service_tier":"priority"}));
+
+        let result = policy.prepare_route(&mut request, &mut route);
+
+        if supported {
+            assert_eq!(result.unwrap(), DefaultServiceTier::Fast);
+            assert_eq!(request["service_tier"], "priority");
+            assert_eq!(route.service_tier, DefaultServiceTier::Fast);
+        } else {
+            assert_eq!(result.unwrap_err().parameter(), Some("service_tier"));
+            assert!(request.get("service_tier").is_none());
+            assert_eq!(route.service_tier, DefaultServiceTier::Standard);
+        }
+    }
 }
 
 #[test]
@@ -665,6 +697,31 @@ fn each_declared_client_protocol_uses_native_before_conversion() {
     let routes = runtime.configured_executor_routes(&key, "glm-test", &[WireApi::Messages], false);
     assert_eq!(routes.len(), 2);
     assert_eq!(routes[0].adapter, SourceAdapter::MessagesToChatCompletions);
+}
+
+#[test]
+fn application_protocol_auto_prefers_passthrough_only_for_compatible_requests() {
+    let mut source = dual_protocol_source();
+    source.protocol_config.capabilities[0].features.insert(
+        ProtocolFeature::FunctionTools,
+        CapabilityStatus::Unsupported,
+    );
+    let runtime = runtime_with_source(source);
+    for stream in [false, true] {
+        let text = admitted(&runtime, &json!({"input":"Synthetic text"}), stream);
+        assert_eq!(text.len(), 1);
+        assert_eq!(text[0].adapter, SourceAdapter::Native);
+        let tool = admitted(
+            &runtime,
+            &json!({
+                "input":"Synthetic tool request",
+                "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"},"strict":false}]
+            }),
+            stream,
+        );
+        assert_eq!(tool.len(), 1);
+        assert_eq!(tool[0].adapter, SourceAdapter::ResponsesToChatCompletions);
+    }
 }
 
 #[test]

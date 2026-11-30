@@ -1,15 +1,13 @@
 use super::super::super::oauth::OAuthTokenSet;
+use super::super::super::oauth::siwc::SiwcRegistration;
 use super::super::error::CredentialError;
-use super::super::wire::{MAX_TOKEN_BYTES, validate_optional, validate_token};
-use crate::omit_blank;
+use super::super::wire::validate_oauth_tokens;
+use crate::accounts::TokenMaterial;
 use std::fmt;
 
 pub struct CredentialRefresh {
-    pub(super) siwc: Option<crate::providers::chatgpt::connector::oauth::siwc::SiwcRegistration>,
-    pub(in crate::providers::chatgpt::connector::credentials::stored) access_token: String,
-    pub(in crate::providers::chatgpt::connector::credentials::stored) refresh_token: Option<String>,
-    pub(in crate::providers::chatgpt::connector::credentials::stored) id_token: Option<String>,
-    pub(in crate::providers::chatgpt::connector::credentials::stored) expires_at_ms: Option<u64>,
+    pub(super) siwc: Option<SiwcRegistration>,
+    pub(super) tokens: TokenMaterial,
 }
 
 impl CredentialRefresh {
@@ -19,39 +17,38 @@ impl CredentialRefresh {
         id_token: Option<String>,
         expires_at_ms: Option<u64>,
     ) -> Result<Self, CredentialError> {
-        validate_token(&access_token)?;
-        validate_optional(refresh_token.as_deref(), MAX_TOKEN_BYTES)?;
-        validate_optional(id_token.as_deref(), MAX_TOKEN_BYTES)?;
+        Self::from_material(
+            TokenMaterial {
+                access_token,
+                refresh_token,
+                id_token,
+                expires_at_ms,
+            },
+            None,
+        )
+    }
+
+    fn from_material(
+        tokens: TokenMaterial,
+        siwc: Option<SiwcRegistration>,
+    ) -> Result<Self, CredentialError> {
+        validate_oauth_tokens(&tokens)?;
         Ok(Self {
-            siwc: None,
-            access_token,
-            refresh_token: omit_blank(refresh_token),
-            id_token: omit_blank(id_token),
-            expires_at_ms,
+            siwc,
+            tokens: tokens.without_blank_grants(),
         })
     }
 
     pub fn from_oauth(tokens: OAuthTokenSet) -> Result<Self, CredentialError> {
-        let siwc = tokens.siwc_registration().cloned();
-        let (access_token, refresh_token, id_token, expires_at_ms) = tokens.into_secret_parts();
-        Self::new(access_token, refresh_token, id_token, expires_at_ms).map(|mut refresh| {
-            refresh.siwc = siwc;
-            refresh
-        })
+        let (tokens, siwc) = tokens.into_refresh_parts();
+        Self::from_material(tokens, siwc)
     }
 }
 
 impl fmt::Debug for CredentialRefresh {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("CredentialRefresh")
-            .field("access_token", &"[redacted]")
-            .field(
-                "refresh_token",
-                &self.refresh_token.as_ref().map(|_| "[redacted]"),
-            )
-            .field("id_token", &self.id_token.as_ref().map(|_| "[redacted]"))
-            .field("expires_at_ms", &self.expires_at_ms)
-            .finish()
+        let mut debug = formatter.debug_struct("CredentialRefresh");
+        self.tokens.debug_fields(&mut debug);
+        debug.finish()
     }
 }

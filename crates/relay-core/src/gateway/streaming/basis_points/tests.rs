@@ -28,10 +28,22 @@ fn output(translator: &mut Translator) -> String {
         translator
             .output
             .drain(..)
-            .flat_map(|bytes| bytes.to_vec())
+            .flat_map(encode_responses_event)
             .collect(),
     )
     .unwrap()
+}
+
+fn translate_wire(
+    first: Bytes,
+    remaining: UpstreamStream,
+    request: PreparedClientRequest,
+) -> UpstreamStream {
+    StreamInput::Responses(translate_stream(
+        StreamInput::wire(first, remaining),
+        request,
+    ))
+    .into_wire()
 }
 
 #[tokio::test]
@@ -40,7 +52,7 @@ async fn text_arrives_before_terminal_tools_are_withheld_and_drop_cancels_reader
     let inner: UpstreamStream = Box::pin(stream::unfold(receiver, |mut receiver| async {
         receiver.recv().await.map(|bytes| (Ok(bytes), receiver))
     }));
-    let mut body = translate_stream(Bytes::new(), inner, request().into());
+    let mut body = translate_wire(Bytes::new(), inner, request().into());
     sender
         .send(frame(
             json!({"type":"response.output_text.delta","output_index":0,"delta":"Working"}),
@@ -147,11 +159,19 @@ fn streamed_parallel_calls_keep_order_and_honor_an_explicit_serial_policy() {
 #[test]
 fn fragmented_sse_is_resequenced_and_stops_at_first_terminal() {
     let mut translator = Translator::new(request());
-    let source = [frame(json!({"type":"response.created","response":{"metadata":{"task_id":"internal"},"output":[call("inspect")]}})),frame(completed(json!([call("inspect")]))),frame(json!({"type":"response.output_text.delta","delta":"after-terminal"}))].concat();
-    for byte in source {
-        translator.push(&[byte]);
+    let mut normalized = Translator::new(request());
+    for event in [
+        json!({"type":"response.created","response":{"metadata":{"task_id":"internal"},"output":[call("inspect")]}}),
+        completed(json!([call("inspect")])),
+        json!({"type":"response.output_text.delta","delta":"after-terminal"}),
+    ] {
+        for byte in encode_responses_event(event.clone()) {
+            translator.push(&[byte]);
+        }
+        normalized.push_normalized(event);
     }
     let body = output(&mut translator);
+    assert_eq!(output(&mut normalized), body);
     assert!(!body.contains("internal"));
     assert!(!body.contains("after-terminal"));
     let mut bytes = body.into_bytes();
@@ -161,6 +181,25 @@ fn fragmented_sse_is_resequenced_and_stops_at_first_terminal() {
         assert_eq!(event["sequence_number"], sequence);
         sequence += 1;
     }
+}
+
+#[test]
+fn normalized_discovery_events_keep_wire_frame_size_limit() {
+    let mut parsed = Translator::new(request());
+    let mut event = completed(json!([call("inspect")]));
+    event["extension"] = json!("");
+    let overhead = encode_responses_event(event.clone()).len();
+    event["extension"] = json!("x".repeat(MAX_FRAME_BYTES + 1 - overhead));
+    let mut wire = Translator::new(request());
+    let frame = encode_responses_event(event.clone());
+    assert_eq!(frame.len(), MAX_FRAME_BYTES + 1);
+    wire.push(&frame);
+    parsed.push_normalized(event);
+    assert!(wire.terminal && parsed.terminal);
+    let failure = output(&mut parsed);
+    assert_eq!(failure, output(&mut wire));
+    assert!(failure.contains("stream.frame_size"));
+    assert!(!failure.contains("response.completed"));
 }
 
 #[test]
@@ -671,7 +710,7 @@ fn unfinished_or_conflicting_call_identity_never_becomes_success() {
 
 #[tokio::test]
 async fn eof_fails_closed_and_terminal_only_text_is_emitted_once() {
-    let mut body = translate_stream(Bytes::new(), Box::pin(stream::empty()), request().into());
+    let mut body = translate_wire(Bytes::new(), Box::pin(stream::empty()), request().into());
     let eof = body.next().await.unwrap().unwrap();
     assert!(
         String::from_utf8_lossy(&eof).contains(crate::error_codes::ADAPTER_UPSTREAM_STREAM_INVALID)

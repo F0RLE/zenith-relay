@@ -22,7 +22,7 @@ pub(super) fn member_key(candidate: &RuntimeCandidate) -> String {
     }
 }
 
-fn identity(candidate: &RuntimeCandidate) -> (PoolMemberKind, &str) {
+pub(super) fn identity(candidate: &RuntimeCandidate) -> (PoolMemberKind, &str) {
     match candidate.kind {
         CandidateKind::OAuthAccount => (
             PoolMemberKind::Account,
@@ -78,7 +78,7 @@ impl PoolScheduler {
         left: &RuntimeCandidate,
         right: &RuntimeCandidate,
     ) -> Ordering {
-        if member_key(left) == member_key(right) {
+        if identity(left) == identity(right) {
             self.native_routes
                 .contains(&left.id)
                 .cmp(&self.native_routes.contains(&right.id))
@@ -91,6 +91,20 @@ impl PoolScheduler {
             .validate_activation()
             .map_err(|message| crate::Error::Validation(message.into()))?;
         if self.pool_routing.as_ref() != Some(&policy) {
+            if self
+                .pool_routing
+                .as_ref()
+                .is_none_or(|previous| previous.members != policy.members)
+            {
+                self.member_ranks.clear();
+                for (rank, member) in policy.members.iter().enumerate() {
+                    self.member_ranks
+                        .entry(member.kind)
+                        .or_default()
+                        .insert(member.id.clone(), rank);
+                }
+                self.candidates.mark_where(|_| true);
+            }
             self.pool_routing = Some(policy);
             self.sync_rotation_mode();
         }
@@ -118,17 +132,8 @@ impl PoolScheduler {
         candidate: &RuntimeCandidate,
     ) -> Option<(usize, &PoolRoutingMember)> {
         let (kind, id) = identity(candidate);
-        self.pool_routing
-            .as_ref()?
-            .members
-            .iter()
-            .enumerate()
-            .find(|(_, member)| member.kind == kind && member.id == id)
-    }
-
-    pub(super) fn member_weight(&self, candidate: &RuntimeCandidate) -> u32 {
-        self.member_policy(candidate)
-            .map_or(candidate.weight.clamp(1, 100), |(_, member)| member.weight)
+        let rank = *self.member_ranks.get(&kind)?.get(id)?;
+        Some((rank, &self.pool_routing.as_ref()?.members[rank]))
     }
 
     pub(super) fn member_capacity_allows(&self, candidate: &RuntimeCandidate) -> bool {

@@ -1,7 +1,8 @@
 mod pagination;
 mod partial;
 
-use super::fetch::{merge_route_model_price, parse_upstream_models};
+use super::fetch::parse_upstream_models;
+use super::pricing::merge_route_model_price;
 use super::*;
 use crate::UpstreamProtocol;
 use crate::WireApi;
@@ -38,31 +39,51 @@ fn merges_generic_and_messages_prices_for_one_model() {
 }
 
 #[test]
-fn discovered_context_prices_merge_only_when_compatible() {
-    for band in [
+fn discovered_schedules_merge_only_when_compatible() {
+    use serde_json::json;
+
+    let model = json!({
+        "id": "synthetic-model",
+        "inputMicroUsdPerMillion": 1_000_000,
+        "outputMicroUsdPerMillion": 2_000_000
+    });
+    let plain = detected_model_price(&model).unwrap();
+    for field in [
+        "flex",
+        "priority",
+        "ultrafast",
         "above100k",
         "above128k",
         "above200k",
         "above272k",
         "above512k",
+        "cacheWriteMicroUsdPerMillion",
+        "cacheWrite5mMicroUsdPerMillion",
+        "cacheWrite1hMicroUsdPerMillion",
     ] {
-        let mut model = serde_json::json!({
-            "id": "synthetic-model",
-            "inputMicroUsdPerMillion": 1_000_000,
-            "outputMicroUsdPerMillion": 2_000_000
-        });
-        model[band] = serde_json::json!({ "priority": { "input": 3_000_000, "cacheRead": 0 } });
-        let price = super::pricing::detected_model_price(&model).unwrap();
-        let plain = ApiModelPriceOverride {
-            input_micro_usd_per_million: 1_000_000,
-            output_micro_usd_per_million: 2_000_000,
-            ..Default::default()
+        let quoted = |rate: u64| {
+            let mut model = model.clone();
+            model[field] = if field.starts_with("above") {
+                json!({ "priority": { "input": rate } })
+            } else if field.starts_with("cacheWrite") {
+                json!(rate)
+            } else {
+                json!({ "input": rate })
+            };
+            detected_model_price(&model).unwrap()
         };
-        assert_eq!(merge_route_model_price(plain, price), Some(price));
-        assert_eq!(merge_route_model_price(price, plain), Some(price));
-        model[band]["priority"]["input"] = serde_json::json!(4_000_000);
-        let conflicting = super::pricing::detected_model_price(&model).unwrap();
-        assert!(merge_route_model_price(price, conflicting).is_none());
+        let price = quoted(0);
+        let conflicting = quoted(4_000_000);
+        assert_ne!(price, plain, "{field} has an explicit zero");
+        for (left, right, expected) in [
+            (plain, price, Some(price)),
+            (price, plain, Some(price)),
+            (price, price, Some(price)),
+            (price, conflicting, None),
+            (conflicting, price, None),
+        ] {
+            assert_eq!(merge_route_model_price(left, right), expected, "{field}");
+        }
     }
 }
 
@@ -208,6 +229,54 @@ async fn valid_empty_catalog_is_successful() {
     assert_eq!(discovery.protocol_bindings.len(), 1);
     assert!(discovery.protocol_bindings[0].model_ids.is_empty());
     server.abort();
+}
+
+#[tokio::test]
+async fn pinned_endpoint_catalog_uses_its_protocol_instead_of_stale_bindings() {
+    use axum::http::{HeaderMap, StatusCode};
+    use serde_json::json;
+
+    let app = Router::new().route(
+        "/compat/v1/models",
+        get(|headers: HeaderMap| async move {
+            if headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                != Some("Bearer synthetic-key")
+                || headers.contains_key("x-api-key")
+            {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error":"wrong protocol"})),
+                );
+            }
+            (StatusCode::OK, Json(json!({"data":[{"id":"chat-model"}]})))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let source = ProviderSource {
+        id: "pinned-source".into(),
+        name: "Synthetic compatible source".into(),
+        base_url: format!("http://{address}/compat/v1/chat/completions"),
+        api_key: "synthetic-key".into(),
+        wire_api: WireApi::Messages,
+        models: vec!["old-model".into()],
+        proxy_url: None,
+    };
+    let stale = SourceProtocolBinding::legacy(WireApi::Messages, &source.models);
+    let discovery =
+        discover_source_with_protocol_config(&source, &[stale], &SourceProtocolConfig::default())
+            .await;
+    server.abort();
+    let discovery = discovery.unwrap();
+    assert_eq!(discovery.models, ["chat-model"]);
+    assert_eq!(discovery.protocol_bindings.len(), 1);
+    assert_eq!(
+        discovery.protocol_bindings[0].upstream_protocol(),
+        UpstreamProtocol::ChatCompletions
+    );
 }
 
 #[test]

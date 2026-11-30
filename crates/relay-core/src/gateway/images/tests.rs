@@ -57,15 +57,14 @@ fn request() -> PreparedImageRequest {
 #[test]
 fn image_capability_requires_an_explicit_error_not_echoed_request_fields() {
     use super::account::image_capability_unavailable;
+    use crate::gateway::errors::RejectionBody;
     for error in [
         json!({"code":"image_generation_not_enabled"}),
         json!({"type":"image_generation_not_enabled"}),
         json!({"message":"Image generation is not enabled for this account."}),
         json!("Image generation is not enabled"),
     ] {
-        assert!(image_capability_unavailable(
-            &serde_json::to_vec(&json!({"error":error})).unwrap()
-        ));
+        assert!(image_capability_unavailable(&json!({"error": error})));
     }
     for payload in [
         json!({"prompt":"image generation is not enabled", "error":{"message":"Invalid size"}}),
@@ -73,13 +72,10 @@ fn image_capability_requires_an_explicit_error_not_echoed_request_fields() {
         json!({"error":{"message":"Invalid prompt: image generation is not enabled"}}),
         json!({"error":{"code":"not_image_generation_not_enabled"}}),
     ] {
-        assert!(!image_capability_unavailable(
-            &serde_json::to_vec(&payload).unwrap()
-        ));
+        assert!(!image_capability_unavailable(&payload));
     }
-    assert!(!image_capability_unavailable(
-        b"invalid JSON image generation is not enabled"
-    ));
+    let malformed = RejectionBody::new(b"invalid JSON image generation is not enabled");
+    assert!(!malformed.json().is_some_and(image_capability_unavailable));
 }
 
 #[test]

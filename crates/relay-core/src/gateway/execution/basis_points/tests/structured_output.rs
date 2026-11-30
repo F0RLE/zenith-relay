@@ -1,3 +1,4 @@
+use super::super::response::translate_response_value;
 use super::*;
 
 fn request() -> Value {
@@ -8,13 +9,10 @@ fn request() -> Value {
                 "required":["count"],"additionalProperties":false}}}})
 }
 
-fn response(text: &str) -> Vec<u8> {
-    serde_json::to_vec(
-        &json!({"id":"resp_test","model":"test","status":"completed",
+fn response(text: &str) -> Value {
+    json!({"id":"resp_test","model":"test","status":"completed",
         "output":[{"type":"message","role":"assistant","id":"msg_test",
-            "content":[{"type":"output_text","text":text}]}]}),
-    )
-    .unwrap()
+            "content":[{"type":"output_text","text":text}]}]})
 }
 
 #[test]
@@ -29,7 +27,7 @@ fn explicit_non_strict_schema_needs_no_private_flag_and_validates_before_release
     let instruction = prepared["input"][1]["content"][0]["text"].as_str().unwrap();
     assert!(instruction.contains(&request["text"]["format"].to_string()));
     assert!(instruction.contains("not native constrained decoding"));
-    let valid = translate_response(&response("{\"count\":3}"), &request).unwrap();
+    let valid = translate_response_value(response("{\"count\":3}"), &request).unwrap();
     let stream = String::from_utf8(response::stream::synthetic_stream(&valid).unwrap()).unwrap();
     assert!(stream.contains("response.completed"));
     for invalid in [
@@ -40,7 +38,7 @@ fn explicit_non_strict_schema_needs_no_private_flag_and_validates_before_release
         "{\"count\":3} {}",
     ] {
         assert_eq!(
-            translate_response(&response(invalid), &request)
+            translate_response_value(response(invalid), &request)
                 .unwrap_err()
                 .parameter(),
             Some("output.structured_output")
@@ -68,8 +66,8 @@ fn automatic_output_validation_honors_text_format_defaults_and_explicit_opt_out(
         let original = request.clone();
         let prepared = prepare_request(&request).unwrap();
         assert!(prepared.get("text").is_none());
-        assert!(translate_response(&response("{\"count\":3}"), &request).is_ok());
-        assert!(translate_response(&response("{}"), &request).is_err());
+        assert!(translate_response_value(response("{\"count\":3}"), &request).is_ok());
+        assert!(translate_response_value(response("{}"), &request).is_err());
         assert_eq!(request, original);
         request["relay_bps_output_validation"] = json!(false);
         assert!(prepare_request(&request).is_err());
@@ -90,7 +88,7 @@ fn opt_in_is_local_and_preserves_the_schema_without_native_strict_claims() {
     assert!(instruction.contains("not native constrained decoding"));
     assert!(instruction.contains(&request["text"]["format"].to_string()));
     assert_eq!(prepared["stream"], true);
-    let valid = translate_response(&response("{\"count\":3}"), &request).unwrap();
+    let valid = translate_response_value(response("{\"count\":3}"), &request).unwrap();
     let events = String::from_utf8(response::stream::synthetic_stream(&valid).unwrap()).unwrap();
     assert!(events.contains("response.completed"));
     assert!(events.contains("response.output_text.delta"));
@@ -100,7 +98,7 @@ fn opt_in_is_local_and_preserves_the_schema_without_native_strict_claims() {
         "{\"count\":\"three\"}",
         "{\"count\":3} {}",
     ] {
-        let error = translate_response(&response(invalid), &request).unwrap_err();
+        let error = translate_response_value(response(invalid), &request).unwrap_err();
         assert_eq!(error.parameter(), Some("output.structured_output"));
     }
 }
@@ -141,10 +139,10 @@ fn default_json_object_validates_without_a_private_flag_and_preserves_opt_out() 
         let prepared = prepare_request(&request).unwrap();
         assert!(prepared.get("text").is_none());
         assert!(prepared.get("relay_bps_output_validation").is_none());
-        assert!(translate_response(&response("{\"count\":3}"), &request).is_ok());
+        assert!(translate_response_value(response("{\"count\":3}"), &request).is_ok());
         for invalid in ["not-json", "[]", "null", "3", "{} {}", "```json\n{}\n```"] {
             assert_eq!(
-                translate_response(&response(invalid), &request)
+                translate_response_value(response(invalid), &request)
                     .unwrap_err()
                     .parameter(),
                 Some("output.structured_output")
@@ -181,7 +179,7 @@ fn validation_option_does_not_buffer_or_reject_plain_text_without_a_format() {
             "plain text needs no JSON validation buffer"
         );
         assert!(prepare_request(&request).is_ok());
-        assert!(translate_response(&response("ordinary text"), &request).is_ok());
+        assert!(translate_response_value(response("ordinary text"), &request).is_ok());
     }
 }
 

@@ -124,6 +124,9 @@ async fn serve(state: Arc<AccessState>, mut socket: WebSocket) {
             }
         }
         if !terminal {
+            if socket.send(Message::Close(None)).await.is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(1), socket.recv()).await;
+            }
             return;
         }
     }

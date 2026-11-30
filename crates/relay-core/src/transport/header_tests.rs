@@ -18,6 +18,23 @@ fn singleton_reads_preserve_opaque_bytes_and_reject_even_identical_duplicates() 
 }
 
 #[test]
+fn event_stream_detection_matches_the_full_media_type() {
+    let mut headers = HeaderMap::new();
+    assert!(!has_event_stream_content_type(&headers));
+    for (value, is_sse) in [
+        (b"text/event-stream".as_slice(), true),
+        (b" Text/Event-Stream ; charset=utf-8", true),
+        (b"text/event-stream-other", false),
+        (b"text/event-stream, application/json", false),
+        (b"text/event-stream; extra=\x80", false),
+        (b"application/json; charset=utf-8", false),
+    ] {
+        headers.insert("content-type", HeaderValue::from_bytes(value).unwrap());
+        assert_eq!(has_event_stream_content_type(&headers), is_sse, "{value:?}");
+    }
+}
+
+#[test]
 fn retry_after_uses_the_longest_valid_field_without_an_order_dependency() {
     let date = httpdate::fmt_http_date(now() + Duration::from_secs(120));
     let values = ["3", "invalid", "0", date.as_str(), "60"];

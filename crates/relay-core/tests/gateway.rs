@@ -48,6 +48,9 @@ mod native_fidelity;
 #[path = "support/native_interactions.rs"]
 mod native_interactions;
 
+#[path = "support/native_message_threads.rs"]
+mod native_message_threads;
+
 #[path = "support/token_count.rs"]
 mod token_count;
 

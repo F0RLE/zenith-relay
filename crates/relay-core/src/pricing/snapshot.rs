@@ -1,6 +1,7 @@
 use super::catalog::validate_litellm_payload;
-use super::{ImageModelPrice, ImageRequestPrice, MAX_CACHE_STRING_LENGTH, TokenPrice};
-use serde_json::Value;
+use super::compact_price::CompactTokenPrice;
+use super::{ImageModelPrice, ImageRequestPrice, TokenPrice};
+use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, RwLock},
@@ -10,13 +11,18 @@ use std::{
 pub struct CatalogEntry {
     pub model_id: String,
     pub provider: Option<String>,
-    pub token: Option<TokenPrice>,
+    pub(super) token: Option<CompactTokenPrice>,
     pub image: Option<ImageModelPrice>,
     pub image_generation: bool,
     pub request_micro_usd: Option<u64>,
 }
 
 impl CatalogEntry {
+    /// Returns the full token tariff, if published.
+    pub fn token_price(&self) -> Option<TokenPrice> {
+        self.token.as_ref().map(CompactTokenPrice::quote)
+    }
+
     pub(super) fn request_priced(
         model_id: String,
         provider: Option<String>,
@@ -80,16 +86,27 @@ impl PricingCatalog {
         fetched_at_ms: Option<u64>,
         stale: bool,
     ) -> Result<Self, PricingError> {
-        let pricing_records = validate_litellm_payload(pricing_payload)?;
+        Ok(Self::from_records(
+            validate_litellm_payload(pricing_payload)?,
+            revision,
+            fetched_at_ms,
+            stale,
+        ))
+    }
+
+    /// Build from a payload already checked for record count and model IDs.
+    pub(super) fn from_records(
+        pricing_records: &Map<String, Value>,
+        revision: Option<String>,
+        fetched_at_ms: Option<u64>,
+        stale: bool,
+    ) -> Self {
         // Bulk-build the immutable tree so its spare slots do not retain many
         // large rate schedules. Temporary positions preserve source alias order.
         let mut catalog_entries = Vec::<(String, CatalogEntry)>::new();
         let mut unique = BTreeMap::<String, usize>::new();
         let mut conflicts = BTreeSet::<String>::new();
         for (model_id, pricing_value) in pricing_records {
-            if model_id.len() > MAX_CACHE_STRING_LENGTH {
-                continue;
-            }
             // LiteLLM is an external, evolving catalog. One malformed record
             // must not discard every valid model in the snapshot.
             let Some(pricing_entry) =
@@ -118,7 +135,7 @@ impl PricingCatalog {
             .collect();
         let catalog_entries = catalog_entries.into_iter().collect();
         let lookup = super::lookup::CatalogLookup::build(&catalog_entries, &conflicts);
-        Ok(Self {
+        Self {
             revision,
             fetched_at_ms,
             stale,
@@ -126,7 +143,7 @@ impl PricingCatalog {
             conflicts: Arc::new(conflicts),
             unique: Arc::new(unique),
             lookup: Arc::new(lookup),
-        })
+        }
     }
 
     /// Projects LiteLLM image fields into request-level rows. LiteLLM often

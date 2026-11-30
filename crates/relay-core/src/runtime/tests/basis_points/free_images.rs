@@ -79,3 +79,34 @@ fn codex_plan_updates_restore_images_without_restoring_an_obsolete_inventory() {
         assert!(runtime.update_account_subscription_plan("account-1", Some("free")));
     }
 }
+
+#[test]
+fn codex_catalog_restores_saved_images_after_starting_on_a_free_plan() {
+    let mut account = quota_account(QuotaSnapshot::default());
+    account.subscription_plan_type = Some("free".into());
+    let saved_image = "gpt-image-saved";
+    let built_in_image = crate::CODEX_IMAGE_MODELS[0].to_ascii_uppercase();
+    account.models = vec![
+        "gpt-test".into(),
+        saved_image.into(),
+        built_in_image.clone(),
+    ];
+    let configured = account.models.clone();
+    let runtime = account_runtime(account, None);
+    let key = runtime.authenticate_secret("local-secret").unwrap();
+    let visible = || runtime.visible_models(&key, &[WireApi::Responses], crate::unix_time_ms());
+
+    assert_eq!(visible(), ["gpt-test"]);
+    assert!(runtime.update_account_subscription_plan("account-1", Some("plus")));
+    let paid_models = visible();
+    assert!(paid_models.iter().any(|model| model == saved_image));
+    assert_eq!(
+        paid_models
+            .iter()
+            .filter(|model| model.eq_ignore_ascii_case(&built_in_image))
+            .collect::<Vec<_>>(),
+        [&built_in_image]
+    );
+    assert!(runtime.update_account_models("account-1", &configured));
+    assert_eq!(visible(), paid_models);
+}

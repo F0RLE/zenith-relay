@@ -179,6 +179,40 @@ fn successful_quota_rebalance_moves_prompt_affinity_to_the_warmed_member() {
 }
 
 #[test]
+fn quota_refresh_during_a_request_keeps_the_recovered_prompt_owner() {
+    let mut scheduler = PoolScheduler::new();
+    for (id, remaining) in [("owner", 400), ("alternative", 8_000)] {
+        let mut member = oauth_candidate(id);
+        member.quota = CandidateQuota::Available(remaining);
+        member.quota_updated_at_ms = Some(100);
+        scheduler.upsert(member);
+    }
+    assert!(scheduler.bind_prompt_affinity("cache:thread", "owner", 100));
+    let selection = scheduler
+        .select(SelectionRequest {
+            model: "gpt-5",
+            allowed_protocols: &[WireApi::Responses],
+            scope: &CandidateScope::default(),
+            tried: &HashSet::new(),
+            response_affinity_key: None,
+            prompt_affinity_key: Some("cache:thread"),
+            now_ms: 101,
+        })
+        .unwrap();
+    assert_eq!(selection.candidate_id, "alternative");
+
+    let owner = scheduler.candidates.get_mut("owner").unwrap();
+    owner.quota = CandidateQuota::Available(9_000);
+    owner.quota_updated_at_ms = Some(102);
+
+    assert!(!scheduler.bind_prompt_affinity_sticky("cache:thread", "alternative", 103));
+    assert_eq!(
+        scheduler.prompt_affinity.get("cache:thread", 103),
+        Some("owner")
+    );
+}
+
+#[test]
 fn slight_parallel_load_keeps_prompt_affinity_and_its_diagnostics() {
     let mut scheduler = PoolScheduler::new();
     scheduler.upsert(oauth_candidate("owner"));
@@ -388,6 +422,25 @@ fn response_affinity_owner_outside_key_scope_can_be_reset_for_fallback() {
         Some(false),
         "a removed pool member must not keep an opaque response pinned forever"
     );
+    assert_eq!(
+        scheduler.response_affinity_owner_supports_model(
+            "response",
+            "gpt-5",
+            &[WireApi::Responses],
+            1,
+        ),
+        Some(true),
+        "a scope change alone is not a model switch"
+    );
+    for (model, protocol) in [
+        ("unsupported-model", WireApi::Responses),
+        ("gpt-5", WireApi::Gemini),
+    ] {
+        assert_eq!(
+            scheduler.response_affinity_owner_supports_model("response", model, &[protocol], 1),
+            Some(false)
+        );
+    }
 
     // Affinity selection remains mandatory until the caller resets the
     // opaque continuation, preserving the safety rule for a still-configured
@@ -424,7 +477,7 @@ fn response_affinity_owner_outside_key_scope_can_be_reset_for_fallback() {
     );
 }
 #[test]
-fn optional_affinity_reports_a_temporarily_unavailable_owner() {
+fn soft_affinity_releases_an_excluded_or_temporarily_unavailable_owner() {
     let mut scheduler = PoolScheduler::new();
     scheduler.upsert(candidate("owner"));
     scheduler.upsert(candidate("fallback"));
@@ -441,16 +494,23 @@ fn optional_affinity_reports_a_temporarily_unavailable_owner() {
         ),
         Some(true)
     );
-    assert_eq!(
-        scheduler.response_affinity_owner_is_eligible(
-            "response",
-            "gpt-5",
-            &[WireApi::Responses],
-            &scope,
-            1,
-        ),
-        Some(true)
-    );
+    let empty = HashSet::new();
+    assert!(!scheduler.soft_response_affinity_is_unroutable(
+        "response",
+        "gpt-5",
+        &[WireApi::Responses],
+        &scope,
+        &empty,
+        1,
+    ));
+    assert!(scheduler.soft_response_affinity_is_unroutable(
+        "response",
+        "gpt-5",
+        &[WireApi::Responses],
+        &scope,
+        &HashSet::from(["owner".to_string()]),
+        1,
+    ));
 
     assert!(scheduler.set_candidate_health("owner", CandidateHealth::ReauthRequired));
     assert_eq!(
@@ -464,16 +524,14 @@ fn optional_affinity_reports_a_temporarily_unavailable_owner() {
         Some(true),
         "reauth is a temporary availability state, not a route-shape change"
     );
-    assert_eq!(
-        scheduler.response_affinity_owner_is_eligible(
-            "response",
-            "gpt-5",
-            &[WireApi::Responses],
-            &scope,
-            1,
-        ),
-        Some(false)
-    );
+    assert!(scheduler.soft_response_affinity_is_unroutable(
+        "response",
+        "gpt-5",
+        &[WireApi::Responses],
+        &scope,
+        &empty,
+        1,
+    ));
 }
 #[test]
 fn removed_candidate_keeps_response_owner_only_until_a_replacement_id_is_upserted() {
@@ -487,12 +545,32 @@ fn removed_candidate_keeps_response_owner_only_until_a_replacement_id_is_upserte
         scheduler.response_affinity_candidate("response", 1),
         Some("owner".into())
     );
+    let scope = CandidateScope::default();
+    assert_eq!(
+        scheduler.response_affinity_owner_supports_route(
+            "response",
+            "gpt-5",
+            &[WireApi::Responses],
+            &scope,
+            1,
+        ),
+        None,
+        "a retained binding without a live candidate is not a known mismatch"
+    );
+    assert!(!scheduler.soft_response_affinity_is_unroutable(
+        "response",
+        "gpt-5",
+        &[WireApi::Responses],
+        &scope,
+        &HashSet::new(),
+        1,
+    ));
     assert!(
         scheduler
             .select(SelectionRequest {
                 model: "gpt-5",
                 allowed_protocols: &[WireApi::Responses],
-                scope: &CandidateScope::default(),
+                scope: &scope,
                 tried: &HashSet::new(),
                 response_affinity_key: Some("response"),
                 prompt_affinity_key: None,

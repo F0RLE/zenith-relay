@@ -44,14 +44,6 @@ impl ConnectionResponses {
         self.response(response_id).is_some()
     }
 
-    pub(super) fn contains_on_lane(&self, lane: Option<&str>, response_id: &str) -> bool {
-        let identity: [u8; 32] = Sha256::digest(response_id.as_bytes()).into();
-        self.lanes
-            .get(&lane.map(str::to_owned))
-            .and_then(Option::as_ref)
-            .is_some_and(|response| response.identity == identity)
-    }
-
     pub(super) fn transient_affinity(&self, response_id: &str) -> Option<&str> {
         self.response(response_id)?.transient_affinity.as_deref()
     }
@@ -132,9 +124,6 @@ mod tests {
             Some("binding-source")
         );
         assert!(responses.contains("child"));
-        assert!(responses.contains_on_lane(Some("source"), "parent"));
-        assert!(!responses.contains_on_lane(Some("fork"), "parent"));
-        assert!(!responses.contains_on_lane(None, "parent"));
         assert!(!responses.contains("unknown"));
         assert_eq!(
             responses.record(Some("fork"), Some("next-child"), None),

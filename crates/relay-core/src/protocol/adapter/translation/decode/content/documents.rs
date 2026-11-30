@@ -1,6 +1,13 @@
 use super::*;
 
-fn optional_text<'a>(fields: &'a Value, key: &str) -> AdapterResult<Option<&'a str>> {
+const PDF_DATA_PREFIX: &str = "data:application/pdf;base64,";
+
+pub(in crate::protocol::adapter::translation::decode) enum PdfSource<'a> {
+    Inline(&'a str),
+    Url(&'a str),
+}
+
+pub(super) fn optional_text<'a>(fields: &'a Value, key: &str) -> AdapterResult<Option<&'a str>> {
     fields
         .get(key)
         .filter(|value| !value.is_null())
@@ -27,13 +34,9 @@ pub(super) fn decode(part: &Value, protocol: WireApi) -> AdapterResult<Block> {
             }
             let data = optional_text(part, "file_data")?;
             let url = optional_text(part, "file_url")?;
-            if data.is_some_and(|data| !data.starts_with("data:application/pdf;base64,"))
-                || url.is_some_and(|url| !url.starts_with("https://"))
-            {
-                return Err(AdapterError::parameter_unsupported_for("document.source"));
-            }
             let source = match (data, url) {
-                (Some(value), None) | (None, Some(value)) => value,
+                (Some(data), None) => inline_data_url(data)?,
+                (None, Some(url)) => PdfSource::Url(url),
                 _ => return Err(AdapterError::invalid_request()),
             };
             let detail = optional_text(part, "detail")?;
@@ -41,7 +44,7 @@ pub(super) fn decode(part: &Value, protocol: WireApi) -> AdapterResult<Block> {
                 return Err(AdapterError::invalid_request().with_parameter("document.detail"));
             }
             document(
-                source.into(),
+                source,
                 optional_text(part, "filename")?.map(str::to_owned),
                 detail.map(str::to_owned),
             )
@@ -53,12 +56,8 @@ pub(super) fn decode(part: &Value, protocol: WireApi) -> AdapterResult<Block> {
             if file.get("file_id").is_some_and(|value| !value.is_null()) {
                 return Err(AdapterError::parameter_unsupported_for("input.file_id"));
             }
-            let data = required_text(file, "file_data")?;
-            if !data.starts_with("data:application/pdf;base64,") {
-                return Err(AdapterError::parameter_unsupported_for("document.source"));
-            }
             document(
-                data.into(),
+                inline_data_url(required_text(file, "file_data")?)?,
                 optional_text(file, "filename")?.map(str::to_owned),
                 None,
             )
@@ -83,7 +82,7 @@ pub(super) fn decode(part: &Value, protocol: WireApi) -> AdapterResult<Block> {
                 .get("source")
                 .ok_or_else(AdapterError::invalid_request)?;
             checked(source, &["type", "media_type", "data", "url"])?;
-            let url = match required_text(source, "type")? {
+            let source = match required_text(source, "type")? {
                 "base64" => {
                     if required_text(source, "media_type")? != "application/pdf" {
                         return Err(AdapterError::parameter_unsupported_for(
@@ -93,35 +92,45 @@ pub(super) fn decode(part: &Value, protocol: WireApi) -> AdapterResult<Block> {
                     if source.get("url").is_some_and(|value| !value.is_null()) {
                         return Err(AdapterError::invalid_request());
                     }
-                    format!(
-                        "data:application/pdf;base64,{}",
-                        required_text(source, "data")?
-                    )
+                    PdfSource::Inline(required_text(source, "data")?)
                 }
                 "url" => {
                     checked(source, &["type", "url"])?;
-                    required_text(source, "url")?.into()
+                    PdfSource::Url(required_text(source, "url")?)
                 }
                 _ => return Err(AdapterError::parameter_unsupported_for("document.source")),
             };
-            document(url, optional_text(part, "title")?.map(str::to_owned), None)
+            document(
+                source,
+                optional_text(part, "title")?.map(str::to_owned),
+                None,
+            )
         }
         _ => Err(AdapterError::parameter_unsupported()),
     }
 }
 
-pub(super) fn document(
-    url: String,
+fn inline_data_url(url: &str) -> AdapterResult<PdfSource<'_>> {
+    url.strip_prefix(PDF_DATA_PREFIX)
+        .map(PdfSource::Inline)
+        .ok_or_else(|| AdapterError::parameter_unsupported_for("document.source"))
+}
+
+pub(in crate::protocol::adapter::translation::decode) fn document(
+    source: PdfSource<'_>,
     filename: Option<String>,
     detail: Option<String>,
 ) -> AdapterResult<Block> {
-    if let Some(data) = url.strip_prefix("data:application/pdf;base64,") {
-        if data.is_empty() {
-            return Err(AdapterError::invalid_request().with_parameter("document.source"));
+    let url = match source {
+        PdfSource::Inline(data) => {
+            validate_base64(data, "document.source")?;
+            format!("{PDF_DATA_PREFIX}{data}")
         }
-    } else if !url.starts_with("https://") {
-        return Err(AdapterError::parameter_unsupported_for("document.source"));
-    }
+        PdfSource::Url(url) => {
+            validate_media_url(url, true, "document.source")?;
+            url.to_owned()
+        }
+    };
     Ok(Block::Document {
         url,
         filename,

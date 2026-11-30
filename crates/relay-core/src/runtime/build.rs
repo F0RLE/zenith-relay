@@ -1,14 +1,13 @@
 use super::{
     ChatGptAccountExecutor, GatewayRuntimeOptions, PassiveQuotaState, RuntimeHttpClients,
-    RuntimeKey, RuntimeSource, SourceCandidateBinding, SourceCandidateRoute, all_native_wire_apis,
+    RuntimeKey, RuntimeSource, RuntimeSourceState, all_native_wire_apis,
     client_wire_apis_to_native, model_rules, normalize_client_wire_api, normalize_prefix,
     normalized_set,
 };
 use super::{
     GatewayRuntime, LocalGatewayKey, NEXT_ACTIVITY_RUNTIME_ID, ProviderSource, RuntimeControl,
-    RuntimeLocalKey, RuntimeSessionState, UsageCallback, runtime_now_ms,
+    RuntimeLocalKey, RuntimeModelState, RuntimeSessionState, UsageCallback, runtime_now_ms,
 };
-use crate::catalog::normalize_model_reasoning_allowed_levels;
 use crate::protocol::ClientWireApi;
 use crate::providers::chatgpt::{RuntimeChatGptAccount, RuntimeChatGptAuth};
 use crate::{
@@ -21,7 +20,6 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 mod accounts;
 mod keys;
@@ -32,12 +30,6 @@ use sources::build_sources;
 pub(super) enum ReachabilityRequirement {
     RequireReachable,
     AllowUnroutable,
-}
-
-pub(super) struct SourceRuntimeParts {
-    pub(super) executors: BTreeMap<String, SourceConnector>,
-    pub(super) candidate_bindings: BTreeMap<String, SourceCandidateBinding>,
-    pub(super) recovery_delays_ms: BTreeMap<String, u64>,
 }
 
 pub(super) struct AccountRuntimeParts {
@@ -82,7 +74,7 @@ pub(super) fn configure_scheduler(options: &GatewayRuntimeOptions) -> Result<Poo
 
 pub(super) fn validate_reachability(
     requirement: ReachabilityRequirement,
-    sources: &SourceRuntimeParts,
+    sources: &RuntimeSourceState,
     accounts: &AccountRuntimeParts,
     keys: &KeyRuntimeParts,
     scheduler: &PoolScheduler,
@@ -90,7 +82,7 @@ pub(super) fn validate_reachability(
     if !matches!(requirement, ReachabilityRequirement::RequireReachable) {
         return Ok(());
     }
-    if sources.executors.is_empty() && accounts.executors.is_empty() {
+    if sources.sources.is_empty() && accounts.executors.is_empty() {
         return Err(Error::Validation(
             "at least one provider source or OAuth account is required".to_string(),
         ));
@@ -132,8 +124,11 @@ impl GatewayRuntime {
             weight: 1,
             max_concurrency: 1,
         };
+        let wire = source.wire_api;
+        let mut source = RuntimeSource::unrestricted(source);
+        source.protocol_config.endpoint_hint = Some(wire);
         Self::build(
-            vec![RuntimeSource::unrestricted(source)],
+            vec![source],
             Vec::new(),
             Vec::new(),
             None,
@@ -233,34 +228,25 @@ impl GatewayRuntime {
         keys: Vec<RuntimeMixedLocalKey>,
         account_auth: Option<RuntimeChatGptAuth>,
         reachability_requirement: ReachabilityRequirement,
-        options: GatewayRuntimeOptions,
+        mut options: GatewayRuntimeOptions,
         usage: UsageCallback,
     ) -> Result<Self> {
         validate_runtime_options(&options)?;
-        let model_reasoning_allowed_levels = normalize_model_reasoning_allowed_levels(
-            options.model_reasoning_allowed_levels.clone(),
-        )
-        .map_err(|message| Error::Validation(message.to_string()))?;
-        let model_context_policies =
-            crate::normalize_model_context_policies(options.model_context_policies.clone())
-                .map_err(|message| Error::Validation(message.to_string()))?;
+        let mut model_state = RuntimeModelState::from_options(&mut options)?;
 
         let clients = RuntimeHttpClients::new(None)?;
-        let discovery_client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-
         let mut scheduler = configure_scheduler(&options)?;
-        let mut registry = ModelRegistry::default();
+        let registry = model_state
+            .registry
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let reference_catalog = options
             .model_metadata_catalog
             .as_ref()
             .map(|handle| handle.snapshot());
-        let source_parts = build_sources(
+        let source_state = build_sources(
             sources,
-            &mut registry,
+            registry,
             &mut scheduler,
             reference_catalog.as_deref(),
         )?;
@@ -268,16 +254,10 @@ impl GatewayRuntime {
             accounts,
             account_auth.as_ref(),
             options.native_codex_images_only,
-            &source_parts,
-            &mut registry,
+            &source_state,
+            registry,
             &mut scheduler,
         )?;
-        let hidden_models = options
-            .hidden_models
-            .iter()
-            .map(|model| crate::model_id_key(model))
-            .filter(|model| !model.is_empty())
-            .collect();
         // All callers use pool rotation. Older settings migrate once to the
         // same explicit policy used by desktop and server.
         let policy = options
@@ -288,7 +268,7 @@ impl GatewayRuntime {
         let key_parts = build_keys(keys)?;
         validate_reachability(
             reachability_requirement,
-            &source_parts,
+            &source_state,
             &account_parts,
             &key_parts,
             &scheduler,
@@ -354,28 +334,6 @@ impl GatewayRuntime {
             }
         }
 
-        // Build per-source HTTP and WebSocket clients for sources that
-        // configure a proxy. Sources without a proxy use the shared global
-        // clients, so only proxied sources need dedicated clients here.
-        let mut source_http_clients = BTreeMap::<String, reqwest::Client>::new();
-        let mut source_websocket_clients = BTreeMap::<String, reqwest::Client>::new();
-        for (candidate_id, binding) in &source_parts.candidate_bindings {
-            let Some(connector) = source_parts.executors.get(&binding.source_id) else {
-                continue;
-            };
-            if connector.proxy.is_some() {
-                let proxy = connector.proxy.as_ref();
-                source_http_clients.insert(
-                    candidate_id.clone(),
-                    crate::runtime::support::runtime_client(proxy)?,
-                );
-                source_websocket_clients.insert(
-                    candidate_id.clone(),
-                    crate::runtime::support::runtime_websocket_client(proxy)?,
-                );
-            }
-        }
-
         Ok(Self {
             diagnostics_enabled: options.diagnostics_enabled,
             rotation_debug: options.rotation_debug.clone(),
@@ -383,14 +341,7 @@ impl GatewayRuntime {
             clients,
             http3: super::http3::Http3Transport::new(),
             http_recovery: super::http_recovery::HttpRecovery::default(),
-            source_state: super::provider_state::RuntimeSourceState {
-                discovery_client,
-                connectors: source_parts.executors,
-                http_clients: source_http_clients,
-                websocket_clients: source_websocket_clients,
-                candidate_bindings: source_parts.candidate_bindings,
-                recovery_delays_ms: Mutex::new(source_parts.recovery_delays_ms),
-            },
+            source_state,
             account_state: super::provider_state::RuntimeAccountState {
                 executors: account_parts.executors,
                 access_prefetch: Arc::new(tokio::sync::Mutex::new(())),
@@ -400,16 +351,10 @@ impl GatewayRuntime {
                 passive_quotas: Mutex::new(account_parts.passive_quotas),
             },
             keys: key_parts.runtime_keys,
-            model_state: super::models::RuntimeModelState::new(
-                registry,
-                hidden_models,
-                model_reasoning_allowed_levels,
-                model_context_policies,
-            ),
+            model_state,
             scheduler: Arc::new(Mutex::new(scheduler)),
-            candidate_availability: Arc::new(tokio::sync::Notify::new()),
+            candidate_availability: Arc::default(),
             admission: Mutex::default(),
-            admission_changed: tokio::sync::Notify::new(),
             provider_metadata: super::provider_state::RuntimeProviderMetadata::new(
                 options.model_metadata_catalog.clone(),
             ),

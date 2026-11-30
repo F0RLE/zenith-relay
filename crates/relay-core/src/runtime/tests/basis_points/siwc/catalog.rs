@@ -271,11 +271,7 @@ async fn siwc_native_catalog_releases_a_complete_call_before_terminal_without_re
                 .unwrap()
                 .remove("status");
         }
-        let encode = |response: &Value| {
-            crate::gateway::test_support::basis_points_stream(
-                &serde_json::to_vec(response).unwrap(),
-            )
-        };
+        let encode = crate::gateway::test_support::basis_points_stream;
         let mut wire = encode(&normal);
         if late_event != "complete" {
             let mut pending = wire;

@@ -31,6 +31,7 @@ fn runtime_candidate(
         kind,
         available,
         quota_wait: false,
+        linked_quota_wait: false,
         capacity_wait: false,
         next_for_new_request: false,
         selection_rank: None,
@@ -43,6 +44,7 @@ fn runtime_candidate(
         model_retries: Vec::new(),
         last_used_at_ms: None,
         next_retry_at_ms: None,
+        recovery_at_ms: None,
         half_open: false,
         dispatches: 0,
     }
@@ -91,6 +93,7 @@ fn account_summary(in_pool: bool, models: &[&str]) -> AccountSummary {
         weight: 1,
         api_equivalent: ApiEquivalentSummary::default(),
         economics: None,
+        weekly_capacity_coverage: None,
         quota_window_usage: None,
         purchase_cost_micro_usd: None,
         subscription: Subscription::default(),

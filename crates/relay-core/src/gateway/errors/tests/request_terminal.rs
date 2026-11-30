@@ -118,6 +118,7 @@ fn access_program_refusals_are_terminal_without_account_cooldown_or_retry() {
             let failure = AttemptFailure::status_with_body(status, Some(&bytes));
             assert_eq!(failure.category, category);
             assert_eq!(failure.status, status);
+            assert!(blocks_rejection_repair(category));
             assert!(failure_category_is_request_terminal(category));
             assert!(!failure_category_requires_cooldown(category));
             assert!(!failure_category_affects_account_state(category));

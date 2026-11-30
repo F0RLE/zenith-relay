@@ -52,6 +52,27 @@ pub struct AdapterError {
 }
 
 impl AdapterError {
+    pub(crate) const fn message_thread_unavailable(continuing: bool) -> Self {
+        use crate::protocol::message_threads::{NOT_FOUND, UNSUPPORTED};
+        let (code, message) = if continuing {
+            (
+                NOT_FOUND,
+                "message thread is unavailable; replay the full conversation",
+            )
+        } else {
+            (
+                UNSUPPORTED,
+                "no eligible native Messages route supports message threads",
+            )
+        };
+        Self {
+            code,
+            message,
+            parameter: Some("thread"),
+            diagnostic: None,
+        }
+    }
+
     pub(crate) const fn upstream_protocol_unavailable() -> Self {
         Self {
             code: error_codes::UPSTREAM_PROTOCOL_UNAVAILABLE,
@@ -266,6 +287,14 @@ impl AdapterError {
             message: "the continuation belongs to a different model or source route",
             parameter: None,
             diagnostic: None,
+        }
+    }
+
+    pub(in crate::protocol::adapter) const fn misplaced_continuation_reasoning() -> Self {
+        Self {
+            message: "reasoning after new input does not belong to the saved assistant turn",
+            parameter: Some("input"),
+            ..Self::invalid_request()
         }
     }
 

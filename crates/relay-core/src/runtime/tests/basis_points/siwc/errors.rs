@@ -1,6 +1,129 @@
 use super::*;
 
 #[tokio::test]
+async fn siwc_peer_close_paces_only_the_failed_model_without_replay() {
+    const ACCOUNT: &str = "synthetic-account-0";
+    const MODEL: &str = "gpt-test";
+    const OTHER_MODEL: &str = "gpt-other";
+    const PARTIAL: &[u8] =
+        b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Synthetic partial\"}\n\n";
+
+    let siwc = AccessServer::start(json!([]), false).await;
+    let backup = AccessServer::start(json!([]), false).await;
+    siwc.state.stream_generations.store(true, Ordering::SeqCst);
+    backup
+        .state
+        .stream_generations
+        .store(true, Ordering::SeqCst);
+    *crate::poison::mutex(&backup.state.generation_body) = json::completed_response();
+    let mut other_answer = json::completed_response();
+    other_answer["model"] = json!(OTHER_MODEL);
+    *crate::poison::mutex(&siwc.state.generation_body) = other_answer;
+    let mut runtime = runtime(&siwc, &backup).await;
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let captured = attempts.clone();
+    Arc::get_mut(&mut runtime).unwrap().usage = Arc::new(move |event| {
+        if !event.is_request_completion() {
+            crate::poison::mutex(&captured).push(event);
+        }
+    });
+    assert!(runtime.update_account_models(ACCOUNT, &[MODEL.into(), OTHER_MODEL.into()]));
+    runtime.set_account_scheduling_resources(crate::AccountSchedulingResources {
+        siwc_without_plan: BTreeSet::from([ACCOUNT.into()]),
+        ..Default::default()
+    });
+    runtime.set_route_recovery_enabled(true);
+    let (base, task) = recovery::gateway(runtime.clone()).await;
+    let client = retry_admission::bounded_client();
+    let send = |model: &str, stream: bool| {
+        client
+            .post(format!("{base}/v1/responses"))
+            .bearer_auth("local-secret")
+            .json(&json!({"model":model,"input":"Synthetic input","stream":stream}))
+            .send()
+    };
+    let circuit = || runtime.lock_scheduler().circuit_state_for(ACCOUNT, MODEL);
+
+    // A parser failure is not evidence that the peer closed the connection.
+    crate::poison::mutex(&siwc.state.stream_bodies).push_back(b"data: invalid\n\n".to_vec());
+    assert_eq!(
+        send(MODEL, true).await.unwrap().status(),
+        StatusCode::BAD_GATEWAY
+    );
+    assert_eq!(circuit(), (0, None));
+
+    for (index, (stream, frames)) in [(true, &[][..]), (false, PARTIAL), (true, PARTIAL)]
+        .into_iter()
+        .enumerate()
+    {
+        if index == 1 {
+            // Exercise recovery without competing for probe credits.
+            assert!(runtime.update_key_scope(
+                "key-1",
+                crate::CandidateScope {
+                    account_ids: Some(BTreeSet::from([ACCOUNT.into()])),
+                    ..Default::default()
+                }
+            ));
+        }
+        if let (_, Some(deadline)) = circuit() {
+            tokio::time::sleep(Duration::from_millis(
+                deadline.saturating_sub(crate::unix_time_ms()) + 1,
+            ))
+            .await;
+        }
+        crate::poison::mutex(&siwc.state.stream_bodies).push_back(frames.to_vec());
+        let response = send(MODEL, stream).await.unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        if stream && !frames.is_empty() {
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains("Synthetic partial"), "{body}");
+            assert!(body.contains("response.failed"), "{body}");
+            assert!(!body.contains("response.completed"), "{body}");
+        } else {
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        }
+        let attempts = crate::poison::mutex(&attempts);
+        let last = attempts.last().unwrap();
+        assert_eq!(
+            last.candidate_id.as_deref(),
+            Some(ACCOUNT),
+            "{:?}: {body}",
+            last.error_category,
+        );
+        if index == 0 {
+            assert!(
+                last.upstream_error
+                    .as_ref()
+                    .and_then(|error| error.message.as_deref())
+                    .is_some_and(|message| message.ends_with("siwc=close_before_terminal")),
+                "{:?}: {body}",
+                last.upstream_error,
+            );
+        }
+        assert_eq!(circuit().0, index as u32 + 1, "{last:?}: {body}");
+        assert_eq!(
+            siwc.state.generation_requests.load(Ordering::SeqCst),
+            index + 2
+        );
+        assert_eq!(backup.state.generation_requests.load(Ordering::SeqCst), 0);
+    }
+
+    assert!(runtime.update_key_scope("key-1", crate::CandidateScope::default()));
+    let next = send(MODEL, false).await.unwrap();
+    assert_eq!(next.status(), StatusCode::OK, "{:?}", next.text().await);
+    assert_eq!(siwc.state.generation_requests.load(Ordering::SeqCst), 4);
+    assert_eq!(backup.state.generation_requests.load(Ordering::SeqCst), 1);
+
+    let other = send(OTHER_MODEL, false).await.unwrap();
+    assert_eq!(other.status(), StatusCode::OK, "{:?}", other.text().await);
+    assert_eq!(siwc.state.generation_requests.load(Ordering::SeqCst), 5);
+    assert_eq!(circuit().0, 3);
+    task.abort();
+}
+
+#[tokio::test]
 async fn siwc_transient_rate_limit_retries_its_grant_without_switching_accounts() {
     for client_stream in [false, true] {
         let siwc = AccessServer::start(json!([]), false).await;

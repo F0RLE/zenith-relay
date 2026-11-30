@@ -1,3 +1,4 @@
+use crate::transport::{content_media_type, is_event_stream_media_type};
 use crate::{error_codes, runtime::siwc_socket::SiwcStreamError, usage::UpstreamErrorDetails};
 use serde_json::json;
 
@@ -7,12 +8,8 @@ pub(super) fn incomplete_stream(
     body: &[u8],
     inspected: usize,
 ) -> UpstreamErrorDetails {
-    let content_type = headers
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.split(';').next().unwrap_or_default().trim());
-    let format = match content_type {
-        Some(value) if value.eq_ignore_ascii_case("text/event-stream") => "sse",
+    let format = match content_media_type(headers) {
+        Some(value) if is_event_stream_media_type(value) => "sse",
         Some(value) if value.eq_ignore_ascii_case("application/json") => "json",
         Some(value) if value.eq_ignore_ascii_case("text/html") => "html",
         Some(_) => "other",

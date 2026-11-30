@@ -45,7 +45,14 @@ impl GatewayRuntime {
         candidate_ids
             .iter()
             .flat_map(|candidate_id| {
-                self.executor_routes(candidate_id, model, &scope, protocols, stream)
+                // The snapshot above already checked route configuration. Actual
+                // reservation and dispatch still check current permissions.
+                self.executor_routes_for_configured_candidate(
+                    candidate_id,
+                    model,
+                    protocols,
+                    stream,
+                )
             })
             .collect()
     }
@@ -60,17 +67,14 @@ impl GatewayRuntime {
         affinity_keys: (Option<&str>, Option<&str>),
         now_ms: u64,
     ) -> Option<(Selection, CandidateLease)> {
-        let (response_affinity_key, prompt_affinity_key) = affinity_keys;
         let budget = SharedRequestBudget::for_incoming_request(self.request_dispatch_budget());
-        self.select_and_wait_for_capacity(
+        self.select_and_reserve_with_budget(
             key,
             model,
             allowed_protocols,
             tried,
-            response_affinity_key,
-            prompt_affinity_key,
+            affinity_keys,
             now_ms,
-            RotationOperation::Text,
             &budget,
         )
         .await
@@ -142,14 +146,16 @@ impl GatewayRuntime {
     ) -> Option<(Selection, CandidateLease)> {
         let (response_affinity_key, prompt_affinity_key) = affinity_keys;
         self.select_and_wait_for_capacity(
-            key,
-            model,
-            allowed_protocols,
-            tried,
-            response_affinity_key,
+            AdmissionRoute {
+                key,
+                model,
+                protocols: allowed_protocols,
+                tried,
+                response_affinity: response_affinity_key,
+                operation,
+            },
             prompt_affinity_key,
             now_ms,
-            operation,
             budget,
         )
         .await

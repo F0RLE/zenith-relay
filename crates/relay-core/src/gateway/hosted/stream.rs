@@ -1,6 +1,11 @@
-use super::{HostedExecutionError, HostedUnknown, Reply, ResponseCompletion, response_usage};
+use super::{
+    HostedExecutionError, HostedGeminiToken, HostedUnknown, HostedUsage, Reply, ResponseCompletion,
+    response_usage,
+};
+use crate::WireApi;
 use crate::protocol::sse;
-use axum::{body::Bytes, http::header::CONTENT_TYPE};
+use crate::transport::{is_event_stream_media_type, media_type, single_header};
+use axum::body::Bytes;
 use serde_json::Value;
 use std::{
     mem,
@@ -8,8 +13,11 @@ use std::{
 };
 
 mod generation;
+mod native;
+mod socket;
 use generation::Generation;
 pub use generation::HostedGeneration;
+pub use socket::HostedResponsesConnection;
 
 #[cfg(test)]
 mod tests;
@@ -39,10 +47,10 @@ impl HostedTerminalKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostedStreamObservation {
     None,
-    Usage([Option<i64>; 3]),
+    Usage(HostedUsage),
     Terminal {
         kind: HostedTerminalKind,
-        usage: [Option<i64>; 3],
+        usage: HostedUsage,
         text_delta: bool,
         generation: Option<HostedGeneration>,
     },
@@ -55,45 +63,86 @@ pub struct HostedStreamFrame {
 
 /// Holds the physical core slot until the stream ends or is dropped.
 pub struct HostedTextStream {
-    reply: Option<Reply>,
+    reply: Option<StreamReply>,
     framing: Frames,
-    event: Events,
-    previous_usage: [Option<i64>; 3],
+    event: ProtocolEvents,
+    previous_usage: HostedUsage,
+}
+
+enum StreamReply {
+    Http(Box<Reply>),
+    Socket(Box<socket::Reply>),
 }
 
 impl HostedTextStream {
-    pub(super) fn new(reply: Reply, model: String) -> Result<Self, HostedExecutionError> {
-        let mut types = reply.response.headers().get_all(CONTENT_TYPE).iter();
-        let sse = types
-            .next()
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"));
-        if reply.response.status() != reqwest::StatusCode::OK || !sse || types.next().is_some() {
+    pub(super) fn new(
+        reply: Reply,
+        wire: WireApi,
+        model: String,
+    ) -> Result<Self, HostedExecutionError> {
+        let sse = single_header(reply.response.headers(), "content-type")
+            .and_then(media_type)
+            .is_some_and(is_event_stream_media_type);
+        if reply.response.status() != reqwest::StatusCode::OK || !sse {
             return Err(INVALID_RESPONSE);
         }
+        let thread_model = reply.message_thread.then(|| model.clone());
+        let gemini_can_stop_empty = reply.gemini_can_stop_empty;
         Ok(Self {
-            reply: Some(reply),
+            reply: Some(StreamReply::Http(Box::new(reply))),
             framing: Frames::default(),
-            event: Events {
-                model,
-                id: None,
-                text_delta: false,
-                sequence: 0,
-                generation: Generation::default(),
+            event: match wire {
+                WireApi::Responses => ProtocolEvents::Responses(Events::new(model)),
+                WireApi::Messages => ProtocolEvents::Messages(native::Messages::new(thread_model)),
+                WireApi::Gemini => {
+                    ProtocolEvents::Gemini(native::Gemini::new(gemini_can_stop_empty))
+                }
+                _ => return Err(INVALID_RESPONSE),
             },
-            previous_usage: [None; 3],
+            previous_usage: HostedUsage::default(),
         })
     }
 
+    fn socket(reply: socket::Reply, model: String) -> Self {
+        Self {
+            reply: Some(StreamReply::Socket(Box::new(reply))),
+            framing: Frames::default(),
+            event: ProtocolEvents::Responses(Events::new(model)),
+            previous_usage: HostedUsage::default(),
+        }
+    }
+
+    pub fn is_websocket(&self) -> bool {
+        matches!(self.reply, Some(StreamReply::Socket(_)))
+    }
+
+    pub fn message_thread_id(&self) -> Option<&str> {
+        match &self.event {
+            ProtocolEvents::Messages(events) => events.message_thread_id(),
+            _ => None,
+        }
+    }
+
+    pub fn gemini_continuation_token(&self) -> Option<HostedGeminiToken> {
+        match &self.event {
+            ProtocolEvents::Gemini(events) => events.continuation,
+            _ => None,
+        }
+    }
+
     pub fn next_sequence_number(&self) -> u64 {
-        self.event.sequence
+        match &self.event {
+            ProtocolEvents::Responses(events) => events.sequence,
+            _ => 0,
+        }
     }
 
     /// Do not measure upstream speed across a relay-imposed pause between text chunks.
     pub fn mark_read_pause(&mut self) {
-        if let Some(at) = self.framing.chunk_at {
-            self.event.generation.mark_read_pause(at);
+        if let (ProtocolEvents::Responses(events), Some(at)) =
+            (&mut self.event, self.framing.chunk_at)
+        {
+            events.generation.mark_read_pause(at);
         }
     }
 
@@ -103,27 +152,44 @@ impl HostedTextStream {
             return Ok(None);
         };
         let parsed = async {
-            let (bytes, received_at) = self.framing.read(&mut reply.response).await?;
-            let mut observation = self.event.observe(&bytes, received_at)?;
-            if let HostedStreamObservation::Usage(usage) = observation {
+            let mut frame = match reply {
+                StreamReply::Http(reply) => {
+                    self.event
+                        .next(&mut self.framing, &mut reply.response)
+                        .await?
+                }
+                StreamReply::Socket(reply) => {
+                    let ProtocolEvents::Responses(events) = &mut self.event else {
+                        unreachable!()
+                    };
+                    let frame = reply.read(events).await?;
+                    self.framing.chunk_at = Some(Instant::now());
+                    frame
+                }
+            };
+            if let HostedStreamObservation::Usage(usage) = frame.observation {
                 if usage == self.previous_usage {
-                    observation = HostedStreamObservation::None;
+                    frame.observation = HostedStreamObservation::None;
                 } else {
                     self.previous_usage = usage;
                 }
             }
-            Ok(HostedStreamFrame { bytes, observation })
+            Ok(frame)
         }
         .await;
         match &parsed {
             Ok(frame) => {
                 if let HostedStreamObservation::Terminal { kind, .. } = frame.observation {
-                    if kind == HostedTerminalKind::Completed {
-                        reply
-                            .lease
-                            .settle_rotation_success_with_latency(crate::gateway::now_ms(), None);
+                    match self.reply.take().expect("active stream reply") {
+                        StreamReply::Http(reply) if kind == HostedTerminalKind::Completed => {
+                            reply.lease.settle_rotation_success_with_latency(
+                                crate::gateway::now_ms(),
+                                None,
+                            );
+                        }
+                        StreamReply::Socket(reply) => reply.finish(kind),
+                        StreamReply::Http(_) => (),
                     }
-                    self.reply.take();
                 }
             }
             Err(_) => {
@@ -131,6 +197,56 @@ impl HostedTextStream {
             }
         }
         parsed.map(Some)
+    }
+}
+
+enum ProtocolEvents {
+    Responses(Events),
+    Messages(native::Messages),
+    Gemini(native::Gemini),
+}
+
+impl ProtocolEvents {
+    async fn next(
+        &mut self,
+        framing: &mut Frames,
+        response: &mut reqwest::Response,
+    ) -> Result<HostedStreamFrame, HostedExecutionError> {
+        use HostedStreamObservation::Usage;
+
+        loop {
+            let Some((bytes, at)) = framing.read(response).await? else {
+                if let Self::Gemini(events) = self
+                    && events.finished()
+                {
+                    return events.finish();
+                }
+                return Err(HostedExecutionError::OutcomeUnknown(
+                    HostedUnknown::MissingTerminal,
+                ));
+            };
+            let observation = match self {
+                Self::Responses(events) => events.observe(&bytes, at)?,
+                Self::Messages(events) => events.observe(&bytes)?,
+                Self::Gemini(events) => {
+                    let progress = events.observe(&bytes)?;
+                    if events.finished() {
+                        // Hold the closing frames for clean EOF, but make their
+                        // usage available even if the connection then breaks.
+                        events.defer(&bytes);
+                        if matches!(progress, Usage(_)) {
+                            return Ok(HostedStreamFrame {
+                                bytes: Bytes::new(),
+                                observation: progress,
+                            });
+                        }
+                        continue;
+                    }
+                    progress
+                }
+            };
+            return Ok(HostedStreamFrame { bytes, observation });
+        }
     }
 }
 
@@ -146,24 +262,31 @@ impl Frames {
     async fn read(
         &mut self,
         response: &mut reqwest::Response,
-    ) -> Result<(Bytes, Instant), HostedExecutionError> {
+    ) -> Result<Option<(Bytes, Instant)>, HostedExecutionError> {
         use HostedExecutionError::OutcomeUnknown;
         loop {
             if self.chunk.is_empty() {
-                self.chunk = tokio::time::timeout(Duration::from_secs(10), response.chunk())
+                let chunk = tokio::time::timeout(Duration::from_secs(10), response.chunk())
                     .await
                     .map_err(|_| OutcomeUnknown(HostedUnknown::ReadTimeout))?
-                    .map_err(|error| OutcomeUnknown(HostedUnknown::read_error(error)))?
-                    .ok_or(OutcomeUnknown(HostedUnknown::MissingTerminal))?;
+                    .map_err(|error| OutcomeUnknown(HostedUnknown::read_error(error)))?;
+                let Some(chunk) = chunk else {
+                    return if self.pending.is_empty() {
+                        Ok(None)
+                    } else {
+                        Err(OutcomeUnknown(HostedUnknown::MissingTerminal))
+                    };
+                };
+                self.chunk = chunk;
                 self.chunk_at = Some(Instant::now());
             }
             if let Some(frame) = self.take()? {
                 // Coalesced events share one timestamp, even if delivery pauses between them.
-                return Ok((
+                return Ok(Some((
                     frame,
                     self.chunk_at
                         .expect("a complete frame read needs a body chunk"),
-                ));
+                )));
             }
         }
     }
@@ -180,7 +303,8 @@ impl Frames {
         } else {
             let old = self.pending.len();
             self.pending.extend_from_slice(prefix);
-            if let Some(end) = sse::event_end_from(&self.pending, old - 1) {
+            let mut cursor = sse::EventCursor::after_incomplete_prefix(old);
+            if let Some(end) = cursor.next(&self.pending).map(<[u8]>::len) {
                 drop(self.chunk.split_to(end - old));
                 self.pending.truncate(end);
                 self.used += end;
@@ -206,6 +330,16 @@ struct Events {
 }
 
 impl Events {
+    fn new(model: String) -> Self {
+        Self {
+            model,
+            id: None,
+            text_delta: false,
+            sequence: 0,
+            generation: Generation::default(),
+        }
+    }
+
     fn observe(
         &mut self,
         frame: &[u8],
@@ -221,18 +355,19 @@ impl Events {
             crate::strict_json::parse(std::str::from_utf8(&data).map_err(|_| INVALID_RESPONSE)?)
                 .map_err(|_| INVALID_RESPONSE)?;
         let kind = value["type"].as_str().ok_or(INVALID_RESPONSE)?;
-        if sse::lines(frame)
-            .filter_map(|line| {
-                line.strip_prefix(b"event:")
-                    .or_else(|| (line == b"event").then_some(b""))
-            })
-            .map(|label| label.strip_prefix(b" ").unwrap_or(label))
-            .last()
-            .is_some_and(|label| !label.is_empty() && label != kind.as_bytes())
-        {
+        if !label_matches(frame, kind) {
             return Err(INVALID_RESPONSE);
         }
-        let observation = self.observe_value(kind, &value, at)?;
+        self.observe_event(kind, &value, at)
+    }
+
+    fn observe_event(
+        &mut self,
+        kind: &str,
+        value: &Value,
+        at: Instant,
+    ) -> Result<HostedStreamObservation, HostedExecutionError> {
+        let observation = self.observe_value(kind, value, at)?;
         self.sequence = self
             .sequence
             .max(value["sequence_number"].as_u64().unwrap_or(self.sequence))
@@ -322,7 +457,7 @@ impl Events {
             usage,
             text_delta: self.text_delta,
             generation: if terminal == HostedTerminalKind::Completed && self.text_delta {
-                self.generation.complete(response, usage[2])
+                self.generation.complete(response, usage.counts[2])
             } else {
                 None
             },
@@ -330,11 +465,34 @@ impl Events {
     }
 }
 
+fn label_matches(frame: &[u8], kind: &str) -> bool {
+    sse::lines(frame)
+        .filter_map(|line| {
+            line.strip_prefix(b"event:")
+                .or_else(|| (line == b"event").then_some(b""))
+        })
+        .map(|label| label.strip_prefix(b" ").unwrap_or(label))
+        .last()
+        .is_none_or(|label| label.is_empty() || label == kind.as_bytes())
+}
+
 fn progress(response: &Value) -> HostedStreamObservation {
     let usage = response_usage(response);
-    if usage == [None; 3] {
+    if usage == HostedUsage::default() {
         HostedStreamObservation::None
     } else {
         HostedStreamObservation::Usage(usage)
     }
+}
+
+/// The Hosted stream pump delivers complete, validated SSE frames to its
+/// transports. Comment-only frames do not produce a WebSocket event.
+pub fn hosted_response_event(frame: &[u8]) -> Result<Option<Value>, HostedExecutionError> {
+    let data = sse::event_data(frame);
+    if data.is_empty() {
+        return Ok(None);
+    }
+    crate::strict_json::parse_slice(&data)
+        .map(Some)
+        .map_err(|_| INVALID_RESPONSE)
 }

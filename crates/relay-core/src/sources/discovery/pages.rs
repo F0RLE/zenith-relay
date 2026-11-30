@@ -45,7 +45,6 @@ async fn read_pages(
     scope: &ManagementHttpScope,
 ) -> Result<BindingCatalog> {
     let protocol = binding.adapter.upstream_protocol(binding.wire_api);
-    let (authorization_name, authorization) = source.authorization_for_binding(binding);
     let mut connector = source.clone();
     let mut endpoint = connector.models_endpoint_for_binding(binding).clone();
     let mut resolved = false;
@@ -54,10 +53,7 @@ async fn read_pages(
     let mut models = Vec::new();
     let mut capabilities = Vec::new();
     for page in 0..MAX_CATALOG_PAGES {
-        let request = client
-            .get(endpoint.clone())
-            .headers(connector.protocol_headers_for_binding(binding))
-            .header(authorization_name.clone(), authorization.clone());
+        let request = connector.model_catalog_request(client, binding, endpoint.clone());
         let (mut response, first_permit) = scope
             .send(client, request, HttpClass::Ordinary)
             .await
@@ -70,10 +66,11 @@ async fn read_pages(
         {
             drop(permit.take());
             if let Some(v1_connector) = connector.with_appended_v1(bindings) {
-                let retry = client
-                    .get(v1_connector.models_endpoint_for_binding(binding).clone())
-                    .headers(v1_connector.protocol_headers_for_binding(binding))
-                    .header(authorization_name.clone(), authorization.clone());
+                let retry = v1_connector.model_catalog_request(
+                    client,
+                    binding,
+                    v1_connector.models_endpoint_for_binding(binding).clone(),
+                );
                 if let Ok((candidate, candidate_permit)) =
                     scope.send(client, retry, HttpClass::Ordinary).await
                 {

@@ -99,6 +99,49 @@ fn response(protocol: WireApi, schema: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn http_json_duplicate_fields_are_rejected_without_dispatch() {
+    let (upstream, observed) = spawn_upstream().await;
+    let (gateway, events) = spawn_gateway(&upstream.base_url, vec![MODEL]).await;
+    let client = reqwest::Client::new();
+    for (path, body) in [
+        (
+            "/v1/responses",
+            format!(
+                r#"{{"model":"synthetic-other","model":"{MODEL}","input":"synthetic"}}"#
+            ),
+        ),
+        (
+            "/v1/images/generations",
+            r#"{"prompt":"synthetic-first","prompt":"synthetic-second"}"#.to_owned(),
+        ),
+        (
+            "/v1/images/edits",
+            r#"{"prompt":"synthetic","images":[{"image_url":"https://example.test/a","\u0069mage_url":"https://example.test/b"}]}"#.to_owned(),
+        ),
+    ] {
+        let response = client
+            .post(format!("{}{path}", gateway.base_url))
+            .bearer_auth(LOCAL_KEY)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        let error: Value = response.json().await.unwrap();
+        assert_eq!(error["error"]["code"], "invalid_request");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("JSON object fields must be unique")
+        );
+    }
+    assert!(observed.requests.lock().unwrap().is_empty());
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn native_json_wire_preserves_schema_order_exact_numbers_and_opaque_extensions() {
     for protocol in [
         WireApi::Responses,
@@ -152,7 +195,9 @@ async fn native_json_wire_preserves_schema_order_exact_numbers_and_opaque_extens
         let request = request(protocol, &schema);
         let send = reqwest::Client::new().post(format!("{}{}", gateway.base_url, path(protocol)));
         let send = match protocol {
-            WireApi::Messages => send.header("x-api-key", LOCAL_KEY),
+            WireApi::Messages => send
+                .header("x-api-key", LOCAL_KEY)
+                .header("anthropic-version", "2026-10-21"),
             WireApi::Gemini | WireApi::GeminiInteractions => {
                 send.header("x-goog-api-key", LOCAL_KEY)
             }
@@ -194,6 +239,7 @@ async fn native_json_wire_preserves_schema_order_exact_numbers_and_opaque_extens
             }
             WireApi::Messages => {
                 assert_eq!(headers["x-api-key"], SOURCE_KEY);
+                assert_eq!(headers["anthropic-version"], "2026-10-21");
                 assert!(headers.get(AUTHORIZATION).is_none());
             }
             WireApi::Gemini | WireApi::GeminiInteractions => {

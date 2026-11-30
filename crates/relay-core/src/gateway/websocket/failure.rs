@@ -1,7 +1,11 @@
-use super::super::errors::RateLimitBodyHint;
+use super::super::errors::{
+    RateLimitBodyHint, RejectionBody, classify_rejection, effective_upstream_failure,
+};
+use super::super::request::CODEX_MEMORY_DISABLED_MESSAGE;
 use super::*;
 use crate::ErrorOrigin;
 use crate::error_codes;
+use crate::runtime::CodexBackgroundTask;
 
 pub(super) async fn send_gateway_error(
     downstream: &mut WebSocket,
@@ -95,17 +99,13 @@ pub(super) struct GatewayFailure {
 }
 
 impl GatewayFailure {
-    pub(super) fn blocked_memory(kind: &str) -> Option<Self> {
-        let category = match kind {
-            "memory_extraction" => error_codes::CODEX_BACKGROUND_BLOCKED_MEMORY_EXTRACTION,
-            "memory_consolidation" => error_codes::CODEX_BACKGROUND_BLOCKED_MEMORY_CONSOLIDATION,
-            _ => return None,
-        };
-        Some(Self {
+    pub(super) fn blocked_memory(kind: CodexBackgroundTask) -> Option<Self> {
+        let status = kind.blocked_status();
+        (!status.is_success()).then_some(Self {
             upstream_error: None,
-            status: StatusCode::FORBIDDEN,
-            category,
-            message: "This memory stage is disabled in Relay",
+            status,
+            category: kind.blocked_code(),
+            message: CODEX_MEMORY_DISABLED_MESSAGE,
             retry_at_ms: None,
             origin: ErrorOrigin::Relay,
         })
@@ -131,7 +131,7 @@ impl GatewayFailure {
         self
     }
 
-    pub(super) fn with_retry_headers(mut self, headers: &HeaderMap) -> Self {
+    fn with_retry_headers(mut self, headers: &HeaderMap) -> Self {
         if self.status == StatusCode::TOO_MANY_REQUESTS {
             let now = std::time::SystemTime::now();
             let retry_at = crate::transport::retry_after_ms(headers, now)
@@ -152,12 +152,8 @@ impl GatewayFailure {
     }
 
     pub(super) fn apply_degraded_route_policy(mut self, runtime: &GatewayRuntime) -> Self {
-        let category = runtime.effective_upstream_category(self.category);
-        if category != self.category {
-            self.status = super::super::errors::canonical_upstream_status(self.status, category);
-            self.message = super::super::errors::upstream_failure_message(category);
-            self.category = category;
-        }
+        (self.status, self.category, self.message) =
+            effective_upstream_failure(runtime, self.status, self.category, self.message);
         self
     }
 
@@ -318,44 +314,34 @@ impl GatewayFailure {
         upstream_error_body: Option<&[u8]>,
         origin: ErrorOrigin,
     ) -> Self {
-        let classification =
-            super::super::errors::classify_upstream_error(status, upstream_error_body);
-        let failure = Self::classified(status, classification.category, origin)
-            .with_upstream_error(upstream_error_body.map(|error_body| {
-                crate::usage::UpstreamErrorDetails::from_response_body(
-                    Some(status.as_u16()),
-                    error_body,
-                )
-            }));
-        if failure.status == StatusCode::TOO_MANY_REQUESTS {
-            return failure.with_retry_hint(
-                upstream_error_body
-                    .map(rate_limit_body_hint)
-                    .unwrap_or_default(),
-            );
-        }
-        failure
+        Self::upstream_rejection(
+            status,
+            &RejectionBody::from_optional(upstream_error_body),
+            None,
+            origin,
+        )
     }
 
-    pub(super) fn upstream_status_with_headers(
+    pub(super) fn upstream_rejection(
         status: StatusCode,
-        upstream_error_body: Option<&[u8]>,
-        headers: &HeaderMap,
+        body: &RejectionBody<'_>,
+        headers: Option<&HeaderMap>,
         origin: ErrorOrigin,
     ) -> Self {
-        let classification = super::super::errors::classify_upstream_error_with_headers(
-            status,
-            upstream_error_body,
-            headers,
-        );
-        let mut failure =
-            Self::upstream_status(status, upstream_error_body, origin).with_retry_headers(headers);
-        failure.status =
-            super::super::errors::canonical_upstream_status(status, classification.category);
-        failure.category = classification.category;
-        failure.message = classification.message;
-        if classification.category == error_codes::UPSTREAM_INVALID_WORKSPACE {
-            failure.retry_at_ms = None;
+        let classification = classify_rejection(status, body, headers);
+        let mut failure = Self::classified(status, classification.category, origin)
+            .with_upstream_error(
+                body.is_present()
+                    .then(|| body.error_details(Some(status.as_u16()))),
+            );
+        if headers.is_some() {
+            failure.message = classification.message;
+        }
+        if failure.status == StatusCode::TOO_MANY_REQUESTS {
+            failure = failure.with_retry_hint(body.retry_hint());
+            if let Some(headers) = headers {
+                failure = failure.with_retry_headers(headers);
+            }
         }
         failure
     }

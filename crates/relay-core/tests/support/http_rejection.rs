@@ -532,15 +532,20 @@ async fn compact_missing_owned_response_never_sends_opaque_id_to_another_account
 
 #[tokio::test]
 async fn stale_http_response_affinity_resets_before_quota_routing() {
-    assert_stale_http_continuation(false).await;
+    assert_stale_http_continuation(false, false).await;
+}
+
+#[tokio::test]
+async fn stale_http_buffered_sse_response_replays_before_output() {
+    assert_stale_http_continuation(true, false).await;
 }
 
 #[tokio::test]
 async fn stale_http_sse_response_replays_before_output() {
-    assert_stale_http_continuation(true).await;
+    assert_stale_http_continuation(true, true).await;
 }
 
-async fn assert_stale_http_continuation(sse_failure: bool) {
+async fn assert_stale_http_continuation(sse_failure: bool, client_stream: bool) {
     let (fallback_upstream, fallback_state) =
         spawn_upstream(vec![success_reply("fallback-response")]).await;
     let (owner_upstream, owner_state) = spawn_upstream(vec![
@@ -557,7 +562,11 @@ async fn assert_stale_http_continuation(sse_failure: bool) {
                 "code": "previous_response_not_found"
             }}),
         ) },
-        success_reply("recovered-response"),
+        if client_stream {
+            successful_sse_reply()
+        } else {
+            success_reply("recovered-response")
+        },
     ])
     .await;
     let authority = Arc::new(TokenAuthority::new(4).unwrap());
@@ -595,23 +604,35 @@ async fn assert_stale_http_continuation(sse_failure: bool) {
         .unwrap();
     assert_eq!(first["id"], "stale-response");
 
-    let recovered: Value = client
+    let recovered = client
         .post(format!("{}/v1/responses", gateway.base_url))
         .bearer_auth(LOCAL_KEY)
         .json(&json!({
             "model": MODEL,
             "input": "continue after stale binding",
-            "previous_response_id": first["id"]
+            "previous_response_id": first["id"],
+            "stream": client_stream
         }))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    assert_eq!(recovered["id"], "recovered-response");
+    assert_eq!(recovered.status(), StatusCode::OK);
+    if client_stream {
+        assert_eq!(
+            header(recovered.headers(), "content-type").as_deref(),
+            Some("text/event-stream")
+        );
+        let body = recovered.text().await.unwrap();
+        assert!(body.contains("\"delta\":\"ok\""));
+        assert!(body.contains("response.completed"));
+        assert!(!body.contains("response.failed"));
+    } else {
+        let body: Value = recovered.json().await.unwrap();
+        assert_eq!(body["id"], "recovered-response");
+    }
     let requests = owner_state.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].body["previous_response_id"], first["id"]);
     assert!(requests[2].body.get("previous_response_id").is_none());
     assert_eq!(requests[2].body["input"][0]["content"][0]["text"], "start");
     assert_eq!(
@@ -623,6 +644,7 @@ async fn assert_stale_http_continuation(sse_failure: bool) {
     let events = events.lock().unwrap();
     assert_eq!(events.len(), 3);
     assert!(events[0].success);
+    assert_eq!(events[1].request_id, events[2].request_id);
     assert_eq!(
         events[1].error_category.as_deref(),
         Some("response_affinity_miss")

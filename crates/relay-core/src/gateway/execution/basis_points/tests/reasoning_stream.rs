@@ -90,7 +90,7 @@ fn expected_content() -> Value {
 #[test]
 fn synthetic_bps_reasoning_stream_reaches_messages_with_edit_tool() {
     let native = response();
-    let bytes = synthetic_stream(&serde_json::to_vec(&native).unwrap()).unwrap();
+    let bytes = synthetic_stream(&native).unwrap();
     assert_messages_stream(&bytes, &native, expected_content());
 }
 
@@ -135,7 +135,7 @@ fn bps_reasoning_stream_preserves_text_order_and_opaque_only_tool_replay() {
             native["output"][0]["summary"] = json!([]);
             expected.as_array_mut().unwrap().drain(..2);
         }
-        let bytes = synthetic_stream(&serde_json::to_vec(&native).unwrap()).unwrap();
+        let bytes = synthetic_stream(&native).unwrap();
         assert_messages_stream(&bytes, &native, expected);
     }
 }

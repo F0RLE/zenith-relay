@@ -1,0 +1,325 @@
+use crate::protocol::token_counts::messages_total_input;
+use serde_json::{Map, Value, json};
+
+type Counts = [Option<i64>; 3];
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HostedUsage {
+    // Input includes cache reads and writes. Output already includes reasoning.
+    pub(super) counts: Counts,
+    pub(super) writes: CacheWrites,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum CacheWrites {
+    #[default]
+    Unreported,
+    None,
+    Invalid,
+    Observed {
+        total: i64,
+        lifetimes: Option<WriteLifetimes>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct WriteLifetimes {
+    short: (&'static str, i64),
+    long: (&'static str, i64),
+}
+
+impl HostedUsage {
+    pub(super) fn without_writes(counts: Counts) -> Self {
+        Self {
+            counts,
+            ..Self::default()
+        }
+    }
+
+    /// Writes are valued separately against the admitted tariff in Hosted.
+    /// Do not pass their input through the ordinary three-counter meter.
+    pub fn billable(self) -> Counts {
+        match self.writes {
+            CacheWrites::None | CacheWrites::Unreported => self.counts,
+            _ => [None, None, self.counts[2]],
+        }
+    }
+
+    /// Sent to settlement; a confirmed zero is not an omitted counter.
+    pub fn cache_write_observation(self) -> Option<Value> {
+        if self.writes == CacheWrites::None {
+            return Some(json!({"state":"zero"}));
+        }
+        self.cache_write_evidence()
+    }
+
+    pub(super) fn cache_write_evidence(self) -> Option<Value> {
+        let CacheWrites::Observed { total, lifetimes } = self.writes else {
+            return (self.writes == CacheWrites::Invalid).then(|| json!({"state":"invalid"}));
+        };
+        let [input, cached, _] = self.counts;
+        let ordinary = input.zip(cached).map(|(i, c)| i - c - total);
+        let by_ttl = lifetimes
+            .map(|v| json!({(v.short.0):v.short.1.to_string(),(v.long.0):v.long.1.to_string()}));
+        Some(json!({
+            "state":"unpriced",
+            "input_tokens":input.map(|n| n.to_string()),
+            "cached_tokens":cached.map(|n| n.to_string()),
+            "ordinary_tokens":ordinary.map(|n| n.to_string()),
+            "write_tokens":total.to_string(),
+            "by_ttl":by_ttl,
+        }))
+    }
+}
+
+pub(super) fn counter(usage: &Map<String, Value>, field: &str) -> Option<Option<i64>> {
+    counter_value(usage.get(field))
+}
+
+// Optional counters may be absent; malformed counters are not zero.
+pub(super) fn counter_value(value: Option<&Value>) -> Option<Option<i64>> {
+    match value {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => Some(Some(value.as_i64().filter(|n| *n >= 0)?)),
+    }
+}
+
+enum WriteWire {
+    Responses,
+    Messages,
+}
+
+impl WriteWire {
+    fn writes(self, usage: &Map<String, Value>) -> CacheWrites {
+        self.read(usage).unwrap_or(CacheWrites::Invalid)
+    }
+
+    fn read(self, usage: &Map<String, Value>) -> Option<CacheWrites> {
+        let (aggregate, detail, (short, short_ttl), (long, long_ttl)) = match self {
+            Self::Responses => (
+                "cache_write_tokens",
+                "cache_write_tokens_details",
+                ("ttl_30m_tokens", "30m"),
+                ("ttl_12h_tokens", "12h"),
+            ),
+            Self::Messages => (
+                "cache_creation_input_tokens",
+                "cache_creation",
+                ("ephemeral_5m_input_tokens", "5m"),
+                ("ephemeral_1h_input_tokens", "1h"),
+            ),
+        };
+        let aggregate = counter(usage, aggregate)?;
+        let (total, lifetimes) = match usage.get(detail).filter(|v| !v.is_null()) {
+            None => match aggregate {
+                Some(total) => (total, None),
+                None => return Some(CacheWrites::Unreported),
+            },
+            Some(detail) => {
+                let detail = detail.as_object()?;
+                if detail.keys().any(|key| key != short && key != long) {
+                    return None;
+                }
+                let (s, l) = (counter(detail, short)??, counter(detail, long)??);
+                let total = s.checked_add(l)?;
+                if aggregate.is_some_and(|n| n != total) {
+                    return None;
+                }
+                (
+                    total,
+                    Some(WriteLifetimes {
+                        short: (short_ttl, s),
+                        long: (long_ttl, l),
+                    }),
+                )
+            }
+        };
+        Some(if total == 0 {
+            CacheWrites::None
+        } else {
+            CacheWrites::Observed { total, lifetimes }
+        })
+    }
+}
+
+impl CacheWrites {
+    fn total(self) -> Option<i64> {
+        match self {
+            Self::Observed { total, .. } => Some(total),
+            Self::None | Self::Unreported => Some(0),
+            Self::Invalid => None,
+        }
+    }
+
+    fn unknown_input(self, output: Option<i64>) -> HostedUsage {
+        HostedUsage {
+            counts: [None, None, output],
+            writes: Self::Invalid,
+        }
+    }
+}
+
+pub fn response_usage(value: &Value) -> HostedUsage {
+    let Some(usage) = value["usage"].as_object() else {
+        return HostedUsage::default();
+    };
+    let output = counter(usage, "output_tokens").flatten();
+    let (cached, writes) = match usage.get("input_tokens_details") {
+        None | Some(Value::Null) => (Some(None), CacheWrites::Unreported),
+        Some(Value::Object(details)) => (
+            counter(details, "cached_tokens"),
+            WriteWire::Responses.writes(details),
+        ),
+        Some(_) => (None, CacheWrites::Invalid),
+    };
+    let Some(input) = counter(usage, "input_tokens") else {
+        return writes.unknown_input(output);
+    };
+    if input
+        .zip(output)
+        .zip(counter(usage, "total_tokens").flatten())
+        .is_some_and(|((i, o), total)| i.checked_add(o) != Some(total))
+    {
+        return writes.unknown_input(None);
+    }
+    let (Some(cached), Some(written)) = (cached, writes.total()) else {
+        return writes.unknown_input(output);
+    };
+    if input.is_some_and(|i| cached.unwrap_or(0) > i || written > i - cached.unwrap_or(0)) {
+        return writes.unknown_input(output);
+    }
+    HostedUsage {
+        counts: [input, cached.filter(|_| input.is_some()), output],
+        writes,
+    }
+}
+
+pub(super) fn messages_usage(value: &Value) -> Option<HostedUsage> {
+    let usage = value.as_object()?;
+    let output = counter(usage, "output_tokens")?;
+    let writes = WriteWire::Messages.writes(usage);
+    let (Some(input), Some(read), Some(written)) = (
+        counter(usage, "input_tokens"),
+        counter(usage, "cache_read_input_tokens"),
+        writes.total(),
+    ) else {
+        return Some(writes.unknown_input(output));
+    };
+    // If a write is present, the absent cache-read side of this snapshot
+    // cannot determine total input. Retain the measured write buckets alone.
+    if read.is_none() && written != 0 {
+        return Some(HostedUsage {
+            counts: [None, None, output],
+            writes,
+        });
+    }
+    let read = read.unwrap_or(0);
+    let total = messages_total_input(
+        input.map(i64::cast_unsigned),
+        Some(read.cast_unsigned()),
+        Some(written.cast_unsigned()),
+    )
+    .and_then(|n| i64::try_from(n).ok());
+    if input.is_some() && total.is_none() {
+        return Some(writes.unknown_input(output));
+    }
+    Some(HostedUsage {
+        counts: [total, total.map(|_| read), output],
+        writes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openai_write_lifetimes_are_disjoint_from_reads_and_ordinary_input() {
+        let usage = response_usage(&json!({"usage":{
+            "input_tokens":12000,"output_tokens":50,"total_tokens":12050,
+            "input_tokens_details":{"cached_tokens":4000,"cache_write_tokens":7000,
+                "cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}}
+        }}));
+        assert_eq!(usage.billable(), [None, None, Some(50)]);
+        assert_eq!(
+            usage.cache_write_evidence(),
+            Some(
+                json!({"state":"unpriced","input_tokens":"12000","cached_tokens":"4000",
+                "ordinary_tokens":"1000","write_tokens":"7000","by_ttl":{"30m":"3000","12h":"4000"}})
+            )
+        );
+    }
+
+    #[test]
+    fn missing_ttl_is_not_guessed_and_inconsistent_writes_are_not_billable() {
+        for details in [
+            json!({"cached_tokens":4,"cache_write_tokens":7}),
+            json!({"cached_tokens":4,"cache_write_tokens":6,
+                "cache_write_tokens_details":{"ttl_30m_tokens":2,"ttl_12h_tokens":3}}),
+            json!({"cached_tokens":4,"cache_write_tokens":-1}),
+            json!({"cached_tokens":4,"cache_write_tokens":4,
+                "cache_write_tokens_details":{"ttl_30m_tokens":4,"ttl_other_tokens":0}}),
+        ] {
+            let usage = response_usage(&json!({"usage":{
+                "input_tokens":10,"output_tokens":2,"input_tokens_details":details
+            }}));
+            assert_eq!(usage.billable(), [None, None, Some(2)]);
+            assert_eq!(
+                usage.cache_write_evidence(),
+                Some(json!({"state":"invalid"}))
+            );
+        }
+        let usage = response_usage(&json!({"usage":{
+            "input_tokens":10,"output_tokens":2,"input_tokens_details":{"cached_tokens":4,"cache_write_tokens":6}
+        }}));
+        assert_eq!(usage.cache_write_evidence().unwrap()["by_ttl"], Value::Null);
+        assert_eq!(usage.billable(), [None, None, Some(2)]);
+    }
+
+    #[test]
+    fn confirmed_zero_and_omitted_writes_are_distinct() {
+        let mut response = json!({"usage":{
+            "input_tokens":10,"input_tokens_details":{"cached_tokens":4},"output_tokens":2
+        }});
+        let omitted = response_usage(&response);
+        assert!(omitted.cache_write_observation().is_none());
+        response["usage"]["input_tokens_details"]["cache_write_tokens"] = json!(0);
+        let zero = response_usage(&response);
+        assert_eq!(zero.billable(), omitted.billable());
+        assert_eq!(
+            zero.cache_write_observation(),
+            Some(json!({"state":"zero"}))
+        );
+    }
+
+    #[test]
+    fn claude_reported_input_excludes_read_and_written_tokens() {
+        let usage = messages_usage(&json!({
+            "input_tokens":3,"cache_read_input_tokens":5,"cache_creation_input_tokens":7,
+            "cache_creation":{"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":5},
+            "output_tokens":11
+        }))
+        .unwrap();
+        assert_eq!(usage.billable(), [None, None, Some(11)]);
+        assert_eq!(
+            usage.cache_write_evidence(),
+            Some(
+                json!({"state":"unpriced","input_tokens":"15","cached_tokens":"5",
+                "ordinary_tokens":"3","write_tokens":"7","by_ttl":{"5m":"2","1h":"5"}})
+            )
+        );
+    }
+
+    #[test]
+    fn claude_input_overflow_retains_measured_output_only() {
+        let usage = messages_usage(&json!({
+            "input_tokens":i64::MAX,"cache_read_input_tokens":1,"output_tokens":2
+        }))
+        .unwrap();
+        assert_eq!(usage.billable(), [None, None, Some(2)]);
+        assert_eq!(
+            usage.cache_write_observation(),
+            Some(json!({"state":"invalid"}))
+        );
+    }
+}

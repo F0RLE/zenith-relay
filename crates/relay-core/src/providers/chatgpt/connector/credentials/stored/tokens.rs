@@ -1,6 +1,18 @@
 use super::super::error::{CredentialError, CredentialErrorCode};
+use super::super::wire::validate_oauth_tokens;
 use super::{CredentialRefresh, StoredCodexCredentials};
-use crate::accounts::{TokenRefresh, TokenSet};
+use crate::accounts::{TokenMaterial, TokenRefresh, TokenSet, decode_unverified_jwt_payload};
+
+pub(super) fn stored_oauth_material(
+    mut tokens: TokenMaterial,
+) -> Result<TokenMaterial, CredentialError> {
+    validate_oauth_tokens(&tokens)?;
+    tokens.expires_at_ms = tokens.expires_at_ms.or_else(|| {
+        let claims: serde_json::Value = decode_unverified_jwt_payload(&tokens.access_token)?;
+        claims.get("exp")?.as_u64()?.checked_mul(1_000)
+    });
+    Ok(tokens.without_blank_grants())
+}
 
 impl StoredCodexCredentials {
     pub fn refresh_is_paused(&self, now_ms: u64) -> bool {
@@ -27,30 +39,18 @@ impl StoredCodexCredentials {
     }
 
     pub fn to_token_set(&self) -> Result<TokenSet, CredentialError> {
-        TokenSet::new(
-            self.access_token.clone(),
-            self.refresh_token.clone(),
-            self.id_token.clone(),
-            self.expires_at_ms,
-            self.issued_at_ms,
-            self.generation,
+        TokenSet::from_material(self.tokens.clone(), self.issued_at_ms, self.generation).map_err(
+            |_| {
+                CredentialError::new(
+                    CredentialErrorCode::InvalidSecret,
+                    "stored ChatGPT token set is invalid",
+                )
+            },
         )
-        .map_err(|_| {
-            CredentialError::new(
-                CredentialErrorCode::InvalidSecret,
-                "stored ChatGPT token set is invalid",
-            )
-        })
     }
 
     pub fn to_token_refresh(&self) -> Result<TokenRefresh, CredentialError> {
-        TokenRefresh::new(
-            self.access_token.clone(),
-            self.refresh_token.clone(),
-            self.id_token.clone(),
-            self.expires_at_ms,
-        )
-        .map_err(|_| {
+        TokenRefresh::from_material(self.tokens.clone()).map_err(|_| {
             CredentialError::new(
                 CredentialErrorCode::InvalidSecret,
                 "stored ChatGPT token refresh is invalid",
@@ -59,17 +59,8 @@ impl StoredCodexCredentials {
     }
 
     pub fn with_token_set(&self, tokens: &TokenSet) -> Result<Self, CredentialError> {
-        self.rebuild_with_token_material(
-            tokens.access_token().to_string(),
-            tokens
-                .refresh_token()
-                .map(str::to_string)
-                .or_else(|| self.refresh_token.clone()),
-            tokens
-                .id_token()
-                .map(str::to_string)
-                .or_else(|| self.id_token.clone()),
-            tokens.expires_at_ms(),
+        self.with_replacement_tokens(
+            tokens.material().clone(),
             tokens.issued_at_ms(),
             tokens.generation(),
         )
@@ -80,69 +71,31 @@ impl StoredCodexCredentials {
         refresh: CredentialRefresh,
         issued_at_ms: u64,
     ) -> Result<Self, CredentialError> {
-        let CredentialRefresh {
-            siwc,
-            access_token,
-            refresh_token,
-            id_token,
-            expires_at_ms,
-        } = refresh;
-        if self
-            .siwc
-            .as_ref()
-            .map(|r| (&r.client_id, &r.subject, &r.host_id))
-            != siwc
-                .as_ref()
-                .map(|r| (&r.client_id, &r.subject, &r.host_id))
-        {
+        let CredentialRefresh { siwc, tokens } = refresh;
+        if !self.matches_siwc_registration_identity(siwc.as_ref()) {
             return Err(CredentialError::new(
                 CredentialErrorCode::InvalidSecret,
                 "SIWC refresh changed registration identity",
             ));
         }
-        self.rebuild_with_token_material(
-            access_token,
-            refresh_token.or_else(|| self.refresh_token.clone()),
-            id_token.or_else(|| self.id_token.clone()),
-            expires_at_ms,
-            issued_at_ms,
-            self.generation.saturating_add(1),
-        )
-        .and_then(|credentials| credentials.with_siwc_registration(siwc))
+        self.with_replacement_tokens(tokens, issued_at_ms, self.generation.saturating_add(1))
+            .and_then(|credentials| credentials.with_siwc_registration(siwc))
     }
 
-    fn rebuild_with_token_material(
+    fn with_replacement_tokens(
         &self,
-        access_token: String,
-        refresh_token: Option<String>,
-        id_token: Option<String>,
-        expires_at_ms: Option<u64>,
+        tokens: TokenMaterial,
         issued_at_ms: u64,
         generation: u64,
     ) -> Result<Self, CredentialError> {
-        let mut updated = Self::new(
-            &self.local_account_id,
-            access_token,
-            refresh_token,
-            id_token,
-            expires_at_ms,
+        let tokens = stored_oauth_material(tokens.retaining_grants_from(&self.tokens))?;
+        Ok(Self {
+            profile: self.profile.clone(),
+            tokens,
+            siwc: self.siwc.clone(),
             issued_at_ms,
             generation,
-            self.email.clone(),
-            self.provider_account_id.clone(),
-            self.provider_user_id.clone(),
-            self.organization_id.clone(),
-            self.plan_type.clone(),
-            self.account_is_fedramp,
-        )?
-        .with_oauth_client_kind(self.oauth_client_kind)
-        .with_proxy_route(self.proxy_url.clone(), self.bypass_common_proxy)?;
-        updated.agent_identity = self.agent_identity.clone();
-        updated.siwc = self.siwc.clone();
-        updated.basis_points_headers = self.basis_points_headers.clone();
-        updated.phone = self.phone.clone();
-        updated.password = self.password.clone();
-        updated.totp_secret = self.totp_secret.clone();
-        Ok(updated)
+            refresh_retry: None,
+        })
     }
 }

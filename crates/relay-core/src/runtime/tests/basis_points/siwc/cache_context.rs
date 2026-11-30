@@ -374,10 +374,14 @@ async fn siwc_websocket_http_bridge_keeps_cache_context_across_tool_history() {
     let siwc = AccessServer::start(json!([]), false).await;
     let native = AccessServer::start(json!([]), false).await;
     siwc.state.stream_generations.store(true, Ordering::SeqCst);
-    *crate::poison::mutex(&siwc.state.generation_body) = json!({
+    let first = json!({
         "id":"synthetic-siwc-ws-cache","status":"completed","model":"gpt-test",
         "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Synthetic reply"}]}]
     });
+    let mut second = first.clone();
+    second["id"] = json!("synthetic-siwc-ws-cache-next");
+    crate::poison::mutex(&siwc.state.generation_replies)
+        .extend([(StatusCode::OK, first), (StatusCode::OK, second)]);
     let mut runtime = runtime(&siwc, &native).await;
     {
         let mut scheduler = runtime.lock_scheduler();

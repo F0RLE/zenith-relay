@@ -23,7 +23,7 @@ async fn short_overlap_reuses_the_retained_lane_after_its_owner_finishes() {
     let (next, waited_ms) = waiting.await;
     assert_eq!(waited_ms, 75);
     assert!(next.authority.as_ref() == Some(&authority(7)));
-    assert_eq!(crate::poison::mutex(&store.lanes).len(), 1);
+    assert_eq!(crate::poison::read(&store.lanes).len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -36,7 +36,7 @@ async fn cancelled_waiter_does_not_steal_or_discard_the_active_lane() {
     assert!(waiting.as_mut().now_or_never().is_none());
     drop(waiting);
     assert_eq!(
-        Arc::strong_count(&crate::poison::mutex(&store.lanes)[&key]),
+        Arc::strong_count(&crate::poison::read(&store.lanes)[&key]),
         2
     );
     drop(owner);
@@ -66,23 +66,57 @@ async fn queued_turns_retain_fifo_ownership_without_blocking_other_sessions() {
     assert!(second_owner.authority.as_ref() == Some(&authority(9)));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_borrowers_share_one_replacement_for_an_expired_lane() {
+    let store = Arc::new(SocketStore::default());
+    let key = [3; 32];
+    let mut expired = store.acquire(key).unwrap();
+    expired.bind(authority(7));
+    expired.touched = Instant::now() - IDLE_TTL;
+    drop(expired);
+    let gate = Arc::new(tokio::sync::Barrier::new(4));
+    let mut workers = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let (store, gate) = (store.clone(), gate.clone());
+        workers.spawn(async move {
+            gate.wait().await;
+            let (mut lane, _) = store.acquire_or_isolate(Some(key)).await;
+            if lane.reset_reason == Some(ConnectionResetReason::SessionExpired) {
+                assert!(lane.authority.is_none());
+                lane.bind(authority(9));
+                lane.reset_reason = None;
+                true
+            } else {
+                assert!(lane.authority.as_ref() == Some(&authority(9)));
+                false
+            }
+        });
+    }
+    let mut replacements = 0;
+    while let Some(result) = workers.join_next().await {
+        replacements += usize::from(result.unwrap());
+    }
+    assert_eq!(replacements, 1);
+    assert_eq!(crate::poison::read(&store.lanes).len(), 1);
+}
+
 #[test]
 fn pending_borrowers_pin_idle_lanes_against_expiry_and_capacity_eviction() {
     let store = SocketStore::default();
     let key = [5; 32];
     let mut owner = store.acquire(key).unwrap();
     owner.touched = Instant::now() - IDLE_TTL;
-    let borrower = Arc::clone(&crate::poison::mutex(&store.lanes)[&key]);
+    let borrower = Arc::clone(&crate::poison::read(&store.lanes)[&key]);
     let owners: Vec<_> = (0..MAX_SESSIONS - 1)
         .map(|index| store.acquire(planner::fingerprint(&json!(index))).unwrap())
         .collect();
     drop(owner);
     let next = [6; 32];
     assert!(store.acquire(next).is_none());
-    assert!(crate::poison::mutex(&store.lanes).contains_key(&key));
+    assert!(crate::poison::read(&store.lanes).contains_key(&key));
     drop(borrower);
     assert!(store.acquire(next).is_some());
-    assert!(!crate::poison::mutex(&store.lanes).contains_key(&key));
+    assert!(!crate::poison::read(&store.lanes).contains_key(&key));
     drop(owners);
 }
 
@@ -114,7 +148,7 @@ async fn memory_and_background_work_keep_their_own_reusable_lanes() {
     assert!(next_memory.authority.as_ref() == Some(&authority(10)));
     assert!(chat.authority.is_none());
     assert!(background.authority.is_none());
-    assert_eq!(crate::poison::mutex(&store.lanes).len(), 3);
+    assert_eq!(crate::poison::read(&store.lanes).len(), 3);
 }
 
 #[test]

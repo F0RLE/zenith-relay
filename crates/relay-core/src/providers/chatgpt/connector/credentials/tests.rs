@@ -329,6 +329,136 @@ fn native_secret_json_round_trips_after_restart() {
 }
 
 #[test]
+fn credential_storage_keeps_v1_wire_shape_and_accepts_legacy_defaults() {
+    use serde_json::json;
+
+    let current = json!({
+        "version": 1,
+        "oauthClientKind": "codex",
+        "localAccountId": "relay_account_1",
+        "accessToken": ACCESS,
+        "refreshToken": REFRESH,
+        "idToken": ID_TOKEN,
+        "expiresAtMs": 1,
+        "issuedAtMs": 0,
+        "generation": 7,
+        "email": EMAIL,
+        "providerAccountId": PROVIDER_ACCOUNT,
+        "providerUserId": "provider-user-secret-id",
+        "organizationId": "provider-org-secret-id",
+        "planType": "plus",
+        "accountIsFedramp": false,
+        "proxyUrl": PROXY,
+        "bypassCommonProxy": false,
+        "agentIdentity": null,
+        "basisPointsHeaders": null,
+    });
+    assert_eq!(fixture().to_secret_json().unwrap(), current.to_string());
+
+    let mut legacy = current;
+    for field in [
+        "oauthClientKind",
+        "proxyUrl",
+        "bypassCommonProxy",
+        "agentIdentity",
+        "basisPointsHeaders",
+    ] {
+        legacy.as_object_mut().unwrap().shift_remove(field);
+    }
+    let stored = StoredCodexCredentials::from_secret_json(&legacy.to_string()).unwrap();
+    let expected = fixture().with_proxy_url(None).unwrap();
+    assert!(stored.matches_snapshot(&expected));
+
+    legacy["unexpected"] = json!(true);
+    assert_eq!(
+        StoredCodexCredentials::from_secret_json(&legacy.to_string())
+            .unwrap_err()
+            .code,
+        CredentialErrorCode::InvalidSecret
+    );
+}
+
+#[test]
+fn snapshot_and_rotation_grant_match_different_state() {
+    let before = siwc_fixture();
+    let settings = before
+        .clone()
+        .with_proxy_url(Some(PROXY.into()))
+        .unwrap()
+        .replace_login_notes(
+            "new-note@example.test".into(),
+            "".into(),
+            "".into(),
+            "".into(),
+        )
+        .unwrap();
+    assert!(before.matches_refresh_grant(&settings));
+    assert!(!before.matches_snapshot(&settings));
+
+    let new_generation = before
+        .with_token_set(
+            &TokenSet::new(
+                before.access_token(),
+                before.refresh_token().map(str::to_owned),
+                before.id_token().map(str::to_owned),
+                before.expires_at_ms(),
+                before.issued_at_ms(),
+                before.generation() + 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(!before.matches_refresh_grant(&new_generation));
+    assert!(!before.matches_snapshot(&new_generation));
+}
+
+#[test]
+fn rotation_rejects_another_siwc_host_but_accepts_updated_grant_metadata() {
+    let store = CredentialStore::from_backend(MemorySecrets::default());
+    let before = siwc_fixture();
+    let replacement = before
+        .with_token_set(
+            &TokenSet::new("rotated-access", None, None, Some(1_000_000), 10, 2).unwrap(),
+        )
+        .unwrap();
+    let mut registration = before.siwc_registration().unwrap().clone();
+    registration.earliest_refresh_at_ms = Some(100);
+    let updated = replacement
+        .clone()
+        .with_siwc_registration(Some(registration.clone()))
+        .unwrap();
+    registration.host_id = "urn:uuid:synthetic-foreign-host".into();
+    let foreign = replacement
+        .with_siwc_registration(Some(registration))
+        .unwrap();
+    store.save(&before).unwrap();
+    store
+        .checkpoint_token_rotation(&before, Some(&foreign))
+        .unwrap();
+    assert_eq!(
+        store.recover_token_rotation(&before).unwrap_err().code,
+        CredentialErrorCode::RotationCheckpointInvalid
+    );
+    assert!(
+        store
+            .require(before.local_account_id())
+            .unwrap()
+            .matches_snapshot(&before)
+    );
+
+    store
+        .checkpoint_token_rotation(&before, Some(&updated))
+        .unwrap();
+    assert!(
+        store
+            .recover_token_rotation(&before)
+            .unwrap()
+            .unwrap()
+            .matches_snapshot(&updated)
+    );
+}
+
+#[test]
 fn token_set_merge_preserves_private_identity_metadata() {
     let credentials = fixture();
     let tokens = TokenSet::new("new-access", None, None, Some(9_000), 2_000, 8).unwrap();
@@ -382,6 +512,87 @@ fn credential_refresh_preserves_private_identity_metadata() {
     assert_eq!(updated.proxy_url(), Some(PROXY));
     assert_eq!(updated.issued_at_ms(), 2_000);
     assert_eq!(updated.generation(), 8);
+}
+
+#[tokio::test]
+async fn durable_and_runtime_rotation_retain_the_same_grants() {
+    use crate::accounts::{
+        AccountAuthState, PrepareStatus, TOKEN_REFRESH_SKEW_MS, TokenAuthority, TokenRefresh,
+        TokenRefreshAdapter, TokenRefreshFailure,
+    };
+    use futures_util::future::BoxFuture;
+
+    struct Reply(TokenRefresh);
+    impl TokenRefreshAdapter for Reply {
+        fn refresh<'a>(
+            &'a self,
+            _account_id: &'a str,
+            refresh_token: &'a str,
+            _now_ms: u64,
+        ) -> BoxFuture<'a, Result<TokenRefresh, TokenRefreshFailure>> {
+            assert_eq!(refresh_token, REFRESH);
+            Box::pin(async { Ok(self.0.clone()) })
+        }
+    }
+
+    let before = fixture()
+        .replace_login_notes(EMAIL.into(), "".into(), "synthetic-note".into(), "".into())
+        .unwrap()
+        .with_refresh_failure(1_000);
+    let now_ms = 2_000;
+    for (refresh, id, expiry, expected_refresh, expected_id) in [
+        (None, None, None, REFRESH, ID_TOKEN),
+        (
+            Some("next-refresh"),
+            None,
+            Some(900_000),
+            "next-refresh",
+            ID_TOKEN,
+        ),
+        (
+            Some(" "),
+            Some("next-id"),
+            Some(900_000),
+            REFRESH,
+            "next-id",
+        ),
+    ] {
+        let refresh = refresh.map(str::to_owned);
+        let id = id.map(str::to_owned);
+        let reply = Reply(
+            TokenRefresh::new("opaque-replacement", refresh.clone(), id.clone(), expiry).unwrap(),
+        );
+        let update =
+            CredentialRefresh::new("opaque-replacement".into(), refresh, id, expiry).unwrap();
+        let authority = TokenAuthority::new(1).unwrap();
+        authority
+            .register(
+                before.local_account_id(),
+                before.to_token_set().unwrap(),
+                AccountAuthState::Active,
+            )
+            .await
+            .unwrap();
+        let prepared = authority
+            .prepare(
+                before.local_account_id(),
+                now_ms,
+                TOKEN_REFRESH_SKEW_MS,
+                &reply,
+            )
+            .await
+            .unwrap();
+        assert_eq!(prepared.status, PrepareStatus::Refreshed);
+        let durable = before.apply_refresh(update, now_ms).unwrap();
+        assert_eq!(durable.to_token_set().unwrap(), prepared.tokens);
+        assert_eq!(durable.refresh_token(), Some(expected_refresh));
+        assert_eq!(durable.id_token(), Some(expected_id));
+        assert_eq!(durable.expires_at_ms(), expiry);
+        assert_eq!(durable.password(), before.password());
+        assert_eq!(durable.proxy_url(), before.proxy_url());
+        assert!(!durable.refresh_is_paused(now_ms));
+        assert!(durable.matches_snapshot(&before.with_token_set(&prepared.tokens).unwrap()));
+    }
 }
 
 #[test]

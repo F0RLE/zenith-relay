@@ -18,12 +18,19 @@ pub(super) async fn handle_upstream_item<E>(
             || state
                 .active_requests()
                 .any(|request| request.request.stream_id.is_none());
-        if scope
+        if let Some(scope) = scope
             .as_ref()
-            .is_some_and(|scope| scope.is_connection_error(has_unscoped_owner))
+            .filter(|scope| scope.is_connection_error(has_unscoped_owner))
         {
-            finish_incomplete(runtime, state, error_codes::UPSTREAM_TERMINAL);
-            let _ = forward_unowned_frame(downstream, message).await;
+            let category = if scope.is_connection_limit() {
+                error_codes::UPSTREAM_WEBSOCKET_CONNECTION_LIMIT
+            } else {
+                error_codes::UPSTREAM_TERMINAL
+            };
+            finish_incomplete(runtime, state, category);
+            if forward_unowned_frame(downstream, message).await && scope.is_connection_limit() {
+                super::super::io::close_downstream(downstream, Message::Close(None)).await;
+            }
             return false;
         }
         if let Some(scope) = scope
@@ -41,7 +48,7 @@ pub(super) async fn handle_upstream_item<E>(
                     UpstreamMessage::Binary(bytes) => bytes.as_ref(),
                     _ => unreachable!("only data frames have event scope"),
                 };
-                super::events::inspect_upstream_event(bytes, state);
+                super::events::observe_upstream_timing(bytes, state);
             }
             // Connection measurements do not own generation, usage or setup
             // buffers, even when only one response is currently active.

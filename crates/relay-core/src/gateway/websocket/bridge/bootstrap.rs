@@ -1,17 +1,16 @@
 use super::super::upstream::{
     ConnectPhase, ConnectRecovery, ConnectScope, TerminalAction, handle_initial_terminal,
-    initial_message_state, initial_messages_are_empty_incomplete, message_serves_rejected_model,
-    record_connect_failure,
+    record_connect_rejection, settle_and_record_connect_failure,
 };
 use super::super::*;
-use super::events::{forward_upstream_message, inspect_upstream_event};
+use super::events::{SetupFrame, UpstreamPayload, reject_oversized_upstream_message};
 use super::{BridgeState, InFlight, LiveBridge, RetryHandoff};
 
 const MAX_SETUP_EVENTS: usize = 1024;
 
 enum SetupDelivery {
     Buffered {
-        messages: Vec<UpstreamMessage>,
+        messages: Vec<SetupFrame>,
         bytes: usize,
     },
     Forward,
@@ -45,15 +44,8 @@ impl PendingResponse {
 
     async fn flush(self, bridge: &mut LiveBridge<'_>) -> bool {
         if let SetupDelivery::Buffered { messages, .. } = self.setup {
-            for message in messages {
-                if !forward_upstream_message(
-                    bridge.downstream,
-                    bridge.runtime,
-                    bridge.bridge_state,
-                    message,
-                )
-                .await
-                {
+            for buffered in messages {
+                if !buffered.forward(bridge).await {
                     return false;
                 }
             }
@@ -149,46 +141,52 @@ async fn reject(bridge: &mut LiveBridge<'_>, failure: GatewayFailure) -> bool {
 /// The socket owns admission immediately after dispatch; pre-output recovery
 /// still owns one request, its budget, setup frames and known usage.
 pub(super) async fn handle_message(bridge: &mut LiveBridge<'_>, message: UpstreamMessage) -> bool {
-    let bytes = match &message {
-        UpstreamMessage::Text(text) => text.as_bytes(),
-        UpstreamMessage::Binary(bytes) => bytes.as_ref(),
-        _ => {
-            return forward_upstream_message(
-                bridge.downstream,
-                bridge.runtime,
-                bridge.bridge_state,
-                message,
-            )
-            .await;
+    let message = match message {
+        UpstreamMessage::Text(text) => Message::Text(text.into()),
+        UpstreamMessage::Binary(bytes) => Message::Binary(bytes),
+        UpstreamMessage::Ping(bytes) => {
+            return send_message(bridge.downstream, Message::Ping(bytes))
+                .await
+                .is_ok();
         }
+        UpstreamMessage::Pong(bytes) => {
+            return send_message(bridge.downstream, Message::Pong(bytes))
+                .await
+                .is_ok();
+        }
+        UpstreamMessage::Close { .. } => unreachable!("close is handled by the socket driver"),
     };
-    let Some(mut pending) = bridge
+    let bytes = match &message {
+        Message::Text(text) => text.as_bytes(),
+        Message::Binary(bytes) => bytes.as_ref(),
+        _ => unreachable!("only data frames reach startup recovery"),
+    };
+    let pending = bridge
         .bridge_state
         .in_flight
         .as_mut()
-        .and_then(|request| request.prelude.take())
-    else {
-        return forward_upstream_message(
-            bridge.downstream,
-            bridge.runtime,
-            bridge.bridge_state,
-            message,
-        )
-        .await;
-    };
-    let (generation, terminal) = initial_message_state(&message);
-    if generation || bytes.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
-        if !pending.flush(bridge).await {
+        .and_then(|request| request.prelude.take());
+    if bytes.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
+        if let Some(pending) = pending
+            && !pending.flush(bridge).await
+        {
             return false;
         }
-        return forward_upstream_message(
-            bridge.downstream,
-            bridge.runtime,
-            bridge.bridge_state,
-            message,
-        )
-        .await;
+        reject_oversized_upstream_message(bridge).await;
+        return false;
     }
+    let Some(mut pending) = pending else {
+        return UpstreamPayload::parse(bytes).forward(bridge, message).await;
+    };
+    let payload = UpstreamPayload::parse_startup(bytes);
+    if payload.terminal().generation_evidence {
+        return pending.flush(bridge).await && payload.forward(bridge, message).await;
+    }
+    let empty_incomplete = payload.terminal().outcome == Some(TerminalOutcome::Incomplete)
+        && payload.is_empty_incomplete();
+    // Capture usage and replay state on receipt, even if delivery never starts.
+    let payload = payload.observe(bridge.bridge_state);
+    let terminal = payload.terminal();
     let runtime = bridge.runtime;
     let key = bridge.key;
     let previous = bridge
@@ -197,24 +195,14 @@ pub(super) async fn handle_message(bridge: &mut LiveBridge<'_>, message: Upstrea
         .as_ref()
         .and_then(|request| request.request.previous_response_id())
         .map(str::to_owned);
-    let degraded = runtime.block_degraded_routes_enabled()
-        && bridge
-            .bridge_state
-            .in_flight
-            .as_ref()
-            .is_some_and(|request| {
-                request.route.account_id.is_some()
-                    && message_serves_rejected_model(&message, &request.route.source_model)
-            });
-    if degraded {
-        inspect_upstream_event(bytes, bridge.bridge_state);
+    if payload.rejects_selected_model(runtime) {
         let failure = GatewayFailure::classified(
             StatusCode::NOT_FOUND,
             error_codes::UPSTREAM_ROUTE_DEGRADED,
             bridge.bridge_state.upstream_origin,
         );
         let attempt = bridge.bridge_state.in_flight.as_mut().unwrap();
-        record_connect_failure(
+        settle_and_record_connect_failure(
             &scope(attempt, runtime, key, pending.response_affinity_hit).trace(),
             &failure,
             None,
@@ -222,12 +210,12 @@ pub(super) async fn handle_message(bridge: &mut LiveBridge<'_>, message: Upstrea
         *pending.recovery.progress().last_failure = Some(failure);
         return retry(bridge, pending, previous.as_deref()).await;
     }
-    if terminal.outcome == Some(EventTerminalOutcome::Failure) {
-        let terminal = inspect_upstream_event(bytes, bridge.bridge_state);
+    let settled_failure = if terminal.outcome == Some(TerminalOutcome::Failure) {
         let action = {
             let attempt = bridge.bridge_state.in_flight.as_mut().unwrap();
             handle_initial_terminal(
-                std::slice::from_ref(&message),
+                terminal,
+                Some(bytes),
                 &mut scope(attempt, runtime, key, pending.response_affinity_hit),
                 &mut pending.recovery.progress(),
             )
@@ -253,16 +241,20 @@ pub(super) async fn handle_message(bridge: &mut LiveBridge<'_>, message: Upstrea
                 let request = bridge.bridge_state.in_flight.as_ref().unwrap();
                 let id = request.request.request_id.clone();
                 let lane = request.request.stream_id.clone();
-                super::terminal::finish_terminal(runtime, bridge.bridge_state, terminal);
+                super::terminal::finish_terminal(
+                    runtime,
+                    bridge.bridge_state,
+                    payload.into_terminal(),
+                    None,
+                );
                 return request_error(bridge, &failure, &id, lane.as_deref()).await;
             }
-            Ok(TerminalAction::Proceed) => {}
+            Ok(TerminalAction::Proceed(settled_failure)) => settled_failure,
         }
-    }
-    if terminal.outcome == Some(EventTerminalOutcome::Incomplete)
-        && initial_messages_are_empty_incomplete(std::slice::from_ref(&message))
-    {
-        inspect_upstream_event(bytes, bridge.bridge_state);
+    } else {
+        None
+    };
+    if empty_incomplete {
         let failure = GatewayFailure::classified(
             StatusCode::BAD_GATEWAY,
             error_codes::STREAM_INCOMPLETE,
@@ -270,26 +262,28 @@ pub(super) async fn handle_message(bridge: &mut LiveBridge<'_>, message: Upstrea
         );
         let attempt = bridge.bridge_state.in_flight.as_mut().unwrap();
         attempt.lease.settle_rotation_terminal(now_ms());
-        record_connect_failure(
+        let failure_state = current_failure_state(
+            runtime,
+            &attempt.route.candidate_id,
+            &attempt.route.source_model,
+        );
+        record_connect_rejection(
             &scope(attempt, runtime, key, pending.response_affinity_hit).trace(),
             &failure,
             None,
+            Some(failure_state),
         );
         return reject(bridge, failure).await;
     }
     if terminal.outcome.is_some() {
-        if !pending.flush(bridge).await {
-            return false;
-        }
-        return forward_upstream_message(bridge.downstream, runtime, bridge.bridge_state, message)
-            .await;
+        return pending.flush(bridge).await
+            && payload.forward(bridge, message, settled_failure).await;
     }
     match &mut pending.setup {
         SetupDelivery::Buffered {
             messages,
             bytes: retained,
         } => {
-            super::events::observe_buffered_setup(bytes, bridge.bridge_state);
             if messages.len() >= MAX_SETUP_EVENTS
                 || bytes.len()
                     > MAX_WEBSOCKET_MESSAGE_BYTES
@@ -309,15 +303,13 @@ pub(super) async fn handle_message(bridge: &mut LiveBridge<'_>, message: Upstrea
                 return false;
             }
             *retained += bytes.len();
-            messages.push(message);
+            messages.push(payload.into_setup(message));
             bridge.bridge_state.in_flight.as_mut().unwrap().prelude = Some(pending);
             true
         }
         SetupDelivery::Forward => {
             bridge.bridge_state.in_flight.as_mut().unwrap().prelude = Some(pending);
-            let keep =
-                forward_upstream_message(bridge.downstream, runtime, bridge.bridge_state, message)
-                    .await;
+            let keep = payload.forward(bridge, message, None).await;
             if let Some(request) = bridge.bridge_state.in_flight.as_mut()
                 && request.client_visible_output
             {

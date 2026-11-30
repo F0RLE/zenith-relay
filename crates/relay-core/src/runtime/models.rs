@@ -5,35 +5,8 @@
 use super::*;
 use crate::DefaultServiceTier;
 
-/// Model identity and editable model policy share an owner, not a lock.
-/// Keep the existing lock granularity and shared visibility handle: active
-/// candidate leases must observe policy changes without replacing the runtime.
-pub(super) struct RuntimeModelState {
-    pub(super) registry: Mutex<ModelRegistry>,
-    pub(super) hidden_models: Arc<RwLock<BTreeSet<String>>>,
-    pub(super) reasoning_allowed_levels: Mutex<BTreeMap<String, Vec<String>>>,
-    pub(super) context_policies: Mutex<BTreeMap<String, ModelContextPolicy>>,
-    pub(super) service_tier_overrides: Mutex<BTreeMap<String, DefaultServiceTier>>,
-    pub(super) display_order: Mutex<Vec<String>>,
-}
-
-impl RuntimeModelState {
-    pub(super) fn new(
-        registry: ModelRegistry,
-        hidden_models: BTreeSet<String>,
-        reasoning_allowed_levels: BTreeMap<String, Vec<String>>,
-        context_policies: BTreeMap<String, ModelContextPolicy>,
-    ) -> Self {
-        Self {
-            registry: Mutex::new(registry),
-            hidden_models: Arc::new(RwLock::new(hidden_models)),
-            reasoning_allowed_levels: Mutex::new(reasoning_allowed_levels),
-            context_policies: Mutex::new(context_policies),
-            service_tier_overrides: Mutex::new(BTreeMap::new()),
-            display_order: Mutex::new(Vec::new()),
-        }
-    }
-}
+mod policy;
+pub(super) use policy::RuntimeModelState;
 
 impl GatewayRuntime {
     /// Resolve Desktop's reserved client namespace against configured model
@@ -72,16 +45,6 @@ impl GatewayRuntime {
             }
         }
         resolved.map(std::borrow::Cow::Owned)
-    }
-
-    pub fn set_model_context_policies(
-        &self,
-        policies: std::collections::BTreeMap<String, crate::ModelContextPolicy>,
-    ) -> crate::Result<()> {
-        let policies = crate::normalize_model_context_policies(policies)
-            .map_err(|message| crate::Error::Validation(message.to_string()))?;
-        *crate::poison::mutex(&self.model_state.context_policies) = policies;
-        Ok(())
     }
 
     pub(crate) fn apply_model_context(
@@ -147,19 +110,6 @@ impl GatewayRuntime {
 
     pub(super) fn model_enabled(&self, model: &str) -> bool {
         !crate::poison::read(&self.model_state.hidden_models).contains(&crate::model_id_key(model))
-    }
-
-    /// Apply global visibility without replacing the scheduler or interrupting
-    /// attempts that have already started upstream.
-    pub fn set_hidden_models(&self, models: Vec<String>) {
-        let hidden = models
-            .iter()
-            .map(|model| crate::model_id_key(model))
-            .filter(|model| !model.is_empty())
-            .collect();
-        *crate::poison::write(&self.model_state.hidden_models) = hidden;
-        self.candidate_availability.notify_waiters();
-        self.admission_changed.notify_waiters();
     }
 
     pub(crate) fn resolve_visible_model(

@@ -226,7 +226,7 @@ session hints (`sdk/cliproxy/session/`), Interactions handlers
 extension points (`sdk/cliproxy/{service_executors,watcher}.go`). Relay implements
 the selected scenarios independently in its existing Rust owners: bounded soft
 opening-prefix affinity rather than a separate LCP/Merkle history store,
-native-only Interactions against Google's official contract, and existing
+native Interactions forwarding against Google's official contract, and existing
 runtime publication rather than external plugin loading. Foreign account
 connectors remain metadata-only and paused; no upstream Go modules are copied.
 

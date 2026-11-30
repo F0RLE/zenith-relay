@@ -5,7 +5,7 @@ use super::handshake::{
     AuthorizationUpgrade, can_use_optional_fast_path, upgrade_with_authorization_refresh,
 };
 use super::open::{OpenedSocket, open_upgraded_socket};
-use super::telemetry::record_connect_failure;
+use super::telemetry::settle_and_record_connect_failure;
 use super::upgrade_reject::{UpgradeAction, handle_upgrade_rejection};
 use super::{ConnectRecovery, ConnectScope, ConnectTrace, Connected, HttpFallback};
 use crate::runtime::{AccountTransport, WebsocketTransportPreference};
@@ -99,7 +99,7 @@ pub(super) async fn drive_selected_candidate(
         Ok(prepared) => prepared,
         Err(error) => {
             let failure = GatewayFailure::prepare(error, source_error_origin);
-            record_connect_failure(connect_trace!(), &failure, None);
+            settle_and_record_connect_failure(connect_trace!(), &failure, None);
             recovery.last_failure = Some(failure);
             return Ok(DrivenConnect::Continue(request));
         }
@@ -109,7 +109,7 @@ pub(super) async fn drive_selected_candidate(
         && !request.drop_previous_response_id(runtime, &key.id)
     {
         let failure = GatewayFailure::continuation_unavailable();
-        record_connect_failure(connect_trace!(), &failure, None);
+        settle_and_record_connect_failure(connect_trace!(), &failure, None);
         return Err(failure);
     }
     let capability_scope = GatewayRuntime::websocket_capability_scope(&route, &prepared);

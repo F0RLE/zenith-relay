@@ -1,31 +1,8 @@
 //! Provider observations are reduced independently of host persistence and UI events.
-use crate::accounts::{AccountQuotaUpdate, AccountRecord, reduce_account_quota};
+use crate::accounts::{AccountQuotaOutcome, AccountRecord, reduce_account_quota};
+use crate::error_codes;
 use crate::providers::chatgpt::QuotaRefreshOutcome;
-use crate::quota::{
-    QuotaRefreshFailure, QuotaRefreshResult, QuotaSnapshot, QuotaTransition, Subscription,
-};
-use serde::Serialize;
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct AppliedQuota {
-    pub transitions: Vec<QuotaTransition>,
-    pub exhaustion_transitions: Vec<QuotaTransition>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "snake_case", tag = "status")]
-pub enum QuotaReadOutcome {
-    Skipped,
-    Updated {
-        transitions: Vec<QuotaTransition>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        exhaustion_transitions: Vec<QuotaTransition>,
-    },
-    Failed {
-        code: String,
-        retryable: bool,
-    },
-}
+use crate::quota::{QuotaRefreshFailure, QuotaRefreshResult, QuotaSnapshot, Subscription};
 
 pub enum SubscriptionObservation {
     Timestamped(Subscription),
@@ -38,101 +15,52 @@ impl From<Subscription> for SubscriptionObservation {
     }
 }
 
-fn apply_update(account: &mut AccountRecord, update: AccountQuotaUpdate) {
+/// Apply a read with no independent subscription observation on failure.
+pub fn apply_quota_result(
+    account: &mut AccountRecord,
+    result: Result<QuotaRefreshResult, QuotaRefreshFailure>,
+    started_at_ms: u64,
+) -> AccountQuotaOutcome {
+    let reduce = |result| {
+        reduce_account_quota(
+            &account.quota,
+            &account.subscription,
+            account.health,
+            account.last_error_code.as_deref(),
+            result,
+            started_at_ms,
+        )
+    };
+    let update = reduce(result).unwrap_or_else(|_| {
+        reduce(Err(QuotaRefreshFailure::new(
+            error_codes::QUOTA_INVALID_RESPONSE,
+            false,
+        )))
+        .expect("quota failure reduction does not normalize provider data")
+    });
     account.quota = update.quota;
     account.subscription = update.subscription;
     account.health = update.health;
     account.last_error_code = update.last_error_code;
-}
-
-pub fn apply_quota_success(
-    account: &mut AccountRecord,
-    result: QuotaRefreshResult,
-) -> Result<AppliedQuota, &'static str> {
-    let now_ms = result.quota.observed_at_ms;
-    let update = reduce_account_quota(
-        &account.quota,
-        &account.subscription,
-        account.health,
-        account.last_error_code.as_deref(),
-        Ok(result),
-        now_ms,
-    )
-    .map_err(|_| "quota response could not be normalized")?;
-    let transitions = match &update.outcome {
-        crate::accounts::AccountQuotaOutcome::Updated { transitions } => transitions.clone(),
-        crate::accounts::AccountQuotaOutcome::Failed { .. } => {
-            return Err("quota result kind is invalid");
-        }
-    };
-    let exhaustion_transitions = update.exhaustion_transitions.clone();
-    apply_update(account, update);
-    Ok(AppliedQuota {
-        transitions,
-        exhaustion_transitions,
-    })
-}
-
-pub fn apply_quota_failure(
-    account: &mut AccountRecord,
-    failure: &QuotaRefreshFailure,
-    now_ms: u64,
-) {
-    let update = reduce_account_quota(
-        &account.quota,
-        &account.subscription,
-        account.health,
-        account.last_error_code.as_deref(),
-        Err(failure.clone()),
-        now_ms,
-    )
-    .expect("quota failure reduction does not normalize provider data");
-    apply_update(account, update);
+    update.outcome
 }
 
 pub fn apply_quota_outcome(
     account: &mut AccountRecord,
     outcome: QuotaRefreshOutcome,
-    now_ms: u64,
-) -> (QuotaReadOutcome, Vec<QuotaTransition>) {
-    match outcome {
-        QuotaRefreshOutcome::Updated(quota_data) => match apply_quota_success(account, *quota_data)
-        {
-            Ok(applied) => (
-                QuotaReadOutcome::Updated {
-                    transitions: applied.transitions,
-                    exhaustion_transitions: applied.exhaustion_transitions.clone(),
-                },
-                applied.exhaustion_transitions,
-            ),
-            Err(_) => {
-                let failure =
-                    QuotaRefreshFailure::new(crate::error_codes::QUOTA_INVALID_RESPONSE, false);
-                apply_quota_failure(account, &failure, now_ms);
-                (
-                    QuotaReadOutcome::Failed {
-                        code: failure.code,
-                        retryable: failure.retryable,
-                    },
-                    Vec::new(),
-                )
-            }
-        },
+    started_at_ms: u64,
+) -> AccountQuotaOutcome {
+    let result = match outcome {
+        QuotaRefreshOutcome::Updated(quota_data) => Ok(*quota_data),
         QuotaRefreshOutcome::Failed {
             failure,
             subscription,
         } => {
             account.subscription = subscription;
-            apply_quota_failure(account, &failure, now_ms);
-            (
-                QuotaReadOutcome::Failed {
-                    code: failure.code,
-                    retryable: failure.retryable,
-                },
-                Vec::new(),
-            )
+            Err(failure)
         }
-    }
+    };
+    apply_quota_result(account, result, started_at_ms)
 }
 
 /// Reset timer drift alone is not newer usage. Balances and limit evidence are.
@@ -159,16 +87,15 @@ pub fn quota_is_newer(current: &QuotaSnapshot, initial: &QuotaSnapshot) -> bool 
                 .map(|w| (&w.id, w.window.available_basis_points)))
 }
 
-/// The caller verifies its durable account revision before applying this reducer.
-/// Preserve concurrent auth/health changes after model reduction using the same snapshot.
+/// Apply a fenced read to a working copy of the latest stored account.
 pub fn apply_quota_read(
     account: &mut AccountRecord,
     initial: &AccountRecord,
+    latest: &AccountRecord,
     quota: QuotaRefreshOutcome,
     subscription: impl Into<SubscriptionObservation>,
     started_at_ms: u64,
-) -> (QuotaReadOutcome, Vec<QuotaTransition>) {
-    let before = account.clone();
+) -> AccountQuotaOutcome {
     let (subscription, partial) = match subscription.into() {
         SubscriptionObservation::Timestamped(subscription) => (subscription, false),
         SubscriptionObservation::Partial(subscription) => (subscription, true),
@@ -194,33 +121,31 @@ pub fn apply_quota_read(
                             ))))
         })
         .unwrap_or(subscription);
-    let applied = if quota_is_newer(&account.quota, &initial.quota) {
-        let credits_updated = match &quota {
+    let applied = if quota_is_newer(&latest.quota, &initial.quota) {
+        let credits_updated = match quota {
             QuotaRefreshOutcome::Updated(result) => result
                 .quota
-                .clone()
-                .normalize(&account.quota)
+                .normalize(&latest.quota)
                 .is_ok_and(|(snapshot, _)| account.quota.merge_provider_credits(&snapshot)),
             QuotaRefreshOutcome::Failed { .. } => false,
         };
-        let outcome = if credits_updated {
-            QuotaReadOutcome::Updated {
+        if credits_updated {
+            AccountQuotaOutcome::Updated {
                 transitions: Vec::new(),
                 exhaustion_transitions: Vec::new(),
             }
         } else {
-            QuotaReadOutcome::Skipped
-        };
-        (outcome, Vec::new())
+            AccountQuotaOutcome::Skipped
+        }
     } else {
         apply_quota_outcome(account, quota, started_at_ms)
     };
-    account.subscription = if before.subscription != initial.subscription
+    account.subscription = if latest.subscription != initial.subscription
         || (!partial
             && (subscription.updated_at_ms.is_none()
                 || subscription.updated_at_ms < initial.subscription.updated_at_ms))
     {
-        before.subscription
+        latest.subscription.clone()
     } else {
         subscription
     };

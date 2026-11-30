@@ -32,11 +32,7 @@ pub(in crate::gateway) struct PreparedClientRequest {
 
 impl PreparedClientRequest {
     pub(in crate::gateway::execution) fn relay_prefix(&self) -> std::ops::Range<usize> {
-        let start = usize::from(
-            self.body["instructions"]
-                .as_str()
-                .is_some_and(|text| !text.trim().is_empty()),
-        );
+        let start = super::prepare::tool_instruction_index(&self.body);
         let structured = matches!(
             self.body
                 .pointer("/text/format/type")
@@ -120,10 +116,8 @@ impl PreparedClientRequest {
         self.catalog.clone()
     }
 
-    pub(in crate::gateway::execution) fn translate_bytes(
-        &self,
-        response: &[u8],
-    ) -> Result<Vec<u8>, AdapterError> {
+    #[cfg(test)]
+    pub(super) fn translate_bytes(&self, response: &[u8]) -> Result<Vec<u8>, AdapterError> {
         super::response::translate_response_bytes_with_catalog(
             response,
             &self.body,
@@ -330,17 +324,6 @@ pub(super) fn declared_tools(value: Option<&Value>) -> Result<Vec<ClientTool>, A
     let mut tools = Vec::new();
     collect_tools(value, None, &mut tools, &mut HashMap::new())?;
     Ok(tools.into_iter().map(ToolDeclaration::prepare).collect())
-}
-
-pub(super) fn has_historical_declarations(request: &Value) -> bool {
-    request["input"].as_array().is_some_and(|items| {
-        items.iter().any(|item| {
-            matches!(
-                item["type"].as_str(),
-                Some("additional_tools" | "tool_search_output")
-            )
-        })
-    })
 }
 
 pub(super) fn selected_tools(request_body: &Value, tools: &[ClientTool]) -> Vec<ClientTool> {

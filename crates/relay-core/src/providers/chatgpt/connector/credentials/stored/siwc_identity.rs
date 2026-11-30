@@ -3,7 +3,7 @@ use crate::providers::chatgpt::connector::oauth::{OAuthClientKind, siwc::SiwcReg
 
 impl StoredCodexCredentials {
     pub fn is_siwc_identity_only(&self) -> bool {
-        self.oauth_client_kind == OAuthClientKind::Siwc
+        self.oauth_client_kind() == OAuthClientKind::Siwc
             && self
                 .siwc
                 .as_ref()
@@ -30,8 +30,8 @@ impl StoredCodexCredentials {
             None,
             false,
         )?;
-        credentials.oauth_client_kind = OAuthClientKind::Siwc;
-        credentials.id_token = Some(id_token);
+        credentials.profile.oauth_client_kind = OAuthClientKind::Siwc;
+        credentials.tokens.id_token = Some(id_token);
         if !credentials.valid_siwc_identity_only(&registration) {
             return Err(CredentialError::new(
                 CredentialErrorCode::InvalidSecret,
@@ -42,19 +42,13 @@ impl StoredCodexCredentials {
     }
 
     pub(super) fn valid_siwc_identity_only(&self, registration: &SiwcRegistration) -> bool {
-        self.access_token.is_empty()
-            && self.refresh_token.is_none()
-            && self.expires_at_ms.is_none()
+        !self.has_oauth()
+            && self.refresh_token().is_none()
+            && self.expires_at_ms().is_none()
             && self
-                .id_token
-                .as_deref()
+                .id_token()
                 .is_some_and(|token| validate_token(token).is_ok())
-            && !registration.scopes.iter().any(|scope| {
-                matches!(
-                    scope.as_str(),
-                    "offline_access" | "chatgpt.tokens.use.direct"
-                )
-            })
+            && registration.allows_identity_only()
     }
 }
 

@@ -1,16 +1,19 @@
 use super::*;
 
+const MAX_FALLBACK_RANKS: usize = 256;
+
 impl RotationEngine {
     /// Inspect the same admission gates and selector used by dispatch. This
     /// method reads a fixed snapshot; it acquires no leases or recovery permits.
     pub fn decision_trace(&self, request: &RotationRequest, now_ms: u64) -> RotationDecisionTrace {
-        let physical = self.ready_candidates(request, now_ms);
-        let (ready, _) = self.selection_candidates(request, now_ms);
-        let mut candidates = self
-            .candidates
-            .values()
-            .map(|runtime| self.candidate_decision(&runtime.candidate, request, now_ms))
-            .collect::<Vec<_>>();
+        let mut candidates = Vec::with_capacity(self.candidates.len());
+        let availability = self.candidates.values().map(|runtime| {
+            let candidate = &runtime.candidate;
+            let availability = self.candidate_availability(request, &candidate.id, now_ms);
+            candidates.push(self.candidate_decision(candidate, availability, request, now_ms));
+            (candidate.id.as_str(), availability)
+        });
+        let ready = self.collect_ready_members(availability, &request.route_key, now_ms);
         let mut stages = vec![RotationDecisionStage {
             kind: RotationDecisionStageKind::Eligibility,
             remaining: candidates
@@ -18,7 +21,7 @@ impl RotationEngine {
                 .filter(|candidate| candidate.availability == RotationDecisionAvailability::Ready)
                 .count(),
         }];
-        let mut observe = |kind, remaining: &[ReadyCandidate]| {
+        let observe = |kind, remaining: &[ReadyCandidate]| {
             let ids = remaining
                 .iter()
                 .map(|candidate| candidate.id.as_str())
@@ -35,61 +38,44 @@ impl RotationEngine {
                 remaining: remaining.len(),
             });
         };
-        observe(RotationDecisionStageKind::PhysicalMember, &physical);
-        observe(RotationDecisionStageKind::RecoveryBudget, &ready);
-        let (group, _) = self.selection_group_observed(&ready, request, now_ms, &mut observe);
-        let selected = self.choose_for_request(request, &group);
-        let credit_limit =
-            rotation_total_weight(&group).saturating_mul(ROTATION_CREDIT_HORIZON_ROUNDS);
+        let RankedCandidates {
+            group, selected, ..
+        } = self.rank_candidates_observed(ready, request, now_ms, observe);
+        let weights = (self.mode.is_adaptive() || self.mode == RotationMode::WeightedRoundRobin)
+            .then(|| WeightRound::new(&group));
         for candidate in &mut candidates {
-            candidate.effective_weight = group
+            let Some(member) = group
                 .iter()
                 .find(|member| member.id == candidate.candidate_id)
-                .map(|member| member.weight);
-            if matches!(
-                self.mode,
-                RotationMode::Automatic
-                    | RotationMode::SubscriptionExpiry
-                    | RotationMode::WeightedRoundRobin
-            ) {
-                candidate.rotation_score = candidate.effective_weight.map(|weight| {
-                    let capacity = &self.candidates[&candidate.candidate_id]
-                        .candidate
-                        .capacity_key;
-                    self.rotation_credit
-                        .get(&(request.route_key.clone(), capacity.clone()))
-                        .copied()
-                        .unwrap_or_default()
-                        .clamp(-credit_limit, credit_limit)
-                        .saturating_add(i64::from(weight))
-                });
-            }
+            else {
+                continue;
+            };
+            candidate.effective_weight = Some(member.weight);
+            candidate.rotation_score =
+                weights.map(|round| self.rotation_score(&request.route_key, member, round));
         }
 
+        let selected_candidate_id = selected.as_ref().map(|member| member.id.clone());
+        let mut next = selected;
         let mut fallback = request.clone();
         let mut rank = 1;
         // Bound repeated selection work on unusually large diagnostic pools.
-        while let Some(selection) = (rank <= 256)
-            .then(|| self.select(&fallback, now_ms))
-            .flatten()
-        {
-            let capacity = &self.candidates[&selection.candidate_id]
-                .candidate
-                .capacity_key;
+        while let Some(member) = next.as_ref().filter(|_| rank <= MAX_FALLBACK_RANKS) {
             if let Some(candidate) = candidates
                 .iter_mut()
-                .find(|candidate| candidate.candidate_id == selection.candidate_id)
+                .find(|candidate| candidate.candidate_id == member.id)
             {
                 candidate.fallback_rank = Some(rank);
             }
             for runtime in self
                 .candidates
                 .values()
-                .filter(|runtime| runtime.candidate.capacity_key == *capacity)
+                .filter(|runtime| runtime.candidate.capacity_key == member.capacity_key)
             {
                 fallback.tried.insert(runtime.candidate.id.clone());
             }
             rank += 1;
+            next = self.rank_candidates(&fallback, now_ms).selected;
         }
         candidates.sort_by(|left, right| {
             left.fallback_rank
@@ -100,9 +86,9 @@ impl RotationEngine {
         RotationDecisionTrace {
             observed_at_ms: now_ms,
             mode: self.mode,
-            selected_candidate_id: selected.map(|candidate| candidate.id),
+            selected_candidate_id,
             owner_candidate_id: request.owner.clone(),
-            fallback_order_complete: self.select(&fallback, now_ms).is_none(),
+            fallback_order_complete: next.is_none(),
             stages,
             candidates,
         }
@@ -111,26 +97,26 @@ impl RotationEngine {
     fn candidate_decision(
         &self,
         candidate: &RotationCandidate,
+        availability: CandidateAvailability,
         request: &RotationRequest,
         now_ms: u64,
     ) -> RotationCandidateDecision {
-        let (availability, block_reason, retry_at_ms) =
-            match self.candidate_availability(request, &candidate.id, now_ms) {
-                CandidateAvailability::Ready { .. } => {
-                    (RotationDecisionAvailability::Ready, None, None)
-                }
-                CandidateAvailability::Busy(reason) => {
-                    (RotationDecisionAvailability::Busy, Some(reason), None)
-                }
-                CandidateAvailability::WaitUntil { at_ms, reason } => (
-                    RotationDecisionAvailability::Waiting,
-                    Some(reason),
-                    Some(at_ms),
-                ),
-                CandidateAvailability::Blocked(reason) => {
-                    (RotationDecisionAvailability::Blocked, Some(reason), None)
-                }
-            };
+        let (availability, block_reason, retry_at_ms) = match availability {
+            CandidateAvailability::Ready { .. } => {
+                (RotationDecisionAvailability::Ready, None, None)
+            }
+            CandidateAvailability::Busy(reason) => {
+                (RotationDecisionAvailability::Busy, Some(reason), None)
+            }
+            CandidateAvailability::WaitUntil { at_ms, reason } => (
+                RotationDecisionAvailability::Waiting,
+                Some(reason),
+                Some(at_ms),
+            ),
+            CandidateAvailability::Blocked(reason) => {
+                (RotationDecisionAvailability::Blocked, Some(reason), None)
+            }
+        };
         let quota_remaining = self.fresh_quota_observation(&candidate.id, now_ms);
         let credits = self.fresh_provider_credits(&candidate.id, now_ms);
         let expiry = candidate.spend_deadline.and_then(|deadline| {
@@ -138,12 +124,7 @@ impl RotationEngine {
                 expires_at_ms: deadline.expires_at_ms,
                 valid_until_ms: deadline.valid_until_ms,
                 band: deadline.expiry_group(now_ms)?,
-                reset_credits: deadline
-                    .reset_credits
-                    .filter(|resets| {
-                        resets.observed_at_ms <= now_ms && now_ms <= resets.valid_until_ms
-                    })
-                    .map(|resets| resets.count),
+                reset_credits: deadline.fresh_reset_count(now_ms),
                 urgency_multiplier: quota_remaining
                     .map_or(1, |remaining| deadline.rotation_weight(remaining, now_ms)),
             })
@@ -162,13 +143,7 @@ impl RotationEngine {
             effective_weight: None,
             rotation_score: None,
             in_flight: self.capacity_in_flight(&candidate.capacity_key),
-            effective_capacity: self
-                .capacity_limits
-                .get(&candidate.capacity_key)
-                .copied()
-                .filter(|limit| *limit > 0)
-                .unwrap_or(self.max_in_flight)
-                .min(self.max_in_flight),
+            effective_capacity: self.effective_capacity(&candidate.capacity_key),
             quota_remaining_basis_points: quota_remaining,
             provider_credits_micro_units: credits.filter(|credits| *credits != u64::MAX),
             provider_credits_unlimited: credits == Some(u64::MAX),

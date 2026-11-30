@@ -1,4 +1,5 @@
 use super::*;
+use crate::UsageEvent;
 use crate::scheduler::rotation::SharedRequestBudget;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -64,17 +65,12 @@ fn reported_progress_survives_cancellation_without_extra_emissions_or_private_pa
     let budget = SharedRequestBudget::for_incoming_request(2);
     let scope = runtime.track_request_usage(&event.request_id, &budget);
     runtime.track_dispatch_usage(event.clone(), Instant::now() - Duration::from_millis(200));
-    let mut observation = PendingUsageObservation::new(&runtime, event.clone());
-    let split = PROGRESS.len() / 2;
-    observation.observe(&PROGRESS[..split]);
-    assert_eq!(observation.revision, 0);
-    observation.observe(&PROGRESS[split..]);
-    let revision = observation.revision;
-    assert!(revision > 0);
-    observation
-        .observe(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"synthetic\"}\n\n");
-    assert_eq!(observation.revision, revision);
-    observation.observe(b"data: {\"type\":\"response.in_progress\",\"response\":{\"usage\":{\"output_tokens\":3,\"total_tokens\":13}}}\n\n");
+    let mut observation = PendingUsageObservation::new(&runtime, &event.request_id, event.attempt);
+    observation.observe_event(&parse_sse_event(PROGRESS), PROGRESS.len());
+    observation.observe_frame(
+        b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"synthetic\"}\n\n",
+    );
+    observation.observe_frame(b"data: {\"type\":\"response.in_progress\",\"response\":{\"usage\":{\"output_tokens\":3,\"total_tokens\":13}}}\n\n");
     assert!(events.lock().unwrap().is_empty());
     drop(scope);
     let events = events.lock().unwrap();
@@ -113,7 +109,8 @@ fn progress_cannot_create_a_send_or_change_another_attempt() {
             current.attempt = attempt;
             runtime.track_dispatch_usage(current, Instant::now());
         }
-        PendingUsageObservation::new(&runtime, event).observe(PROGRESS);
+        PendingUsageObservation::new(&runtime, &event.request_id, event.attempt)
+            .observe_frame(PROGRESS);
         drop(scope);
         let events = events.lock().unwrap();
         if let Some(attempt) = attempt {
@@ -135,20 +132,52 @@ fn completed_attempt_ignores_late_progress_and_scope_drop() {
         &SharedRequestBudget::for_incoming_request(2),
     );
     runtime.track_dispatch_usage(event.clone(), Instant::now());
-    let mut observation = PendingUsageObservation::new(&runtime, event.clone());
-    observation.observe(PROGRESS);
+    let request_id = event.request_id.clone();
+    let mut observation = PendingUsageObservation::new(&runtime, &request_id, event.attempt);
+    observation.observe_frame(PROGRESS);
     event.success = true;
     event.input_tokens = Some(12);
     event.output_tokens = Some(4);
     event.total_tokens = Some(16);
     crate::gateway::response::emit_usage(&runtime, event);
-    observation.observe(b"data: {\"type\":\"response.in_progress\",\"response\":{\"usage\":{\"input_tokens\":999}}}\n\n");
+    observation.observe_frame(b"data: {\"type\":\"response.in_progress\",\"response\":{\"usage\":{\"input_tokens\":999}}}\n\n");
     drop(scope);
     let events = events.lock().unwrap();
     assert_eq!(events.len(), 1);
     assert!(events[0].success);
     assert_eq!(events[0].input_tokens, Some(12));
     assert_eq!(events[0].total_tokens, Some(16));
+}
+
+#[test]
+fn pending_usage_keeps_late_gemini_usage_but_not_a_responses_terminal_tail() {
+    for (terminal, late, expected) in [
+        (
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+            "data: {\"type\":\"response.in_progress\",\"response\":{\"usage\":{\"input_tokens\":99}}}\n\n",
+            10,
+        ),
+        (
+            "data: {\"candidates\":[{\"finishReason\":\"MAX_TOKENS\"}],\"usageMetadata\":{\"promptTokenCount\":10}}\n\n",
+            "data: {\"usageMetadata\":{\"promptTokenCount\":12}}\n\n",
+            12,
+        ),
+    ] {
+        let (runtime, events, event) = fixture();
+        let scope = runtime.track_request_usage(
+            &event.request_id,
+            &SharedRequestBudget::for_incoming_request(2),
+        );
+        runtime.track_dispatch_usage(event.clone(), Instant::now());
+        let mut observation =
+            PendingUsageObservation::new(&runtime, &event.request_id, event.attempt);
+        observation.observe_frame(terminal.as_bytes());
+        observation.observe_event(&parse_sse_event(late.as_bytes()), late.len());
+        drop(scope);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].input_tokens, Some(expected));
+    }
 }
 
 #[tokio::test]
@@ -166,11 +195,14 @@ async fn buffered_collectors_keep_usage_before_first_output_when_cancelled() {
     let router = Router::new().route(
         "/",
         get(|| async {
+            let (head, tail) = PROGRESS.split_at(PROGRESS.len() / 2);
             axum::http::Response::builder()
                 .header("content-type", "text/event-stream")
                 .body(Body::from_stream(
-                    stream::once(async { Ok::<_, Infallible>(Bytes::from_static(PROGRESS)) })
-                        .chain(stream::pending()),
+                    stream::iter(
+                        [head, tail].map(|part| Ok::<_, Infallible>(Bytes::from_static(part))),
+                    )
+                    .chain(stream::pending()),
                 ))
                 .unwrap()
         }),
@@ -188,7 +220,11 @@ async fn buffered_collectors_keep_usage_before_first_output_when_cancelled() {
             let started = Instant::now();
             runtime.track_dispatch_usage(event.clone(), started);
             let upstream = reqwest::get(format!("http://{address}/")).await.unwrap();
-            let observation = Some(PendingUsageObservation::new(&runtime, event));
+            let observation = Some(PendingUsageObservation::new(
+                &runtime,
+                &event.request_id,
+                event.attempt,
+            ));
             let mut timing = crate::gateway::response::BufferedResponseTiming::default();
             if basis_points {
                 crate::gateway::response::collect_basis_points_response(

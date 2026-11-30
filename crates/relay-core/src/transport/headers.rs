@@ -1,4 +1,4 @@
-use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
 use std::time::SystemTime;
 
 /// Connection options name incoming-hop fields, including otherwise permitted
@@ -30,6 +30,32 @@ pub(crate) fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'
     let mut values = headers.get_all(name).iter();
     let value = values.next()?;
     values.next().is_none().then_some(value)
+}
+
+pub(crate) fn media_type(value: &HeaderValue) -> Option<&str> {
+    let value = value.to_str().ok()?;
+    Some(value.split_once(';').map_or(value, |(ty, _)| ty).trim())
+}
+
+/// Reads the first field for local compatibility. Use `single_header` when
+/// repeated Content-Type fields must invalidate the response.
+pub(crate) fn content_media_type(headers: &HeaderMap) -> Option<&str> {
+    media_type(headers.get(CONTENT_TYPE)?)
+}
+
+pub(crate) fn is_event_stream_media_type(media_type: &str) -> bool {
+    media_type.eq_ignore_ascii_case("text/event-stream")
+}
+
+pub(crate) fn has_event_stream_content_type(headers: &HeaderMap) -> bool {
+    content_media_type(headers).is_some_and(is_event_stream_media_type)
+}
+
+pub(crate) fn has_identity_content_encoding(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(CONTENT_ENCODING)
+        .iter()
+        .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"))
 }
 
 /// A relative floor measured at receipt. Consumers must preserve the floor

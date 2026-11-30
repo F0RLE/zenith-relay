@@ -1,6 +1,7 @@
 mod bridge;
 mod error;
 mod history;
+mod input;
 mod prepared;
 mod reasoning;
 mod replay;
@@ -10,9 +11,10 @@ mod validation;
 
 pub use bridge::{AdapterContinuationState, TranslatedResponse};
 pub use error::{AdapterError, AdapterResult};
+pub(in crate::protocol::adapter) use input::ResponsesInput;
 pub use prepared::{AdapterResponse, PreparedAdapterRequest};
 pub use reasoning::MessagesReasoningMode;
-pub(in crate::protocol::adapter) use reasoning::{ReasoningPolicy, reasoning_effort_budget};
+pub(in crate::protocol::adapter) use reasoning::ReasoningPolicy;
 pub use source::{AdapterRequestContext, SourceAdapter, UpstreamProtocol};
 pub(in crate::protocol::adapter) use tools::{
     ClientToolTarget, ResponsesToolKind, ToolChoice, bridged_namespace_tool_name,
@@ -22,7 +24,7 @@ pub(in crate::protocol::adapter) use tools::{
 pub use replay::NativeResponsesReplayState;
 pub(in crate::protocol::adapter) use replay::custom_tool_item_id;
 pub(crate) use replay::{
-    remove_item_prefixed_message_ids, repair_call_prefixed_function_item_ids,
+    previous_response_id, remove_item_prefixed_message_ids, repair_call_prefixed_function_item_ids,
     repair_custom_tool_item_ids, repair_tool_search_item_ids,
 };
 pub(in crate::protocol::adapter) use validation::{

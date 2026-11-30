@@ -3,55 +3,66 @@
 use super::*;
 
 impl PoolScheduler {
-    pub fn set_spend_deadlines(
+    /// Returns whether quota or deadline changes should wake waiting requests.
+    pub(crate) fn set_account_scheduling_resources(
         &mut self,
-        mut deadlines: BTreeMap<String, crate::quota::QuotaSpendDeadline>,
+        mut resources: AccountSchedulingResources,
     ) -> bool {
-        deadlines.retain(|id, _| {
-            self.candidates.get(id).is_some_and(|candidate| {
-                candidate.kind == CandidateKind::OAuthAccount
-                    && !self.retired_candidates.contains(id)
-            })
-        });
-        if self.spend_deadlines == deadlines {
-            return false;
+        let live_account = |id: &str| {
+            self.candidates
+                .get(id)
+                .is_some_and(|candidate| candidate.kind == CandidateKind::OAuthAccount)
+                && !self.retired_candidates.contains(id)
+        };
+        resources.siwc_without_plan.retain(|id| live_account(id));
+        resources.spend_deadlines.retain(|id, _| live_account(id));
+        resources
+            .quota_references
+            .retain(|id, reference| id != &reference.source_account_id && live_account(id));
+
+        let current = &mut self.account_resources;
+        for id in current
+            .siwc_without_plan
+            .symmetric_difference(&resources.siwc_without_plan)
+        {
+            self.candidates.mark_for_rotation(id);
         }
-        self.spend_deadlines = deadlines;
-        true
+        current.siwc_without_plan = resources.siwc_without_plan;
+        let deadline_changed = self
+            .candidates
+            .replace_projection(&mut current.spend_deadlines, resources.spend_deadlines);
+        let references_changed = self
+            .candidates
+            .replace_projection(&mut current.quota_references, resources.quota_references);
+        deadline_changed || references_changed
     }
 
     pub fn invalidate_quota_reference_source(&mut self, account_id: &str) -> bool {
-        let previous = self.quota_references.len();
-        self.quota_references
-            .retain(|_, reference| reference.source_account_id != account_id);
-        self.quota_references.len() != previous
-    }
-
-    pub fn set_quota_references(
-        &mut self,
-        mut references: BTreeMap<String, crate::CandidateQuotaReference>,
-    ) -> bool {
+        let references = &mut self.account_resources.quota_references;
+        let previous = references.len();
         references.retain(|id, reference| {
-            id != &reference.source_account_id
-                && self.candidates.get(id).is_some_and(|candidate| {
-                    candidate.kind == CandidateKind::OAuthAccount
-                        && !self.retired_candidates.contains(id)
-                })
+            if reference.source_account_id != account_id {
+                return true;
+            }
+            self.candidates.mark_for_rotation(id);
+            false
         });
-        if self.quota_references == references {
-            return false;
-        }
-        self.quota_references = references;
-        true
+        references.len() != previous
     }
 
     pub(crate) fn keep_unknown_quota_affinity(&mut self, candidate_id: &str) {
-        self.keep_unknown_quota_affinity
-            .insert(candidate_id.to_owned());
+        if self
+            .keep_unknown_quota_affinity
+            .insert(candidate_id.to_owned())
+        {
+            self.candidates.mark_for_rotation(candidate_id);
+        }
     }
 
     pub fn set_quota_stale_after_ms(&mut self, stale_after_ms: u64) {
         self.quota_stale_after_ms = stale_after_ms.max(1);
+        self.rotation
+            .set_quota_stale_after_ms(self.quota_stale_after_ms);
     }
 
     pub fn upsert(&mut self, candidate: RuntimeCandidate) {
@@ -98,16 +109,18 @@ impl PoolScheduler {
         self.cooldown_metadata.retain(|(id, model), _| {
             id != &candidate_id || candidate.cooldowns.contains_key(model)
         });
-        self.candidates.insert(candidate.id.clone(), candidate);
+        self.candidates.insert(candidate);
     }
 
     pub fn remove(&mut self, candidate_id: &str) -> Option<RuntimeCandidate> {
-        self.spend_deadlines.remove(candidate_id);
+        self.account_resources.spend_deadlines.remove(candidate_id);
         self.keep_unknown_quota_affinity.remove(candidate_id);
+        self.account_resources
+            .siwc_without_plan
+            .remove(candidate_id);
         self.forget_shared_rate_limits(candidate_id);
-        self.quota_references.retain(|id, reference| {
-            id != candidate_id && reference.source_account_id != candidate_id
-        });
+        self.invalidate_quota_reference_source(candidate_id);
+        self.account_resources.quota_references.remove(candidate_id);
         let existing = self.candidates.get(candidate_id).cloned()?;
         self.candidate_permission_revisions.remove(candidate_id);
         // The rotation engine retains old leases itself. Retire its identity now,
@@ -191,6 +204,16 @@ impl PoolScheduler {
         self.candidate(candidate_id)
     }
 
+    pub(crate) fn account_candidate_for_update(
+        &self,
+        account_id: &str,
+    ) -> Option<&RuntimeCandidate> {
+        self.candidate_for_update(account_id).filter(|candidate| {
+            candidate.kind == CandidateKind::OAuthAccount
+                && candidate.account_id.as_deref() == Some(account_id)
+        })
+    }
+
     pub(crate) fn candidate_permission_revision(&self, candidate_id: &str) -> u64 {
         self.candidate_permission_revisions
             .get(candidate_id)
@@ -203,14 +226,16 @@ impl PoolScheduler {
         candidate_id: Option<&str>,
         reserve_basis_points: u64,
     ) -> bool {
-        let Some(candidate_id) = candidate_id else {
-            self.protected_candidate = None;
-            return true;
-        };
-        if !self.candidates.contains_key(candidate_id) {
+        if candidate_id.is_some_and(|id| !self.candidates.contains_key(id)) {
             return false;
         }
-        self.protected_candidate = Some((candidate_id.to_string(), reserve_basis_points));
+        let next = candidate_id.map(|id| (id.to_owned(), reserve_basis_points));
+        if self.protected_candidate != next {
+            for (id, _) in self.protected_candidate.iter().chain(&next) {
+                self.candidates.mark_for_rotation(id);
+            }
+            self.protected_candidate = next;
+        }
         true
     }
 

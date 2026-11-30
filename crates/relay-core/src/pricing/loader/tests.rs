@@ -1,9 +1,10 @@
 use super::*;
+use reqwest::header::{ETAG, HeaderMap, HeaderValue, LAST_MODIFIED};
 use serde_json::json;
 use std::fs;
 
-#[tokio::test]
-async fn unchanged_and_failed_refreshes_share_data_without_changing_old_snapshots() {
+#[test]
+fn unchanged_and_failed_refreshes_share_data_without_changing_old_snapshots() {
     let directory = crate::test_support::temp_root("pricing-shared");
     let store = PricingCacheStore::new(directory.join("catalog.json"));
     let envelope = PricingCacheEnvelope::new(json!({"openai/synthetic":{"litellm_provider":"openai","input_cost_per_token":0.000001,"output_cost_per_token":0.000002}}), "revision".into(), 1).unwrap();
@@ -32,15 +33,10 @@ async fn unchanged_and_failed_refreshes_share_data_without_changing_old_snapshot
         &source,
         &loader.envelope.read().unwrap().as_ref().unwrap().payload
     ));
-    let response = reqwest::Response::from(
-        axum::http::Response::builder()
-            .status(304)
-            .header("etag", "synthetic-v2")
-            .body("")
-            .unwrap(),
-    );
+    let mut headers = HeaderMap::new();
+    headers.insert(ETAG, HeaderValue::from_static("synthetic-v2"));
     assert!(matches!(
-        loader.accept_not_modified(response).await.unwrap(),
+        loader.accept_not_modified(&headers).unwrap(),
         CatalogRefreshOutcome::NotModified { .. }
     ));
     let refreshed = loader.snapshot();
@@ -63,15 +59,9 @@ async fn unchanged_and_failed_refreshes_share_data_without_changing_old_snapshot
         updated.resolve_account("synthetic", Some("openai")).quote,
         original.resolve_account("synthetic", Some("openai")).quote
     );
-    let invalid = reqwest::Response::from(
-        axum::http::Response::builder()
-            .status(304)
-            .header("etag", "x".repeat(2048))
-            .body("")
-            .unwrap(),
-    );
+    headers.insert(ETAG, HeaderValue::from_bytes(&[b'x'; 2048]).unwrap());
     assert_eq!(
-        loader.accept_not_modified(invalid).await,
+        loader.accept_not_modified(&headers),
         Err(PricingError::InvalidCache)
     );
     assert_eq!(
@@ -79,16 +69,72 @@ async fn unchanged_and_failed_refreshes_share_data_without_changing_old_snapshot
         Some("synthetic-v2")
     );
     let cold = PricingCatalogLoader::open(directory.join("missing.json")).unwrap();
-    let response = reqwest::Response::from(
-        axum::http::Response::builder()
-            .status(304)
-            .body("")
-            .unwrap(),
-    );
     assert_eq!(
-        cold.accept_not_modified(response).await,
+        cold.accept_not_modified(&HeaderMap::new()),
         Err(PricingError::InvalidCache)
     );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn fresh_download_keeps_content_revision_and_only_publishes_after_persistence() {
+    let directory = crate::test_support::temp_root("pricing-download");
+    let store = PricingCacheStore::new(directory.join("catalog.json"));
+    let loader = PricingCatalogLoader::open(store.path()).unwrap();
+    let payload = json!({
+        "synthetic": {"input_cost_per_token": "0.000001", "output_cost_per_token": "0.000002"}
+    });
+    let revision = super::super::payload_hash(&payload).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(ETAG, HeaderValue::from_static("synthetic-v1"));
+    headers.insert(
+        LAST_MODIFIED,
+        HeaderValue::from_static("Fri, 01 Jan 2021 00:00:00 GMT"),
+    );
+    assert_eq!(
+        loader.accept_download(payload.clone(), &headers),
+        Ok(CatalogRefreshOutcome::Updated {
+            revision: revision.clone(),
+        })
+    );
+    let published = loader.snapshot();
+    let (saved, reopened) = store.read_catalog().unwrap().unwrap();
+    assert_eq!(saved.revision, revision);
+    assert_eq!(saved.payload_sha256, revision);
+    assert_eq!(saved.payload, payload);
+    assert_eq!(saved.etag.as_deref(), Some("synthetic-v1"));
+    assert_eq!(
+        saved.last_modified.as_deref(),
+        Some("Fri, 01 Jan 2021 00:00:00 GMT")
+    );
+    assert_eq!(reopened, *published);
+
+    headers.remove(LAST_MODIFIED);
+    assert_eq!(
+        loader.accept_not_modified(&headers),
+        Ok(CatalogRefreshOutcome::NotModified {
+            revision: revision.clone(),
+        })
+    );
+    assert_eq!(
+        store.read().unwrap().unwrap().last_modified,
+        saved.last_modified
+    );
+
+    headers.insert(ETAG, HeaderValue::from_bytes(&[b'x'; 2048]).unwrap());
+    let mut changed_payload = payload;
+    changed_payload["synthetic"]["input_cost_per_token"] = json!("0.000003");
+    assert_eq!(
+        loader.accept_download(changed_payload, &headers),
+        Err(PricingError::InvalidCache)
+    );
+    let saved_after_failure = store.read().unwrap().unwrap();
+    assert_eq!(saved_after_failure.revision, revision);
+    assert_eq!(saved_after_failure.etag, saved.etag);
+    assert!(saved_after_failure.stale);
+    assert_eq!(loader.status(), CatalogStatus::Stale);
+    assert!(Arc::ptr_eq(&loader.snapshot().entries, &published.entries));
+    assert!(!published.stale);
     fs::remove_dir_all(directory).unwrap();
 }
 

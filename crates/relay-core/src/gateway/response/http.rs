@@ -24,14 +24,16 @@ pub(in crate::gateway) fn upstream_body_error_response(
     let origin = event.error_origin().unwrap_or(ErrorOrigin::Relay);
     let request_id = event.request_id.clone();
     emit_usage(runtime, event);
-    super::super::errors::api_error_with_origin_and_category(
+    let mut response = super::super::errors::api_error_with_origin_and_category(
         StatusCode::BAD_GATEWAY,
         "upstream response failed",
         error_codes::UPSTREAM_ERROR,
         error_codes::UPSTREAM_BODY,
         origin,
         Some(&request_id),
-    )
+    );
+    attach_retry_advice(&mut response, Some(false));
+    response
 }
 
 pub(in crate::gateway) fn proxy_response(
@@ -54,12 +56,23 @@ pub(in crate::gateway) fn proxy_error_response(
     origin: ErrorOrigin,
     category: &str,
     request_id: Option<&str>,
+    retry_advice: Option<bool>,
 ) -> Response<Body> {
     let origin = origin.for_category(category);
     let prefixed_body = super::super::errors::prefix_error_body(error_body, origin);
     let mut proxied_response = proxy_response(status, upstream_headers, Body::from(prefixed_body));
     attach_error_diagnostics(&mut proxied_response, origin, category, request_id);
+    attach_retry_advice(&mut proxied_response, retry_advice);
     proxied_response
+}
+
+pub(in crate::gateway) fn attach_retry_advice(response: &mut Response<Body>, retry: Option<bool>) {
+    if let Some(retry) = retry {
+        response.headers_mut().insert(
+            "x-should-retry",
+            HeaderValue::from_static(if retry { "true" } else { "false" }),
+        );
+    }
 }
 
 pub(in crate::gateway) fn attach_error_diagnostics(

@@ -5,11 +5,15 @@ use std::time::Duration;
 mod headers;
 
 pub(crate) use headers::{
-    is_connection_header, is_credential_header, retry_after_ms, single_header,
+    content_media_type, has_event_stream_content_type, has_identity_content_encoding,
+    is_connection_header, is_credential_header, is_event_stream_media_type, media_type,
+    retry_after_ms, single_header,
 };
 
 #[cfg(test)]
 mod header_tests;
+#[cfg(test)]
+mod limited_body_tests;
 
 pub(crate) const MAX_MODEL_CATALOG_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -147,21 +151,12 @@ pub(crate) async fn collect_with_progress_limit(
     max_bytes: usize,
     mut stop_at_event: impl FnMut(&[u8]) -> bool,
 ) -> std::result::Result<Vec<u8>, BodyReadFailure> {
-    let sse = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
-        });
+    let sse = has_event_stream_content_type(response.headers());
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     let mut progress = SseProgress::default();
     let mut remaining = idle_timeout;
-    let mut inspected = 0;
+    let mut frames = crate::protocol::sse::EventCursor::default();
     loop {
         let started = tokio::time::Instant::now();
         let chunk = match remaining {
@@ -202,19 +197,11 @@ pub(crate) async fn collect_with_progress_limit(
         } else {
             remaining.map(|time| time.saturating_sub(started.elapsed()))
         };
-        // The old incomplete frame has already been scanned. Revisit only its
-        // final byte for a split CRLF instead of rescanning its whole prefix.
-        let mut scan_from = bytes.len().saturating_sub(inspected).saturating_sub(1);
         bytes.extend_from_slice(retained);
         if sse {
-            while let Some(end) =
-                crate::protocol::sse::event_end_from(&bytes[inspected..], scan_from)
-            {
-                let terminal = stop_at_event(&bytes[inspected..inspected + end]);
-                inspected += end;
-                scan_from = 0;
-                if terminal {
-                    bytes.truncate(inspected);
+            while let Some(frame) = frames.next(&bytes) {
+                if stop_at_event(frame) {
+                    bytes.truncate(frames.consumed());
                     return Ok(bytes);
                 }
             }
@@ -238,22 +225,34 @@ pub(crate) async fn collect(response: reqwest::Response) -> Result<Vec<u8>> {
 }
 
 pub async fn collect_limited(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    collect_limited_into(response, limit, &mut bytes).await?;
+    Ok(bytes)
+}
+
+/// Append at most `limit` new bytes. A caller-owned buffer may retain partial
+/// data on error; the caller also owns status and content-type validation.
+pub async fn collect_limited_into(
+    response: reqwest::Response,
+    limit: usize,
+    bytes: &mut Vec<u8>,
+) -> Result<()> {
     if response
         .content_length()
         .is_some_and(|length| length > limit as u64)
     {
         return Err(Error::UpstreamBodyTooLarge);
     }
-    let mut response_bytes = Vec::new();
     let mut stream = response.bytes_stream();
+    let mut remaining = limit;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
-        if response_bytes.len().saturating_add(chunk.len()) > limit {
-            return Err(Error::UpstreamBodyTooLarge);
-        }
-        response_bytes.extend_from_slice(&chunk);
+        remaining = remaining
+            .checked_sub(chunk.len())
+            .ok_or(Error::UpstreamBodyTooLarge)?;
+        bytes.extend_from_slice(&chunk);
     }
-    Ok(response_bytes)
+    Ok(())
 }
 
 #[cfg(test)]

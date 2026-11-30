@@ -98,6 +98,8 @@ pub struct AccountSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub economics: Option<AccountEconomics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_capacity_coverage: Option<WeeklyCapacityCoverageSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_window_usage: Option<QuotaWindowUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purchase_cost_micro_usd: Option<u64>,
@@ -124,6 +126,13 @@ pub struct AccountSummary {
     pub client_auth_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_client_login_redirect_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeeklyCapacityCoverageSummary {
+    pub ledger_key: String,
+    pub mixed_usage: bool,
 }
 
 pub fn model_has_native_account_route(accounts: &[AccountSummary], model: &str) -> bool {

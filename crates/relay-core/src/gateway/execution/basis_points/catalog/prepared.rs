@@ -1,18 +1,16 @@
 //! Content-addressed presentation only. Current request policy remains authoritative.
+use super::super::cache::ToolCache;
 use super::super::schema::{compact_prompt_schema, parameter_schema, prompt_schema};
-use super::super::{describe_cache, try_with_cache};
 use super::ClientTool;
 use crate::gateway::CacheMemoryDiagnostics;
+use crate::json_size::serialized_bytes;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock};
 
 const MAX_ENTRIES: usize = 1024;
 const MAX_ENTRY_BYTES: usize = 512 * 1024;
 const MAX_RETAINED_BYTES: usize = 16 * 1024 * 1024;
-const IDLE_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug)]
 pub(super) struct Presentation {
@@ -54,7 +52,7 @@ impl ClientTool {
                 compact: line.clone(),
                 full: line,
                 schema_bytes: parameter_schema(self)
-                    .map(crate::tool_policy::serialized_bytes)
+                    .map(serialized_bytes)
                     .unwrap_or_default(),
                 compact_schema_bytes: parameter_schema(self)
                     .map(|schema| prompt_schema(schema).len() as u64)
@@ -80,7 +78,7 @@ impl ClientTool {
                     .map(|value| value.schema_bytes)
                     .unwrap_or_else(|| {
                         parameter_schema(self)
-                            .map(crate::tool_policy::serialized_bytes)
+                            .map(serialized_bytes)
                             .unwrap_or_default()
                     })
             })
@@ -90,86 +88,16 @@ impl ClientTool {
     }
 }
 
-struct Entry {
-    tool: ClientTool,
-    charged_bytes: usize,
-    last_used: Instant,
-}
-
-#[derive(Default)]
-struct Cache {
-    entries: HashMap<[u8; 32], Entry>,
-}
-
-static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+static CACHE: ToolCache<ClientTool> =
+    ToolCache::new(MAX_ENTRIES, MAX_ENTRY_BYTES, MAX_RETAINED_BYTES);
 
 pub(in crate::gateway::execution::basis_points) fn release_expired_cache_entries() {
-    drop(try_with_cache(&CACHE, |cache| {
-        cache.take_expired(Instant::now())
-    }));
+    CACHE.release_expired();
 }
 
 pub(in crate::gateway::execution::basis_points) fn cache_memory_diagnostics()
 -> CacheMemoryDiagnostics {
-    describe_cache(
-        &CACHE,
-        "tool_presentations",
-        MAX_RETAINED_BYTES,
-        "allocation_estimate",
-        |cache| {
-            (
-                cache.entries.len(),
-                cache
-                    .entries
-                    .values()
-                    .map(|entry| entry.charged_bytes)
-                    .sum(),
-            )
-        },
-    )
-}
-
-impl Cache {
-    fn take_expired(&mut self, now: Instant) -> Vec<Entry> {
-        self.entries
-            .extract_if(|_, entry| now.saturating_duration_since(entry.last_used) >= IDLE_TTL)
-            .map(|(_, entry)| entry)
-            .collect()
-    }
-
-    fn get(&mut self, key: &[u8; 32], now: Instant) -> Option<ClientTool> {
-        let entry = self.entries.get_mut(key)?;
-        if now.saturating_duration_since(entry.last_used) >= IDLE_TTL {
-            return None;
-        }
-        entry.last_used = now;
-        Some(entry.tool.clone())
-    }
-
-    fn insert(&mut self, key: [u8; 32], entry: Entry, now: Instant) {
-        if entry.charged_bytes > MAX_ENTRY_BYTES {
-            return;
-        }
-        self.entries
-            .retain(|_, entry| now.saturating_duration_since(entry.last_used) < IDLE_TTL);
-        let mut retained: usize = self.entries.values().map(|entry| entry.charged_bytes).sum();
-        while self.entries.len() >= MAX_ENTRIES
-            || retained + entry.charged_bytes > MAX_RETAINED_BYTES
-        {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| *key)
-            else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&oldest) {
-                retained -= removed.charged_bytes;
-            }
-        }
-        self.entries.insert(key, entry);
-    }
+    CACHE.diagnostics("tool_presentations", "allocation_estimate")
 }
 
 pub(super) fn tool(
@@ -192,8 +120,7 @@ pub(super) fn tool(
         digest.update(part);
     }
     let key: [u8; 32] = digest.finalize().into();
-    let cache = CACHE.get_or_init(|| Mutex::new(Cache::default()));
-    if let Some(tool) = crate::poison::mutex(cache).get(&key, Instant::now()) {
+    if let Some(tool) = CACHE.get(&key) {
         return tool;
     }
     let tool = ClientTool {
@@ -211,23 +138,7 @@ pub(super) fn tool(
     let charged_bytes = crate::gateway::request_body::retained_object_bytes(&tool.spec)
         .saturating_add(bytes.len().saturating_mul(8))
         .saturating_add(4 * (name.len() + namespace.map_or(0, str::len) + kind.len()) + 1024);
-    if charged_bytes <= MAX_ENTRY_BYTES {
-        let now = Instant::now();
-        let mut cache = crate::poison::mutex(cache);
-        if let Some(existing) = cache.get(&key, now) {
-            return existing;
-        }
-        cache.insert(
-            key,
-            Entry {
-                tool: tool.clone(),
-                charged_bytes,
-                last_used: now,
-            },
-            now,
-        );
-    }
-    tool
+    CACHE.remember(key, tool, charged_bytes)
 }
 
 #[cfg(test)]

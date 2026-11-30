@@ -127,26 +127,10 @@ impl QuotaWindow {
         previous_window: Option<&Self>,
     ) -> Option<QuotaTransition> {
         let previous_window = previous_window?;
-        (previous_window.kind == self.kind
-            && !previous_window.is_exhausted()
-            && self.is_exhausted())
-        .then(|| QuotaTransition {
-            window_kind: self.kind,
-            fingerprint: self
-                .exhaustion_transition_fingerprint
-                .clone()
-                .unwrap_or_else(|| {
-                    cycle_fingerprint(
-                        true,
-                        self.kind,
-                        self.reset_at_ms,
-                        self.window_minutes,
-                        self.provider_cycle_id.as_deref(),
-                        self.observed_at_ms,
-                    )
-                }),
-            transitioned_at_ms: self.observed_at_ms,
-        })
+        if previous_window.kind != self.kind || previous_window.is_exhausted() {
+            return None;
+        }
+        self.exhaustion_transition()
     }
 
     /// Returns the stable exhaustion identity for the current window. This is

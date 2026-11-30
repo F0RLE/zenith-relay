@@ -85,20 +85,15 @@ pub(in crate::protocol::adapter::translation::decode) struct ResponsesTools {
 }
 
 pub(in crate::protocol::adapter::translation::decode) fn responses_tools(
-    request_body: &Value,
+    catalog: &[Value],
 ) -> AdapterResult<ResponsesTools> {
-    let request_object = request_body
-        .as_object()
-        .ok_or_else(AdapterError::invalid_request)?;
-    let catalog = super::super::super::super::contracts::request_tool_catalog(request_object)?
-        .unwrap_or_default();
     let mut functions = Vec::new();
     let mut targets = BTreeMap::new();
     let mut web_search = None;
     push_responses_tools(
         &mut functions,
         &mut targets,
-        &catalog,
+        catalog,
         None,
         None,
         &mut web_search,

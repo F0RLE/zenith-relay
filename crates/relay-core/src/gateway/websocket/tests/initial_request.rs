@@ -41,7 +41,7 @@ async fn socket_pair() -> (
 #[tokio::test]
 async fn initial_request_heartbeat_starts_without_dispatch_and_keeps_its_deadline() {
     let (mut downstream, mut client, server) = socket_pair().await;
-    let runtime = runtime();
+    let runtime = std::sync::Arc::new(runtime());
     let key = runtime
         .authenticate(Some(&HeaderValue::from_static("Bearer local-secret")))
         .unwrap();
@@ -73,7 +73,7 @@ async fn initial_request_heartbeat_starts_without_dispatch_and_keeps_its_deadlin
 #[tokio::test]
 async fn initial_request_close_stops_the_heartbeat_loop() {
     let (mut downstream, mut client, server) = socket_pair().await;
-    let runtime = runtime();
+    let runtime = std::sync::Arc::new(runtime());
     let key = runtime
         .authenticate(Some(&HeaderValue::from_static("Bearer local-secret")))
         .unwrap();

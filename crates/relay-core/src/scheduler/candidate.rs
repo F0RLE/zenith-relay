@@ -71,13 +71,16 @@ impl CandidateQuotaState {
     }
 }
 
-/// A linked connection's observation ranks work; it never grants capacity.
+/// A linked observation can rank work or defer it at confirmed exhaustion.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CandidateQuotaReference {
     pub source_account_id: String,
     pub remaining_basis_points: u64,
     pub observed_at_ms: u64,
     pub valid_until_ms: Option<u64>,
+    pub block_when_exhausted: bool,
+    /// Provider reset of the blocking windows, independent of observation expiry.
+    pub expected_reset_at_ms: Option<u64>,
 }
 
 impl CandidateQuotaReference {
@@ -91,6 +94,18 @@ impl CandidateQuotaReference {
             )
             && self.valid_until_ms.is_none_or(|deadline| now_ms < deadline))
         .then_some(self.remaining_basis_points)
+    }
+
+    pub(crate) fn exhaustion_wait_until(&self, now_ms: u64, stale_after_ms: u64) -> Option<u64> {
+        if !self.block_when_exhausted || self.fresh_observation(now_ms, stale_after_ms) != Some(0) {
+            return None;
+        }
+        let until_ms = self
+            .observed_at_ms
+            .saturating_add(stale_after_ms)
+            .saturating_add(1)
+            .min(self.valid_until_ms.unwrap_or(u64::MAX));
+        (until_ms > now_ms).then_some(until_ms)
     }
 }
 
@@ -269,6 +284,24 @@ impl RuntimeCandidate {
         if !self.secret_available {
             return Some(Block::SecretMissing);
         }
+        if let Some(block) = self.model_configuration_block(model, allowed_protocols) {
+            return Some(block);
+        }
+        if !scope.includes(self) {
+            return Some(Block::Scope);
+        }
+        if !scope.model_rules.allows(model) {
+            return Some(Block::ScopeModelRule);
+        }
+        None
+    }
+
+    pub(super) fn model_configuration_block(
+        &self,
+        model: &str,
+        allowed_protocols: &[WireApi],
+    ) -> Option<super::rotation::RotationConfigurationBlock> {
+        use super::rotation::RotationConfigurationBlock as Block;
         if !self.supports_protocol(model, allowed_protocols) {
             return Some(Block::ProtocolUnsupported);
         }
@@ -277,12 +310,6 @@ impl RuntimeCandidate {
         }
         if !self.model_rules.allows(model) {
             return Some(Block::ModelRule);
-        }
-        if !scope.includes(self) {
-            return Some(Block::Scope);
-        }
-        if !scope.model_rules.allows(model) {
-            return Some(Block::ScopeModelRule);
         }
         None
     }
@@ -313,7 +340,9 @@ impl RuntimeCandidate {
         allowed.contains(&self.protocol)
             || (self.kind == CandidateKind::OAuthAccount
                 && self.protocol == WireApi::Responses
-                && !allowed.is_empty())
+                && allowed
+                    .iter()
+                    .any(|client| crate::SourceAdapter::between(*client, self.protocol).is_some()))
     }
 }
 

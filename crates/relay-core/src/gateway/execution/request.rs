@@ -7,6 +7,7 @@
 //! is shared from `gateway::continuation`; account-only calls use `account`.
 
 use super::super::request::{RequestToolPolicy, ServiceTierPolicy};
+use super::rejection::RejectedRequest;
 use super::state::AttemptState;
 use crate::runtime::AuthenticatedKey;
 use crate::scheduler::rotation::SharedRequestBudget;
@@ -41,12 +42,46 @@ pub(super) struct RequestExecution {
     pub(super) siwc_socket_context: Option<String>,
     pub(super) state: AttemptState,
     pub(super) client_wire_api: WireApi,
+    pub(super) message_thread: Option<crate::protocol::message_threads::MessageThread>,
     pub(super) responses_lite: Option<HeaderValue>,
     pub(super) allow_previous_response_reset: bool,
     pub(super) budget: SharedRequestBudget,
     pub(super) transport: UsageTransport,
     pub(super) transport_fallback: Option<crate::usage::TransportFallbackReason>,
     pub(super) reserved_candidate: Option<ReservedCandidate>,
+}
+
+/// The same owned turn travels through preparation, retries and stream handoff.
+struct RequestTurn {
+    request: Value,
+    request_id: String,
+    requested_model: String,
+    prompt_affinity_key: Option<String>,
+}
+
+struct HttpRequestContext<'a> {
+    key: &'a AuthenticatedKey,
+    resolved_model: &'a str,
+    wire_api: WireApi,
+    transport: UsageTransport,
+    service_tier_policy: &'a ServiceTierPolicy,
+    client_context_id: &'a Option<String>,
+}
+
+impl HttpRequestContext<'_> {
+    fn rejection<'a>(&'a self, turn: &'a RequestTurn, attempt: u16) -> RejectedRequest<'a> {
+        RejectedRequest {
+            request_id: &turn.request_id,
+            attempt,
+            local_key_id: &self.key.id,
+            requested_model: &turn.requested_model,
+            resolved_model: Some(self.resolved_model),
+            client_context_id: self.client_context_id.as_deref(),
+            wire_api: self.wire_api,
+            transport: self.transport,
+            service_tier: self.service_tier_policy.selected_tier(),
+        }
+    }
 }
 
 mod completion;
@@ -62,10 +97,7 @@ mod stream;
 mod translate;
 
 pub(super) use execute::execute_request;
-pub(super) use recovery::{
-    adapter_error_response, adapter_error_response_for_origin, mark_adapter_failure,
-    recover_stale_tool_history, should_wait_for_candidate_availability,
-};
+pub(super) use recovery::should_wait_for_candidate_availability;
 
 #[cfg(test)]
 mod tests;

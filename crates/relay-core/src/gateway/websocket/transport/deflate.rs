@@ -5,10 +5,11 @@ use reqwest::header::{HeaderMap, HeaderValue, SEC_WEBSOCKET_EXTENSIONS};
 use reqwest_websocket::Message;
 use std::{
     pin::Pin,
+    sync::LazyLock,
     task::{Context, Poll, ready},
 };
 use yawc::{
-    Options, Role, WebSocket, WebSocketError,
+    DeflatePool, Options, Role, WebSocket, WebSocketError,
     frame::{Frame, OpCode},
 };
 
@@ -19,16 +20,39 @@ const CLIENT_NO_TAKEOVER: &str = "client_no_context_takeover";
 const SERVER_NO_TAKEOVER: &str = "server_no_context_takeover";
 // Let the server keep its dictionary. Requesting server_no_context_takeover
 // would require the peer to echo it to accept this offer (RFC 7692 §7.1.1.1).
-const OFFER: &str = "permessage-deflate; client_no_context_takeover";
+const CLIENT_NO_TAKEOVER_OFFER: &str = "permessage-deflate; client_no_context_takeover";
 const BOTH_NO_TAKEOVER: &str =
     "permessage-deflate; client_no_context_takeover; server_no_context_takeover";
-pub(super) const COMPRESSION_THRESHOLD: usize = 64 * 1024;
 
-pub(super) fn offer() -> HeaderValue {
-    HeaderValue::from_static(OFFER)
+pub(crate) const HOSTED_COMPRESSION_THRESHOLD: usize = 4 * 1024;
+static HOSTED_COMPRESSION: LazyLock<DeflatePool> = LazyLock::new(|| DeflatePool::new(8));
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Offer {
+    Siwc,
+    Hosted,
 }
 
-pub(super) fn accepted(headers: &HeaderMap, offered: bool) -> Result<Option<&'static str>, ()> {
+impl Offer {
+    pub(super) fn header(self) -> HeaderValue {
+        HeaderValue::from_static(match self {
+            Self::Siwc => CLIENT_NO_TAKEOVER_OFFER,
+            Self::Hosted => BOTH_NO_TAKEOVER,
+        })
+    }
+
+    fn threshold(self) -> usize {
+        match self {
+            Self::Siwc => 64 * 1024,
+            Self::Hosted => HOSTED_COMPRESSION_THRESHOLD,
+        }
+    }
+}
+
+pub(super) fn accepted(
+    headers: &HeaderMap,
+    offer: Option<Offer>,
+) -> Result<Option<(Offer, &'static str)>, ()> {
     fn trim(value: &str) -> &str {
         value.trim_matches([' ', '\t'])
     }
@@ -45,7 +69,8 @@ pub(super) fn accepted(headers: &HeaderMap, offered: bool) -> Result<Option<&'st
     let Some(extension) = headers.next() else {
         return Ok(None);
     };
-    if !offered || headers.next().is_some() {
+    let offer = offer.ok_or(())?;
+    if headers.next().is_some() {
         return Err(());
     }
     let extension = extension.to_str().map_err(|_| ())?;
@@ -72,30 +97,59 @@ pub(super) fn accepted(headers: &HeaderMap, offered: bool) -> Result<Option<&'st
             return Err(());
         }
     }
+    if matches!(offer, Offer::Hosted) && !server {
+        return Err(());
+    }
     // Honor our client no-context-takeover hint even when it was not echoed.
-    Ok(Some(if server { BOTH_NO_TAKEOVER } else { OFFER }))
+    Ok(Some((
+        offer,
+        if server {
+            BOTH_NO_TAKEOVER
+        } else {
+            CLIENT_NO_TAKEOVER_OFFER
+        },
+    )))
 }
 
 pub(super) struct Socket {
     inner: WebSocket<meter::MeteredIo>,
     meter: meter::Meter,
+    threshold: usize,
 }
 
 impl Socket {
-    pub(super) fn new(upgraded: reqwest::Upgraded, extension: &str) -> Result<Self, ()> {
-        let max = super::super::MAX_WEBSOCKET_MESSAGE_BYTES + 1;
-        let options = Options::default()
+    pub(super) fn new(
+        upgraded: reqwest::Upgraded,
+        offer: Offer,
+        extension: &str,
+        limit: usize,
+    ) -> Result<Self, ()> {
+        // yawc uses an exclusive bound on wire and inflated payloads.
+        let max = limit + 1;
+        let threshold = offer.threshold();
+        let mut options = Options::default()
             .with_low_latency_compression()
-            .with_compression_threshold(COMPRESSION_THRESHOLD)
+            .with_compression_threshold(threshold)
             .with_utf8()
             .with_limits(max, max)
             // Leave room for expansion while keeping large messages fragmented.
             .with_max_fragment_size(super::super::io::MAX_OUTBOUND_FRAME_BYTES / 2);
+        if offer == Offer::Hosted {
+            options = options.with_deflate_pool(HOSTED_COMPRESSION.clone());
+        }
         let (io, meter) = meter::MeteredIo::new(upgraded);
         let inner =
             WebSocket::from_stream_with_extensions(io, Role::Client, Some(extension), options)
                 .map_err(|_| ())?;
-        Ok(Self { inner, meter })
+        Ok(Self {
+            inner,
+            meter,
+            threshold,
+        })
+    }
+
+    pub(super) fn compression_candidate(&self, json_bytes: usize) -> bool {
+        json_bytes >= self.threshold
     }
 
     pub(super) async fn send_request(&mut self, payload: String) -> Result<SentPayload, ()> {

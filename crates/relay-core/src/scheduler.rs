@@ -1,11 +1,13 @@
 mod activity;
 mod policy;
+mod principal_order;
 pub mod refresh;
 pub mod rotation;
 pub use policy::{
     PoolMemberKind, PoolRoutingEdit, PoolRoutingMember, PoolRoutingMode, PoolRoutingPolicy,
     RotationPreset, resolve_pool_routing,
 };
+pub use principal_order::PrincipalOrder;
 mod affinity;
 mod candidate;
 mod capacity;
@@ -19,13 +21,13 @@ pub use candidate::{
 };
 pub use capacity::{CandidateQuota, QUOTA_STALE_AFTER_MS};
 pub use cooldown::ProviderBackoff;
-pub(crate) use cooldown::{CooldownReason, ProviderClock};
+pub(crate) use cooldown::{CooldownReason, OrganizationMinuteLimit, ProviderClock};
 pub(crate) use selection::CooldownRequest;
 pub(crate) use selection::ReservationId;
 pub use selection::{
-    ActiveModelRuntime, AttemptOutcome, CandidateResourceHeadroom, CandidateRuntimeSnapshot,
-    ModelRetryRuntime, PROMPT_AFFINITY_TTL_MS, PoolScheduler, RESPONSE_AFFINITY_TTL_MS,
-    RequestTiming, RequestTimingPhases, RotationDebugCapture, RotationDebugSink,
-    RoutingDiagnostics, Selection, SelectionReason, SelectionRequest, account_member_key,
-    source_member_key,
+    AccountSchedulingResources, ActiveModelRuntime, AttemptOutcome, CandidateResourceHeadroom,
+    CandidateRuntimeSnapshot, ModelRetryRuntime, PROMPT_AFFINITY_TTL_MS, PoolScheduler,
+    RESPONSE_AFFINITY_TTL_MS, RequestTiming, RequestTimingPhases, RotationDebugCapture,
+    RotationDebugSink, RoutingDiagnostics, Selection, SelectionReason, SelectionRequest,
+    account_member_key, source_member_key,
 };

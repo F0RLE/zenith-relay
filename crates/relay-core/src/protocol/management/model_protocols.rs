@@ -1,4 +1,4 @@
-use super::{AccountSummary, ModelSummary, SourceSummary};
+use super::{AccountSummary, SourceSummary};
 use crate::{
     CapabilityStatus, MessagesReasoningMode, ModelRules, ProtocolFeature, SourceAdapter, WireApi,
 };
@@ -69,24 +69,24 @@ impl ModelProtocolIndex {
         for source in sources {
             let enabled =
                 source.enabled && source.in_pool && !source.draining && source.secret_available;
-            let rules = ModelRules {
-                allowed: source.allowed_models.iter().cloned().collect(),
-                excluded: source.excluded_models.iter().cloned().collect(),
+            let rules =
+                ModelRules::from_allow_deny(&source.allowed_models, &source.excluded_models);
+            let protocols = source.routed_protocols();
+            let route_capabilities = if enabled {
+                projection::source_endpoints(&protocols.endpoints)
+            } else {
+                BTreeMap::new()
             };
-            let route_capabilities = projection::source_endpoints(source);
-            for binding in source.routed_bindings() {
-                let upstream = binding
-                    .adapter
-                    .upstream_protocol(binding.wire_api)
-                    .wire_api();
-                for model in binding.model_ids {
-                    let key = crate::model_id_key(&model);
+            for binding in protocols.bindings.iter() {
+                let upstream = binding.upstream_protocol().wire_api();
+                for model in &binding.model_ids {
+                    let key = crate::model_id_key(model);
                     // Editable inventory keeps its price fields while a member
                     // is offline or excluded; this does not grant a route.
                     if upstream == WireApi::Messages {
                         index.cache_write_models.insert(key.clone());
                     }
-                    if enabled && rules.allows(&model) {
+                    if enabled && rules.allows(model) {
                         let endpoint = route_capabilities
                             .get(&key)
                             .and_then(|endpoints| endpoints.get(&upstream));
@@ -104,10 +104,8 @@ impl ModelProtocolIndex {
                 && account.secret_available
                 && account.proxy_available
         }) {
-            let rules = ModelRules {
-                allowed: account.allowed_models.iter().cloned().collect(),
-                excluded: account.excluded_models.iter().cloned().collect(),
-            };
+            let rules =
+                ModelRules::from_allow_deny(&account.allowed_models, &account.excluded_models);
             for model in account.models.iter().filter(|model| rules.allows(model)) {
                 index.insert_service_tiers(
                     &crate::model_id_key(model),
@@ -116,7 +114,10 @@ impl ModelProtocolIndex {
                         == Some(crate::providers::chatgpt::OAuthClientKind::ExcelBps),
                     None,
                 );
-                for client in WireApi::ALL_NATIVE {
+                for client in WireApi::ALL_NATIVE
+                    .into_iter()
+                    .filter(|client| SourceAdapter::between(*client, WireApi::Responses).is_some())
+                {
                     index.insert(crate::model_id_key(model), client, WireApi::Responses, None);
                 }
             }
@@ -150,10 +151,10 @@ impl ModelProtocolIndex {
         });
     }
 
-    pub(super) fn routes_for(&self, model: &str) -> Vec<ModelProtocolRoute> {
+    pub(super) fn routes_for(&self, model: &str) -> &[ModelProtocolRoute] {
         self.routes
             .get(&crate::model_id_key(model))
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default()
     }
 
@@ -161,21 +162,11 @@ impl ModelProtocolIndex {
         &self,
         model: &str,
         reference: &crate::model_metadata::ModelCapabilities,
+        streaming_only: bool,
     ) -> Vec<ModelProtocolRoute> {
-        let mut routes = self.routes_for(model);
+        let mut routes = self.routes_for(model).to_vec();
         self.endpoint_evidence
-            .project(model, &mut routes, reference, false);
-        routes
-    }
-
-    fn projected_streaming_routes_for(
-        &self,
-        model: &str,
-        reference: &crate::model_metadata::ModelCapabilities,
-    ) -> Vec<ModelProtocolRoute> {
-        let mut routes = self.routes_for(model);
-        self.endpoint_evidence
-            .project(model, &mut routes, reference, true);
+            .project(model, &mut routes, reference, streaming_only);
         routes
     }
 
@@ -192,11 +183,7 @@ impl ModelProtocolIndex {
         declared: Option<&[crate::DefaultServiceTier]>,
     ) {
         let available = self.service_tiers.entry(model.to_string()).or_default();
-        for tier in [
-            crate::DefaultServiceTier::Standard,
-            crate::DefaultServiceTier::Fast,
-            crate::DefaultServiceTier::Ultrafast,
-        ] {
+        for tier in crate::DefaultServiceTier::ALL {
             if crate::catalog::transport_supports_service_tier(
                 tier,
                 upstream,
@@ -222,46 +209,10 @@ impl ModelProtocolIndex {
     }
 }
 
-pub fn apply_model_protocol_routes(
-    models: &mut [ModelSummary],
-    sources: &[SourceSummary],
-    accounts: &[AccountSummary],
-) {
-    let index = ModelProtocolIndex::new(sources, accounts);
-    for model in models {
-        model.protocol_routes = index.routes_for(&model.id);
-    }
-}
-
-/// Project catalog-enriched models for streaming generation without changing
-/// generic inventory, model-wide metadata or the caller's pool policies.
-pub fn apply_streaming_model_protocol_routes(
-    models: &mut [ModelSummary],
-    sources: &[SourceSummary],
-    accounts: &[AccountSummary],
-    reasoning_policies: &BTreeMap<String, Vec<String>>,
-) {
-    let index = ModelProtocolIndex::new(sources, accounts);
-    for model in models {
-        let reference = model
-            .catalog_capabilities
-            .clone()
-            .unwrap_or_else(crate::model_metadata::ModelCapabilities::unknown_model);
-        model.protocol_routes = index.projected_streaming_routes_for(&model.id, &reference);
-        if let Some(allowed) = crate::reasoning_policy_levels(reasoning_policies, &model.id) {
-            let allowed = crate::canonicalize_reasoning_levels(allowed);
-            for route in &mut model.protocol_routes {
-                route
-                    .reasoning_efforts
-                    .retain(|effort| allowed.contains(effort));
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::ModelSummary;
     use serde_json::json;
 
     #[test]
@@ -321,7 +272,7 @@ mod tests {
                 assert!(!model.codex_visible);
                 continue;
             }
-            assert_eq!(model.protocol_routes.len(), 4);
+            assert_eq!(model.protocol_routes.len(), WireApi::ALL_NATIVE.len());
             assert!(
                 model
                     .protocol_routes

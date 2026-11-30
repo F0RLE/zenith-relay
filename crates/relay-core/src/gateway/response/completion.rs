@@ -1,49 +1,49 @@
-use super::super::errors::{AttemptFailure, upstream_failure_status};
-use super::super::streaming::{
-    StreamBootstrapFailure, TerminalEvent, TerminalOutcome, has_generation_evidence,
-    parse_sse_event,
-};
+use super::super::errors::{AttemptFailure, RejectionBody, preserved_error_details};
+use super::super::streaming::{TerminalEvent, has_generation_evidence, parse_sse_event};
+use super::super::terminal::TerminalOutcome;
+use super::failure::UpstreamBodyFailure;
 use crate::error_codes;
-use crate::protocol::sse_event_end;
+use crate::protocol::completion::ResponseCompletion;
+use crate::protocol::sse::EventCursor;
+use crate::transport::BodyReadFailure;
 use axum::http::StatusCode;
 use futures_util::StreamExt;
 use serde_json::Value;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-pub(in crate::gateway) fn has_generation_evidence_bytes(bytes: &[u8]) -> bool {
-    if let Ok(payload) = serde_json::from_slice::<Value>(bytes) {
-        return has_generation_evidence(&payload, None);
+mod sse;
+pub(in crate::gateway) use sse::AccountSseCompletion;
+
+pub(in crate::gateway) fn has_generation_evidence_body(body: &RejectionBody<'_>) -> bool {
+    if let Some(payload) = body.json() {
+        return has_generation_evidence(payload, None);
     }
-    let mut offset = 0;
-    while let Some(end) = sse_event_end(&bytes[offset..]) {
-        let event = parse_sse_event(&bytes[offset..offset + end]);
-        if event.semantic_output
-            || event
-                .event_payload
-                .as_ref()
-                .is_some_and(|payload| has_generation_evidence(payload, None))
-        {
+    let bytes = body.bytes();
+    let mut frames = EventCursor::default();
+    while let Some(frame) = frames.next(bytes) {
+        if parse_sse_event(frame).has_generation_evidence() {
             return true;
         }
-        offset += end;
     }
     false
 }
 
 /// An interrupted transport cannot prove rejection while its body is unparsed.
-pub(in crate::gateway) fn has_complete_rejection_body(bytes: &[u8]) -> bool {
-    if let Ok(payload) = serde_json::from_slice::<Value>(bytes) {
+pub(in crate::gateway) fn has_complete_rejection_body(body: &RejectionBody<'_>) -> bool {
+    if let Some(payload) = body.json() {
         return payload.is_object();
     }
-    let mut offset = 0;
-    while let Some(end) = sse_event_end(&bytes[offset..]) {
-        let event = parse_sse_event(&bytes[offset..offset + end]);
-        offset += end;
+    let bytes = body.bytes();
+    let mut frames = EventCursor::default();
+    while let Some(frame) = frames.next(bytes) {
+        let event = parse_sse_event(frame);
         if event.has_data && !event.valid {
             return false;
         }
         match event.outcome {
-            Some(TerminalOutcome::Failure) => return bytes[offset..].trim_ascii().is_empty(),
+            Some(TerminalOutcome::Failure) => {
+                return bytes[frames.consumed()..].trim_ascii().is_empty();
+            }
             Some(_) => return false,
             None => {}
         }
@@ -126,21 +126,107 @@ pub(in crate::gateway) fn stop_basis_points_event(
     event: &[u8],
     expected_model: Option<&str>,
 ) -> bool {
-    let event = parse_sse_event(event);
-    should_stop_basis_points_event(&event, expected_model)
+    parse_sse_event(event).ends_buffered_account_stream(expected_model)
 }
 
-pub(in crate::gateway) fn should_stop_basis_points_event(
-    event: &TerminalEvent,
+pub(in crate::gateway) struct CollectedResponse {
+    bytes: Vec<u8>,
+    sse: Option<AccountSseCompletion>,
+}
+
+#[derive(Debug)]
+pub(in crate::gateway) struct CompletedResponseBody {
+    /// Present only when the payload did not need SSE assembly.
+    pub original: Option<Vec<u8>>,
+    pub json: Option<Value>,
+}
+
+impl CollectedResponse {
+    pub(in crate::gateway) fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self { bytes, sse: None }
+    }
+
+    pub(in crate::gateway) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Give accounting the original reply before validating the terminal.
+    pub(in crate::gateway) fn complete_account_json(
+        self,
+        expected_model: Option<&str>,
+        observe: impl FnOnce(&[u8], Option<&Value>),
+    ) -> Result<Value, Box<UpstreamBodyFailure>> {
+        complete_buffered_payload(&self.bytes, self.sse, true, expected_model, observe)?
+            .into_json()
+            .ok_or_else(|| invalid_buffered_response("response.json"))
+    }
+
+    fn complete(
+        self,
+        account_stream: bool,
+        expected_model: Option<&str>,
+    ) -> Result<CompletedResponseBody, Box<UpstreamBodyFailure>> {
+        let Self { bytes, sse } = self;
+        match complete_buffered_payload(&bytes, sse, account_stream, expected_model, |_, _| {}) {
+            Ok(CompletedPayload::Original(json)) => Ok(CompletedResponseBody {
+                original: Some(bytes),
+                json,
+            }),
+            Ok(CompletedPayload::AssembledSse(json)) => Ok(CompletedResponseBody {
+                original: None,
+                json: Some(json),
+            }),
+            Err(mut failure) => {
+                failure.partial_body = bytes;
+                Err(failure)
+            }
+        }
+    }
+}
+
+fn observe_buffered_account_frame(
+    sse: &mut AccountSseCompletion,
+    frame: &[u8],
     expected_model: Option<&str>,
+    started: Instant,
+    timing: &mut BufferedResponseTiming,
+    pending: Option<&mut super::PendingUsageObservation<'_>>,
 ) -> bool {
-    event.outcome.is_some()
-        || (event.has_data && !event.valid)
-        || expected_model.is_some_and(|expected| {
-            event.event_payload.as_ref().is_some_and(|payload| {
-                super::super::streaming::served_model_is_rejected(payload, expected)
-            })
+    let mut event = parse_sse_event(frame);
+    if let Some(pending) = pending {
+        pending.observe_event(&event, frame.len());
+    }
+    timing.observe(&event, started.elapsed().as_millis() as u64);
+    sse.observe(&mut event, expected_model)
+}
+
+pub(in crate::gateway) async fn collect_observed_account_body(
+    upstream: reqwest::Response,
+    idle_timeout: Option<Duration>,
+    max_bytes: usize,
+    expected_model: Option<&str>,
+    started: Instant,
+    timing: &mut BufferedResponseTiming,
+    mut pending_usage: Option<&mut super::PendingUsageObservation<'_>>,
+) -> Result<CollectedResponse, BodyReadFailure> {
+    let mut sse = AccountSseCompletion::default();
+    let bytes =
+        crate::transport::collect_with_progress_limit(upstream, idle_timeout, max_bytes, |frame| {
+            observe_buffered_account_frame(
+                &mut sse,
+                frame,
+                expected_model,
+                started,
+                timing,
+                pending_usage.as_deref_mut(),
+            )
         })
+        .await;
+    timing.finish(started.elapsed().as_millis() as u64);
+    Ok(CollectedResponse {
+        bytes: bytes?,
+        sse: Some(sse),
+    })
 }
 
 pub(in crate::gateway) async fn collect_basis_points_response(
@@ -149,38 +235,30 @@ pub(in crate::gateway) async fn collect_basis_points_response(
     started: Instant,
     timing: &mut BufferedResponseTiming,
     mut pending_usage: Option<super::PendingUsageObservation<'_>>,
-) -> Result<Vec<u8>, Box<StreamBootstrapFailure>> {
-    let bytes = crate::transport::collect_with_progress(
+) -> Result<CompletedResponseBody, Box<UpstreamBodyFailure>> {
+    let observed = collect_observed_account_body(
         upstream,
         crate::transport::basis_points_progress_timeout(),
-        |bytes| {
-            if let Some(pending) = pending_usage.as_mut() {
-                pending.observe(bytes);
-            }
-            let event = parse_sse_event(bytes);
-            timing.observe(&event, started.elapsed().as_millis() as u64);
-            should_stop_basis_points_event(&event, expected_model)
-        },
+        usize::MAX,
+        expected_model,
+        started,
+        timing,
+        pending_usage.as_mut(),
     )
     .await;
-    // Capture transport completion before JSON validation or client translation,
-    // including partial failures. Synthetic client SSE is never timing evidence.
-    timing.finish(started.elapsed().as_millis() as u64);
-    let bytes = bytes.map_err(|error| {
-        let category = if error.timed_out {
-            error_codes::STREAM_IDLE_TIMEOUT
-        } else {
-            error_codes::UPSTREAM_BODY
-        };
-        Box::new(StreamBootstrapFailure {
-            partial_body: error.bytes,
-            ..AttemptFailure::stream(category).into()
-        })
-    })?;
-    completed_upstream_response(&bytes, true, expected_model).map_err(|mut failure| {
-        failure.partial_body = bytes;
-        failure
-    })
+    observed
+        .map_err(|error| {
+            let category = if error.timed_out {
+                error_codes::STREAM_IDLE_TIMEOUT
+            } else {
+                error_codes::UPSTREAM_BODY
+            };
+            Box::new(UpstreamBodyFailure {
+                partial_body: error.bytes,
+                ..AttemptFailure::stream(category).into()
+            })
+        })?
+        .complete(true, expected_model)
 }
 
 /// Inspect account SSE before buffering, retaining arrival timing independently
@@ -193,8 +271,8 @@ pub(in crate::gateway) async fn collect_upstream_response(
     started: Instant,
     timing: &mut BufferedResponseTiming,
     pending_usage: Option<super::PendingUsageObservation<'_>>,
-) -> Result<Vec<u8>, Box<StreamBootstrapFailure>> {
-    let bytes = read_upstream_body(
+) -> Result<CompletedResponseBody, Box<UpstreamBodyFailure>> {
+    let body = read_upstream_body(
         upstream,
         account_stream,
         expected_model,
@@ -206,11 +284,7 @@ pub(in crate::gateway) async fn collect_upstream_response(
     .await;
     // Finish at the upstream boundary, before validation or synthetic client SSE.
     timing.finish(started.elapsed().as_millis() as u64);
-    let bytes = bytes?;
-    completed_upstream_response(&bytes, account_stream, expected_model).map_err(|mut failure| {
-        failure.partial_body = bytes;
-        failure
-    })
+    body?.complete(account_stream, expected_model)
 }
 
 async fn read_upstream_body(
@@ -221,233 +295,166 @@ async fn read_upstream_body(
     started: Instant,
     timing: &mut BufferedResponseTiming,
     mut pending_usage: Option<super::PendingUsageObservation<'_>>,
-) -> Result<Vec<u8>, Box<StreamBootstrapFailure>> {
-    let is_sse = upstream
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|header_value| header_value.to_str().ok())
-        .is_some_and(|content_type| {
-            content_type
-                .split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
-        });
+) -> Result<CollectedResponse, Box<UpstreamBodyFailure>> {
+    let is_sse = crate::transport::has_event_stream_content_type(upstream.headers());
     if is_sse && account_stream {
-        let (_, first, mut remaining) = {
-            let mut observe = |bytes: &[u8]| {
-                if let Some(pending) = pending_usage.as_mut() {
-                    pending.observe(bytes);
-                }
-            };
-            super::super::streaming::bootstrap_observed_stream(
-                upstream,
-                expected_model,
-                false,
-                crate::protocol::sse::MAX_EVENT_BYTES,
-                prewarm,
-                Some(
-                    super::super::streaming::StreamBootstrapObservation::Buffered {
+        let mut sse = AccountSseCompletion::default();
+        let opened = super::super::streaming::bootstrap_observed_stream(
+            upstream,
+            expected_model,
+            false,
+            crate::protocol::sse::MAX_EVENT_BYTES,
+            prewarm,
+            Some(
+                super::super::streaming::StreamBootstrapObservation::Buffered {
+                    started,
+                    timing,
+                    completion: &mut sse,
+                },
+            ),
+            pending_usage.as_mut(),
+        )
+        .await?;
+        let super::super::streaming::BootstrappedStream {
+            mut bytes,
+            mut frames,
+            mut remaining,
+            buffered_end,
+            ..
+        } = opened;
+        if let Some(end) = buffered_end {
+            bytes.truncate(end);
+        } else {
+            'read: while let Some(chunk) = remaining.next().await {
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        return Err(Box::new(UpstreamBodyFailure {
+                            partial_body: bytes,
+                            ..UpstreamBodyFailure::unconfirmed(AttemptFailure::transport(&error))
+                        }));
+                    }
+                };
+                bytes.extend_from_slice(&chunk);
+                while let Some(frame) = frames.next(&bytes) {
+                    if observe_buffered_account_frame(
+                        &mut sse,
+                        frame,
+                        expected_model,
                         started,
                         timing,
-                        on_retained_body: Some(&mut observe),
-                    },
-                ),
-            )
-            .await?
-        };
-        let mut bytes = first.to_vec();
-        let mut inspected = 0;
-        loop {
-            while let Some(end) = sse_event_end(&bytes[inspected..]) {
-                let terminal = parse_sse_event(&bytes[inspected..inspected + end]);
-                timing.observe(&terminal, started.elapsed().as_millis() as u64);
-                inspected += end;
-                let rejected = expected_model.is_some_and(|expected| {
-                    terminal
-                        .event_payload
-                        .as_ref()
-                        .is_some_and(|event_payload| {
-                            super::super::streaming::served_model_is_rejected(
-                                event_payload,
-                                expected,
-                            )
-                        })
-                });
-                if rejected || terminal.outcome.is_some() || (terminal.has_data && !terminal.valid)
-                {
-                    // Completion belongs to this response even when the provider
-                    // keeps its HTTP connection open. Inspect only through it.
-                    bytes.truncate(inspected);
-                    return Ok(bytes);
+                        pending_usage.as_mut(),
+                    ) {
+                        bytes.truncate(frames.consumed());
+                        break 'read;
+                    }
                 }
             }
-            let Some(chunk) = remaining.next().await else {
-                break;
-            };
-            let chunk = chunk.map_err(|error| {
-                Box::new(StreamBootstrapFailure {
-                    partial_body: bytes.clone(),
-                    ..AttemptFailure::transport(&error).into()
-                })
-            })?;
-            if let Some(pending) = pending_usage.as_mut() {
-                pending.observe(&chunk);
-            }
-            bytes.extend_from_slice(&chunk);
         }
-        Ok(bytes)
+        Ok(CollectedResponse {
+            bytes,
+            sse: Some(sse),
+        })
     } else {
         crate::transport::collect_with_progress(upstream, None, |frame| {
             if let Some(pending) = pending_usage.as_mut() {
-                pending.observe(frame);
+                pending.observe_frame(frame);
             }
             false
         })
         .await
+        .map(CollectedResponse::from_bytes)
         .map_err(|error| {
-            Box::new(StreamBootstrapFailure {
-                execution: if has_generation_evidence_bytes(&error.bytes) {
-                    crate::scheduler::rotation::ExecutionObservation::accepted()
-                } else {
-                    crate::scheduler::rotation::ExecutionObservation::unknown()
-                },
+            let generated = has_generation_evidence_body(&RejectionBody::new(&error.bytes));
+            Box::new(UpstreamBodyFailure {
                 partial_body: error.bytes,
-                ..AttemptFailure::stream(error_codes::UPSTREAM_BODY).into()
+                ..UpstreamBodyFailure::from(AttemptFailure::stream(error_codes::UPSTREAM_BODY))
+                    .with_generation_evidence(generated)
             })
         })
     }
 }
 
+#[cfg(test)]
 pub(in crate::gateway) fn completed_upstream_response(
     bytes: &[u8],
     account_stream: bool,
     expected_model: Option<&str>,
-) -> Result<Vec<u8>, Box<StreamBootstrapFailure>> {
-    if let Ok(upstream_json) = serde_json::from_slice::<Value>(bytes) {
-        validate_upstream_response(&upstream_json, bytes, expected_model)?;
+) -> Result<Vec<u8>, Box<UpstreamBodyFailure>> {
+    match complete_buffered_payload(bytes, None, account_stream, expected_model, |_, _| {})? {
+        CompletedPayload::Original(_) => Ok(bytes.to_vec()),
+        CompletedPayload::AssembledSse(json) => serde_json::to_vec(&json)
+            .map_err(|_| invalid_buffered_response("response.serialization")),
+    }
+}
+
+enum CompletedPayload {
+    Original(Option<Value>),
+    AssembledSse(Value),
+}
+
+impl CompletedPayload {
+    fn into_json(self) -> Option<Value> {
+        match self {
+            Self::Original(json) => json,
+            Self::AssembledSse(json) => Some(json),
+        }
+    }
+}
+
+fn complete_buffered_payload(
+    bytes: &[u8],
+    observed: Option<AccountSseCompletion>,
+    account_stream: bool,
+    expected_model: Option<&str>,
+    observe: impl FnOnce(&[u8], Option<&Value>),
+) -> Result<CompletedPayload, Box<UpstreamBodyFailure>> {
+    if let Some(sse) = observed.filter(AccountSseCompletion::saw_data) {
+        observe(bytes, None);
+        return sse.finish().map(CompletedPayload::AssembledSse);
+    }
+    // A missing or incorrect Content-Type can leave the live observer empty.
+    let upstream_json = serde_json::from_slice::<Value>(bytes).ok();
+    observe(bytes, upstream_json.as_ref());
+    if let Some(upstream_json) = upstream_json.as_ref() {
+        validate_upstream_response(upstream_json, bytes, expected_model)?;
         // Buffered account traffic uses Responses. Generic API traffic is
         // validated against its selected protocol by the request executor.
-        if account_stream
-            && crate::protocol::completion::ResponseCompletion::for_protocol(
-                crate::WireApi::Responses,
-                &upstream_json,
-            ) == crate::protocol::completion::ResponseCompletion::Invalid
-        {
-            return Err(invalid_buffered_response("response.terminal"));
+        if account_stream {
+            validate_responses_terminal(upstream_json)?;
         }
-        return Ok(bytes.to_vec());
     }
-    if !account_stream {
-        return Ok(bytes.to_vec());
+    if upstream_json.is_some() || !account_stream {
+        return Ok(CompletedPayload::Original(upstream_json));
     }
-    let mut offset = 0;
-    let mut output_items = Vec::new();
-    let mut malformed_output_index = false;
-    let mut saw_generation = false;
-    while let Some(end) = sse_event_end(&bytes[offset..]) {
-        let terminal = parse_sse_event(&bytes[offset..offset + end]);
-        saw_generation |= terminal.semantic_output
-            || terminal
-                .event_payload
-                .as_ref()
-                .is_some_and(|payload| has_generation_evidence(payload, None));
-        if expected_model.is_some_and(|expected| {
-            terminal
-                .event_payload
-                .as_ref()
-                .is_some_and(|event_payload| {
-                    super::super::streaming::served_model_is_rejected(event_payload, expected)
-                })
-        }) {
-            let mut failure = super::super::streaming::degraded_route_stream_failure();
-            if saw_generation {
-                failure.execution = crate::scheduler::rotation::ExecutionObservation::accepted();
-            }
-            return Err(Box::new(failure));
+    assemble_account_sse(bytes, expected_model).map(CompletedPayload::AssembledSse)
+}
+
+pub(in crate::gateway) fn assemble_account_sse(
+    bytes: &[u8],
+    expected_model: Option<&str>,
+) -> Result<Value, Box<UpstreamBodyFailure>> {
+    let mut response = AccountSseCompletion::default();
+    let mut frames = EventCursor::default();
+    while let Some(frame) = frames.next(bytes) {
+        response.observe(&mut parse_sse_event(frame), expected_model);
+        // A fully collected body can contain a response after a bare marker.
+        if response.has_result() {
+            break;
         }
-        if terminal.has_data && !terminal.valid {
-            let mut failure = invalid_buffered_response("stream.event.json");
-            if let Some(mut details) = terminal.upstream_error {
-                details.parameter = Some("stream.event.json".to_owned());
-                failure.upstream_error = Some(details);
-            }
-            return Err(failure);
-        }
-        if let Some(output_item) = terminal.output_item {
-            let raw_index = terminal
-                .event_payload
-                .as_ref()
-                .and_then(|payload| payload.get("output_index"));
-            let index = raw_index.and_then(Value::as_u64);
-            malformed_output_index |= raw_index.is_some() && index.is_none();
-            output_items.push((index, output_item));
-        }
-        match terminal.outcome {
-            Some(TerminalOutcome::Failure) => {
-                let category = terminal
-                    .error_category
-                    .unwrap_or(error_codes::UPSTREAM_TERMINAL);
-                let failure = AttemptFailure::classified_with_hint(
-                    terminal
-                        .error_status
-                        .unwrap_or_else(|| upstream_failure_status(category)),
-                    category,
-                    terminal.cooldown_hint,
-                );
-                return Err(Box::new(StreamBootstrapFailure {
-                    execution: if saw_generation {
-                        crate::scheduler::rotation::ExecutionObservation::accepted()
-                    } else {
-                        failure.execution
-                    },
-                    upstream_error: terminal.upstream_error,
-                    preserved: terminal.preserved_error,
-                    ..failure.into()
-                }));
-            }
-            Some(TerminalOutcome::Success | TerminalOutcome::Incomplete) => {
-                if let Some(mut response) = terminal.response {
-                    if response
-                        .get("output")
-                        .and_then(Value::as_array)
-                        .is_some_and(Vec::is_empty)
-                    {
-                        if malformed_output_index {
-                            return Err(invalid_buffered_response("response.output_item.index"));
-                        }
-                        response["output"] = Value::Array(
-                            crate::protocol::response_snapshots::ordered_completed_output(
-                                output_items,
-                            )
-                            .map_err(snapshot_failure)?,
-                        );
-                    } else if let Some(output) =
-                        response.get_mut("output").and_then(Value::as_array_mut)
-                    {
-                        crate::protocol::response_snapshots::reconcile_completed_output(
-                            &output_items,
-                            output,
-                        )
-                        .map_err(snapshot_failure)?;
-                    }
-                    if crate::protocol::completion::ResponseCompletion::for_protocol(
-                        crate::WireApi::Responses,
-                        &response,
-                    ) == crate::protocol::completion::ResponseCompletion::Invalid
-                    {
-                        return Err(invalid_buffered_response("response.terminal"));
-                    }
-                    return serde_json::to_vec(&response)
-                        .map_err(|_| invalid_buffered_response("response.serialization"));
-                }
-            }
-            None => {}
-        }
-        offset += end;
     }
-    Err(Box::new(
-        AttemptFailure::stream(error_codes::STREAM_INCOMPLETE).into(),
-    ))
+    response.finish()
+}
+
+pub(in crate::gateway) fn validate_responses_terminal(
+    payload: &Value,
+) -> Result<ResponseCompletion, Box<UpstreamBodyFailure>> {
+    let completion = ResponseCompletion::for_protocol(crate::WireApi::Responses, payload);
+    if completion.is_terminal() {
+        Ok(completion)
+    } else {
+        Err(invalid_buffered_response("response.terminal"))
+    }
 }
 
 /// Check error and served-model evidence for account endpoints with their own schema.
@@ -455,7 +462,7 @@ pub(in crate::gateway) fn validate_upstream_response(
     upstream_json: &Value,
     original_bytes: &[u8],
     expected_model: Option<&str>,
-) -> Result<(), Box<StreamBootstrapFailure>> {
+) -> Result<(), Box<UpstreamBodyFailure>> {
     if !upstream_json.is_object() {
         return Err(invalid_buffered_response("response.json"));
     }
@@ -469,55 +476,42 @@ pub(in crate::gateway) fn validate_upstream_response(
             Some("failed" | "cancelled" | "canceled")
         )
     {
-        let failure =
-            AttemptFailure::status_with_body(StatusCode::BAD_GATEWAY, Some(original_bytes));
-        return Err(Box::new(StreamBootstrapFailure {
-            execution: if has_generation_evidence(upstream_json, None) {
-                crate::scheduler::rotation::ExecutionObservation::accepted()
-            } else {
-                failure.execution
-            },
-            upstream_error: Some(crate::usage::UpstreamErrorDetails::from_value(
-                None,
-                upstream_json,
-            )),
-            preserved: super::super::errors::preserved_upstream_error_value(
-                &failure,
-                upstream_json,
-            ),
+        let body = RejectionBody::from_json(original_bytes, upstream_json);
+        let failure = AttemptFailure::from_rejection(StatusCode::BAD_GATEWAY, &body, None);
+        let details = crate::usage::UpstreamErrorDetails::from_value(None, upstream_json);
+        return Err(Box::new(UpstreamBodyFailure {
+            preserved: preserved_error_details(&failure, &details),
+            upstream_error: Some(details),
             ..failure.into()
         }));
     }
     if expected_model.is_some_and(|expected| {
         super::super::streaming::served_model_is_rejected(upstream_json, expected)
     }) {
-        let mut failure = super::super::streaming::degraded_route_stream_failure();
-        if has_generation_evidence(upstream_json, None) {
-            failure.execution = crate::scheduler::rotation::ExecutionObservation::accepted();
-        }
-        return Err(Box::new(failure));
+        return Err(Box::new(UpstreamBodyFailure::degraded_route(
+            has_generation_evidence(upstream_json, None),
+        )));
     }
     Ok(())
 }
 
-fn snapshot_failure(error: crate::AdapterError) -> Box<StreamBootstrapFailure> {
+fn snapshot_failure(error: crate::AdapterError) -> Box<UpstreamBodyFailure> {
     invalid_buffered_response_detail(
         error.parameter().unwrap_or("response.output_item.changed"),
         Some(error),
     )
 }
 
-fn invalid_buffered_response(parameter: &'static str) -> Box<StreamBootstrapFailure> {
+fn invalid_buffered_response(parameter: &'static str) -> Box<UpstreamBodyFailure> {
     invalid_buffered_response_detail(parameter, None)
 }
 
 fn invalid_buffered_response_detail(
     parameter: &'static str,
     detail: Option<crate::AdapterError>,
-) -> Box<StreamBootstrapFailure> {
-    let mut failure: StreamBootstrapFailure =
+) -> Box<UpstreamBodyFailure> {
+    let mut failure: UpstreamBodyFailure =
         AttemptFailure::stream(error_codes::STREAM_INVALID).into();
-    failure.execution = crate::scheduler::rotation::ExecutionObservation::unknown();
     failure.validation_parameter = Some(parameter);
     let error = serde_json::json!({"error": {
         "type": error_codes::STREAM_ERROR,
@@ -528,8 +522,8 @@ fn invalid_buffered_response_detail(
             None => format!("{} (parameter: {parameter})", failure.failure.message),
         },
     }});
-    failure.upstream_error = Some(crate::usage::UpstreamErrorDetails::from_value(None, &error));
-    failure.preserved =
-        super::super::errors::preserved_upstream_error_value(&failure.failure, &error);
+    let details = crate::usage::UpstreamErrorDetails::from_value(None, &error);
+    failure.preserved = preserved_error_details(&failure.failure, &details);
+    failure.upstream_error = Some(details);
     Box::new(failure)
 }

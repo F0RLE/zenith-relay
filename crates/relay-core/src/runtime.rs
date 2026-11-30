@@ -12,10 +12,9 @@ use crate::quota::QuotaSnapshot;
 use crate::scheduler::CooldownRequest;
 use crate::sources::discover_models_with_client;
 use crate::{
-    CacheWriteTtl, CandidateScope, Error, LocalGatewayKey, MessagesReasoningMode, ModelRegistry,
-    ModelRules, NativeResponsesReplayStore, PoolScheduler, ProviderSource, Result,
-    RoutingDiagnostics, SourceAdapter, SourceProtocolBindingKey, UsageCallback, WireApi,
-    decode_codex_model_alias,
+    CacheWriteTtl, CandidateScope, Error, LocalGatewayKey, MessagesReasoningMode, ModelRules,
+    NativeResponsesReplayStore, PoolScheduler, ProviderSource, Result, RoutingDiagnostics,
+    SourceAdapter, SourceProtocolBindingKey, UsageCallback, WireApi, decode_codex_model_alias,
 };
 #[cfg(test)]
 use crate::{SourceConnector, SourceProtocolBinding};
@@ -36,6 +35,7 @@ use subtle::ConstantTimeEq;
 use url::Url;
 
 mod admission;
+pub(crate) use admission::AdmissionRoute;
 mod attempt;
 mod authentication;
 mod authorization;
@@ -80,7 +80,7 @@ pub(in crate::runtime) use support::{
 };
 
 pub use config::{
-    DefaultServiceTier, GatewayRuntimeOptions, ModelContextPolicy, PoolAccess, PoolParticipant,
+    DefaultServiceTier, GatewayRuntimeOptions, PoolAccess, PoolParticipant,
     RESPONSE_AFFINITY_DELETE_CANDIDATE_SQL, RESPONSE_AFFINITY_DELETE_EXPIRED_SQL,
     RESPONSE_AFFINITY_DELETE_SQL, RESPONSE_AFFINITY_FIND_SQL, RESPONSE_AFFINITY_UPSERT_SQL,
     ResponseAffinityBinding, ResponseAffinityStore, RuntimeActivitySnapshot,
@@ -93,6 +93,7 @@ pub use config::{
 pub(crate) use attempt::CandidateLease;
 use attempt::CandidateLeaseLane;
 pub use attempt::ExecutionFence;
+pub(crate) use control::CodexBackgroundTask;
 use control::RuntimeControl;
 use models::RuntimeModelState;
 use provider_state::{RuntimeAccountState, RuntimeProviderMetadata, RuntimeSourceState};
@@ -106,9 +107,9 @@ use crate::{
 };
 pub use images::is_image_model_id;
 pub use images::{
-    BPS_IMAGES_ENABLED, CODEX_IMAGE_MODELS, IMAGE_API_MODEL, ImageGenerationRestriction,
-    account_image_models, account_image_restriction, account_images_available,
-    account_model_enabled, normalize_image_base_model,
+    AccountPoolCatalog, BPS_IMAGES_ENABLED, CODEX_IMAGE_MODELS, IMAGE_API_MODEL,
+    ImageGenerationRestriction, account_image_models, account_image_restriction,
+    account_images_available, normalize_image_base_model,
 };
 const MAX_IDLE_CONNECTIONS_PER_HOST: usize = 256;
 pub(crate) const WEBSOCKET_CAPABILITY_TTL_MS: u64 = 5 * 60 * 1_000;
@@ -128,9 +129,8 @@ pub struct GatewayRuntime {
     keys: Vec<RuntimeKey>,
     model_state: RuntimeModelState,
     scheduler: Arc<Mutex<PoolScheduler>>,
-    candidate_availability: Arc<tokio::sync::Notify>,
+    candidate_availability: Arc<admission::AvailabilityEvents>,
     admission: Mutex<admission::AdmissionQueue>,
-    admission_changed: tokio::sync::Notify,
     provider_metadata: RuntimeProviderMetadata,
     continuation_state: RuntimeContinuationStores,
     session_state: RuntimeSessionState,
@@ -209,12 +209,44 @@ struct ChatGptAccountExecutor {
     agent_identity_revision: AtomicU64,
     agent_task_lock: tokio::sync::Mutex<()>,
     basis_points_access: RwLock<Option<basis_points_access::CachedBasisPointsAccess>>,
-    basis_points_access_refresh: tokio::sync::Mutex<()>,
+    basis_points_access_refresh: Arc<tokio::sync::Mutex<()>>,
     routing_cookies: routing_cookies::RoutingCookies,
 }
 
 struct AccountModelInventory {
-    configured_models: BTreeSet<String>,
+    configured_models: Vec<String>,
+}
+
+impl AccountModelInventory {
+    fn new(models: &[String]) -> Self {
+        Self {
+            configured_models: crate::normalize_model_ids(models),
+        }
+    }
+
+    /// Replace the ordered catalog; only a membership change revokes model evidence.
+    fn replace(&mut self, models: &[String]) -> bool {
+        let next = Self::new(models);
+        if next.configured_models == self.configured_models {
+            return false;
+        }
+        let changed = next.configured_models.len() != self.configured_models.len() || {
+            let previous: HashSet<&str> =
+                self.configured_models.iter().map(String::as_str).collect();
+            next.configured_models
+                .iter()
+                .any(|model| !previous.contains(model.as_str()))
+        };
+        *self = next;
+        changed
+    }
+
+    fn canonical_id(&self, model: &str) -> Option<&str> {
+        self.configured_models
+            .iter()
+            .find(|configured| configured.eq_ignore_ascii_case(model))
+            .map(String::as_str)
+    }
 }
 
 #[derive(Clone)]
@@ -232,6 +264,7 @@ pub(crate) struct ExecutorRoute {
     /// Client contract. The adapter maps it to the upstream protocol.
     pub(crate) client_wire_api: WireApi,
     pub(crate) adapter: SourceAdapter,
+    pub(crate) message_thread: Option<crate::protocol::message_threads::MessageThread>,
     pub(crate) reasoning_mode: MessagesReasoningMode,
     pub(crate) cache_write_ttl: CacheWriteTtl,
     pub(crate) service_tier: DefaultServiceTier,
@@ -264,25 +297,6 @@ impl ExecutorRoute {
             adapter: self.adapter,
         }
     }
-}
-
-#[derive(Clone, Debug)]
-struct SourceCandidateBinding {
-    source_id: String,
-    routes: Vec<SourceCandidateRoute>,
-}
-
-#[derive(Clone, Debug)]
-struct SourceCandidateRoute {
-    binding_key: SourceProtocolBindingKey,
-    wire_api: WireApi,
-    adapter: SourceAdapter,
-    reasoning_mode: MessagesReasoningMode,
-    cache_write_ttl: CacheWriteTtl,
-    models: BTreeSet<String>,
-    /// Capability evidence for this exact upstream model route. Reference
-    /// metadata remains separate and is merged only during request admission.
-    capabilities: BTreeMap<String, crate::ModelEndpointCapability>,
 }
 
 pub(crate) struct PreparedAuthorization {
@@ -376,9 +390,10 @@ impl GatewayRuntime {
     pub async fn discover_models(&self) -> Result<Vec<String>> {
         let provider_source = self
             .source_state
-            .connectors
+            .sources
             .values()
             .next()
+            .map(|source| &source.connector)
             .ok_or_else(|| {
                 Error::Validation("at least one provider source is required".to_string())
             })?;
@@ -411,10 +426,8 @@ pub(crate) enum AuthorizationIdentityPolicy {
 impl ChatGptAccountExecutor {
     fn canonical_model(&self, model: &str) -> Option<String> {
         crate::poison::read(&self.model_inventory)
-            .configured_models
-            .iter()
-            .find(|candidate| candidate.eq_ignore_ascii_case(model))
-            .cloned()
+            .canonical_id(model)
+            .map(str::to_owned)
     }
 }
 
@@ -424,7 +437,7 @@ impl fmt::Debug for GatewayRuntime {
             .debug_struct("GatewayRuntime")
             .field(
                 "source_ids",
-                &self.source_state.connectors.keys().collect::<Vec<_>>(),
+                &self.source_state.sources.keys().collect::<Vec<_>>(),
             )
             .field(
                 "account_candidate_ids",

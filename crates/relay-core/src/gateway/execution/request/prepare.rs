@@ -81,21 +81,20 @@ pub(super) fn prepare_request_attempt(
     let RetryState {
         last_adapter_error, ..
     } = retry;
-    let selected_service_tier = service_tier_policy.selected_tier();
-    if !GatewayRuntime::route_supports_service_tier(&route, selected_service_tier) {
-        *last_adapter_error = Some(AdapterError::parameter_unsupported_for("service_tier"));
-        return RequestPrepare::Continue;
-    }
-    service_tier_policy.prepare_for_candidate(request, selected_service_tier, client_wire_api);
+    debug_assert_eq!(client_wire_api, route.client_wire_api);
+    let selected_service_tier = match service_tier_policy.prepare_route(request, &mut route) {
+        Ok(tier) => tier,
+        Err(error) => {
+            *last_adapter_error = Some(error);
+            return RequestPrepare::Continue;
+        }
+    };
     route.half_open_probe = half_open_probe;
     route.routing = Some(diagnostics);
     route.client_context_id = client_context_id.clone();
     route.client_transport = client_transport;
-    route.service_tier =
-        service_tier_policy.effective_tier(request, selected_service_tier, client_wire_api);
     let selected_error_origin = route_error_origin(&route);
     let source_model = route.source_model.clone();
-    debug_assert_eq!(client_wire_api, route.client_wire_api);
     let account_route = route.account_id.is_some();
     let basis_points_route = route.account_transport == AccountTransport::ExcelBasisPoints;
     let siwc_route = route.account_transport == AccountTransport::Siwc;
@@ -166,6 +165,7 @@ pub(super) fn prepare_request_attempt(
         Ok(adapter_request) => adapter_request,
         Err(step) => return step,
     };
+    carry_public_cache_key(&mut adapter_request, request, &route);
     if account_route && !siwc_route {
         normalize_prepared_account_body(
             &mut adapter_request,
@@ -266,6 +266,34 @@ pub(super) fn prepare_request_attempt(
         request_body,
         tool_use,
     }))
+}
+
+fn carry_public_cache_key(
+    adapter: &mut PreparedAdapterRequest,
+    request: &Value,
+    route: &ExecutorRoute,
+) {
+    use crate::sources::TextCacheContract;
+
+    if route.account_id.is_none()
+        && matches!(
+            (
+                route.client_wire_api,
+                route
+                    .adapter
+                    .upstream_protocol(route.client_wire_api)
+                    .wire_api()
+            ),
+            (WireApi::Responses, WireApi::ChatCompletions)
+                | (WireApi::ChatCompletions, WireApi::Responses)
+        )
+        && TextCacheContract::for_endpoint(&route.upstream_url).is_some()
+        && let Some(key) = request
+            .get("prompt_cache_key")
+            .filter(|value| value.is_string())
+    {
+        adapter.upstream_body_mut()["prompt_cache_key"] = key.clone();
+    }
 }
 
 fn reject_basis_points_admission(

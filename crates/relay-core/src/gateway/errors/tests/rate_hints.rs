@@ -1,7 +1,7 @@
 use super::*;
 
 fn observed_delay(hint: RateLimitBodyHint) -> Option<u64> {
-    hint.retry_clock.map(|clock| {
+    hint.retry_clock_for_account(true).map(|clock| {
         clock.not_before_ms
             - clock
                 .observed_at_ms
@@ -134,12 +134,15 @@ fn quota_exhaustion_scope_is_global_without_a_global_body_hint() {
 }
 
 #[test]
-fn websocket_connection_limit_is_account_global() {
+fn websocket_lifetime_is_not_account_quota() {
     let hint = cooldown::rate_limit_body_hint_at(
         br#"{"error":{"code":"websocket_connection_limit_reached"}}"#,
         UNIX_EPOCH + Duration::from_secs(1_700_000_000),
     );
-    assert!(hint.global);
+    assert!(!hint.global);
+    let category = crate::error_codes::UPSTREAM_WEBSOCKET_CONNECTION_LIMIT;
+    assert!(!failure_category_requires_cooldown(category));
+    assert!(!retryable_failure(StatusCode::BAD_REQUEST, category, false));
 }
 
 #[test]
@@ -176,13 +179,18 @@ fn source_recovery_delay_overrides_automatic_but_not_provider_retry_after() {
 
 #[test]
 fn organization_rate_limit_requires_explicit_model_and_quota_identity() {
+    use crate::scheduler::OrganizationMinuteLimit;
+
     let error = serde_json::json!({
         "code": "rate_limit_exceeded", "type": "tokens",
         "message": "Rate limit reached for synthetic-model in organization org-synthetic on tokens per min (TPM): Limit 1000, Used 1000, Requested 100. Please try again in 2ms."
     });
     let hint = |value: &Value| cooldown::rate_limit_body_hint_value(value, UNIX_EPOCH);
     let expected = hint(&serde_json::json!({"error": error}));
-    assert!(expected.shared_bucket.is_some());
+    assert!(matches!(
+        expected.shared_bucket,
+        Some(OrganizationMinuteLimit::Tokens(_))
+    ));
     assert!(!expected.global);
     assert_eq!(observed_delay(expected), Some(2));
     for value in [
@@ -205,12 +213,22 @@ fn organization_rate_limit_requires_explicit_model_and_quota_identity() {
         "Rate limit reached for synthetic-model in organization  on tokens per min",
         "Rate limit reached for synthetic-model in organization org/synthetic on tokens per min",
         "Request too large for synthetic-model in organization org-synthetic on tokens per min",
+        "Rate limit reached for synthetic-model in organization org-synthetic on tokens per minimum",
+        "Rate limit reached for synthetic-model in organization org-synthetic on requests per min",
     ] {
         let mut other = error.clone();
         other["message"] = Value::String(message.into());
         assert!(hint(&other).shared_bucket.is_none());
     }
     let mut other = error.clone();
+    other["type"] = serde_json::json!("requests");
+    other["message"] = serde_json::json!(
+        "Rate limit reached for synthetic-model in organization org-synthetic on requests per minute (RPM)"
+    );
+    assert!(matches!(
+        hint(&other).shared_bucket,
+        Some(OrganizationMinuteLimit::Requests(_))
+    ));
     other["code"] = serde_json::json!("usage_limit_reached");
     assert!(hint(&other).shared_bucket.is_none());
     assert!(hint(&other).global);

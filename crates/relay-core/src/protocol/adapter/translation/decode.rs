@@ -1,10 +1,12 @@
 mod chat;
 mod content;
 mod gemini;
+mod interactions;
 mod messages;
 mod responses;
 
 use super::*;
+use crate::protocol::adapter::contracts::ResponsesInput;
 use std::collections::BTreeMap;
 
 /// Keep Responses custom/function result identity outside provider tool names.
@@ -60,22 +62,30 @@ pub(super) fn responses_tool_results(
     Ok(targets)
 }
 
-pub(super) fn responses_history(input: &Value) -> AdapterResult<Vec<Message>> {
-    responses::decode(&serde_json::json!({"input": input})).map(|request| request.messages)
+pub(super) fn responses_history<'a>(
+    input: impl Into<ResponsesInput<'a>>,
+) -> AdapterResult<Vec<Message>> {
+    responses::decode_with_input(&serde_json::json!({}), input.into())
+        .map(|request| request.messages)
+}
+
+pub(super) fn responses_lookup(input: ResponsesInput<'_>) -> AdapterResult<Vec<Message>> {
+    let request = responses::decode_with_input(&serde_json::json!({}), input.without_reasoning())?;
+    validate_request(WireApi::Responses, request).map(|request| request.messages)
 }
 
 pub(super) fn request(protocol: WireApi, request_body: &Value) -> AdapterResult<Request> {
-    let mut decoded_request = match protocol {
-        WireApi::GeminiInteractions => {
-            return Err(AdapterError::parameter_unsupported_for(
-                "gemini_interactions.native_only",
-            ));
-        }
+    let decoded_request = match protocol {
+        WireApi::GeminiInteractions => interactions::decode(request_body)?,
         WireApi::Responses => responses::decode(request_body)?,
         WireApi::ChatCompletions => chat::decode(request_body)?,
         WireApi::Messages => messages::decode(request_body)?,
         WireApi::Gemini => gemini::decode(request_body)?,
     };
+    validate_request(protocol, decoded_request)
+}
+
+fn validate_request(protocol: WireApi, mut decoded_request: Request) -> AdapterResult<Request> {
     decoded_request.origin = Some(protocol);
     if decoded_request.messages.iter().any(|message| {
         message.role != Role::Assistant

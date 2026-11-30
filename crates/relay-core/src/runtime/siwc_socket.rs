@@ -7,7 +7,7 @@ use reqwest::{Method, Request, Response, StatusCode, header};
 use reqwest_websocket::Message;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
@@ -28,7 +28,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(super) struct SocketStore {
-    lanes: Mutex<HashMap<planner::Fingerprint, Arc<AsyncMutex<Lane>>>>,
+    lanes: RwLock<HashMap<planner::Fingerprint, Arc<AsyncMutex<Lane>>>>,
 }
 
 struct Lane {
@@ -41,7 +41,19 @@ struct Lane {
 struct IdleConnection {
     socket: UpstreamWebSocket,
     opened: Instant,
+    opened_with_web_search: bool,
     checkpoint: Option<planner::Checkpoint>,
+}
+
+impl IdleConnection {
+    fn new(socket: UpstreamWebSocket, opened_with_web_search: bool) -> Self {
+        Self {
+            socket,
+            opened: Instant::now(),
+            opened_with_web_search,
+            checkpoint: None,
+        }
+    }
 }
 
 #[derive(Eq, PartialEq)]
@@ -73,6 +85,18 @@ impl Lane {
             self.authority = Some(authority);
         }
     }
+
+    async fn take_reusable(
+        &mut self,
+        request: &planner::PreparedRequest,
+    ) -> Option<IdleConnection> {
+        self.idle
+            .take()?
+            .resume_for(request)
+            .await
+            .inspect_err(|&reason| self.reset_reason = Some(reason))
+            .ok()
+    }
 }
 
 pub(crate) enum PreparedSocket {
@@ -90,6 +114,7 @@ pub(crate) struct PendingSocket {
     catalog_approval: Option<CatalogCheckpointApproval>,
     url: url::Url,
     diagnostics: SocketDiagnostics,
+    pub(super) peer_close: super::attempt::SiwcPeerClose,
     pub(super) payload_diagnostics: Option<RequestPayloadDiagnostics>,
 }
 
@@ -189,29 +214,7 @@ impl GatewayRuntime {
                 incarnation: prepared.incarnation(),
             });
         }
-        let mut connection = match lane.idle.take() {
-            Some(idle) => match idle.resume().await {
-                Ok(connection) => Some(connection),
-                Err(reason) => {
-                    lane.reset_reason = Some(reason);
-                    None
-                }
-            },
-            None => None,
-        };
-        if connection
-            .as_ref()
-            .is_some_and(|connection| connection.opened.elapsed() >= MAX_AGE)
-        {
-            connection = None;
-            lane.reset_reason = Some(ConnectionResetReason::ConnectionExpired);
-        }
-        if let Some(existing) = connection.as_mut()
-            && let Err(reason) = ready_for_reuse(&mut existing.socket).await
-        {
-            connection = None;
-            lane.reset_reason = Some(reason);
-        }
+        let mut connection = lane.take_reusable(&payload).await;
         let reused = connection.is_some();
         let reset_reason = if reused { None } else { lane.reset_reason };
         let mut handshake_ms = None;
@@ -272,11 +275,7 @@ impl GatewayRuntime {
                     "SIWC WebSocket upgrade failed before generation",
                 ));
             };
-            connection = Some(IdleConnection {
-                socket,
-                opened: Instant::now(),
-                checkpoint: None,
-            });
+            connection = Some(IdleConnection::new(socket, payload.web_search_enabled()));
         }
         let connection = connection.expect("connected socket");
         let catalog = dispatch.usage_event.and_then(|usage| usage.siwc_catalog);
@@ -312,6 +311,7 @@ impl GatewayRuntime {
                 session_wait_ms: diagnostics_mode.map(|_| session_wait_ms),
                 reset_reason,
             },
+            peer_close: Default::default(),
             payload_diagnostics,
         })))
     }

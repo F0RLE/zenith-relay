@@ -53,8 +53,9 @@ impl PricingCatalog {
         if let Some(price) = provider_price {
             return self.resolved(price, PriceSource::Provider);
         }
-        if let Some(pricing_entry) = self.exact_entry(model, pricing_provider)
-            && let Some(price) = pricing_entry.token
+        if let Some(price) = self
+            .exact_entry(model, pricing_provider)
+            .and_then(CatalogEntry::token_price)
         {
             return self.resolved(price, PriceSource::LiteLlmExact);
         }
@@ -63,8 +64,9 @@ impl PricingCatalog {
         // that explicit declaration. Neither choice reads a source label or URL.
         let family = Self::official_model_family(model).or(official_provider_family);
         if let Some(family) = family
-            && let Some(pricing_entry) = self.canonical_entry(model, family)
-            && let Some(price) = pricing_entry.token
+            && let Some(price) = self
+                .canonical_entry(model, family)
+                .and_then(CatalogEntry::token_price)
         {
             return self.resolved(price, PriceSource::LiteLlmCanonical);
         }
@@ -101,7 +103,7 @@ impl PricingCatalog {
     pub fn resolve_account(&self, model: &str, provider_family: Option<&str>) -> ResolvedPrice {
         provider_family
             .and_then(|family| self.canonical_entry(model, family))
-            .and_then(|pricing_entry| pricing_entry.token)
+            .and_then(CatalogEntry::token_price)
             .map_or_else(
                 || ResolvedPrice::unpriced(self.metadata()),
                 |price| self.resolved(price, PriceSource::LiteLlmCanonical),

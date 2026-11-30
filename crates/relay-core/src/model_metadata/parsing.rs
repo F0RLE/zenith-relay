@@ -1,14 +1,16 @@
 use super::{
     MAX_RECORDS, MAX_STRING_LENGTH, ModelCapabilities, ModelMetadata, ModelMetadataError,
     ReasoningMethod, order,
+    provenance::{ExpandedPayload, OriginFormat, SourceRevisions},
 };
 use crate::model_metadata::reasoning::parse_model_reasoning;
 use serde_json::Value;
 
 pub(super) fn parse_metadata(
-    source_model_id: &str,
-    provider: &str,
+    source_model_id: String,
     metadata_value: &Value,
+    revisions: &SourceRevisions<'_>,
+    origin_format: OriginFormat,
 ) -> Option<ModelMetadata> {
     let metadata_object = metadata_value.as_object()?;
     let string = |key: &str| {
@@ -42,12 +44,18 @@ pub(super) fn parse_metadata(
             .and_then(Value::as_u64)
             .filter(|value| *value > 0 && context_limit.is_none_or(|context| *value <= context))
     };
-    let supported_parameters = string_array(metadata_object.get("supported_parameters"));
+    let supported_parameters = strings(metadata_object.get("supported_parameters"));
+    let has_parameters = supported_parameters.clone().next().is_some();
+    let supports = |name: &str| {
+        supported_parameters
+            .clone()
+            .any(|parameter| parameter == name)
+    };
     let reasoning = parse_model_reasoning(metadata_value);
     let reasoning_method = reasoning.method.clone().or_else(|| {
-        if supported_parameters.iter().any(|p| p == "reasoning_effort") {
+        if supports("reasoning_effort") {
             Some(ReasoningMethod::Effort)
-        } else if supported_parameters.iter().any(|p| p == "reasoning") {
+        } else if supports("reasoning") {
             Some(ReasoningMethod::Unknown)
         } else {
             None
@@ -58,13 +66,7 @@ pub(super) fn parse_metadata(
     let model_name = string("name");
 
     let direct_or_supported = |key: &str, supported: &str| {
-        boolean(key).or_else(|| {
-            (!supported_parameters.is_empty()).then(|| {
-                supported_parameters
-                    .iter()
-                    .any(|parameter| parameter == supported)
-            })
-        })
+        boolean(key).or_else(|| has_parameters.then(|| supports(supported)))
     };
 
     let input_modalities = string_array(
@@ -83,9 +85,13 @@ pub(super) fn parse_metadata(
                     .and_then(|architecture_object| architecture_object.get("output_modalities"))
             }),
     );
+    let provider = source_model_id
+        .split_once('/')
+        .map_or("", |(provider, _)| provider)
+        .to_owned();
     Some(ModelMetadata {
-        source_model_id: source_model_id.to_string(),
-        provider: provider.to_string(),
+        source_model_id,
+        provider,
         canonical_model_id: string("canonical_model_id").or_else(|| string("canonicalModelId")),
         aliases: crate::normalize_model_ids(
             string_array(metadata_object.get("aliases"))
@@ -106,7 +112,7 @@ pub(super) fn parse_metadata(
                 }
                 protocols
             }),
-        field_provenance: super::provenance::normalized(metadata_value),
+        field_provenance: super::provenance::normalized(metadata_value, revisions, origin_format),
         family: string("family").or_else(|| string("model_family")),
         name: model_name,
         release_date: string("release_date").filter(|date| order::date_key(date).is_some()),
@@ -139,13 +145,7 @@ pub(super) fn parse_metadata(
                 .map(|level| crate::catalog::canonical_reasoning_level(&level)),
             tool_call: direct_or_supported("tool_call", "tools"),
             structured_output: direct_or_supported("structured_output", "structured_outputs")
-                .or_else(|| {
-                    (!supported_parameters.is_empty()).then(|| {
-                        supported_parameters
-                            .iter()
-                            .any(|parameter| parameter == "response_format")
-                    })
-                }),
+                .or_else(|| has_parameters.then(|| supports("response_format"))),
             attachment: boolean("attachment"),
             open_weights: boolean("open_weights"),
             temperature: direct_or_supported("temperature", "temperature"),
@@ -173,86 +173,97 @@ pub(super) fn parse_metadata(
     })
 }
 
-pub(super) fn string_array(array_value: Option<&Value>) -> Vec<String> {
+fn strings(array_value: Option<&Value>) -> impl Iterator<Item = &str> + Clone {
     array_value
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
         .filter(|text| !text.is_empty() && text.len() <= MAX_STRING_LENGTH)
-        .map(str::to_string)
-        .collect()
 }
 
-pub(super) fn validate_metadata_payload(
-    metadata_payload: &Value,
-) -> Result<Vec<(String, &Value)>, ModelMetadataError> {
-    let mut metadata_records = Vec::new();
-
-    if let Some(metadata_object) = metadata_payload.as_object() {
-        if let Some(catalog_data) = metadata_object.get("data") {
-            let records_array = catalog_data
-                .as_array()
-                .ok_or(ModelMetadataError::InvalidCatalog)?;
-            if records_array.len() > MAX_RECORDS {
-                return Err(ModelMetadataError::InvalidCatalog);
-            }
-            for record_value in records_array {
-                let _ = push_catalog_record(&mut metadata_records, record_value);
-            }
-        } else {
-            if metadata_object.len() > MAX_RECORDS {
-                return Err(ModelMetadataError::InvalidCatalog);
-            }
-            for (id, record_value) in metadata_object {
-                if id.trim().is_empty()
-                    || id.len() > MAX_STRING_LENGTH
-                    || record_value.as_object().is_none()
-                {
-                    continue;
-                }
-                metadata_records.push((id.clone(), record_value));
-            }
-        }
-    } else if let Some(records_array) = metadata_payload.as_array() {
-        if records_array.len() > MAX_RECORDS {
-            return Err(ModelMetadataError::InvalidCatalog);
-        }
-        for record_value in records_array {
-            let _ = push_catalog_record(&mut metadata_records, record_value);
-        }
-    } else {
-        return Err(ModelMetadataError::InvalidCatalog);
-    }
-
-    if metadata_records.is_empty() || metadata_records.len() > MAX_RECORDS {
-        return Err(ModelMetadataError::InvalidCatalog);
-    }
-    Ok(metadata_records)
+pub(super) fn string_array(array_value: Option<&Value>) -> Vec<String> {
+    strings(array_value).map(str::to_owned).collect()
 }
 
-fn push_catalog_record<'a>(
-    metadata_records: &mut Vec<(String, &'a Value)>,
-    record_value: &'a Value,
-) -> Result<(), ModelMetadataError> {
-    let record_object = record_value
-        .as_object()
-        .ok_or(ModelMetadataError::InvalidCatalog)?;
-    let model_id = record_object
+fn record_count(payload: &Value) -> Result<usize, ModelMetadataError> {
+    let count = match (payload.get("data"), payload) {
+        (Some(Value::Array(records)), _) | (None, Value::Array(records)) => records.len(),
+        (None, Value::Object(records)) => records.len(),
+        _ => return Err(ModelMetadataError::InvalidCatalog),
+    };
+    (1..=MAX_RECORDS)
+        .contains(&count)
+        .then_some(count)
+        .ok_or(ModelMetadataError::InvalidCatalog)
+}
+
+fn valid_id(model_id: &str) -> bool {
+    !model_id.trim().is_empty() && model_id.len() <= MAX_STRING_LENGTH
+}
+
+fn record_id(record: &Value) -> Option<&str> {
+    record
+        .as_object()?
         .get("id")
         .and_then(Value::as_str)
-        .filter(|model_id| !model_id.trim().is_empty() && model_id.len() <= MAX_STRING_LENGTH)
-        .ok_or(ModelMetadataError::InvalidCatalog)?;
-    metadata_records.push((model_id.to_string(), record_value));
-    Ok(())
+        .filter(|id| valid_id(id))
+}
+
+/// Report the original count so source validation can reject any skipped row.
+pub(super) fn metadata_records(
+    payload: &Value,
+) -> Result<(usize, impl Iterator<Item = (&str, &Value)>), ModelMetadataError> {
+    let count = record_count(payload)?;
+    let records = payload.get("data").unwrap_or(payload);
+    let map = records
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(id, record)| valid_id(id) && record.is_object())
+        .map(|(id, record)| (id.as_str(), record));
+    let array = records
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|record| Some((record_id(record)?, record)));
+    Ok((count, map.chain(array)))
+}
+
+/// Move records out of the source tree and release each as it is processed.
+pub(super) fn into_metadata_records(
+    mut payload: Value,
+) -> Result<impl Iterator<Item = (String, Value)>, ModelMetadataError> {
+    record_count(&payload)?;
+    if let Some(data) = payload.get_mut("data") {
+        payload = data.take();
+    }
+    let (map, array) = match payload {
+        Value::Object(records) => (Some(records), None),
+        Value::Array(records) => (None, Some(records)),
+        _ => unreachable!("validated catalog shape"),
+    };
+    let map = map
+        .into_iter()
+        .flatten()
+        .filter(|(id, record)| valid_id(id) && record.is_object());
+    let array = array
+        .into_iter()
+        .flatten()
+        .filter_map(|record| Some((record_id(&record)?.to_owned(), record)));
+    Ok(map.chain(array))
 }
 
 pub(super) fn metadata_payload_hash(
-    metadata_payload: &Value,
+    metadata_payload: &impl serde::Serialize,
 ) -> Result<String, ModelMetadataError> {
     crate::catalog_io::json_fingerprint(metadata_payload)
         .map(|(hash, _)| hash)
         .map_err(|_| ModelMetadataError::InvalidCache)
+}
+
+pub(super) fn merged_metadata_payload_hash(payload: &Value) -> Result<String, ModelMetadataError> {
+    metadata_payload_hash(&ExpandedPayload(payload))
 }
 
 #[cfg(test)]
@@ -260,6 +271,30 @@ mod tests {
     use super::*;
     use serde_json::json;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn owned_and_borrowed_metadata_records_agree_on_legacy_rows_and_order() {
+        for payload in [
+            json!({"z/model": {}, "bad": null, " ": {}, "a/model": {"reasoning":false}}),
+            json!([{"id":"z/model"}, {}, 1, {"id":"a/model"}]),
+            json!({"data":[{"id":"z/model"},{"id":" "},{"id":"a/model"}], "other":{}}),
+        ] {
+            let (count, borrowed) = metadata_records(&payload).unwrap();
+            assert!(count > 2);
+            let borrowed = borrowed
+                .map(|(id, record)| (id.to_owned(), record.clone()))
+                .collect::<Vec<_>>();
+            let owned = into_metadata_records(payload).unwrap().collect::<Vec<_>>();
+            assert_eq!(owned, borrowed);
+            assert_eq!(owned.len(), 2);
+            assert_eq!(owned[0].0, "z/model");
+            assert_eq!(owned[1].0, "a/model");
+        }
+        for invalid in [Value::Null, json!({}), json!({"data":{"id": "model"}})] {
+            assert!(metadata_records(&invalid).is_err());
+            assert!(into_metadata_records(invalid).is_err());
+        }
+    }
 
     #[test]
     fn streamed_catalog_hash_matches_buffered_json_bytes() {

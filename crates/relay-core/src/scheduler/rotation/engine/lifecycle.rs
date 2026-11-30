@@ -54,48 +54,27 @@ impl RotationEngine {
         now_ms: u64,
     ) -> Result<RotationLease, AdmissionError> {
         // Exclusive access keeps this snapshot stable until the lease is inserted.
-        let (ready, ordinary_alternatives) = self.selection_candidates(request, now_ms);
-        let group = self.selection_group(&ready, request, now_ms);
-        let selected = self
-            .choose_for_request(request, &group)
-            .ok_or(AdmissionError::NoEligibleCandidate)?;
-        if !matches!(
-            self.candidate_availability(request, &selected.id, now_ms),
-            CandidateAvailability::Ready { .. }
-        ) {
-            return Err(AdmissionError::CandidateChanged);
-        }
-        let Some(runtime) = self.candidates.get(&selected.id) else {
-            return Err(AdmissionError::InvalidCandidate);
-        };
-        if runtime.candidate.max_concurrency > 0
-            && runtime.in_flight >= runtime.candidate.max_concurrency
-        {
-            return Err(AdmissionError::CandidateChanged);
-        }
+        let rank = self.rank_candidates(request, now_ms);
+        let selected = rank.selected.ok_or(AdmissionError::NoEligibleCandidate)?;
         let next_lease_id = self
             .next_lease_id
             .checked_add(1)
             .ok_or(AdmissionError::InvalidCandidate)?;
         let lease_id = LeaseId(next_lease_id);
         let recovery = selected.recovery;
-        let candidate_id = selected.id.clone();
-        if recovery && self.recovery_in_flight >= self.recovery_policy.max_in_flight {
-            return Err(AdmissionError::CandidateChanged);
-        }
-        let circuit_epoch = self.circuit(&candidate_id, &request.route_key).epoch;
-        let circuit_incident = self
+        let candidate_id = selected.id;
+        let circuit_key = (candidate_id.clone(), request.route_key.clone());
+        let (circuit_epoch, circuit_incident) = self
             .circuits
-            .get(&(candidate_id.clone(), request.route_key.clone()))
-            .map_or(0, |circuit| circuit.incident);
+            .get(&circuit_key)
+            .map_or((0, 0), |circuit| (circuit.epoch, circuit.incident));
         let candidate_generation = self
             .candidate_generations
             .get(&candidate_id)
             .copied()
             .unwrap_or_default();
         if recovery {
-            let key = (candidate_id.clone(), request.route_key.clone());
-            let circuit = self.circuits.entry(key).or_default();
+            let circuit = self.circuits.entry(circuit_key).or_default();
             if circuit.half_open_lease.is_some() {
                 return Err(AdmissionError::CandidateChanged);
             }
@@ -134,7 +113,7 @@ impl RotationEngine {
                 },
                 capacity_key,
                 recovery,
-                recovery_credit_required: recovery && ordinary_alternatives,
+                recovery_credit_required: recovery && rank.ordinary_alternatives,
                 attempt_id: None,
                 circuit_epoch,
                 circuit_incident,
@@ -149,7 +128,7 @@ impl RotationEngine {
         );
         self.advance_rotation_state(
             &request.route_key,
-            &group,
+            &rank.group,
             &candidate_id,
             request.owner.is_none(),
         );
@@ -222,6 +201,10 @@ impl RotationEngine {
                     && !runtime.candidate.draining
                     && runtime.candidate.auth == AuthState::Ready
                     && runtime.candidate.quota == pending.quota
+                    && runtime
+                        .candidate
+                        .linked_quota_wait_until(now_ms, self.quota_stale_after_ms)
+                        .is_none()
                     && (!matches!(runtime.candidate.quota, QuotaState::CreditFallback { .. })
                         || self
                             .fresh_provider_credits(&pending.candidate_id, now_ms)

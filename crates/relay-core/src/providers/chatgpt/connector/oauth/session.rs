@@ -1,7 +1,7 @@
 use super::error::{OAuthError, OAuthErrorCode};
 use super::exchange::OAuthCallback;
 use super::parse::set_once;
-use super::{MAX_CALLBACK_URL_BYTES, MAX_TOKEN_BYTES, OAuthClientKind, PENDING_TTL_MS};
+use super::{MAX_CALLBACK_CODE_BYTES, MAX_CALLBACK_URL_BYTES, OAuthClientKind, PENDING_TTL_MS};
 use crate::normalize_error_code;
 use crate::url_has_userinfo;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -145,7 +145,7 @@ impl OAuthPendingSession {
             });
         }
         let code = code
-            .filter(|code| !code.trim().is_empty() && code.len() <= MAX_TOKEN_BYTES)
+            .filter(|code| !code.trim().is_empty() && code.len() <= MAX_CALLBACK_CODE_BYTES)
             .ok_or_else(|| OAuthError::new(OAuthErrorCode::MissingAuthorizationCode, false))?;
         if self.client_kind == OAuthClientKind::Siwc {
             let pending = self

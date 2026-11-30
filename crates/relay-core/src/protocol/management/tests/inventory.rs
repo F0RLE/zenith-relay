@@ -231,6 +231,63 @@ fn member_model_order_uses_complete_inventory_independently_of_rules() {
     );
     assert_eq!(accounts[0].models, sources[0].models);
 }
+
+#[test]
+fn member_inventory_and_pool_share_binding_ids_but_not_rule_or_price_ids() {
+    let mut source = source_summary("source", &["advertised", " Shared "]);
+    source.protocol_bindings.push(SourceProtocolBinding {
+        wire_api: WireApi::Messages,
+        adapter: SourceAdapter::Native,
+        reasoning_mode: MessagesReasoningMode::Disabled,
+        cache_write_ttl: Default::default(),
+        model_ids: vec!["binding-only".into(), "shared".into()],
+    });
+    source.allowed_models = vec!["source-allowed".into(), "vendor/*".into()];
+    source.excluded_models = vec!["source-excluded".into()];
+    source
+        .model_price_overrides
+        .insert("manual-price".into(), ApiModelPriceOverride::default());
+    source
+        .detected_model_prices
+        .insert("detected-price".into(), ApiModelPriceOverride::default());
+    let mut account = account_summary(false, &["outside-account"]);
+    account.allowed_models = vec!["account-allowed".into()];
+    account.excluded_models = vec!["account-excluded".into(), "*".into()];
+    let mut sources = [source];
+    let mut accounts = [account];
+    let catalog = ModelMetadataCatalog::empty();
+    let saved_order = ["binding-only".into(), "advertised".into(), "SHARED".into()];
+
+    let pool = pool_model_summaries(&sources, &accounts, &[]);
+    assert_eq!(
+        pool.iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>(),
+        ["advertised", "Shared", "binding-only"]
+    );
+
+    let identities = member_model_catalog(&sources, &accounts, &saved_order, &catalog);
+    assert_eq!(
+        identities.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "account-allowed",
+            "account-excluded",
+            "advertised",
+            "binding-only",
+            "detected-price",
+            "manual-price",
+            "outside-account",
+            "shared",
+            "source-allowed",
+            "source-excluded",
+        ]
+    );
+
+    apply_member_model_display_order(&mut sources, &mut accounts, &saved_order, &catalog);
+    assert_eq!(sources[0].models, ["binding-only", "advertised", "Shared"]);
+    assert_eq!(accounts[0].models, ["outside-account"]);
+}
+
 #[test]
 fn advisory_metadata_changes_only_presentation_fields_and_order() {
     let source = source_summary("source", &["older", "newer"]);

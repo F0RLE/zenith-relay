@@ -1,3 +1,4 @@
+use crate::catalog::context_policy::ModelContextPolicy;
 use crate::model_metadata::ModelMetadataCatalogHandle;
 use crate::protocol::ClientWireApi;
 use crate::{
@@ -101,11 +102,7 @@ pub fn pool_dispatch_permission_changed(
     previous_access: PoolAccess<'_>,
     updated: PoolAccess<'_>,
 ) -> bool {
-    previous_access.enabled != updated.enabled
-        || previous_access.in_pool != updated.in_pool
-        || previous_access.draining != updated.draining
-        || previous_access.allowed_models != updated.allowed_models
-        || previous_access.excluded_models != updated.excluded_models
+    previous_access != updated
 }
 
 /// A client catalog changes only for a participant that is or was in the pool.
@@ -236,9 +233,9 @@ pub fn normalize_model_service_tier_overrides(
     Ok(normalized)
 }
 
-pub use crate::catalog::context_policy::ModelContextPolicy;
-
 impl DefaultServiceTier {
+    pub(crate) const ALL: [Self; 3] = [Self::Standard, Self::Fast, Self::Ultrafast];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Standard => "standard",
@@ -247,14 +244,35 @@ impl DefaultServiceTier {
         }
     }
 
+    /// Explicit OpenAI/Codex value, distinct from the saved Relay setting.
+    pub const fn as_openai_value(self) -> &'static str {
+        match self {
+            Self::Standard => "default",
+            Self::Fast => "priority",
+            Self::Ultrafast => "ultrafast",
+        }
+    }
+
+    /// Standard leaves the upstream speed implicit.
+    pub const fn openai_speed_override(self) -> Option<&'static str> {
+        match self {
+            Self::Standard => None,
+            tier => Some(tier.as_openai_value()),
+        }
+    }
+
+    pub(crate) fn parse_known_value(value: &str) -> Option<Self> {
+        let name = value.trim();
+        Self::ALL.into_iter().find(|tier| {
+            name.eq_ignore_ascii_case(tier.as_str())
+                || name.eq_ignore_ascii_case(tier.as_openai_value())
+        })
+    }
+
     /// Parses the durable service-tier spelling, including the legacy Codex
     /// `priority` alias for Relay's fast tier.
     pub fn from_storage_value(stored_tier: &str) -> Self {
-        match stored_tier.trim().to_ascii_lowercase().as_str() {
-            "ultrafast" => Self::Ultrafast,
-            "fast" | "priority" => Self::Fast,
-            _ => Self::Standard,
-        }
+        Self::parse_known_value(stored_tier).unwrap_or_default()
     }
 
     pub(crate) const fn atomic_value(self) -> u8 {
@@ -335,6 +353,8 @@ pub struct GatewayRuntimeOptions {
     /// exposes no reasoning selector for API sources.
     pub model_reasoning_allowed_levels: BTreeMap<String, Vec<String>>,
     pub model_context_policies: BTreeMap<String, ModelContextPolicy>,
+    pub model_service_tier_overrides: BTreeMap<String, DefaultServiceTier>,
+    pub model_display_order: Vec<String>,
     pub response_affinity_store: Option<Arc<dyn ResponseAffinityStore>>,
     /// Reuse only within the same host lifetime. Payloads remain in memory;
     /// route/credential ownership and existing cache bounds still apply.
@@ -382,6 +402,8 @@ impl Default for GatewayRuntimeOptions {
             model_metadata_catalog: None,
             model_reasoning_allowed_levels: BTreeMap::new(),
             model_context_policies: BTreeMap::new(),
+            model_service_tier_overrides: BTreeMap::new(),
+            model_display_order: Vec::new(),
             response_affinity_store: None,
             continuation_state: None,
         }

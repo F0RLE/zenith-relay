@@ -2,11 +2,11 @@ use super::super::{
     AuthorizedRequestError, ChatGptAccountExecutor, ExecutorPrepareError, GatewayRuntime,
     PreparedAuthorization,
 };
-use crate::CandidateHealth;
 use crate::accounts::TokenAuthorityError;
 use crate::providers::chatgpt::{
     AgentIdentityCredential, AgentIdentityError, is_agent_identity_task_invalid_response,
 };
+use crate::{CandidateHealth, SourceConnector, SourceProtocolBinding};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use std::sync::atomic::Ordering;
 
@@ -28,37 +28,15 @@ impl GatewayRuntime {
         candidate_id: &str,
         binding_key: crate::SourceProtocolBindingKey,
     ) -> std::result::Result<PreparedAuthorization, ExecutorPrepareError> {
-        let binding = self
+        let source = self
             .source_state
-            .candidate_bindings
-            .get(candidate_id)
-            .filter(|binding| {
-                binding
-                    .routes
-                    .iter()
-                    .any(|route| route.binding_key == binding_key)
-            })
+            .candidate(candidate_id)
             .ok_or(ExecutorPrepareError::Authentication)?;
-        let provider_source = self
-            .source_state
-            .connectors
-            .get(&binding.source_id)
-            .ok_or(ExecutorPrepareError::Authentication)?;
-        let source_binding = provider_source
+        let binding = source
+            .connector
             .binding_for(binding_key)
             .ok_or(ExecutorPrepareError::Authentication)?;
-        let (header_name, authorization) =
-            provider_source.authorization_for_binding(source_binding);
-        Ok(PreparedAuthorization {
-            header_name,
-            authorization,
-            identity: None,
-            token_generation: None,
-            token_revision: None,
-            agent_task_id: None,
-            agent_credential_fingerprint: None,
-            agent_identity_revision: None,
-        })
+        Ok(source_authorization(&source.connector, binding))
     }
 
     pub(crate) async fn prepare_authorization(
@@ -66,31 +44,20 @@ impl GatewayRuntime {
         candidate_id: &str,
         now_ms: u64,
     ) -> std::result::Result<PreparedAuthorization, ExecutorPrepareError> {
-        if let Some(binding) = self.source_state.candidate_bindings.get(candidate_id) {
+        if let Some(source) = self.source_state.candidate(candidate_id) {
             // A route can be omitted only when all client projections use
             // one upstream contract and therefore identical authorization.
-            let first = binding
-                .routes
+            let first = source
+                .connector
+                .protocol_bindings()
                 .first()
                 .ok_or(ExecutorPrepareError::Authentication)?;
-            let upstream = first.adapter.upstream_protocol(first.wire_api);
-            if binding
-                .routes
-                .iter()
-                .any(|route| route.adapter.upstream_protocol(route.wire_api) != upstream)
-            {
+            if source.offers_other_upstream(first.upstream_protocol()) {
                 return Err(ExecutorPrepareError::Authentication);
             }
-            return self.prepare_source_authorization(candidate_id, first.binding_key);
+            return Ok(source_authorization(&source.connector, first));
         }
-        let account = self
-            .account_state
-            .executors
-            .get(candidate_id)
-            .ok_or(ExecutorPrepareError::Authentication)?;
-        if !account.active.load(Ordering::Acquire) {
-            return Err(ExecutorPrepareError::Authentication);
-        }
+        let account = self.require_active_account(candidate_id)?;
         if account
             .agent_identity
             .read()
@@ -230,14 +197,7 @@ impl GatewayRuntime {
         rejected: &PreparedAuthorization,
         now_ms: u64,
     ) -> std::result::Result<PreparedAuthorization, ExecutorPrepareError> {
-        let account = self
-            .account_state
-            .executors
-            .get(candidate_id)
-            .ok_or(ExecutorPrepareError::Authentication)?;
-        if !account.active.load(Ordering::Acquire) {
-            return Err(ExecutorPrepareError::Authentication);
-        }
+        let account = self.require_active_account(candidate_id)?;
         let revision = rejected
             .token_revision
             .as_ref()
@@ -261,14 +221,7 @@ impl GatewayRuntime {
         expected_task_id: &str,
         now_ms: u64,
     ) -> std::result::Result<PreparedAuthorization, ExecutorPrepareError> {
-        let account = self
-            .account_state
-            .executors
-            .get(candidate_id)
-            .ok_or(ExecutorPrepareError::Authentication)?;
-        if !account.active.load(Ordering::Acquire) {
-            return Err(ExecutorPrepareError::Authentication);
-        }
+        let account = self.require_active_account(candidate_id)?;
         match account
             .ensure_agent_identity_task(Some(expected_task_id))
             .await
@@ -280,6 +233,34 @@ impl GatewayRuntime {
                     .await
             }
         }
+    }
+
+    fn require_active_account(
+        &self,
+        candidate_id: &str,
+    ) -> std::result::Result<&ChatGptAccountExecutor, ExecutorPrepareError> {
+        self.account_state
+            .executors
+            .get(candidate_id)
+            .filter(|account| account.active.load(Ordering::Acquire))
+            .ok_or(ExecutorPrepareError::Authentication)
+    }
+}
+
+fn source_authorization(
+    connector: &SourceConnector,
+    binding: &SourceProtocolBinding,
+) -> PreparedAuthorization {
+    let (header_name, authorization) = connector.authorization_for_binding(binding);
+    PreparedAuthorization {
+        header_name,
+        authorization,
+        identity: None,
+        token_generation: None,
+        token_revision: None,
+        agent_task_id: None,
+        agent_credential_fingerprint: None,
+        agent_identity_revision: None,
     }
 }
 

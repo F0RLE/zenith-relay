@@ -7,7 +7,7 @@ use crate::{pricing::PriceSource, usage::ImageUsage};
 use serde::{Deserialize, Serialize};
 
 /// Price-independent units retained by hosts, so catalog refresh can revalue history.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImagePriceKind {
     InputText,
@@ -20,7 +20,7 @@ pub enum ImagePriceKind {
     SvgOutput,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct ImagePriceComponent {
     pub kind: ImagePriceKind,
     pub model: String,
@@ -186,10 +186,7 @@ impl CatalogPriceResolver<'_> {
                 context_band: UsageContextBand::from_label(&part.context_band),
                 ..Default::default()
             };
-            return (
-                self.estimate(kind, id, Some(&part.model), usage),
-                self.source(kind, id, Some(&part.model)),
-            );
+            return self.estimate_with_source(kind, id, Some(&part.model), usage);
         }
         let (quote, source) =
             self.context

@@ -102,6 +102,15 @@ async fn websocket_http_multiplex_preserves_lane_fifo_and_isolates_late_failure(
                 gateway.runtime.as_ref().unwrap().candidate_runtime_order()[0].in_flight,
                 2
             );
+            assert_duplicate_json_rejected(
+                &mut socket,
+                ClientWsMessage::Text(
+                    format!(
+                        r#"{{"type":"response.create","model":"{MODEL}","stream_id":"a","\u0073tream_id":"b","input":"synthetic-2"}}"#
+                    ),
+                ),
+            )
+            .await;
             socket
                 .send(ClientWsMessage::Text(
                     json!({

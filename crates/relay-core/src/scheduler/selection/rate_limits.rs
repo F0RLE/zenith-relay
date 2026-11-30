@@ -7,6 +7,12 @@ const MAX_OBSERVATIONS: usize = 4096;
 const MIN_BACKOFF_MS: u64 = 5_000;
 const MAX_BACKOFF_MS: u64 = 60_000;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SharedRatePause {
+    pub(crate) repeated: bool,
+    pub(crate) retry_at_ms: u64,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct RateLimitObservation {
     bucket: [u8; 32],
@@ -24,11 +30,11 @@ impl PoolScheduler {
         bucket: [u8; 32],
         mut request: CooldownRequest<'_>,
         now_ms: u64,
-    ) {
+    ) -> Option<SharedRatePause> {
         if !self.candidates.contains_key(candidate_id)
             || self.retired_candidates.contains(candidate_id)
         {
-            return;
+            return None;
         }
         self.shared_rate_limits.retain(|_, observation| {
             now_ms.saturating_sub(observation.observed_at_ms) < OBSERVATION_TTL_MS
@@ -42,6 +48,7 @@ impl PoolScheduler {
             .clone()
             .map(|(_, observation)| observation)
             .max_by_key(|observation| observation.retry_at_ms);
+        let repeated = previous.is_some_and(|observation| observation.backoff_ms > 0);
         let provider_clock = ProviderClock::latest(
             request
                 .provider_clock
@@ -102,6 +109,10 @@ impl PoolScheduler {
         for member in members {
             self.set_cooldown_with_reason_for_model_at(&member, request);
         }
+        Some(SharedRatePause {
+            repeated,
+            retry_at_ms: request.retry_at_ms,
+        })
     }
 
     pub(crate) fn reset_shared_rate_limit_backoff(

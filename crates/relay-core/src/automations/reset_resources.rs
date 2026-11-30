@@ -1,46 +1,16 @@
 //! Optional reset capabilities are distinct from ordinary quota and admission.
 use super::{WakeTask, WakeTrigger};
-use crate::accounts::{
-    AccountAuthState, AccountHealthState, AccountRouteGroup, management::ManagedAccount,
-};
+use crate::accounts::{AccountRouteGroup, management::ManagedAccount};
 use crate::quota::{QuotaSnapshot, QuotaWindow, QuotaWindowKind, Subscription, SubscriptionStatus};
 use std::collections::BTreeMap;
+
+mod members;
+use members::pool_member_eligible;
+pub use members::{ResetScope, ResetTarget, reset_member, reset_targets};
 
 pub const THRESHOLD_PREFIX: &str = "weekly-threshold:";
 pub const PENDING_SUFFIX: &str = ":pending";
 const WEEKLY_WINDOW_MINUTES: u32 = 7 * 24 * 60;
-
-pub fn registration_eligible<A: ManagedAccount>(record: &A) -> bool {
-    let account = record.account();
-    !record.requires_recovery()
-        && account.enabled
-        && !account.draining
-        && account.auth_state == AccountAuthState::Active
-        && (account.health == AccountHealthState::Healthy
-            || (account.health == AccountHealthState::Degraded
-                && account.last_error_code.as_deref() == Some("upstream_route_degraded")))
-}
-
-pub fn pool_member_eligible<A: ManagedAccount>(record: &A) -> bool {
-    record.account().in_pool && registration_eligible(record)
-}
-
-pub fn selected_pool_account<'a, A: ManagedAccount>(
-    groups: &[AccountRouteGroup],
-    accounts: &'a [A],
-    reader: &A,
-) -> Option<&'a A> {
-    if !registration_eligible(reader) {
-        return None;
-    }
-    let selected_id = groups
-        .iter()
-        .find(|g| g.account_ids.contains(&reader.account().id))
-        .map_or(&reader.account().id, |g| &g.selected_account_id);
-    accounts
-        .iter()
-        .find(|record| record.account().id == *selected_id && pool_member_eligible(*record))
-}
 
 pub fn rule_matches<A: ManagedAccount>(task: &WakeTask, reader: &A, selected: &A) -> bool {
     task.enabled
@@ -49,34 +19,28 @@ pub fn rule_matches<A: ManagedAccount>(task: &WakeTask, reader: &A, selected: &A
             || task.account_selector.matches(selected.account()))
 }
 
-/// Capability evidence is supplied by the owning connector, never inferred from quota.
-pub fn reset_member<'a, A: ManagedAccount>(
-    groups: &[AccountRouteGroup],
-    accounts: &'a [A],
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WeeklyResetMode {
+    Reserve,
+    Threshold,
+}
+
+pub fn weekly_reset_mode<A: ManagedAccount>(
+    tasks: &[WakeTask],
     reader: &A,
-    can_reset: impl Fn(&str) -> bool,
-) -> Option<&'a A> {
-    let selected = selected_pool_account(groups, accounts, reader)?;
-    let Some(group) = groups
+    selected: &A,
+) -> Option<WeeklyResetMode> {
+    let mut mode = None;
+    for task in tasks
         .iter()
-        .find(|g| g.account_ids.contains(&reader.account().id))
-    else {
-        return can_reset(&reader.account().id).then_some(selected);
-    };
-    let owner = accounts
-        .iter()
-        .filter(|candidate| {
-            group.account_ids.contains(&candidate.account().id)
-                && can_reset(&candidate.account().id)
-                && selected_pool_account(groups, accounts, *candidate).is_some()
-        })
-        .min_by_key(|candidate| {
-            (
-                candidate.account().id != selected.account().id,
-                &candidate.account().id,
-            )
-        })?;
-    (owner.account().id == reader.account().id).then_some(selected)
+        .filter(|task| rule_matches(task, reader, selected))
+    {
+        if task.weekly_reset_remaining_basis_points.is_some() {
+            return Some(WeeklyResetMode::Threshold);
+        }
+        mode = Some(WeeklyResetMode::Reserve);
+    }
+    mode
 }
 
 pub fn linked_attempts<'a>(

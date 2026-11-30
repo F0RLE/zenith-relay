@@ -378,15 +378,8 @@ fn append_supplemental_windows(
 fn supplemental_service_tier(label: &str) -> Option<DefaultServiceTier> {
     label
         .split(|character: char| !character.is_ascii_alphanumeric())
-        .find_map(|word| {
-            if word.eq_ignore_ascii_case("ultrafast") {
-                Some(DefaultServiceTier::Ultrafast)
-            } else if word.eq_ignore_ascii_case("priority") || word.eq_ignore_ascii_case("fast") {
-                Some(DefaultServiceTier::Fast)
-            } else {
-                None
-            }
-        })
+        .filter_map(DefaultServiceTier::parse_known_value)
+        .find(|tier| *tier != DefaultServiceTier::Standard)
 }
 
 fn map_observed_window(

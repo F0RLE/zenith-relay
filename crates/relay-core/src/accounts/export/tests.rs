@@ -1,6 +1,8 @@
 use super::*;
 use serde_json::json;
 
+mod cpa;
+
 const ACCESS: &str = "synthetic-export-access-token";
 const REFRESH: &str = "synthetic-export-refresh-token";
 const ID_TOKEN: &str = "synthetic.export.id-token";
@@ -58,6 +60,52 @@ fn proxy_bundle_uses_file_local_indices_and_redacts_auth_from_preview() {
     let plain: Value = serde_json::from_str(&plain.content).unwrap();
     assert_eq!(plain["version"], 1);
     assert!(plain.get("proxies").is_none());
+}
+
+#[test]
+fn proxy_hint_round_trips_only_with_a_bound_proxy() {
+    use crate::accounts::{AccountProxyHint, parse_import};
+
+    let mut account = fixture();
+    account.transfer_proxy_hint = Some(AccountProxyHint::LastSignIn {
+        country_code: Some("de".into()),
+    });
+    let export = |account: &AccountExportCredential| {
+        let document = build_account_export(
+            AccountExportFormat::Zenith,
+            std::slice::from_ref(account),
+            1,
+            None,
+        )
+        .unwrap();
+        serde_json::from_str::<Value>(&document.content).unwrap()
+    };
+    let mut unbound = export(&account);
+    assert!(unbound["accounts"][0].get("proxyHint").is_none());
+    unbound["accounts"][0]["proxyHint"] = json!({"kind": "checked_proxy", "countryCode": "DE"});
+    assert!(
+        parse_import(&unbound.to_string(), None, &[]).unwrap().items[0]
+            .bundle_proxy_hint
+            .is_none()
+    );
+
+    account.transfer_proxy_url = Some("http://proxy.example.test:8123/".into());
+    let mut bound = export(&account);
+    assert_eq!(
+        bound["accounts"][0]["proxyHint"],
+        json!({"kind": "last_sign_in", "countryCode": "DE"})
+    );
+    assert_eq!(
+        parse_import(&bound.to_string(), None, &[]).unwrap().items[0].bundle_proxy_hint,
+        Some(AccountProxyHint::LastSignIn {
+            country_code: Some("DE".into()),
+        })
+    );
+    bound["accounts"][0]["proxyHint"] =
+        json!({"kind": "checked_proxy", "countryCode": "203.0.113.9"});
+    let parsed = parse_import(&bound.to_string(), None, &[]).unwrap();
+    assert!(parsed.items[0].bundle_proxy_hint.is_none());
+    assert!(parsed.items[0].bundle_proxy_url().is_some());
 }
 
 fn siwc_fixture() -> AccountExportCredential {
@@ -225,9 +273,16 @@ fn sub2api_matches_the_versioned_popular_export_container() {
 
 #[test]
 fn cockpit_export_carries_safe_name_and_tags() {
+    let mut account = fixture();
+    account.tags.extend([
+        " team ".into(),
+        "bad\nvalue".into(),
+        format!("token {ACCESS}"),
+        "x".repeat(crate::accounts::MAX_ACCOUNT_TAG_CHARS + 1),
+    ]);
     let document = build_account_export(
         AccountExportFormat::Cockpit,
-        &[fixture()],
+        &[account],
         1_788_000_000_000,
         None,
     )
@@ -249,7 +304,7 @@ fn single_exports_are_objects_and_bulk_exports_are_arrays() {
     for format in AccountExportFormat::all().into_iter().filter(|format| {
         !matches!(
             format,
-            AccountExportFormat::Zenith | AccountExportFormat::Sub2api
+            AccountExportFormat::Zenith | AccountExportFormat::Sub2api | AccountExportFormat::Cpa
         )
     }) {
         let single = build_account_export(format, &[fixture()], 1_788_000_000_000, None).unwrap();
@@ -424,6 +479,7 @@ fn request_rejects_duplicates_and_unsafe_account_ids() {
 fn fixture() -> AccountExportCredential {
     AccountExportCredential {
         transfer_proxy_url: None,
+        transfer_proxy_hint: None,
         oauth_client_kind: Default::default(),
         siwc_registration: None,
         basis_points_headers: None,
@@ -455,32 +511,60 @@ fn export_carries_login_notes_only_when_present() {
     account.phone = Some("950000000".into());
     account.password = Some("synthetic-password".into());
     account.totp_secret = Some("GEZDGNBVGY3TQOJQ".into());
-    let document = build_account_export(
-        AccountExportFormat::Cpa,
-        std::slice::from_ref(&account),
-        1_788_000_000_000,
-        None,
-    )
-    .unwrap();
-    assert!(document.content.contains("\"phone\": \"950000000\""));
-    assert!(
-        document
-            .content
-            .contains("\"password\": \"synthetic-password\"")
-    );
-    assert!(document.content.contains("\"2fa\": \"GEZDGNBVGY3TQOJQ\""));
+    let mut without_notes = fixture();
+    without_notes.email = None;
+    for format in AccountExportFormat::all() {
+        let round_trip = |account: &AccountExportCredential| {
+            let document = build_account_export(
+                format,
+                std::slice::from_ref(account),
+                1_788_000_000_000,
+                None,
+            )
+            .unwrap();
+            let mut parsed = crate::accounts::parse_import(&document.content, None, &[]).unwrap();
+            assert_eq!(parsed.items.len(), 1, "{format:?}");
+            parsed.items.pop().unwrap()
+        };
+        let item = round_trip(&account);
+        assert_eq!(item.email(), account.email.as_deref(), "{format:?}");
+        assert_eq!(item.phone(), account.phone.as_deref(), "{format:?}");
+        assert_eq!(item.password(), account.password.as_deref(), "{format:?}");
+        assert_eq!(
+            item.totp_secret(),
+            account.totp_secret.as_deref(),
+            "{format:?}"
+        );
+
+        let plain = round_trip(&without_notes);
+        assert_eq!(plain.email(), None, "{format:?}");
+        assert_eq!(plain.phone(), None, "{format:?}");
+        assert_eq!(plain.password(), None, "{format:?}");
+        assert_eq!(plain.totp_secret(), None, "{format:?}");
+    }
     let debug = format!("{account:?}");
     assert!(!debug.contains("synthetic-password"));
     assert!(!debug.contains("GEZDGNBVGY3TQOJQ"));
+}
 
-    let plain = build_account_export(
-        AccountExportFormat::Cpa,
-        &[fixture()],
+#[test]
+fn cockpit_exports_login_notes_under_the_receivers_field_names() {
+    let mut account = fixture();
+    account.phone = Some("950000000".into());
+    account.password = Some("synthetic-password".into());
+    account.totp_secret = Some("GEZDGNBVGY3TQOJQ".into());
+    let document = build_account_export(
+        AccountExportFormat::Cockpit,
+        &[account],
         1_788_000_000_000,
         None,
     )
     .unwrap();
-    assert!(!plain.content.contains("password"));
-    assert!(!plain.content.contains("\"2fa\""));
-    assert!(!plain.content.contains("phone"));
+    let payload: Value = serde_json::from_str(&document.content).unwrap();
+    assert_eq!(payload["phone_number"], "950000000");
+    assert_eq!(payload["account_password"], "synthetic-password");
+    assert_eq!(payload["two_factor_secret"], "GEZDGNBVGY3TQOJQ");
+    for key in ["phone", "password", "2fa"] {
+        assert!(payload.get(key).is_none());
+    }
 }

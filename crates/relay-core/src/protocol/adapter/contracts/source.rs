@@ -3,6 +3,7 @@ use super::{
     AdapterContinuationState, AdapterError, AdapterResult, MessagesReasoningMode,
     PreparedAdapterRequest,
 };
+use crate::protocol::request_controls::{bridge_budget_for_effort, explicit_reasoning_effort};
 use crate::{CacheWriteTtl, WireApi};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -28,6 +29,14 @@ pub enum SourceAdapter {
     GeminiToResponses,
     GeminiToChatCompletions,
     GeminiToMessages,
+    InteractionsToResponses,
+    InteractionsToChatCompletions,
+    InteractionsToMessages,
+    InteractionsToGemini,
+    ResponsesToInteractions,
+    ChatCompletionsToInteractions,
+    MessagesToInteractions,
+    GeminiToInteractions,
 }
 
 /// The actual upstream HTTP contract selected by a source binding.
@@ -95,6 +104,22 @@ impl SourceAdapter {
             (WireApi::Gemini, WireApi::Responses) => Some(Self::GeminiToResponses),
             (WireApi::Gemini, WireApi::ChatCompletions) => Some(Self::GeminiToChatCompletions),
             (WireApi::Gemini, WireApi::Messages) => Some(Self::GeminiToMessages),
+            (WireApi::GeminiInteractions, WireApi::Responses) => {
+                Some(Self::InteractionsToResponses)
+            }
+            (WireApi::GeminiInteractions, WireApi::ChatCompletions) => {
+                Some(Self::InteractionsToChatCompletions)
+            }
+            (WireApi::GeminiInteractions, WireApi::Messages) => Some(Self::InteractionsToMessages),
+            (WireApi::GeminiInteractions, WireApi::Gemini) => Some(Self::InteractionsToGemini),
+            (WireApi::Responses, WireApi::GeminiInteractions) => {
+                Some(Self::ResponsesToInteractions)
+            }
+            (WireApi::ChatCompletions, WireApi::GeminiInteractions) => {
+                Some(Self::ChatCompletionsToInteractions)
+            }
+            (WireApi::Messages, WireApi::GeminiInteractions) => Some(Self::MessagesToInteractions),
+            (WireApi::Gemini, WireApi::GeminiInteractions) => Some(Self::GeminiToInteractions),
             _ => None,
         }
     }
@@ -110,16 +135,24 @@ impl SourceAdapter {
             },
             Self::ResponsesToMessages
             | Self::ChatCompletionsToMessages
-            | Self::GeminiToMessages => UpstreamProtocol::Messages,
-            Self::ResponsesToGemini | Self::ChatCompletionsToGemini | Self::MessagesToGemini => {
-                UpstreamProtocol::GeminiGenerateContent
-            }
+            | Self::GeminiToMessages
+            | Self::InteractionsToMessages => UpstreamProtocol::Messages,
+            Self::ResponsesToGemini
+            | Self::ChatCompletionsToGemini
+            | Self::MessagesToGemini
+            | Self::InteractionsToGemini => UpstreamProtocol::GeminiGenerateContent,
             Self::ChatCompletionsToResponses
             | Self::MessagesToResponses
-            | Self::GeminiToResponses => UpstreamProtocol::Responses,
+            | Self::GeminiToResponses
+            | Self::InteractionsToResponses => UpstreamProtocol::Responses,
             Self::ResponsesToChatCompletions
             | Self::MessagesToChatCompletions
-            | Self::GeminiToChatCompletions => UpstreamProtocol::ChatCompletions,
+            | Self::GeminiToChatCompletions
+            | Self::InteractionsToChatCompletions => UpstreamProtocol::ChatCompletions,
+            Self::ResponsesToInteractions
+            | Self::ChatCompletionsToInteractions
+            | Self::MessagesToInteractions
+            | Self::GeminiToInteractions => UpstreamProtocol::GeminiInteractions,
         }
     }
 
@@ -141,13 +174,13 @@ impl SourceAdapter {
                     MessagesReasoningMode::Adaptive => {
                         matches!(effort.as_str(), "minimal" | "low" | "medium" | "high")
                     }
-                    MessagesReasoningMode::Budget => {
-                        super::reasoning_effort_budget(&effort).is_some()
-                    }
+                    MessagesReasoningMode::Budget => bridge_budget_for_effort(&effort).is_some(),
                 }
             }
             UpstreamProtocol::Responses | UpstreamProtocol::ChatCompletions => true,
-            UpstreamProtocol::GeminiInteractions => false,
+            UpstreamProtocol::GeminiInteractions => {
+                crate::protocol::interactions::supports_thinking_level(effort)
+            }
         }
     }
 
@@ -163,6 +196,13 @@ impl SourceAdapter {
     ) -> AdapterResult<Option<String>> {
         if self.is_passthrough() {
             return Ok(None);
+        }
+        if client == WireApi::GeminiInteractions
+            && let Some(id) = crate::protocol::interactions::previous_id(request).map_err(|_| {
+                AdapterError::invalid_request().with_parameter("previous_interaction_id")
+            })?
+        {
+            return Ok(Some(id.to_owned()));
         }
         if client == WireApi::Responses
             && let Some(key) = request
@@ -194,6 +234,14 @@ impl SourceAdapter {
             (_, Self::GeminiToResponses) => "gemini_to_responses",
             (_, Self::GeminiToChatCompletions) => "gemini_to_chat_completions",
             (_, Self::GeminiToMessages) => "gemini_to_messages",
+            (_, Self::InteractionsToResponses) => "interactions_to_responses",
+            (_, Self::InteractionsToChatCompletions) => "interactions_to_chat_completions",
+            (_, Self::InteractionsToMessages) => "interactions_to_messages",
+            (_, Self::InteractionsToGemini) => "interactions_to_gemini",
+            (_, Self::ResponsesToInteractions) => "responses_to_interactions",
+            (_, Self::ChatCompletionsToInteractions) => "chat_completions_to_interactions",
+            (_, Self::MessagesToInteractions) => "messages_to_interactions",
+            (_, Self::GeminiToInteractions) => "gemini_to_interactions",
             // Validation rejects this combination today. Keeping a stable
             // fallback makes candidate identity forward-compatible with a
             // future adapter that targets another upstream contract.
@@ -276,39 +324,29 @@ impl SourceAdapter {
         request: &Value,
         capabilities: &crate::model_metadata::ModelCapabilities,
     ) -> AdapterResult<()> {
-        let (effort, outputs): (&str, &[(&str, &str)]) = match client {
-            WireApi::Responses => (
-                "/reasoning/effort",
-                &[("/max_output_tokens", "max_output_tokens")],
-            ),
-            WireApi::ChatCompletions => (
-                "/reasoning_effort",
-                &[
-                    ("/max_completion_tokens", "max_completion_tokens"),
-                    ("/max_tokens", "max_tokens"),
-                ],
-            ),
-            WireApi::Messages => ("/output_config/effort", &[("/max_tokens", "max_tokens")]),
-            WireApi::Gemini => (
-                "/generationConfig/thinkingConfig/thinkingLevel",
-                &[(
-                    "/generationConfig/maxOutputTokens",
-                    "generationConfig.maxOutputTokens",
-                )],
-            ),
-            // Interactions has its own contract; do not guess an output field
-            // from generateContent or a similarly named API.
-            WireApi::GeminiInteractions => ("/generation_config/thinking_level", &[]),
-        };
         if capabilities.reasoning_effort_conflict
-            && request
-                .pointer(effort)
-                .and_then(Value::as_str)
+            && explicit_reasoning_effort(request, client)
                 .is_some_and(|value| !value.trim().is_empty())
         {
             return Err(AdapterError::reasoning_metadata_conflict());
         }
         if let Some(maximum) = capabilities.output_limit.filter(|maximum| *maximum > 0) {
+            let outputs: &[(&str, &str)] = match client {
+                WireApi::Responses => &[("/max_output_tokens", "max_output_tokens")],
+                WireApi::ChatCompletions => &[
+                    ("/max_completion_tokens", "max_completion_tokens"),
+                    ("/max_tokens", "max_tokens"),
+                ],
+                WireApi::Messages => &[("/max_tokens", "max_tokens")],
+                WireApi::Gemini => &[(
+                    "/generationConfig/maxOutputTokens",
+                    "generationConfig.maxOutputTokens",
+                )],
+                WireApi::GeminiInteractions => &[(
+                    "/generation_config/max_output_tokens",
+                    "generation_config.max_output_tokens",
+                )],
+            };
             for &(path, parameter) in outputs {
                 if request
                     .pointer(path)
@@ -328,6 +366,15 @@ impl SourceAdapter {
         capabilities: Option<&crate::model_metadata::ModelCapabilities>,
     ) -> AdapterResult<PreparedAdapterRequest> {
         self.validate(context.client_wire_api, context.reasoning_mode)?;
+        if !self.is_passthrough()
+            && context.client_wire_api == WireApi::Messages
+            && context
+                .request
+                .get("thread")
+                .is_some_and(|thread| !thread.is_null())
+        {
+            return Err(AdapterError::parameter_unsupported_for("thread"));
+        }
         if let Some(capabilities) = capabilities {
             self.validate_model_controls(context.client_wire_api, context.request, capabilities)?;
         }

@@ -1,8 +1,6 @@
-use super::{GatewayFailure, MAX_WEBSOCKET_MESSAGE_BYTES, Message};
+use super::{GatewayFailure, MAX_WEBSOCKET_MESSAGE_BYTES, Message, request::RequestEnvelope};
 use axum::extract::ws::WebSocket as RawWebSocket;
 use futures_util::Sink;
-use serde::Deserialize;
-use serde_json::value::RawValue;
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -10,16 +8,11 @@ use std::task::{Context, Poll};
 pub(super) const MAX_QUEUED_REQUESTS: usize = 32;
 pub(super) const MAX_QUEUED_BYTES: usize = MAX_WEBSOCKET_MESSAGE_BYTES;
 
-#[derive(Deserialize)]
-struct RequestEnvelope<'a> {
-    #[serde(borrow, rename = "type")]
-    kind: Option<&'a RawValue>,
-}
-
 #[derive(Default)]
 struct PendingRequests {
     messages: VecDeque<PendingRequest>,
     bytes: usize,
+    selected: Option<usize>,
 }
 
 struct PendingRequest {
@@ -43,21 +36,11 @@ impl PendingRequests {
             Message::Binary(bytes) => bytes.as_ref(),
             _ => return Ok(false),
         };
-        if payload.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
-            return Err(GatewayFailure::invalid_request(
-                "WebSocket request is too large",
-            ));
-        }
-        if payload.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
-            return Err(GatewayFailure::invalid_request(
-                "request must be a JSON object",
-            ));
-        }
-        let envelope: RequestEnvelope<'_> = serde_json::from_slice(payload)
-            .map_err(|_| GatewayFailure::invalid_request("request must be a valid JSON object"))?;
+        let envelope = RequestEnvelope::parse(payload)?;
         if envelope
-            .kind
-            .and_then(|kind| serde_json::from_str::<String>(kind.get()).ok())
+            .kind()
+            .ok()
+            .flatten()
             .is_some_and(|kind| kind != "response.create")
         {
             return Ok(false);
@@ -71,7 +54,7 @@ impl PendingRequests {
         }
         self.bytes += payload.len();
         self.messages.push_back(PendingRequest {
-            lane: super::ClientRequest::error_stream_id(payload),
+            lane: envelope.stream_id().ok().flatten(),
             message,
             needs_idle,
         });
@@ -82,16 +65,49 @@ impl PendingRequests {
         self.remove(0)
     }
 
-    fn pop_ready(&mut self, idle: bool, ready: impl Fn(Option<&str>) -> bool) -> Option<Message> {
+    fn select_ready(
+        &mut self,
+        idle: bool,
+        ready: impl Fn(Option<&str>) -> bool,
+    ) -> Option<Message> {
+        debug_assert!(self.selected.is_none());
         if !idle && self.messages.iter().any(|entry| entry.needs_idle) {
             return None;
         }
-        let mut blocked = std::collections::BTreeSet::new();
-        let index = self.messages.iter().position(|entry| {
-            let first = blocked.insert(entry.lane.as_deref());
-            first && (!entry.needs_idle || idle) && ready(entry.lane.as_deref())
-        })?;
-        self.remove(index)
+        let index = self
+            .messages
+            .iter()
+            .position(|entry| ready(entry.lane.as_deref()))?;
+        // Keep the queue position and byte budget until preparation ends:
+        // the selected frame may still need to wait for socket replacement.
+        self.selected = Some(index);
+        Some(self.messages[index].message.clone())
+    }
+
+    fn defer_selected_until_idle(&mut self) -> bool {
+        let Some(index) = self.selected.take() else {
+            return false;
+        };
+        self.messages[index].needs_idle = true;
+        true
+    }
+
+    fn hold_for_preparation(&mut self, message: Message) -> Result<(), GatewayFailure> {
+        if self.selected.is_none() {
+            if !self.push(message)? {
+                return Err(GatewayFailure::invalid_request(
+                    "only response.create messages are supported",
+                ));
+            }
+            self.selected = Some(self.messages.len() - 1);
+        }
+        Ok(())
+    }
+
+    fn finish_selected(&mut self) {
+        if let Some(index) = self.selected.take() {
+            self.remove(index);
+        }
     }
 
     fn remove(&mut self, index: usize) -> Option<Message> {
@@ -183,10 +199,29 @@ impl WebSocket {
         idle: bool,
         ready: impl Fn(Option<&str>) -> bool,
     ) -> Option<(Result<Message, axum::Error>, bool)> {
-        if let Some(message) = self.pending.pop_ready(idle, ready) {
+        if let Some(message) = self.pending.select_ready(idle, ready) {
             return Some((Ok(message), true));
         }
         self.recv_live().await.map(|message| (message, false))
+    }
+
+    pub(super) fn finish_selected(&mut self) {
+        self.pending.finish_selected();
+    }
+
+    pub(super) fn hold_for_preparation(&mut self, message: &Message) -> Result<(), GatewayFailure> {
+        self.pending.hold_for_preparation(message.clone())
+    }
+
+    pub(super) fn request_lane(&self, message: &Message) -> Option<String> {
+        if let Some(index) = self.pending.selected {
+            return self.pending.messages[index].lane.clone();
+        }
+        match message {
+            Message::Text(text) => super::ClientRequest::error_stream_id(text.as_bytes()),
+            Message::Binary(bytes) => super::ClientRequest::error_stream_id(bytes),
+            _ => None,
+        }
     }
 
     pub(super) fn has_pending_lane(&self, lane: Option<&str>) -> bool {
@@ -200,9 +235,13 @@ impl WebSocket {
         self.pending.messages.iter().any(|entry| entry.needs_idle)
     }
 
-    pub(super) async fn defer_until_idle(&mut self, bytes: &[u8]) -> Result<(), GatewayFailure> {
-        self.defer_with_policy(&Message::Binary(bytes.to_vec().into()), true)
-            .await?;
+    pub(super) async fn defer_until_idle(
+        &mut self,
+        message: &Message,
+    ) -> Result<(), GatewayFailure> {
+        if !self.pending.defer_selected_until_idle() {
+            self.defer_with_policy(message, true).await?;
+        }
         Ok(())
     }
 
@@ -310,21 +349,60 @@ mod tests {
         ));
         assert!(matches!(pending.push(frame("a", 1)), Ok(true)));
         assert!(matches!(pending.push(frame("b", 2)), Ok(true)));
-        assert!(pending.pop_ready(false, |_| true).is_none());
-        assert_eq!(pending.pop_ready(true, |_| true), Some(frame("a", 0)));
+        assert!(pending.select_ready(false, |_| true).is_none());
+        assert_eq!(pending.select_ready(true, |_| true), Some(frame("a", 0)));
+        pending.finish_selected();
         assert_eq!(
-            pending.pop_ready(false, |lane| lane == Some("b")),
+            pending.select_ready(false, |lane| lane == Some("b")),
             Some(frame("b", 2))
         );
-        assert_eq!(pending.pop_ready(false, |_| true), Some(frame("a", 1)));
+        pending.finish_selected();
+        assert_eq!(pending.select_ready(false, |_| true), Some(frame("a", 1)));
+        pending.finish_selected();
         assert_eq!(pending.bytes, 0);
         assert!(matches!(pending.push(frame("a", 3)), Ok(true)));
         assert!(matches!(pending.push(request(4)), Ok(true)));
         assert_eq!(
-            pending.pop_ready(false, |lane| lane.is_none()),
+            pending.select_ready(false, |lane| lane.is_none()),
             Some(request(4))
         );
+        pending.finish_selected();
         assert_eq!(pending.pop(), Some(frame("a", 3)));
+        assert_eq!(pending.bytes, 0);
+    }
+
+    #[test]
+    fn native_queue_reserves_the_selected_frame_until_preparation_finishes() {
+        let mut pending = PendingRequests::default();
+        for index in 0..MAX_QUEUED_REQUESTS {
+            assert!(matches!(pending.push(request(index)), Ok(true)));
+        }
+        assert_eq!(pending.select_ready(false, |_| true), Some(request(0)));
+        assert!(pending.push(request(MAX_QUEUED_REQUESTS)).is_err());
+        assert!(pending.defer_selected_until_idle());
+        assert!(pending.select_ready(false, |_| true).is_none());
+        assert_eq!(pending.select_ready(true, |_| true), Some(request(0)));
+        pending.finish_selected();
+        assert_eq!(pending.pop(), Some(request(1)));
+        assert!(matches!(
+            pending.push(request(MAX_QUEUED_REQUESTS)),
+            Ok(true)
+        ));
+    }
+
+    #[test]
+    fn native_queue_keeps_a_live_discovery_frame_ahead_of_later_requests() {
+        let mut pending = PendingRequests::default();
+        let discovery = Message::Text(r#"{"stream_id":"lookup","model":"cold"}"#.into());
+        let later = Message::Text(r#"{"stream_id":"lookup","model":"warm"}"#.into());
+        assert!(matches!(pending.push(request(0)), Ok(true)));
+        assert!(pending.hold_for_preparation(discovery.clone()).is_ok());
+        assert!(matches!(pending.push(later.clone()), Ok(true)));
+        assert!(pending.defer_selected_until_idle());
+        assert!(pending.select_ready(false, |_| true).is_none());
+        assert_eq!(pending.pop(), Some(request(0)));
+        assert_eq!(pending.pop(), Some(discovery));
+        assert_eq!(pending.pop(), Some(later));
         assert_eq!(pending.bytes, 0);
     }
 

@@ -89,6 +89,7 @@ fn last_member_obeys_pacing_and_opens_after_three_distinct_requests() {
         let snapshot = scheduler.runtime_order(next - 1).remove(0);
         assert!(!snapshot.available);
         assert_eq!(snapshot.next_retry_at_ms, Some(next));
+        assert_eq!(snapshot.recovery_at_ms, Some(next));
     }
     assert_eq!(circuit(&scheduler, "only").state, CircuitState::Open);
 }

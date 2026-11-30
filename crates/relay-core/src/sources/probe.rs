@@ -161,14 +161,22 @@ fn valid_text_response(protocol: WireApi, response_json: &Value) -> bool {
         WireApi::GeminiInteractions => {
             crate::protocol::completion::ResponseCompletion::for_protocol(protocol, response_json)
                 == crate::protocol::completion::ResponseCompletion::Completed
-                && response_json
-                    .get("outputs")
-                    .and_then(Value::as_array)
-                    .is_some_and(|outputs| {
-                        outputs
-                            .iter()
-                            .any(|output| has_nonempty_text(output.get("text")))
+                && crate::protocol::interactions::output(crate::protocol::interactions::resource(
+                    response_json,
+                ))
+                .and_then(Value::as_array)
+                .is_some_and(|outputs| {
+                    outputs.iter().any(|output| {
+                        (output["type"] == "text" && has_nonempty_text(output.get("text")))
+                            || (output["type"] == "model_output"
+                                && output["content"].as_array().is_some_and(|parts| {
+                                    parts.iter().any(|part| {
+                                        part["type"] == "text"
+                                            && has_nonempty_text(part.get("text"))
+                                    })
+                                }))
                     })
+                })
         }
         WireApi::Responses => {
             response_json.get("status").and_then(Value::as_str) == Some("completed")

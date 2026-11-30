@@ -1,21 +1,11 @@
 use serde_json::{Map, Value, json};
 
 /// Observed Codex Desktop page snapshots are context, not executed tool results.
-/// Require their exact envelope and unambiguous JSON before changing item kinds.
-pub(in crate::gateway) fn normalize_codex_page_context(
-    request: &mut Map<String, Value>,
-    original: &[u8],
-) {
+/// Only normalize the exact envelope, after the request passed strict JSON parsing.
+pub(in crate::gateway) fn normalize_codex_page_context(request: &mut Map<String, Value>) {
     let Some(items) = request.get_mut("input").and_then(Value::as_array_mut) else {
         return;
     };
-    if !items.iter().any(is_page_context)
-        || std::str::from_utf8(original)
-            .ok()
-            .is_none_or(|text| crate::strict_json::validate(text).is_err())
-    {
-        return;
-    }
     for item in items {
         if is_page_context(item) {
             let text = item["output"].take();
@@ -85,8 +75,7 @@ mod tests {
     }
 
     fn normalize(mut request: Value) -> Value {
-        let original = serde_json::to_vec(&request).unwrap();
-        normalize_codex_page_context(request.as_object_mut().unwrap(), &original);
+        normalize_codex_page_context(request.as_object_mut().unwrap());
         request
     }
 
@@ -159,14 +148,5 @@ mod tests {
         invalid.push(wrong_namespace);
         let original = json!({"input":invalid});
         assert_eq!(normalize(original.clone()), original);
-    }
-
-    #[test]
-    fn ambiguous_raw_envelopes_are_not_reinterpreted() {
-        let raw = r#"{"input":[{"type":"message","type":"function_call_output","namespace":"agent","name":"codex_apps_open_page","output":"{\"page_id\":null}"}]}"#;
-        let mut request: Value = serde_json::from_str(raw).unwrap();
-        let original = request.clone();
-        normalize_codex_page_context(request.as_object_mut().unwrap(), raw.as_bytes());
-        assert_eq!(request, original);
     }
 }

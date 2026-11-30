@@ -2,26 +2,36 @@ use super::*;
 
 impl PoolScheduler {
     pub fn record_success(&mut self, candidate_id: &str, model: &str, now_ms: u64) -> bool {
-        let recovered = {
-            let Some(candidate) = self.candidates.get_mut(candidate_id) else {
-                return false;
-            };
-            candidate.cooldowns.retain(|candidate_model, retry_at_ms| {
-                let applies = candidate_model == "*" || candidate_model.eq_ignore_ascii_case(model);
-                !applies || *retry_at_ms > now_ms
-            });
-            candidate.last_used_at = Some(now_ms);
-            !candidate
-                .cooldowns
-                .values()
-                .any(|retry_at_ms| *retry_at_ms > now_ms)
+        let Some(candidate) = self.candidates.get(candidate_id) else {
+            return false;
         };
-        if let Some(candidate) = self.candidates.get(candidate_id) {
-            self.cooldown_metadata
-                .retain(|(cooled_candidate, scope), _| {
-                    cooled_candidate != candidate_id || candidate.cooldowns.contains_key(scope)
-                });
+        let expired = |scope: &str, deadline| {
+            deadline <= now_ms && (scope == "*" || scope.eq_ignore_ascii_case(model))
+        };
+        let recovered = candidate
+            .cooldowns
+            .values()
+            .all(|deadline| *deadline <= now_ms);
+        if !candidate
+            .cooldowns
+            .iter()
+            .any(|(scope, deadline)| expired(scope, *deadline))
+        {
+            self.candidates.record_used(candidate_id, now_ms);
+            return recovered;
         }
+        let candidate = self
+            .candidates
+            .get_mut(candidate_id)
+            .expect("candidate is present");
+        candidate
+            .cooldowns
+            .retain(|scope, deadline| !expired(scope, *deadline));
+        candidate.last_used_at = Some(now_ms);
+        self.cooldown_metadata
+            .retain(|(cooled_candidate, scope), _| {
+                cooled_candidate != candidate_id || candidate.cooldowns.contains_key(scope)
+            });
         recovered
     }
 
