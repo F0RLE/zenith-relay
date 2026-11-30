@@ -60,8 +60,18 @@ test("Hosted recovery checks provision a disposable S3 toolchain before running 
   for (const variable of ["PGBACKREST", "MINIO", "MINIO_CLIENT"]) {
     expect(setup).toContain(`export RELAY_TEST_${variable}=`);
   }
-  expect(server.run).toContain("--features caddy-tests -- --include-ignored\n");
+  expect(server.run).toContain('-- --include-ignored --test-threads=2 "${skip[@]}"');
   expect(server["continue-on-error"]).toBeUndefined();
+});
+
+test("Hosted capacity and shared-worker scenarios still run as required checks", () => {
+  const server = workflow("build.yml").jobs["check-web"].steps.find(step => step.env?.RELAY_HOSTED_TEST_WEB);
+  expect(server.run).toContain("edge_proxy_cases::websocket_load::hosted_websocket_capacity_1000_with_caddy");
+  expect(server.run).toContain("workspace_dispatch_cases::two_text_workers_share_workspace_limits_and_idempotency");
+  expect(server.run).toContain("workspace_dispatch_cases::two_text_workers_serve_small_workspaces_under_continuous_shared_supply_load");
+  expect(server.run).toContain('grep -Fxq "$name: test" <<< "$cases"');
+  expect(server.run).toContain('skip+=(--skip "$name")');
+  expect(server.run).toContain('--test request_selection -- --ignored --exact --test-threads=1 "${isolated[@]}"');
 });
 
 test("Hosted HTTPS checks verify the documented Caddy archive before running it", () => {
