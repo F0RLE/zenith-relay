@@ -7,7 +7,9 @@ import { basename, dirname, join } from "node:path";
 import { packRun } from "../../hosted/deploy/installer/pack.mjs";
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
-const bash = process.env.RELAY_TEST_BASH || (process.platform === "linux" ? Bun.which("bash") : null);
+const bash = process.platform === "win32" ? "bash.exe" : "bash";
+const canRunBash = (process.platform === "linux" || process.env.RELAY_TEST_BASH === "1")
+  && Bun.which(bash);
 
 function withPackageFixture(run) {
   const temp = realpathSync(tmpdir());
@@ -31,7 +33,7 @@ function verify(root, program) {
   return result;
 }
 
-test.skipIf(!bash || !Bun.which("tar"))("the .run verifies its archive and manifest without installing", () => {
+test.skipIf(!canRunBash || !Bun.which("tar"))("the .run verifies its archive and manifest without installing", () => {
   withPackageFixture(root => {
     const bundle = join(root, "bundle");
     mkdirSync(join(bundle, "server"), { recursive: true });
@@ -71,7 +73,7 @@ test.skipIf(!bash || !Bun.which("tar"))("the .run verifies its archive and manif
   });
 });
 
-test.skipIf(!bash)("the Compose installer checks the package before requiring Docker", () => {
+test.skipIf(!canRunBash)("the Compose installer checks the package before requiring Docker", () => {
   withPackageFixture(root => {
     const payload = {
       "install.sh": readFileSync(new URL("../../hosted/deploy/compose/install.sh", import.meta.url)),

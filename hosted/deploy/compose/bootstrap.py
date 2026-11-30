@@ -16,6 +16,7 @@ from preflight import domain
 STATE = Path("/state")
 DB_HOST = "db"
 DB_CA = "/run/relay/postgres-ca.crt"
+MIGRATOR_URL_FILE = Path("/run/relay/credentials/db-url")
 POSTGRES_UID = 999  # postgres:16-bookworm
 CREDS = {"web": 10001, "api": 10002, "setup": 10003, "migrator": 10005}
 
@@ -141,13 +142,14 @@ def prepare_edge():
 
 def migrate():
     expected = suffix(os.environ["RELAY_HOSTED_ID"])
-    url = Path(os.environ["ZENITH_RELAY_HOSTED_DATABASE_URL_FILE"])
-    _, account = db.read_url(url)
+    _, account = db.read_url(MIGRATOR_URL_FILE)
     if (account["PGUSER"], account["PGDATABASE"], account["PGHOST"], account.get("PGSSLROOTCERT")) != (
             f"relay_migrator_{expected}", f"relay_{expected}", DB_HOST, DB_CA):
         raise ValueError("Migrator credentials do not belong to this installation.")
-    subprocess.run([ROOT / "server/zenith-relay-hosted", "migrate"], check=True)
-    db.psql(url, [
+    subprocess.run([ROOT / "server/zenith-relay-hosted", "migrate"], check=True, env={
+        **os.environ, "ZENITH_RELAY_HOSTED_DATABASE_URL_FILE": str(MIGRATOR_URL_FILE),
+    })
+    db.exec_psql(account, [
         "-1", "-v", f"runtime_role=relay_runtime_{expected}", "-v", f"setup_role=relay_setup_{expected}",
         "-v", f"vault_role=relay_vault_{expected}", "-f", str(ROOT / "deploy/installer/grants.sql"),
     ])

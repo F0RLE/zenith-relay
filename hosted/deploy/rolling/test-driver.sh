@@ -2,7 +2,8 @@
 set -euo pipefail
 umask 077
 fail() { printf 'Relay: %s\n' "$*" >&2; exit 1; }
-rollout_dir=$1
+rollout_dir=$PWD
+if [[ ${OS:-} == Windows_NT ]]; then rollout_dir=$(pwd -W); fi
 edge_files="$rollout_dir/files"
 id=rolling-fixture
 
@@ -67,9 +68,9 @@ ops_stop() {
 ops_gc() { :; }
 ops_recovery_ready() { [[ ${TEST_RECOVERY_OFFLINE:-} != 1 ]]; }
 
-case $2 in
-    init) rollout_init "$3" ;;
-    update) rollout_change update "$3" ;;
+case $1 in
+    init) rollout_init "$2" ;;
+    update) rollout_change update "$2" ;;
     rollback) rollout_change rollback ;;
     recover) rollout_recover && rollout_retire ;;
     admin-ready) rollout_admin_ready "${RELAY_HOSTED_EDGE_ADMIN#unix/}" ;;

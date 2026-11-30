@@ -1,6 +1,7 @@
 """Read-only validation for the Ubuntu installer."""
 import ipaddress
 import json
+import os
 import re
 import socket
 import stat
@@ -28,17 +29,28 @@ def domain(value):
     return value
 
 
-def private_parent(value, must_exist=False):
-    path = Path(value)
+def private_directory(value, *, data=False):
+    value = os.fspath(value)
     if not re.fullmatch(r"/(?:[a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+", value):
         raise ValueError("Use an absolute directory path without spaces.")
-    if str(path) != value or path.resolve() != path:
+    canonical = os.path.realpath(value)
+    if not canonical.startswith("/") or canonical != value:
         raise ValueError("Use a canonical directory path without symlinks.")
-    start = path if must_exist or path.exists() else path.parent
-    for part in (start, *start.parents):
-        meta = part.stat()
+    if data and not canonical.startswith(("/var/lib/", "/mnt/", "/srv/")):
+        raise ValueError("Place Relay data under /var/lib, /mnt or /srv.")
+    path = Path(canonical)
+    # Check from the root down before using any child of a writable directory.
+    for part in (*reversed(path.parents), path):
+        try:
+            meta = part.lstat()
+        except FileNotFoundError:
+            if data and part == path:
+                break
+            raise
         if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022:
             raise ValueError("The directory and its parents must be root-owned and not writable by others.")
+        if not data and part == path and meta.st_mode & 0o077:
+            raise ValueError("The PostgreSQL credentials directory must be private (0700).")
     return path
 
 
@@ -78,13 +90,9 @@ def main(args):
         case ["address", value]:
             print(public_ip(value))
         case ["data", value]:
-            path = private_parent(value)
-            if not set(path.parents) & {Path("/var/lib"), Path("/mnt"), Path("/srv")}:
-                raise ValueError("Place Relay data under /var/lib, /mnt or /srv.")
+            private_directory(value, data=True)
         case ["postgres", value]:
-            path = private_parent(value, must_exist=True)
-            if path.stat().st_mode & 0o077:
-                raise ValueError("The PostgreSQL credentials directory must be private (0700).")
+            private_directory(value)
         case ["dns", host, edge, pinned]:
             verify_dns(host, edge, pinned)
         case _:

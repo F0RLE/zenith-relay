@@ -272,11 +272,11 @@ if ! exists "$credentials"; then
     temp=
 fi
 [[ -d $credentials && ! -L $credentials ]] || fail 'Expected the private credentials directory.'
-[[ -n $postgres_dir ]] || pg provision "$credentials"
-db() { pg psql "$credentials/migrator/db-url" "$@"; }
-runtime=$(pg role "$credentials/web/db-url")
-setup=$(pg role "$credentials/setup/db-url")
-vault=$(pg role "$credentials/api/vault-db-url")
+[[ -n $postgres_dir ]] || pg provision
+db() { pg psql "$@"; }
+runtime=$(pg role runtime)
+setup=$(pg role setup)
+vault=$(pg role vault)
 
 if [[ ! -f $config/db-selected ]]; then
     empty=$(db -c "SELECT current_setting('server_version_num')::int >= 160000

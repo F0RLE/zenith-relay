@@ -1,4 +1,4 @@
-"""Exercise the shared update transaction against the supplied Caddy executable."""
+"""Exercise the shared update transaction with bash and Caddy on PATH."""
 import concurrent.futures
 import contextlib
 import http.client
@@ -13,6 +13,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+BASH = "bash.exe" if os.name == "nt" else "bash"
+CADDY = "caddy.exe" if os.name == "nt" else "caddy"
+CADDYFILE = (HERE.parent / "installer/Caddyfile").as_posix()
 OLD, NEW, UNSUPPORTED = ("a" * 64, "b" * 64, "c" * 64)
 CONFIG = "/api/hosted/v1/public/config"
 STREAM = "/api/hosted/v1/test-stream"
@@ -84,11 +87,11 @@ def fetch(port, path, method="GET", headers=None):
 
 def exercise(env, root, port, release, offline, transfer_offline):
     def command(*args):
-        return [env["TEST_BASH"], (HERE / "test-driver.sh").as_posix(), root.as_posix(), *args]
+        return [BASH, (HERE / "test-driver.sh").as_posix(), *args]
 
     def run(*args, success=True, flap="", phase="", **settings):
         done = subprocess.run(
-            command(*args), env=dict(env, TEST_FLAP_SLOT=flap, TEST_FLAP_PHASE=phase, **settings),
+            command(*args), cwd=root, env=dict(env, TEST_FLAP_SLOT=flap, TEST_FLAP_PHASE=phase, **settings),
             capture_output=True, text=True, timeout=75
         )
         if (done.returncode == 0) != success:
@@ -114,7 +117,7 @@ def exercise(env, root, port, release, offline, transfer_offline):
 
     def start_caddy(output):
         return subprocess.Popen(
-            [env["TEST_CADDY"], "run", "--config", env["TEST_CADDYFILE"], "--adapter", "caddyfile"],
+            [CADDY, "run", "--config", CADDYFILE, "--adapter", "caddyfile"],
             env=env, stdout=output, stderr=output,
         )
 
@@ -206,7 +209,7 @@ def exercise(env, root, port, release, offline, transfer_offline):
                 # Kill the real transaction while Caddy already serves the candidate.
                 before = (root / "operations").read_text().splitlines()
                 proc = subprocess.Popen(
-                    command("update", OLD), env=dict(env, TEST_FLAP_SLOT="blue", TEST_PAUSE_PHASE=phase),
+                    command("update", OLD), cwd=root, env=dict(env, TEST_FLAP_SLOT="blue", TEST_PAUSE_PHASE=phase),
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
                 try:
@@ -223,7 +226,7 @@ def exercise(env, root, port, release, offline, transfer_offline):
                     caddy = start_caddy(output)
                     wait_until(lambda: fetch(port, CONFIG) == (200, "blue", b"blue\n"))
                 wait_until(lambda: subprocess.run(
-                    command("recover"), env=env, capture_output=True, timeout=35
+                    command("recover"), cwd=root, env=env, capture_output=True, timeout=35
                 ).returncode == 0)
                 assert fetch(port, CONFIG) == (200, "green", b"green\n")
                 assert (root / "active.caddy").read_bytes() == committed
@@ -250,10 +253,8 @@ def exercise(env, root, port, release, offline, transfer_offline):
 
 
 def main():
-    caddy = os.environ.get("RELAY_TEST_CADDY") or shutil.which("caddy")
-    bash = os.environ.get("RELAY_TEST_BASH") or shutil.which("bash")
-    if not caddy or not bash:
-        raise RuntimeError("Set RELAY_TEST_CADDY and RELAY_TEST_BASH to the fixture executables.")
+    if not shutil.which(CADDY) or not shutil.which(BASH):
+        raise RuntimeError("Add the test Caddy and Bash executables to PATH.")
     release = threading.Event()
     offline = threading.Event()
     transfer_offline = threading.Event()
@@ -266,8 +267,7 @@ def main():
         port = free_port()
         admin = f"127.0.0.1:{free_port()}" if os.name == "nt" else f"unix/{(root / 'admin.sock').as_posix()}"
         probe_port = str(free_port())
-        env = dict(os.environ, TEST_CADDY=caddy, TEST_BASH=bash, TEST_PROBE_PORT=probe_port,
-                   TEST_CADDYFILE=(HERE.parent / "installer/Caddyfile").as_posix(),
+        env = dict(os.environ, TEST_CADDY=CADDY, TEST_PROBE_PORT=probe_port, TEST_CADDYFILE=CADDYFILE,
                    TEST_EDGE_PORT=str(port), TEST_BLUE_WEB=str(blue), TEST_GREEN_WEB=str(green),
                    TEST_BLUE_TRANSFER=str(transfer_blue), TEST_GREEN_TRANSFER=str(transfer_green),
                    TEST_UNSUPPORTED=UNSUPPORTED, RELAY_HOSTED_EDGE_ADMIN=admin,

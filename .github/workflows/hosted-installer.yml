@@ -84,7 +84,7 @@ jobs:
           dpkg-deb -x "${debs[0]}" caddy-test
           export RELAY_TEST_CADDY="$RUNNER_TEMP/caddy-test/usr/bin/caddy"
           echo "RELAY_TEST_CADDY=$RELAY_TEST_CADDY" >> "$GITHUB_ENV"
-          python3 "$GITHUB_WORKSPACE/hosted/deploy/rolling/test_rollout.py"
+          PATH="$(dirname -- "$RELAY_TEST_CADDY"):$PATH" python3 "$GITHUB_WORKSPACE/hosted/deploy/rolling/test_rollout.py"
       - name: Build the server and matching website
         env:
           BUILD_ARCH: ${{ matrix.arch }}

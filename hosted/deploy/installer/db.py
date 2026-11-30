@@ -12,6 +12,8 @@ import sys
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from preflight import private_directory
+
 FILES = {
     "migrator": "migrator/db-url",
     "runtime": "web/db-url",
@@ -19,6 +21,7 @@ FILES = {
     "vault": "api/vault-db-url",
 }
 PSQL = "/usr/lib/postgresql/16/bin/psql"
+INSTALLED_CREDENTIALS = Path("/etc/relay-hosted/credentials")
 
 
 def read_url(path, *, root_only=False):
@@ -70,6 +73,7 @@ def read_url(path, *, root_only=False):
 
 
 def profile(directory):
+    directory = private_directory(directory)
     accounts = {role: read_url(directory / f"{role}.url", root_only=True) for role in FILES}
     envs = [env for _, env in accounts.values()]
     if len({(env["PGHOST"], env["PGPORT"], env["PGDATABASE"]) for env in envs}) != 1:
@@ -79,23 +83,35 @@ def profile(directory):
     return accounts
 
 
+def stage_path(value):
+    canonical = os.path.realpath(value)
+    if (not canonical.startswith("/etc/relay-hosted/.credentials.") or canonical != value
+            or not re.fullmatch(r"/etc/relay-hosted/\.credentials\.[a-zA-Z0-9]{8}", canonical)):
+        raise ValueError("Expected the installer's private credential staging directory.")
+    return private_directory(canonical)
+
+
+def create_secret(path, value):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        out.write(value)
+
+
 def credentials(dest, suffix, port, directory, *, host="127.0.0.1", sslrootcert=None):
     if not re.fullmatch(r"[0-9a-f]{16}", suffix) or not 1 <= int(port) <= 65535:
         raise ValueError
-    accounts = profile(Path(directory)) if directory else None
+    accounts = profile(directory) if directory else None
     query = f"sslmode=verify-full&sslrootcert={sslrootcert}" if sslrootcert else "sslmode=disable"
     for role, relative in FILES.items():
         path = dest / relative
-        path.parent.mkdir(mode=0o700, exist_ok=True)
+        path.parent.mkdir(mode=0o700)
         if accounts:
             url = accounts[role][0]
         else:
             url = f"postgresql://relay_{role}_{suffix}:{secrets.token_hex(32)}@{host}:{port}/relay_{suffix}?{query}"
-        with path.open("x", encoding="ascii") as out:
-            out.write(f"{url}\n")
+        create_secret(path, f"{url}\n".encode("ascii"))
     for name in ("api/vault-key", "web/totp-key", "web/browser-key"):
-        with (dest / name).open("xb") as out:
-            out.write(secrets.token_bytes(32))
+        create_secret(dest / name, secrets.token_bytes(32))
 
 
 def scram(password):
@@ -143,10 +159,10 @@ def provision_sql(directory, host, *, sslrootcert=None):
     return "\n".join(statements) + "\n", migrator["PGPORT"]
 
 
-def provision(directory):
-    sql, port = provision_sql(directory, "127.0.0.1")
+def provision():
+    sql, port = provision_sql(INSTALLED_CREDENTIALS, "127.0.0.1")
     run = subprocess.run(
-        ["runuser", "-u", "postgres", "--", PSQL, "-Xqw", "-v", "ON_ERROR_STOP=1",
+        ["/usr/sbin/runuser", "-u", "postgres", "--", PSQL, "-Xqw", "-v", "ON_ERROR_STOP=1",
          "-h", "/var/run/postgresql", "-p", port, "-d", "postgres"],
         input=sql, encoding="ascii",
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
@@ -156,27 +172,31 @@ def provision(directory):
         raise ValueError
 
 
-def psql(path, params):
-    _, env = read_url(path)
+def exec_psql(account, params):
     # Do not inherit a service, SSL overrides, a passfile or PGOPTIONS.
     os.execve(PSQL, ["psql", "-XAtqw", "-v", "ON_ERROR_STOP=1", *params], {
-        **env, "PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "PGCONNECT_TIMEOUT": "5",
+        **account, "PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "PGCONNECT_TIMEOUT": "5",
         "PGOPTIONS": "-c search_path=pg_catalog -c lock_timeout=5000 -c statement_timeout=30000",
     })
+
+
+def psql(params):
+    _, account = read_url(INSTALLED_CREDENTIALS / FILES["migrator"], root_only=True)
+    exec_psql(account, params)
 
 
 def main(args):
     match args:
         case ["profile", path]:
-            profile(Path(path))
+            profile(path)
         case ["credentials", dest, suffix, port, directory]:
-            credentials(Path(dest), suffix, port, directory)
-        case ["provision", directory]:
-            provision(Path(directory))
-        case ["role", path]:
-            print(read_url(Path(path))[1]["PGUSER"])
-        case ["psql", path, *params]:
-            psql(Path(path), params)
+            credentials(stage_path(dest), suffix, port, directory)
+        case ["provision"]:
+            provision()
+        case ["role", role] if role in FILES:
+            print(read_url(INSTALLED_CREDENTIALS / FILES[role])[1]["PGUSER"])
+        case ["psql", *params]:
+            psql(params)
         case _:
             raise ValueError
 
