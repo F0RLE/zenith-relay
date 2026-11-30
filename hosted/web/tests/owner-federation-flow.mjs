@@ -119,7 +119,12 @@ export async function checkOwnerFederation({ browser, origin, page }) {
     const passkeys = (await (await request.get(api + "admin/passkeys")).json()).data.passkeys;
     expect(passkeys.every(key => key.current === false)).toBe(true);
 
-    await page.goto(origin + "/admin/payment-methods");
+    const [builder] = await Promise.all([
+      page.waitForResponse(api + "admin/payment-methods"),
+      page.goto(origin + "/admin/payment-methods"),
+    ]);
+    expect(builder.status(), "Read the checkout draft after linked sign-in").toBe(200);
+    expect((await builder.json()).data?.editable).toBe(true);
     await page.getByRole("button", { name: "Check draft" }).click();
     await expect(page.getByText("Check complete.", { exact: false })).toBeVisible();
     await page.getByRole("button", { name: "Publish", exact: true }).click();

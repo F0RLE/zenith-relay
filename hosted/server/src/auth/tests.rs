@@ -712,6 +712,13 @@ async fn owner_projections_preserve_session_schema_and_restore_checks() {
                 ),
                 "identity-links" => assert_eq!(data["methods"], serde_json::json!([])),
                 "referrals" => assert_eq!(data["payouts"], serde_json::json!([])),
+                "payment-methods" => {
+                    assert_eq!(data["editable"], true);
+                    assert_eq!(data["revision"], "1");
+                    assert_eq!(data["published_open_limit"], 3);
+                    assert_eq!(data["draft"]["methods"], serde_json::json!([]));
+                    assert!(data["eligible_count"].is_null());
+                }
                 "operations/service" | "operations/readiness" => {
                     assert_eq!(data["mode"], "setup");
                     assert_eq!(data["revision"], "1");
