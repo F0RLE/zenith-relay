@@ -15,7 +15,7 @@ describe("build artifact cleanup scope", () => {
 
   test("full cleanup never resolves a path outside this repository", () => {
     const paths = artifactPathsToClean(root, true);
-    expect(paths).toHaveLength(12);
+    expect(paths).toHaveLength(14);
     expect(new Set(paths).size).toBe(paths.length);
     for (const path of paths) {
       const withinRepository = relative(root, path);
@@ -26,9 +26,11 @@ describe("build artifact cleanup scope", () => {
     }
     expect(paths).toContain(join(root, "crates", "relay-core", "target"));
     expect(paths).toContain(join(root, "desktop/src-tauri", "target"));
+    expect(paths).toContain(join(root, "hosted/server", "target"));
     expect(paths).toContain(join(root, "hosted/web", "test-results"));
     expect(paths).toContain(join(root, "hosted/web", "playwright-report"));
     expect(paths).toContain(join(root, ".build", "desktop"));
+    expect(paths).toContain(join(root, ".build", "rust", "msbuild-temp"));
   });
 
   test("help and unknown options exit before cleanup", () => {
@@ -44,6 +46,7 @@ describe("build artifact cleanup scope", () => {
     expect(paths).toEqual([
       join(root, "desktop/src-tauri", "target", "debug", "incremental"),
       join(root, "crates", "relay-core", "target", "debug", "incremental"),
+      join(root, "hosted/server", "target", "debug", "incremental"),
     ]);
     expect(() => assertSafeCleanupPaths(root, paths, () => ({
       isSymbolicLink: () => false, isDirectory: () => true,

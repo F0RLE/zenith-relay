@@ -2,7 +2,8 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { repoRoot, tauriInvocation, usesDefaultWindowsReleaseOutput, withZenithRustEnv } from "../lib/tauri-env.mjs";
+import { repoRoot, withZenithRustEnv } from "../lib/rust-env.mjs";
+import { tauriInvocation, usesDefaultWindowsReleaseOutput } from "../lib/tauri-env.mjs";
 import { tauriBuildArgs, tauriBuildOptions } from "./tauri-build-args.mjs";
 import { runLoggedTauriBuild } from "./tauri-build-output.mjs";
 

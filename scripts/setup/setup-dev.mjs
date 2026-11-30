@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { prependPath, repoRoot, withZenithRustEnv } from "../lib/tauri-env.mjs";
+import { prependPath, repoRoot, withZenithRustEnv } from "../lib/rust-env.mjs";
 
 const root = repoRoot();
 const frontendRoot = join(root, "desktop", "frontend");

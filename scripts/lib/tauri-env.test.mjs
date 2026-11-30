@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { configureNinjaEnvironment, prependPath, repoRoot, usesDefaultWindowsReleaseOutput } from "./tauri-env.mjs";
+import { configureNinjaEnvironment, prependPath, repoRoot } from "./rust-env.mjs";
+import { usesDefaultWindowsReleaseOutput } from "./tauri-env.mjs";
 
 test("Ninja does not inherit Visual Studio generator arguments", () => {
   const env = {
@@ -20,7 +21,7 @@ test.skipIf(process.platform !== "win32")("Rust selection follows Relay's toolch
     cwd: repoRoot(), encoding: "utf8", shell: true, windowsHide: true,
   });
   expect(expected.status, expected.stderr).toBe(0);
-  const module = new URL("./tauri-env.mjs", import.meta.url).href;
+  const module = new URL("./rust-env.mjs", import.meta.url).href;
   const code = `import {withZenithRustEnv} from ${JSON.stringify(module)};
     import {spawnSync} from 'node:child_process';
     const env=withZenithRustEnv();
@@ -31,7 +32,7 @@ test.skipIf(process.platform !== "win32")("Rust selection follows Relay's toolch
   expect(actual.status, actual.stderr).toBe(0);
   const result = JSON.parse(actual.stdout);
   expect(result.sysroot).toBe(expected.stdout.trim());
-  expect(result.temp).toBe(join(repoRoot(), ".build", "desktop", "msbuild-temp"));
+  expect(result.temp).toBe(join(repoRoot(), ".build", "rust", "msbuild-temp"));
   expect(result.tmp).toBe(result.temp);
 });
 

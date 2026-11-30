@@ -1,6 +1,6 @@
 import { rmSync } from "node:fs";
 import { artifactPathsToClean, assertSafeCleanupPaths, incrementalArtifactPaths } from "./artifact-paths.mjs";
-import { repoRoot } from "../lib/tauri-env.mjs";
+import { repoRoot } from "../lib/rust-env.mjs";
 
 const cliArgs = process.argv.slice(2);
 if (cliArgs.some((argument) => argument === "--help" || argument === "-h")) {

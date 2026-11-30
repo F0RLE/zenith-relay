@@ -5,6 +5,7 @@ export function incrementalArtifactPaths(repositoryRoot) {
   return [
     join(repositoryRoot, "desktop", "src-tauri", "target", "debug", "incremental"),
     join(repositoryRoot, "crates", "relay-core", "target", "debug", "incremental"),
+    join(repositoryRoot, "hosted", "server", "target", "debug", "incremental"),
   ];
 }
 
@@ -28,7 +29,9 @@ export function artifactPathsToClean(repositoryRoot, includeAllArtifacts = false
     join(repositoryRoot, "desktop", "src-tauri", "target"),
     join(repositoryRoot, "desktop", "src-tauri", "gen", "schemas"),
     join(repositoryRoot, "crates", "relay-core", "target"),
+    join(repositoryRoot, "hosted", "server", "target"),
     join(repositoryRoot, ".build", "desktop"),
+    join(repositoryRoot, ".build", "rust", "msbuild-temp"),
   ];
 }
 

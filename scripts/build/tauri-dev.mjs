@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
-import { repoRoot, tauriInvocation, withZenithRustEnv } from "../lib/tauri-env.mjs";
+import { repoRoot, withZenithRustEnv } from "../lib/rust-env.mjs";
+import { tauriInvocation } from "../lib/tauri-env.mjs";
 import { tauriDevOptions } from "./tauri-dev-args.mjs";
 
 let options;
