@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { repoRoot, tauriInvocation } from "../lib/tauri-env.mjs";
+import { repoRoot } from "../lib/rust-env.mjs";
+import { tauriInvocation } from "../lib/tauri-env.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const read = (path) => readFileSync(resolve(root, path), "utf8");

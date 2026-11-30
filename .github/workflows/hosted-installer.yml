@@ -1,0 +1,182 @@
+name: Build Hosted installers
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main, "release/**"]
+    paths: &hosted-paths
+      - ".github/workflows/hosted-installer.yml"
+      - ".cargo/**"
+      - ".gitattributes"
+      - "hosted/**"
+      - "crates/relay-core/**"
+      - "crates/relay-hosted-device/**"
+      - "crates/relay-vault-envelope/**"
+      - "scripts/build/**"
+      - "scripts/lib/**"
+      - "shared/frontend/**"
+      - "package.json"
+      - "rust-toolchain.toml"
+      - "LICENSE"
+  push:
+    branches: [main, "release/**"]
+    tags: ["v*"]
+    paths: *hosted-paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hosted-installers-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  package:
+    name: Hosted packages (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 105
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .cargo
+            crates/relay-core
+            crates/relay-hosted-device
+            crates/relay-vault-envelope
+            hosted
+            scripts/build
+            scripts/lib
+            shared/frontend
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: hosted/server -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libssl-dev pkg-config shellcheck
+      - name: Check installer scripts
+        run: |
+          for script in hosted/deploy/{installer,compose}/*.sh; do bash -n "$script"; done
+          for script in hosted/deploy/rolling/*.sh; do bash -n "$script"; done
+          shellcheck -x hosted/deploy/{installer,compose,rolling}/*.sh
+          python3 hosted/deploy/installer/test_checks.py
+          bun test ./scripts/build/hosted-bundle.test.mjs ./scripts/build/hosted-installer.test.mjs
+      - name: Exercise switching with the Ubuntu Caddy package
+        run: |
+          cd "$RUNNER_TEMP"
+          apt-get download caddy
+          debs=(caddy_*.deb)
+          test "${#debs[@]}" -eq 1
+          dpkg-deb -x "${debs[0]}" caddy-test
+          export RELAY_TEST_CADDY="$RUNNER_TEMP/caddy-test/usr/bin/caddy"
+          echo "RELAY_TEST_CADDY=$RELAY_TEST_CADDY" >> "$GITHUB_ENV"
+          python3 "$GITHUB_WORKSPACE/hosted/deploy/rolling/test_rollout.py"
+      - name: Build the server and matching website
+        env:
+          BUILD_ARCH: ${{ matrix.arch }}
+        run: |
+          if [[ "$BUILD_ARCH" == amd64 ]]; then
+            bun run hosted:build --installer
+          else
+            bun run hosted:build --with-web
+          fi
+          bundles=(.build/hosted/bundle-*)
+          test "${#bundles[@]}" -eq 1
+          test -f "${bundles[0]}/SHA256SUMS"
+          echo "HOSTED_BUNDLE=$PWD/${bundles[0]}" >> "$GITHUB_ENV"
+          test ! -e desktop
+      - name: Verify the native installer
+        if: matrix.arch == 'amd64'
+        run: |
+          installers=(.build/hosted/relay-hosted-*-linux-amd64.run)
+          test "${#installers[@]}" -eq 1
+          bash "${installers[0]}" --check
+          output="$RUNNER_TEMP/relay-hosted-installer"
+          mkdir "$output"
+          cp "${installers[0]}" "$output/relay-hosted.run"
+          (cd "$output"; sha256sum relay-hosted.run > SHA256SUMS)
+      - name: Build a separate schema-compatible baseline for rollout tests
+        env:
+          BUILD_ARCH: ${{ matrix.arch }}
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+        run: |
+          if [[ "$BUILD_ARCH" == amd64 ]]; then
+            bun run hosted:build --installer
+          else
+            bun run hosted:build --with-web
+          fi
+          for bundle in "$PWD"/.build/hosted/bundle-*; do
+            [[ "$bundle" == "$HOSTED_BUNDLE" ]] || baseline=$bundle
+          done
+          test -n "$baseline"
+          if cmp -s "$baseline/server/zenith-relay-hosted" "$HOSTED_BUNDLE/server/zenith-relay-hosted"; then
+            echo 'Expected two independently built executables.' >&2
+            exit 1
+          fi
+          (
+            cd "$baseline"
+            printf 'baseline asset\n' > web/assets/rollout-old.txt
+            find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z |
+              xargs -0 sha256sum > "$RUNNER_TEMP/baseline-sums"
+            mv "$RUNNER_TEMP/baseline-sums" SHA256SUMS
+          )
+          echo "HOSTED_BASELINE=$baseline" >> "$GITHUB_ENV"
+      - name: Install the browser for the owner session fixture
+        working-directory: hosted/web
+        run: |
+          bunx --no-install playwright install --with-deps chromium
+          printf '127.0.0.1 relay-ci.test relay-native-ci.test\n' | sudo tee -a /etc/hosts >/dev/null
+      - name: Use a Docker Engine with namespace dependency restart ordering
+        run: |
+          engine=$(docker version --format '{{.Server.Version}}')
+          if [[ "$engine" =~ ^([1-9][0-9]?)\. ]] && ((BASH_REMATCH[1] >= 29)); then exit 0; fi
+          curl --fail --silent --show-error --proto '=https' \
+            https://download.docker.com/linux/ubuntu/gpg -o "$RUNNER_TEMP/docker.asc"
+          sudo install -D -m 0644 "$RUNNER_TEMP/docker.asc" /etc/apt/keyrings/relay-docker.asc
+          printf 'deb [signed-by=/etc/apt/keyrings/relay-docker.asc] https://download.docker.com/linux/ubuntu noble stable\n' |
+            sudo tee /etc/apt/sources.list.d/relay-docker.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+          sudo systemctl start docker.service
+          docker version
+      - name: Package the Docker image and installer
+        run: |
+          bash hosted/deploy/compose/pack.sh "$HOSTED_BUNDLE" "$RUNNER_TEMP/relay-hosted-compose"
+          bash hosted/deploy/compose/pack.sh "$HOSTED_BASELINE" "$RUNNER_TEMP/relay-hosted-baseline"
+      - name: Verify the Compose package on a clean stack
+        run: |
+          bash hosted/deploy/compose/smoke.sh "$RUNNER_TEMP/relay-hosted-baseline" "$RUNNER_TEMP/relay-hosted-compose"
+      - name: Verify the native install and rolling update on systemd
+        if: matrix.arch == 'amd64'
+        run: |
+          if command -v pg_lsclusters >/dev/null && [[ -n $(pg_lsclusters --no-header 16 main) ]]; then
+            sudo systemctl start postgresql@16-main.service
+          fi
+          bash hosted/deploy/installer/smoke.sh "$HOSTED_BASELINE" "$HOSTED_BUNDLE" "$RELAY_TEST_CADDY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: matrix.arch == 'amd64'
+        with:
+          name: relay-hosted-ubuntu-24.04-amd64
+          path: ${{ runner.temp }}/relay-hosted-installer/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: relay-hosted-compose-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/relay-hosted-compose/*
+          compression-level: 0
+          if-no-files-found: error

@@ -47,6 +47,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: "-Dwarnings --cfg reqwest_unstable"
+      CARGO_TARGET_DIR: desktop/src-tauri/target
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -195,12 +196,21 @@ jobs:
     name: Check Hosted web and server
     needs: check-plan
     if: ${{ !cancelled() && (needs.check-plan.result == 'skipped' || needs.check-plan.result == 'success') && needs.check-plan.outputs.run-checks != 'false' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: hosted/web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: |
+            .cargo
+            crates/relay-core
+            crates/relay-hosted-device
+            crates/relay-vault-envelope
+            hosted
+            scripts/lib
+            shared/frontend
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.5
@@ -217,20 +227,37 @@ jobs:
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
           components: rustfmt, clippy
-      - name: Test closed Hosted installation, owner sessions and connection vault
+      - name: Test Hosted with isolated database, HTTPS and S3
         working-directory: .
         env:
           RELAY_HOSTED_TEST_WEB: "1"
         run: |
-          sudo apt-get install -y --no-install-recommends postgresql libssl-dev pkg-config
-          initdb_bin="$(find /usr/lib/postgresql -type f -name initdb | sort -V | tail -1)"
-          test -x "$initdb_bin"
-          export RELAY_TEST_PG_BIN="$(dirname "$initdb_bin")"
+          sudo apt-get install -y --no-install-recommends postgresql-16 libssl-dev pkg-config pgbackrest
+          # Test the oldest supported PostgreSQL, even if the runner has a newer one.
+          export RELAY_TEST_PG_BIN=/usr/lib/postgresql/16/bin
+          test -x "$RELAY_TEST_PG_BIN/initdb"
+          caddy_dir="$(mktemp -d "$RUNNER_TEMP/relay-caddy.XXXXXXXX")"
+          (cd "$caddy_dir"; apt-get download caddy; dpkg-deb -x caddy_*.deb .)
+          export RELAY_TEST_CADDY="$caddy_dir/usr/bin/caddy"
+          test -x "$RELAY_TEST_CADDY"
+          s3_dir="$(mktemp -d "$RUNNER_TEMP/relay-s3.XXXXXXXX")"
+          GOBIN="$s3_dir" go install github.com/minio/minio@v0.0.0-20251015172955-9e49d5e7a648
+          GOBIN="$s3_dir" go install github.com/minio/mc@v0.0.0-20250813083541-7394ce0dd2a8
+          export RELAY_TEST_PGBACKREST=/usr/bin/pgbackrest
+          export RELAY_TEST_MINIO="$s3_dir/minio"
+          export RELAY_TEST_MINIO_CLIENT="$s3_dir/mc"
+          for tool in "$RELAY_TEST_PGBACKREST" "$RELAY_TEST_MINIO" "$RELAY_TEST_MINIO_CLIENT"; do
+            test -x "$tool"
+          done
+          bash -n hosted/deploy/installer/runner.sh
+          bash -n hosted/deploy/installer/install.sh
+          python3 hosted/deploy/installer/test_checks.py
           cargo fmt --manifest-path hosted/server/Cargo.toml -- --check
           rustfmt --edition 2024 --check crates/relay-vault-envelope/src/lib.rs
-          cargo clippy --locked --manifest-path hosted/server/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path hosted/server/Cargo.toml --features caddy-tests --all-targets -- -D warnings
           cargo test --locked --manifest-path hosted/server/Cargo.toml -p zenith-relay-vault-envelope
-          cargo test --locked --manifest-path hosted/server/Cargo.toml -- --include-ignored
+          cargo test --locked --manifest-path hosted/server/Cargo.toml --features caddy-tests -- --include-ignored
+          test ! -e desktop
 
   build:
     name: ${{ matrix.name }}

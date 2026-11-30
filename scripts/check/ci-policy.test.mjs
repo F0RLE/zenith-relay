@@ -15,9 +15,12 @@ function needs(job) {
   return Array.isArray(job.needs) ? job.needs : [job.needs];
 }
 
-test("Rust checks share Desktop's target directory without changing packaging paths", () => {
+test("Desktop keeps its packaging path without setting a Desktop target for Hosted", () => {
   const config = Bun.TOML.parse(readFileSync(new URL("../../.cargo/config.toml", import.meta.url), "utf8"));
-  expect(config.build["target-dir"]).toBe("desktop/src-tauri/target");
+  expect(config.build["target-dir"]).toBeUndefined();
+  const build = workflow("build.yml");
+  expect(build.jobs["check-runtime"].env.CARGO_TARGET_DIR).toBe("desktop/src-tauri/target");
+  expect(build.jobs["check-web"].env?.CARGO_TARGET_DIR).toBeUndefined();
   const cases = [
     ["build.yml", "check-runtime", ["desktop/src-tauri"]],
     ["build.yml", "check-windows", ["desktop/src-tauri"]],
@@ -34,6 +37,54 @@ test("Rust checks share Desktop's target directory without changing packaging pa
       expect(existsSync(new URL(`../../${directory}/Cargo.toml`, import.meta.url))).toBe(true);
     }
   }
+});
+
+test("Hosted checks compile and test without a Desktop checkout", () => {
+  const web = workflow("build.yml").jobs["check-web"];
+  const checkout = web.steps.find(step => step.uses?.startsWith("actions/checkout@"));
+  const paths = checkout.with["sparse-checkout"].trim().split(/\r?\n/);
+  expect(paths).toContain("hosted");
+  expect(paths).toContain("shared/frontend");
+  expect(paths.some(path => /^(?:\.|desktop)(?:\/|$)/.test(path))).toBe(false);
+  expect(web.steps.find(step => step.run?.includes("cargo test --locked --manifest-path hosted/server/Cargo.toml")).run)
+    .toContain("test ! -e desktop");
+});
+
+test("Hosted recovery checks provision a disposable S3 toolchain before running ignored tests", () => {
+  const server = workflow("build.yml").jobs["check-web"].steps.find(step => step.env?.RELAY_HOSTED_TEST_WEB);
+  const setup = server.run.split("cargo test --locked")[0];
+  expect(setup).toMatch(/apt-get install .*pgbackrest/);
+  for (const module of ["minio", "mc"]) {
+    expect(setup).toMatch(new RegExp(`go install github\\.com/minio/${module}@v0\\.0\\.0-\\d{14}-[a-f0-9]{12}\\b`));
+  }
+  for (const variable of ["PGBACKREST", "MINIO", "MINIO_CLIENT"]) {
+    expect(setup).toContain(`export RELAY_TEST_${variable}=`);
+  }
+  expect(server.run).toContain("--features caddy-tests -- --include-ignored\n");
+  expect(server["continue-on-error"]).toBeUndefined();
+});
+
+test("Hosted CI builds both installer formats without publishing", () => {
+  const hosted = workflow("hosted-installer.yml");
+  expect(hosted.permissions).toEqual({ contents: "read" });
+  expect(hosted.on.pull_request.paths).toContain("hosted/**");
+  expect(hosted.on.push.paths).toEqual(hosted.on.pull_request.paths);
+  expect(hosted.on.push.tags).toEqual(["v*"]);
+  const job = hosted.jobs.package;
+  expect(job.strategy.matrix.include.map(({ arch }) => arch)).toEqual(["amd64", "arm64"]);
+  const steps = job.steps;
+  const uploads = steps.filter(step => step.uses?.startsWith("actions/upload-artifact@"));
+  expect(uploads.map(step => step.with.name)).toEqual([
+    "relay-hosted-ubuntu-24.04-amd64", "relay-hosted-compose-linux-${{ matrix.arch }}",
+  ]);
+  for (const [index, format] of [[0, "installer"], [1, "compose"]]) {
+    const smoke = steps.find(step => step.run?.includes(`hosted/deploy/${format}/smoke.sh`));
+    expect(smoke, format).toBeDefined();
+    expect(steps.indexOf(smoke)).toBeLessThan(steps.indexOf(uploads[index]));
+    expect(smoke.if).toBe(uploads[index].if);
+    expect(smoke["continue-on-error"]).toBeUndefined();
+  }
+  expect(steps.some(step => step.run?.includes("docker push") || step.run?.includes("gh release"))).toBe(false);
 });
 
 describe("desktop CI", () => {

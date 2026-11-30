@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { EventEmitter } from "node:events";
 import { join } from "node:path";
+import { Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { parseVerifyArgs, runVerification, verificationSteps } from "./verify.mjs";
 
 function completedChild(result = { status: 0 }) {
@@ -71,14 +73,51 @@ describe("repository verification command", () => {
   });
 
   test("stops at the first preflight failure, interruption or spawn error", async () => {
-    for (const result of [{ status: 7 }, { status: null, signal: "SIGTERM" }, { error: new Error("synthetic missing tool") }]) {
+    const startup = Object.assign(new Error("synthetic private detail"), { code: "ENOENT" });
+    for (const [result, status, reason] of [
+      [{ status: 1 }, 1, "exit 1"],
+      [{ status: 7 }, 7, "exit 7"],
+      [{ status: null, signal: "SIGTERM" }, 1, "terminated by SIGTERM"],
+      [{ error: startup }, 1, "could not start: ENOENT"],
+    ]) {
       let calls = 0;
+      const messages = [];
+      const root = join(process.cwd(), "synthetic checkout with spaces");
       const code = await runVerification(verificationSteps({ quick: true }), {
-        log() {}, spawn() { calls++; return completedChild(calls === 2 ? result : { status: 0 }); },
+        root, log: message => messages.push(message),
+        spawn() { calls++; return completedChild(calls === 2 ? result : { status: 0 }); },
       });
       expect(calls).toBe(2);
-      expect(code).toBe(result.status === 7 ? 7 : 1);
+      expect(code).toBe(status);
+      expect(messages.at(-1)).toContain(`Failed: Documentation (${reason}, `);
+      expect(messages.at(-1)).toContain(`\n[verify] cwd: ${root}`);
+      expect(messages.at(-1)).not.toContain("synthetic private detail");
     }
+  });
+
+  test.each([
+    ["last diagnostic", "\n\x1b[31merror[E0425]: synthetic private detail\x1b[0m\n", "rustc E0425"],
+    ["test result", "\n 2 fail\n", "failed tests: 2"],
+    ["system error", "\nerror: ENOENT: synthetic private detail\n", "ENOENT"],
+    ["unrecognized tail", "\nsynthetic private detail\n", null],
+  ])("reports safe stderr metadata for %s without withholding live output", async (_label, ending, hint) => {
+    const source = `error[E0321]: outside capture limit\n${"x".repeat(32_768)}${ending}`;
+    const root = fileURLToPath(new URL("../../", import.meta.url));
+    const messages = [];
+    const chunks = [];
+    const stderr = new Writable({ write(chunk, _encoding, done) { chunks.push(chunk); done(); } });
+    const code = await runVerification([{
+      label: "Synthetic check",
+      args: ["-e", `process.stderr.write("error[E0321]: outside capture limit\\n" + "x".repeat(32768) + ${JSON.stringify(ending)}); process.exitCode = 7;`],
+      directory: "scripts",
+    }], { root, stderr, log: message => messages.push(message) });
+    expect(code).toBe(7);
+    expect(Buffer.concat(chunks).toString("utf8")).toBe(source);
+    expect(messages.at(-1)).toContain(`\n[verify] cwd: ${join(root, "scripts")}`);
+    if (hint) expect(messages.at(-1)).toContain(`\n[verify] stderr: ${hint}`);
+    else expect(messages.at(-1)).not.toContain("[verify] stderr:");
+    expect(messages.at(-1)).not.toContain("synthetic private detail");
+    expect(messages.at(-1)).not.toContain("E0321");
   });
 
   test("preflight finishes before bounded parallel lanes, with no same-lane overlap", async () => {
@@ -109,9 +148,10 @@ describe("repository verification command", () => {
 
   test("parallel failure waits for started work and schedules no remaining steps", async () => {
     const calls = [];
+    const messages = [];
     const steps = ["desktop", "web", "rust"].flatMap((lane) => [1, 2].map((number) => ({ label: `${lane}${number}`, args: [lane], directory: ".", lane })));
     let finished = 0;
-    const result = await runVerification(steps, { log() {}, spawn(_command, args) {
+    const result = await runVerification(steps, { log: message => messages.push(message), spawn(_command, args) {
       calls.push(args[0]);
       const child = new EventEmitter();
       setTimeout(() => { finished++; child.emit("close", args[0] === "desktop" ? 7 : 0, null); }, args[0] === "desktop" ? 0 : 10);
@@ -120,6 +160,8 @@ describe("repository verification command", () => {
     expect(result).toBe(7);
     expect(calls).toEqual(["desktop", "web"]);
     expect(finished).toBe(2);
+    expect(messages.at(-2)).toContain("Passed: web1");
+    expect(messages.at(-1)).toContain("Failed: desktop1 (exit 7,");
   });
 
   test("single-job mode preserves lane ordering and synchronous spawn exceptions fail closed", async () => {

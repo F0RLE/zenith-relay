@@ -55,6 +55,7 @@ function check(paths, format) {
   run(process.execPath, [
     "x",
     "--bun",
+    "--ignore-scripts",
     "jscpd@5.3.1",
     ...paths,
     "--format",
@@ -77,6 +78,7 @@ function check(paths, format) {
   ]);
 }
 
-check(["crates", "desktop/src-tauri"], "rust");
-check(["desktop/frontend/src"], "typescript");
-check(["desktop/frontend/src"], "tsx");
+check(["crates", "desktop/src-tauri", "hosted/server/src"], "rust");
+const frontend = ["desktop/frontend/src", "hosted/web/src", "shared/frontend"];
+check(frontend, "typescript");
+check(frontend, "tsx");
