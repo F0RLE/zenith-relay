@@ -1,7 +1,10 @@
 use super::*;
 use axum::body::{Body, Bytes};
 use std::io;
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{
+    sync::mpsc,
+    time::{sleep, timeout},
+};
 use tokio_stream::wrappers::ReceiverStream;
 
 const RESPONSE_ID: &str = "resp_fixture";
@@ -11,9 +14,17 @@ pub(super) const PRIVATE_ERROR: &str = "fixture-private-upstream-error";
 pub(super) struct StreamReply {
     mime: &'static str,
     rx: mpsc::Receiver<Result<Bytes, io::Error>>,
+    expected_request: Option<Value>,
 }
 
 impl StreamReply {
+    pub(super) fn respond_to(self, request: &Value) -> Response {
+        if let Some(expected) = &self.expected_request {
+            assert_eq!(request, expected);
+        }
+        self.respond()
+    }
+
     pub(super) fn respond(self) -> Response {
         Response::builder()
             .header("content-type", self.mime)
@@ -26,6 +37,14 @@ pub(super) struct StreamWriter(mpsc::Sender<Result<Bytes, io::Error>>);
 
 impl StreamWriter {
     pub(super) fn arm(source: &Source, mime: &'static str) -> Self {
+        Self::arm_for(source, mime, None)
+    }
+
+    pub(super) fn arm_for(
+        source: &Source,
+        mime: &'static str,
+        expected_request: Option<Value>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(8);
         assert!(
             source
@@ -33,7 +52,11 @@ impl StreamWriter {
                 .stream
                 .lock()
                 .unwrap()
-                .replace(StreamReply { mime, rx })
+                .replace(StreamReply {
+                    mime,
+                    rx,
+                    expected_request
+                })
                 .is_none()
         );
         Self(tx)
@@ -58,7 +81,7 @@ impl StreamWriter {
     }
 }
 
-fn event(kind: &str, number: u64, fields: Value) -> Bytes {
+pub(super) fn event(kind: &str, number: u64, fields: Value) -> Bytes {
     let mut value = fields;
     value["type"] = json!(kind);
     value["sequence_number"] = json!(number);
@@ -125,7 +148,7 @@ pub(super) async fn check(
         json!({"id":op,"scope":f.scope,"stream_inventory":item}).to_string(),
     )
     .unwrap();
-    let scope = zenith_relay_hosted::qualification::scope(q, ORIGIN).await?;
+    let scope = zenith_relay_hosted::qualification::scope(q, &f.origin).await?;
     zenith_relay_hosted::qualification::check(
         scope,
         &f.vault,
@@ -146,8 +169,17 @@ pub(super) async fn qualify(f: &Fixture, q: &PgPool, source: &Source) -> Uuid {
 }
 
 pub(super) fn submit(f: &Fixture, operation: &str) -> reqwest::RequestBuilder {
-    f.http
-        .post(format!("{}/v1/responses", f.server.url))
+    submit_at(f, &f.http, &f.server.url, operation)
+}
+
+pub(super) fn submit_at(
+    f: &Fixture,
+    client: &reqwest::Client,
+    origin: &str,
+    operation: &str,
+) -> reqwest::RequestBuilder {
+    client
+        .post(format!("{origin}/v1/responses"))
         .bearer_auth(&f.bearer)
         .header("idempotency-key", operation)
         .json(
@@ -174,4 +206,38 @@ pub(super) async fn duplicate(f: &Fixture, op: &str, request: Uuid, code: &str) 
     assert_eq!(request_id(&r), request);
     assert_eq!(r.headers()["x-should-retry"], "false");
     assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], code);
+}
+
+pub(super) async fn wait_for_diagnostic(f: &Fixture, rid: Uuid, code: &str) {
+    wait_for_diagnostic_link(f, rid, code, true).await;
+}
+
+pub(super) async fn wait_for_unclaimed_diagnostic(f: &Fixture, rid: Uuid, code: &str) {
+    wait_for_diagnostic_link(f, rid, code, false).await;
+}
+
+async fn wait_for_diagnostic_link(f: &Fixture, rid: Uuid, code: &str, claimed: bool) {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let matches: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM relay_hosted.request_diagnostics d
+                 JOIN relay_hosted.text_requests r ON r.id=d.request_id
+                 WHERE r.id=$1 AND d.code=$2
+                   AND d.attempt_id IS NOT DISTINCT FROM CASE WHEN $3 THEN r.attempt_id END",
+            )
+            .bind(rid)
+            .bind(code)
+            .bind(claimed)
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+            if matches > 0 {
+                assert_eq!(matches, 1);
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("did not retain {code}"));
 }

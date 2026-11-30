@@ -11,6 +11,7 @@ use std::{
 };
 use url::{Host, Url};
 use uuid::Uuid;
+use zenith_relay_core::WireApi;
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,6 +96,10 @@ impl<'a> TextRoute<'a> {
         self.endpoint
     }
 
+    pub(crate) fn wire_api(&self) -> WireApi {
+        text_wire(self.endpoint)
+    }
+
     pub(crate) fn direct_ipv4(&self) -> Option<Ipv4Addr> {
         self.direct_ipv4
     }
@@ -132,6 +137,16 @@ impl<'a> TextRoute<'a> {
             }
         };
         builder.build().map_err(|_| "text transport unavailable")
+    }
+}
+
+pub(crate) fn text_wire(endpoint: &str) -> WireApi {
+    if endpoint.ends_with("/v1/messages") {
+        WireApi::Messages
+    } else if endpoint.ends_with("/v1beta") {
+        WireApi::Gemini
+    } else {
+        WireApi::Responses
     }
 }
 
@@ -175,8 +190,8 @@ fn canonical_endpoint(raw: &str) -> Option<Url> {
         && !zenith_relay_core::url_has_userinfo(&url)
         && url.query().is_none()
         && url.fragment().is_none()
-        && url.path() == "/v1")
-        .then_some(url)
+        && matches!(url.path(), "/v1" | "/v1/messages" | "/v1beta"))
+    .then_some(url)
 }
 
 fn loopback_host(host: Option<Host<&str>>) -> bool {

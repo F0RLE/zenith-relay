@@ -20,7 +20,7 @@ type App = Arc<http::StateData>;
 pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/api/hosted/v1/keys", get(list).post(issue))
-        .route("/api/hosted/v1/keys/{id}", delete(revoke))
+        .route("/api/hosted/v1/keys/{id}", delete(revoke).patch(set_paused))
 }
 
 #[derive(Deserialize)]
@@ -39,6 +39,12 @@ struct Issue {
     expires_at_s: Option<i64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetPaused {
+    paused: bool,
+}
+
 fn invalid() -> Response {
     http::error(
         StatusCode::BAD_REQUEST,
@@ -47,16 +53,20 @@ fn invalid() -> Response {
     )
 }
 
+fn conflict() -> Response {
+    http::error(
+        StatusCode::CONFLICT,
+        "key_conflict",
+        "Key operation conflicts with current state.",
+    )
+}
+
 async fn list(State(s): State<App>, h: HeaderMap, RawQuery(raw): RawQuery) -> Response {
     let auth = match identity::credential(&s, &h, false) {
         Ok(a) => a,
         Err(error) => return error.response(),
     };
-    let query = raw.as_deref().unwrap_or("");
-    if query.len() > 128 {
-        return invalid();
-    }
-    let Ok(f) = serde_urlencoded::from_str::<Filter>(query) else {
+    let Ok(f) = http::parse_bounded_query::<Filter>(raw.as_deref(), 128) else {
         return invalid();
     };
     if f.operation_id.is_some() && f.before.is_some() {
@@ -65,24 +75,14 @@ async fn list(State(s): State<App>, h: HeaderMap, RawQuery(raw): RawQuery) -> Re
     if db::closed_setup(&s.pool, &s.origin).await.is_err() {
         return identity::unavailable();
     }
-    match sqlx::query_scalar::<_, Option<Value>>(
-        "SELECT relay_hosted.read_customer_keys($1,$2,$3,$4,$5,$6)",
-    )
-    .bind(&s.origin)
-    .bind(auth.provider)
-    .bind(auth.binding)
-    .bind(auth.session.as_ref())
-    .bind(f.operation_id)
-    .bind(f.before)
-    .fetch_one(&s.pool)
-    .await
+    match auth
+        .query_scalar::<Option<Value>>("SELECT relay_hosted.read_customer_keys($1,$2,$3,$4,$5,$6)")
+        .bind(f.operation_id)
+        .bind(f.before)
+        .fetch_one(&s.pool)
+        .await
     {
-        Ok(Some(Value::Array(mut rows))) => {
-            let more = rows.len() > 32;
-            rows.truncate(32);
-            let next = more.then(|| &rows[31]["id"]);
-            http::success(json!({"keys":rows,"next_before":next}))
-        }
+        Ok(Some(Value::Array(rows))) => http::cursor_page("keys", rows),
         Ok(None) => identity::denied(),
         _ => identity::unavailable(),
     }
@@ -110,39 +110,65 @@ async fn issue(State(s): State<App>, req: Request) -> Response {
     let Some(fresh) = secret::mint() else {
         return identity::unavailable();
     };
-    let result = sqlx::query_as::<_, (String, Option<Value>)>(
-        "SELECT * FROM relay_hosted.issue_customer_key($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
-    )
-    .bind(&s.origin)
-    .bind(auth.provider)
-    .bind(auth.binding)
-    .bind(auth.session.as_ref())
-    .bind(draft.operation_id)
-    .bind(draft.name)
-    .bind(draft.replaces_key_id)
-    .bind(draft.expires_at_s)
-    .bind(fresh.id)
-    .bind(fresh.verifier.as_ref())
-    .fetch_one(&s.pool)
-    .await;
+    let result = auth
+        .query_as::<(String, Option<Value>)>(
+            "SELECT * FROM relay_hosted.issue_customer_key($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+        )
+        .bind(draft.operation_id)
+        .bind(draft.name)
+        .bind(draft.replaces_key_id)
+        .bind(draft.expires_at_s)
+        .bind(fresh.id)
+        .bind(fresh.verifier.as_ref())
+        .fetch_one(&s.pool)
+        .await;
     match result {
         Ok((kind, Some(key))) if kind == "issued" => {
             http::success(json!({"key":key,"secret":fresh.bearer.as_str()}))
         }
         Ok((kind, Some(key))) if kind == "existing" => http::success(json!({"key":key})),
         Ok((kind, _)) if kind == "denied" => identity::denied(),
+        Ok((kind, _)) if kind == "paused" => identity::service_paused(),
         Ok((kind, _)) if kind == "missing" => http::not_found().await,
         Ok((kind, _)) if kind == "expiry" => invalid(),
-        Ok((kind, _)) if kind == "conflict" => http::error(
-            StatusCode::CONFLICT,
-            "key_conflict",
-            "Key operation conflicts with current state.",
-        ),
+        Ok((kind, _)) if kind == "conflict" => conflict(),
         Ok((kind, _)) if kind == "limit" => http::error(
             StatusCode::TOO_MANY_REQUESTS,
             "key_issue_limit",
             "Key issuance limit reached for this qualification.",
         ),
+        _ => identity::unavailable(),
+    }
+}
+
+async fn set_paused(State(s): State<App>, Path(id): Path<String>, req: Request) -> Response {
+    let auth = match identity::credential(&s, req.headers(), true) {
+        Ok(a) => a,
+        Err(error) => return error.response(),
+    };
+    let Ok(id) = Uuid::parse_str(&id) else {
+        return invalid();
+    };
+    let Some(change) = crate::setup::credential::<SetPaused>(req).await else {
+        return invalid();
+    };
+    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
+        return identity::unavailable();
+    }
+    match auth
+        .query_as::<(String, Option<Value>)>(
+            "SELECT * FROM relay_hosted.set_customer_key_paused($1,$2,$3,$4,$5,$6)",
+        )
+        .bind(id)
+        .bind(change.paused)
+        .fetch_one(&s.pool)
+        .await
+    {
+        Ok((kind, Some(key))) if kind == "updated" => http::success(json!({"key":key})),
+        Ok((kind, _)) if kind == "missing" => http::not_found().await,
+        Ok((kind, _)) if kind == "denied" => identity::denied(),
+        Ok((kind, _)) if kind == "paused" => identity::service_paused(),
+        Ok((kind, _)) if kind == "conflict" => conflict(),
         _ => identity::unavailable(),
     }
 }
@@ -158,11 +184,8 @@ async fn revoke(State(s): State<App>, Path(id): Path<String>, headers: HeaderMap
     if db::closed_setup(&s.pool, &s.origin).await.is_err() {
         return identity::unavailable();
     }
-    match sqlx::query_scalar::<_, String>("SELECT relay_hosted.revoke_customer_key($1,$2,$3,$4,$5)")
-        .bind(&s.origin)
-        .bind(auth.provider)
-        .bind(auth.binding)
-        .bind(auth.session.as_ref())
+    match auth
+        .query_scalar::<String>("SELECT relay_hosted.revoke_customer_key($1,$2,$3,$4,$5)")
         .bind(id)
         .fetch_one(&s.pool)
         .await

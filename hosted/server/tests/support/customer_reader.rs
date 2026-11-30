@@ -62,7 +62,7 @@ pub(super) async fn add_workspace(f: &Fixture) -> (Uuid, Uuid) {
         "WITH customer AS (INSERT INTO relay_hosted.users(id) VALUES(gen_random_uuid()) RETURNING id),
          workspace AS (INSERT INTO relay_hosted.workspaces(owner_user_id) SELECT id FROM customer RETURNING *),
          identity AS (INSERT INTO relay_hosted.external_identities(provider_id,subject_digest,user_id)
-             SELECT c.provider_id,decode(repeat('23',32),'hex'),w.owner_user_id FROM relay_hosted.configuration_revisions c,workspace w
+             SELECT c.provider_id,sha256(uuid_send(w.id)),w.owner_user_id FROM relay_hosted.configuration_revisions c,workspace w
              WHERE c.id=$1 RETURNING *)
          INSERT INTO relay_hosted.qualification_subjects(scope_id,subject_digest,workspace_id)
              SELECT $1,i.subject_digest,w.id FROM identity i JOIN workspace w ON w.owner_user_id=i.user_id RETURNING workspace_id",

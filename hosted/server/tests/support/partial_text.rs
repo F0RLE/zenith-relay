@@ -89,18 +89,20 @@ impl Attempt {
         counts: [Option<i64>; 3],
         elapsed_ms: Option<i32>,
     ) -> bool {
-        sqlx::query_scalar("SELECT relay_hosted.capture_text_terminal($1,$2,$3,$4,$5,$6,$7,$8)")
-            .bind(self.offer)
-            .bind(self.request)
-            .bind(self.id)
-            .bind(outcome)
-            .bind(counts[0])
-            .bind(counts[1])
-            .bind(counts[2])
-            .bind(elapsed_ms)
-            .fetch_one(db)
-            .await
-            .unwrap()
+        sqlx::query_scalar(
+            "SELECT relay_hosted.capture_text_terminal($1,$2,$3,$4,$5,$6,$7,$8,NULL,NULL,NULL)",
+        )
+        .bind(self.offer)
+        .bind(self.request)
+        .bind(self.id)
+        .bind(outcome)
+        .bind(counts[0])
+        .bind(counts[1])
+        .bind(counts[2])
+        .bind(elapsed_ms)
+        .fetch_one(db)
+        .await
+        .unwrap()
     }
 
     pub async fn reconcile(&self, db: &PgPool, action: &str) -> String {

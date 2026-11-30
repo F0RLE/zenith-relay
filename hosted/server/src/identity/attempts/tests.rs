@@ -4,16 +4,14 @@ fn token(value: u8) -> Token {
     Token::new([value; 32])
 }
 
-fn issue(start: &Start<'_>, state: u8, now: Instant) -> bool {
+fn issue(start: &Start<'_, ()>, state: u8, now: Instant, review_only: bool) -> bool {
     start.issue(
         || now,
         token(state),
         Nonce::new("fixture".into()),
         PkceCodeVerifier::new("fixture".into()),
-        LoginContext {
-            revision: 1,
-            deadline_ms: 180_000,
-        },
+        (),
+        review_only,
     )
 }
 
@@ -23,7 +21,7 @@ fn browser_budget_preserves_pending_and_reopens_at_its_own_boundary() {
     let now = Instant::now();
     for n in 0..MAX_BROWSER_STARTS {
         let s = a.start(Some(token(1)), token(1), || now).unwrap();
-        assert!(issue(&s, n as u8, now));
+        assert!(issue(&s, n as u8, now, false));
     }
     let short = Duration::from_millis(1);
     let last = now + BROWSER_WINDOW - short;
@@ -32,7 +30,7 @@ fn browser_budget_preserves_pending_and_reopens_at_its_own_boundary() {
         Err(wait) if wait == short
     ));
     let other = a.start(None, token(2), || last).unwrap();
-    assert!(issue(&other, 2, last));
+    assert!(issue(&other, 2, last, false));
     drop(other);
     assert!(a.claim(&token(2), &token(2), true, || last).is_ok());
     let latest_state = token((MAX_BROWSER_STARTS - 1) as u8);
@@ -51,7 +49,7 @@ fn process_window_bounds_storage_and_delays_only_new_starts() {
     for n in 1..=MAX_STARTS as u8 {
         let start = a.start(Some(token(0)), token(n), || now).unwrap();
         assert_eq!(*start.cookie, *token(n)); // Unknown caller-supplied handles are not adopted.
-        assert!(issue(&start, n, now));
+        assert!(issue(&start, n, now, false));
     }
     {
         let book = a.book.lock().unwrap();
@@ -70,7 +68,7 @@ fn process_window_bounds_storage_and_delays_only_new_starts() {
     let book = a.book.lock().unwrap();
     assert_eq!(book.starts.len(), 1);
     assert!(book.pending.is_empty());
-    assert!(book.preparing.contains(&*fresh.cookie));
+    assert!(book.preparing.contains_key(&*fresh.cookie));
 }
 
 #[test]
@@ -78,7 +76,7 @@ fn start_preparation_is_bounded_and_does_not_remove_existing_state_on_failure() 
     let a = Attempts::default();
     let now = Instant::now();
     let first = a.start(None, token(1), || now).unwrap();
-    assert!(issue(&first, 1, now));
+    assert!(issue(&first, 1, now, false));
     assert!(matches!(
         a.start(Some(token(1)), token(8), || now),
         Err(wait) if wait == RETRY_SOON
@@ -94,7 +92,7 @@ fn start_preparation_is_bounded_and_does_not_remove_existing_state_on_failure() 
     drop(preparing);
     assert!(a.claim(&token(1), &token(1), true, || now).is_ok());
     let next = a.start(None, token(9), || now).unwrap();
-    assert!(!issue(&next, 9, now + LIFE));
+    assert!(!issue(&next, 9, now + LIFE, false));
 }
 
 #[test]
@@ -104,7 +102,7 @@ fn busy_exchange_does_not_consume_state_or_block_valid_denials() {
     let next = MAX_EXCHANGES as u8 + 1;
     for n in 1..=next + 1 {
         let start = a.start(None, token(n), || now).unwrap();
-        assert!(issue(&start, n, now));
+        assert!(issue(&start, n, now, n == next));
     }
     let active: Vec<_> = (1..next)
         .map(|n| a.claim(&token(n), &token(n), true, || now).ok().unwrap())
@@ -115,14 +113,18 @@ fn busy_exchange_does_not_consume_state_or_block_valid_denials() {
     ));
     assert!(matches!(
         a.claim(&token(next), &token(next), true, || now),
-        Err(ClaimError::Busy)
+        Err(ClaimError::Busy { review_only: true })
     ));
     assert!(
         a.claim(&token(next + 1), &token(next + 1), false, || now)
             .is_ok()
     );
     drop(active);
-    assert!(a.claim(&token(next), &token(next), true, || now).is_ok());
+    let (pending, _) = a
+        .claim(&token(next), &token(next), true, || now)
+        .ok()
+        .unwrap();
+    assert!(pending.review_only);
     assert!(matches!(
         a.claim(&token(next), &token(next), true, || now),
         Err(ClaimError::Denied)
@@ -133,7 +135,12 @@ fn busy_exchange_does_not_consume_state_or_block_valid_denials() {
 fn competing_callbacks_claim_only_once() {
     let a = Attempts::default();
     let now = Instant::now();
-    assert!(issue(&a.start(None, token(1), || now).unwrap(), 2, now));
+    assert!(issue(
+        &a.start(None, token(1), || now).unwrap(),
+        2,
+        now,
+        false
+    ));
     let barrier = std::sync::Barrier::new(2);
     std::thread::scope(|scope| {
         let callback = || {
@@ -143,4 +150,37 @@ fn competing_callbacks_claim_only_once() {
         let first = scope.spawn(callback);
         assert_ne!(callback(), first.join().unwrap());
     });
+}
+
+#[tokio::test]
+async fn cancellation_reaches_preparation_and_claimed_work_without_blocking_a_fresh_start() {
+    let a = Attempts::default();
+    let now = Instant::now;
+    let preparing = a.start(None, token(1), now).unwrap();
+    a.cancel(&token(1));
+    assert!(!issue(&preparing, 2, now(), false));
+    drop(preparing);
+
+    let start = a.start(Some(token(1)), token(4), now).unwrap();
+    assert!(issue(&start, 3, now(), false));
+    drop(start);
+    let (p, _permit) = a.claim(&token(1), &token(3), true, now).ok().unwrap();
+    let entered = tokio::sync::Notify::new();
+    let (finished, ()) = tokio::join!(
+        p.fence.run(async {
+            entered.notify_one();
+            std::future::pending::<()>().await;
+        }),
+        async {
+            entered.notified().await;
+            a.cancel(&token(1));
+        },
+    );
+    assert!(finished.is_none());
+    assert!(!p.fence.live_at(now()));
+
+    let fresh = a.start(Some(token(1)), token(4), now).unwrap();
+    assert!(issue(&fresh, 4, now(), false));
+    let (p, _permit) = a.claim(&token(1), &token(4), true, now).ok().unwrap();
+    assert_eq!(p.fence.run(async { 5 }).await, Some(5));
 }

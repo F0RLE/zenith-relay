@@ -215,6 +215,7 @@ async fn copy_is_fenced_atomic_and_never_uses_the_read_grant_to_write() {
         FROM relay_hosted.installations WHERE id=$4")
         .bind(SESSION.as_slice()).bind(owner).bind(credential.as_slice()).bind(iid)
         .execute(&bootstrap).await.unwrap();
+    check_intake_expiry(&bootstrap, &runtime, iid, owner).await;
     let dest = Destination::parse(&format!(
         "{ORIGIN}/admin/connections#relay-device={iid}.{device}"
     ))
@@ -493,6 +494,7 @@ async fn copy_is_fenced_atomic_and_never_uses_the_read_grant_to_write() {
             .await
             .is_err()
     );
+    check_proxy_inventory(&bootstrap, iid, owner, source).await;
 
     let expired = new_key(None, Uuid::new_v4());
     assert_eq!(confirm(&expired, 3).await["state"], "applied");
@@ -516,6 +518,8 @@ async fn copy_is_fenced_atomic_and_never_uses_the_read_grant_to_write() {
     );
     assert_eq!(vault.collect_unreferenced().await.unwrap(), 0);
 
+    check_shared_proxy_bindings(&bootstrap, &runtime, &reopened, &dest, &local).await;
+
     let legacy = new_key(None, Uuid::new_v4());
     let info = legacy.review();
     sqlx::query("INSERT INTO relay_hosted.desktop_source_copies
@@ -528,7 +532,10 @@ async fn copy_is_fenced_atomic_and_never_uses_the_read_grant_to_write() {
     assert_eq!(preview(&legacy).await["state"], "expired");
     assert_eq!(state(apply(&legacy).send().await.unwrap()).await, "expired");
     let revoked = new_key(None, Uuid::new_v4());
-    assert_eq!(confirm(&revoked, 4).await["state"], "applied");
+    assert_eq!(
+        confirm(&revoked, passkey_revision(&bootstrap).await).await["state"],
+        "applied"
+    );
     sqlx::query(
         "UPDATE relay_hosted.management_devices SET revoked_at=now(),revision=3 WHERE id=$1",
     )
@@ -558,4 +565,291 @@ async fn copy_is_fenced_atomic_and_never_uses_the_read_grant_to_write() {
         "committed"
     );
     task.abort();
+}
+
+async fn check_proxy_inventory(admin: &PgPool, iid: Uuid, owner: Uuid, copied: Uuid) {
+    let mut tx = admin.begin().await.unwrap();
+    let [trashed, revoked] = std::array::from_fn(|_| Uuid::new_v4());
+    // Lower IDs fill a page before the copied source. Filter before taking the cursor.
+    sqlx::query(
+        "WITH fixture AS (SELECT marker_digest FROM relay_hosted.vault_bindings WHERE installation_id=$1)
+         INSERT INTO relay_hosted.connection_secret_slots
+         (installation_id,connection_id,purpose,revision,generation,manifest_digest)
+         SELECT $1::uuid,lpad(to_hex(n),32,'0')::uuid,'provider',1,gen_random_uuid(),marker_digest
+         FROM generate_series(1,40) n CROSS JOIN fixture
+         UNION ALL
+         SELECT $1,id,purpose,1,
+           CASE WHEN id<>$3 OR purpose='proxy' THEN gen_random_uuid() END,
+           CASE WHEN id<>$3 OR purpose='proxy' THEN marker_digest END
+         FROM unnest(ARRAY[$2,$3]::uuid[]) id CROSS JOIN unnest(ARRAY['provider','proxy']) purpose CROSS JOIN fixture",
+    )
+    .bind(iid)
+    .bind(trashed)
+    .bind(revoked)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO relay_hosted.source_serving_changes
+         (installation_id,source_id,revision,operation_id,actor,paused,changed_at,action)
+         VALUES ($1,$2,1,gen_random_uuid(),$3,true,now(),'trash')",
+    )
+    .bind(iid)
+    .bind(trashed)
+    .bind(owner)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("SET LOCAL ROLE fixture_runtime")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    let read = |view: &'static str, tag: &[u8; 32], after: Option<Uuid>| {
+        sqlx::query_scalar::<_, Option<Value>>("SELECT relay_hosted.owner_connections($1,$2,$3,$4)")
+            .bind(ORIGIN)
+            .bind(tag.to_vec())
+            .bind(after)
+            .bind(view)
+    };
+    let api = read("api", &SESSION, None)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(api["items"].as_array().unwrap().len(), 32);
+    assert!(!api["next_after"].is_null());
+    assert!(
+        api["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["proxy_bound"] == false)
+    );
+    let page = read("proxies", &SESSION, None)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["id"], json!(copied));
+    assert_eq!(page["items"][0]["proxy_bound"], true);
+    assert_eq!(page["next_after"], Value::Null);
+    assert!(!page.to_string().contains("fixture-password"));
+    assert_eq!(
+        read("proxies", &SESSION, Some(copied))
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap(),
+        Some(json!({"items": [], "next_after": null}))
+    );
+    assert_eq!(
+        read("proxies", &[0; 32], None)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap(),
+        None
+    );
+    tx.rollback().await.unwrap();
+}
+
+async fn passkey_revision(admin: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT revision FROM relay_hosted.admin_credentials")
+        .fetch_one(admin)
+        .await
+        .unwrap()
+}
+
+async fn check_shared_proxy_bindings(
+    admin: &PgPool,
+    runtime: &PgPool,
+    vault: &Vault,
+    target: &Destination,
+    worker: &str,
+) {
+    let http = Client::builder().no_proxy().build().unwrap();
+    let approve = async |binding, url: &str| {
+        let mut proxy = CopyProxy::from_route(url).unwrap();
+        proxy.binding_id = Some(binding);
+        let key = CopyKey::create(
+            target,
+            CopyPlan {
+                origin: ORIGIN.to_owned(),
+                installation_id: target.installation(),
+                device_id: target.device(),
+                operation_id: Uuid::new_v4(),
+                source_id: Uuid::new_v4(),
+                label: "Shared proxy fixture".into(),
+                endpoint: ENDPOINT.into(),
+                proxy: Some(proxy),
+            },
+            PROVIDER,
+            Some(url),
+        )
+        .unwrap();
+        assert_eq!(
+            review(
+                runtime,
+                key.review().clone(),
+                &SESSION,
+                Some(2),
+                Some(passkey_revision(admin).await)
+            )
+            .await["state"],
+            "applied"
+        );
+        key
+    };
+    let status = async |key: &CopyKey| {
+        http.get(format!("{worker}{COPY_STATUS_PATH}"))
+            .bearer_auth(proof(key).as_str())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let submit = async |key: &CopyKey, url: &str| {
+        state(
+            http.post(format!("{worker}{COPY_COMMIT_PATH}"))
+                .bearer_auth(proof(key).as_str())
+                .header("content-type", "application/octet-stream")
+                .body(format!("{PROVIDER}\n{url}"))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await
+    };
+    let stored = |source| async move {
+        sqlx::query_as::<_, (Uuid, Uuid)>(
+            "SELECT shared_proxy_id,generation FROM relay_hosted.connection_secret_slots
+             WHERE (connection_id,purpose)=($1,'proxy') AND generation IS NOT NULL",
+        )
+        .bind(source)
+        .fetch_optional(admin)
+        .await
+        .unwrap()
+    };
+
+    let binding = Uuid::new_v4();
+    let a = approve(binding, PROXY).await;
+    let b = approve(binding, PROXY).await;
+    let a_id = a.review().plan.source_id;
+    let b_id = b.review().plan.source_id;
+    assert_eq!(status(&b).await["data"]["reuse_proxy"], Value::Null);
+    assert_eq!(submit(&b, "").await, "conflict");
+    assert!(stored(b_id).await.is_none());
+    assert_eq!(submit(&a, PROXY).await, "committed");
+    assert_eq!(status(&b).await["data"]["reuse_proxy"], true);
+    assert_eq!(submit(&b, "").await, "committed");
+    assert_eq!(status(&b).await["data"]["reuse_proxy"], Value::Null);
+    let a_slot = stored(a_id).await.unwrap();
+    assert_eq!(stored(b_id).await, Some(a_slot));
+    assert_ne!(a_slot.0, binding);
+
+    const OTHER: &str = "http://fixture-proxy:other-password@127.0.0.1:9080/";
+    let mismatch = approve(binding, OTHER).await;
+    assert_eq!(submit(&mismatch, "").await, "conflict");
+    assert_eq!(submit(&mismatch, OTHER).await, "conflict");
+    assert!(
+        vault
+            .read(mismatch.review().plan.source_id, Purpose::Provider, 1)
+            .await
+            .is_err()
+    );
+    let unrelated = approve(Uuid::new_v4(), OTHER).await;
+    assert_eq!(status(&unrelated).await["data"]["reuse_proxy"], Value::Null);
+    assert_eq!(submit(&unrelated, OTHER).await, "committed");
+    let other_id = unrelated.review().plan.source_id;
+    let other_slot = stored(other_id).await.unwrap();
+    assert_ne!(other_slot.0, a_slot.0);
+    assert_ne!(other_slot.1, a_slot.1);
+    assert_eq!(
+        &*vault.read(other_id, Purpose::Proxy, 1).await.unwrap(),
+        OTHER.as_bytes()
+    );
+    assert!(
+        vault
+            .put(a_id, Purpose::Proxy, 1, OTHER.as_bytes())
+            .await
+            .is_err()
+    );
+
+    vault.revoke(a_id, Purpose::Proxy, 1).await.unwrap();
+    assert!(vault.read(a_id, Purpose::Proxy, 1).await.is_err());
+    assert_eq!(vault.collect_unreferenced().await.unwrap(), 0);
+    assert_eq!(
+        &*vault.read(b_id, Purpose::Proxy, 1).await.unwrap(),
+        PROXY.as_bytes()
+    );
+    vault.revoke(b_id, Purpose::Proxy, 1).await.unwrap();
+    assert_eq!(vault.collect_unreferenced().await.unwrap(), 1);
+    assert_eq!(submit(&mismatch, OTHER).await, "conflict");
+    assert_eq!(stored(other_id).await, Some(other_slot));
+    assert_eq!(vault.collect_unreferenced().await.unwrap(), 0);
+
+    assert!(
+        sqlx::query("SELECT route_tag FROM relay_hosted.desktop_copy_proxies")
+            .execute(runtime)
+            .await
+            .is_err()
+    );
+}
+
+async fn check_intake_expiry(admin: &PgPool, runtime: &PgPool, iid: Uuid, owner: Uuid) {
+    let [expired, active, saved, cancelled] = std::array::from_fn(|_| Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO relay_hosted.web_source_intakes(installation_id,operation_id,actor,confirmed_by_passkey_id,
+             label,endpoint,models,proxied,session_tag,verifier_digest,payload_mac,expires_at,committed_at,cancelled_at)
+         SELECT $1,op,$2,k.passkey_id,'Expiry fixture','https://provider.example/v1','{}',false,
+             tag,tag,tag,stamp+CASE WHEN n=2 THEN interval '2 minutes' ELSE interval '-1 minute' END,
+             CASE WHEN n=3 THEN stamp-interval '2 minutes' END,CASE WHEN n=4 THEN stamp-interval '2 minutes' END
+         FROM unnest($3::uuid[]) WITH ORDINALITY AS ops(op,n)
+         JOIN relay_hosted.admin_credentials k ON k.user_id=$2
+         CROSS JOIN LATERAL (SELECT statement_timestamp() AS stamp,
+             CASE WHEN n<=2 THEN decode(repeat('0a',32),'hex') END AS tag) args",
+    )
+    .bind(iid)
+    .bind(owner)
+    .bind([expired, active, saved, cancelled].as_slice())
+    .execute(admin)
+    .await
+    .unwrap();
+    let mut upload = admin.begin().await.unwrap();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('web-source-intake:'||$1::uuid::text,0))",
+    )
+    .bind(iid)
+    .execute(&mut *upload)
+    .await
+    .unwrap();
+    let sweep = || async {
+        sqlx::query_scalar::<_, i32>("SELECT relay_hosted.prune_web_source_intakes()")
+            .fetch_one(runtime)
+            .await
+            .unwrap()
+    };
+    assert_eq!(sweep().await, 0);
+    upload.rollback().await.unwrap();
+    assert_eq!(sweep().await, 1);
+    assert_eq!(sweep().await, 0);
+    for (op, expected) in [
+        (expired, "not_saved"),
+        (active, "pending"),
+        (saved, "saved"),
+        (cancelled, "cancelled"),
+    ] {
+        let receipt: Value = sqlx::query_scalar("SELECT relay_hosted.web_source_receipt($1,$2,$3)")
+            .bind(ORIGIN)
+            .bind(SESSION.as_slice())
+            .bind(op)
+            .fetch_one(runtime)
+            .await
+            .unwrap();
+        assert_eq!(receipt["state"], expected);
+    }
 }

@@ -36,7 +36,10 @@ impl Observation {
         use HostedExecutionError as E;
         let code = match self {
             Self::Execution(E::Cooldown(_), _) => return (core::UPSTREAM_STATUS, Some(429)),
-            Self::Execution(E::UpstreamStatus(status), _) => {
+            Self::Execution(
+                E::UpstreamStatus(status) | E::MessageThreadRejected { status, .. },
+                _,
+            ) => {
                 return (
                     core::UPSTREAM_STATUS,
                     (100..=599).contains(&status).then_some(status as i16),
@@ -46,12 +49,20 @@ impl Observation {
                 "hosted_dispatch_unconfirmed"
             }
             Self::Execution(E::Claim(_) | E::Unavailable, _) => "hosted_dispatch_unavailable",
+            Self::Execution(E::GeminiContinuationUnavailable, _) => {
+                super::GEMINI_CONTINUATION_UNAVAILABLE
+            }
             Self::Execution(E::InvalidRequest, _) => core::ADAPTER_INVALID_REQUEST,
             Self::Execution(E::OutcomeUnknown(unknown), streaming) => match unknown {
                 HostedUnknown::SendUnconfirmed => core::UPSTREAM_TRANSPORT_REQUEST,
                 HostedUnknown::ReadInterrupted => core::UPSTREAM_TRANSPORT_BODY,
                 HostedUnknown::ReadTimeout => core::UPSTREAM_TRANSPORT_TIMEOUT,
                 HostedUnknown::MissingTerminal => "hosted_terminal_missing",
+                HostedUnknown::SocketPreviousResponseMissing => {
+                    "upstream_previous_response_not_found"
+                }
+                HostedUnknown::SocketConnectionLimit => core::UPSTREAM_WEBSOCKET_CONNECTION_LIMIT,
+                HostedUnknown::MessagesOverloaded => "messages_overloaded",
                 HostedUnknown::ResponseLimit => "hosted_response_limit",
                 HostedUnknown::InvalidResponse if streaming => {
                     core::ADAPTER_UPSTREAM_STREAM_INVALID

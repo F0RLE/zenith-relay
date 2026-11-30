@@ -1,6 +1,6 @@
 use super::*;
 use axum::extract::Path;
-use serde_json::json;
+use confirmation::{Mutation, OwnerAction};
 use uuid::Uuid;
 
 pub(super) enum Command {
@@ -9,22 +9,31 @@ pub(super) enum Command {
     Pool(devices::pool::Approval),
 }
 
-pub(super) fn receipt(id: Uuid) -> Response {
-    http::success(json!({"operation_id":id,"applied":true}))
+impl OwnerAction for Command {
+    fn audit(&self) -> (&'static str, Option<Uuid>) {
+        match self {
+            Self::Device(change) => change.audit(),
+            Self::Copy(change) => change.audit(),
+            Self::Pool(change) => change.audit(),
+        }
+    }
 }
 
-pub(super) async fn verify(State(s): State<App>, Path(id): Path<String>, req: Request) -> Response {
-    let Some(admin) = &s.auth else {
-        return denied();
-    };
-    let (command, ctx, proof) =
-        match confirmation::verify(&s, &admin.desktop_changes, &id, req).await {
-            Ok(verified) => verified,
-            Err(error) => return error.response(),
-        };
-    match command {
-        Command::Device(change) => change.apply(&s, &ctx, &proof).await,
-        Command::Copy(change) => change.apply(&s, &ctx, &proof).await,
-        Command::Pool(change) => change.apply(&s, &ctx, &proof).await,
+impl confirmation::StoredAction for Command {
+    fn attempts(admin: &Admin) -> &confirmation::CommandAttempts<Self> {
+        &admin.desktop_changes
     }
+}
+
+pub(super) async fn verify(
+    State(s): State<App>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, confirmation::VerifyError> {
+    let (command, proof) = confirmation::verify::<Command>(&s, &id, req).await?;
+    Ok(match command {
+        Command::Device(change) => change.apply_confirmed(&s, &proof).await,
+        Command::Copy(change) => change.apply_confirmed(&s, &proof).await,
+        Command::Pool(change) => change.apply_confirmed(&s, &proof).await,
+    })
 }

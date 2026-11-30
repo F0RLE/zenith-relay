@@ -1,7 +1,4 @@
-use crate::{
-    db, http,
-    identity::{self, CustomerAccessError},
-};
+use crate::{db, http, identity};
 use axum::{
     Router,
     extract::{Path, RawQuery, Request, State},
@@ -27,37 +24,14 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/hosted/v1/payments/{id}/refund-requests", post(refund))
 }
 
-async fn authorize<'a>(
-    s: &'a App,
-    headers: &HeaderMap,
-    mutation: bool,
-) -> Result<identity::CustomerCredential<'a>, CustomerAccessError> {
-    let a = identity::credential(s, headers, mutation)?;
-    db::closed_setup(&s.pool, &s.origin)
-        .await
-        .map_err(|_| CustomerAccessError::Unavailable)?;
-    Ok(a)
-}
-
 async fn methods(State(s): State<App>, headers: HeaderMap) -> Response {
-    let a = match authorize(&s, &headers, false).await {
-        Ok(a) => a,
-        Err(e) => return e.response(),
-    };
-    match sqlx::query_scalar::<_, Option<Value>>(
-        "SELECT relay_hosted.customer_checkout_methods($1,$2,$3,$4)",
+    identity::read_collection(
+        &s,
+        &headers,
+        db::current_installation_query!(closed "relay_hosted.customer_checkout_methods($1,$4,$5,$6)"),
+        "items",
     )
-    .bind(&s.origin)
-    .bind(a.provider)
-    .bind(a.binding)
-    .bind(a.session.as_ref())
-    .fetch_one(&s.pool)
     .await
-    {
-        Ok(Some(items)) => http::success(json!({"items":items})),
-        Ok(None) => identity::denied(),
-        Err(_) => identity::unavailable(),
-    }
 }
 
 #[derive(Deserialize)]
@@ -83,14 +57,11 @@ fn invalid() -> Response {
 }
 
 fn credit(value: &str) -> Option<i64> {
-    if value.len() > 19 || value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    value.parse().ok()
+    http::parse_nonnegative_i64(value).filter(|&n| n > 0)
 }
 
 async fn quote(State(s): State<App>, req: Request) -> Response {
-    let a = match authorize(&s, req.headers(), true).await {
+    let a = match identity::credential_in_closed_setup(&s, req.headers(), true).await {
         Ok(a) => a,
         Err(e) => return e.response(),
     };
@@ -100,11 +71,8 @@ async fn quote(State(s): State<App>, req: Request) -> Response {
     let Some(amount) = credit(&q.credit_micro_usd).filter(|_| !q.method_id.is_nil()) else {
         return invalid();
     };
-    let result = sqlx::query_as("SELECT * FROM relay_hosted.quote_checkout($1,$2,$3,$4,$5,$6)")
-        .bind(&s.origin)
-        .bind(a.provider)
-        .bind(a.binding)
-        .bind(a.session.as_ref())
+    let result = a
+        .query_as("SELECT * FROM relay_hosted.quote_checkout($1,$2,$3,$4,$5,$6)")
         .bind(q.method_id)
         .bind(amount)
         .fetch_one(&s.pool)
@@ -113,7 +81,7 @@ async fn quote(State(s): State<App>, req: Request) -> Response {
 }
 
 async fn confirm(State(s): State<App>, req: Request) -> Response {
-    let a = match authorize(&s, req.headers(), true).await {
+    let a = match identity::credential_in_closed_setup(&s, req.headers(), true).await {
         Ok(a) => a,
         Err(e) => return e.response(),
     };
@@ -123,11 +91,8 @@ async fn confirm(State(s): State<App>, req: Request) -> Response {
     if c.quote_id.is_nil() || c.operation_id.is_nil() {
         return invalid();
     }
-    let result = sqlx::query_as("SELECT * FROM relay_hosted.confirm_checkout($1,$2,$3,$4,$5,$6)")
-        .bind(&s.origin)
-        .bind(a.provider)
-        .bind(a.binding)
-        .bind(a.session.as_ref())
+    let result = a
+        .query_as("SELECT * FROM relay_hosted.confirm_checkout($1,$2,$3,$4,$5,$6)")
         .bind(c.quote_id)
         .bind(c.operation_id)
         .fetch_one(&s.pool)
@@ -146,6 +111,7 @@ async fn checkout_result(
     match outcome.as_str() {
         code if code == expected && payload.is_some() => http::success(json!({key:payload})),
         "denied" => identity::denied(),
+        "paused" => identity::service_paused(),
         "missing" => http::not_found().await,
         "amount" => invalid(),
         "unavailable" => http::error(
@@ -182,11 +148,7 @@ struct Filter {
 }
 
 async fn history(State(s): State<App>, headers: HeaderMap, RawQuery(raw): RawQuery) -> Response {
-    let raw = raw.as_deref().unwrap_or_default();
-    if raw.len() > 128 {
-        return invalid();
-    }
-    let Ok(f) = serde_urlencoded::from_str::<Filter>(raw) else {
+    let Ok(f) = http::parse_bounded_query::<Filter>(raw.as_deref(), 128) else {
         return invalid();
     };
     if f.before.is_some() && f.operation_id.is_some() {
@@ -210,7 +172,7 @@ struct RefundRequest {
 }
 
 async fn refund(State(s): State<App>, Path(id): Path<String>, req: Request) -> Response {
-    let a = match authorize(&s, req.headers(), true).await {
+    let a = match identity::credential_in_closed_setup(&s, req.headers(), true).await {
         Ok(a) => a,
         Err(e) => return e.response(),
     };
@@ -232,18 +194,15 @@ async fn refund(State(s): State<App>, Path(id): Path<String>, req: Request) -> R
     else {
         return invalid();
     };
-    let result = sqlx::query_as::<_, (String, Option<Value>)>(
-        "SELECT * FROM relay_hosted.request_payment_refund($1,$2,$3,$4,$5,$6,$7)",
-    )
-    .bind(&s.origin)
-    .bind(a.provider)
-    .bind(a.binding)
-    .bind(a.session.as_ref())
-    .bind(id)
-    .bind(body.operation_id)
-    .bind(amount)
-    .fetch_one(&s.pool)
-    .await;
+    let result = a
+        .query_as::<(String, Option<Value>)>(
+            "SELECT * FROM relay_hosted.request_payment_refund($1,$2,$3,$4,$5,$6,$7)",
+        )
+        .bind(id)
+        .bind(body.operation_id)
+        .bind(amount)
+        .fetch_one(&s.pool)
+        .await;
     let Ok((outcome, payload)) = result else {
         return identity::unavailable();
     };
@@ -274,7 +233,7 @@ async fn refund(State(s): State<App>, Path(id): Path<String>, req: Request) -> R
 static RESUME_SLOTS: Semaphore = Semaphore::const_new(16);
 
 async fn resume(State(s): State<App>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    let a = match authorize(&s, &headers, true).await {
+    let a = match identity::credential_in_closed_setup(&s, &headers, true).await {
         Ok(a) => a,
         Err(e) => return e.response(),
     };
@@ -286,13 +245,9 @@ async fn resume(State(s): State<App>, headers: HeaderMap, Path(id): Path<String>
     };
     let ticket = Uuid::new_v4();
     let read = |enqueue| {
-        sqlx::query_as::<_, (String, Option<Value>, Option<String>)>(
+        a.query_as::<(String, Option<Value>, Option<String>)>(
             "SELECT * FROM relay_hosted.customer_checkout_resume($1,$2,$3,$4,$5,$6,$7)",
         )
-        .bind(&s.origin)
-        .bind(a.provider)
-        .bind(a.binding)
-        .bind(a.session.as_ref())
         .bind(id)
         .bind(ticket)
         .bind(enqueue)
@@ -321,22 +276,19 @@ async fn resume(State(s): State<App>, headers: HeaderMap, Path(id): Path<String>
 }
 
 async fn read(s: &App, headers: &HeaderMap, target: Option<Uuid>, f: Filter) -> Response {
-    let a = match authorize(s, headers, false).await {
+    let a = match identity::credential_in_closed_setup(s, headers, false).await {
         Ok(a) => a,
         Err(e) => return e.response(),
     };
-    match sqlx::query_scalar::<_, Option<Value>>(
-        "SELECT relay_hosted.customer_checkout_history($1,$2,$3,$4,$5,$6,$7)",
-    )
-    .bind(&s.origin)
-    .bind(a.provider)
-    .bind(a.binding)
-    .bind(a.session.as_ref())
-    .bind(target)
-    .bind(f.operation_id)
-    .bind(f.before)
-    .fetch_one(&s.pool)
-    .await
+    match a
+        .query_scalar::<Option<Value>>(
+            "SELECT relay_hosted.customer_checkout_history($1,$2,$3,$4,$5,$6,$7)",
+        )
+        .bind(target)
+        .bind(f.operation_id)
+        .bind(f.before)
+        .fetch_one(&s.pool)
+        .await
     {
         Ok(Some(Value::Array(mut rows))) => {
             if target.is_some() {
@@ -345,10 +297,7 @@ async fn read(s: &App, headers: &HeaderMap, target: Option<Uuid>, f: Filter) -> 
                     None => http::not_found().await,
                 };
             }
-            let more = rows.len() > 32;
-            rows.truncate(32);
-            let next = more.then(|| &rows[31]["id"]);
-            http::success(json!({"items":rows,"next_before":next}))
+            http::cursor_page("items", rows)
         }
         Ok(None) => identity::denied(),
         _ => identity::unavailable(),

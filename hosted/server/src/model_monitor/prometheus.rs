@@ -4,6 +4,7 @@ use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 use std::{net::SocketAddr, time::Duration};
 use uuid::Uuid;
+use zenith_relay_core::{Error, collect_limited};
 
 const METRIC: &str = "relay_hosted_model_probe_success";
 const PROBE_MS: i64 = 300_000;
@@ -65,7 +66,7 @@ impl Transport {
         let limit = (CAPACITY + 1).to_string();
         const FAILED: &str = "model monitor query failed";
         const TOO_LARGE: &str = "model monitor response exceeds 128 KiB";
-        let mut response = self
+        let response = self
             .client
             .post(&self.endpoint)
             .header(header::ACCEPT, "application/json")
@@ -81,19 +82,12 @@ impl Transport {
         if response.status() != StatusCode::OK {
             return Err(FAILED);
         }
-        if response
-            .content_length()
-            .is_some_and(|n| n > MAX_BYTES as u64)
-        {
-            return Err(TOO_LARGE);
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| FAILED)? {
-            if chunk.len() > MAX_BYTES - body.len() {
-                return Err(TOO_LARGE);
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = collect_limited(response, MAX_BYTES)
+            .await
+            .map_err(|error| match error {
+                Error::UpstreamBodyTooLarge => TOO_LARGE,
+                _ => FAILED,
+            })?;
         decode_slot(&body, slot, &ids)
     }
 }

@@ -1,5 +1,6 @@
 GRANT USAGE ON SCHEMA relay_hosted TO :"payment_role";
 GRANT EXECUTE ON FUNCTION relay_hosted.post_verified_payment(uuid,text,text,text,bigint) TO :"payment_role";
+GRANT EXECUTE ON FUNCTION relay_hosted.record_referral_payment_evidence(uuid,text,text,bigint,boolean,bigint) TO :"payment_role";
 REVOKE EXECUTE ON FUNCTION relay_hosted.record_checkout_invoice(uuid,uuid,text,text,bigint,bigint,boolean)
     FROM :"payment_role";
 GRANT EXECUTE ON FUNCTION relay_hosted.claim_checkout_invoice(uuid),relay_hosted.checkout_invoice_for_lookup(uuid,uuid),

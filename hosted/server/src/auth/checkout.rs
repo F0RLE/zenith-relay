@@ -1,7 +1,6 @@
 use super::*;
-use confirmation::{Approval, Context};
+use confirmation::{Execution, Submission};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -88,19 +87,22 @@ pub(super) struct Change {
     action: Action,
 }
 
+impl confirmation::OwnerAction for Change {
+    fn audit(&self) -> (&'static str, Option<Uuid>) {
+        ("payment_method", Some(self.operation_id))
+    }
+}
+
 impl Change {
-    async fn parse(req: Request, prepare: bool) -> Option<Self> {
+    async fn parse(req: Request, submission: Submission) -> Option<Self> {
         let body = crate::setup::credential::<RequestCommand>(req).await?;
-        let revision = body.expected_revision.parse::<i64>().ok()?;
-        if !(1..i64::MAX).contains(&revision)
-            || revision.to_string() != body.expected_revision
-            || body.operation_id.is_nil()
-        {
+        let revision = parse_revision(&body.expected_revision)?;
+        if revision == 0 || body.operation_id.is_nil() {
             return None;
         }
         match &body.command {
-            Action::Save { draft } if !prepare && draft.valid() => (),
-            Action::Check {} if !prepare => (),
+            Action::Save { draft } if submission == Submission::Direct && draft.valid() => (),
+            Action::Check {} if submission == Submission::Direct => (),
             Action::Publish {} => (),
             Action::Disable { method_id } if !method_id.is_nil() => (),
             _ => return None,
@@ -112,40 +114,31 @@ impl Change {
         })
     }
 
-    async fn execute(
-        &self,
-        s: &App,
-        tag: &hmac::Tag,
-        proof: Option<(&Context, &Approval)>,
-    ) -> sqlx::Result<String> {
+    pub(super) async fn execute(&self, s: &App, proof: Execution<'_>) -> sqlx::Result<String> {
         let (action, draft, target) = match &self.action {
             Action::Save { draft } => ("save", Some(sqlx::types::Json(draft)), None),
             Action::Check {} => ("check", None, None),
             Action::Publish {} => ("publish", None, None),
             Action::Disable { method_id } => ("disable", None, Some(*method_id)),
         };
-        let query = sqlx::query_scalar(
+        proof.query(
+            &s.origin,
             "SELECT relay_hosted.change_checkout_builder($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+            |query| {
+                query
+                    .bind(self.operation_id)
+                    .bind(self.revision)
+                    .bind(action)
+                    .bind(draft)
+                    .bind(target)
+            },
         )
-        .bind(&s.origin)
-        .bind(tag.as_ref())
-        .bind(self.operation_id)
-        .bind(self.revision)
-        .bind(action)
-        .bind(draft)
-        .bind(target);
-        confirmation::bind_proof(query, proof)
-            .fetch_one(&s.pool)
-            .await
+        .fetch_one(&s.pool)
+        .await
     }
 
-    pub(super) async fn apply(
-        &self,
-        s: &App,
-        tag: &hmac::Tag,
-        proof: Option<(&Context, &Approval)>,
-    ) -> Response {
-        respond(self.execute(s, tag, proof).await, self.operation_id)
+    pub(super) fn respond(&self, result: sqlx::Result<String>) -> Response {
+        respond(result, self.operation_id)
     }
 }
 
@@ -158,59 +151,27 @@ fn invalid() -> Response {
 }
 
 pub(super) async fn read(State(s): State<App>, headers: HeaderMap) -> Response {
-    let (Some(admin), Some(token)) = (&s.auth, browser::cookie(&headers, SESSION)) else {
-        return denied();
-    };
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    match sqlx::query_scalar::<_, Option<Value>>(
-        "SELECT relay_hosted.owner_checkout_builder($1,$2)",
+    owner_projection(
+        &s,
+        &headers,
+        db::current_installation_query!(closed "relay_hosted.owner_checkout_builder($1,$4)"),
+        None,
     )
-    .bind(&s.origin)
-    .bind(admin.tag(b"session-v1", &token).as_ref())
-    .fetch_one(&s.pool)
     .await
-    {
-        Ok(Some(data)) => http::success(data),
-        Ok(None) => denied(),
-        Err(_) => unavailable(),
-    }
 }
 
-pub(super) async fn change(State(s): State<App>, req: Request) -> Response {
-    submit(s, req, false).await
-}
-
-pub(super) async fn options(State(s): State<App>, req: Request) -> Response {
-    submit(s, req, true).await
-}
-
-async fn submit(s: App, req: Request, prepare: bool) -> Response {
-    let tag = match owner_mutation(&s, req.headers()) {
-        Ok(tag) => tag,
-        Err(e) => return e.response(),
-    };
-    let Some(change) = Change::parse(req, prepare).await else {
-        return invalid();
-    };
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    let result = change.execute(&s, &tag, None).await;
-    if prepare && matches!(result.as_deref(), Ok("fresh_required")) {
-        let admin = s.auth.as_ref().expect("authenticated");
-        let command = payment_confirmation::Command::Checkout(change);
-        return confirmation::start(&s, &admin.payment_changes, tag, command).await;
-    }
-    respond(result, change.operation_id)
+pub(super) async fn submit(s: App, req: Request, submission: Submission) -> http::ResponseResult {
+    let (tag, change) = confirmation::prepare_closed_change(&s, req, |req| async move {
+        Change::parse(req, submission).await.ok_or_else(invalid)
+    })
+    .await?;
+    Ok(payment_confirmation::Command::Checkout(change)
+        .submit(&s, tag, submission)
+        .await)
 }
 
 fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
     match result.as_deref() {
-        Ok("applied") => http::success(json!({"applied":true,"operation_id":operation_id})),
-        Ok("denied") => denied(),
-        Ok("invalid") => invalid(),
         Ok("conflict") => http::error(
             StatusCode::CONFLICT,
             "revision_conflict",
@@ -226,7 +187,7 @@ fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
             "checkout_closed",
             "Checkout configuration is limited to local qualification.",
         ),
-        Ok(code) => confirmation::error(code).unwrap_or_else(unavailable),
+        Ok(code) => confirmation::mutation_response(code, operation_id, invalid),
         Err(_) => unavailable(),
     }
 }

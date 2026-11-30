@@ -1,8 +1,7 @@
 use super::*;
 use axum::extract::Path;
-use confirmation::{Approval, Context};
+use confirmation::{Execution, Mutation, Outcome, Submission};
 use serde::Deserialize;
-use serde_json::json;
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -44,42 +43,102 @@ pub(super) struct Change {
     action: Action,
 }
 
+impl confirmation::OwnerAction for Change {
+    fn audit(&self) -> (&'static str, Option<Uuid>) {
+        ("source_remove", Some(self.operation_id))
+    }
+}
+
+impl confirmation::StoredAction for Change {
+    fn attempts(admin: &Admin) -> &confirmation::CommandAttempts<Self> {
+        &admin.source_removals
+    }
+}
+
 impl Change {
-    async fn execute(
-        &self,
-        s: &App,
-        tag: &hmac::Tag,
-        proof: Option<(&Context, &Approval)>,
-    ) -> sqlx::Result<String> {
-        let query = sqlx::query_scalar(
-            "SELECT relay_hosted.change_source_serving($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
-        )
-        .bind(&s.origin)
-        .bind(tag.as_ref())
-        .bind(self.source)
-        .bind(self.operation_id)
-        .bind(self.revision)
-        .bind(self.action.as_str());
-        confirmation::bind_proof(query, proof)
-            .fetch_one(&s.pool)
-            .await
+    fn prepare(source: Uuid, cmd: RequestChange) -> Option<Self> {
+        if source.is_nil() || cmd.operation_id.is_nil() {
+            return None;
+        }
+        Some(Self {
+            source,
+            operation_id: cmd.operation_id,
+            revision: parse_revision(&cmd.expected_revision)?,
+            action: cmd.action,
+        })
     }
 
-    pub(super) async fn apply(&self, s: &App, ctx: &Context, proof: &Approval) -> Response {
-        respond(
-            self.execute(s, &ctx.tag, Some((ctx, proof))).await,
-            self.operation_id,
+    async fn execute_sql(
+        &self,
+        s: &App,
+        proof: Execution<'_>,
+        receipt_only: bool,
+    ) -> sqlx::Result<String> {
+        proof.query(
+            &s.origin,
+            "SELECT relay_hosted.change_source_serving($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+            |query| {
+                query
+                    .bind(self.source)
+                    .bind(self.operation_id)
+                    .bind(self.revision)
+                    .bind(self.action.as_str())
+            },
         )
+        .bind(receipt_only)
+        .fetch_one(&s.pool)
         .await
     }
 }
 
+impl Mutation for Change {
+    type Data = String;
+
+    async fn execute(&self, s: &App, proof: Execution<'_>) -> Outcome<String> {
+        self.execute_sql(s, proof, false).await.into()
+    }
+
+    async fn respond(&self, result: sqlx::Result<String>) -> Response {
+        match result.as_deref() {
+            Ok("missing") => http::not_found().await,
+            Ok("conflict") => http::error(
+                StatusCode::CONFLICT,
+                "source_serving_changed",
+                "Source serving state changed.",
+            ),
+            Ok("draining") => http::error(
+                StatusCode::CONFLICT,
+                "source_draining",
+                "Source still has work in flight.",
+            ),
+            Ok("not_applied") => http::error(
+                StatusCode::CONFLICT,
+                "source_serving_not_applied",
+                "No result for that operation.",
+            ),
+            Ok(code) => confirmation::mutation_response(code, self.operation_id, invalid),
+            Err(_) => unavailable(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Change,
+    Receipt,
+    Options,
+}
+
+pub(super) async fn change(State(s): State<App>, Path(id): Path<Uuid>, req: Request) -> Response {
+    submit(&s, id, req, Mode::Change).await
+}
+
 pub(super) async fn receipt(State(s): State<App>, Path(id): Path<Uuid>, req: Request) -> Response {
-    submit(s, id, req, false).await
+    submit(&s, id, req, Mode::Receipt).await
 }
 
 pub(super) async fn options(State(s): State<App>, Path(id): Path<Uuid>, req: Request) -> Response {
-    submit(s, id, req, true).await
+    submit(&s, id, req, Mode::Options).await
 }
 
 fn invalid() -> Response {
@@ -90,59 +149,27 @@ fn invalid() -> Response {
     )
 }
 
-async fn submit(s: App, source: Uuid, req: Request, prepare: bool) -> Response {
-    let tag = match owner_mutation(&s, req.headers()) {
-        Ok(tag) => tag,
-        Err(e) => return e.response(),
+async fn submit(s: &App, source: Uuid, req: Request, mode: Mode) -> Response {
+    let submission = match mode {
+        Mode::Change | Mode::Receipt => Submission::Direct,
+        Mode::Options => Submission::Options,
     };
-    let Some(cmd) = crate::setup::credential::<RequestChange>(req).await else {
-        return invalid();
-    };
-    let Ok(revision) = cmd.expected_revision.parse::<i64>() else {
-        return invalid();
-    };
-    if source.is_nil()
-        || cmd.operation_id.is_nil()
-        || !(0..i64::MAX).contains(&revision)
-        || revision.to_string() != cmd.expected_revision
+    let prepared = match confirmation::prepare_closed_change(s, req, |req| async move {
+        crate::setup::credential(req)
+            .await
+            .and_then(|cmd| Change::prepare(source, cmd))
+            .filter(|c| submission != Submission::Options || matches!(c.action, Action::Remove))
+            .ok_or_else(invalid)
+    })
+    .await
     {
-        return invalid();
-    }
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    let change = Change {
-        source,
-        operation_id: cmd.operation_id,
-        revision,
-        action: cmd.action,
+        Ok(prepared) => prepared,
+        Err(response) => return response.into_response(),
     };
-    let result = change.execute(&s, &tag, None).await;
-    if prepare && matches!(result.as_deref(), Ok("fresh_required")) {
-        let admin = s.auth.as_ref().expect("authenticated");
-        let command = supply_confirmation::Command::Serving(change);
-        return confirmation::start(&s, &admin.supply_changes, tag, command).await;
+    if mode == Mode::Receipt {
+        let (tag, change) = prepared;
+        let result = change.execute_sql(s, Execution::Session(&tag), true).await;
+        return change.respond(result).await;
     }
-    respond(result, change.operation_id).await
-}
-
-async fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
-    match result.as_deref() {
-        Ok("applied") => http::success(json!({"applied":true,"operation_id":operation_id})),
-        Ok("denied") => denied(),
-        Ok("missing") => http::not_found().await,
-        Ok("invalid") => invalid(),
-        Ok("conflict") => http::error(
-            StatusCode::CONFLICT,
-            "source_serving_changed",
-            "Source serving state changed.",
-        ),
-        Ok("draining") => http::error(
-            StatusCode::CONFLICT,
-            "source_draining",
-            "Source still has work in flight.",
-        ),
-        Ok(code) => confirmation::error(code).unwrap_or_else(unavailable),
-        Err(_) => unavailable(),
-    }
+    submission.run(s, prepared).await
 }

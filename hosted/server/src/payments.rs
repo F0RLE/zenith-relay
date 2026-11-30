@@ -1,6 +1,7 @@
 //! Hosted checkout and private settlement from verified merchant evidence.
 pub mod checkout;
 mod customer;
+pub mod referral_evidence;
 pub mod refunds;
 pub mod registry;
 pub(crate) use customer::routes;

@@ -1,12 +1,13 @@
-use super::{CHECK_INPUT, Scope, valid_usage};
+use super::{CHECK_INPUT, Scope, probe_output_cap, valid_usage};
 use crate::{db, inference, outbound::OutboundPolicy, vault::Vault};
 use serde::Deserialize;
-use serde_json::{Value, json};
-use std::{future::Future, net::Ipv4Addr, pin::Pin};
+use serde_json::Value;
+use std::{future::Future, net::Ipv4Addr, pin::Pin, time::Duration};
+use tokio::time::Instant;
 use uuid::Uuid;
 use zenith_relay_core::gateway::hosted::{
     ClaimError, HostedAttempt, HostedBodyBinding, HostedDispatchAuthority, HostedStreamObservation,
-    HostedTerminalKind, HostedTextRuntime,
+    HostedTerminalKind, HostedTextRequest, HostedTextRuntime, hosted_probe_body, hosted_text_path,
 };
 
 #[derive(Deserialize)]
@@ -97,6 +98,8 @@ pub(super) async fn check(
     let b: Binding =
         serde_json::from_value(prepared).map_err(|_| "invalid stream route binding")?;
     let route = policy.text_route(b.source, &b.endpoint, b.uses_proxy)?;
+    let wire = route.wire_api();
+    let path = hosted_text_path(wire, &b.model, true).ok_or("invalid stream fixture model")?;
     if route.direct_ipv4() != b.direct_ipv4 {
         return Err("outbound approval changed since qualification");
     }
@@ -105,16 +108,19 @@ pub(super) async fn check(
         b.source,
         b.provider_revision,
         b.uses_proxy.then_some(b.proxy_revision),
-        &b.model,
+        Some(&b.model),
         &route,
     )
     .await?;
     let runtime = HostedTextRuntime::new(source, client).map_err(|_| "invalid stream route")?;
-    let cap = b.max_output_tokens.min(64);
-    let body = serde_json::to_vec(&json!({
-        "model":b.model,"input":CHECK_INPUT,"max_output_tokens":cap,"store":false,"stream":true
-    }))
-    .unwrap();
+    let cap = probe_output_cap(wire, b.max_output_tokens);
+    let body =
+        serde_json::to_vec(&hosted_probe_body(wire, &b.model, CHECK_INPUT, cap, true)).unwrap();
+    let incoming = axum::http::Request::post(path)
+        .body(body.as_slice())
+        .unwrap();
+    let probe =
+        HostedTextRequest::parse(incoming.uri(), &body).ok_or("invalid stream probe body")?;
     let id = check.profile.id.to_string();
     let attempt = HostedAttempt {
         workspace_id: check.scope.id.to_string(),
@@ -123,20 +129,21 @@ pub(super) async fn check(
         attempt_id: id,
         source_id: b.source.to_string(),
         model_id: b.model,
+        wire_api: wire,
         authority_revision: 1,
         tariff_revision: 1,
         bound_micro_usd: 0,
         body_binding: HostedBodyBinding::from_bytes(&body),
         max_input_bytes: b.max_input_bytes,
         max_output_tokens: cap as u32,
+        gemini_cache: None,
     };
     let mut stream = runtime
         .start_stream(
             &attempt,
-            axum::http::Request::post("/v1/responses")
-                .body(body.as_slice())
-                .unwrap(),
+            incoming,
             &check,
+            Instant::now() + Duration::from_secs(30),
         )
         .await
         .map_err(|_| "stream model check not confirmed")?;
@@ -154,7 +161,13 @@ pub(super) async fn check(
         {
             if kind == HostedTerminalKind::Completed
                 && text_delta
-                && valid_usage(usage, b.tokens_per_byte, b.overhead_tokens, cap)
+                && valid_usage(
+                    usage.billable(),
+                    probe.input_bytes,
+                    b.tokens_per_byte,
+                    b.overhead_tokens,
+                    cap,
+                )
                 && check.step("record").await?["state"] == "done"
             {
                 return Ok(());

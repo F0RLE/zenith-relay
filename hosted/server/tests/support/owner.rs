@@ -14,6 +14,7 @@ pub async fn verify(
     db: &PgPool,
     http: &Client,
     serve: &impl Fn() -> Process,
+    dist: &Path,
 ) {
     let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
     let root = tempfile::tempdir_in(c.temp.path()).unwrap();
@@ -25,7 +26,7 @@ pub async fn verify(
     let setup_with = |settings: &Path, dir: &Path| {
         let mut cmd = c.cli(SETUP, settings);
         cmd.args(["setup-owner", "--web-dist"])
-            .arg(web.join("dist"))
+            .arg(dist)
             .arg("--code-dir")
             .arg(dir);
         cmd

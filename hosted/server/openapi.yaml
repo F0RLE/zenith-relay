@@ -1,5 +1,5 @@
 openapi: 3.1.0
-info: {title: Relay Hosted control API, version: "1"}
+info: {title: Control API, version: "1"}
 servers: [{url: /api/hosted/v1}]
 paths:
   /public/config:
@@ -22,9 +22,17 @@ paths:
                     required: [display_name, login_methods, registration_open, studio_enabled]
                     properties:
                       display_name: {type: string, minLength: 1, maxLength: 64}
-                      login_methods: {type: array, maxItems: 1, items: {type: string, format: uuid}, description: Configured customer login method; never a registration grant.}
+                      logo_url:
+                        type: string
+                        format: uri-reference
+                        pattern: '^/api/hosted/v1/public/logo\?v=[0-9a-f]{64}$'
+                        description: Same-origin PNG URL. Omitted when using the default mark.
+                      login_methods: {type: array, maxItems: 3, uniqueItems: true, items: {$ref: "#/components/schemas/CustomerMethodId"}, description: Configured customer login methods; never a registration grant.}
+                      email_login_method: {type: string, format: uuid, description: Optional custom method in login_methods displayed as Email.}
+                      referrals_enabled: {const: true, description: Invitations can be used at first customer sign-in.}
                       registration_open: {const: false}
                       studio_enabled: {const: false}
+                      landing_activity: {const: true, description: Present only when the operator enables the landing activity projection.}
                       policy_links:
                         type: object
                         description: Optional operator-published HTTPS pages. No credentials, query or fragment.
@@ -40,6 +48,63 @@ paths:
       responses:
         "200": {description: Same availability and headers as GET; no body.}
         "503": {description: Installation unavailable; no body.}
+  /public/logo:
+    get:
+      operationId: publicLogo
+      description: Installation logo rendered as PNG, including from a configured SVG. Use the URL from public configuration.
+      responses:
+        "200":
+          description: PNG; no-store, no cookies.
+          content:
+            image/png: {}
+        "404": {$ref: "#/components/responses/Error"}
+    head:
+      operationId: headPublicLogo
+      responses:
+        "200": {description: Same headers as GET; no body.}
+        "404": {description: No custom logo; no body.}
+  /public/models:
+    get:
+      operationId: publicModelPrices
+      description: Anonymous, opt-in landing prices. Returns at most four active publications, ranked by aggregated successful use and then the sum of input and output rates (highest first). No customer access is granted.
+      responses:
+        "200":
+          description: No-store; no cookies. An empty list means no public prices.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        type: object
+                        additionalProperties: false
+                        required: [items, has_more]
+                        properties:
+                          items: {type: array, maxItems: 4, items: {$ref: "#/components/schemas/PublicModelPrice"}}
+                          has_more: {type: boolean, description: More active publications exist beyond the four shown.}
+        "503": {$ref: "#/components/responses/Error"}
+  /public/activity:
+    get:
+      operationId: publicLandingActivity
+      description: Opt-in landing animation level based on accepted requests over the last minute. Not a load or health indicator.
+      responses:
+        "200":
+          description: No-store; no cookies. Only the coarse level is disclosed.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        type: object
+                        additionalProperties: false
+                        required: [level]
+                        properties:
+                          level: {enum: [idle, low, medium, high]}
+        "404": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
   /auth/admin/sign-in/options:
     post:
       operationId: startOwnerSignIn
@@ -67,7 +132,135 @@ paths:
       requestBody: {$ref: "#/components/requestBodies/Credential"}
       responses:
         "200":
-          description: Sets a fresh owner cookie after commit, clears the attempt cookie. No credential or session bearer in JSON.
+          description: Commits a new owner session only if no second factor is enrolled. Otherwise rotates the attempt cookie for two minutes without issuing an owner cookie.
+          headers:
+            Set-Cookie: {schema: {type: string}, description: "Owner session or rotated attempt; Path=/; Secure; HttpOnly; SameSite=Strict"}
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        oneOf:
+                          - $ref: "#/components/schemas/OwnerSignedIn"
+                          - type: object
+                            additionalProperties: false
+                            required: [second_factor_required]
+                            properties: {second_factor_required: {const: true}}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /auth/admin/methods:
+    get:
+      operationId: listOwnerSignInMethods
+      responses:
+        "200":
+          description: Configured and linked external methods only; passkey is the default. No identity or factor details.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        type: object
+                        additionalProperties: false
+                        required: [methods]
+                        properties:
+                          methods: {type: array, maxItems: 2, uniqueItems: true, items: {$ref: "#/components/schemas/OwnerIdentityProvider"}}
+        "503": {$ref: "#/components/responses/Error"}
+  /auth/admin/{provider}/begin:
+    post:
+      operationId: beginOwnerIdentitySignIn
+      description: Starts an attempt only for a configured, linked method. Any invalid return target resolves to /admin/overview.
+      parameters:
+        - {$ref: "#/components/parameters/Origin"}
+        - {name: provider, in: path, required: true, schema: {$ref: "#/components/schemas/OwnerIdentityProvider"}}
+        - {name: return, in: query, schema: {type: string}, description: Allowlisted same-site admin destination.}
+      responses:
+        "200":
+          description: Provider authorization URL for one browser-bound attempt.
+          headers:
+            Set-Cookie: {schema: {type: string}, description: "__Host-relay_owner_oidc; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=180"}
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties: {data: {$ref: "#/components/schemas/OwnerIdentityAuthorization"}}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /auth/admin/{provider}/callback:
+    get:
+      operationId: acceptOwnerIdentityCallback
+      security: [{ownerOidcAttempt: []}]
+      parameters:
+        - {name: provider, in: path, required: true, schema: {$ref: "#/components/schemas/OwnerIdentityProvider"}}
+        - {name: state, in: query, required: true, schema: {$ref: "#/components/schemas/Csrf"}}
+        - {name: code, in: query, schema: {type: string, minLength: 1, maxLength: 2048}}
+        - {name: iss, in: query, schema: {type: string, format: uri}}
+        - {name: error, in: query, schema: {type: string}}
+      responses:
+        "303":
+          description: Fixed sign-in page redirect for completion or failure. Never sets an owner session.
+          headers:
+            Location: {schema: {enum: [/admin/login?identity=finish, /admin/login?identity=link, /admin/login?identity=failed]}}
+            Set-Cookie: {schema: {type: string}, description: "On success only: __Host-relay_owner_oidc_finish; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=45"}
+  /auth/admin/identity/finish:
+    post:
+      operationId: finishOwnerIdentity
+      description: Consumes the one-use callback proof. Linking also requires the same owner session and its X-Relay-CSRF header; sign-in requires the current owner link and applies the enrolled second factor.
+      security: [{ownerOidcFinish: []}, {ownerOidcFinish: [], adminSession: []}]
+      parameters:
+        - {$ref: "#/components/parameters/Origin"}
+        - {name: X-Relay-CSRF, in: header, schema: {$ref: "#/components/schemas/Csrf"}, description: Required for link completion.}
+      responses:
+        "200":
+          description: Signed in, waiting for the second factor (no owner session yet), or link applied (sign in again).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        oneOf:
+                          - $ref: "#/components/schemas/OwnerSignedIn"
+                          - type: object
+                            additionalProperties: false
+                            required: [second_factor_required, destination]
+                            properties:
+                              second_factor_required: {const: true}
+                              destination: {type: string}
+                          - $ref: "#/components/schemas/OwnerIdentityApplied"
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /auth/admin/second-factor/verify:
+    post:
+      operationId: verifyOwnerSecondFactor
+      security: [{adminAttempt: []}]
+      description: Rate-bounded second proof for the browser that verified a passkey or linked identity. Consume the accepted step once in the same transaction as session creation.
+      parameters: [{$ref: "#/components/parameters/Origin"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              properties: {code: {$ref: "#/components/schemas/OwnerTotpCode"}}
+      responses:
+        "200":
+          description: Both proofs accepted. Sets the owner cookie and clears the attempt cookie.
           headers:
             Set-Cookie: {schema: {type: string}, description: "__Host-relay_admin; Path=/; Secure; HttpOnly; SameSite=Strict"}
           content:
@@ -75,10 +268,20 @@ paths:
               schema:
                 allOf:
                   - {$ref: "#/components/schemas/Envelope"}
-                  - properties: {data: {required: [signed_in], properties: {signed_in: {const: true}}}}
-        "401": {$ref: "#/components/responses/Error"}
+                  - properties: {data: {$ref: "#/components/schemas/OwnerSignedIn"}}
+        "400": {$ref: "#/components/responses/Error", description: Invalid or used authenticator code.}
         "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error", description: Missing or stale sign-in attempt.}
+        "429": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
+  /auth/admin/second-factor/cancel:
+    post:
+      operationId: cancelOwnerSecondFactor
+      description: Forget the pending proof in this browser and clear its attempt cookie.
+      parameters: [{$ref: "#/components/parameters/Origin"}]
+      responses:
+        "204": {description: No pending sign-in retained for this cookie.}
+        "403": {$ref: "#/components/responses/Error"}
   /admin/overview:
     get:
       operationId: ownerOverview
@@ -95,11 +298,11 @@ paths:
                       data:
                         type: object
                         additionalProperties: false
-                        required: [service_mode, csrf_token]
+                        required: [service_mode, csrf_token, connection_methods]
                         properties:
                           service_mode: {$ref: "#/components/schemas/PrivateMode"}
                           csrf_token: {$ref: "#/components/schemas/Csrf"}
-                          web_api_intake: {const: true, description: "Present only when web API connection intake is configured."}
+                          connection_methods: {type: array, maxItems: 1, items: {const: api_key}, description: Configured direct intake methods; an empty list does not disable separately paired Desktop operations.}
                           web_model_checks: {const: true, description: "Present when local HTTPS model checks are enabled."}
         "401": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
@@ -148,7 +351,7 @@ paths:
     post:
       operationId: startOwnerPasskeyChange
       security: [{adminSession: []}]
-      description: Start a three-minute change for this session and intent. At most 24 starts per process per three minutes. Revocation excludes the target from acceptable assertions.
+      description: Requires a passkey sign-in within five minutes. Start adding a key (three-minute ceremony, at most 24 starts per process per three minutes), or directly revoke a different key. Revocation ends sessions that used the target and never removes the last key.
       parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
       requestBody:
         required: true
@@ -170,13 +373,17 @@ paths:
                     passkey_id: {type: string, format: uuid}
       responses:
         "200":
-          description: Verify an active passkey with user verification.
+          description: Registration options for the new key, or a committed revocation.
           content:
             application/json:
               schema:
                 allOf:
                   - {$ref: "#/components/schemas/Envelope"}
-                  - properties: {data: {$ref: "#/components/schemas/OwnerPasskeyChallenge"}}
+                  - properties:
+                      data:
+                        oneOf:
+                          - $ref: "#/components/schemas/OwnerPasskeyChallenge"
+                          - $ref: "#/components/schemas/OwnerPasskeyChangeApplied"
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error"}
@@ -189,9 +396,8 @@ paths:
       security: [{adminSession: []}]
       description: >
         The stage ID is single-use, even after invalid credential data in the matching session.
-        For add, verify an existing passkey, create a new discoverable one, then confirm it with
-        an assertion before commit. For revoke, verify a different surviving passkey. Commit
-        ends sessions authenticated by the revoked credential and refuses removal of the last one.
+        Create a discoverable key, then prove the new key can sign in before committing it.
+        The originating passkey session must still be active and recent at commit.
       parameters:
         - {$ref: "#/components/parameters/Origin"}
         - {$ref: "#/components/parameters/Csrf"}
@@ -199,7 +405,7 @@ paths:
       requestBody: {$ref: "#/components/requestBodies/Credential"}
       responses:
         "200":
-          description: Next one-use stage or committed outcome. If session_ended is true the response clears the owner session cookie.
+          description: Assertion options for the new key, or a committed enrollment.
           content:
             application/json:
               schema:
@@ -209,17 +415,198 @@ paths:
                       data:
                         oneOf:
                           - $ref: "#/components/schemas/OwnerPasskeyChallenge"
-                          - type: object
-                            additionalProperties: false
-                            required: [step, session_ended]
-                            properties:
-                              step: {enum: [added, revoked]}
-                              session_ended: {type: boolean}
+                          - $ref: "#/components/schemas/OwnerPasskeyChangeApplied"
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error"}
         "409": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
+  /admin/identity-links:
+    get:
+      operationId: listOwnerIdentityLinks
+      security: [{adminSession: []}]
+      responses:
+        "200":
+          description: Safe status of configured methods and existing links. An unavailable link can still be unlinked.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        type: object
+                        additionalProperties: false
+                        required: [methods]
+                        properties:
+                          methods:
+                            type: array
+                            maxItems: 2
+                            items:
+                              type: object
+                              additionalProperties: false
+                              required: [provider, status]
+                              properties:
+                                provider: {$ref: "#/components/schemas/OwnerIdentityProvider"}
+                                status: {enum: [linked, unlinked, unavailable]}
+        "401": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /admin/identity-links/options:
+    post:
+      operationId: startOwnerIdentityChange
+      security: [{adminSession: []}]
+      parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [provider, action]
+              properties:
+                provider: {$ref: "#/components/schemas/OwnerIdentityProvider"}
+                action: {enum: [link, unlink]}
+      responses:
+        "200":
+          description: Confirmation bound to the owner session, provider and action.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties: {data: {$ref: "#/components/schemas/OwnerActionChallenge"}}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /admin/identity-links/{id}/verify:
+    post:
+      operationId: verifyOwnerIdentityChange
+      security: [{adminSession: []}]
+      parameters:
+        - {$ref: "#/components/parameters/Origin"}
+        - {$ref: "#/components/parameters/Csrf"}
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody: {$ref: "#/components/requestBodies/OwnerConfirmation"}
+      responses:
+        "200":
+          description: Unlink committed and sessions ended, or link authorization started with the browser-bound attempt cookie.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        oneOf:
+                          - $ref: "#/components/schemas/OwnerIdentityApplied"
+                          - $ref: "#/components/schemas/OwnerIdentityAuthorization"
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /admin/totp:
+    get:
+      operationId: readOwnerTotp
+      security: [{adminSession: []}]
+      responses:
+        "200":
+          description: Owner-only status, without the factor identifier or setup material.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        type: object
+                        additionalProperties: false
+                        required: [enabled, available]
+                        properties:
+                          enabled: {type: boolean}
+                          available: {type: boolean, description: The runtime has a valid storage key file.}
+        "401": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /admin/totp/options:
+    post:
+      operationId: startOwnerTotpChange
+      security: [{adminSession: []}]
+      parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action]
+              properties: {action: {enum: [enable, replace, disable]}}
+      responses:
+        "200":
+          description: Three-minute enrollment bound to the session and action. Enabling requires a recent passkey sign-in. Setup material is only returned here.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties: {data: {$ref: "#/components/schemas/OwnerTotpEnrollment"}}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /admin/totp/{id}:
+    parameters:
+      - {$ref: "#/components/parameters/Origin"}
+      - {$ref: "#/components/parameters/Csrf"}
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      operationId: commitOwnerTotpChange
+      security: [{adminSession: []}]
+      description: Apply the stored enrollment. Enabling requires a recent passkey sign-in and the new code. Replacing requires both codes; disabling requires the current code. Omit unused fields or supply null.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                current_code: {anyOf: [{$ref: "#/components/schemas/OwnerTotpCode"}, {type: "null"}]}
+                new_code: {anyOf: [{$ref: "#/components/schemas/OwnerTotpCode"}, {type: "null"}]}
+      responses:
+        "200":
+          description: Change committed and all owner browser sessions and pending sign-ins revoked. Clears owner cookies.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        type: object
+                        additionalProperties: false
+                        required: [applied, enabled]
+                        properties: {applied: {const: true}, enabled: {type: boolean}}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+    delete:
+      operationId: cancelOwnerTotpChange
+      security: [{adminSession: []}]
+      responses:
+        "204": {description: Cancel the pending enrollment for this session. The active factor is unchanged.}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
   /admin/usage/requests:
     get:
       operationId: listOwnerRequests
@@ -318,7 +705,7 @@ paths:
         "200": {$ref: "#/components/responses/CustomerAccessReceipt"}
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
-        "403": {$ref: "#/components/responses/Error", description: Request forbidden or fresh_passkey_required if the eligible operation has not committed.}
+        "403": {$ref: "#/components/responses/Error", description: Request forbidden or owner_confirmation_required if the eligible operation has not committed.}
         "404": {$ref: "#/components/responses/Error"}
         "409": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
@@ -333,7 +720,7 @@ paths:
       requestBody: {$ref: "#/components/requestBodies/CustomerAccessChange"}
       responses:
         "200":
-          description: Session-bound one-use passkey confirmation, or the exact original receipt.
+          description: Session-bound one-use confirmation, or the exact original receipt.
           content:
             application/json:
               schema:
@@ -354,15 +741,13 @@ paths:
   /admin/customers/confirmations/{id}/verify:
     post:
       operationId: confirmCustomerAccessChange
-      description: Verify the assertion for the reviewed workspace, revision, action and reason. Accounting and accepted obligations are unchanged by the transition.
+      description: Confirm the reviewed workspace, revision, action and reason. Accounting and accepted obligations are unchanged.
       security: [{adminSession: []}]
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
         - {$ref: "#/components/parameters/Origin"}
         - {$ref: "#/components/parameters/Csrf"}
-      requestBody:
-        required: true
-        content: {application/json: {schema: {type: object, description: WebAuthn PublicKeyCredential assertion in JSON form.}}}
+      requestBody: {$ref: "#/components/requestBodies/OwnerConfirmation"}
       responses:
         "200": {$ref: "#/components/responses/CustomerAccessReceipt"}
         "400": {$ref: "#/components/responses/Error"}
@@ -370,6 +755,7 @@ paths:
         "403": {$ref: "#/components/responses/Error"}
         "404": {$ref: "#/components/responses/Error"}
         "409": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
   /admin/notifications:
     get:
@@ -377,13 +763,13 @@ paths:
       security: [{adminSession: []}]
       responses:
         "200":
-          description: Up to 16 drafts and 32 unexpired publications. Recipient totals are fixed at publication; identities and read markers are not included.
+          description: At most 16 drafts, 32 manual publications, 32 retained automatic notices and 32 pending model announcements. Recipient totals are fixed at publication; identities and read markers are not included.
           content:
             application/json:
               schema:
                 allOf:
                   - {$ref: "#/components/schemas/Envelope"}
-                  - properties: {data: {required: [items], properties: {items: {type: array, maxItems: 48, items: {$ref: "#/components/schemas/OwnerNotice"}}}}}
+                  - properties: {data: {required: [items], properties: {items: {type: array, maxItems: 112, items: {$ref: "#/components/schemas/OwnerNotice"}}}}}
         "401": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
   /admin/payment-methods:
@@ -404,7 +790,7 @@ paths:
     post:
       operationId: changeCheckoutBuilder
       security: [{adminSession: []}]
-      description: Local-only. Save or check the draft without a separate passkey prompt. Checking allows publication of the same revision for ten minutes. For publish and disable, this route only returns a receipt for an already committed operation; a recent sign-in does not authorize a new effect.
+      description: Local-only. Save or check the draft. Checking allows the same revision to be published for ten minutes. For publish and disable this route only returns existing receipts.
       parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
       requestBody:
         required: true
@@ -441,7 +827,7 @@ paths:
     post:
       operationId: changeOwnerNotification
       security: [{adminSession: []}]
-      description: Save or discard an unpublished draft, or recover a matching receipt. A new publication requires confirmation of the exact draft revision.
+      description: Save or discard a draft, or publish the exact reviewed revision to the eligible audience. An exact repeat returns its receipt.
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
         - {$ref: "#/components/parameters/Origin"}
@@ -455,57 +841,7 @@ paths:
         "200": {$ref: "#/components/responses/OwnerActionReceipt"}
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
-        "403": {$ref: "#/components/responses/Error", description: "Invalid Origin or CSRF, or fresh_passkey_required for a new publication."}
-        "409": {$ref: "#/components/responses/Error"}
-        "503": {$ref: "#/components/responses/Error"}
-  /admin/notifications/{id}/options:
-    post:
-      operationId: prepareOwnerNoticePublication
-      security: [{adminSession: []}]
-      description: Bind a one-use challenge to the notice, revision, operation ID and current owner session. Preparation does not publish.
-      parameters:
-        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
-        - {$ref: "#/components/parameters/Origin"}
-        - {$ref: "#/components/parameters/Csrf"}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [operation_id, expected_revision, command]
-              properties:
-                operation_id: {type: string, format: uuid}
-                expected_revision: {type: integer, minimum: 1, maximum: 2147483646}
-                command:
-                  type: object
-                  additionalProperties: false
-                  required: [action]
-                  properties: {action: {const: publish}}
-      responses:
-        "200": {$ref: "#/components/responses/OwnerActionOptions"}
-        "400": {$ref: "#/components/responses/Error"}
-        "401": {$ref: "#/components/responses/Error"}
-        "403": {$ref: "#/components/responses/Error"}
-        "409": {$ref: "#/components/responses/Error"}
-        "429": {$ref: "#/components/responses/Error"}
-        "503": {$ref: "#/components/responses/Error"}
-  /admin/notifications/confirmations/{id}/verify:
-    post:
-      operationId: verifyOwnerNoticePublication
-      security: [{adminSession: []}]
-      description: Consume the matching assertion, recheck the draft revision and publish once to the currently enrolled eligible audience.
-      parameters:
-        - {name: id, in: path, required: true, schema: {type: string, format: uuid}, description: Ceremony ID.}
-        - {$ref: "#/components/parameters/Origin"}
-        - {$ref: "#/components/parameters/Csrf"}
-      requestBody: {$ref: "#/components/requestBodies/Credential"}
-      responses:
-        "200": {$ref: "#/components/responses/OwnerActionReceipt"}
-        "400": {$ref: "#/components/responses/Error"}
-        "401": {$ref: "#/components/responses/Error"}
-        "403": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error", description: Invalid Origin or CSRF.}
         "409": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
   /auth/admin/logout:
@@ -531,7 +867,17 @@ paths:
     parameters: [{$ref: "#/components/parameters/ProviderId"}]
     post:
       operationId: beginCustomerSignIn
-      parameters: [{$ref: "#/components/parameters/Origin"}]
+      parameters:
+        - {$ref: "#/components/parameters/Origin"}
+        - {name: X-Relay-CSRF, in: header, description: Required for purpose=link., schema: {$ref: "#/components/schemas/Csrf"}}
+        - name: purpose
+          in: query
+          description: Review obtains a review ID in setup or maintenance. Link requires a recent authorized session and CSRF; only for named methods. Omit for ordinary sign-in.
+          schema: {type: string, enum: [review, link]}
+        - name: ref
+          in: query
+          description: Invitation code applied only when sign-in creates the workspace. Mutually exclusive with purpose.
+          schema: {type: string, format: uuid}
       responses:
         "200":
           description: Sets or refreshes a three-minute Secure HttpOnly SameSite=Lax attempt cookie. Navigate to authorization_url. A successful start replaces this browser's previous unclaimed attempt.
@@ -541,8 +887,11 @@ paths:
                 allOf:
                   - {$ref: "#/components/schemas/Envelope"}
                   - properties: {data: {required: [authorization_url], properties: {authorization_url: {type: string, format: uri}}}}
+        "400": {$ref: "#/components/responses/Error", description: "Invalid sign-in query."}
+        "401": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error"}
         "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
         "429":
           description: Customer sign-in rate or preparation limit. Existing attempts are unchanged.
           headers:
@@ -565,19 +914,57 @@ paths:
         - {name: error, in: query, schema: {type: string}}
       responses:
         "303":
-          description: Fixed redirect to /app/overview with a new customer session, or to /login with a review ID or generic failure fragment. If exchange is busy, /login#busy leaves the attempt unconsumed. No client-supplied destination.
+          description: Fixed redirect to the cabinet, /login for review, 2FA or failure, or profile security for a link. The link callback only sets a short-lived confirmation cookie. Review-only attempts never create a session. The busy redirect leaves the attempt unconsumed.
           headers:
             Retry-After:
               description: Delay hint in seconds on the busy redirect only.
               schema: {type: integer, minimum: 1}
         "404": {$ref: "#/components/responses/Error"}
+  /account/login-methods:
+    get:
+      operationId: readCustomerLoginMethods
+      security: [{customerSession: []}]
+      responses:
+        "200":
+          description: Own linked method types, without provider account identifiers.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        required: [linked, recent_login]
+                        properties:
+                          linked: {type: array, maxItems: 3, uniqueItems: true, items: {type: string, enum: [oidc, google, telegram]}}
+                          recent_login: {type: boolean}
+        "401": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /account/login-methods/finish:
+    post:
+      operationId: confirmCustomerLoginMethod
+      security: [{customerSession: [], customerLinkTicket: []}]
+      parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
+      responses:
+        "200":
+          description: The one-use proof was linked to the originating customer session's subject.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties: {data: {required: [linked], properties: {linked: {type: string, enum: [google, telegram]}}}}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
   /models:
     get:
       operationId: listCustomerModels
       security: [{customerSession: []}]
       responses:
         "200":
-          description: Effective models and sale prices for the current tester in the saved catalog order. No source identities or drafts.
+          description: Effective models and sale prices for the current tester in the saved catalog order, with pending changes and the current scheduled price revision when applicable. A due, unapplied model change closes the listing until consistent. No source identities or drafts.
           content:
             application/json:
               schema:
@@ -611,13 +998,13 @@ paths:
       security: [{customerSession: []}]
       responses:
         "200":
-          description: Unexpired inbox items in the current authorized workspace and qualification scope, newest first. No-store.
+          description: Unexpired items for the current authorized recipient, newest first. Manual and emergency notices are scoped to the current approval; scheduled-model notices follow their snapshotted recipients across approvals. No-store.
           content:
             application/json:
               schema:
                 allOf:
                   - {$ref: "#/components/schemas/Envelope"}
-                  - properties: {data: {required: [items], properties: {items: {type: array, maxItems: 32, items: {$ref: "#/components/schemas/CustomerNotice"}}}}}
+                  - properties: {data: {required: [items], properties: {items: {type: array, maxItems: 96, items: {$ref: "#/components/schemas/CustomerNotice"}}}}}
         "401": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
   /notifications/read:
@@ -634,7 +1021,7 @@ paths:
               type: object
               additionalProperties: false
               required: [ids]
-              properties: {ids: {type: array, minItems: 1, maxItems: 32, uniqueItems: true, items: {type: string, format: uuid}}}
+              properties: {ids: {type: array, minItems: 1, maxItems: 96, uniqueItems: true, items: {type: string, format: uuid}}}
       responses:
         "200":
           description: The selected items are read for this recipient.
@@ -655,7 +1042,7 @@ paths:
       security: [{customerSession: []}]
       responses:
         "200":
-          description: Own workspace and journal-backed USD wallet only.
+          description: Own workspace, current service mode and journal-backed USD wallet. Maintenance reads require a registered tester from the preceding qualification, within its original expiry.
           content:
             application/json:
               schema:
@@ -663,10 +1050,12 @@ paths:
                   - {$ref: "#/components/schemas/Envelope"}
                   - properties:
                       data:
-                        required: [workspace_id, csrf_token, wallet]
+                        required: [workspace_id, csrf_token, service_mode, wallet]
                         properties:
                           workspace_id: {type: string, format: uuid}
                           csrf_token: {$ref: "#/components/schemas/Csrf"}
+                          service_mode: {type: string, enum: [qualification, maintenance]}
+                          owner_session_active: {type: boolean, description: Indicates a separate active owner session in this browser without renewing it.}
                           wallet:
                             type: object
                             required: [currency, precision, available_micro_usd, reserved_micro_usd, inference_reserved_micro_usd, refund_reserved_micro_usd]
@@ -679,10 +1068,52 @@ paths:
                               refund_reserved_micro_usd: {$ref: "#/components/schemas/UnsignedAmount"}
         "401": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
+  /account/referrals:
+    get:
+      operationId: readOwnReferrals
+      security: [{customerSession: []}]
+      responses:
+        "200":
+          description: Own invitation, tier, rewards and up to eight payout requests.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties: {data: {$ref: "#/components/schemas/CustomerReferrals"}}
+        "401": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /account/referrals/redeem:
+    post:
+      operationId: redeemOwnReferralReward
+      security: [{customerSession: []}]
+      parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
+      description: Transfer to API credit or reserve a manual payout. Retry with the same operation ID and exact terms.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [operation_id, amount_micro_usd, method, fee_micro_usd, due_at_s]
+              properties:
+                operation_id: {type: string, format: uuid}
+                amount_micro_usd: {$ref: "#/components/schemas/UnsignedAmount", description: Positive; for payouts at least $50 in whole cents.}
+                method: {enum: [api, card, usdt]}
+                fee_micro_usd: {$ref: "#/components/schemas/UnsignedAmount", description: Reviewed method fee; zero for API transfers.}
+                due_at_s: {type: integer, minimum: 0, description: Reviewed weekly payout date in Unix seconds; zero for API transfers.}
+      responses:
+        "200": {$ref: "#/components/responses/ReferralAcknowledgement"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error", description: Closed scope, insufficient rewards, changed fee or date, or an operation conflict.}
+        "503": {$ref: "#/components/responses/Error"}
   /account/sessions:
     get:
       operationId: listOwnBrowserSessions
-      description: Active sessions of the signed-in customer in the current qualification and web process. The current session comes first, then latest activity. No-store.
+      description: Active sessions of the signed-in customer in the authorized scope and web process. The current session comes first, then latest activity. No-store.
       security: [{customerSession: []}]
       responses:
         "200":
@@ -755,6 +1186,7 @@ paths:
         "503": {$ref: "#/components/responses/Error"}
     post:
       operationId: issueOwnKey
+      description: Maintenance rejects new issuance and replacement with `409 service_paused`. An exact replay of an already committed issuance can still return metadata.
       security: [{customerSession: []}]
       parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
       requestBody:
@@ -768,7 +1200,7 @@ paths:
               properties:
                 operation_id: {type: string, format: uuid}
                 name: {type: string, minLength: 1, maxLength: 80}
-                replaces_key_id: {type: [string, "null"], format: uuid, description: Leaves the original active.}
+                replaces_key_id: {type: [string, "null"], format: uuid, description: Leaves the original unchanged.}
                 expires_at_s: {type: [integer, "null"], description: Optional Unix second before the scope or original key expiry.}
       responses:
         "200":
@@ -793,6 +1225,35 @@ paths:
         "503": {$ref: "#/components/responses/Error"}
   /keys/{id}:
     parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    patch:
+      operationId: setOwnKeyPaused
+      description: Sets the state without replacing the key or changing its history. A paused key cannot authorize new requests; already dispatched requests may finish.
+      security: [{customerSession: []}]
+      parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [paused]
+              properties: {paused: {type: boolean}}
+      responses:
+        "200":
+          description: Current masked key, including on an identical retry.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties: {data: {required: [key], properties: {key: {$ref: "#/components/schemas/OwnKey"}}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error", description: Unknown or foreign key.}
+        "409": {$ref: "#/components/responses/Error", description: Key no longer valid or service in maintenance when enabling.}
+        "503": {$ref: "#/components/responses/Error"}
     delete:
       operationId: revokeOwnKey
       security: [{customerSession: []}]
@@ -987,7 +1448,7 @@ paths:
       security: [{customerSession: []}]
       responses:
         "200":
-          description: Published methods in operator order. Empty unless a method is enabled for local qualification.
+          description: Published methods in operator order. Empty in maintenance or without an enabled local qualification method.
           content:
             application/json:
               schema:
@@ -1003,6 +1464,7 @@ paths:
   /payments/quotes:
     post:
       operationId: reviewWalletTopUp
+      description: Quotes are bound to the current qualification. New quotes in maintenance return `409 service_paused`.
       security: [{customerSession: []}]
       parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
       requestBody:
@@ -1052,6 +1514,7 @@ paths:
         "503": {$ref: "#/components/responses/Error"}
     post:
       operationId: confirmWalletTopUp
+      description: Maintenance rejects new intents with `409 service_paused`. An accepted intent retains its original binding and can be read or replayed. An unaccepted quote from an earlier scope cannot create an intent after qualification resumes.
       security: [{customerSession: []}]
       parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
       requestBody:
@@ -1076,7 +1539,7 @@ paths:
         "403": {$ref: "#/components/responses/Error"}
         "404": {$ref: "#/components/responses/Error"}
         "409": {$ref: "#/components/responses/Error"}
-        "410": {$ref: "#/components/responses/Error"}
+        "410": {$ref: "#/components/responses/Error", description: "quote_expired when the time limit or qualification scope no longer applies."}
         "429":
           description: Open invoice limit. The quote remains unconfirmed; `error.details` contains `open_count` and `open_limit`.
           content:
@@ -1204,7 +1667,7 @@ paths:
         "200": {$ref: "#/components/responses/OwnerActionReceipt"}
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
-        "403": {$ref: "#/components/responses/Error", description: "Not authorized, refunds closed, or fresh_passkey_required for an eligible new decision."}
+        "403": {$ref: "#/components/responses/Error", description: "Not authorized, refunds closed, or owner_confirmation_required for an eligible new decision."}
         "404": {$ref: "#/components/responses/Error"}
         "409": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
@@ -1227,28 +1690,96 @@ paths:
         "409": {$ref: "#/components/responses/Error"}
         "429": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
+  /admin/referrals:
+    get:
+      operationId: readOwnerReferrals
+      security: [{adminSession: []}]
+      responses:
+        "200":
+          description: Configured payout methods and up to 32 cases, with open cases first. Recipient and payment references are opaque UUIDs.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        required: [methods, payouts]
+                        properties:
+                          methods:
+                            type: array
+                            maxItems: 2
+                            items:
+                              allOf:
+                                - {$ref: "#/components/schemas/ReferralPayoutMethod"}
+                                - required: [enabled]
+                                  properties: {enabled: {type: boolean}}
+                          payouts:
+                            type: array
+                            maxItems: 32
+                            items:
+                              allOf:
+                                - {$ref: "#/components/schemas/ReferralPayout"}
+                                - required: [workspace_id, destination_ref, external_reference]
+                                  properties:
+                                    workspace_id: {type: string, format: uuid}
+                                    destination_ref: {type: string, format: uuid}
+                                    external_reference: {type: [string, "null"], format: uuid}
+        "401": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /admin/referrals/options:
+    post:
+      operationId: prepareOwnerReferralAction
+      security: [{adminSession: []}]
+      parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
+      description: Prepare the exact command or return a committed receipt. Submit confirmation at the shared payment endpoint.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [operation_id, action]
+              properties:
+                operation_id: {type: string, format: uuid}
+                action: {enum: [method, destination, partner, promo, risk, start, paid, decline, failed]}
+                target: {type: string, format: uuid, description: Workspace for destination or tier settings; payment for risk; payout for decisions.}
+                method: {enum: [card, usdt]}
+                value: {type: integer, description: Method fee in microUSD or -1 to disable; 0/1 for override and hold; 700–1000 for promo or 0 to remove.}
+                reference: {type: string, format: uuid, description: Recipient for destination binding (omit to remove), or a completed external transaction for paid.}
+      responses:
+        "200": {$ref: "#/components/responses/OwnerActionOptions"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
   /admin/payments/confirmations/{id}/verify:
     post:
       operationId: confirmOwnerPaymentAction
       security: [{adminSession: []}]
       description: >
-        Verify the assertion in its original owner session and commit only the stored command.
-        Checkout and refund options share a budget of 24 starts per process per three minutes.
-        The challenge lasts at most three minutes and is consumed on a verification attempt
-        in the matching session. The server rechecks authority, credential and target state
+        Confirm and commit only the stored command in the originating session.
+        Checkout, refund and referral options share a budget of 24 starts per process per three minutes.
+        The confirmation is single-use and lasts at most three minutes. The server rechecks authority and target state
         at commit. Refund approval only reserves funds; the worker resolves the external effect.
+        Referral payout decisions update local records; the owner sends payouts externally.
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
         - {$ref: "#/components/parameters/Origin"}
         - {$ref: "#/components/parameters/Csrf"}
-      requestBody: {$ref: "#/components/requestBodies/Credential"}
+      requestBody: {$ref: "#/components/requestBodies/OwnerConfirmation"}
       responses:
         "200": {$ref: "#/components/responses/OwnerActionReceipt"}
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error"}
         "404": {$ref: "#/components/responses/Error"}
-        "409": {$ref: "#/components/responses/Error", description: "Expired ceremony, changed credential or target, expired checkout check, or unavailable refund funds."}
+        "409": {$ref: "#/components/responses/Error", description: "Expired confirmation, changed target, expired checkout check, or unavailable refund funds."}
+        "429": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
   /auth/customer/logout:
     post:
@@ -1276,7 +1807,7 @@ paths:
         - {name: view, in: query, schema: {type: string, enum: [all, api, trash], default: all}, description: Filter before pagination. API view includes revoked records for history; Trash holds restorable sources only.}
       responses:
         "200":
-          description: Saved API sources in ascending ID order. Reading does not test credentials, admit a member or publish a model.
+          description: Saved API sources in ascending ID order. Reads the latest stored catalog without contacting providers or extending the owner idle session.
           content:
             application/json:
               schema:
@@ -1293,16 +1824,15 @@ paths:
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
-  /admin/connections/intake/options:
+  /admin/connections/intake:
     post:
-      operationId: prepareWebSourceIntake
+      operationId: approveWebSourceIntake
       security: [{adminSession: []}]
       parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
       description: >
-        Prepare a fresh owner passkey challenge for one static Responses connection.
+        Approve one upload for two minutes, bound to the current owner session and the exact upload.
         Accepts metadata and the digests only, never the provider key, proxy or verifier.
-        Verify using the supply confirmation route. An identical pending approval
-        returns the existing approval without extending it.
+        An identical pending approval returns the existing approval without extending it.
       requestBody:
         required: true
         content:
@@ -1314,24 +1844,20 @@ paths:
               properties:
                 operation_id: {type: string, format: uuid}
                 label: {type: string, minLength: 1, maxLength: 80}
-                endpoint: {type: string, format: uri, maxLength: 256, description: "Canonical HTTPS /v1 URL or numeric HTTP loopback /v1 URL with a port."}
+                endpoint: {type: string, format: uri, maxLength: 256, description: "Canonical /v1, /v1/messages or /v1beta endpoint. HTTP requires numeric loopback with a port."}
                 declared_models: {$ref: "#/components/schemas/DeclaredSourceModels"}
                 proxied: {type: boolean}
                 verifier_digest: {type: string, pattern: '^[0-9a-f]{64}$', description: "SHA-256 of 32 fresh random bytes."}
                 payload_mac: {type: string, pattern: '^[0-9a-f]{64}$', description: "HMAC-SHA-256 of the exact upload bytes keyed by the verifier."}
       responses:
         "200":
-          description: Passkey options or the same pending approval.
+          description: Upload approved. Send the credentials to the separate transfer endpoint.
           content:
             application/json:
               schema:
                 allOf:
                   - {$ref: "#/components/schemas/Envelope"}
-                  - properties:
-                      data:
-                        oneOf:
-                          - $ref: "#/components/schemas/OwnerActionChallenge"
-                          - $ref: "#/components/schemas/WebSourceApproval"
+                  - properties: {data: {$ref: "#/components/schemas/WebSourceApproval"}}
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error"}
@@ -1340,14 +1866,25 @@ paths:
         "429": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
   /admin/connections/intake/{id}:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}, description: Operation ID.}
     get:
       operationId: readWebSourceReceipt
       security: [{adminSession: []}]
-      parameters:
-        - {name: id, in: path, required: true, schema: {type: string, format: uuid}, description: Operation ID.}
       responses:
         "200": {$ref: "#/components/responses/WebSourceReceipt"}
         "401": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+    delete:
+      operationId: cancelWebSourceIntake
+      security: [{adminSession: []}]
+      description: Cancels an uncommitted upload. If the worker committed first, returns the saved receipt without removing the connection.
+      parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
+      responses:
+        "200": {$ref: "#/components/responses/WebSourceReceipt"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
   /admin/connections/{id}/checks:
     get:
@@ -1383,11 +1920,10 @@ paths:
         "401": {$ref: "#/components/responses/Error"}
         "404": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
-  /admin/connections/{id}/checks/options:
     post:
-      operationId: prepareConnectionModelCheck
+      operationId: approveConnectionModelCheck
       security: [{adminSession: []}]
-      description: Prepare a passkey challenge for one check, or return the existing approval. The supply confirmation route enqueues it; a separate qualifier uses the saved endpoint and credential/proxy revisions.
+      description: Queue one check for the reviewed revision, or return its existing approval. A separate qualifier uses the saved endpoint and credential/proxy revisions and checks that the approving session is still active.
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
         - {$ref: "#/components/parameters/Origin"}
@@ -1409,12 +1945,12 @@ paths:
                   required: [model, max_input_bytes, max_output_tokens, tokens_per_byte, overhead_tokens]
                   properties:
                     model: {type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$'}
-                    max_input_bytes: {type: integer, minimum: 14, maximum: 60000}
+                    max_input_bytes: {type: integer, minimum: 14, maximum: 4194304, description: Multiplying by tokens_per_byte must not exceed 4194304.}
                     max_output_tokens: {type: integer, minimum: 1, maximum: 1000000}
                     tokens_per_byte: {type: integer, minimum: 1, maximum: 16}
                     overhead_tokens: {type: integer, minimum: 0, maximum: 65536}
       responses:
-        "200": {$ref: "#/components/responses/OwnerActionOptions"}
+        "200": {$ref: "#/components/responses/OwnerActionReceipt"}
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error"}
@@ -1424,9 +1960,9 @@ paths:
         "503": {$ref: "#/components/responses/Error"}
   /admin/connections/{id}/serving:
     post:
-      operationId: readSourceServingReceipt
+      operationId: changeSourceServing
       security: [{adminSession: []}]
-      description: Look up the exact committed source lifecycle receipt without applying a change.
+      description: Pause, resume, remove from the pool, trash or restore the exact source revision. Permanent removal uses the confirmation route.
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
         - {$ref: "#/components/parameters/Origin"}
@@ -1436,15 +1972,32 @@ paths:
         "200": {$ref: "#/components/responses/OwnerActionReceipt"}
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
-        "403": {$ref: "#/components/responses/Error", description: "Invalid origin or CSRF, or fresh_passkey_required when the valid action has not committed."}
+        "403": {$ref: "#/components/responses/Error", description: Invalid Origin or CSRF; owner_confirmation_required for a new permanent removal.}
         "404": {$ref: "#/components/responses/Error"}
         "409": {$ref: "#/components/responses/Error", description: "source_serving_changed for a stale or mismatched command; source_draining if resume or removal must wait."}
+        "503": {$ref: "#/components/responses/Error"}
+  /admin/connections/{id}/serving/receipt:
+    post:
+      operationId: readSourceServingReceipt
+      security: [{adminSession: []}]
+      description: Look up the result of the exact command without applying it.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - {$ref: "#/components/parameters/Origin"}
+        - {$ref: "#/components/parameters/Csrf"}
+      requestBody: {$ref: "#/components/requestBodies/SourceServingChange"}
+      responses:
+        "200": {$ref: "#/components/responses/OwnerActionReceipt"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error", description: No result for the operation or the command does not match.}
         "503": {$ref: "#/components/responses/Error"}
   /admin/connections/{id}/serving/options:
     post:
       operationId: prepareSourceServingChange
       security: [{adminSession: []}]
-      description: Prepare passkey confirmation for the exact source, action and lifecycle revision, or return its committed receipt. Removal requires a drained source in trash and revokes both live secret slots without deleting receipts.
+      description: Prepare permanent removal of the exact source revision, or return its committed receipt. The source must be drained and in trash.
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
         - {$ref: "#/components/parameters/Origin"}
@@ -1481,34 +2034,15 @@ paths:
       operationId: changeOwnerPurchaseLimit
       security: [{adminSession: []}]
       parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
-      description: Receipt lookup only. Even a recent sign-in does not authorize a new limit.
+      description: Set or clear the cap on the exact connection revision. An exact repeat returns its receipt.
       requestBody: {$ref: "#/components/requestBodies/PurchaseLimitChange"}
       responses:
         "200": {$ref: "#/components/responses/OwnerActionReceipt"}
         "400": {$ref: "#/components/responses/Error", description: "invalid_purchase_limit: malformed revision, operation, amount or request body."}
         "401": {$ref: "#/components/responses/Error"}
-        "403": {$ref: "#/components/responses/Error", description: "Invalid origin or CSRF, or fresh_passkey_required."}
+        "403": {$ref: "#/components/responses/Error", description: Invalid Origin or CSRF.}
         "404": {$ref: "#/components/responses/Error", description: "The connection is missing or its provider credential has been revoked."}
         "409": {$ref: "#/components/responses/Error", description: "purchase_limit_changed: stale revision or a reused operation with different parameters."}
-        "503": {$ref: "#/components/responses/Error"}
-  /admin/connections/{id}/purchase-limit/options:
-    post:
-      operationId: prepareOwnerPurchaseLimit
-      security: [{adminSession: []}]
-      description: Prepare the exact cap or removal of the cap for this connection, or return its committed receipt.
-      parameters:
-        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
-        - {$ref: "#/components/parameters/Origin"}
-        - {$ref: "#/components/parameters/Csrf"}
-      requestBody: {$ref: "#/components/requestBodies/PurchaseLimitChange"}
-      responses:
-        "200": {$ref: "#/components/responses/OwnerActionOptions"}
-        "400": {$ref: "#/components/responses/Error"}
-        "401": {$ref: "#/components/responses/Error"}
-        "403": {$ref: "#/components/responses/Error"}
-        "404": {$ref: "#/components/responses/Error"}
-        "409": {$ref: "#/components/responses/Error"}
-        "429": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
   /admin/devices:
     get:
@@ -1549,7 +2083,7 @@ paths:
         "200": {$ref: "#/components/responses/OwnerActionReceipt"}
         "400": {$ref: "#/components/responses/Error", description: "invalid_pairing: invalid fields, wrong approval format or invalid JSON (64 KiB limit)."}
         "401": {$ref: "#/components/responses/Error"}
-        "403": {$ref: "#/components/responses/Error", description: "Wrong origin/CSRF or fresh_passkey_required."}
+        "403": {$ref: "#/components/responses/Error", description: "Wrong Origin or CSRF, or owner_confirmation_required."}
         "409": {$ref: "#/components/responses/Error", description: "device_changed: mismatched operation, outdated revision, expired or cancelled review."}
         "429": {$ref: "#/components/responses/Error", description: "device_limit: already 16 pending or active devices."}
         "503": {$ref: "#/components/responses/Error"}
@@ -1724,7 +2258,7 @@ paths:
       operationId: prepareOwnerDesktopPoolConfirmation
       security: [{adminSession: []}]
       parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
-      description: Prepare a fresh Desktop passkey confirmation for this review, or recover its receipt.
+      description: Prepare confirmation for this Desktop review, or recover its receipt.
       requestBody:
         required: true
         content:
@@ -1791,6 +2325,30 @@ paths:
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
+  /device/overview/series:
+    get:
+      operationId: readPairedDeviceOverviewSeries
+      security: [{pairedDesktop: []}]
+      description: Requires overview.read. Rolling overview and chronological buckets at one server anchor; no customer or financial data.
+      parameters:
+        - {$ref: "#/components/parameters/DeviceHours"}
+      responses:
+        "200":
+          description: No-store snapshot. No measurements are represented by null, not by zero.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        $ref: "#/components/schemas/DeviceRead"
+                        unevaluatedProperties: false
+                        properties:
+                          result: {$ref: "#/components/schemas/DeviceOverviewSeries"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
   /device/usage:
     get:
       operationId: readPairedDeviceUsage
@@ -1844,19 +2402,65 @@ paths:
                 allOf:
                   - {$ref: "#/components/schemas/Envelope"}
                   - properties:
-                      data:
-                        type: object
-                        additionalProperties: false
-                        required: [state, device_label, device_revision, plan]
-                        properties:
-                          state: {enum: [awaiting_approval, approved, expired, committed]}
-                          device_label: {type: string}
-                          device_revision: {enum: ["1", "2", "3"]}
-                          plan: {$ref: "#/components/schemas/SourceCopyPlan"}
+                      data: {$ref: "#/components/schemas/SourceCopyPreview"}
         "400": {$ref: "#/components/responses/Error", description: "invalid_copy_review: invalid code, wrong origin or invalid body."}
         "401": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error", description: "Wrong Origin/CSRF."}
         "409": {$ref: "#/components/responses/Error", description: "copy_changed: operation or source conflicts, or the device is not active."}
+        "503": {$ref: "#/components/responses/Error"}
+  /admin/source-copy/batch:
+    post:
+      operationId: reviewDesktopSourceCopies
+      security: [{adminSession: []}]
+      parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
+      description: >
+        HTTPS only. Review a snapshot of up to eight distinct sources and operations for the same paired device.
+        Rows are returned in input order. A conflict does not block the other rows. Preview never grants upload permission.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [codes]
+              properties:
+                codes:
+                  type: array
+                  minItems: 1
+                  maxItems: 8
+                  uniqueItems: true
+                  items: {$ref: "#/components/schemas/SourceCopyReviewCode"}
+      responses:
+        "200":
+          description: Review metadata and independent outcomes. No provider key or proxy credentials.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        type: object
+                        additionalProperties: false
+                        required: [items]
+                        properties:
+                          items:
+                            type: array
+                            minItems: 1
+                            maxItems: 8
+                            items:
+                              oneOf:
+                                - $ref: "#/components/schemas/SourceCopyPreview"
+                                - type: object
+                                  additionalProperties: false
+                                  required: [state, plan]
+                                  properties:
+                                    state: {const: conflict}
+                                    plan: {$ref: "#/components/schemas/SourceCopyPlan"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
   /admin/source-copy/options:
     post:
@@ -1886,19 +2490,57 @@ paths:
         "409": {$ref: "#/components/responses/Error"}
         "429": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
+  /admin/source-copy/cancel:
+    post:
+      operationId: cancelDesktopSourceCopy
+      security: [{adminSession: []}]
+      parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
+      description: Withdraw the exact approved copy. A committed copy is reported, not undone.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code, operation_id, expected_device_revision]
+              properties:
+                code: {$ref: "#/components/schemas/SourceCopyReviewCode"}
+                operation_id: {type: string, format: uuid}
+                expected_device_revision: {enum: ["1", "2", "3"]}
+      responses:
+        "200":
+          description: Authoritative result of the cancellation or prior copy commit.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        type: object
+                        required: [state, operation_id]
+                        properties:
+                          state: {enum: [cancelled, committed, expired]}
+                          operation_id: {type: string, format: uuid}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
   /admin/desktop/confirmations/{id}/verify:
     post:
       operationId: confirmOwnerDesktopAction
       security: [{adminSession: []}]
       description: >
-        Verify the one-use assertion in its original owner session. Commit only the stored
+        Verify the one-use confirmation in its original owner session. Commit only the stored
         command after rechecking device authority, revision and deadlines. Pairing and copy
         approval share a budget of 24 starts per process per three minutes.
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
         - {$ref: "#/components/parameters/Origin"}
         - {$ref: "#/components/parameters/Csrf"}
-      requestBody: {$ref: "#/components/requestBodies/Credential"}
+      requestBody: {$ref: "#/components/requestBodies/OwnerConfirmation"}
       responses:
         "200": {$ref: "#/components/responses/OwnerActionReceipt"}
         "400": {$ref: "#/components/responses/Error"}
@@ -1911,8 +2553,8 @@ paths:
     post:
       operationId: storeWebSourceCredentials
       description: >
-        Vault worker only. Requires the exact approved operation, active owner session
-        and passkey, same HTTPS origin, and a request without cookies. The bearer
+        Vault worker only. Requires the exact approved operation, active owner session,
+        same HTTPS origin, and a request without cookies. The bearer
         is the hex-encoded verifier whose digest was approved.
         Stores the reviewed source outside the pool without making outbound requests.
       security: [{webSourceVerifier: []}]
@@ -1957,7 +2599,10 @@ paths:
             schema:
               type: string
               format: binary
-              description: Up to 3073 bytes; ASCII provider key (1–1024 bytes), LF, then the exact normalized proxy URL (up to 2048 bytes) or no bytes for direct. Never logged.
+              description: >
+                Up to 3073 bytes; ASCII provider key (1–1024 bytes), LF, then the exact normalized proxy URL
+                (up to 2048 bytes). The URL is omitted for explicit direct or when reusing the approved binding;
+                the vault checks the stored URL against the operation's commitment before attaching it. Never logged.
       responses:
         "200": {$ref: "#/components/responses/SourceCopyStatus"}
         "400": {$ref: "#/components/responses/Error"}
@@ -1981,7 +2626,7 @@ paths:
                         required: [strategy, member_order, items]
                         additionalProperties: false
                         properties:
-                          strategy: {enum: [automatic, failover, null]}
+                          strategy: {enum: [automatic, round_robin, failover, null]}
                           member_order:
                             $ref: "#/components/schemas/PoolMemberOrder"
                             description: Saved order in failover, otherwise empty. A previously ranked source may no longer be a member.
@@ -2020,8 +2665,8 @@ paths:
         "409": {$ref: "#/components/responses/Error", description: The member list exceeds the editor limit.}
         "503": {$ref: "#/components/responses/Error"}
     post:
-      operationId: readPoolRotationReceipt
-      description: Reconcile an exact committed command; never change policy without a fresh passkey.
+      operationId: changePoolRotation
+      description: Save the policy for new holds. Resend the same command and operation ID to recover its receipt.
       security: [{adminSession: []}]
       parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
       requestBody: {$ref: "#/components/requestBodies/PoolRotationChange"}
@@ -2030,22 +2675,7 @@ paths:
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error"}
-        "409": {$ref: "#/components/responses/Error"}
-        "503": {$ref: "#/components/responses/Error"}
-  /admin/pools/rotation/options:
-    post:
-      operationId: preparePoolRotationChange
-      description: Prepare an exact policy change for the supply confirmation route, or return its receipt if already committed. Only new holds use the saved policy.
-      security: [{adminSession: []}]
-      parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
-      requestBody: {$ref: "#/components/requestBodies/PoolRotationChange"}
-      responses:
-        "200": {$ref: "#/components/responses/OwnerActionOptions"}
-        "400": {$ref: "#/components/responses/Error"}
-        "401": {$ref: "#/components/responses/Error"}
-        "403": {$ref: "#/components/responses/Error"}
-        "409": {$ref: "#/components/responses/Error", description: Stale policy or membership; reload before reviewing.}
-        "429": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error", description: Stale policy or membership; reload before editing.}
         "503": {$ref: "#/components/responses/Error"}
   /admin/pools/members/{id}/models:
     parameters:
@@ -2053,7 +2683,7 @@ paths:
     get:
       operationId: readOwnerMemberModels
       security: [{adminSession: []}]
-      description: Read the member's admitted exact model IDs and saved allow flags, independently of prices and readiness.
+      description: Read exact model IDs and saved allow flags for a saved source, including its current provider catalog, even before pool admission.
       responses:
         "200":
           description: Member model policy and the revisions needed for a change.
@@ -2066,40 +2696,21 @@ paths:
                       data: {$ref: "#/components/schemas/MemberModels"}
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
-        "404": {$ref: "#/components/responses/Error", description: No current pool member with this source ID.}
+        "404": {$ref: "#/components/responses/Error", description: No editable saved source in the current qualification scope.}
         "503": {$ref: "#/components/responses/Error"}
     post:
-      operationId: readMemberModelsReceipt
+      operationId: changeMemberModels
       security: [{adminSession: []}]
-      description: Read the original receipt for this exact command without applying a change.
+      description: Save the model flags as one batch. Resend the same command and operation ID to recover its receipt.
       parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
       requestBody: {$ref: "#/components/requestBodies/MemberModelsChange"}
       responses:
         "200": {$ref: "#/components/responses/OwnerActionReceipt"}
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
-        "403": {$ref: "#/components/responses/Error", description: "Invalid origin or CSRF, or fresh_passkey_required for a valid uncommitted command."}
-        "404": {$ref: "#/components/responses/Error"}
-        "409": {$ref: "#/components/responses/Error", description: "member_models_changed for stale scope or revisions, an ineligible model, or mismatched command."}
-        "503": {$ref: "#/components/responses/Error"}
-  /admin/pools/members/{id}/models/options:
-    post:
-      operationId: prepareMemberModelsChange
-      security: [{adminSession: []}]
-      description: Confirm a batch of model flags for one source with a fresh passkey, or return its committed receipt. The whole batch succeeds or conflicts.
-      parameters:
-        - {name: id, in: path, required: true, schema: {type: string, format: uuid}, description: Saved source ID.}
-        - {$ref: "#/components/parameters/Origin"}
-        - {$ref: "#/components/parameters/Csrf"}
-      requestBody: {$ref: "#/components/requestBodies/MemberModelsChange"}
-      responses:
-        "200": {$ref: "#/components/responses/OwnerActionOptions"}
-        "400": {$ref: "#/components/responses/Error"}
-        "401": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error"}
         "404": {$ref: "#/components/responses/Error"}
-        "409": {$ref: "#/components/responses/Error", description: member_models_changed. Reread and review the current policy.}
-        "429": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error", description: "member_models_changed for stale scope or revisions, an ineligible model, or mismatched command."}
         "503": {$ref: "#/components/responses/Error"}
   /admin/pools/model-display-order:
     get:
@@ -2113,7 +2724,9 @@ paths:
     put:
       operationId: changeOwnerModelDisplayOrder
       security: [{adminSession: []}]
-      description: Save presentation order only. Supply the full current set of exact IDs, with each publisher in one contiguous block. A stale revision returns model_order_changed; reread before retrying.
+      description: >-
+        Supply the full current set of exact IDs, with each publisher in one contiguous block.
+        Send an empty array to restore discovery order. A stale revision returns model_order_changed.
       parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
       requestBody:
         required: true
@@ -2137,6 +2750,98 @@ paths:
         "403": {$ref: "#/components/responses/Error"}
         "409": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
+  /admin/pools/model-price-drafts/preview:
+    post:
+      operationId: previewPublisherPriceDrafts
+      security: [{adminSession: []}]
+      description: Calculate fixed drafts across one publisher using unexpired official rates for each exact model ID. An absent official cache-read rate keeps the draft or published value. Rates are rounded up to twelve decimal places.
+      parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [publisher, discount_bps]
+              properties:
+                publisher: {$ref: "#/components/schemas/PriceDraftPublisher"}
+                discount_bps: {$ref: "#/components/schemas/PriceDraftDiscount"}
+      responses:
+        "200":
+          description: The signed calculation revision and per-model results, including skipped models.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        type: object
+                        additionalProperties: false
+                        required: [revision, rows]
+                        properties:
+                          revision: {$ref: "#/components/schemas/PriceDraftRevision"}
+                          rows: {type: array, maxItems: 128, items: {$ref: "#/components/schemas/PriceDraftRow"}}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error", description: "price_drafts_changed. Recalculate after a concurrent update."}
+        "503": {$ref: "#/components/responses/Error"}
+  /admin/pools/model-price-drafts:
+    post:
+      operationId: savePublisherPriceDrafts
+      security: [{adminSession: []}]
+      description: Recalculate and save every changed draft in one transaction. Effective and scheduled tariffs are unchanged.
+      parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
+      requestBody: {$ref: "#/components/requestBodies/PublisherPriceDraftCommand"}
+      responses:
+        "200":
+          description: Batch saved.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        type: object
+                        additionalProperties: false
+                        required: [saved]
+                        properties:
+                          saved: {type: integer, minimum: 1, maximum: 128}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error", description: "price_drafts_changed. Recalculate if the quote is stale or has no changes."}
+        "503": {$ref: "#/components/responses/Error"}
+  /admin/pools/model-price-drafts/publish:
+    post:
+      operationId: publishPublisherPrices
+      security: [{adminSession: []}]
+      description: Publish the reviewed ready prices in one transaction. Changes requiring advance notice stay out of the batch.
+      parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
+      requestBody: {$ref: "#/components/requestBodies/PublisherPriceDraftCommand"}
+      responses:
+        "200":
+          description: Batch published.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        type: object
+                        additionalProperties: false
+                        required: [published]
+                        properties:
+                          published: {type: integer, minimum: 1, maximum: 128}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error", description: "price_drafts_changed. Recalculate if the quote changed or no prices can be published."}
+        "503": {$ref: "#/components/responses/Error"}
   /admin/pools/model-rules:
     get:
       operationId: listOwnerTextRules
@@ -2152,11 +2857,76 @@ paths:
                   - properties: {data: {properties: {items: {items: {$ref: "#/components/schemas/TextRule"}}}}}
         "401": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
+  /admin/models/{id}/supply:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}, description: Model rule ID.}
+    get:
+      operationId: readOwnerModelSupply
+      security: [{adminSession: []}]
+      responses:
+        "200":
+          description: The current policy and available API sources.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        type: object
+                        required: [result, revision, primary, backup_sources, subscription_qualified, api_sources]
+                        properties:
+                          result: {const: ok}
+                          revision: {$ref: "#/components/schemas/RuleRevision"}
+                          primary: {enum: [api, subscription]}
+                          backup_sources: {type: array, items: {type: string, format: uuid}}
+                          subscription_qualified: {type: boolean}
+                          api_sources:
+                            type: array
+                            items:
+                              type: object
+                              required: [id, label, budgeted, eligible, below_cost]
+                              properties:
+                                id: {type: string, format: uuid}
+                                label: {type: string}
+                                budgeted: {type: boolean}
+                                eligible: {type: boolean}
+                                below_cost: {type: boolean}
+        "401": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+    post:
+      operationId: changeOwnerModelSupply
+      security: [{adminSession: []}]
+      description: Set the primary supply class and approved backup sources for the reviewed revision. An empty backup list disables fallback from subscription to API.
+      parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [operation_id, expected_revision, primary, backup_sources]
+              properties:
+                operation_id: {type: string, format: uuid}
+                expected_revision: {$ref: "#/components/schemas/RuleRevision"}
+                primary: {enum: [api, subscription]}
+                backup_sources: {type: array, maxItems: 128, uniqueItems: true, items: {type: string, format: uuid}}
+              if: {properties: {primary: {const: api}}}
+              then: {properties: {backup_sources: {maxItems: 0}}}
+      responses:
+        "200": {$ref: "#/components/responses/OwnerActionReceipt"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error", description: Stale revision, changed sources, or subscription supply is not qualified.}
+        "503": {$ref: "#/components/responses/Error"}
   /admin/pools/model-rules/{id}:
     post:
       operationId: changeOwnerTextRule
       security: [{adminSession: []}]
-      description: Save prices or calculate a selling draft with the owner session. Admission, publication and withdrawal here only reconcile committed receipts.
+      description: Admit or suspend the model, or save, review or publish prices with the owner session. Supply, price and revision checks still apply.
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
         - {$ref: "#/components/parameters/Origin"}
@@ -2173,6 +2943,7 @@ paths:
                 action: {enum: [admit, save, review, publish, suspend]}
                 operation_id: {type: string, format: uuid}
                 expected_revision: {$ref: "#/components/schemas/RuleRevision"}
+                suspension_reason: {$ref: "#/components/schemas/ModelSuspensionReason"}
                 rates: {$ref: "#/components/schemas/TextPrices", description: Fixed selling rates.}
                 purchase_rates: {$ref: "#/components/schemas/TextPrices"}
                 source_markup:
@@ -2196,11 +2967,13 @@ paths:
               oneOf:
                 - properties: {action: {const: save}}
                   anyOf: [{required: [rates]}, {required: [purchase_rates]}, {required: [source_markup]}]
-                  not: {required: [sale_rule]}
+                  not: {anyOf: [{required: [sale_rule]}, {required: [suspension_reason]}]}
                 - properties: {action: {const: review}}
                   required: [sale_rule]
-                  not: {anyOf: [{required: [rates]}, {required: [purchase_rates]}, {required: [source_markup]}]}
-                - properties: {action: {enum: [admit, publish, suspend]}}
+                  not: {anyOf: [{required: [rates]}, {required: [purchase_rates]}, {required: [source_markup]}, {required: [suspension_reason]}]}
+                - properties: {action: {enum: [admit, publish]}}
+                  not: {anyOf: [{required: [rates]}, {required: [purchase_rates]}, {required: [source_markup]}, {required: [sale_rule]}, {required: [suspension_reason]}]}
+                - properties: {action: {const: suspend}}
                   not: {anyOf: [{required: [rates]}, {required: [purchase_rates]}, {required: [source_markup]}, {required: [sale_rule]}]}
       responses:
         "200":
@@ -2213,7 +2986,7 @@ paths:
                   - properties: {data: {required: [applied, operation_id], properties: {applied: {const: true}, operation_id: {type: string, format: uuid}}}}
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
-        "403": {$ref: "#/components/responses/Error", description: "Invalid origin or CSRF, or fresh_passkey_required for an eligible new admission, publication or withdrawal."}
+        "403": {$ref: "#/components/responses/Error", description: Invalid Origin or CSRF.}
         "404": {$ref: "#/components/responses/Error"}
         "409":
           $ref: "#/components/responses/Error"
@@ -2225,54 +2998,13 @@ paths:
             no_price_proposal for a markup rule without a complete proposal;
             unrepresentable_markup for a result outside the supported precision or range.
         "503": {$ref: "#/components/responses/Error"}
-  /admin/pools/model-rules/{id}/options:
-    post:
-      operationId: prepareOwnerTextRuleAction
+  /admin/pools/model-publications:
+    get:
+      operationId: listOwnerModelPublications
       security: [{adminSession: []}]
-      description: Prepare admission, publication or withdrawal at the exact rule revision, or return its committed receipt.
-      parameters:
-        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
-        - {$ref: "#/components/parameters/Origin"}
-        - {$ref: "#/components/parameters/Csrf"}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [action, operation_id, expected_revision]
-              properties:
-                action: {enum: [admit, publish, suspend]}
-                operation_id: {type: string, format: uuid}
-                expected_revision: {$ref: "#/components/schemas/RuleRevision"}
-      responses:
-        "200": {$ref: "#/components/responses/OwnerActionOptions"}
-        "400": {$ref: "#/components/responses/Error"}
-        "401": {$ref: "#/components/responses/Error"}
-        "403": {$ref: "#/components/responses/Error"}
-        "404": {$ref: "#/components/responses/Error"}
-        "409": {$ref: "#/components/responses/Error"}
-        "429": {$ref: "#/components/responses/Error"}
-        "503": {$ref: "#/components/responses/Error"}
-  /admin/supply/confirmations/{id}/verify:
-    post:
-      operationId: confirmOwnerSupplyAction
-      security: [{adminSession: []}]
-      description: >
-        Commit only the stored command after verifying an owner passkey in the originating session.
-        A same-session attempt consumes the challenge, which lasts at most three minutes.
-        Supply options routes share a budget of 24 starts per process per three minutes.
-        Commit rechecks the applicable rule, limit, serving or member-model revisions and source conditions.
-        Web intake receives only a two-minute upload approval; vault commit is separate.
-      parameters:
-        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
-        - {$ref: "#/components/parameters/Origin"}
-        - {$ref: "#/components/parameters/Csrf"}
-      requestBody: {$ref: "#/components/requestBodies/Credential"}
       responses:
         "200":
-          description: Applied supply action, approved model check, or permission for one web source upload.
+          description: Last published terms, pending changes and preview counts for the current inventory and outstanding plans. No-store. Reading does not activate changes.
           content:
             application/json:
               schema:
@@ -2280,14 +3012,62 @@ paths:
                   - {$ref: "#/components/schemas/Envelope"}
                   - properties:
                       data:
-                        oneOf:
-                          - $ref: "#/components/schemas/OwnerActionReceipt"
-                          - {$ref: "#/components/schemas/WebSourceApproval"}
+                        type: object
+                        additionalProperties: false
+                        required: [earliest_effective_at_s, items]
+                        properties:
+                          earliest_effective_at_s: {$ref: "#/components/schemas/PublicationTime", description: Preview only. The server enforces 24 hours from confirmation.}
+                          items: {type: array, maxItems: 160, items: {$ref: "#/components/schemas/OwnerModelPublication"}}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+    post:
+      operationId: changeModelPublication
+      security: [{adminSession: []}]
+      description: Announce one change per model at least 24 hours ahead, or cancel its pending plan before the deadline.
+      parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
+      requestBody: {$ref: "#/components/requestBodies/ModelPublicationCommand"}
+      responses:
+        "200": {$ref: "#/components/responses/OwnerActionReceipt"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error", description: Invalid Origin or CSRF.}
+        "409": {$ref: "#/components/responses/Error", description: Command mismatch, changed model or scope, stale price review, pending plan or elapsed/insufficient notice window.}
+        "503": {$ref: "#/components/responses/Error"}
+  /admin/pools/model-publications/receipt:
+    post:
+      operationId: readModelPublicationReceipt
+      security: [{adminSession: []}]
+      description: Look up the exact command without applying it, even after cancellation or activation.
+      parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
+      requestBody: {$ref: "#/components/requestBodies/ModelPublicationCommand"}
+      responses:
+        "200": {$ref: "#/components/responses/OwnerActionReceipt"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error", description: No result for the operation or the command does not match.}
+        "503": {$ref: "#/components/responses/Error"}
+  /admin/supply/confirmations/{id}/verify:
+    post:
+      operationId: confirmOwnerSupplyAction
+      security: [{adminSession: []}]
+      description: >
+        Confirm the stored permanent source removal in the originating session.
+        The confirmation is single-use and lasts at most three minutes.
+        Commit rechecks the exact source revision and that work has drained.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - {$ref: "#/components/parameters/Origin"}
+        - {$ref: "#/components/parameters/Csrf"}
+      requestBody: {$ref: "#/components/requestBodies/OwnerConfirmation"}
+      responses:
+        "200": {$ref: "#/components/responses/OwnerActionReceipt"}
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error"}
         "404": {$ref: "#/components/responses/Error"}
-        "409": {$ref: "#/components/responses/Error", description: "Expired ceremony, changed credential or target, a price needing review or notice, or a source still draining."}
+        "409": {$ref: "#/components/responses/Error", description: Expired confirmation, changed target, or a source still draining.}
         "429": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
   /admin/operations/status:
@@ -2375,7 +3155,7 @@ paths:
         "200": {$ref: "#/components/responses/CaptureAcknowledgement"}
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
-        "403": {$ref: "#/components/responses/Error", description: Invalid Origin or CSRF, or fresh_passkey_required for a new start.}
+        "403": {$ref: "#/components/responses/Error", description: Invalid Origin or CSRF, or owner_confirmation_required for a new start.}
         "409": {$ref: "#/components/responses/Error", description: "Capture is disabled, busy, retired, assigned to a different operation payload, or the request is no longer eligible."}
         "429": {$ref: "#/components/responses/Error", description: Capture audit retention limit reached.}
         "503": {$ref: "#/components/responses/Error"}
@@ -2409,12 +3189,12 @@ paths:
     post:
       operationId: verifyDiagnosticCapture
       security: [{adminSession: []}]
-      description: Consume the matching assertion, recheck the current limits and request, and start the exact capture.
+      description: Confirm the stored command, recheck current limits and request, and start the capture.
       parameters:
-        - {name: id, in: path, required: true, schema: {type: string, format: uuid}, description: Ceremony ID.}
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}, description: Confirmation ID.}
         - {$ref: "#/components/parameters/Origin"}
         - {$ref: "#/components/parameters/Csrf"}
-      requestBody: {$ref: "#/components/requestBodies/Credential"}
+      requestBody: {$ref: "#/components/requestBodies/OwnerConfirmation"}
       responses:
         "200": {$ref: "#/components/responses/CaptureAcknowledgement"}
         "400": {$ref: "#/components/responses/Error"}
@@ -2471,7 +3251,7 @@ paths:
       operationId: stopDiagnosticCapture
       security: [{adminSession: []}]
       parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
-      description: Disarm the exact capture. A repeat returns its existing terminal state. No body and no fresh passkey required.
+      description: Disarm the exact capture. A repeat returns its existing terminal state. No request body.
       responses:
         "200": {$ref: "#/components/responses/CaptureAcknowledgement"}
         "400": {$ref: "#/components/responses/Error"}
@@ -2494,6 +3274,21 @@ paths:
                   - properties: {data: {required: [mode, revision, identity_configured], properties: {mode: {$ref: "#/components/schemas/PrivateMode"}, revision: {$ref: "#/components/schemas/Revision"}, identity_configured: {type: boolean}}}}
         "401": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
+  /admin/operations/readiness:
+    get:
+      operationId: readServiceReadiness
+      security: [{adminSession: []}]
+      responses:
+        "200":
+          description: No-store checklist for the signed-in owner. Observes saved state without running probes or changing service mode.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties: {data: {$ref: "#/components/schemas/ServiceReadiness"}}
+        "401": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
   /admin/operations/service/transitions:
     post:
       operationId: reconcileCustomerQualification
@@ -2505,7 +3300,7 @@ paths:
         "200": {$ref: "#/components/responses/OwnerActionReceipt"}
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
-        "403": {$ref: "#/components/responses/Error", description: "Invalid Origin or CSRF, or fresh_passkey_required for an eligible new operation."}
+        "403": {$ref: "#/components/responses/Error", description: "Invalid Origin or CSRF, or owner_confirmation_required for an eligible new operation."}
         "409": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
   /admin/operations/service/transitions/options:
@@ -2524,27 +3319,27 @@ paths:
         "401": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error"}
         "409": {$ref: "#/components/responses/Error"}
-        "429": {$ref: "#/components/responses/Error", description: "passkey_rate_limited."}
+        "429": {$ref: "#/components/responses/Error", description: "owner_totp_rate_limited."}
         "503": {$ref: "#/components/responses/Error"}
   /admin/operations/service/transitions/{id}/verify:
     post:
       operationId: confirmCustomerQualification
       description: >
-        Verify an active owner passkey and apply only the previously prepared operation.
-        The ID is single-use, including after a bad assertion in the matching session.
-        The server rechecks session, passkey, service revision and review IDs at commit.
+        Confirm and apply only the previously prepared operation.
+        The server rechecks the owner session, service revision and review IDs at commit.
       security: [{adminSession: []}]
       parameters:
         - {$ref: "#/components/parameters/Origin"}
         - {$ref: "#/components/parameters/Csrf"}
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
-      requestBody: {$ref: "#/components/requestBodies/Credential"}
+      requestBody: {$ref: "#/components/requestBodies/OwnerConfirmation"}
       responses:
         "200": {$ref: "#/components/responses/OwnerActionReceipt"}
-        "400": {$ref: "#/components/responses/Error", description: "invalid_credential or invalid_scope (review IDs no longer usable)."}
+        "400": {$ref: "#/components/responses/Error", description: "owner_totp_invalid or invalid_scope (review IDs no longer usable)."}
         "401": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error"}
-        "409": {$ref: "#/components/responses/Error", description: "passkey_ceremony_expired, passkey_changed or revision_conflict."}
+        "409": {$ref: "#/components/responses/Error", description: "owner_confirmation_expired or revision_conflict."}
+        "429": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
   /setup/start:
     post:
@@ -2585,10 +3380,29 @@ paths:
         "400": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
+  /auth/admin/sign-in/first-owner:
+    post:
+      operationId: completeFirstOwnerSignIn
+      description: Exchange the 90-second, one-use HTTPS installer cookie for a normal owner session.
+      security: [{firstOwnerProof: []}]
+      parameters:
+        - {$ref: "#/components/parameters/Origin"}
+      responses:
+        "200":
+          description: Sets the owner session cookie and clears the installer cookie.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties: {data: {required: [signed_in], properties: {signed_in: {const: true}}}}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
   /setup/prove:
     post:
       operationId: bindFirstOwner
-      description: Exact Origin and setup session. A verified, user-bound assertion binds the first owner or replaces the existing owner's passkeys according to the local command. No login session.
+      description: Exact Origin and setup session. A verified assertion binds the first owner or replaces their passkeys. Only the HTTPS installer sets a one-use sign-in cookie.
       security: [{setupBearer: []}]
       requestBody: {$ref: "#/components/requestBodies/Credential"}
       responses:
@@ -2599,7 +3413,12 @@ paths:
               schema:
                 allOf:
                   - {$ref: "#/components/schemas/Envelope"}
-                  - properties: {data: {required: [owner_bound], properties: {owner_bound: {const: true}}}}
+                  - properties:
+                      data:
+                        required: [owner_bound]
+                        properties:
+                          owner_bound: {const: true}
+                          continue_to_admin: {const: true, description: Present with the HTTPS installer cookie.}
         "400": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error"}
         "409": {$ref: "#/components/responses/Error"}
@@ -2627,13 +3446,17 @@ components:
     DiagnosticSeverity: {name: severity, in: query, schema: {$ref: "#/components/schemas/DiagnosticSeverity"}}
     DiagnosticCode: {name: code, in: query, schema: {$ref: "#/components/schemas/DiagnosticCode"}}
     OwnerUsageBefore: {name: before, in: query, schema: {type: string, format: uuid}, description: Exclusive last request ID of the previous page. Send that page's exact bounds; unavailable cursor returns cursor_unavailable.}
-    ProviderId: {name: provider_id, in: path, required: true, schema: {type: string, format: uuid}}
+    ProviderId: {name: provider_id, in: path, required: true, schema: {$ref: "#/components/schemas/CustomerMethodId"}}
     Csrf: {name: X-Relay-CSRF, in: header, required: true, schema: {$ref: "#/components/schemas/Csrf"}}
   securitySchemes:
     adminAttempt: {type: apiKey, in: cookie, name: __Host-relay_admin_attempt}
     adminSession: {type: apiKey, in: cookie, name: __Host-relay_admin}
+    firstOwnerProof: {type: apiKey, in: cookie, name: __Host-relay_first_owner}
+    ownerOidcAttempt: {type: apiKey, in: cookie, name: __Host-relay_owner_oidc}
+    ownerOidcFinish: {type: apiKey, in: cookie, name: __Host-relay_owner_oidc_finish}
     customerAttempt: {type: apiKey, in: cookie, name: __Host-relay_customer_attempt}
     customerSession: {type: apiKey, in: cookie, name: __Host-relay_customer}
+    customerLinkTicket: {type: apiKey, in: cookie, name: __Host-relay_customer_link, description: One-use proof bound to the customer session that started linking.}
     setupBearer: {type: http, scheme: bearer, description: Ephemeral and accepted only by the current local owner ceremony.}
     pairedDesktop: {type: http, scheme: bearer, description: "Installation-bound rhd1 credential from the native OS store; not an owner session, customer key, invitation or approval code."}
     sourceCopyBearer: {type: http, scheme: bearer, description: "Native rht1 proof bound to one installation, device and operation. Not the pairing bearer or copy review code."}
@@ -2794,6 +3617,8 @@ components:
         message: {$ref: "#/components/schemas/NoticeMessage"}
         published_at_ms: {type: [integer, "null"], description: Unix milliseconds or null for a draft.}
         recipient_count: {type: [integer, "null"], minimum: 1, maximum: 16, description: Null for a draft. This is not a read count.}
+        suspended_model: {$ref: "#/components/schemas/TextModelId", description: Present only for a service-generated suspension notice.}
+        model_change: {$ref: "#/components/schemas/ModelNoticeChange"}
     CustomerNotice:
       type: object
       additionalProperties: false
@@ -2804,11 +3629,17 @@ components:
         message: {$ref: "#/components/schemas/NoticeMessage"}
         published_at_ms: {type: integer, description: Unix milliseconds.}
         read: {type: boolean}
+        suspended_model: {$ref: "#/components/schemas/TextModelId", description: Present only for a service-generated suspension notice.}
+        model_change: {$ref: "#/components/schemas/ModelNoticeChange"}
     CatalogPage:
       allOf:
         - {$ref: "#/components/schemas/Envelope"}
         - properties: {data: {type: object, required: [items], properties: {items: {type: array, maxItems: 128}}}}
     TextModelId: {type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$'}
+    ModelSuspensionReason:
+      type: string
+      enum: [security, capacity, authorization]
+      description: Internal reason, required for a new emergency suspension. Not included in the inbox.
     CatalogPublisher:
       type: [string, "null"]
       pattern: '^[a-z0-9][a-z0-9_-]{0,63}$'
@@ -2818,9 +3649,10 @@ components:
     ModelDisplayOrder:
       type: object
       additionalProperties: false
-      required: [revision, items]
+      required: [revision, has_custom_order, items]
       properties:
         revision: {$ref: "#/components/schemas/ModelDisplayRevision"}
+        has_custom_order: {type: boolean, description: A manual order is saved.}
         items:
           type: array
           maxItems: 128
@@ -2831,6 +3663,30 @@ components:
             properties:
               model: {$ref: "#/components/schemas/TextModelId"}
               publisher: {$ref: "#/components/schemas/CatalogPublisher"}
+    PriceDraftPublisher:
+      type: string
+      pattern: '^[a-z0-9][a-z0-9_-]{0,63}$'
+      not: {const: other}
+      description: Validated publisher identity.
+    PriceDraftDiscount: {type: integer, minimum: 0, maximum: 10000, description: "Discount in basis points (9500 means 95%)."}
+    PriceDraftRevision: {type: string, pattern: '^[0-9a-f]{64}$', description: Opaque revision bound to the owner session and calculation.}
+    PriceDraftRow:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [model, rates, replaces_draft, below_cost, keeps_cache_read]
+          properties:
+            model: {$ref: "#/components/schemas/TextModelId"}
+            rates: {$ref: "#/components/schemas/TextPrices"}
+            replaces_draft: {type: boolean}
+            below_cost: {type: boolean, description: A proposed component is lower than a known purchase rate of an admitted source.}
+            keeps_cache_read: {type: boolean, description: The official comparison has no cache-read rate.}
+        - type: object
+          additionalProperties: false
+          required: [model, reason]
+          properties:
+            model: {$ref: "#/components/schemas/TextModelId"}
+            reason: {type: string, enum: [missing_reference, outside_pool, missing_cache_read, unchanged]}
     RuleRevision: {type: string, pattern: "^(0|[1-9][0-9]{0,18})$"}
     MemberModelFlag:
       type: object
@@ -2849,9 +3705,8 @@ components:
         revision: {$ref: "#/components/schemas/RuleRevision"}
         items:
           type: array
-          minItems: 1
-          maxItems: 128
-          description: One entry for each admitted exact model ID, in ASCII order.
+          maxItems: 384
+          description: Current provider model IDs, checked or admitted text model IDs, and checked image model IDs for this source, in ASCII order.
           items: {$ref: "#/components/schemas/MemberModelFlag"}
     PoolRotationRevision: {type: string, pattern: '^[a-f0-9]{64}$', description: Opaque policy and membership revision.}
     PoolMemberOrder:
@@ -2866,7 +3721,7 @@ components:
       properties:
         scope_id: {type: string, format: uuid}
         revision: {$ref: "#/components/schemas/PoolRotationRevision"}
-        mode: {enum: [automatic, failover]}
+        mode: {enum: [automatic, round_robin, failover]}
         members:
           type: array
           maxItems: 128
@@ -2881,7 +3736,7 @@ components:
     NullablePurchaseMicros:
       type: [string, "null"]
       pattern: "^(0|[1-9][0-9]{0,18})$"
-      description: Null means no Relay cap when setting the limit. An integer string must be between 0 and 9223372036854775807 microUSD.
+      description: Null removes the configured purchase limit. An integer string must be between 0 and 9223372036854775807 microUSD.
     PurchaseLimit:
       type: object
       additionalProperties: false
@@ -2907,20 +3762,85 @@ components:
         input: {$ref: "#/components/schemas/TextPrice"}
         cached: {$ref: "#/components/schemas/TextPrice"}
         output: {$ref: "#/components/schemas/TextPrice"}
+    PublicationTime: {type: integer, minimum: 1, maximum: 253402300799, description: Unix seconds in UTC.}
+    PublicationReason: {type: string, minLength: 1, maxLength: 160, description: Trimmed internal reason without control characters.}
+    PublicationSchedule:
+      type: object
+      required: [action, effective_at_s, rates]
+      properties:
+        action: {enum: [price, withdraw]}
+        effective_at_s: {$ref: "#/components/schemas/PublicationTime"}
+        rates: {description: New rates for price; null for withdrawal.}
+      if: {properties: {action: {const: price}}}
+      then: {properties: {rates: {$ref: "#/components/schemas/TextPrices"}}}
+      else: {properties: {rates: {type: "null"}}}
+    ModelNoticeChange:
+      type: object
+      additionalProperties: false
+      required: [model, action, effective_at_s, rates]
+      properties:
+        model: {$ref: "#/components/schemas/TextModelId"}
+        action: {enum: [price, withdraw, cancel], description: Cancel includes supersession by emergency suspension.}
+        effective_at_s: {$ref: "#/components/schemas/PublicationTime"}
+        rates: {description: Only a price announcement includes rates.}
+      if: {properties: {action: {const: price}}}
+      then: {properties: {rates: {$ref: "#/components/schemas/TextPrices"}}}
+      else: {properties: {rates: {type: "null"}}}
+    OwnerModelPublication:
+      type: object
+      additionalProperties: false
+      required: [model, revision, enabled, scope_id, rates, max_input_bytes, max_output_tokens, impact, pending]
+      properties:
+        model: {$ref: "#/components/schemas/TextModelId"}
+        revision: {$ref: "#/components/schemas/Revision", description: Installation-wide commercial revision, not the supplier rule revision.}
+        enabled: {type: boolean, description: Last published enablement; not runtime availability.}
+        scope_id: {type: [string, "null"], format: uuid, description: Current unexpired tester approval, otherwise null.}
+        rates: {$ref: "#/components/schemas/TextPrices"}
+        max_input_bytes: {type: integer, minimum: 1}
+        max_output_tokens: {type: integer, minimum: 1}
+        impact:
+          type: object
+          additionalProperties: false
+          required: [workspaces, keys, reserved, holds]
+          properties:
+            workspaces: {type: integer, minimum: 0, maximum: 16}
+            keys: {type: integer, minimum: 0}
+            reserved: {type: integer, minimum: 0, description: Held requests awaiting dispatch.}
+            holds: {type: integer, minimum: 0, description: Open holds including reserved requests.}
+        pending:
+          oneOf:
+            - type: "null"
+            - allOf:
+                - {$ref: "#/components/schemas/PublicationSchedule"}
+                - required: [id, announced_at_s, reason, recipients, due]
+                  properties:
+                    id: {type: string, format: uuid}
+                    announced_at_s: {$ref: "#/components/schemas/PublicationTime"}
+                    reason: {$ref: "#/components/schemas/PublicationReason"}
+                    recipients: {type: integer, minimum: 0, maximum: 16}
+                    due: {type: boolean, description: No longer cancellable.}
     TextListing:
       type: object
       required: [model, publisher, protocol, revision, effective_at_s, rates]
       properties:
         model: {$ref: "#/components/schemas/TextModelId"}
         publisher: {$ref: "#/components/schemas/CatalogPublisher"}
-        protocol: {const: responses}
+        protocol: {enum: [responses, messages, gemini]}
         revision: {$ref: "#/components/schemas/Revision"}
         effective_at_s: {type: integer}
         rates: {$ref: "#/components/schemas/TextPrices"}
+        scheduled_change: {$ref: "#/components/schemas/PublicationSchedule"}
+        price_publication:
+          type: object
+          additionalProperties: false
+          required: [revision, effective_at_s]
+          properties:
+            revision: {$ref: "#/components/schemas/Revision", description: Effective commercial revision from a scheduled price change.}
+            effective_at_s: {$ref: "#/components/schemas/PublicationTime"}
     ModelStatusMetrics:
       type: object
       additionalProperties: false
-      required: [state, span_ms, monitored_ms, operational_ms, request_ms, requests, latency_ms, latency_samples, cache_bps, cache_samples]
+      required: [state, span_ms, monitored_ms, operational_ms, request_ms, requests, completed, latency_ms, latency_samples, cache_bps, cache_samples]
       properties:
         state: {enum: [operational, degraded, unavailable, unknown], description: Incomplete monitoring coverage is unknown. A fully covered mix of states is degraded.}
         span_ms: {type: integer, minimum: 0, description: Interval duration; the summary sums across models.}
@@ -2928,7 +3848,8 @@ components:
         operational_ms: {type: integer, minimum: 0, description: Fully operational time within the monitored duration.}
         request_ms: {type: integer, minimum: 0, description: Own logical receipt coverage since this publication and workspace creation. Zero also covers an over-limit scan.}
         requests: {type: [integer, "null"], minimum: 0, maximum: 8192, description: Null without coverage; zero is an observed count.}
-        latency_ms: {type: [integer, "null"], minimum: 0, maximum: 90000, description: Mean measured time from after reservation to a validated completion; rounded milliseconds. Null without qualifying samples. Not time to first token.}
+        completed: {type: [integer, "null"], minimum: 0, maximum: 8192, description: Requests with validated on-time completion regardless of timing availability. Null without receipt coverage.}
+        latency_ms: {type: [integer, "null"], minimum: 0, maximum: 90000, description: Mean time from dispatch preparation after reservation to validated completion in rounded milliseconds. Null without qualifying samples.}
         latency_samples: {type: integer, minimum: 0, maximum: 8192, description: Count of this workspace's measured completions in the interval or summary.}
         cache_bps: {type: [integer, "null"], minimum: 0, maximum: 10000, description: Provider-reported cache reads divided by known input in basis points.}
         cache_samples: {type: integer, minimum: 0, maximum: 8192, description: Requests with both cache reads and nonzero input observed.}
@@ -2957,9 +3878,10 @@ components:
           items:
             type: object
             additionalProperties: false
-            required: [model, metrics, history]
+            required: [model, publisher, metrics, history]
             properties:
               model: {type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$'}
+              publisher: {type: [string, "null"], pattern: '^[a-z0-9][a-z0-9_-]{0,63}$', description: Catalog publisher or null when unknown.}
               metrics: {$ref: "#/components/schemas/ModelStatusMetrics"}
               history: {type: array, minItems: 28, maxItems: 48, items: {$ref: "#/components/schemas/ModelStatusMetrics"}}
     ManagementDevice:
@@ -2972,7 +3894,7 @@ components:
         state: {enum: [pending, active, expired, revoked]}
         scope: {const: connections.read}
         read_scopes: {$ref: "#/components/schemas/DeviceReadScopes"}
-        manage_pool: {type: boolean, description: May prepare a pool review; never applies it without an owner passkey.}
+        manage_pool: {type: boolean, description: May prepare a pool review; only the owner can confirm it in the browser.}
         revision: {enum: ["1", "2", "3"]}
         expires_at_s: {type: integer, description: Approval deadline or grant expiry in Unix seconds.}
         last_used_at_s: {type: [integer, "null"], description: Last successful inventory read in Unix seconds.}
@@ -3056,28 +3978,50 @@ components:
       unevaluatedProperties: false
       required: [metrics]
       properties:
-        metrics:
-          type: object
+        metrics: {$ref: "#/components/schemas/DeviceOverviewMetrics"}
+    DeviceOverviewSeries:
+      $ref: "#/components/schemas/DeviceOverviewFields"
+      unevaluatedProperties: false
+      required: [metrics, buckets]
+      properties:
+        metrics: {$ref: "#/components/schemas/DeviceOverviewMetrics"}
+        buckets:
+          type: array
+          description: The buckets cover [as_of_ms - hours, as_of_ms) in chronological order. Exactly 24 one-hour, 7 one-day, or 30 one-day buckets. Day buckets are 24 elapsed hours. Group requests and tokens by request start and generation by terminal observation time.
+          minItems: 7
+          maxItems: 30
+          items:
+            type: object
+            additionalProperties: false
+            required: [requests, input_tokens, output_tokens, generation]
+            properties:
+              requests: {$ref: "#/components/schemas/DeviceCount"}
+              input_tokens: {oneOf: [{type: "null"}, {$ref: "#/components/schemas/DeviceCount"}], description: Measured input including cache reads. Null with no paired usage evidence.}
+              output_tokens: {oneOf: [{type: "null"}, {$ref: "#/components/schemas/DeviceCount"}], description: Measured output from the same requests as input.}
+              generation: {$ref: "#/components/schemas/DeviceOverviewGeneration"}
+    DeviceOverviewMetrics:
+      type: object
+      additionalProperties: false
+      required: [pool, generation]
+      properties:
+        pool:
+          type: [object, "null"]
+          description: Current qualification snapshot of distinct admitted sources. Null outside an active scope. Ready and busy are disjoint.
           additionalProperties: false
-          required: [pool, generation]
+          required: [members, ready, busy]
           properties:
-            pool:
-              type: [object, "null"]
-              description: Current qualification snapshot of distinct admitted sources. Null outside an active scope. Ready and busy are disjoint.
-              additionalProperties: false
-              required: [members, ready, busy]
-              properties:
-                members: {$ref: "#/components/schemas/DeviceCount"}
-                ready: {$ref: "#/components/schemas/DeviceCount"}
-                busy: {$ref: "#/components/schemas/DeviceCount"}
-            generation:
-              type: [object, "null"]
-              description: Observed visible output throughput from paced completed streams in the selected window. Null when there are no valid samples.
-              additionalProperties: false
-              required: [samples, tokens_per_second]
-              properties:
-                samples: {type: string, pattern: '^[1-9][0-9]{0,38}$'}
-                tokens_per_second: {type: number, exclusiveMinimum: 0, maximum: 1000}
+            members: {$ref: "#/components/schemas/DeviceCount"}
+            ready: {$ref: "#/components/schemas/DeviceCount"}
+            busy: {$ref: "#/components/schemas/DeviceCount"}
+        generation: {$ref: "#/components/schemas/DeviceOverviewGeneration"}
+    DeviceOverviewGeneration:
+      type: [object, "null"]
+      description: Observed visible output throughput from paced completed streams in the corresponding window. Null when there are no valid samples.
+      additionalProperties: false
+      required: [samples, tokens_per_second]
+      properties:
+        samples: {type: string, pattern: '^[1-9][0-9]{0,38}$'}
+        tokens_per_second: {type: number, exclusiveMinimum: 0, maximum: 1000}
     DeviceOverviewFields:
       type: object
       required: [hours, as_of_ms, requests, errors, token_samples, partial_tokens, total_tokens, active_requests, active_attempts]
@@ -3131,12 +4075,38 @@ components:
       required: [serving]
       properties:
         serving: {$ref: "#/components/schemas/SourceServing"}
+        trashed_at_ms: {type: integer, minimum: 1, maximum: 253402300799999, description: Time moved to trash in Unix milliseconds. Omitted outside trash.}
         endpoint: {type: string, format: uri, maxLength: 256, description: "Credential-free endpoint, present on sources added through the web form."}
         declared_models: {$ref: "#/components/schemas/DeclaredSourceModels"}
-      dependentRequired: {endpoint: [declared_models], declared_models: [endpoint]}
+        observed_catalog:
+          type: object
+          description: Last successful catalog read for this enabled route, retained until expiry. This list does not qualify models or publish offers.
+          additionalProperties: false
+          required: [revision, models]
+          properties:
+            revision: {type: string, pattern: '^[1-9][0-9]{0,18}$'}
+            models: {$ref: "#/components/schemas/ObservedModelIds"}
+            observed_at_ms: {type: integer, minimum: 1, description: Last successful read in Unix milliseconds.}
+            changes:
+              type: object
+              description: Most recent change relative to a successful read of the same route. Unchanged reads retain it.
+              additionalProperties: false
+              required: [at_ms, added, removed]
+              properties:
+                at_ms: {type: integer, minimum: 1, description: Time of the change in Unix milliseconds.}
+                added: {$ref: "#/components/schemas/ObservedModelIds"}
+                removed: {$ref: "#/components/schemas/ObservedModelIds"}
+          dependentRequired: {changes: [observed_at_ms]}
+        catalog_refresh_failed: {type: boolean, const: true, description: Latest refresh failed for the current route. Omitted after a successful read.}
+      dependentRequired: {endpoint: [declared_models], declared_models: [endpoint], observed_catalog: [endpoint], catalog_refresh_failed: [endpoint]}
       if: {properties: {credential_state: {const: revoked}}}
       then: {properties: {serving: {type: "null"}}}
       else: {properties: {serving: {type: object}}}
+    ObservedModelIds:
+      type: array
+      maxItems: 128
+      uniqueItems: true
+      items: {$ref: "#/components/schemas/DeviceModel"}
     DeclaredSourceModels:
       type: array
       description: Optional operator-supplied IDs; case-insensitive uniqueness, not verification.
@@ -3172,6 +4142,15 @@ components:
       maxLength: 4096
       pattern: '^copy1\.(?:[0-9a-f]{2})+$'
       description: Desktop review metadata and proof digests. Not a bearer.
+    SourceCopyPreview:
+      type: object
+      additionalProperties: false
+      required: [state, device_label, device_revision, plan]
+      properties:
+        state: {enum: [awaiting_approval, approved, expired, cancelled, committed]}
+        device_label: {type: string}
+        device_revision: {enum: ["1", "2", "3"]}
+        plan: {$ref: "#/components/schemas/SourceCopyPlan"}
     SourceCopyPlan:
       type: object
       additionalProperties: false
@@ -3188,10 +4167,11 @@ components:
           type: [object, "null"]
           additionalProperties: false
           required: [endpoint, authenticated]
-          description: Null means explicit direct. An assigned proxy shows only its origin.
+          description: Null means explicit direct. Proxy credentials are never included.
           properties:
             endpoint: {type: string, format: uri}
             authenticated: {type: boolean}
+            binding_id: {type: string, format: uuid, description: Opaque Desktop proxy identity scoped to this installation and pairing. Not a server proxy ID.}
     TextRule:
       type: object
       required: [id, model, source_id, source, proxy, revision, admitted, enabled, serving, ready, supply_ready, purchase, source_markup, sale_rule, draft, effective]
@@ -3285,6 +4265,26 @@ components:
         total_tokens: {type: [string, "null"], pattern: '^(0|[1-9][0-9]{0,38})$', description: Observed input plus output without double-counting cached input. Late complete counts replace original counts. Null when there are requests but no complete count pairs; zero for an empty population.}
         spend_micro_usd: {type: string, pattern: '^(0|[1-9][0-9]{0,38})$', description: "Posted inference charges minus posted request credits. No holds, top-ups, payment refunds or supplier expense."}
         unsettled: {$ref: "#/components/schemas/OverviewCount", description: Requests whose settlement remains open.}
+        activity: {$ref: "#/components/schemas/UsageActivity"}
+    UsageActivity:
+      type: object
+      additionalProperties: false
+      description: Exact sums over the selected requests, grouped by request start. Null denotes missing observations. Ratios use the summed numerators and denominators.
+      required: [input_tokens, output_tokens, cache_read_tokens, cache_input_tokens, cache_write_tokens, speed_samples,
+                 generated_tokens, generation_ms, elapsed_ms, first_token_samples, first_token_ms]
+      properties:
+        input_tokens: {$ref: "#/components/schemas/NullableUsageSum", description: Input across requests with both input and output counts; includes cached input.}
+        output_tokens: {$ref: "#/components/schemas/NullableUsageSum", description: Output over the same requests as input_tokens.}
+        cache_read_tokens: {$ref: "#/components/schemas/NullableUsageSum", description: Reported cache reads, including measured zeros.}
+        cache_input_tokens: {$ref: "#/components/schemas/NullableUsageSum", description: Input over the same requests as cache_read_tokens. Use as the cache share denominator when positive.}
+        cache_write_tokens: {$ref: "#/components/schemas/NullableUsageSum", description: Reported per-request cache-write tokens.}
+        speed_samples: {$ref: "#/components/schemas/OverviewCount", description: Completed Responses streams with verified visible text timing and final token counts.}
+        generated_tokens: {$ref: "#/components/schemas/NullableUsageSum", description: Visible output after the first token across speed_samples.}
+        generation_ms: {$ref: "#/components/schemas/NullableUsageSum", description: Milliseconds from first to last text delta across speed_samples.}
+        elapsed_ms: {$ref: "#/components/schemas/NullableUsageSum", description: Milliseconds from admission to completion across speed_samples. Add speed_samples to generated_tokens to include the first token of each response.}
+        first_token_samples: {$ref: "#/components/schemas/OverviewCount", description: Speed samples with a recorded wait for the first text token.}
+        first_token_ms: {$ref: "#/components/schemas/NullableUsageSum", description: Total milliseconds from admission to first text token across first_token_samples.}
+    NullableUsageSum: {type: [string, "null"], pattern: '^(0|[1-9][0-9]{0,38})$'}
     OperationJob:
       type: string
       enum: [request_reconciliation, usage_report_cleanup, service_notice_cleanup,
@@ -3413,12 +4413,13 @@ components:
     OwnerRequestDetail:
       type: object
       additionalProperties: false
-      required: [version, as_of_ms, receipt, workspace_id, streaming, issues, attempt, timeline, diagnostics, diagnostic_coverage]
+      required: [version, as_of_ms, receipt, workspace_id, protocol, streaming, issues, attempt, timeline, diagnostics, diagnostic_coverage]
       properties:
         version: {const: 1}
         as_of_ms: {type: integer}
         receipt: {$ref: "#/components/schemas/UsageReceipt"}
         workspace_id: {type: string, format: uuid}
+        protocol: {enum: [responses, messages, gemini], description: Wire protocol pinned by the request's offer.}
         streaming: {type: boolean}
         issues: {$ref: "#/components/schemas/OwnerRequestIssues"}
         attempt:
@@ -3507,6 +4508,7 @@ components:
         total_tokens: {type: [string, "null"], pattern: '^(0|[1-9][0-9]{0,23})$', description: Sum of available input plus output. Null for nonempty population with no totals; zero for an empty population.}
         spend_micro_usd: {type: string, pattern: '^(0|[1-9][0-9]{0,23})$', description: Posted original charges minus posted request credits, attributed to request start.}
         unsettled: {type: integer, minimum: 0, maximum: 8192, description: Requests without a posted closure.}
+        activity: {$ref: "#/components/schemas/UsageActivity"}
     UsageReceipt:
       allOf:
         - $ref: "#/components/schemas/TextReceipt"
@@ -3517,48 +4519,71 @@ components:
             usage_quality:
               enum: [final, partial, unknown]
               description: Quality of counts independent of the original charge basis. Saved late evidence can complete token counts before its credit posts.
-    RequestExecution:
-      type: string
-      enum: [reserved, dispatched, completed, incomplete, failed, uncertain]
-    TextReceipt:
-      type: object
-      required: [request_id, key_id, model, tariff_revision, started_at_s, execution, accounting, basis, input_tokens, cached_tokens, output_tokens, total_tokens, currency, precision, hold_micro_usd, charge_micro_usd, wallet_receipt_id, credit]
-      properties:
-        request_id: {type: string, format: uuid}
-        key_id: {type: string, format: uuid}
-        model: {type: string, maxLength: 128}
-        tariff_revision: {$ref: "#/components/schemas/Revision"}
-        started_at_s: {type: integer}
-        execution: {$ref: "#/components/schemas/RequestExecution"}
-        accounting: {enum: [held, pending, settled, released]}
-        basis: {enum: [provider_final, provider_partial, not_sent, policy_waiver, null]}
-        input_tokens: {$ref: "#/components/schemas/NullableAmount"}
-        cached_tokens: {$ref: "#/components/schemas/NullableAmount", description: Subset of input tokens.}
-        output_tokens: {$ref: "#/components/schemas/NullableAmount"}
-        total_tokens: {type: [string, "null"], pattern: "^(0|[1-9][0-9]{0,19})$", description: Normalized input plus output; null if either count is unknown.}
-        currency: {const: USD}
-        precision: {const: 6}
-        hold_micro_usd: {$ref: "#/components/schemas/UnsignedAmount"}
-        charge_micro_usd: {$ref: "#/components/schemas/NullableAmount", description: Charge recorded at closure before any correction; null until closure.}
-        wallet_receipt_id: {type: [string, "null"], format: uuid}
-        credit:
-          type: [object, "null"]
-          description: Posted credit for lower verified usage, separate from the original charge.
-          required: [wallet_receipt_id, amount_micro_usd]
-          properties:
-            wallet_receipt_id: {type: string, format: uuid}
-            amount_micro_usd: {type: string, pattern: "^[1-9][0-9]{0,18}$"}
+    RequestExecution: {$ref: "inference.openapi.yaml#/components/schemas/RequestExecution"}
+    TextReceipt: {$ref: "inference.openapi.yaml#/components/schemas/TextReceipt"}
     NullableAmount: {anyOf: [{$ref: "#/components/schemas/UnsignedAmount"}, {type: "null"}]}
     WalletEntry:
       type: object
       required: [id, kind, request_id, refund_id, posted_at_s, amount_micro_usd]
       properties:
         id: {type: string, format: uuid}
-        kind: {enum: [payment_credit, request_hold, request_close, request_credit, refund_hold, refund_paid, refund_release]}
+        kind: {enum: [payment_credit, request_hold, request_close, request_credit, refund_hold, refund_paid, refund_release, referral_welcome, referral_transfer, referral_reversal]}
         request_id: {type: [string, "null"], format: uuid}
         refund_id: {type: [string, "null"], format: uuid}
         posted_at_s: {type: integer}
         amount_micro_usd: {$ref: "#/components/schemas/UnsignedAmount"}
+    ReferralTotal: {type: string, pattern: "^(0|[1-9][0-9]{0,29})$"}
+    ReferralPayoutMethod:
+      type: object
+      required: [code, fee_micro_usd]
+      properties:
+        code: {enum: [card, usdt]}
+        fee_micro_usd: {$ref: "#/components/schemas/UnsignedAmount"}
+    ReferralPayout:
+      type: object
+      required: [id, method, state, amount_micro_usd, fee_micro_usd, due_at_s]
+      properties:
+        id: {type: string, format: uuid}
+        method: {enum: [card, usdt]}
+        state: {enum: [requested, processing, paid, declined, failed]}
+        amount_micro_usd: {$ref: "#/components/schemas/UnsignedAmount"}
+        fee_micro_usd: {$ref: "#/components/schemas/UnsignedAmount"}
+        due_at_s: {type: integer, minimum: 1}
+    CustomerReferrals:
+      type: object
+      required: [code, reward_bps, invited, funded, earned_micro_usd, volume_micro_usd, next_threshold_micro_usd,
+        pending_micro_usd, available_micro_usd, reserved_micro_usd, paid_micro_usd, offset_due_micro_usd, next_release_at_s, next_payout_at_s,
+        can_redeem, welcome, promo, payout_methods, payouts]
+      properties:
+        code: {type: [string, "null"], format: uuid}
+        reward_bps: {enum: [0, 500, 700, 1000]}
+        invited: {type: integer, minimum: 0}
+        funded: {type: integer, minimum: 0}
+        earned_micro_usd: {$ref: "#/components/schemas/ReferralTotal"}
+        volume_micro_usd: {$ref: "#/components/schemas/ReferralTotal"}
+        next_threshold_micro_usd: {$ref: "#/components/schemas/NullableAmount"}
+        pending_micro_usd: {$ref: "#/components/schemas/ReferralTotal"}
+        available_micro_usd: {$ref: "#/components/schemas/ReferralTotal"}
+        reserved_micro_usd: {$ref: "#/components/schemas/ReferralTotal"}
+        paid_micro_usd: {$ref: "#/components/schemas/ReferralTotal"}
+        offset_due_micro_usd: {$ref: "#/components/schemas/ReferralTotal", description: Redeemed rewards to offset against future rewards after reversals.}
+        can_redeem: {type: boolean}
+        next_release_at_s: {type: [integer, "null"], minimum: 1}
+        next_payout_at_s: {type: integer, minimum: 1}
+        welcome:
+          type: [object, "null"]
+          required: [bonus_bps, used]
+          properties:
+            bonus_bps: {type: integer, minimum: 500, maximum: 1000}
+            used: {type: boolean}
+        promo:
+          type: [object, "null"]
+          required: [code, bonus_bps]
+          properties:
+            code: {type: string, format: uuid}
+            bonus_bps: {type: integer, minimum: 700, maximum: 1000}
+        payout_methods: {type: array, maxItems: 2, items: {$ref: "#/components/schemas/ReferralPayoutMethod"}}
+        payouts: {type: array, maxItems: 8, items: {$ref: "#/components/schemas/ReferralPayout"}}
     BrowserSession:
       type: object
       additionalProperties: false
@@ -3571,18 +4596,49 @@ components:
     OwnKey:
       type: object
       additionalProperties: false
-      required: [id, operation_id, name, prefix, status, replaces_key_id, expires_at_s]
+      required: [id, operation_id, name, prefix, status, replaces_key_id, expires_at_s, last_request_at_s]
       properties:
         id: {type: string, format: uuid}
         operation_id: {type: string, format: uuid}
         name: {type: string, minLength: 1, maxLength: 80}
         prefix: {type: string, pattern: "^rlk_[0-9a-f]{12}$"}
-        status: {type: string, enum: [active, revoked, expired]}
+        status: {type: string, enum: [active, paused, revoked, expired]}
         replaces_key_id: {type: [string, "null"], format: uuid}
         expires_at_s: {type: integer}
+        last_request_at_s: {type: [integer, "null"], description: Start of the latest recorded inference request for this key in Unix seconds. Null when no request is recorded.}
+    CustomerMethodId:
+      oneOf:
+        - {type: string, enum: [google, telegram]}
+        - {type: string, format: uuid}
     Csrf: {type: string, pattern: "^[a-f0-9]{64}$"}
     PrivateMode: {type: string, enum: [setup, qualification, maintenance]}
     Revision: {type: string, pattern: "^[1-9][0-9]{0,18}$"}
+    ServiceReadiness:
+      type: object
+      additionalProperties: false
+      required: [mode, revision, schema_version, observed_at_ms, identity_configured, checks]
+      properties:
+        mode: {$ref: "#/components/schemas/PrivateMode"}
+        revision: {$ref: "#/components/schemas/Revision"}
+        schema_version: {type: integer, minimum: 1}
+        observed_at_ms: {type: integer, format: int64, minimum: 1}
+        identity_configured: {type: boolean}
+        checks:
+          type: array
+          minItems: 9
+          maxItems: 9
+          description: One result per check ID. Test publication and sandbox checkout are not public-launch evidence.
+          items:
+            type: object
+            additionalProperties: false
+            required: [check_id, status, reason_code]
+            properties:
+              check_id: {enum: [database, owner, test_access, public_entry, capacity, payments, protection, recovery, funded_journey]}
+              status: {enum: [not_configured, pending, passed, expired]}
+              reason_code:
+                enum: [schema_matches, owner_session_verified, identity_missing, test_access_needed, test_access_expired, test_access_approved, public_https_missing, edge_unverified, offer_needed, test_offer_only, merchant_needed, sandbox_only, limits_unverified, restore_unverified, journey_unverified]
+              checked_at_ms: {type: integer, format: int64, minimum: 1, description: Unix milliseconds for a passed or expired observation.}
+              valid_until_ms: {type: integer, format: int64, minimum: 1, description: Original expiry of the observed test scope.}
     CustomerAccessCase:
       type: object
       required: [workspace_id, state, revision, last_change]
@@ -3615,21 +4671,49 @@ components:
     OwnerActionChallenge:
       type: object
       additionalProperties: false
-      required: [ceremony_id, options]
+      description: >
+        Single-use confirmation for the stored command in its originating owner session; expires within three minutes.
+        A passkey sign-in (without 2FA) or a verified local 2FA code is recent for five minutes in that session.
+        A provider sign-in without 2FA does not establish recent verification.
+        If verification is not recent and 2FA is off, preparation returns 403 owner_recent_sign_in_required.
+      required: [confirmation_id, method]
       properties:
-        ceremony_id: {type: string, format: uuid}
-        options:
-          type: object
-          required: [publicKey]
-          properties:
-            publicKey:
-              type: object
-              required: [challenge, userVerification]
-              properties:
-                challenge: {type: string}
-                userVerification: {const: required}
+        confirmation_id: {type: string, format: uuid}
+        method: {type: string, enum: [recent_verification, totp]}
     UnsignedAmount: {type: string, pattern: "^(0|[1-9][0-9]{0,18})$"}
     PublicLink: {type: string, format: uri, maxLength: 2048, pattern: "^https://"}
+    PublicModelPrice:
+      type: object
+      additionalProperties: false
+      required: [model, revision, effective_at_s, rates, official]
+      properties:
+        model: {$ref: "#/components/schemas/TextModelId"}
+        revision: {type: string, pattern: "^[1-9][0-9]{0,18}$", description: Commercial publication revision.}
+        effective_at_s: {$ref: "#/components/schemas/PublicationTime"}
+        rates:
+          type: object
+          additionalProperties: false
+          required: [input, output]
+          properties:
+            input: {$ref: "#/components/schemas/TextPrice"}
+            output: {$ref: "#/components/schemas/TextPrice"}
+        official:
+          type: [object, "null"]
+          description: Operator-verified, unexpired comparison for the same text model and equivalent unit; not purchase cost.
+          additionalProperties: false
+          required: [input, output, source, discount_tenths]
+          properties:
+            input: {$ref: "#/components/schemas/TextPrice"}
+            output: {$ref: "#/components/schemas/TextPrice"}
+            source: {$ref: "#/components/schemas/PublicLink"}
+            discount_tenths:
+              type: object
+              additionalProperties: false
+              required: [input, output]
+              description: Percent savings in tenths, rounded down independently. Null if there is no displayable saving.
+              properties:
+                input: {type: [integer, "null"], minimum: 1, maximum: 1000}
+                output: {type: [integer, "null"], minimum: 1, maximum: 1000}
     Meta:
       type: object
       additionalProperties: false
@@ -3658,12 +4742,13 @@ components:
         custom_amount: {type: boolean}
     CheckoutQuote:
       type: object
-      required: [id, method_id, currency, credit_micro_usd, payable_minor, fee_minor, expires_at_s]
+      required: [id, method_id, currency, credit_micro_usd, payable_minor, fee_minor, expires_at_s, welcome_bonus_micro_usd]
       properties:
         id: {type: string, format: uuid}
         method_id: {type: string, format: uuid}
         currency: {const: USD}
         credit_micro_usd: {$ref: "#/components/schemas/CheckoutCredit"}
+        welcome_bonus_micro_usd: {$ref: "#/components/schemas/UnsignedAmount", description: Estimated noncash bonus. Posted only on an eligible live payment. Zero in sandbox.}
         payable_minor: {type: string, pattern: '^[1-9][0-9]{0,6}$', description: USD cents}
         fee_minor: {type: string, pattern: '^(0|[1-9][0-9]{0,6})$', description: USD cents}
         expires_at_s: {type: integer}
@@ -3734,9 +4819,111 @@ components:
       required: [ceremony_id, step, options]
       properties:
         ceremony_id: {type: string, format: uuid}
-        step: {enum: [verify, create, confirm]}
+        step: {enum: [create, confirm]}
         options: {$ref: "#/components/schemas/Options"}
+    OwnerPasskeyChangeApplied:
+      type: object
+      additionalProperties: false
+      required: [step, session_ended]
+      properties:
+        step: {enum: [added, revoked]}
+        session_ended: {type: boolean, const: false}
+    OwnerSignedIn:
+      type: object
+      additionalProperties: false
+      required: [signed_in]
+      properties:
+        signed_in: {const: true}
+        destination: {type: string, description: Present on external sign-in completion; allowlisted same-site admin path.}
+    OwnerIdentityProvider:
+      type: string
+      enum: [google, telegram]
+    OwnerIdentityAuthorization:
+      type: object
+      additionalProperties: false
+      required: [authorization_url]
+      properties: {authorization_url: {type: string, format: uri}}
+    OwnerIdentityApplied:
+      type: object
+      additionalProperties: false
+      required: [applied]
+      properties: {applied: {const: true}}
+    OwnerTotpCode:
+      type: string
+      writeOnly: true
+      pattern: "^[0-9]{6}$"
+    OwnerTotpEnrollment:
+      type: object
+      additionalProperties: false
+      required: [enrollment_id, current_code_required, setup]
+      properties:
+        enrollment_id: {type: string, format: uuid}
+        current_code_required: {type: boolean}
+        setup:
+          description: Null when turning off 2FA. The secret and QR are equivalent setup material; do not retain them.
+          type: [object, "null"]
+          additionalProperties: false
+          required: [secret, qr]
+          properties:
+            secret: {type: string, pattern: "^[A-Z2-7]{32}$"}
+            qr:
+              type: object
+              additionalProperties: false
+              required: [size, modules]
+              properties:
+                size: {type: integer, minimum: 21, maximum: 177}
+                modules: {type: string, pattern: "^[01]+$", maxLength: 31329, description: Row-major QR modules; length is size squared.}
   requestBodies:
+    PublisherPriceDraftCommand:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [publisher, discount_bps, expected_revision]
+            properties:
+              publisher: {$ref: "#/components/schemas/PriceDraftPublisher"}
+              discount_bps: {$ref: "#/components/schemas/PriceDraftDiscount"}
+              expected_revision: {$ref: "#/components/schemas/PriceDraftRevision"}
+    ModelPublicationCommand:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [operation_id, model, expected_revision, change]
+            properties:
+              operation_id: {type: string, format: uuid}
+              model: {$ref: "#/components/schemas/TextModelId"}
+              expected_revision: {$ref: "#/components/schemas/Revision", description: Exact current commercial revision.}
+              change:
+                oneOf:
+                  - type: object
+                    additionalProperties: false
+                    required: [action, scope_id, review_revision, effective_at_s, reason, rates]
+                    properties:
+                      action: {const: price}
+                      scope_id: {type: string, format: uuid}
+                      review_revision: {$ref: "#/components/schemas/Revision", description: Exact reviewed selling revision.}
+                      effective_at_s: {$ref: "#/components/schemas/PublicationTime"}
+                      reason: {$ref: "#/components/schemas/PublicationReason"}
+                      rates: {$ref: "#/components/schemas/TextPrices"}
+                  - type: object
+                    additionalProperties: false
+                    required: [action, scope_id, effective_at_s, reason]
+                    properties:
+                      action: {const: withdraw}
+                      scope_id: {type: string, format: uuid}
+                      effective_at_s: {$ref: "#/components/schemas/PublicationTime"}
+                      reason: {$ref: "#/components/schemas/PublicationReason"}
+                  - type: object
+                    additionalProperties: false
+                    required: [action, plan_id]
+                    properties:
+                      action: {const: cancel}
+                      plan_id: {type: string, format: uuid, description: ID of the pending announcement, distinct from this command's operation ID.}
     PoolRotationChange:
       required: true
       content:
@@ -3749,7 +4936,7 @@ components:
               operation_id: {type: string, format: uuid}
               scope_id: {type: string, format: uuid}
               expected_revision: {$ref: "#/components/schemas/PoolRotationRevision"}
-              mode: {enum: [automatic, failover]}
+              mode: {enum: [automatic, round_robin, failover]}
               member_order:
                 $ref: "#/components/schemas/PoolMemberOrder"
                 description: A complete order of current members. Failover requires at least one. Automatic retains the read order.
@@ -3769,8 +4956,8 @@ components:
               changes:
                 type: array
                 minItems: 1
-                maxItems: 128
-                description: Only changed flags. Model IDs must be distinct, case-sensitive and currently admitted on this source.
+                maxItems: 384
+                description: Only changed flags. Exact model IDs must be distinct and still present in this source's editable list at confirmation.
                 items: {$ref: "#/components/schemas/MemberModelFlag"}
     SourceServingChange:
       required: true
@@ -3862,6 +5049,19 @@ components:
             description: PublicKeyCredential.toJSON() from the matching ceremony, at most 64 KiB.
             required: [type, id, rawId, response]
             properties: {type: {const: public-key}, id: {type: string}, rawId: {type: string}, response: {type: object}}
+    OwnerConfirmation:
+      required: true
+      description: >
+        Send an empty object for recent_verification or a six-digit authenticator code for totp.
+        Invalid codes may be retried within the attempt's limit. The code is accepted once across sessions.
+        The stored command cannot be changed here.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            properties:
+              code: {anyOf: [{$ref: "#/components/schemas/OwnerTotpCode"}, {type: "null"}]}
   responses:
     ModelDisplayOrder:
       description: Canonical publisher blocks and exact model IDs, including unpublished and disabled models in the current tester inventory.
@@ -3879,6 +5079,14 @@ components:
             allOf:
               - {$ref: "#/components/schemas/Envelope"}
               - properties: {data: {$ref: "#/components/schemas/CustomerAccessReceipt"}}
+    ReferralAcknowledgement:
+      description: Applied or an identical replay.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - {$ref: "#/components/schemas/Envelope"}
+              - properties: {data: {required: [applied], properties: {applied: {const: true}}}}
     OwnerActionReceipt:
       description: Original committed acknowledgement. Read current state separately.
       content:
@@ -3888,7 +5096,7 @@ components:
               - {$ref: "#/components/schemas/Envelope"}
               - properties: {data: {$ref: "#/components/schemas/OwnerActionReceipt"}}
     OwnerActionOptions:
-      description: Passkey options requiring user verification, or the original receipt for a committed operation.
+      description: Prepared confirmation, or the original receipt for a committed operation.
       content:
         application/json:
           schema:
@@ -3916,7 +5124,7 @@ components:
               - {$ref: "#/components/schemas/Envelope"}
               - properties: {data: {$ref: "#/components/schemas/OwnerRequestPage"}}
     WebSourceReceipt:
-      description: Saved outside the pool, pending, or not saved. No credentials or approval material.
+      description: Saved outside the pool, pending, cancelled, or not saved. No credentials or approval material.
       content:
         application/json:
           schema:
@@ -3928,7 +5136,7 @@ components:
                     additionalProperties: false
                     required: [state, operation_id]
                     properties:
-                      state: {enum: [saved, pending, not_saved]}
+                      state: {enum: [saved, pending, cancelled, not_saved]}
                       operation_id: {type: string, format: uuid}
                       source_id: {type: string, format: uuid}
                     if: {properties: {state: {const: saved}}}
@@ -3951,6 +5159,7 @@ components:
                       device_id: {type: string, format: uuid}
                       operation_id: {type: string, format: uuid}
                       state: {enum: [awaiting_approval, approved, expired, committed, conflict]}
+                      reuse_proxy: {const: true, description: Approved status only; a saved proxy exists for this pairing and binding. The commit still checks exact credentials.}
     Error:
       description: Safe failure. Unregistered routes return 404; wrong API methods return 405.
       content:

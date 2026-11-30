@@ -10,6 +10,23 @@ pub enum ImportRoute<T> {
     Proxy(T),
 }
 
+pub(super) enum ProxyInput<'a> {
+    Private(&'a [u8]),
+    Shared {
+        device: Uuid,
+        binding: Uuid,
+        url: &'a [u8],
+    },
+}
+
+impl ProxyInput<'_> {
+    fn url(&self) -> &[u8] {
+        match self {
+            Self::Private(url) | Self::Shared { url, .. } => url,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProvisionResult {
     Created,
@@ -56,7 +73,7 @@ impl Vault {
                 ))
             }
         };
-        let proxy = proxy.as_ref().map(|p| p.as_bytes());
+        let proxy = proxy.as_ref().map(|p| ProxyInput::Private(p.as_bytes()));
         let mut tx = lock(&self.pool, true).await?;
         let result = self
             .stage_api(&mut tx, operation, source, provider, proxy)
@@ -74,7 +91,7 @@ impl Vault {
         operation: Uuid,
         source: Uuid,
         provider: &[u8],
-        proxy: Option<&[u8]>,
+        proxy: Option<ProxyInput<'_>>,
     ) -> Result<ProvisionResult> {
         if operation.is_nil()
             || source.is_nil()
@@ -84,9 +101,12 @@ impl Vault {
             return Err(Error::Invalid);
         }
         self.files.bind_marker(Some(&self.marker))?;
-        let tag = self
-            .files
-            .provision_tag(operation, source, provider, proxy)?;
+        let tag = self.files.provision_tag(
+            operation,
+            source,
+            provider,
+            proxy.as_ref().map(ProxyInput::url),
+        )?;
         let prior = sqlx::query_scalar::<_, Vec<u8>>(
             "SELECT payload_tag FROM relay_hosted.static_source_provisions
              WHERE installation_id=$1 AND operation_id=$2",
@@ -109,11 +129,22 @@ impl Vault {
                 return Err(Error::Conflict);
             }
         }
+        match &proxy {
+            Some(ProxyInput::Private(url)) => {
+                self.put_slot(tx, source, Purpose::Proxy, 0, url).await?;
+            }
+            Some(ProxyInput::Shared {
+                device,
+                binding,
+                url,
+            }) => {
+                self.attach_shared_proxy(tx, source, *device, *binding, url)
+                    .await?
+            }
+            None => (),
+        }
         self.put_slot(tx, source, Purpose::Provider, 0, provider)
             .await?;
-        if let Some(bytes) = proxy {
-            self.put_slot(tx, source, Purpose::Proxy, 0, bytes).await?;
-        }
         sqlx::query(
             "INSERT INTO relay_hosted.static_source_provisions
              (installation_id,operation_id,source_id,proxied,payload_tag) VALUES ($1,$2,$3,$4,$5)",

@@ -3,7 +3,8 @@ use super::*;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Window {
-    hours: Option<i32>,
+    #[serde(default)]
+    hours: Period,
 }
 
 pub(super) async fn read(State(s): State<App>, h: HeaderMap, RawQuery(raw): RawQuery) -> Response {
@@ -18,30 +19,19 @@ pub(super) async fn read(State(s): State<App>, h: HeaderMap, RawQuery(raw): RawQ
             "Invalid status period.",
         )
     };
-    let query = raw.as_deref().unwrap_or("");
-    if query.len() > 32 {
-        return bad();
-    }
-    let Ok(window) = serde_urlencoded::from_str::<Window>(query) else {
+    let Ok(Window {
+        hours: period @ (Period::Day | Period::Week),
+    }) = http::parse_bounded_query(raw.as_deref(), 32)
+    else {
         return bad();
     };
-    let hours = window.hours.unwrap_or(24);
-    if !matches!(hours, 24 | 168) {
-        return bad();
-    }
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return identity::unavailable();
-    }
-    match sqlx::query_scalar::<_, Option<Value>>(
-        "SELECT relay_hosted.customer_model_status($1,$2,$3,$4,$5)",
-    )
-    .bind(&s.origin)
-    .bind(a.provider)
-    .bind(a.binding)
-    .bind(a.session.as_ref())
-    .bind(hours)
-    .fetch_one(&s.pool)
-    .await
+    match a
+        .closed_read(db::current_installation_query!(closed
+            "relay_hosted.customer_model_status($1,$4,$5,$6,$7)"
+        ))
+        .bind(period.hours())
+        .fetch_one(&s.pool)
+        .await
     {
         Ok(Some(data)) if data.get("items").is_some() => http::success(data),
         Ok(None) => identity::denied(),

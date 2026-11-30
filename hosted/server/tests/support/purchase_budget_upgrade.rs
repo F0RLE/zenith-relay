@@ -234,11 +234,23 @@ pub async fn check(db: &PgPool, origin: &str, offer: Uuid, late: (Uuid, Uuid)) {
 async fn check_scope(db: &PgPool, origin: &str, source: Uuid, template: Uuid) {
     let mut tx = db.begin().await.unwrap();
     let other = Uuid::new_v4();
+    let frame = zenith_relay_vault_envelope::Envelope::Hosted(b"purchase budget fixture")
+        .seal(&[25; 32], b"fixture")
+        .unwrap();
     sqlx::query(
-        "INSERT INTO relay_hosted.connection_secret_slots
-         SELECT installation_id,$1,'provider',1,gen_random_uuid(),decode(repeat('25',32),'hex') FROM relay_hosted.vault_bindings",
+        "WITH sealed AS (
+            INSERT INTO relay_hosted.vault_recovery_frames
+            SELECT installation_id,sha256($2::bytea),$2 FROM relay_hosted.vault_bindings
+            RETURNING installation_id,manifest_digest
+         )
+         INSERT INTO relay_hosted.connection_secret_slots
+         SELECT installation_id,$1,'provider',1,gen_random_uuid(),manifest_digest FROM sealed",
     )
-    .bind(other).execute(&mut *tx).await.unwrap();
+    .bind(other)
+    .bind(frame)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
     sqlx::query(
         "WITH stock AS (
              INSERT INTO relay_hosted.text_inventory(id,scope_id,source_id,provider_revision,proxy_revision,uses_proxy,

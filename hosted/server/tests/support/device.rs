@@ -26,7 +26,6 @@ pub(super) async fn pair(
     let code = k.approval_code();
     let other = DeviceKey::generate(target).unwrap();
     assert_ne!(other.approval_code(), code);
-    super::age_current_passkey(db).await;
     fs::write(dir.join("device-review"), &code).unwrap();
     checkpoint(browser, &dir.join("device-approved")).await;
     assert!(k.connections(None).await.unwrap().items.is_empty());

@@ -1,8 +1,6 @@
 use super::*;
 use axum::extract::Path;
-use confirmation::{Approval, Context};
 use serde::Deserialize;
-use serde_json::{Value, json};
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -22,7 +20,7 @@ struct Command {
     command: Action,
 }
 
-pub(super) struct Change {
+struct Change {
     id: Uuid,
     command: Command,
 }
@@ -48,29 +46,21 @@ impl Change {
         Some(Self { id, command })
     }
 
-    async fn apply(
-        &self,
-        s: &App,
-        tag: &hmac::Tag,
-        approval: Option<(&Context, &Approval)>,
-    ) -> sqlx::Result<String> {
+    async fn apply(&self, s: &App, tag: &hmac::Tag) -> sqlx::Result<String> {
         let (verb, title, message) = match &self.command.command {
             Action::Save { title, message } => ("save", Some(title), Some(message)),
             Action::Publish {} => ("publish", None, None),
             Action::Discard {} => ("discard", None, None),
         };
-        let query = sqlx::query_scalar(
-            "SELECT relay_hosted.change_service_notice($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
-        )
-        .bind(&s.origin)
-        .bind(tag.as_ref())
-        .bind(self.id)
-        .bind(self.command.operation_id)
-        .bind(self.command.expected_revision)
-        .bind(verb)
-        .bind(title)
-        .bind(message);
-        confirmation::bind_proof(query, approval)
+        sqlx::query_scalar("SELECT relay_hosted.change_service_notice($1,$2,$3,$4,$5,$6,$7,$8)")
+            .bind(&s.origin)
+            .bind(tag.as_ref())
+            .bind(self.id)
+            .bind(self.command.operation_id)
+            .bind(self.command.expected_revision)
+            .bind(verb)
+            .bind(title)
+            .bind(message)
             .fetch_one(&s.pool)
             .await
     }
@@ -95,76 +85,30 @@ fn invalid() -> Response {
 }
 
 pub(super) async fn list(State(s): State<App>, headers: HeaderMap) -> Response {
-    let (Some(admin), Some(token)) = (&s.auth, browser::cookie(&headers, SESSION)) else {
-        return denied();
-    };
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    match sqlx::query_scalar::<_, Option<Value>>("SELECT relay_hosted.owner_service_notices($1,$2)")
-        .bind(&s.origin)
-        .bind(admin.tag(b"session-v1", &token).as_ref())
-        .fetch_one(&s.pool)
-        .await
-    {
-        Ok(Some(items)) => http::success(items),
-        Ok(None) => denied(),
-        Err(_) => unavailable(),
-    }
+    owner_projection(
+        &s,
+        &headers,
+        db::current_installation_query!(closed "relay_hosted.owner_service_notices($1,$4)"),
+        None,
+    )
+    .await
 }
 
-pub(super) async fn change(State(s): State<App>, Path(id): Path<String>, req: Request) -> Response {
-    prepare(&s, &id, req, false).await
-}
-
-pub(super) async fn options(
+pub(super) async fn change(
     State(s): State<App>,
     Path(id): Path<String>,
     req: Request,
-) -> Response {
-    prepare(&s, &id, req, true).await
-}
-
-async fn prepare(s: &App, id: &str, req: Request, issue_options: bool) -> Response {
-    let tag = match owner_mutation(s, req.headers()) {
-        Ok(tag) => tag,
-        Err(error) => return error.response(),
-    };
-    let Some(change) = Change::parse(id, req).await else {
-        return invalid();
-    };
-    if issue_options && !matches!(change.command.command, Action::Publish {}) {
-        return invalid();
-    }
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    let result = change.apply(s, &tag, None).await;
-    if issue_options && matches!(result.as_deref(), Ok("fresh_required")) {
-        let admin = s.auth.as_ref().expect("authenticated");
-        return confirmation::start(s, &admin.notice_publications, tag, change).await;
-    }
-    respond(result, change.command.operation_id)
-}
-
-pub(super) async fn verify(State(s): State<App>, Path(id): Path<String>, req: Request) -> Response {
-    let Some(admin) = &s.auth else {
-        return denied();
-    };
-    let (change, ctx, proof) =
-        match confirmation::verify(&s, &admin.notice_publications, &id, req).await {
-            Ok(verified) => verified,
-            Err(error) => return error.response(),
-        };
-    let result = change.apply(&s, &ctx.tag, Some((&ctx, &proof))).await;
-    respond(result, change.command.operation_id)
+) -> http::ResponseResult {
+    let (tag, change) = confirmation::prepare_closed_change(&s, req, |req| async move {
+        Change::parse(&id, req).await.ok_or_else(invalid)
+    })
+    .await?;
+    let result = change.apply(&s, &tag).await;
+    Ok(respond(result, change.command.operation_id))
 }
 
 fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
     match result.as_deref() {
-        Ok("applied") => http::success(json!({"applied": true, "operation_id": operation_id})),
-        Ok("denied") => denied(),
-        Ok("invalid") => invalid(),
         Ok("conflict") => http::error(
             StatusCode::CONFLICT,
             "notice_changed",
@@ -180,7 +124,7 @@ fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
             "notice_capacity",
             "Notification limit reached.",
         ),
-        Ok(code) => confirmation::error(code).unwrap_or_else(unavailable),
+        Ok(code) => confirmation::mutation_response(code, operation_id, invalid),
         Err(_) => unavailable(),
     }
 }
@@ -188,6 +132,7 @@ fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn accepts_plain_text_but_rejects_control_characters_and_foreign_fields() {

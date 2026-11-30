@@ -41,17 +41,6 @@ pub(super) async fn checkpoint(browser: &mut Process, path: &Path) {
     .expect("customer journey timed out");
 }
 
-pub(super) async fn age_current_passkey(db: &PgPool) {
-    let aged = sqlx::query(
-        "UPDATE relay_hosted.admin_sessions SET created_at=created_at-interval '3 minutes'
-         WHERE verifier=(SELECT verifier FROM relay_hosted.admin_sessions ORDER BY created_at DESC LIMIT 1)",
-    )
-    .execute(db)
-    .await
-    .unwrap();
-    assert_eq!(aged.rows_affected(), 1);
-}
-
 pub async fn journey(with_inference: bool) {
     let c = Cluster::new();
     let admin = PgPool::connect(&c.dsn("fixture_boot")).await.unwrap();
@@ -83,7 +72,8 @@ pub async fn journey(with_inference: bool) {
         .replace("# support = ", "support = ")
         + &format!(
             "\n[customer_oidc]\nid=\"{provider}\"\nissuer=\"{issuer}\"\nclient_id=\"relay-fixture\"\n\
-         authorization_endpoint=\"{issuer}/authorize\"\ntoken_endpoint=\"{issuer}/token\"\njwks_uri=\"{issuer}/keys\"\n"
+         authorization_endpoint=\"{issuer}/authorize\"\ntoken_endpoint=\"{issuer}/token\"\njwks_uri=\"{issuer}/keys\"\n\
+         show_as_email=true\n"
         );
     if with_inference {
         toml.push_str(
@@ -129,7 +119,9 @@ pub async fn journey(with_inference: bool) {
         fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).unwrap();
     }
     let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let dist = web.join("dist");
+    let dist = std::env::var_os("RELAY_HOSTED_TEST_WEB")
+        .filter(|path| Path::new(path).is_absolute())
+        .map_or_else(|| web.join("dist"), Into::into);
     let http = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(3))
@@ -177,6 +169,10 @@ pub async fn journey(with_inference: bool) {
         Process(
             c.cli("fixture_runtime", &cfg)
                 .env("ZENITH_RELAY_HOSTED_DIGEST_KEY_FILE", &key_file)
+                .env(
+                    "ZENITH_RELAY_HOSTED_REFERRAL_BPS",
+                    if with_inference { "0" } else { "500" },
+                )
                 .arg("serve")
                 .arg("--web-dist")
                 .arg(&dist)
@@ -196,7 +192,6 @@ pub async fn journey(with_inference: bool) {
     ).fetch_one(&admin)
     };
     assert_eq!(counts().await.unwrap(), (1, 0, 0, 2));
-    age_current_passkey(&admin).await;
     fs::write(exchange.join("approve"), []).unwrap();
     let runtime = db::connect(&config, &c.dsn("fixture_runtime"))
         .await
@@ -217,7 +212,9 @@ pub async fn journey(with_inference: bool) {
     assert_eq!(counts().await.unwrap(), (3, 2, 2, 0));
     let confirmations = || {
         sqlx::query_as::<_, (i64, i64)>(
-            "SELECT count(*),count(confirmed_by_passkey_id) FROM relay_hosted.configuration_revisions",
+            "SELECT count(*),count(a.id) FROM relay_hosted.configuration_revisions c
+             LEFT JOIN relay_hosted.owner_action_approvals a ON a.id=c.approval_id AND a.operation_id=c.id
+             AND a.purpose='service_transition' AND a.consumed_at IS NOT NULL",
         )
         .fetch_one(&admin)
     };
@@ -411,12 +408,15 @@ pub async fn journey(with_inference: bool) {
             .unwrap(),
         Some(a)
     );
-    // A changed key must fail the startup binding check, not merely the occupied port.
+    // Release the control lease before testing startup with the wrong key.
+    drop(server);
     fs::write(&key_file, [57; 32]).unwrap();
     let wrong_key = c
         .cli("fixture_runtime", &cfg)
         .env("ZENITH_RELAY_HOSTED_DIGEST_KEY_FILE", &key_file)
         .arg("serve")
+        .arg("--web-dist")
+        .arg(&dist)
         .output()
         .unwrap();
     assert!(!wrong_key.status.success());
@@ -425,7 +425,6 @@ pub async fn journey(with_inference: bool) {
             .contains("customer identity registration or digest key does not match")
     );
     fs::write(&key_file, [31; 32]).unwrap();
-    drop(server);
     let mut server = serve();
     support::ready(&mut server, &http, &config_url).await;
     let inventory = paired.connections(None).await.unwrap();
@@ -461,9 +460,11 @@ pub async fn journey(with_inference: bool) {
             .unwrap(),
         None
     );
-    let changes: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT action,expected_revision FROM relay_hosted.customer_access_changes
-         WHERE workspace_id=$1 ORDER BY expected_revision",
+    let changes: Vec<(String, i64, bool)> = sqlx::query_as(
+        "SELECT c.action,c.expected_revision,a.id IS NOT NULL FROM relay_hosted.customer_access_changes c
+         LEFT JOIN relay_hosted.owner_action_approvals a ON a.id=c.approval_id AND a.operation_id=c.operation_id
+         AND a.owner_id=c.actor_id AND a.purpose='customer_access' AND a.consumed_at IS NOT NULL
+         WHERE c.workspace_id=$1 ORDER BY c.expected_revision",
     )
     .bind(a)
     .fetch_all(&admin)
@@ -472,9 +473,9 @@ pub async fn journey(with_inference: bool) {
     assert_eq!(
         changes,
         [
-            ("suspend".into(), 1),
-            ("reinstate".into(), 2),
-            ("close".into(), 3)
+            ("suspend".into(), 1, true),
+            ("reinstate".into(), 2, true),
+            ("close".into(), 3, true)
         ]
     );
     let session_count = || {
@@ -482,11 +483,22 @@ pub async fn journey(with_inference: bool) {
             .fetch_one(&admin)
     };
     let sessions_before_expiry = session_count().await.unwrap();
+    let candidates_after_pause = if with_inference {
+        fs::write(exchange.join("check-maintenance"), []).unwrap();
+        checkpoint(&mut browser, &exchange.join("maintenance-read")).await;
+        assert_eq!(counts().await.unwrap(), (3, 2, 2, 2));
+        2
+    } else {
+        0
+    };
     sqlx::query("UPDATE relay_hosted.configuration_revisions SET expires_at=created_at WHERE mode='qualification'")
         .execute(&admin).await.unwrap();
     fs::write(exchange.join("scope-expired"), []).unwrap();
     checkpoint(&mut browser, &exchange.join("paused")).await;
-    assert_eq!(session_count().await.unwrap(), sessions_before_expiry);
+    assert_eq!(
+        session_count().await.unwrap(),
+        sessions_before_expiry + i64::from(with_inference)
+    );
     assert_eq!(confirmations().await.unwrap(), (2, 2));
     assert_eq!(
         paired.connections(None).await.err(),
@@ -494,7 +506,7 @@ pub async fn journey(with_inference: bool) {
     );
     device::assert_revoked(&paired).await;
     assert!(browser.0.wait().unwrap().success());
-    assert_eq!(counts().await.unwrap(), (3, 2, 2, 0));
+    assert_eq!(counts().await.unwrap(), (3, 2, 2, candidates_after_pause));
     if with_inference {
         payment::assert_wallet(&admin, a, 8_799_400, 14).await;
     } else {

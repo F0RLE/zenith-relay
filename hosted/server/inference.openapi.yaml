@@ -1,18 +1,25 @@
 openapi: 3.1.0
-info: {title: Relay Hosted restricted text worker, version: "1"}
+info:
+  title: Inference API
+  version: "1"
+  description: >-
+    Text generation, token counts, Gemini cache JSON bodies and Responses WebSocket turns
+    allow up to 65,536 JSON values per payload, including nested values. Exceeding this budget
+    returns relay_invalid_request (400), separately from the byte limit.
 servers:
-  - url: "http://127.0.0.1:{port}"
-    description: Separate serve-text listener, never the web server.
-    variables: {port: {default: "8444", description: Match the explicit worker bind.}}
+  - url: /
+    description: Your installation's origin.
 security: [{inferenceKey: []}]
 paths:
   /v1/models:
     get:
       operationId: listQualifiedModels
-      description: Effective published model IDs in the active key's tester scope. No upstream requests.
+      description: >-
+        Shared model catalog for Responses, Messages and Gemini. Use your dashboard API key as a Bearer token.
+        Select the model by wire_api. Listing does not imply streaming support.
       responses:
         "200":
-          description: Empty when no current route is published.
+          description: Models available to this key, in the installation's display order.
           content:
             application/json:
               schema:
@@ -20,82 +27,2272 @@ paths:
                 required: [object, data]
                 properties:
                   object: {const: list}
-                  data: {type: array, maxItems: 128, items: {type: object, required: [id, object], properties: {id: {type: string}, object: {const: model}}}}
-        "401": {$ref: "#/components/responses/Refusal"}
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, object, max_input_bytes, max_output_tokens]
+                      properties:
+                        id: {$ref: "#/components/schemas/PublishedModelId"}
+                        object: {const: model}
+                        wire_api: {enum: [messages, gemini], description: Omitted for OpenAI Responses.}
+                        max_input_bytes:
+                          type: integer
+                          minimum: 1
+                          maximum: 4194304
+                          description: Published input bound. Counts normalized JSON, or just the text bytes for plain Responses without instructions or cache policy. Continued and cached context can also consume the route's budget.
+                        max_output_tokens:
+                          type: integer
+                          minimum: 1
+                          maximum: 1000000
+                          description: Maximum output token budget accepted for this model.
+                        cache_write: {$ref: "#/components/schemas/CacheWriteTerms"}
+                        message_threads: {$ref: "#/components/schemas/MessagesThreadModes"}
+                        cached_contents: {$ref: "#/components/schemas/GeminiCacheTerms"}
+                        count_tokens:
+                          type: boolean
+                          const: true
+                          description: Native text token counting is available for this key. Omitted when unavailable.
+                        websocket:
+                          type: array
+                          description: Currently qualified upstream WebSocket profiles. Choose one profile covering all requested features and TTLs; do not combine profiles.
+                          items: {$ref: "#/components/schemas/ResponsesWebSocketProfile"}
+        "401": {$ref: "#/components/responses/InvalidKey"}
+        "429": {$ref: "#/components/responses/ReadBusy"}
+        "502": {$ref: "#/components/responses/EdgeBadGateway"}
+        "503": {$ref: "#/components/responses/ReadUnavailable"}
+  /v1/images/models:
+    get:
+      operationId: listImageModels
+      description: >-
+        Currently qualified image models and per-image prices for this API key, operation and preset.
+        Availability for one operation or preset does not establish support for another or guarantee capacity.
+      parameters:
+        - name: operation
+          in: query
+          description: Use generate for text-to-image or edit for image-to-image. Prices and qualified sources are separate.
+          schema: {type: string, enum: [generate, edit], default: generate}
+        - name: preset
+          in: query
+          schema: {$ref: "#/components/schemas/ImagePreset"}
+      responses:
+        "200":
+          description: Image model list. The list is empty when no profile is available.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [object, data]
+                properties:
+                  object: {type: string, const: list}
+                  data:
+                    type: array
+                    items: {$ref: "#/components/schemas/ImageModelOffer"}
+        "400": {$ref: "#/components/responses/ImageInvalid"}
+        "401": {$ref: "#/components/responses/InvalidKey"}
+        "429": {$ref: "#/components/responses/ReadBusy"}
+        "502": {$ref: "#/components/responses/EdgeBadGateway"}
+        "503": {$ref: "#/components/responses/ReadUnavailable"}
+  /v1/images/generations:
+    post:
+      operationId: generateImage
+      description: >-
+        Generate one PNG or JPEG from text. An unlisted model and preset combination returns 403 before dispatch.
+        Use GET /v1/images/models to find qualified combinations.
+        The body is limited to 65,536 bytes and rejects duplicate JSON keys. The price is held before dispatch and
+        charged on a completed image. A rejected generation releases the hold. An uncertain attempt is reconciled
+        at its deadline. The provider timeout is 150 seconds, without retries or fallback. The status API reports execution and billing,
+        not the image. Preserve the operation key if the response is lost.
+      parameters: [{$ref: "#/components/parameters/ImageOperation"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ImageGenerationRequest"}
+      responses:
+        "200":
+          description: Completed image.
+          headers: {X-Request-Id: {$ref: "#/components/headers/RequestId"}}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ImageGenerationResult"}
+        "400": {$ref: "#/components/responses/ImageInvalid"}
+        "401": {$ref: "#/components/responses/InvalidKey"}
+        "402": {$ref: "#/components/responses/Refusal"}
+        "403": {$ref: "#/components/responses/Refusal"}
+        "409": {$ref: "#/components/responses/ImageRepeat"}
+        "413": {$ref: "#/components/responses/Refusal"}
+        "429": {$ref: "#/components/responses/Refusal"}
+        "502": {$ref: "#/components/responses/ImageBadGateway"}
+        "503": {$ref: "#/components/responses/Refusal"}
+  /v1/images/edits:
+    post:
+      operationId: editImage
+      description: >-
+        Edit one uploaded PNG or JPEG using a text prompt. Choose a model listed for the requested preset in GET /v1/images/models?operation=edit.
+        An unlisted combination returns 403 before dispatch.
+        Send one file, at most 8 MiB and 2048 pixels per side. The multipart body limit is 8,454,144 bytes.
+        The result is one PNG or JPEG. The edit price is charged on completion,
+        and a provider rejection releases the hold. The provider timeout is 150 seconds, without retries or fallback.
+        Repeat an uncertain request only with the same operation key, model, preset, prompt and file bytes.
+        The status API reports execution and billing, not the image.
+      parameters: [{$ref: "#/components/parameters/ImageOperation"}]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: {$ref: "#/components/schemas/ImageEditRequest"}
+            encoding:
+              image: {contentType: "image/png, image/jpeg"}
+      responses:
+        "200":
+          description: Completed edited image.
+          headers: {X-Request-Id: {$ref: "#/components/headers/RequestId"}}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ImageGenerationResult"}
+        "400": {$ref: "#/components/responses/ImageInvalid"}
+        "401": {$ref: "#/components/responses/InvalidKey"}
+        "402": {$ref: "#/components/responses/Refusal"}
+        "403": {$ref: "#/components/responses/Refusal"}
+        "409": {$ref: "#/components/responses/ImageRepeat"}
+        "413": {$ref: "#/components/responses/Refusal"}
+        "429": {$ref: "#/components/responses/Refusal"}
+        "502": {$ref: "#/components/responses/ImageBadGateway"}
         "503": {$ref: "#/components/responses/Refusal"}
   /v1/responses:
+    get:
+      operationId: connectQualifiedResponses
+      summary: Responses WebSocket
+      description: >-
+        Opt-in endpoint for native API clients. Upgrade with Authorization: Bearer.
+        Cookies, Origin, subprotocols, query parameters and the Idempotency-Key header are rejected.
+        Only one response.create can be active at a time. Responses events arrive as JSON frames.
+        Without X-Relay-Responses-Transport, the server sends full text history upstream over SSE.
+        Bridge history is subject to a shared worker memory budget.
+        With upstream, it sends only the new input and parent reference on the qualified provider socket.
+        Compression (permessage-deflate) is negotiated independently on each WebSocket hop. Each create is limited
+        to 4 MiB (4194304 bytes), including after decompression and normalization.
+        Compression does not alter usage or cache accounting.
+      parameters:
+        - name: X-Relay-Responses-Transport
+          in: header
+          schema: {type: string, const: upstream}
+          description: Optional. Use only for a model advertising a matching websocket profile in GET /v1/models.
+        - name: X-Relay-Responses-History
+          in: header
+          schema: {type: string, const: append-only}
+          description: >-
+            Optional with upstream transport and a profile supporting continuation. When
+            previous_response_id is omitted, the server can reduce a full input array to a suffix
+            if its prefix exactly replays the last turn's input and completed output on the
+            same lane and the settings match. Otherwise it sends the full input as a new
+            turn. Explicit null starts a new chain. Use previous_response_id and new input
+            directly to avoid uploading history to the server.
+      x-websocket:
+        clientEvent: response.create
+        clientSchemas:
+          sse_bridge: {$ref: "#/components/schemas/ResponsesWebSocketBridgeCreate"}
+          upstream: {$ref: "#/components/schemas/ResponsesWebSocketCreate"}
+        serverEventSchema: {$ref: "#/components/schemas/ResponsesWebSocketEvent"}
+        relayErrorSchema: {$ref: "#/components/schemas/ResponsesWebSocketError"}
+        description: >-
+          The server schema covers common frames; other native event types can pass through.
+          Omit stream; duplicate JSON fields are rejected. Continue with the latest completed response.id
+          and new input only, with the same model, cache mode, TTL and key.
+          The SSE bridge can fork a retained parent with a new stream_id.
+          It keeps up to eight lanes within 4 MiB of serialized history per socket. Upstream mode retains
+          one parent on the same supplier connection and stream_id. It has no SSE fallback.
+          A message over the wire limit closes the socket. If normalization or SSE history expansion
+          exceeds the limit, the server returns a relay_request_too_large event with status 413 before reservation.
+          If create validation fails, the server sends an error when possible and closes the socket.
+          Model, feature and budget refusals are turn errors (which can have status 403), not handshake errors.
+          The server allows up to 30 minutes between turns while a native parent is live
+          (30 seconds otherwise). Total connection lifetime is one hour. Control frames
+          do not extend either limit. The provider may close its socket earlier.
+          Use a new operation with previous_response_id:null and full supported input if the parent cannot be recovered.
+          An error with code previous_response_not_found and a relay_request_id identifies a dispatched turn;
+          check its accounting status before starting another operation.
+          Repeating the same event with its relay_idempotency_key can recover the original relay_request_id,
+          not the response. After relay_outcome_pending, check its status instead of resending.
+      responses:
+        "101": {description: WebSocket upgraded. A separate reservation is required for each turn.}
+        "400": {$ref: "#/components/responses/ResponsesWebSocketHandshakeRefusal"}
+        "401": {$ref: "#/components/responses/InvalidKey"}
+        "405": {$ref: "#/components/responses/ResponsesWebSocketHandshakeRefusal"}
+        "429": {$ref: "#/components/responses/ResponsesWebSocketHandshakeBusy"}
+        "502": {$ref: "#/components/responses/EdgeBadGateway"}
+        "503": {$ref: "#/components/responses/ResponsesWebSocketHandshakeRefusal"}
     post:
       operationId: createQualifiedResponse
-      description: A currently published native text model. Streaming requires a separately verified supplier for this offer. Each accepted request pins its tariff, holds a bounded amount and permits at most one send. Without an idempotency key a later POST is a new request.
+      description: >-
+        Text input or full text history. Replay completed or incomplete assistant items unchanged.
+        HTTP accepts previous_response_id only as null.
+        Cache options require available terms in GET /v1/models for the chosen transport.
+        Query parameters and duplicate JSON fields are rejected.
+        Without an Idempotency-Key, each accepted POST starts a new operation.
+        If response headers are lost, repeating the original POST with the same bearer key, Idempotency-Key and body
+        can recover the request ID. If the original request was not accepted, that repeat may start execution.
       parameters:
         - name: Idempotency-Key
           in: header
-          schema: {type: string, minLength: 1, maxLength: 128, pattern: "^[!-~]+$"}
-          description: Scoped to this key. Whitespace, member order and explicitly false defaults do not change request identity.
+          schema: {$ref: "#/components/schemas/OperationKey"}
+          description: Scoped to the bearer key. Send from the first attempt. JSON formatting, field order and explicit stream/store false do not change request identity.
       requestBody:
         required: true
+        description: The original and normalized UTF-8 JSON must each fit within 4 MiB (4194304 bytes).
         content:
           application/json:
             schema:
               type: object
               additionalProperties: false
-              required: [model, input, max_output_tokens]
+              required: [model, input]
+              allOf:
+                - if:
+                    required: [prompt_cache_options]
+                    properties:
+                      prompt_cache_options:
+                        type: object
+                        required: [prewarm]
+                        properties: {prewarm: {const: true}}
+                  then:
+                    properties: {stream: {const: false}}
+                    not: {required: [max_output_tokens]}
+                  else: {required: [max_output_tokens]}
+                - $ref: "#/components/schemas/ResponsesExplicitPrewarm"
               properties:
-                model: {type: string, maxLength: 128}
-                input: {type: string, minLength: 1, description: Bounded in UTF-8 bytes by the offer.}
-                max_output_tokens: {type: integer, minimum: 1, maximum: 1000000, description: Must also fit the offer.}
+                model: {$ref: "#/components/schemas/PublishedModelId"}
+                input:
+                  $ref: "#/components/schemas/ResponsesTextInput"
+                  description: Send the full text history on each turn. The model's byte bound includes history and instructions.
+                instructions: {type: [string, "null"], description: Applies only to this turn.}
+                previous_response_id: {type: "null", description: Reset the chain and send full input.}
+                prompt_cache_options:
+                  anyOf:
+                    - {$ref: "#/components/schemas/ResponsesCacheOptions"}
+                    - {type: "null"}
+                prompt_cache_key:
+                  anyOf: [{$ref: "#/components/schemas/ResponsesCacheKey"}, {type: "null"}]
+                  description: In Automatic mode, ordinary HTTP generation can prefer a ready route recently used by this worker for the same API key, model and label, at the same purchase bound.
+                max_output_tokens: {type: integer, minimum: 1, maximum: 1000000, description: Required for generation and bounded by the model offer. Omit for prewarm.}
                 store: {const: false, default: false}
                 stream: {type: boolean, default: false}
       responses:
         "200":
-          description: Native response, not retained for replay. A successful SSE header does not prove completion or settlement. Inspect the terminal event and use the request status for accounting.
+          description: Native Responses payload, not retained for replay. Use X-Request-Id to read status.
           headers: {X-Request-Id: {$ref: "#/components/headers/RequestId"}}
           content:
             application/json:
-              schema: {type: object}
+              schema: {$ref: "#/components/schemas/ResponsesResult"}
             text/event-stream:
+              x-sse:
+                dataSchema: {$ref: "#/components/schemas/ResponsesSseEvent"}
               schema:
                 type: string
-                description: Native Responses events through a matching completed or incomplete terminal. A failed or uncertain stream can end with a safe error event instead. An interrupted body is not retry permission.
-        "400": {$ref: "#/components/responses/Refusal"}
-        "401": {$ref: "#/components/responses/Refusal"}
+                description: >-
+                  Save X-Request-Id before reading. Only response.completed delivers a complete response;
+                  response.incomplete delivers a partial one. An error event can carry relay_upstream_failed
+                  or relay_outcome_pending. EOF without a terminal event does not establish the outcome.
+                  Upstream headers must arrive within 30 seconds. Active streaming can continue within the
+                  reservation window; upstream body reads time out after 10 seconds of inactivity.
+        "400":
+          description: Invalid request, or relay_cache_unavailable before reservation when the requested cache option has no qualified terms.
+          headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
+          content: {application/json: {schema: {$ref: "#/components/schemas/Failure"}}}
+        "401": {$ref: "#/components/responses/InvalidKey"}
         "402": {$ref: "#/components/responses/Refusal"}
-        "403": {$ref: "#/components/responses/Refusal"}
+        "403":
+          description: The model, stream mode, input size or output limit is not available for this request.
+          headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
+          content: {application/json: {schema: {$ref: "#/components/schemas/Failure"}}}
         "409":
-          description: Same content returns the existing logical ID and in-progress or result-unavailable code. Different content returns a conflict without an ID. No new send.
-          headers: {X-Request-Id: {$ref: "#/components/headers/RequestId"}}
+          description: Repeating a previously accepted request returns the original ID with relay_request_in_progress or relay_request_result_unavailable. Changed content returns relay_idempotency_conflict without the original ID.
+          headers:
+            X-Request-Id: {$ref: "#/components/headers/RequestId"}
+            X-Should-Retry: {$ref: "#/components/headers/NoRetry"}
+          content: {application/json: {schema: {$ref: "#/components/schemas/Failure"}}}
+        "413":
+          description: relay_request_too_large. The original or normalized JSON exceeds 4 MiB. No request was reserved.
+          headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
           content: {application/json: {schema: {$ref: "#/components/schemas/Failure"}}}
         "429": {$ref: "#/components/responses/Refusal"}
+        "502": {$ref: "#/components/responses/EdgeBadGateway"}
         "503": {$ref: "#/components/responses/Refusal"}
+  /v1/responses/input_tokens:
+    post:
+      operationId: countQualifiedResponsesInputTokens
+      summary: Count Responses input tokens
+      description: >-
+        Use a model advertising count_tokens in GET /v1/models. Send the full text history and optional instructions.
+        Counting is free. Query parameters are rejected.
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/ResponsesCountRequest"}}}
+      responses:
+        "200":
+          description: Provider count of input tokens.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [object, input_tokens]
+                properties:
+                  object: {type: string, const: response.input_tokens}
+                  input_tokens: {$ref: "#/components/schemas/NativeInputCount"}
+        "400":
+          description: relay_invalid_request or relay_count_rejected.
+          headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
+          content: {application/json: {schema: {$ref: "#/components/schemas/Failure"}}}
+        "401": {$ref: "#/components/responses/InvalidKey"}
+        "403":
+          description: relay_count_unavailable. This key has no qualified counting route for the requested model.
+          headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
+          content: {application/json: {schema: {$ref: "#/components/schemas/Failure"}}}
+        "413":
+          description: relay_request_too_large. The input exceeds a size limit.
+          headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
+          content: {application/json: {schema: {$ref: "#/components/schemas/Failure"}}}
+        "429": {$ref: "#/components/responses/ResponsesCountBusy"}
+        "502":
+          description: relay_count_upstream_failure (provider call failed or returned an invalid count) or relay_edge_refused (proxy got no usable worker reply).
+          headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/EdgeFailure"
+                  - allOf:
+                      - $ref: "#/components/schemas/Failure"
+                      - required: [error]
+                        properties:
+                          error:
+                            required: [code]
+                            properties: {code: {type: string, const: relay_count_upstream_failure}}
+        "503": {$ref: "#/components/responses/ResponsesCountUnavailable"}
+  /v1/messages:
+    post:
+      operationId: createQualifiedMessage
+      description: >-
+        Native Claude text generation or JSON cache prewarm. Use exactly one credential header.
+        Set the Anthropic SDK base URL to the origin without /v1.
+        Text cache_control requires qualified sale and supplier terms; otherwise returns
+        relay_cache_unavailable. For Message Threads, use message_threads from GET /v1/models
+        and send the exact anthropic-beta header. Continue with only new messages and the
+        previous native message ID, not X-Request-Id. For SSE, use message_start.message.id after message_stop.
+        A continuation requires the same key, model and qualified route within five minutes;
+        the retained context counts toward the input limit. Keep a copy of the conversation:
+        when thread_not_found confirms there is no usable parent, start a new thread with full history.
+        After interruption, check status instead of sending a new operation.
+      security: [{inferenceKey: []}, {anthropicKey: []}]
+      parameters:
+        - name: anthropic-version
+          in: header
+          required: true
+          schema: {type: string, const: "2026-10-21"}
+        - name: anthropic-beta
+          in: header
+          description: Required with thread and rejected without it. Other beta values are not accepted.
+          schema: {type: string, const: message-threads-2026-08-12}
+        - name: beta
+          in: query
+          description: Optional SDK parameter with thread. Without thread, beta=true returns 400 relay_invalid_request. Other query parameters are rejected.
+          schema: {type: boolean, const: true}
+        - $ref: "#/components/parameters/NativeOperation"
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/MessagesRequest"}}}
+      responses:
+        "200":
+          description: Native message or stream. An output limit can truncate the text.
+          headers:
+            X-Request-Id: {$ref: "#/components/headers/RequestId"}
+            request-id: {$ref: "#/components/headers/MessagesRequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/MessagesResult"}
+            text/event-stream:
+              x-sse:
+                dataSchema: {$ref: "#/components/schemas/MessagesSseEvent"}
+              schema:
+                type: string
+                description: >-
+                  Read named Claude events through message_stop. Ignore ping. The latest value of
+                  each usage counter is cumulative; do not sum snapshots. Custom stops appear in
+                  message_delta.delta.stop_reason and stop_sequence. An error event can arrive
+                  inside HTTP 200, including error.type overloaded_error. On error or EOF before
+                  message_stop, use X-Request-Id and the same key as Bearer to check request status.
+                  Status cannot restore the text.
+        "400":
+          description: |
+            Invalid request. Message Threads rejections expose one of these codes in `error.details.error_code`:
+
+            - `thread_unsupported_request`: the request or selected thread mode is unsupported.
+            - `thread_fingerprint_mismatch`: a fixed setting differs from the original turn.
+            - `thread_continue_in_flight`: a continuation from this parent is still running.
+            - `thread_already_continued`: this parent has already been continued; use the latest message ID.
+          headers:
+            X-Request-Id: {$ref: "#/components/headers/RequestId"}
+            request-id: {$ref: "#/components/headers/MessagesRequestId"}
+            X-Should-Retry: {$ref: "#/components/headers/NoRetry"}
+          content: {application/json: {schema: {$ref: "#/components/schemas/MessagesFailure"}}}
+        "401": {$ref: "#/components/responses/MessagesRefusal"}
+        "402": {$ref: "#/components/responses/MessagesRefusal"}
+        "403": {$ref: "#/components/responses/MessagesRefusal"}
+        "404":
+          description: error.details.error_code is thread_not_found. The parent is expired, unowned or no longer usable on the same route.
+          headers:
+            X-Request-Id: {$ref: "#/components/headers/RequestId"}
+            request-id: {$ref: "#/components/headers/MessagesRequestId"}
+            X-Should-Retry: {$ref: "#/components/headers/NoRetry"}
+          content: {application/json: {schema: {$ref: "#/components/schemas/MessagesFailure"}}}
+        "409": {$ref: "#/components/responses/MessagesRefusal"}
+        "413": {$ref: "#/components/responses/MessagesRefusal"}
+        "429": {$ref: "#/components/responses/MessagesRefusal"}
+        "502": {$ref: "#/components/responses/EdgeBadGateway"}
+        "503": {$ref: "#/components/responses/MessagesRefusal"}
+  /v1/messages/count_tokens:
+    post:
+      operationId: countQualifiedMessageTokens
+      summary: Count Claude input tokens
+      description: >-
+        Use a model advertising count_tokens in GET /v1/models. Send the full text history and optional system instructions.
+        The provider counts input without generating output. Counting is free.
+        Query parameters and Message Threads beta headers are rejected.
+      security: [{inferenceKey: []}, {anthropicKey: []}]
+      parameters:
+        - name: anthropic-version
+          in: header
+          required: true
+          schema: {type: string, const: "2026-10-21"}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/MessagesCountRequest"}}}
+      responses:
+        "200":
+          description: Provider count of input tokens.
+          headers: {request-id: {$ref: "#/components/headers/MessagesRequestId"}}
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [input_tokens]
+                properties:
+                  input_tokens: {$ref: "#/components/schemas/NativeInputCount"}
+        "400":
+          description: relay_invalid_request or relay_count_rejected.
+          headers:
+            request-id: {$ref: "#/components/headers/MessagesRequestId"}
+            X-Should-Retry: {$ref: "#/components/headers/NoRetry"}
+          content: {application/json: {schema: {$ref: "#/components/schemas/MessagesFailure"}}}
+        "401":
+          description: relay_invalid_key. Missing or invalid credentials.
+          headers:
+            WWW-Authenticate: {schema: {const: Bearer}}
+            request-id: {$ref: "#/components/headers/MessagesRequestId"}
+            X-Should-Retry: {$ref: "#/components/headers/NoRetry"}
+          content: {application/json: {schema: {$ref: "#/components/schemas/MessagesFailure"}}}
+        "403":
+          description: relay_count_unavailable. This key has no qualified counting route for the requested model.
+          headers:
+            request-id: {$ref: "#/components/headers/MessagesRequestId"}
+            X-Should-Retry: {$ref: "#/components/headers/NoRetry"}
+          content: {application/json: {schema: {$ref: "#/components/schemas/MessagesFailure"}}}
+        "413":
+          description: relay_request_too_large. The input exceeds a size limit.
+          headers:
+            request-id: {$ref: "#/components/headers/MessagesRequestId"}
+            X-Should-Retry: {$ref: "#/components/headers/NoRetry"}
+          content: {application/json: {schema: {$ref: "#/components/schemas/MessagesFailure"}}}
+        "429": {$ref: "#/components/responses/MessagesCountBusy"}
+        "502":
+          description: relay_count_upstream_failure (provider call failed or returned an invalid count) or relay_edge_refused (proxy got no usable worker reply).
+          headers:
+            request-id:
+              schema: {type: string, format: uuid}
+              description: Claude diagnostic ID for a worker error. Omitted on an edge error.
+            X-Should-Retry: {$ref: "#/components/headers/NoRetry"}
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/EdgeFailure"
+                  - $ref: "#/components/schemas/MessagesFailure"
+        "503": {$ref: "#/components/responses/MessagesCountUnavailable"}
+  /v1beta/models/{model}:generateContent:
+    post:
+      operationId: generateQualifiedContent
+      description: >-
+        Native Gemini text generation. Set the Google Gen AI SDK base URL to the origin
+        and api_version to v1beta. Accepts cachedContent created on this installation for this key and model.
+        No tools, media or query parameters.
+        Continue a finished hop with the original request and the latest continuationToken.
+        Use a new Idempotency-Key per hop. Repeat a known operation with its original key and body
+        to recover its X-Request-Id even if the continuation expired.
+      security: [{geminiKey: []}]
+      parameters:
+        - $ref: "#/components/parameters/GeminiModel"
+        - $ref: "#/components/parameters/NativeOperation"
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/GeminiRequest"}}}
+      responses:
+        "200":
+          description: Native GenerateContentResponse. A blocked prompt can omit candidates.
+          headers: {X-Request-Id: {$ref: "#/components/headers/RequestId"}}
+          content: {application/json: {schema: {$ref: "#/components/schemas/GeminiResult"}}}
+        "400": {$ref: "#/components/responses/GeminiRefusal"}
+        "401": {$ref: "#/components/responses/GeminiRefusal"}
+        "402": {$ref: "#/components/responses/GeminiRefusal"}
+        "403": {$ref: "#/components/responses/GeminiRefusal"}
+        "409": {$ref: "#/components/responses/GeminiRefusal"}
+        "413": {$ref: "#/components/responses/GeminiRefusal"}
+        "429": {$ref: "#/components/responses/GeminiRefusal"}
+        "502": {$ref: "#/components/responses/EdgeBadGateway"}
+        "503": {$ref: "#/components/responses/GeminiRefusal"}
+  /v1beta/models/{model}:streamGenerateContent:
+    post:
+      operationId: streamQualifiedContent
+      description: >-
+        Only the alt=sse query is accepted. Using cachedContent requires a source qualified for cached SSE.
+        Continue after a clean EOF with the terminal candidate's continuationToken. Mid-stream checkpoint
+        tokens cannot resume an interrupted stream. Each hop has a separate receipt.
+      security: [{geminiKey: []}]
+      parameters:
+        - $ref: "#/components/parameters/GeminiModel"
+        - $ref: "#/components/parameters/NativeOperation"
+        - name: alt
+          in: query
+          required: true
+          schema: {type: string, const: sse}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/GeminiRequest"}}}
+      responses:
+        "200":
+          description: Native GenerateContentResponse objects in SSE data frames.
+          headers: {X-Request-Id: {$ref: "#/components/headers/RequestId"}}
+          content:
+            text/event-stream:
+              x-sse:
+                dataSchema: {$ref: "#/components/schemas/GeminiSseData"}
+              schema:
+                type: string
+                description: >-
+                  Check finishReason or promptFeedback.blockReason and read to clean EOF.
+                  Usage can follow the final candidate. An error frame carries a GeminiFailure
+                  object in data (the HTTP status remains 200). Check status by X-Request-Id
+                  on an error frame or interruption.
+        "400": {$ref: "#/components/responses/GeminiRefusal"}
+        "401": {$ref: "#/components/responses/GeminiRefusal"}
+        "402": {$ref: "#/components/responses/GeminiRefusal"}
+        "403": {$ref: "#/components/responses/GeminiRefusal"}
+        "409": {$ref: "#/components/responses/GeminiRefusal"}
+        "413": {$ref: "#/components/responses/GeminiRefusal"}
+        "429": {$ref: "#/components/responses/GeminiRefusal"}
+        "502": {$ref: "#/components/responses/EdgeBadGateway"}
+        "503": {$ref: "#/components/responses/GeminiRefusal"}
+  /v1beta/models/{model}:countTokens:
+    post:
+      operationId: countQualifiedGeminiTokens
+      summary: Count Gemini input tokens
+      description: >-
+        Use a model advertising count_tokens in GET /v1/models. Send either contents or a
+        generateContentRequest with the same model as the URL. Text only: cachedContent, tools and media
+        are rejected. Counting is free. Query parameters are rejected.
+      security: [{geminiKey: []}]
+      parameters:
+        - $ref: "#/components/parameters/GeminiModel"
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/GeminiCountRequest"}}}
+      responses:
+        "200":
+          description: Provider count of input tokens.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [totalTokens]
+                properties:
+                  totalTokens: {$ref: "#/components/schemas/NativeInputCount"}
+        "400":
+          description: relay_invalid_request or relay_count_rejected.
+          headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
+          content: {application/json: {schema: {$ref: "#/components/schemas/GeminiFailure"}}}
+        "401":
+          description: relay_invalid_key. Missing or invalid x-goog-api-key.
+          headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
+          content: {application/json: {schema: {$ref: "#/components/schemas/GeminiFailure"}}}
+        "403":
+          description: relay_count_unavailable. This key has no qualified counting route for the requested model.
+          headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
+          content: {application/json: {schema: {$ref: "#/components/schemas/GeminiFailure"}}}
+        "413":
+          description: relay_request_too_large. The input exceeds a size limit.
+          headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
+          content: {application/json: {schema: {$ref: "#/components/schemas/GeminiFailure"}}}
+        "429": {$ref: "#/components/responses/GeminiCountBusy"}
+        "502":
+          description: relay_count_upstream_failure (provider call failed or returned an invalid count) or relay_edge_refused (proxy got no usable worker reply).
+          headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/EdgeFailure"
+                  - $ref: "#/components/schemas/GeminiFailure"
+        "503": {$ref: "#/components/responses/GeminiCountUnavailable"}
+  /v1beta/cachedContents:
+    get:
+      operationId: listGeminiCachedContents
+      description: Lists live cache metadata for the originating API key. The supplier is not queried.
+      security: [{geminiKey: []}]
+      parameters:
+        - name: pageSize
+          in: query
+          schema: {type: integer, minimum: 0, maximum: 1000, default: 16}
+          description: Omit or send 0 for 16 items. Otherwise send a value from 1 to 1000.
+        - name: pageToken
+          in: query
+          schema: {$ref: "#/components/schemas/GeminiCachePageToken"}
+          description: Send the previous nextPageToken unchanged with the same API key.
+      responses:
+        "200":
+          description: Cache metadata page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cachedContents]
+                properties:
+                  cachedContents:
+                    type: array
+                    items: {$ref: "#/components/schemas/GeminiCachedContent"}
+                  nextPageToken: {$ref: "#/components/schemas/GeminiCachePageToken"}
+        "429": {$ref: "#/components/responses/GeminiReadBusy"}
+        "502": {$ref: "#/components/responses/EdgeBadGateway"}
+        "503": {$ref: "#/components/responses/GeminiReadUnavailable"}
+        default: {$ref: "#/components/responses/GeminiRefusal"}
+    post:
+      operationId: createGeminiCachedContent
+      description: >-
+        Create a text cache on a model advertising cached_contents. Costs use the published creation and storage rates.
+        To recover a lost create reply, use the original X-Request-Id (also returned on an identical repeat).
+        Read GET /api/hosted/v1/requests/{id}/status with the same key in Authorization: Bearer.
+        Use data.cache_storage.name only after data.execution is completed and data.cache_storage.action is create.
+      security: [{geminiKey: []}]
+      parameters: [{$ref: "#/components/parameters/CacheOperation"}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/GeminiCacheCreate"}}}
+      responses:
+        "200": {$ref: "#/components/responses/GeminiCachedContent"}
+        "409": {$ref: "#/components/responses/GeminiCacheConflict"}
+        "413": {$ref: "#/components/responses/GeminiCacheTooLarge"}
+        "429": {$ref: "#/components/responses/GeminiWriteBusy"}
+        "502": {$ref: "#/components/responses/GeminiCacheBadGateway"}
+        default: {$ref: "#/components/responses/GeminiRefusal"}
+  /v1beta/cachedContents/{id}:
+    get:
+      operationId: getGeminiCachedContent
+      description: Read live metadata for the originating API key. The supplier is not queried.
+      security: [{geminiKey: []}]
+      parameters: [{$ref: "#/components/parameters/GeminiCacheId"}]
+      responses:
+        "200": {$ref: "#/components/responses/GeminiCachedContentRead"}
+        "404": {$ref: "#/components/responses/GeminiCacheNotFound"}
+        "429": {$ref: "#/components/responses/GeminiReadBusy"}
+        "502": {$ref: "#/components/responses/EdgeBadGateway"}
+        "503": {$ref: "#/components/responses/GeminiReadUnavailable"}
+        default: {$ref: "#/components/responses/GeminiRefusal"}
+    patch:
+      operationId: updateGeminiCachedContent
+      description: Change expiry only. Extending beyond the prepaid interval reserves and settles additional storage.
+      security: [{geminiKey: []}]
+      parameters:
+        - $ref: "#/components/parameters/GeminiCacheId"
+        - $ref: "#/components/parameters/CacheOperation"
+        - name: updateMask
+          in: query
+          schema: {type: string, enum: [ttl, expireTime]}
+          description: Optional. The field is inferred from the body when omitted. If supplied, it must match that field.
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/GeminiCacheUpdate"}}}
+      responses:
+        "200": {$ref: "#/components/responses/GeminiCachedContent"}
+        "404": {$ref: "#/components/responses/GeminiCacheNotFound"}
+        "409": {$ref: "#/components/responses/GeminiCacheConflict"}
+        "413": {$ref: "#/components/responses/GeminiCacheTooLarge"}
+        "429": {$ref: "#/components/responses/GeminiWriteBusy"}
+        "502": {$ref: "#/components/responses/GeminiCacheBadGateway"}
+        default: {$ref: "#/components/responses/GeminiRefusal"}
+    delete:
+      operationId: deleteGeminiCachedContent
+      description: Delete the resource on its original supplier. No refund of prepaid time.
+      security: [{geminiKey: []}]
+      parameters: [{$ref: "#/components/parameters/GeminiCacheId"}, {$ref: "#/components/parameters/CacheOperation"}]
+      responses:
+        "200":
+          description: Deleted.
+          headers: {X-Request-Id: {$ref: "#/components/headers/RequestId"}}
+          content: {application/json: {schema: {type: object, maxProperties: 0}}}
+        "404": {$ref: "#/components/responses/GeminiCacheNotFound"}
+        "409": {$ref: "#/components/responses/GeminiCacheConflict"}
+        "429": {$ref: "#/components/responses/GeminiWriteBusy"}
+        "502": {$ref: "#/components/responses/GeminiCacheBadGateway"}
+        default: {$ref: "#/components/responses/GeminiRefusal"}
   /api/hosted/v1/requests/{id}/status:
     get:
       operationId: readQualifiedRequestStatus
+      description: Use the active bearer key that submitted the request and the UUID from X-Request-Id.
       parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
       responses:
         "200":
-          description: Safe metadata only, visible to the active originating key.
+          description: Usage and accounting, without response text. Ordinary maintenance retains access through the original qualification expiry.
           content:
             application/json:
               schema:
-                allOf:
-                  - {$ref: "openapi.yaml#/components/schemas/Envelope"}
-                  - properties: {data: {$ref: "openapi.yaml#/components/schemas/TextReceipt"}}
-        "401": {$ref: "#/components/responses/Refusal"}
-        "404": {$ref: "openapi.yaml#/components/responses/Error"}
-        "503": {$ref: "#/components/responses/Refusal"}
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {$ref: "#/components/schemas/TextReceipt"}
+                  meta:
+                    type: object
+                    required: [api_version, request_id]
+                    properties:
+                      api_version: {const: "1"}
+                      request_id: {type: string, format: uuid, description: "ID of the status lookup, not the generation."}
+        "401": {$ref: "#/components/responses/InvalidKey"}
+        "404":
+          description: not_found. The ID is invalid or no receipt is visible to the active originating key.
+          headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
+          content: {application/json: {schema: {$ref: "#/components/schemas/Failure"}}}
+        "429": {$ref: "#/components/responses/ReadBusy"}
+        "502": {$ref: "#/components/responses/EdgeBadGateway"}
+        "503": {$ref: "#/components/responses/ReadUnavailable"}
 components:
   securitySchemes:
-    inferenceKey: {type: http, scheme: bearer, description: A qualification customer key, not an upstream credential or browser session.}
+    inferenceKey: {type: http, scheme: bearer, description: API key from the dashboard.}
+    anthropicKey: {type: apiKey, in: header, name: x-api-key, description: API key from the dashboard.}
+    geminiKey: {type: apiKey, in: header, name: x-goog-api-key, description: API key from the dashboard.}
+  parameters:
+    GeminiModel:
+      name: model
+      in: path
+      required: true
+      schema: {$ref: "#/components/schemas/NativeModelId"}
+      description: An ID with wire_api equal to gemini in GET /v1/models, without the models/ prefix.
+    NativeOperation:
+      name: Idempotency-Key
+      in: header
+      schema: {$ref: "#/components/schemas/OperationKey"}
+      description: >-
+        Save it with the original URL and body. An accepted repeat returns 409
+        with its original X-Request-Id, without generating or replaying text.
+        Using the same key with a different operation or a changed normalized body returns 409 without the ID.
+    CacheOperation:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: {$ref: "#/components/schemas/OperationKey"}
+      description: >-
+        Save with the original method, URL and body. On a 409 repeat with X-Request-Id, read status
+        using the same API key as Bearer. For a completed create, read data.cache_storage.name there.
+        A conflicting operation returns 409 without the original ID.
+    ImageOperation:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: {$ref: "#/components/schemas/OperationKey"}
+      description: >-
+        Keep the key with the original endpoint, model, preset, prompt and file bytes for edits.
+        A repeat of an accepted operation returns its request ID without a second dispatch.
+    GeminiCacheId:
+      name: id
+      in: path
+      required: true
+      schema: {$ref: "#/components/schemas/GeminiCacheUuid"}
+      description: The lowercase UUID from the resource name, without the cachedContents/ prefix.
   headers:
-    RequestId: {schema: {type: string, format: uuid}, description: The logical request, when known.}
+    RequestId: {schema: {type: string, format: uuid}, description: "Request ID on this installation, when known."}
+    MessagesRequestId:
+      required: true
+      schema: {type: string, format: uuid}
+      description: Claude-compatible diagnostic ID. Use X-Request-Id for accounting status when present.
+    NoRetry: {schema: {const: "false"}}
+    RetryAfter: {required: true, schema: {type: integer, minimum: 1}, description: Seconds to wait before another request.}
   schemas:
+    OperationKey: {type: string, minLength: 1, maxLength: 128, pattern: "^[!-~]+$"}
+    ImageModelId:
+      type: string
+      enum: [gpt-image-2.6-sunburst, gemini-nano-banana-2.1, grok-imagine-image-2.0]
+    ImagePreset:
+      type: string
+      enum: [square, landscape, portrait, square_2k]
+      default: square
+      description: >-
+        Square 1K, landscape 3:2, portrait 2:3 or square 2K. Pixel dimensions depend on the model.
+        Only combinations listed for the API key and operation are available.
+    ImageDimension: {type: integer, minimum: 1, maximum: 2048, description: Dimension in pixels.}
+    ImageModelOffer:
+      type: object
+      description: Observed output dimensions are reported together. Legacy square offers can omit both.
+      required: [id, object, price_micro_usd_per_image, tariff_revision]
+      properties:
+        id: {$ref: "#/components/schemas/ImageModelId"}
+        object: {type: string, const: model}
+        price_micro_usd_per_image: {$ref: "#/components/schemas/PositiveAmount"}
+        tariff_revision: {$ref: "#/components/schemas/PositiveAmount"}
+      oneOf:
+        - type: object
+          required: [preset]
+          properties:
+            preset: {type: string, const: square}
+            width: false
+            height: false
+        - type: object
+          required: [preset, width, height]
+          properties:
+            preset: {$ref: "#/components/schemas/ImagePreset"}
+            width: {$ref: "#/components/schemas/ImageDimension"}
+            height: {$ref: "#/components/schemas/ImageDimension"}
+    ImageGenerationRequest:
+      type: object
+      required: [model, prompt]
+      additionalProperties: false
+      properties:
+        model: {$ref: "#/components/schemas/ImageModelId"}
+        preset: {$ref: "#/components/schemas/ImagePreset"}
+        prompt:
+          type: string
+          minLength: 1
+          maxLength: 8000
+          description: Nonblank prompt. The server enforces 8,000 UTF-8 bytes, including whitespace.
+    ImageEditRequest:
+      type: object
+      required: [model, prompt, image]
+      additionalProperties: false
+      properties:
+        model: {$ref: "#/components/schemas/ImageModelId"}
+        preset: {$ref: "#/components/schemas/ImagePreset"}
+        prompt:
+          type: string
+          minLength: 1
+          maxLength: 8000
+          description: Nonblank edit instructions, at most 8,000 UTF-8 bytes.
+        image:
+          type: string
+          format: binary
+          description: One static PNG or JPEG file. A single image[] part is accepted in place of image.
+    ImageGenerationResult:
+      type: object
+      required: [created, data]
+      properties:
+        created: {type: integer, minimum: 0, description: Image completion time as a Unix timestamp in seconds.}
+        data:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            type: object
+            required: [b64_json, mime_type, width, height]
+            properties:
+              b64_json: {type: string, contentEncoding: base64, description: At most 8 MiB after decoding.}
+              mime_type: {type: string, enum: [image/png, image/jpeg]}
+              width: {$ref: "#/components/schemas/ImageDimension"}
+              height: {$ref: "#/components/schemas/ImageDimension"}
+    PublishedModelId:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: "^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$"
+      description: An ID published in GET /v1/models.
+    NativeModelId: {type: string, pattern: "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$"}
+    ResponsesCacheKey:
+      type: string
+      minLength: 1
+      maxLength: 64
+      not: {pattern: '[\x00-\x1F\x7F-\x9F]'}
+      description: Label scoped to the caller's API key. 1 to 64 UTF-8 bytes without control characters.
+    ResponsesCacheMode: {type: string, enum: [implicit, explicit]}
+    ResponsesCacheTtl: {type: string, enum: ["30m", "12h"]}
+    ResponsesCacheOptions:
+      type: object
+      additionalProperties: false
+      properties:
+        mode: {$ref: "#/components/schemas/ResponsesCacheMode", description: Defaults to implicit.}
+        ttl: {$ref: "#/components/schemas/ResponsesCacheTtl", description: Defaults to 30m.}
+        prewarm:
+          type: boolean
+          description: >-
+            Set true to write the prompt cache without generating output. Send nonempty input and omit max_output_tokens.
+            Explicit mode needs a writable breakpoint. For HTTP JSON use cache_write.prewarm_json.
+            For upstream WebSocket use a profile with cache_prewarm and matching websocket[].cache_write_ttls.
+    ResponsesCacheBreakpoint:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode: {const: explicit}
+        ttl: {$ref: "#/components/schemas/ResponsesCacheTtl", description: Inherits the request TTL when omitted.}
+    ResponsesMarkedParts:
+      type: array
+      contains:
+        type: object
+        required: [prompt_cache_breakpoint]
+        properties:
+          prompt_cache_breakpoint: {type: object}
+    ResponsesExplicitPrewarm:
+      description: Explicit prewarm requires a non-null breakpoint in a message or a WebSocket function result.
+      if:
+        required: [prompt_cache_options]
+        properties:
+          prompt_cache_options:
+            type: object
+            required: [mode, prewarm]
+            properties: {mode: {const: explicit}, prewarm: {const: true}}
+      then:
+        required: [input]
+        properties:
+          input:
+            type: array
+            contains:
+              type: object
+              anyOf:
+                - required: [content]
+                  properties: {content: {$ref: "#/components/schemas/ResponsesMarkedParts"}}
+                - required: [output]
+                  properties: {output: {$ref: "#/components/schemas/ResponsesMarkedParts"}}
+    ResponsesMessagePhase:
+      type: [string, "null"]
+      enum: [commentary, final_answer, null]
+      description: Assistant messages only. Omit the field for all other roles, even when null.
+    ResponsesInputTextPart:
+      type: object
+      additionalProperties: false
+      required: [type, text]
+      properties:
+        type: {const: input_text}
+        text: {type: string, minLength: 1}
+        prompt_cache_breakpoint:
+          anyOf: [{$ref: "#/components/schemas/ResponsesCacheBreakpoint"}, {type: "null"}]
+    ResponsesTextMessage:
+      type: object
+      additionalProperties: false
+      required: [role, content]
+      properties:
+        type: {const: message}
+        role: {enum: [user, assistant, system, developer]}
+        phase: {$ref: "#/components/schemas/ResponsesMessagePhase"}
+        content:
+          oneOf:
+            - {type: string, minLength: 1}
+            - type: array
+              minItems: 1
+              items: {$ref: "#/components/schemas/ResponsesInputTextPart"}
+      allOf:
+        - if: {properties: {role: {enum: [user, system, developer]}}}
+          then: {not: {required: [phase]}}
+    ResponsesAssistantTextItem:
+      type: object
+      description: A finished or truncated assistant message. Preserve the original status and content order.
+      additionalProperties: false
+      required: [type, id, role, status, content]
+      properties:
+        type: {const: message}
+        id: {$ref: "#/components/schemas/ResponsesItemId"}
+        role: {const: assistant}
+        status: {type: string, enum: [completed, incomplete]}
+        phase: {type: [string, "null"], enum: [commentary, final_answer, null]}
+        content:
+          type: array
+          minItems: 1
+          items:
+            oneOf:
+              - type: object
+                additionalProperties: false
+                required: [type, text, annotations]
+                properties:
+                  type: {const: output_text}
+                  text: {type: string}
+                  annotations: {$ref: "#/components/schemas/EmptyArray"}
+                  logprobs: {anyOf: [{$ref: "#/components/schemas/EmptyArray"}, {type: "null"}]}
+              - type: object
+                additionalProperties: false
+                required: [type, refusal]
+                properties:
+                  type: {const: refusal}
+                  refusal: {type: string}
+    ResponsesTextInput:
+      oneOf:
+        - {type: string, minLength: 1}
+        - type: array
+          minItems: 1
+          items:
+            oneOf:
+              - {$ref: "#/components/schemas/ResponsesTextMessage"}
+              - {$ref: "#/components/schemas/ResponsesAssistantTextItem"}
+    ResponsesCountTextMessage:
+      type: object
+      additionalProperties: false
+      required: [role, content]
+      properties:
+        type: {const: message}
+        role: {enum: [user, assistant, system, developer]}
+        phase: {$ref: "#/components/schemas/ResponsesMessagePhase"}
+        content:
+          oneOf:
+            - {type: string, minLength: 1}
+            - type: array
+              minItems: 1
+              items:
+                type: object
+                additionalProperties: false
+                required: [type, text]
+                properties:
+                  type: {const: input_text}
+                  text: {type: string, minLength: 1}
+      allOf:
+        - if: {properties: {role: {enum: [user, system, developer]}}}
+          then: {not: {required: [phase]}}
+    ResponsesCountRequest:
+      type: object
+      additionalProperties: false
+      required: [model, input]
+      description: UTF-8 JSON up to 4 MiB and the model's max_input_bytes. Text only. Duplicate members are rejected.
+      properties:
+        model: {$ref: "#/components/schemas/PublishedModelId"}
+        input:
+          oneOf:
+            - {type: string, minLength: 1}
+            - type: array
+              minItems: 1
+              items:
+                oneOf:
+                  - {$ref: "#/components/schemas/ResponsesCountTextMessage"}
+                  - {$ref: "#/components/schemas/ResponsesAssistantTextItem"}
+        instructions: {type: [string, "null"]}
+    ResponsesItemId: {type: string, pattern: "^[a-zA-Z0-9_-]{1,256}$"}
+    ResponsesStreamId: {type: string, pattern: "^[a-zA-Z0-9_.-]{1,256}$"}
+    EmptyArray: {type: array, items: {}, maxItems: 0}
+    ResponsesWebSocketBridgeCreate:
+      type: object
+      description: Text generation over the SSE bridge, selected by omitting X-Relay-Responses-Transport.
+      additionalProperties: false
+      required: [type, model, input, max_output_tokens]
+      properties:
+        type: {const: response.create}
+        model: {$ref: "#/components/schemas/PublishedModelId"}
+        input: {$ref: "#/components/schemas/ResponsesTextInput"}
+        instructions: {type: [string, "null"]}
+        store: {const: false}
+        max_output_tokens: {type: integer, minimum: 1, maximum: 1000000}
+        generate: {const: true}
+        tools: {$ref: "#/components/schemas/EmptyArray"}
+        prompt_cache_options:
+          anyOf:
+            - type: object
+              additionalProperties: false
+              properties:
+                mode: {$ref: "#/components/schemas/ResponsesCacheMode"}
+                ttl: {$ref: "#/components/schemas/ResponsesCacheTtl"}
+                prewarm: {const: false}
+            - {type: "null"}
+        prompt_cache_key:
+          anyOf: [{$ref: "#/components/schemas/ResponsesCacheKey"}, {type: "null"}]
+        previous_response_id:
+          anyOf: [{$ref: "#/components/schemas/ResponsesItemId"}, {type: "null"}]
+        stream_id: {$ref: "#/components/schemas/ResponsesStreamId"}
+        relay_idempotency_key: {$ref: "#/components/schemas/OperationKey"}
+    ResponsesWebSocketCreate:
+      type: object
+      description: >-
+        Use with X-Relay-Responses-Transport: upstream. Pick one qualified websocket profile
+        covering all requested features and TTLs. With a retained parent, send just the new input items.
+        To generate from that parent without adding items, omit input or send [].
+      additionalProperties: false
+      required: [type, model]
+      allOf:
+        - if:
+            required: [prompt_cache_options]
+            properties:
+              prompt_cache_options:
+                type: object
+                required: [prewarm]
+                properties: {prewarm: {const: true}}
+          then:
+            required: [input]
+            properties: {input: {minItems: 1}, generate: {const: false}}
+            not: {required: [max_output_tokens]}
+          else:
+            if: {required: [generate], properties: {generate: {const: false}}}
+            then: {not: {required: [max_output_tokens]}}
+            else:
+              required: [max_output_tokens]
+              if: {required: [previous_response_id], properties: {previous_response_id: {type: string}}}
+              then: {}
+              else:
+                required: [input]
+                properties: {input: {minItems: 1}}
+        - if:
+            required: [tool_choice]
+            properties: {tool_choice: {anyOf: [{const: required}, {type: object}]}}
+          then:
+            required: [tools]
+            properties: {tools: {minItems: 1}}
+        - $ref: "#/components/schemas/ResponsesExplicitPrewarm"
+      properties:
+        type: {const: response.create}
+        model: {$ref: "#/components/schemas/PublishedModelId"}
+        input:
+          oneOf:
+            - {type: string, minLength: 1}
+            - type: array
+              items:
+                oneOf:
+                  - {$ref: "#/components/schemas/ResponsesTextMessage"}
+                  - {$ref: "#/components/schemas/ResponsesAssistantTextItem"}
+                  - {$ref: "#/components/schemas/ResponsesFunctionCall"}
+                  - {$ref: "#/components/schemas/ResponsesFunctionCallOutput"}
+                  - {$ref: "#/components/schemas/ResponsesReasoningItem"}
+        instructions: {type: [string, "null"]}
+        store: {const: false}
+        max_output_tokens: {type: integer, minimum: 1, maximum: 1000000, description: Bounded by the published model offer.}
+        generate:
+          type: boolean
+          description: Set false for connection warmup with a profile advertising warmup. For cache prewarm, omit generate or set it to false.
+        tools:
+          type: array
+          description: Functions with distinct names, executed by the client.
+          items: {$ref: "#/components/schemas/ResponsesFunctionTool"}
+        tool_choice:
+          description: Use required only with declared functions. A named choice must match a declared function.
+          oneOf:
+            - {type: string, enum: [none, auto, required]}
+            - type: object
+              additionalProperties: false
+              required: [type, name]
+              properties:
+                type: {const: function}
+                name: {$ref: "#/components/schemas/ResponsesFunctionName"}
+        parallel_tool_calls: {type: boolean}
+        reasoning:
+          type: object
+          additionalProperties: false
+          properties:
+            effort: {type: [string, "null"]}
+            summary: {type: [string, "null"]}
+            context: {type: [string, "null"]}
+        include:
+          type: array
+          maxItems: 1
+          items: {const: reasoning.encrypted_content}
+        prompt_cache_options:
+          anyOf: [{$ref: "#/components/schemas/ResponsesCacheOptions"}, {type: "null"}]
+        prompt_cache_key:
+          anyOf: [{$ref: "#/components/schemas/ResponsesCacheKey"}, {type: "null"}]
+        previous_response_id:
+          description: The latest completed response ID on this lane. Omit or send null to start without a parent.
+          anyOf: [{$ref: "#/components/schemas/ResponsesItemId"}, {type: "null"}]
+        stream_id: {$ref: "#/components/schemas/ResponsesStreamId"}
+        relay_idempotency_key: {$ref: "#/components/schemas/OperationKey"}
+    ResponsesFunctionName: {type: string, pattern: "^[a-zA-Z0-9_-]{1,64}$"}
+    ResponsesFunctionTool:
+      type: object
+      additionalProperties: false
+      required: [type, name]
+      properties:
+        type: {const: function}
+        name: {$ref: "#/components/schemas/ResponsesFunctionName"}
+        description: {type: [string, "null"]}
+        parameters: {type: [object, "null"], additionalProperties: true, description: JSON Schema for the function arguments.}
+        strict: {type: [boolean, "null"]}
+    ResponsesDirectCaller:
+      type: [object, "null"]
+      additionalProperties: false
+      required: [type]
+      properties:
+        type: {const: direct}
+    ResponsesFunctionCall:
+      type: object
+      additionalProperties: false
+      required: [type, call_id, name, arguments]
+      properties:
+        type: {const: function_call}
+        id: {$ref: "#/components/schemas/ResponsesItemId"}
+        call_id: {$ref: "#/components/schemas/ResponsesItemId"}
+        name: {$ref: "#/components/schemas/ResponsesFunctionName"}
+        arguments: {type: string, description: The original serialized JSON arguments.}
+        async: {const: false}
+        caller: {$ref: "#/components/schemas/ResponsesDirectCaller"}
+        status: {const: completed}
+    ResponsesFunctionCallOutput:
+      type: object
+      additionalProperties: false
+      required: [type, call_id, output]
+      properties:
+        type: {const: function_call_output}
+        call_id: {$ref: "#/components/schemas/ResponsesItemId", description: "The function call's call_id, not its item ID."}
+        output:
+          oneOf:
+            - {type: string}
+            - type: array
+              minItems: 1
+              items: {$ref: "#/components/schemas/ResponsesInputTextPart"}
+        id:
+          anyOf: [{$ref: "#/components/schemas/ResponsesItemId"}, {type: "null"}]
+        name:
+          anyOf: [{$ref: "#/components/schemas/ResponsesFunctionName"}, {type: "null"}]
+        caller: {$ref: "#/components/schemas/ResponsesDirectCaller"}
+        status: {type: [string, "null"], enum: [completed, null]}
+    ResponsesReasoningItem:
+      type: object
+      description: Replay the provider's reasoning item unchanged when sending full history.
+      additionalProperties: false
+      required: [type, id, encrypted_content, summary]
+      properties:
+        type: {const: reasoning}
+        id: {$ref: "#/components/schemas/ResponsesItemId"}
+        encrypted_content: {type: string, minLength: 1, description: Opaque provider state.}
+        summary:
+          type: array
+          description: Replay the provider's summary array, including an empty array.
+          items:
+            type: object
+            additionalProperties: false
+            required: [type, text]
+            properties:
+              type: {const: summary_text}
+              text: {type: string}
+        content:
+          type: [array, "null"]
+          items:
+            type: object
+            additionalProperties: false
+            required: [type, text]
+            properties:
+              type: {const: reasoning_text}
+              text: {type: string}
+        status: {type: [string, "null"], enum: [completed, null]}
+    ResponsesWebSocketError:
+      type: object
+      additionalProperties: false
+      required: [type, status, error]
+      properties:
+        type: {const: error}
+        status: {type: integer, minimum: 400, maximum: 599}
+        error:
+          type: object
+          additionalProperties: false
+          required: [type, code, message, param]
+          properties:
+            type: {type: string, enum: [relay_error, invalid_request_error]}
+            code: {type: string}
+            message: {type: string}
+            param: {type: [string, "null"]}
+        stream_id: {$ref: "#/components/schemas/ResponsesStreamId"}
+        relay_request_id: {type: string, format: uuid, description: Check status using this ID when present.}
+      allOf:
+        - if: {properties: {error: {properties: {code: {const: previous_response_not_found}}}}}
+          then:
+            properties:
+              status: {const: 400}
+              error:
+                properties:
+                  type: {const: invalid_request_error}
+                  param: {const: previous_response_id}
+          else:
+            properties:
+              error: {properties: {type: {const: relay_error}}}
+    TokenCounter: {type: [integer, "null"], minimum: 0}
+    ResponsesUsage:
+      type: [object, "null"]
+      description: Native token counters when reported by the supplier. Use the request status for billed usage.
+      properties:
+        input_tokens: {$ref: "#/components/schemas/TokenCounter"}
+        input_tokens_details:
+          type: [object, "null"]
+          properties:
+            cached_tokens: {$ref: "#/components/schemas/TokenCounter"}
+            cache_write_tokens: {$ref: "#/components/schemas/TokenCounter"}
+            cache_write_tokens_details:
+              type: [object, "null"]
+              properties:
+                ttl_30m_tokens: {$ref: "#/components/schemas/TokenCounter"}
+                ttl_12h_tokens: {$ref: "#/components/schemas/TokenCounter"}
+        output_tokens: {$ref: "#/components/schemas/TokenCounter"}
+        output_tokens_details:
+          type: [object, "null"]
+          properties:
+            reasoning_tokens: {$ref: "#/components/schemas/TokenCounter"}
+        total_tokens: {$ref: "#/components/schemas/TokenCounter"}
+    ResponsesOutputPart:
+      type: object
+      properties:
+        type: {type: string}
+        text: {type: string}
+        refusal: {type: string}
+        annotations: {type: array, items: {}}
+        logprobs: {type: [array, "null"], items: {}}
+    ResponsesOutputItem:
+      type: object
+      description: Fields depend on the native item type.
+      properties:
+        type: {type: string}
+        id: {type: string}
+        status: {type: [string, "null"]}
+        role: {type: string}
+        phase: {$ref: "#/components/schemas/ResponsesMessagePhase"}
+        content: {type: [array, "null"], items: {$ref: "#/components/schemas/ResponsesOutputPart"}}
+        call_id: {type: string}
+        name: {type: string}
+        arguments: {type: string}
+        summary: {type: array, items: {$ref: "#/components/schemas/ResponsesOutputPart"}}
+        encrypted_content: {type: [string, "null"]}
+    ResponsesOutput: {type: array, items: {$ref: "#/components/schemas/ResponsesOutputItem"}}
+    ResponsesResult:
+      type: object
+      required: [model, status, output]
+      properties:
+        id: {type: string, description: "Model response ID, not the request ID used for status lookup."}
+        model: {type: string}
+        status: {type: string, enum: [completed, incomplete]}
+        output: {$ref: "#/components/schemas/ResponsesOutput"}
+        usage: {$ref: "#/components/schemas/ResponsesUsage"}
+        incomplete_details:
+          type: [object, "null"]
+          properties:
+            reason: {type: string}
+    ResponsesStreamEvent:
+      description: Common native event payloads. Handle other event types as opaque.
+      oneOf:
+        - type: object
+          required: [type, response]
+          properties:
+            type: {type: string, enum: [response.created, response.queued, response.in_progress]}
+            response:
+              type: object
+              required: [id, model, status]
+              properties:
+                id: {type: string}
+                model: {type: string}
+                status: {type: string, enum: [queued, in_progress]}
+                output: {$ref: "#/components/schemas/ResponsesOutput"}
+                usage: {$ref: "#/components/schemas/ResponsesUsage"}
+        - type: object
+          required: [type, response]
+          properties:
+            type: {type: string, const: response.completed}
+            response:
+              allOf:
+                - $ref: "#/components/schemas/ResponsesResult"
+                - required: [id]
+                  properties:
+                    id: {type: string}
+                    status: {type: string, const: completed}
+        - type: object
+          required: [type, response]
+          properties:
+            type: {type: string, const: response.incomplete}
+            response:
+              allOf:
+                - $ref: "#/components/schemas/ResponsesResult"
+                - required: [id]
+                  properties:
+                    id: {type: string}
+                    status: {type: string, const: incomplete}
+        - type: object
+          required: [type, delta]
+          properties:
+            type: {type: string, const: response.output_text.delta}
+            delta: {type: string}
+            item_id: {type: string}
+            output_index: {type: integer, minimum: 0}
+            content_index: {type: integer, minimum: 0}
+            logprobs: {type: [array, "null"], items: {}}
+        - type: object
+          required: [type, text]
+          properties:
+            type: {type: string, const: response.output_text.done}
+            text: {type: string}
+            item_id: {type: string}
+            output_index: {type: integer, minimum: 0}
+            content_index: {type: integer, minimum: 0}
+            logprobs: {type: [array, "null"], items: {}}
+        - type: object
+          required: [type, item]
+          properties:
+            type: {type: string, enum: [response.output_item.added, response.output_item.done]}
+            item: {$ref: "#/components/schemas/ResponsesOutputItem"}
+            output_index: {type: integer, minimum: 0}
+        - type: object
+          required: [type, delta]
+          properties:
+            type: {type: string, const: response.function_call_arguments.delta}
+            delta: {type: string}
+            item_id: {type: string}
+            output_index: {type: integer, minimum: 0}
+        - type: object
+          required: [type, arguments]
+          properties:
+            type: {type: string, const: response.function_call_arguments.done}
+            arguments: {type: string}
+            name: {type: string}
+            item_id: {type: string}
+            output_index: {type: integer, minimum: 0}
+      properties:
+        sequence_number: {type: integer, minimum: 0}
+    ResponsesSseEvent:
+      oneOf:
+        - $ref: "#/components/schemas/ResponsesStreamEvent"
+        - type: object
+          required: [type, code, message, param, sequence_number]
+          properties:
+            type: {type: string, const: error}
+            code: {type: string, enum: [relay_upstream_failed, relay_outcome_pending]}
+            message: {type: string}
+            param: {type: "null"}
+            sequence_number: {type: integer, minimum: 0}
+    ResponsesWebSocketEvent:
+      oneOf:
+        - allOf:
+            - $ref: "#/components/schemas/ResponsesStreamEvent"
+            - properties:
+                stream_id: {$ref: "#/components/schemas/ResponsesStreamId"}
+                relay_request_id:
+                  type: string
+                  format: uuid
+                  description: Request ID on response.created and terminal responses, when known.
+        - $ref: "#/components/schemas/ResponsesWebSocketError"
+    MessagesCacheControl:
+      type: [object, "null"]
+      description: Null sets no cache breakpoint.
+      additionalProperties: false
+      required: [type]
+      properties:
+        type: {const: ephemeral}
+        ttl: {enum: ["5m", "1h"], default: "5m"}
+    MessagesUsage:
+      type: [object, "null"]
+      description: The three input counters sum to total input tokens when reported.
+      properties:
+        input_tokens: {$ref: "#/components/schemas/TokenCounter", description: Uncached input tokens.}
+        cache_creation_input_tokens: {$ref: "#/components/schemas/TokenCounter", description: Tokens written to the prompt cache.}
+        cache_read_input_tokens: {$ref: "#/components/schemas/TokenCounter", description: Tokens read from the prompt cache.}
+        cache_creation:
+          type: [object, "null"]
+          properties:
+            ephemeral_5m_input_tokens: {$ref: "#/components/schemas/TokenCounter"}
+            ephemeral_1h_input_tokens: {$ref: "#/components/schemas/TokenCounter"}
+        output_tokens: {$ref: "#/components/schemas/TokenCounter"}
+    MessagesOutputBlock:
+      type: object
+      properties:
+        type: {type: string}
+        text: {type: string}
+        thinking: {type: string}
+        signature: {type: string}
+        citations: {type: [array, "null"], items: {}}
+    MessagesContent: {type: array, items: {$ref: "#/components/schemas/MessagesOutputBlock"}}
+    MessagesMessage:
+      type: object
+      required: [id, type, role, model]
+      properties:
+        id: {type: string}
+        type: {const: message}
+        role: {const: assistant}
+        model: {type: string}
+        content: {$ref: "#/components/schemas/MessagesContent"}
+        stop_reason: {type: [string, "null"]}
+        stop_sequence: {type: [string, "null"], description: Matched sequence when stop_reason is stop_sequence.}
+        usage: {$ref: "#/components/schemas/MessagesUsage"}
+    MessagesResult:
+      allOf:
+        - $ref: "#/components/schemas/MessagesMessage"
+        - required: [content, stop_reason]
+          properties:
+            content: {$ref: "#/components/schemas/MessagesContent"}
+            stop_reason: {type: string}
+    MessagesSseEvent:
+      description: Common Claude event payloads. Handle other native event types as opaque.
+      oneOf:
+        - type: object
+          required: [type, message]
+          properties:
+            type: {type: string, const: message_start}
+            message: {$ref: "#/components/schemas/MessagesMessage"}
+        - type: object
+          required: [type, index, content_block]
+          properties:
+            type: {type: string, const: content_block_start}
+            index: {type: integer, minimum: 0}
+            content_block: {$ref: "#/components/schemas/MessagesOutputBlock"}
+        - type: object
+          required: [type, index, delta]
+          properties:
+            type: {type: string, const: content_block_delta}
+            index: {type: integer, minimum: 0}
+            delta:
+              type: object
+              properties:
+                type: {type: string}
+                text: {type: string}
+                thinking: {type: string}
+                signature: {type: string}
+        - type: object
+          required: [type, index]
+          properties:
+            type: {type: string, const: content_block_stop}
+            index: {type: integer, minimum: 0}
+        - type: object
+          required: [type, delta]
+          properties:
+            type: {type: string, const: message_delta}
+            delta:
+              type: object
+              properties:
+                stop_reason: {type: [string, "null"]}
+                stop_sequence: {type: [string, "null"]}
+            usage: {$ref: "#/components/schemas/MessagesUsage"}
+        - type: object
+          required: [type]
+          properties:
+            type: {type: string, enum: [ping, message_stop]}
+        - $ref: "#/components/schemas/MessagesFailure"
+    MessagesText:
+      oneOf:
+        - {type: string, minLength: 1}
+        - type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [type, text]
+            properties:
+              type: {const: text}
+              text: {type: string, minLength: 1}
+              citations:
+                anyOf: [{$ref: "#/components/schemas/EmptyArray"}, {type: "null"}]
+                description: A text block from an earlier response can keep its empty citations field.
+              cache_control: {$ref: "#/components/schemas/MessagesCacheControl"}
+    MessagesThread:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: {const: create}
+        - type: object
+          additionalProperties: false
+          required: [type, previous_message_id]
+          properties:
+            type: {const: continue}
+            previous_message_id:
+              type: string
+              pattern: '^[\x21-\x2B\x2D-\x7E]{1,256}$'
+              description: Latest native message id on this thread; each id can be continued once.
+    MessagesPlainText:
+      oneOf:
+        - {type: string, minLength: 1}
+        - type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [type, text]
+            properties:
+              type: {const: text}
+              text: {type: string, minLength: 1}
+              citations: {anyOf: [{$ref: "#/components/schemas/EmptyArray"}, {type: "null"}]}
+              cache_control: {type: "null"}
+    MessagesMarkedText:
+      type: array
+      contains:
+        type: object
+        required: [cache_control]
+        properties:
+          cache_control: {type: object}
+    MessagesRequest:
+      type: object
+      additionalProperties: false
+      required: [model, messages, max_tokens]
+      description: Raw and normalized UTF-8 JSON are each limited to 4 MiB (4194304 bytes). Larger requests return 413 before reservation. Duplicate fields are rejected.
+      allOf:
+        - if: {properties: {max_tokens: {const: 0}}}
+          then:
+            properties: {stream: {const: false}}
+            anyOf:
+              - required: [cache_control]
+                properties: {cache_control: {type: object}}
+              - required: [system]
+                properties: {system: {$ref: "#/components/schemas/MessagesMarkedText"}}
+              - properties:
+                  messages:
+                    contains:
+                      type: object
+                      required: [content]
+                      properties: {content: {$ref: "#/components/schemas/MessagesMarkedText"}}
+        - if: {required: [thread]}
+          then:
+            properties:
+              max_tokens: {minimum: 1}
+              system: {$ref: "#/components/schemas/MessagesPlainText"}
+              messages:
+                items:
+                  properties:
+                    content: {$ref: "#/components/schemas/MessagesPlainText"}
+        - if:
+            required: [thread]
+            properties: {thread: {properties: {type: {const: continue}}}}
+          then: {not: {required: [system]}}
+      properties:
+        model: {$ref: "#/components/schemas/NativeModelId", description: ID with wire_api equal to messages in GET /v1/models.}
+        messages:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [role, content]
+            properties:
+              role: {enum: [user, assistant]}
+              content: {$ref: "#/components/schemas/MessagesText"}
+        system: {$ref: "#/components/schemas/MessagesText", description: "Put system instructions here, not in messages."}
+        cache_control:
+          $ref: "#/components/schemas/MessagesCacheControl"
+          description: >-
+            Automatically marks the final text block. Up to four distinct breakpoints, with 1h before 5m.
+            With thread, only top-level cache_control is supported; keep it unchanged on every turn.
+        max_tokens:
+          type: integer
+          minimum: 0
+          maximum: 1000000
+          description: >-
+            Generation uses a positive limit bounded by the model offer. Zero performs JSON prewarm
+            with a cache_control breakpoint and qualified cache_write.prewarm_json terms.
+            A successful prewarm has empty content and stop_reason max_tokens.
+        stream: {type: boolean, default: false}
+        stop_sequences:
+          type: array
+          maxItems: 65536
+          items: {type: string, minLength: 1}
+          description: Native stop markers; an empty array sets no markers. Entries count toward the shared 65536-value JSON budget. May change between thread turns.
+        thread: {$ref: "#/components/schemas/MessagesThread"}
+    MessagesCountRequest:
+      type: object
+      additionalProperties: false
+      required: [model, messages]
+      description: >-
+        UTF-8 JSON up to 4 MiB and the model's max_input_bytes. Duplicate members are rejected.
+        Only text input is accepted, with no active cache breakpoints.
+      properties:
+        model: {$ref: "#/components/schemas/NativeModelId"}
+        messages:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [role, content]
+            properties:
+              role: {enum: [user, assistant]}
+              content: {$ref: "#/components/schemas/MessagesPlainText"}
+        system: {$ref: "#/components/schemas/MessagesPlainText"}
+        cache_control: {type: "null"}
+    NativeInputCount: {type: integer, format: int32, minimum: 0, maximum: 2147483647}
+    GeminiTextParts:
+      type: array
+      minItems: 1
+      items:
+        type: object
+        additionalProperties: false
+        required: [text]
+        properties:
+          text: {type: string, minLength: 1}
+    GeminiTextContents:
+      type: array
+      minItems: 1
+      items:
+        type: object
+        additionalProperties: false
+        required: [parts]
+        properties:
+          role: {enum: [user, model]}
+          parts: {$ref: "#/components/schemas/GeminiTextParts"}
+    GeminiConversationContents:
+      type: array
+      minItems: 1
+      items:
+        oneOf:
+          - type: object
+            additionalProperties: false
+            required: [parts]
+            properties:
+              role: {const: user}
+              parts: {$ref: "#/components/schemas/GeminiTextParts"}
+          - type: object
+            additionalProperties: false
+            required: [role, parts]
+            properties:
+              role: {const: model}
+              parts:
+                type: array
+                minItems: 1
+                items: {$ref: "#/components/schemas/GeminiModelTextPart"}
+    GeminiModelTextPart:
+      type: object
+      additionalProperties: false
+      anyOf:
+        - required: [text]
+          properties: {text: {minLength: 1}}
+        - required: [thoughtSignature]
+      properties:
+        text: {type: string}
+        thought: {type: boolean}
+        thoughtSignature: {type: string, minLength: 1, description: Replay the opaque signature in its original part and position.}
+    GeminiSystemInstruction:
+      type: object
+      description: Text instructions. Omit role or set it to user.
+      additionalProperties: false
+      required: [parts]
+      properties:
+        role: {const: user}
+        parts: {$ref: "#/components/schemas/GeminiTextParts"}
+    GeminiCountRequest:
+      description: UTF-8 JSON up to 4 MiB and the model's max_input_bytes. Text only. Duplicate members are rejected.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [contents]
+          properties:
+            contents: {$ref: "#/components/schemas/GeminiConversationContents"}
+        - type: object
+          additionalProperties: false
+          required: [generateContentRequest]
+          properties:
+            generateContentRequest:
+              type: object
+              additionalProperties: false
+              required: [model, contents]
+              properties:
+                model:
+                  type: string
+                  pattern: "^models/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$"
+                  description: Must be models/ followed by the model ID in the URL.
+                contents: {$ref: "#/components/schemas/GeminiConversationContents"}
+                systemInstruction: {$ref: "#/components/schemas/GeminiSystemInstruction"}
+    GeminiCacheUuid:
+      type: string
+      format: uuid
+      pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+    GeminiCacheName:
+      type: string
+      pattern: "^cachedContents/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+    GeminiCachePageToken:
+      type: string
+      minLength: 1
+      description: Opaque pagination cursor, omitted on the last page.
+    GeminiTTL:
+      type: string
+      pattern: '^[1-9][0-9]*(\.[0-9]{1,6})?s$'
+      description: >-
+        15 seconds to the published max_ttl_seconds. Use up to six fractional digits and no leading zeros.
+        Create defaults to 3600s when neither expiry field is sent; the current maximum is 3600s.
+    GeminiCacheExpiry:
+      type: string
+      format: date-time
+      description: Absolute expiry. At reservation it must be more than five seconds away and within the published max_ttl_seconds.
+    GeminiCacheCreate:
+      type: object
+      description: Original and normalized UTF-8 JSON are each limited to 4 MiB (4194304 bytes). Duplicate JSON fields are rejected.
+      additionalProperties: false
+      required: [model]
+      anyOf: [{required: [contents]}, {required: [systemInstruction]}]
+      not: {required: [ttl, expireTime]}
+      properties:
+        model: {type: string, pattern: "^models/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$"}
+        contents: {$ref: "#/components/schemas/GeminiTextContents"}
+        systemInstruction: {$ref: "#/components/schemas/GeminiSystemInstruction"}
+        displayName:
+          type: string
+          minLength: 1
+          maxLength: 128
+          not: {pattern: '[\x00-\x1F\x7F-\x9F]'}
+          description: 1 to 128 Unicode code points, without control characters.
+        ttl: {$ref: "#/components/schemas/GeminiTTL"}
+        expireTime: {$ref: "#/components/schemas/GeminiCacheExpiry"}
+    GeminiCacheUpdate:
+      type: object
+      description: Original and normalized UTF-8 JSON are each limited to 4 MiB (4194304 bytes). Duplicate JSON fields are rejected.
+      additionalProperties: false
+      oneOf: [{required: [ttl]}, {required: [expireTime]}]
+      properties:
+        name: {$ref: "#/components/schemas/GeminiCacheName", description: "If present, must match the path."}
+        ttl: {$ref: "#/components/schemas/GeminiTTL"}
+        expireTime: {$ref: "#/components/schemas/GeminiCacheExpiry"}
+    GeminiCachedContent:
+      type: object
+      required: [name, model, createTime, updateTime, expireTime, usageMetadata]
+      properties:
+        name: {$ref: "#/components/schemas/GeminiCacheName"}
+        model: {type: string}
+        displayName: {type: string}
+        createTime: {type: string, format: date-time}
+        updateTime: {type: string, format: date-time}
+        expireTime: {type: string, format: date-time}
+        usageMetadata:
+          type: object
+          required: [totalTokenCount]
+          properties:
+            totalTokenCount: {type: integer, minimum: 1}
+    GeminiCacheTerms:
+      type: object
+      required: [tariff_revision, creation_usd_per_million, storage_usd_per_million_token_hours, max_ttl_seconds, sse]
+      properties:
+        tariff_revision: {$ref: "#/components/schemas/PositiveAmount"}
+        creation_usd_per_million: {$ref: "#/components/schemas/DecimalRate", description: USD per million tokens for creation.}
+        storage_usd_per_million_token_hours: {$ref: "#/components/schemas/DecimalRate", description: USD per million token-hours of storage.}
+        max_ttl_seconds: {type: integer, minimum: 15, description: Maximum lifetime in seconds for this offer.}
+        sse: {type: boolean, description: At least one eligible source supports cached SSE. A resource is bound to its own source.}
+    GeminiRequest:
+      type: object
+      additionalProperties: false
+      required: [contents, generationConfig]
+      description: Raw and normalized UTF-8 JSON are each limited to 4 MiB (4194304 bytes). Larger requests return 413 before reservation. Duplicate fields are rejected.
+      properties:
+        contents: {$ref: "#/components/schemas/GeminiConversationContents"}
+        systemInstruction: {$ref: "#/components/schemas/GeminiSystemInstruction"}
+        cachedContent: {$ref: "#/components/schemas/GeminiCacheName"}
+        continuationToken:
+          type: string
+          minLength: 1
+          description: >-
+            Opaque token from the terminal candidate. Keep the same API key, model,
+            contents and options; do not append partial output to contents. Valid for up to five
+            minutes across workers of the same installation, on the original qualified supplier.
+            If the binding is unavailable, the server returns 400 relay_continuation_unavailable without
+            sending to a different supplier. The retained context counts toward the input limit.
+        generationConfig:
+          type: object
+          additionalProperties: false
+          required: [maxOutputTokens]
+          properties:
+            maxOutputTokens:
+              type: integer
+              minimum: 1
+              maximum: 1000000
+              description: >-
+                Bound by the model offer. Includes thinking and output across all hops.
+                Keep the same total after CONTINUATION. If MAX_TOKENS returns a token, raise the total.
+            candidateCount: {type: integer, const: 1}
+            stopSequences:
+              type: array
+              maxItems: 5
+              items: {type: string, minLength: 1}
+              description: Native stop markers; an empty array sets no markers. The matched text is excluded from the response.
+            responseModalities:
+              type: array
+              maxItems: 1
+              items: {const: TEXT}
+              description: The server requests text output, even when this field is omitted or empty.
+            thinkingConfig:
+              type: object
+              additionalProperties: false
+              required: [thinkingLevel]
+              properties:
+                thinkingLevel:
+                  type: string
+                  enum: [THINKING_LEVEL_UNSPECIFIED, MINIMAL, LOW, MEDIUM, HIGH, XHIGH, thinking_level_unspecified, minimal, low, medium, high, xhigh]
+                  description: Use a level supported by the model.
+      not: {required: [systemInstruction, cachedContent]}
+    GeminiResult:
+      type: object
+      if: {not: {anyOf: [{required: [candidates]}, {required: [promptFeedback]}]}}
+      then:
+        required: [usageMetadata]
+        properties: {usageMetadata: {type: object}}
+      properties:
+        error: {type: "null"}
+        candidates:
+          type: array
+          maxItems: 1
+          items:
+            type: object
+            properties:
+              index: {type: integer, const: 0}
+              content:
+                type: object
+                properties:
+                  role: {type: string}
+                  parts: {type: array, items: {$ref: "#/components/schemas/GeminiOutputPart"}}
+              finishReason: {type: string, description: STOP can indicate a natural end or a matched stop sequence.}
+              continuationToken: {type: string, minLength: 1, description: Continue after CONTINUATION or MAX_TOKENS when a token is present.}
+        promptFeedback:
+          type: object
+          properties:
+            blockReason: {type: string}
+            blockReasonMessage: {type: string}
+        usageMetadata: {$ref: "#/components/schemas/GeminiUsage"}
+    GeminiOutputPart:
+      type: object
+      if: {not: {required: [text]}}
+      then: {required: [thoughtSignature]}
+      properties:
+        text: {type: string}
+        thought: {type: boolean}
+        thoughtSignature: {type: string, description: Preserve the opaque signature on its original part when replaying history.}
+    GeminiUsage:
+      type: [object, "null"]
+      description: Usage for this hop. In SSE take the latest snapshot, then sum across hops.
+      properties:
+        promptTokenCount: {$ref: "#/components/schemas/TokenCounter"}
+        cachedContentTokenCount: {$ref: "#/components/schemas/TokenCounter"}
+        candidatesTokenCount: {$ref: "#/components/schemas/TokenCounter"}
+        thoughtsTokenCount: {$ref: "#/components/schemas/TokenCounter"}
+        toolUsePromptTokenCount: {$ref: "#/components/schemas/TokenCounter"}
+        totalTokenCount: {$ref: "#/components/schemas/TokenCounter"}
+        promptTokensDetails: {$ref: "#/components/schemas/GeminiUsageDetails"}
+        cacheTokensDetails: {$ref: "#/components/schemas/GeminiUsageDetails"}
+        candidatesTokensDetails: {$ref: "#/components/schemas/GeminiUsageDetails"}
+    GeminiUsageDetails:
+      type: [array, "null"]
+      items:
+        type: object
+        properties:
+          modality: {type: string}
+          tokenCount: {$ref: "#/components/schemas/TokenCounter"}
+    GeminiSseData:
+      oneOf:
+        - $ref: "#/components/schemas/GeminiResult"
+        - $ref: "#/components/schemas/GeminiFailure"
+    MessagesFailure:
+      type: object
+      required: [type, error, request_id]
+      properties:
+        type: {const: error}
+        error:
+          type: object
+          required: [type, message]
+          properties:
+            type: {type: string}
+            message: {type: string, description: Service error code or the overloaded_error message in SSE.}
+            details:
+              type: object
+              description: Present only for recognized Message Threads error codes. Other errors omit this field.
+              required: [error_code]
+              properties:
+                error_code:
+                  enum: [thread_not_found, thread_unsupported_request, thread_fingerprint_mismatch, thread_continue_in_flight, thread_already_continued]
+        request_id: {type: string, format: uuid, description: Matches the request-id response header.}
+    GeminiFailure:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, status]
+          properties:
+            code: {type: integer, description: HTTP status code.}
+            message: {type: string, description: Service error code.}
+            status: {type: string}
     Failure:
       type: object
       required: [error]
       properties:
-        error: {type: object, required: [type, code, message], properties: {type: {const: relay_error}, code: {type: string}, message: {type: string}}}
+        error:
+          type: object
+          required: [type, code, message]
+          properties:
+            type: {const: relay_error}
+            code: {type: string, description: Service error code. Use it to branch on the error.}
+            message: {type: string, description: Diagnostic text. It can repeat the code.}
+    EdgeFailure:
+      allOf:
+        - $ref: "#/components/schemas/Failure"
+        - required: [error]
+          properties:
+            error:
+              required: [code]
+              properties: {code: {type: string, const: relay_edge_refused}}
+    TextReceipt:
+      type: object
+      required: [request_id, key_id, model, tariff_revision, started_at_s, execution, accounting, basis,
+        input_tokens, cached_tokens, output_tokens, total_tokens, currency, precision, hold_micro_usd,
+        charge_micro_usd, wallet_receipt_id, credit]
+      properties:
+        request_id: {type: string, format: uuid}
+        key_id: {type: string, format: uuid}
+        model: {$ref: "#/components/schemas/PublishedModelId"}
+        tariff_revision: {$ref: "#/components/schemas/PositiveAmount"}
+        started_at_s: {type: integer, description: Unix timestamp in seconds.}
+        execution: {$ref: "#/components/schemas/RequestExecution"}
+        accounting: {enum: [held, pending, settled, released]}
+        basis: {type: [string, "null"], enum: [provider_final, provider_partial, not_sent, policy_waiver, null]}
+        input_tokens: {$ref: "#/components/schemas/NullableAmount"}
+        cached_tokens: {$ref: "#/components/schemas/NullableAmount", description: Included in input_tokens.}
+        output_tokens: {$ref: "#/components/schemas/NullableAmount"}
+        total_tokens: {type: [string, "null"], pattern: "^(0|[1-9][0-9]{0,19})$", description: Input plus output when both are known.}
+        operation: {type: string, enum: [image_generation, image_edit], description: Present for image receipts. Token fields are null.}
+        image_count: {type: [integer, "null"], enum: [1, null], description: Present for image receipts. One when completed; otherwise null.}
+        cache_write_usage: {$ref: "#/components/schemas/CacheWriteUsage"}
+        cache_storage:
+          type: object
+          description: Omitted except for Gemini cache mutations.
+          required: [action, name, tokens, storage_seconds]
+          properties:
+            action: {enum: [create, update, delete]}
+            name: {$ref: "#/components/schemas/GeminiCacheName"}
+            tokens: {$ref: "#/components/schemas/NullableAmount"}
+            storage_seconds:
+              type: [string, "null"]
+              pattern: '^(0|[1-9][0-9]{0,9})\.[0-9]{6}$'
+              description: Confirmed billed storage seconds with six fractional digits. Null if unconfirmed.
+        currency: {const: USD}
+        precision: {const: 6}
+        hold_micro_usd: {$ref: "#/components/schemas/Amount"}
+        charge_micro_usd: {$ref: "#/components/schemas/NullableAmount", description: "Original charge, null before closure."}
+        wallet_receipt_id: {type: [string, "null"], format: uuid}
+        credit:
+          type: [object, "null"]
+          description: Posted credit for lower verified usage, separate from the original charge.
+          required: [wallet_receipt_id, amount_micro_usd]
+          properties:
+            wallet_receipt_id: {type: string, format: uuid}
+            amount_micro_usd: {$ref: "#/components/schemas/PositiveAmount"}
+    MessagesThreadModes:
+      type: object
+      required: [json, sse]
+      description: Qualified text-only Message Threads modes for this key. A change of transport also requires evidence on the original route.
+      properties:
+        json: {$ref: "#/components/schemas/MessagesThreadCacheModes"}
+        sse: {$ref: "#/components/schemas/MessagesThreadCacheModes"}
+    MessagesThreadCacheModes:
+      type: array
+      uniqueItems: true
+      items: {enum: [plain, "5m", "1h"]}
+      description: plain omits cache_control; the other modes specify its top-level TTL.
+    ResponsesWebSocketProfile:
+      type: object
+      required: [features, plain, cache_write_ttls]
+      properties:
+        features:
+          type: array
+          uniqueItems: true
+          items: {enum: [continuation, function_tools, reasoning, warmup, cache_prewarm]}
+        plain:
+          type: boolean
+          description: Usable without explicit cache options or breakpoints, including any default write rate.
+        cache_write_ttls:
+          $ref: "#/components/schemas/ResponsesCacheWriteModes"
+          description: Responses TTL combinations for this profile. Cache prewarm requires a nonempty combination.
+    CacheWriteTerms:
+      type: object
+      required: [tariff_revision, usd_per_million, json, sse]
+      properties:
+        tariff_revision: {$ref: "#/components/schemas/PositiveAmount"}
+        usd_per_million:
+          type: object
+          description: Cache-write prices per million tokens, by TTL. These are not surcharges on ordinary input.
+          propertyNames: {enum: ["5m", "1h", "30m", "12h"]}
+          additionalProperties: {$ref: "#/components/schemas/DecimalRate"}
+        default_ttl: {const: "30m", description: This Responses offer meters implicit writes even when cache options are omitted.}
+        json: {$ref: "#/components/schemas/CacheWriteModes"}
+        sse: {$ref: "#/components/schemas/CacheWriteModes"}
+        prewarm_json:
+          $ref: "#/components/schemas/CacheWriteModes"
+          description: Qualified nonempty TTL combinations for JSON prewarm. Omitted when none qualify.
+    CacheWriteModes:
+      type: array
+      description: Currently qualified TTL combinations for this API key and transport, not a capacity guarantee. An empty combination means Responses explicit mode with no breakpoints.
+      items:
+        type: array
+        maxItems: 2
+        uniqueItems: true
+        items: {enum: ["5m", "1h", "30m", "12h"]}
+    ResponsesCacheWriteModes:
+      type: array
+      items:
+        type: array
+        maxItems: 2
+        uniqueItems: true
+        items: {$ref: "#/components/schemas/ResponsesCacheTtl"}
+    CacheWriteUsage:
+      description: >-
+        Omitted when no cache-write evidence is recorded. Priced writes
+        are included in the charge; unpriced or invalid writes are not charged as ordinary input.
+      type: object
+      additionalProperties: false
+      required: [state]
+      properties:
+        state: {enum: [priced, unpriced, invalid]}
+        input_tokens: {$ref: "#/components/schemas/NullableAmount"}
+        cached_tokens: {$ref: "#/components/schemas/NullableAmount"}
+        ordinary_tokens: {$ref: "#/components/schemas/NullableAmount"}
+        write_tokens: {$ref: "#/components/schemas/Amount"}
+        by_ttl:
+          type: [object, "null"]
+          additionalProperties: false
+          properties:
+            "5m": {$ref: "#/components/schemas/Amount"}
+            "1h": {$ref: "#/components/schemas/Amount"}
+            "30m": {$ref: "#/components/schemas/Amount"}
+            "12h": {$ref: "#/components/schemas/Amount"}
+    RequestExecution: {type: string, enum: [reserved, dispatched, completed, incomplete, failed, uncertain]}
+    Amount: {type: string, pattern: "^(0|[1-9][0-9]{0,18})$"}
+    PositiveAmount: {type: string, pattern: "^[1-9][0-9]{0,18}$"}
+    DecimalRate: {type: string, pattern: '^[0-9]+(\.[0-9]+)?$'}
+    NullableAmount: {anyOf: [{$ref: "#/components/schemas/Amount"}, {type: "null"}]}
   responses:
+    EdgeBadGateway:
+      description: >-
+        relay_edge_refused. The public proxy got no usable worker reply and provides no request ID.
+        This does not establish execution or settlement. Keep the original operation key, if sent.
+      headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
+      content: {application/json: {schema: {$ref: "#/components/schemas/EdgeFailure"}}}
+    ResponsesCountUnavailable:
+      description: relay_unavailable. No request was sent to the provider. Retry the count with backoff.
+      content: {application/json: {schema: {$ref: "#/components/schemas/Failure"}}}
+    ResponsesCountBusy:
+      description: relay_capacity. Counting capacity or provider quota exhausted.
+      headers: {Retry-After: {$ref: "#/components/headers/RetryAfter"}}
+      content: {application/json: {schema: {$ref: "#/components/schemas/Failure"}}}
+    MessagesCountUnavailable:
+      description: relay_unavailable. No request was sent to the provider. Retry the count with backoff.
+      headers: {request-id: {$ref: "#/components/headers/MessagesRequestId"}}
+      content: {application/json: {schema: {$ref: "#/components/schemas/MessagesFailure"}}}
+    GeminiCountUnavailable:
+      description: relay_unavailable. No request was sent to the provider. Retry the count with backoff.
+      content: {application/json: {schema: {$ref: "#/components/schemas/GeminiFailure"}}}
+    MessagesCountBusy:
+      description: relay_capacity. Counting capacity or provider quota exhausted.
+      headers:
+        Retry-After: {$ref: "#/components/headers/RetryAfter"}
+        request-id: {$ref: "#/components/headers/MessagesRequestId"}
+      content: {application/json: {schema: {$ref: "#/components/schemas/MessagesFailure"}}}
+    GeminiCountBusy:
+      description: relay_capacity. Counting capacity or provider quota exhausted.
+      headers: {Retry-After: {$ref: "#/components/headers/RetryAfter"}}
+      content: {application/json: {schema: {$ref: "#/components/schemas/GeminiFailure"}}}
+    GeminiCachedContent:
+      description: Cache metadata. Use name as cachedContent in subsequent generation.
+      headers: {X-Request-Id: {$ref: "#/components/headers/RequestId"}}
+      content: {application/json: {schema: {$ref: "#/components/schemas/GeminiCachedContent"}}}
+    GeminiCachedContentRead:
+      description: Cache metadata.
+      content: {application/json: {schema: {$ref: "#/components/schemas/GeminiCachedContent"}}}
+    MessagesRefusal:
+      description: Service refusal in Claude format. A known or repeated operation includes its X-Request-Id.
+      headers:
+        X-Request-Id: {$ref: "#/components/headers/RequestId"}
+        request-id: {$ref: "#/components/headers/MessagesRequestId"}
+        X-Should-Retry: {$ref: "#/components/headers/NoRetry"}
+      content: {application/json: {schema: {$ref: "#/components/schemas/MessagesFailure"}}}
+    GeminiRefusal:
+      description: Service refusal in Gemini format. A known or repeated operation includes its X-Request-Id.
+      headers:
+        X-Request-Id: {$ref: "#/components/headers/RequestId"}
+        X-Should-Retry: {$ref: "#/components/headers/NoRetry"}
+      content: {application/json: {schema: {$ref: "#/components/schemas/GeminiFailure"}}}
+    GeminiCacheConflict:
+      description: >-
+        An identical accepted mutation returns relay_request_in_progress or relay_request_result_unavailable
+        and its original X-Request-Id without performing a second mutation. A changed operation returns
+        relay_idempotency_conflict without the original ID.
+      headers:
+        X-Request-Id: {$ref: "#/components/headers/RequestId"}
+        X-Should-Retry: {$ref: "#/components/headers/NoRetry"}
+      content: {application/json: {schema: {$ref: "#/components/schemas/GeminiFailure"}}}
+    GeminiCacheTooLarge:
+      description: relay_request_too_large. The original or normalized UTF-8 JSON exceeds 4 MiB.
+      headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
+      content: {application/json: {schema: {$ref: "#/components/schemas/GeminiFailure"}}}
+    GeminiCacheNotFound:
+      description: relay_cache_not_found. No live cache with that ID is visible to this key.
+      headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
+      content: {application/json: {schema: {$ref: "#/components/schemas/GeminiFailure"}}}
+    GeminiCacheBadGateway:
+      description: >-
+        relay_cache_unavailable uses Gemini format and has X-Request-Id.
+        relay_edge_refused uses the shared error format without an ID and does not establish the outcome. Preserve the original operation key.
+      headers:
+        X-Should-Retry: {$ref: "#/components/headers/NoRetry"}
+        X-Request-Id: {$ref: "#/components/headers/RequestId"}
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/EdgeFailure"
+              - $ref: "#/components/schemas/GeminiFailure"
+    GeminiWriteBusy:
+      description: Write or cache capacity exhausted before supplier dispatch.
+      headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
+      content: {application/json: {schema: {$ref: "#/components/schemas/GeminiFailure"}}}
+    ResponsesWebSocketHandshakeRefusal:
+      description: WebSocket upgrade refused before any inference turn was reserved or submitted.
+      headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
+      content: {application/json: {schema: {$ref: "#/components/schemas/Failure"}}}
+    ResponsesWebSocketHandshakeBusy:
+      description: relay_capacity. The connection or upgrade admission budget is full. Retry the upgrade with backoff and jitter; no turn was reserved.
+      headers: {Retry-After: {$ref: "#/components/headers/RetryAfter"}}
+      content: {application/json: {schema: {$ref: "#/components/schemas/Failure"}}}
     Refusal:
       description: Safe refusal or pending outcome. Do not resubmit an uncertain operation as a new request.
-      headers: {X-Should-Retry: {schema: {const: "false"}}, X-Request-Id: {$ref: "#/components/headers/RequestId"}}
+      headers:
+        X-Should-Retry: {$ref: "#/components/headers/NoRetry"}
+        X-Request-Id: {$ref: "#/components/headers/RequestId"}
       content: {application/json: {schema: {$ref: "#/components/schemas/Failure"}}}
+    InvalidKey:
+      description: Missing or invalid bearer credentials.
+      headers:
+        WWW-Authenticate: {schema: {const: Bearer}}
+        X-Should-Retry: {$ref: "#/components/headers/NoRetry"}
+      content: {application/json: {schema: {$ref: "#/components/schemas/Failure"}}}
+    ReadBusy:
+      description: Read capacity exhausted. Back off before polling again.
+      headers: {Retry-After: {$ref: "#/components/headers/RetryAfter"}}
+      content: {application/json: {schema: {$ref: "#/components/schemas/Failure"}}}
+    ReadUnavailable:
+      description: relay_unavailable. Repeat this read with backoff.
+      content: {application/json: {schema: {$ref: "#/components/schemas/Failure"}}}
+    ImageInvalid:
+      description: Invalid request or missing or invalid Idempotency-Key (relay_idempotency_key_required).
+      headers: {X-Should-Retry: {$ref: "#/components/headers/NoRetry"}}
+      content: {application/json: {schema: {$ref: "#/components/schemas/Failure"}}}
+    ImageRepeat:
+      description: >-
+        relay_request_in_progress or relay_request_result_unavailable returns the original X-Request-Id. Read status
+        with the same bearer token. relay_idempotency_conflict (a different request for the same key) omits the ID.
+      headers:
+        X-Should-Retry: {$ref: "#/components/headers/NoRetry"}
+        X-Request-Id: {$ref: "#/components/headers/RequestId"}
+      content: {application/json: {schema: {$ref: "#/components/schemas/Failure"}}}
+    ImageBadGateway:
+      description: >-
+        relay_image_rejected includes X-Request-Id and confirms the hold was released.
+        relay_edge_refused has no request ID and does not establish settlement. Preserve the original operation key.
+      headers:
+        X-Should-Retry: {$ref: "#/components/headers/NoRetry"}
+        X-Request-Id: {$ref: "#/components/headers/RequestId"}
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/EdgeFailure"
+              - allOf:
+                  - $ref: "#/components/schemas/Failure"
+                  - required: [error]
+                    properties:
+                      error:
+                        required: [code]
+                        properties: {code: {type: string, const: relay_image_rejected}}
+    GeminiReadBusy:
+      description: Cache metadata read capacity exhausted. Back off before polling again.
+      headers: {Retry-After: {$ref: "#/components/headers/RetryAfter"}}
+      content: {application/json: {schema: {$ref: "#/components/schemas/GeminiFailure"}}}
+    GeminiReadUnavailable:
+      description: relay_unavailable. Repeat this metadata read with backoff.
+      content: {application/json: {schema: {$ref: "#/components/schemas/GeminiFailure"}}}

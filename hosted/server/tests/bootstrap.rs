@@ -3,6 +3,8 @@ mod owner;
 #[allow(dead_code)]
 #[path = "support/partial_text.rs"]
 mod partial_text;
+#[path = "support/prerelease_migrations.rs"]
+mod prerelease;
 #[path = "support/purchase_budget_upgrade.rs"]
 mod purchase_budget_upgrade;
 mod support;
@@ -11,8 +13,13 @@ mod vault;
 
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
-use sqlx::PgPool;
-use std::{fs, path::Path, process::Command, time::Duration};
+use sqlx::{PgPool, migrate::Migrate};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Stdio},
+    time::Duration,
+};
 use support::{Cluster, Process};
 use uuid::Uuid;
 use zenith_relay_hosted::{config::Config, db};
@@ -52,10 +59,21 @@ async fn empty_install_restart_and_fail_closed() {
     let origin = format!("http://localhost:{port}");
     let url = format!("{origin}/api/hosted/v1/public/config");
     let cfg = c.temp.path().join("server.toml");
-    let toml = include_str!("../config.example.toml")
-        .replace("1443", &port.to_string())
-        .replace("\"Relay\"", "\"Fixture Site\"")
-        .replace("# terms =", "terms =");
+    let bundle = support::bundle();
+    let server_file = |name: &str, fallback: &str| {
+        bundle.as_ref().map_or_else(
+            || fallback.to_owned(),
+            |dir| fs::read_to_string(dir.join("server").join(name)).unwrap(),
+        )
+    };
+    let toml = server_file(
+        "config.example.toml",
+        include_str!("../config.example.toml"),
+    )
+    .replace("1443", &port.to_string())
+    .replace("name = \"Relay Hosted\"", "name = \"Fixture Site\"")
+    .replace("# logo = \"logo.svg\"", "logo = \"logo.svg\"")
+    .replace("# terms =", "terms =");
     fs::write(&cfg, &toml).unwrap();
     let config = Config::parse(&toml).unwrap();
     let runtime = db::connect(&config, &c.dsn(RUNTIME)).await.unwrap();
@@ -73,123 +91,34 @@ async fn empty_install_restart_and_fail_closed() {
             .success()
     );
     let migrate = || c.cli(MIGRATOR, &cfg).arg("migrate").spawn().unwrap();
-    // Qualify upgrades separately from two current binaries racing on an empty database.
-    sqlx::query("CREATE DATABASE fixture_upgrade OWNER fixture_migrator")
-        .execute(&bootstrap)
-        .await
-        .unwrap();
-    let previous = db::connect(
-        &config,
-        &c.dsn(MIGRATOR).replace("/postgres?", "/fixture_upgrade?"),
-    )
-    .await
-    .unwrap();
-    let mut conn = previous.acquire().await.unwrap();
-    let mut migrations = sqlx::migrate!("./migrations");
-    migrations.create_schema("relay_hosted");
-    migrations.dangerous_set_table_name("relay_hosted._sqlx_migrations");
-    sqlx::query("SELECT set_config('relay_hosted.initial_public_origin', $1, false)")
-        .bind(&origin)
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    migrations.run_to(1, &mut *conn).await.unwrap();
-    drop(conn);
-    let previous_id =
-        sqlx::query_scalar::<_, String>("SELECT id::text FROM relay_hosted.installations")
-            .fetch_one(&previous)
+    let previous_id = verify_prerelease_history(&c, &bootstrap, &config, &cfg, &origin).await;
+    let mut gate = bootstrap.acquire().await.unwrap();
+    gate.close_on_drop();
+    gate.lock().await.unwrap();
+    let (mut a, mut b) = (Process(migrate()), Process(migrate()));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted
+                 AND database=(SELECT oid FROM pg_database WHERE datname=current_database())",
+            )
+            .fetch_one(&bootstrap)
             .await
             .unwrap();
-    assert!(
-        db::migrate(&previous, "https://other.example")
-            .await
-            .is_err()
-    );
-    let version =
-        sqlx::query_scalar::<_, i64>("SELECT max(version) FROM relay_hosted._sqlx_migrations")
-            .fetch_one(&previous)
-            .await
-            .unwrap();
-    assert_eq!(version, 1);
-    migrations.run_to(19, &previous).await.unwrap();
-    let (item, offer, draft) = legacy_text_listing(&previous).await;
-    purchase_budget_upgrade::seed_legacy(&previous, offer).await;
-    migrations.run_to(20, &previous).await.unwrap();
-    let late_purchase = purchase_budget_upgrade::seed_priced(&previous, item, offer).await;
-    migrations.run_to(23, &previous).await.unwrap();
-    let retained = purchase_budget_upgrade::seed_late_usage(&previous, offer).await;
-    migrations.run_to(33, &previous).await.unwrap();
-    let legacy_method: Uuid = sqlx::query_scalar(
-        "WITH merchant AS (
-            INSERT INTO relay_hosted.merchant_bindings(provider_id,environment,merchant_identity)
-            VALUES ('fixture','sandbox','legacy-checkout') RETURNING id
-         )
-         INSERT INTO relay_hosted.checkout_methods(merchant_binding_id,method_code,label,position,
-            min_credit_minor,max_credit_minor,fee_minor)
-         SELECT id,'card','Legacy card',0,1000,2000,50 FROM merchant RETURNING id",
-    )
-    .fetch_one(&previous)
-    .await
-    .unwrap();
-    migrations.run_to(35, &previous).await.unwrap();
-    let checkpoint = legacy_wallet(&previous, retained.0).await;
-    let target = verify_upgrade_plan(&previous, &origin).await;
-    migrations.run(&previous).await.unwrap();
-    db::migrate(&previous, &origin).await.unwrap();
-    assert_eq!(
-        db::upgrade_plan(&previous, &origin).await.unwrap(),
-        db::UpgradePlan {
-            installed: target,
-            target,
-            pending: vec![]
+            if waiting == 2 {
+                break;
+            }
+            assert!(a.0.try_wait().unwrap().is_none() && b.0.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    );
-    assert_eq!(legacy_wallet(&previous, retained.0).await, checkpoint);
-    let (reserve, ledger): (i64, bool) = sqlx::query_as(
-        "SELECT w.refund_reserved_micro_usd,EXISTS(SELECT FROM relay_hosted.ledger_accounts a
-             WHERE a.workspace_id=w.workspace_id AND a.account_kind='customer_refund_reserved')
-         FROM relay_hosted.wallets w WHERE w.workspace_id=$1",
-    )
-    .bind(retained.0)
-    .fetch_one(&previous)
+    })
     .await
-    .unwrap();
-    assert_eq!((reserve, ledger), (0, true));
-    let legacy_terms: (String, i32, i32, bool) = sqlx::query_as(
-        "SELECT fee_payer,fee_minor,merchant_fee_minor,disabled_at IS NULL
-        FROM relay_hosted.checkout_methods WHERE id=$1",
-    )
-    .bind(legacy_method)
-    .fetch_one(&previous)
-    .await
-    .unwrap();
-    assert_eq!(legacy_terms, ("customer".into(), 50, 0, true));
-    let rule: (bool, bool, i64, Option<i64>, Uuid, Value) = sqlx::query_as(
-        "SELECT admitted,enabled,revision,purchase_revision,last_offer,draft FROM relay_hosted.text_model_rules WHERE id=$1",
-    )
-    .bind(item)
-    .fetch_one(&previous)
-    .await
-    .unwrap();
-    assert_eq!(rule, (true, false, 4, None, offer, draft));
-    let listed: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM relay_hosted.active_text_listings)")
-            .fetch_one(&previous)
-            .await
-            .unwrap();
-    assert!(!listed);
-    assert_eq!(
-        sqlx::query_scalar::<_, String>("SELECT id::text FROM relay_hosted.installations")
-            .fetch_one(&previous)
-            .await
-            .unwrap(),
-        previous_id
-    );
-    purchase_budget_upgrade::check(&previous, &origin, offer, late_purchase).await;
-    purchase_budget_upgrade::check_late_usage(&previous, retained).await;
-    previous.close().await;
-    let (mut a, mut b) = (migrate(), migrate());
-    assert!(a.wait().unwrap().success() && b.wait().unwrap().success());
+    .expect("both installers reached the migration lock");
+    tokio::time::sleep(Duration::from_millis(config.database.lock_timeout_ms + 200)).await;
+    assert!(a.0.try_wait().unwrap().is_none() && b.0.try_wait().unwrap().is_none());
+    gate.unlock().await.unwrap();
+    drop(gate);
+    assert!(a.0.wait().unwrap().success() && b.0.wait().unwrap().success());
     let identity = || {
         sqlx::query_as::<_, (String, String, i64)>(
             "SELECT i.id::text, s.mode, s.admission_epoch FROM relay_hosted.installations i
@@ -202,6 +131,7 @@ async fn empty_install_restart_and_fail_closed() {
     assert_ne!(original[0].0, previous_id);
     assert!(Uuid::parse_str(&original[0].0).is_ok());
     assert_eq!((&*original[0].1, original[0].2), ("setup", 1));
+    let target = verify_upgrade_plan(&bootstrap, &origin).await;
     sqlx::raw_sql(
         "GRANT USAGE ON SCHEMA relay_hosted TO fixture_runtime, fixture_setup;
          GRANT SELECT ON relay_hosted.closed_installation, relay_hosted._sqlx_migrations TO fixture_runtime, fixture_setup;
@@ -211,12 +141,18 @@ async fn empty_install_restart_and_fail_closed() {
     assert!(db::check_runtime(&bootstrap, &origin).await.is_err());
     assert!(db::check_runtime(&runtime, &origin).await.is_err());
     sqlx::raw_sql(sqlx::AssertSqlSafe(
-        include_str!("../runtime-grants.sql").replace(":\"runtime_role\"", RUNTIME),
+        server_file("runtime-grants.sql", include_str!("../runtime-grants.sql"))
+            .replace(":\"runtime_role\"", RUNTIME),
     ))
     .execute(&bootstrap)
     .await
     .unwrap();
-    let upgrade_check = || c.cli(RUNTIME, &cfg).arg("upgrade-check").output().unwrap();
+    let upgrade_check = || {
+        c.cli(RUNTIME, &cfg)
+            .args(["upgrade-check", "--exact"])
+            .output()
+            .unwrap()
+    };
     let checked = upgrade_check();
     assert!(checked.status.success());
     let versions = format!("Installed schema: {target}. Target schema: {target}.");
@@ -317,12 +253,20 @@ async fn empty_install_restart_and_fail_closed() {
     );
 
     let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let with_web = std::env::var("RELAY_HOSTED_TEST_WEB").as_deref() == Ok("1");
+    let dist = match &bundle {
+        Some(dir) if dir.join("web").is_dir() => Some(dir.join("web")),
+        Some(_) => None,
+        None => match std::env::var_os("RELAY_HOSTED_TEST_WEB") {
+            Some(value) if value == "1" => Some(web.join("dist")),
+            Some(path) if Path::new(&path).is_absolute() => Some(path.into()),
+            _ => None,
+        },
+    };
     let serve = || {
         let mut cmd = c.cli(RUNTIME, &cfg);
         cmd.arg("serve");
-        if with_web {
-            cmd.arg("--web-dist").arg(web.join("dist"));
+        if let Some(dist) = &dist {
+            cmd.arg("--web-dist").arg(dist);
         }
         Process(cmd.spawn().unwrap())
     };
@@ -331,8 +275,15 @@ async fn empty_install_restart_and_fail_closed() {
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
-    let mut server = serve();
-    support::ready(&mut server, &http, &url).await;
+    let probe = |path: &str, expected: StatusCode| {
+        let request = http.get(format!("{origin}/health/{path}"));
+        async move {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), expected, "{}", response.url());
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert!(response.bytes().await.unwrap().is_empty());
+        }
+    };
     let noauth = c.temp.path().join("noauth.toml");
     let other_port = support::port();
     fs::write(
@@ -342,7 +293,11 @@ async fn empty_install_restart_and_fail_closed() {
             &format!("bind = \"127.0.0.1:{other_port}\""),
         )
         .lines()
-        .filter(|l| !l.starts_with("[auth]") && !l.starts_with("admin_rp_id"))
+        .filter(|l| {
+            !["[auth]", "admin_rp_id", "[branding]", "name =", "logo ="]
+                .iter()
+                .any(|prefix| l.starts_with(prefix))
+        })
         .collect::<Vec<_>>()
         .join("\n"),
     )
@@ -350,6 +305,24 @@ async fn empty_install_restart_and_fail_closed() {
     let mut noauth_server = Process(c.cli(RUNTIME, &noauth).arg("serve").spawn().unwrap());
     let alt = format!("http://localhost:{other_port}/api/hosted/v1/");
     support::ready(&mut noauth_server, &http, &format!("{alt}public/config")).await;
+    let public = http
+        .get(format!("{alt}public/config"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(public["data"]["display_name"], "Relay Hosted");
+    assert!(public["data"].get("logo_url").is_none());
+    assert_eq!(
+        http.get(format!("{alt}public/logo"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(
         http.post(format!("{alt}auth/admin/sign-in/options"))
             .header("origin", &origin)
@@ -360,7 +333,19 @@ async fn empty_install_restart_and_fail_closed() {
         503
     );
     drop(noauth_server);
+    let branding = c.temp.path().join("branding");
+    fs::create_dir(&branding).unwrap();
+    fs::write(
+        branding.join("logo.svg"),
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 2"><rect width="4" height="2" fill="#307040"/></svg>"##,
+    )
+    .unwrap();
+    let mut server = serve();
+    support::ready(&mut server, &http, &url).await;
+    probe("live", StatusCode::OK).await;
+    probe("ready", StatusCode::OK).await;
     vault::verify(&c, &cfg, &config, &origin, &bootstrap, &runtime).await;
+    let logo_url = check_public_logo(&http, &origin, &url).await;
     let mut ids = Vec::new();
     for _ in 0..2 {
         let r = http
@@ -378,7 +363,7 @@ async fn empty_install_restart_and_fail_closed() {
         ids.push(id);
         assert_eq!(
             v,
-            json!({"data":{"display_name":"Fixture Site","login_methods":[],"studio_enabled":false,"registration_open":false,
+            json!({"data":{"display_name":"Fixture Site","logo_url":logo_url,"login_methods":[],"studio_enabled":false,"registration_open":false,
             "policy_links":{"terms":"https://docs.example.org/terms"}},
             "meta":{"api_version":"1","request_id":id}})
         );
@@ -417,6 +402,7 @@ async fn empty_install_restart_and_fail_closed() {
         ("/api/hosted/v1/payments", 401),
         ("/api/hosted/v1/payments/webhooks/fixture", 404),
         ("/v1/responses", 404),
+        ("/health/ready", 405),
         ("/api/hosted/v1/public/config", 405),
     ];
     for (path, status) in endpoints {
@@ -432,7 +418,7 @@ async fn empty_install_restart_and_fail_closed() {
     let mut server = serve();
     support::ready(&mut server, &http, &url).await;
     assert_eq!(identity().await.unwrap(), original);
-    if with_web {
+    if let Some(dist) = &dist {
         assert!(
             Command::new("bun")
                 .current_dir(&web)
@@ -442,7 +428,7 @@ async fn empty_install_restart_and_fail_closed() {
                 .success()
         );
         drop(server);
-        owner::verify(&c, &cfg, &origin, &bootstrap, &http, &serve).await;
+        owner::verify(&c, &cfg, &origin, &bootstrap, &http, &serve, dist).await;
         assert!(migrate().wait().unwrap().success());
         server = serve();
         support::ready(&mut server, &http, &url).await;
@@ -455,6 +441,11 @@ async fn empty_install_restart_and_fail_closed() {
                 .status(),
             404
         );
+    } else {
+        assert_eq!(
+            http.get(&origin).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
     }
     // Simulate a newer schema while this older web/server pair is running.
     sqlx::query("INSERT INTO relay_hosted._sqlx_migrations (version, description, success, checksum, execution_time) VALUES (9999, 'fixture', true, '', 0)")
@@ -462,6 +453,8 @@ async fn empty_install_restart_and_fail_closed() {
     let unavailable = || http.get(&url).send();
     let r = unavailable().await.unwrap();
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    probe("live", StatusCode::OK).await;
+    probe("ready", StatusCode::SERVICE_UNAVAILABLE).await;
     assert_eq!(
         http.post(&options)
             .header("origin", &origin)
@@ -493,81 +486,389 @@ async fn empty_install_restart_and_fail_closed() {
             .success()
     );
     assert!(!migrate().wait().unwrap().success());
-    // A running reader must also fail closed on actual loss of its database connection.
     sqlx::query("DELETE FROM relay_hosted._sqlx_migrations WHERE version=9999")
         .execute(&bootstrap)
         .await
         .unwrap();
     let mut server = serve();
     support::ready(&mut server, &http, &url).await;
+    // Seed a database session so the lock regression runs without a browser.
+    let claimed: Option<bool> = sqlx::query_scalar(
+        "SELECT relay_hosted.bind_first_owner(id, authorization_epoch, public_origin,
+            gen_random_uuid(), '\\x01'::bytea, '{}',
+            floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint + 60000)
+         FROM relay_hosted.pending_owner",
+    )
+    .fetch_optional(&bootstrap)
+    .await
+    .unwrap();
+    assert_ne!(claimed, Some(false));
+    let verifier = &[42_u8; 32];
+    let sessions = sqlx::query(
+        "INSERT INTO relay_hosted.admin_sessions SELECT $1,user_id,credential_id,installation_epoch,
+            user_epoch,now(),now(),now()+interval '8 hours' FROM relay_hosted.active_owner_credentials LIMIT 1",
+    )
+    .bind(verifier.as_slice())
+    .execute(&bootstrap)
+    .await
+    .unwrap();
+    assert_eq!(sessions.rows_affected(), 1);
+    let mut duplicate = Process(
+        c.cli(RUNTIME, &noauth)
+            .arg("serve")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(!support::exited(&mut duplicate).await.success());
+    let reason = std::io::read_to_string(duplicate.0.stderr.take().unwrap()).unwrap();
+    assert_eq!(
+        reason.trim(),
+        "relay-hosted: serve already runs for this installation"
+    );
+    let preserved: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM relay_hosted.admin_sessions WHERE verifier=$1)",
+    )
+    .bind(verifier.as_slice())
+    .fetch_one(&bootstrap)
+    .await
+    .unwrap();
+    assert!(preserved);
+
+    // Control must not keep serving with an expired single-process lock.
     runtime.close().await;
     bootstrap.close().await;
     c.stop();
-    let r = unavailable().await.unwrap();
-    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(r.json::<Value>().await.unwrap()["error"]["retryable"], true);
+    assert!(!support::exited(&mut server).await.success());
+    c.start();
+    let mut server = serve();
+    support::ready(&mut server, &http, &format!("{origin}/health/ready")).await;
+    drop(server);
+    verify_control_slots(&c, &cfg, &origin, &http).await;
+}
+
+async fn check_public_logo(http: &Client, origin: &str, config_url: &str) -> String {
+    let config: Value = http
+        .get(config_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let path = config["data"]["logo_url"].as_str().unwrap();
+    let url = format!("{origin}{path}");
+    let response = http.get(&url).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "image/png");
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert!(!response.headers().contains_key("set-cookie"));
+    let data = response.bytes().await.unwrap();
+    let hash = ring::digest::digest(&ring::digest::SHA256, &data);
     assert_eq!(
-        http.get(format!("{origin}/api/hosted/v1/admin/overview"))
-            .header("cookie", format!("__Host-relay_admin={}", "ab".repeat(32)))
+        path,
+        format!(
+            "/api/hosted/v1/public/logo?v={}",
+            hex::encode(hash.as_ref())
+        )
+    );
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data))
+        .read_info()
+        .unwrap();
+    let mut decoded = vec![0; decoder.output_buffer_size().unwrap()];
+    let frame = decoder.next_frame(&mut decoded).unwrap();
+    assert_eq!((frame.width, frame.height), (512, 256));
+    assert_eq!(&decoded[..4], &[0x30, 0x70, 0x40, 255]);
+    let head = http.head(&url).send().await.unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()["content-type"], "image/png");
+    assert!(head.bytes().await.unwrap().is_empty());
+    path.to_owned()
+}
+
+async fn verify_control_slots(c: &Cluster, cfg: &Path, origin: &str, http: &Client) {
+    use ring::{hkdf, hmac};
+    let root = c.temp.path();
+    let site = root.join("slot-site");
+    fs::create_dir_all(site.join("assets")).unwrap();
+    fs::write(site.join("index.html"), "fixture site").unwrap();
+    fs::write(
+        root.join("active.caddy"),
+        "# relay-rollout-v1 blue fixture -\n",
+    )
+    .unwrap();
+    let secret = c.role_file("browser-key");
+    fs::write(&secret, [11; 32]).unwrap();
+    let cookie = [23; 32];
+    let key = hkdf::Salt::new(hkdf::HKDF_SHA256, origin.as_bytes()).extract(&[11; 32]);
+    let owner = hmac::Key::from(
+        key.expand(&[b"relay-hosted:owner-browser:v1"], hmac::HMAC_SHA256)
+            .unwrap(),
+    );
+    let mut tag = hmac::Context::with_key(&owner);
+    tag.update(b"session-v1");
+    tag.update(&cookie);
+    let boot = PgPool::connect(&c.dsn("fixture_boot")).await.unwrap();
+    let written = sqlx::query(
+        "INSERT INTO relay_hosted.admin_sessions
+         SELECT $1,user_id,credential_id,installation_epoch,user_epoch,now(),now(),now()+interval '1 hour'
+         FROM relay_hosted.active_owner_credentials LIMIT 1",
+    )
+    .bind(tag.sign().as_ref())
+    .execute(&boot)
+    .await
+    .unwrap();
+    assert_eq!(written.rows_affected(), 1);
+    let cookie = format!("__Host-relay_admin={}", hex::encode(cookie));
+    let spawn = |slot, port| {
+        Process(
+            c.cli(RUNTIME, cfg)
+                .env("ZENITH_RELAY_HOSTED_BROWSER_KEY_FILE", &secret)
+                .env("ZENITH_RELAY_HOSTED_ROUTES_DIR", root)
+                .env("ZENITH_RELAY_HOSTED_SLOT", slot)
+                .args([
+                    "serve-slot",
+                    "--bind",
+                    &format!("127.0.0.1:{port}"),
+                    "--web-dist",
+                ])
+                .arg(&site)
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut slots = vec![];
+    let mut before = None;
+    for slot in ["blue", "green"] {
+        let port = support::port();
+        let url = format!("http://127.0.0.1:{port}");
+        let mut process = spawn(slot, port);
+        support::ready(&mut process, http, &format!("{url}/health/ready")).await;
+        let overview = format!("{url}/api/hosted/v1/admin/overview");
+        let r = http
+            .get(&overview)
+            .header("cookie", &cookie)
             .send()
             .await
-            .unwrap()
-            .status(),
-        503
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let csrf = r.json::<Value>().await.unwrap()["data"]["csrf_token"].clone();
+        if let Some(previous) = before.replace(csrf) {
+            assert_eq!(before.as_ref(), Some(&previous));
+        }
+        slots.push((process, url, overview));
+    }
+    let csrf = before.unwrap();
+    let logout = format!("{}/api/hosted/v1/auth/admin/logout", slots[1].1);
+    let ended = http
+        .post(logout)
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .header("x-relay-csrf", csrf.as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ended.status(), StatusCode::OK);
+    for (_, _, overview) in &slots {
+        let r = http
+            .get(overview)
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+}
+
+async fn verify_prerelease_history(
+    cluster: &Cluster,
+    bootstrap: &PgPool,
+    config: &Config,
+    cfg: &Path,
+    origin: &str,
+) -> String {
+    sqlx::query("CREATE DATABASE fixture_prerelease OWNER fixture_migrator")
+        .execute(bootstrap)
+        .await
+        .unwrap();
+    let dsn = cluster
+        .dsn(MIGRATOR)
+        .replace("/postgres?", "/fixture_prerelease?");
+    let previous = db::connect(config, &dsn).await.unwrap();
+    let migrations = prerelease::migrations();
+    let mut conn = previous.acquire().await.unwrap();
+    sqlx::query("SELECT set_config('relay_hosted.initial_public_origin', $1, false)")
+        .bind(origin)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    migrations.run_to(1, &mut *conn).await.unwrap();
+    drop(conn);
+    let identity = || {
+        sqlx::query_scalar::<_, String>("SELECT id::text FROM relay_hosted.installations")
+            .fetch_one(&previous)
+    };
+    let previous_id = identity().await.unwrap();
+    let history = || {
+        sqlx::query_as::<_, (i64, bool, Vec<u8>)>(
+            "SELECT version,success,checksum FROM relay_hosted._sqlx_migrations ORDER BY version",
+        )
+        .fetch_all(&previous)
+    };
+    let original_history = history().await.unwrap();
+    assert_eq!(original_history.len(), 1);
+    assert_eq!(
+        db::upgrade_plan(&previous, origin).await,
+        Err("migration history does not match this binary")
     );
+    assert_eq!(
+        db::migrate(&previous, origin).await,
+        Err("migration failed")
+    );
+    assert_eq!(history().await.unwrap(), original_history);
+
+    migrations.run_to(19, &previous).await.unwrap();
+    let (item, offer, draft) = legacy_text_listing(&previous).await;
+    purchase_budget_upgrade::seed_legacy(&previous, offer).await;
+    migrations.run_to(20, &previous).await.unwrap();
+    let late_purchase = purchase_budget_upgrade::seed_priced(&previous, item, offer).await;
+    migrations.run_to(23, &previous).await.unwrap();
+    let retained = purchase_budget_upgrade::seed_late_usage(&previous, offer).await;
+    migrations.run_to(33, &previous).await.unwrap();
+    let legacy_method: Uuid = sqlx::query_scalar(
+        "WITH merchant AS (
+            INSERT INTO relay_hosted.merchant_bindings(provider_id,environment,merchant_identity)
+            VALUES ('fixture','sandbox','legacy-checkout') RETURNING id
+         )
+         INSERT INTO relay_hosted.checkout_methods(merchant_binding_id,method_code,label,position,
+            min_credit_minor,max_credit_minor,fee_minor)
+         SELECT id,'card','Legacy card',0,1000,2000,50 FROM merchant RETURNING id",
+    )
+    .fetch_one(&previous)
+    .await
+    .unwrap();
+    migrations.run_to(35, &previous).await.unwrap();
+    let checkpoint = legacy_wallet(&previous, retained.0).await;
+    migrations.run(&previous).await.unwrap();
+    let migrated_history = history().await.unwrap();
+    let profile = cluster.role_file("prerelease_profile");
+    fs::write(&profile, dsn).unwrap();
+    assert_eq!(
+        db::check_installation(&previous, origin).await,
+        Err(db::InstallationError::Incompatible)
+    );
+    let mismatch = db::upgrade_plan(&previous, origin).await.unwrap_err();
+    assert!(matches!(
+        mismatch,
+        "database schema is newer than this binary"
+            | "migration history does not match this binary"
+    ));
+    for (command, reason) in [("upgrade-check", mismatch), ("migrate", "migration failed")] {
+        let refused = cluster
+            .cli(MIGRATOR, cfg)
+            .env("ZENITH_RELAY_HOSTED_DATABASE_URL_FILE", &profile)
+            .arg(command)
+            .output()
+            .unwrap();
+        assert!(
+            !refused.status.success(),
+            "{command} accepted prerelease history"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&refused.stderr).trim(),
+            format!("relay-hosted: {reason}")
+        );
+    }
+    assert_eq!(history().await.unwrap(), migrated_history);
+    assert_eq!(legacy_wallet(&previous, retained.0).await, checkpoint);
+    let (reserve, ledger): (i64, bool) = sqlx::query_as(
+        "SELECT w.refund_reserved_micro_usd,EXISTS(SELECT FROM relay_hosted.ledger_accounts a
+             WHERE a.workspace_id=w.workspace_id AND a.account_kind='customer_refund_reserved')
+         FROM relay_hosted.wallets w WHERE w.workspace_id=$1",
+    )
+    .bind(retained.0)
+    .fetch_one(&previous)
+    .await
+    .unwrap();
+    assert_eq!((reserve, ledger), (0, true));
+    let legacy_terms: (String, i32, i32, bool) = sqlx::query_as(
+        "SELECT fee_payer,fee_minor,merchant_fee_minor,disabled_at IS NULL
+        FROM relay_hosted.checkout_methods WHERE id=$1",
+    )
+    .bind(legacy_method)
+    .fetch_one(&previous)
+    .await
+    .unwrap();
+    assert_eq!(legacy_terms, ("customer".into(), 50, 0, true));
+    let rule: (bool, bool, i64, Option<i64>, Uuid, Value) = sqlx::query_as(
+        "SELECT admitted,enabled,revision,purchase_revision,last_offer,draft FROM relay_hosted.text_model_rules WHERE id=$1",
+    )
+    .bind(item)
+    .fetch_one(&previous)
+    .await
+    .unwrap();
+    assert_eq!(rule, (true, false, 4, None, offer, draft));
+    let publications: Vec<(String, String, i64, Uuid, bool, Option<Uuid>)> = sqlx::query_as(
+        "SELECT installation_id::text,model,revision,terms_offer_id,enabled,operation_id
+         FROM relay_hosted.text_publication_revisions",
+    )
+    .fetch_all(&previous)
+    .await
+    .unwrap();
+    assert_eq!(
+        publications,
+        vec![(
+            previous_id.clone(),
+            "fixture-legacy".into(),
+            1,
+            offer,
+            false,
+            None
+        )]
+    );
+    let listed: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM relay_hosted.active_text_listings)")
+            .fetch_one(&previous)
+            .await
+            .unwrap();
+    assert!(!listed);
+    assert_eq!(identity().await.unwrap(), previous_id);
+    purchase_budget_upgrade::check(&previous, origin, offer, late_purchase).await;
+    purchase_budget_upgrade::check_late_usage(&previous, retained).await;
+    previous_id
 }
 
 async fn verify_upgrade_plan(db: &PgPool, origin: &str) -> i64 {
     let plan = db::upgrade_plan(db, origin).await.unwrap();
-    assert_eq!(plan.installed, 35);
-    assert!(plan.target > plan.installed);
-    assert_eq!(plan.pending, (36..=plan.target).collect::<Vec<_>>());
+    assert_eq!(plan.installed, plan.target);
+    assert!(plan.pending.is_empty());
     assert_eq!(
         db::upgrade_plan(db, "https://other.example").await,
         Err("incompatible installation or public origin")
     );
-    let version: i64 = sqlx::query_scalar("SELECT max(version) FROM relay_hosted._sqlx_migrations")
-        .fetch_one(db)
-        .await
-        .unwrap();
-    assert_eq!(version, plan.installed);
+    assert_eq!(
+        db::migrate(db, "https://other.example").await,
+        Err("installation origin mismatch")
+    );
+    let mark = |success: bool| {
+        sqlx::query("UPDATE relay_hosted._sqlx_migrations SET success=$1 WHERE version=1")
+            .bind(success)
+            .execute(db)
+    };
+    assert_eq!(mark(false).await.unwrap().rows_affected(), 1);
+    assert_eq!(
+        db::upgrade_plan(db, origin).await,
+        Err("migration history contains a failed migration")
+    );
+    assert_eq!(mark(true).await.unwrap().rows_affected(), 1);
 
-    for (corrupt, expected, restore) in [
-        (
-            "UPDATE relay_hosted._sqlx_migrations SET success=false WHERE version=35",
-            "migration history contains a failed migration",
-            "UPDATE relay_hosted._sqlx_migrations SET success=true WHERE version=35",
-        ),
-        (
-            "UPDATE relay_hosted._sqlx_migrations SET version=36 WHERE version=34",
-            "migration history does not match this binary",
-            "UPDATE relay_hosted._sqlx_migrations SET version=34 WHERE version=36",
-        ),
-    ] {
-        assert_eq!(
-            sqlx::query(corrupt)
-                .execute(db)
-                .await
-                .unwrap()
-                .rows_affected(),
-            1
-        );
-        assert_eq!(db::upgrade_plan(db, origin).await, Err(expected));
-        assert_eq!(
-            sqlx::query(restore)
-                .execute(db)
-                .await
-                .unwrap()
-                .rows_affected(),
-            1
-        );
-    }
     let checksum: Vec<u8> =
-        sqlx::query_scalar("SELECT checksum FROM relay_hosted._sqlx_migrations WHERE version=35")
+        sqlx::query_scalar("SELECT checksum FROM relay_hosted._sqlx_migrations WHERE version=1")
             .fetch_one(db)
             .await
             .unwrap();
-    sqlx::query("UPDATE relay_hosted._sqlx_migrations SET checksum='\\x01' WHERE version=35")
+    sqlx::query("UPDATE relay_hosted._sqlx_migrations SET checksum='\\x01' WHERE version=1")
         .execute(db)
         .await
         .unwrap();
@@ -575,11 +876,37 @@ async fn verify_upgrade_plan(db: &PgPool, origin: &str) -> i64 {
         db::upgrade_plan(db, origin).await,
         Err("migration history does not match this binary")
     );
-    sqlx::query("UPDATE relay_hosted._sqlx_migrations SET checksum=$1 WHERE version=35")
-        .bind(checksum)
-        .execute(db)
-        .await
-        .unwrap();
+    assert_eq!(
+        db::check_installation(db, origin).await,
+        Err(db::InstallationError::Incompatible)
+    );
+    let (description, installed_on, execution_time): (String, String, i64) = sqlx::query_as(
+        "DELETE FROM relay_hosted._sqlx_migrations WHERE version=1
+         RETURNING description,installed_on::text,execution_time",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        db::upgrade_plan(db, origin).await,
+        Err(if plan.target == 1 {
+            "migration history is empty"
+        } else {
+            "migration history does not match this binary"
+        })
+    );
+    sqlx::query(
+        "INSERT INTO relay_hosted._sqlx_migrations
+         (version,description,installed_on,success,checksum,execution_time)
+         VALUES (1,$1,$2::text::timestamptz,true,$3,$4)",
+    )
+    .bind(description)
+    .bind(installed_on)
+    .bind(checksum)
+    .bind(execution_time)
+    .execute(db)
+    .await
+    .unwrap();
     assert_eq!(db::upgrade_plan(db, origin).await.unwrap(), plan);
     plan.target
 }

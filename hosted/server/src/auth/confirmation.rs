@@ -1,22 +1,32 @@
-use super::{App, Duration, OwnerMutationError, denied, hmac, owner_mutation, unavailable};
+use super::{
+    Admin, App, Duration, OwnerMutationError, denied, hmac, owner_mutation, owner_mutation_context,
+    totp, unavailable,
+};
 use crate::{db, http, setup};
-use axum::{extract::Request, http::StatusCode, response::Response};
+use axum::{
+    extract::{Path, Request, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
-use sqlx::types::Json;
-use sqlx::{Postgres, postgres::PgArguments, query::QueryScalar};
+use sqlx::{
+    FromRow, Postgres,
+    postgres::{PgArguments, PgRow},
+    query::QueryScalar,
+};
 use std::{
     collections::{HashMap, VecDeque},
+    future::Future,
     sync::Mutex,
     time::Instant,
 };
 use subtle::ConstantTimeEq;
-use webauthn_rs::prelude::{
-    AuthenticationResult, CredentialID, Passkey, PasskeyAuthentication, PublicKeyCredential,
-    RequestChallengeResponse, Uuid, Webauthn,
-};
+use uuid::Uuid;
 
 const LIFE: Duration = Duration::from_secs(180);
 const START_LIMIT: usize = 24;
+const FRESH_REQUIRED: &str = "fresh_required";
 
 pub(super) struct Attempts<T>(Mutex<Book<T>>);
 
@@ -50,14 +60,23 @@ impl<T> Attempts<T> {
 
     pub(super) fn issue(&self, ctx: Context, step: T) -> Uuid {
         let id = Uuid::new_v4();
-        self.0.lock().unwrap().pending.insert(id, (ctx, step));
+        self.retain(id, ctx, step);
         id
+    }
+
+    pub(super) fn retain(&self, id: Uuid, ctx: Context, step: T) {
+        let now = Instant::now();
+        let mut book = self.0.lock().unwrap();
+        book.pending.retain(|_, (c, _)| c.until > now);
+        if ctx.until > now {
+            book.pending.insert(id, (ctx, step));
+        }
     }
 
     pub(super) fn take(&self, id: Uuid, tag: &hmac::Tag, now: Instant) -> Option<(Context, T)> {
         let mut book = self.0.lock().unwrap();
         let (ctx, _) = book.pending.get(&id)?;
-        if !bool::from(ctx.tag.as_ref().ct_eq(tag.as_ref())) {
+        if !ctx.matches_session(tag) {
             return None;
         }
         book.pending.remove(&id).filter(|(ctx, _)| ctx.until > now)
@@ -72,13 +91,17 @@ pub(super) struct Context {
 }
 
 impl Context {
-    pub(super) fn new(tag: hmac::Tag, candidate: &Candidate, now: Instant) -> Self {
+    pub(super) fn session(tag: hmac::Tag, owner: Uuid, deadline_ms: i64, now: Instant) -> Self {
         Self {
             tag,
-            owner: candidate.owner_id,
-            deadline_ms: candidate.deadline_ms,
+            owner,
+            deadline_ms,
             until: now + LIFE,
         }
+    }
+
+    fn matches_session(&self, tag: &hmac::Tag) -> bool {
+        bool::from(self.tag.as_ref().ct_eq(tag.as_ref()))
     }
 
     pub(super) fn timeout(&self) -> Option<u32> {
@@ -90,216 +113,523 @@ impl Context {
     }
 }
 
-#[derive(sqlx::FromRow)]
-pub(super) struct Candidate {
-    owner_id: Uuid,
-    deadline_ms: i64,
-    pub(super) passkey_id: Uuid,
-    revision: i64,
-    passkey: Json<Passkey>,
+pub(super) struct Pending<T> {
+    command: T,
+    factor: Option<Uuid>,
+    code_required: bool,
+    checks_left: u8,
 }
 
-pub(super) async fn candidates(s: &App, tag: &hmac::Tag) -> Result<Vec<Candidate>, sqlx::Error> {
-    sqlx::query_as("SELECT * FROM relay_hosted.owner_passkey_context($1,$2)")
-        .bind(&s.origin)
-        .bind(tag.as_ref())
-        .fetch_all(&s.pool)
-        .await
+pub(super) trait OwnerAction {
+    fn audit(&self) -> (&'static str, Option<Uuid>);
 }
 
-pub(super) struct Verification {
-    state: PasskeyAuthentication,
-    revisions: Vec<(CredentialID, i64)>,
+pub(super) type CommandAttempts<T> = Attempts<Pending<T>>;
+
+/// A pending command has one store for both issuance and verification.
+pub(super) trait StoredAction: OwnerAction + Sized {
+    fn attempts(admin: &Admin) -> &CommandAttempts<Self>;
 }
 
 pub(super) struct Approval {
-    pub(super) proof: AuthenticationResult,
-    pub(super) revision: i64,
+    id: Uuid,
+    context: Context,
 }
 
-impl Verification {
-    pub(super) fn start(
-        auth: &Webauthn,
-        rows: Vec<Candidate>,
-    ) -> Option<(RequestChallengeResponse, Self)> {
-        let (keys, revisions): (Vec<_>, _) = rows
-            .into_iter()
-            .map(|r| {
-                let id = r.passkey.cred_id().clone();
-                (r.passkey.0, (id, r.revision))
-            })
-            .unzip();
-        let (options, state) = auth.start_passkey_authentication(&keys).ok()?;
-        Some((options, Self { state, revisions }))
+impl Approval {
+    pub(super) fn id(&self) -> Uuid {
+        self.id
     }
 
-    pub(super) fn verify(
-        &self,
-        auth: &Webauthn,
-        ctx: &Context,
-        assertion: &PublicKeyCredential,
-    ) -> Option<Approval> {
-        if assertion.type_ != "public-key"
-            || assertion
-                .get_user_unique_id()
-                .is_some_and(|v| v != ctx.owner.as_bytes())
-        {
-            return None;
-        }
-        let proof = auth
-            .finish_passkey_authentication(assertion, &self.state)
-            .ok()?;
-        let (_, revision) = self
-            .revisions
-            .iter()
-            .find(|(id, _)| id == proof.cred_id())?;
-        proof.user_verified().then_some(Approval {
-            proof,
-            revision: *revision,
-        })
+    pub(super) fn context(&self) -> &Context {
+        &self.context
     }
 
-    pub(super) fn credential_ids(self) -> Vec<CredentialID> {
-        self.revisions.into_iter().map(|(id, _)| id).collect()
+    pub(super) fn matches_session(&self, tag: &hmac::Tag) -> bool {
+        self.context.matches_session(tag)
     }
 }
 
-pub(super) struct Pending<T> {
-    command: T,
-    verification: Verification,
+pub(super) type ChangeQuery<'q, T = String> = QueryScalar<'q, Postgres, T, PgArguments>;
+
+pub(super) enum Execution<'a> {
+    Session(&'a hmac::Tag),
+    Confirmed(&'a Approval),
+}
+
+impl<'a> Execution<'a> {
+    pub(super) fn query<'q, T>(
+        self,
+        origin: &'q str,
+        statement: &'static str,
+        bind: impl FnOnce(ChangeQuery<'q, T>) -> ChangeQuery<'q, T>,
+    ) -> ChangeQuery<'q, T>
+    where
+        'a: 'q,
+        (T,): for<'r> FromRow<'r, PgRow>,
+    {
+        let (tag, approval) = match self {
+            Self::Session(tag) => (tag, None),
+            Self::Confirmed(approval) => (&approval.context.tag, Some(approval)),
+        };
+        let query = sqlx::query_scalar(statement)
+            .bind(origin)
+            .bind(tag.as_ref());
+        // Some SQL functions reserve the four former passkey fields.
+        bind(query)
+            .bind(approval.map(|a| a.id.as_bytes().as_slice()))
+            .bind(None::<i64>)
+            .bind(None::<i64>)
+            .bind(None::<bool>)
+            .bind(None::<bool>)
+            .bind(approval.map(|a| a.context.deadline_ms))
+    }
 }
 
 pub(super) enum VerifyError {
     Session(OwnerMutationError),
     Expired,
-    InvalidAssertion,
-    Unavailable,
+    Response(http::Rejection),
 }
 
-impl VerifyError {
-    pub(super) fn response(self) -> Response {
+impl IntoResponse for VerifyError {
+    fn into_response(self) -> Response {
         match self {
             Self::Session(error) => error.response(),
             Self::Expired => expired(),
-            Self::InvalidAssertion => http::error(
-                StatusCode::BAD_REQUEST,
-                "invalid_credential",
-                "Passkey verification failed.",
-            ),
-            Self::Unavailable => unavailable(),
+            Self::Response(response) => response.into_response(),
         }
     }
 }
 
-pub(super) async fn start<T>(
+pub(super) async fn prepare_path_change<I: DeserializeOwned, T>(
     s: &App,
-    attempts: &Attempts<Pending<T>>,
-    tag: hmac::Tag,
-    command: T,
-) -> Response {
+    id: &str,
+    req: Request,
+    parse: impl FnOnce(Uuid, I) -> Option<T>,
+    invalid: fn() -> Response,
+) -> http::ResponseResult<(hmac::Tag, T)> {
+    prepare_closed_change(s, req, |req| async move {
+        let Ok(id) = id.parse::<Uuid>() else {
+            return Err(http::not_found().await);
+        };
+        setup::credential(req)
+            .await
+            .and_then(|body| parse(id, body))
+            .ok_or_else(invalid)
+    })
+    .await
+}
+
+/// Validate owner proof before reading the body, then fence the installation.
+pub(super) async fn prepare_closed_change<T, F>(
+    s: &App,
+    req: Request,
+    parse: impl FnOnce(Request) -> F,
+) -> http::ResponseResult<(hmac::Tag, T)>
+where
+    F: Future<Output = Result<T, Response>>,
+{
+    let tag = owner_mutation(s, req.headers()).map_err(OwnerMutationError::response)?;
+    let change = parse(req).await?;
+    db::closed_setup(&s.pool, &s.origin)
+        .await
+        .map_err(|_| unavailable())?;
+    Ok((tag, change))
+}
+
+pub(super) async fn start<T: StoredAction>(s: &App, tag: hmac::Tag, command: T) -> Response {
     let admin = s.auth.as_ref().expect("authenticated");
-    let now = Instant::now();
-    let Ok(rows) = candidates(s, &tag).await else {
-        return unavailable();
+    let attempts = T::attempts(admin);
+    let (ctx, factor, recent) = match action_context(s, tag).await {
+        Ok(context) => context,
+        Err(response) => return response.into_response(),
     };
-    let Some(first) = rows.first() else {
-        return denied();
-    };
-    if !attempts.reserve(now) {
-        return http::error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "passkey_rate_limited",
-            "Too many passkey attempts.",
-        );
+    if !attempts.reserve(Instant::now()) {
+        return totp::limited();
     }
-    let ctx = Context::new(tag, first, now);
-    let Some((mut options, verification)) = Verification::start(&admin.webauthn, rows) else {
-        return unavailable();
-    };
-    let Some(timeout) = ctx.timeout() else {
-        return expired();
-    };
-    options.public_key.timeout = Some(timeout);
-    let ceremony_id = attempts.issue(
+    let code_required = !recent;
+    let confirmation_id = attempts.issue(
         ctx,
         Pending {
             command,
-            verification,
+            factor,
+            code_required,
+            checks_left: totp::CHECKS_PER_ATTEMPT,
         },
     );
-    http::success(json!({"ceremony_id":ceremony_id,"options":options}))
+    let method = if code_required {
+        "totp"
+    } else {
+        "recent_verification"
+    };
+    http::success(json!({"confirmation_id":confirmation_id,"method":method}))
 }
 
-pub(super) async fn verify<T>(
+pub(super) async fn action_context(
     s: &App,
-    attempts: &Attempts<Pending<T>>,
+    tag: hmac::Tag,
+) -> http::ResponseResult<(Context, Option<Uuid>, bool)> {
+    let (owner, factor, deadline, recent) = sqlx::query_as::<_, (Uuid, Option<Uuid>, i64, bool)>(
+        "SELECT * FROM relay_hosted.owner_action_context($1,$2)",
+    )
+    .bind(&s.origin)
+    .bind(tag.as_ref())
+    .fetch_optional(&s.pool)
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(denied)?;
+    if factor.is_none() && !recent {
+        return Err(sign_in_required().into());
+    }
+    if factor.is_some() && !s.auth.as_ref().is_some_and(|admin| admin.totp.is_some()) {
+        return Err(unavailable().into());
+    }
+    Ok((
+        Context::session(tag, owner, deadline, Instant::now()),
+        factor,
+        recent,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodeProof {
+    code: Option<totp::Code>,
+}
+
+pub(super) async fn verify<T: StoredAction>(
+    s: &App,
     id: &str,
     req: Request,
-) -> Result<(T, Context, Approval), VerifyError> {
-    let tag = owner_mutation(s, req.headers()).map_err(VerifyError::Session)?;
-    let admin = s.auth.as_ref().expect("authenticated");
+) -> Result<(T, Approval), VerifyError> {
+    let (admin, tag) = owner_mutation_context(s, req.headers()).map_err(VerifyError::Session)?;
     let id = Uuid::parse_str(id).map_err(|_| VerifyError::Expired)?;
+    let attempts = T::attempts(admin);
     let (ctx, pending) = attempts
         .take(id, &tag, Instant::now())
         .ok_or(VerifyError::Expired)?;
-    let approval = setup::credential::<PublicKeyCredential>(req)
-        .await
-        .and_then(|assertion| {
-            pending
-                .verification
-                .verify(&admin.webauthn, &ctx, &assertion)
-        })
-        .ok_or(VerifyError::InvalidAssertion)?;
-    if ctx.timeout().is_none() {
-        return Err(VerifyError::Expired);
-    }
+    let retry = |ctx: Context, mut pending: Pending<T>| {
+        pending.checks_left -= 1;
+        if pending.checks_left == 0 {
+            return VerifyError::Response(totp::limited().into());
+        }
+        attempts.retain(id, ctx, pending);
+        VerifyError::Response(totp::invalid().into())
+    };
+    let Some(proof) = setup::credential::<CodeProof>(req).await else {
+        return Err(retry(ctx, pending));
+    };
     db::closed_setup(&s.pool, &s.origin)
         .await
-        .map_err(|_| VerifyError::Unavailable)?;
-    Ok((pending.command, ctx, approval))
+        .map_err(|_| VerifyError::Response(unavailable().into()))?;
+    let step = match (pending.code_required, pending.factor, proof.code.as_ref()) {
+        (true, Some(factor), Some(code)) => {
+            let key = admin
+                .totp
+                .as_ref()
+                .ok_or_else(|| VerifyError::Response(unavailable().into()))?;
+            if totp::settings(s, &ctx.tag)
+                .await
+                .map_err(VerifyError::Response)?
+                != Some(factor)
+            {
+                return Err(VerifyError::Expired);
+            }
+            match totp::check_current(s, key, ctx.owner, factor, code)
+                .await
+                .map_err(VerifyError::Response)?
+            {
+                Some(step) => Some(step),
+                None => return Err(retry(ctx, pending)),
+            }
+        }
+        (false, _, None) => None,
+        _ => return Err(retry(ctx, pending)),
+    };
+    let approval_id = match issue(s, &ctx, pending.factor, step, pending.command.audit()).await {
+        Ok(id) => id,
+        Err(response) if response.status() == StatusCode::BAD_REQUEST => {
+            return Err(retry(ctx, pending));
+        }
+        Err(response) => return Err(VerifyError::Response(response)),
+    };
+    Ok((
+        pending.command,
+        Approval {
+            id: approval_id,
+            context: ctx,
+        },
+    ))
 }
 
-pub(super) fn bind_proof<'q, O>(
-    query: QueryScalar<'q, Postgres, O, PgArguments>,
-    approval: Option<(&'q Context, &'q Approval)>,
-) -> QueryScalar<'q, Postgres, O, PgArguments> {
-    query
-        .bind(approval.map(|(_, a)| a.proof.cred_id().as_slice()))
-        .bind(approval.map(|(_, a)| a.revision))
-        .bind(approval.map(|(_, a)| i64::from(a.proof.counter())))
-        .bind(approval.map(|(_, a)| a.proof.backup_state()))
-        .bind(approval.map(|(_, a)| a.proof.backup_eligible()))
-        .bind(approval.map(|(c, _)| c.deadline_ms))
+pub(super) async fn issue(
+    s: &App,
+    ctx: &Context,
+    factor: Option<Uuid>,
+    step: Option<i64>,
+    audit: (&'static str, Option<Uuid>),
+) -> http::ResponseResult<Uuid> {
+    if ctx.timeout().is_none() {
+        return Err(expired().into());
+    }
+    let id = Uuid::new_v4();
+    let result = sqlx::query_scalar::<_, String>(
+        "SELECT relay_hosted.issue_owner_action($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+    )
+    .bind(&s.origin)
+    .bind(ctx.tag.as_ref())
+    .bind(ctx.owner)
+    .bind(id)
+    .bind(ctx.deadline_ms)
+    .bind(factor)
+    .bind(step)
+    .bind(audit.0)
+    .bind(audit.1)
+    .fetch_one(&s.pool)
+    .await;
+    match result.as_deref() {
+        Ok("issued") => Ok(id),
+        Ok("denied") => Err(denied().into()),
+        Ok("invalid_code") => Err(totp::invalid().into()),
+        Ok("expired") => Err(expired().into()),
+        Ok("sign_in_required" | "totp_required") => Err(sign_in_required().into()),
+        _ => Err(unavailable().into()),
+    }
+}
+
+pub(super) struct Outcome<R> {
+    result: sqlx::Result<R>,
+    fresh_required: bool,
+}
+
+impl<R> Outcome<R> {
+    pub(super) fn with_code(
+        result: sqlx::Result<R>,
+        code: impl FnOnce(&R) -> Option<&str>,
+    ) -> Self {
+        let fresh_required = result.as_ref().ok().and_then(code) == Some(FRESH_REQUIRED);
+        Self {
+            result,
+            fresh_required,
+        }
+    }
+
+    fn needs_confirmation(&self, submission: Submission) -> bool {
+        submission == Submission::Options && self.fresh_required
+    }
+}
+
+impl From<sqlx::Result<String>> for Outcome<String> {
+    fn from(result: sqlx::Result<String>) -> Self {
+        Self::with_code(result, |code| Some(code.as_str()))
+    }
+}
+
+pub(super) trait Mutation: OwnerAction + Send + Sync {
+    type Data: Send;
+
+    fn execute(
+        &self,
+        s: &App,
+        proof: Execution<'_>,
+    ) -> impl Future<Output = Outcome<Self::Data>> + Send;
+
+    fn respond(&self, result: sqlx::Result<Self::Data>) -> impl Future<Output = Response> + Send;
+
+    async fn apply_confirmed(&self, s: &App, approval: &Approval) -> Response {
+        let outcome = self.execute(s, Execution::Confirmed(approval)).await;
+        self.respond(outcome.result).await
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Submission {
+    Direct,
+    Options,
+}
+
+impl Submission {
+    pub(super) async fn run<C: Mutation + StoredAction>(
+        self,
+        s: &App,
+        prepared: (hmac::Tag, C),
+    ) -> Response {
+        self.run_with_pending(s, prepared, std::convert::identity)
+            .await
+    }
+
+    /// Only `/options` with the SQL fresh-proof outcome may start confirmation.
+    pub(super) async fn run_with_pending<C: Mutation, T: StoredAction>(
+        self,
+        s: &App,
+        (tag, change): (hmac::Tag, C),
+        into_pending: impl FnOnce(C) -> T,
+    ) -> Response {
+        let outcome = change.execute(s, Execution::Session(&tag)).await;
+        if outcome.needs_confirmation(self) {
+            return start(s, tag, into_pending(change)).await;
+        }
+        change.respond(outcome.result).await
+    }
+}
+
+pub(super) async fn verify_mutation<T: Mutation + StoredAction>(
+    State(s): State<App>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, VerifyError> {
+    let (change, approval) = verify::<T>(&s, &id, req).await?;
+    Ok(change.apply_confirmed(&s, &approval).await)
+}
+
+pub(super) fn receipt(operation_id: Uuid) -> Response {
+    http::success(json!({"applied":true,"operation_id":operation_id}))
+}
+
+pub(super) fn mutation_response(
+    code: &str,
+    operation_id: Uuid,
+    invalid: fn() -> Response,
+) -> Response {
+    match code {
+        "applied" => receipt(operation_id),
+        "denied" => denied(),
+        "invalid" => invalid(),
+        code => error(code).unwrap_or_else(unavailable),
+    }
 }
 
 pub(super) fn error(code: &str) -> Option<Response> {
     match code {
-        "fresh_required" => Some(http::error(
+        FRESH_REQUIRED => Some(http::error(
             StatusCode::FORBIDDEN,
-            "fresh_passkey_required",
-            "Confirm this change with an owner passkey.",
+            "owner_confirmation_required",
+            "Confirm this change before applying it.",
         )),
         "expired" => Some(expired()),
         "passkey_changed" => Some(http::error(
             StatusCode::CONFLICT,
-            "passkey_changed",
-            "Passkeys changed. Confirm the change again.",
+            "owner_confirmation_expired",
+            "Confirmation expired. Review the change again.",
         )),
         _ => None,
     }
 }
 
-fn expired() -> Response {
+pub(super) fn expired() -> Response {
     http::error(
         StatusCode::CONFLICT,
-        "passkey_ceremony_expired",
-        "Passkey confirmation expired or was already used.",
+        "owner_confirmation_expired",
+        "Confirmation expired or was already used.",
+    )
+}
+
+pub(super) fn sign_in_required() -> Response {
+    http::error(
+        StatusCode::FORBIDDEN,
+        "owner_recent_sign_in_required",
+        "Sign in again with a passkey.",
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::to_bytes;
+    use serde_json::Value;
+
+    #[test]
+    fn only_options_with_the_fresh_proof_outcome_start_confirmation() {
+        let fresh = Outcome::from(Ok("fresh_required".into()));
+        assert!(fresh.needs_confirmation(Submission::Options));
+        assert!(!fresh.needs_confirmation(Submission::Direct));
+        for code in [
+            "applied",
+            "denied",
+            "expired",
+            "conflict",
+            "passkey_changed",
+        ] {
+            assert!(
+                !Outcome::from(Ok(code.into())).needs_confirmation(Submission::Options),
+                "{code}"
+            );
+        }
+        assert!(
+            !Outcome::from(Err(sqlx::Error::RowNotFound)).needs_confirmation(Submission::Options)
+        );
+    }
+
+    #[test]
+    fn structured_outcomes_use_only_the_command_status_field() {
+        let copy = Outcome::with_code(Ok(json!({"state":"fresh_required"})), |value| {
+            value["state"].as_str()
+        });
+        assert!(copy.needs_confirmation(Submission::Options));
+        assert!(!copy.needs_confirmation(Submission::Direct));
+
+        let capture = |value: Option<Value>| {
+            Outcome::with_code(Ok(value), |value| value.as_ref()?.get("error")?.as_str())
+        };
+        assert!(
+            capture(Some(json!({"error":"fresh_required"})))
+                .needs_confirmation(Submission::Options)
+        );
+        assert!(
+            !capture(Some(json!({"state":"fresh_required"})))
+                .needs_confirmation(Submission::Options)
+        );
+        assert!(!capture(None).needs_confirmation(Submission::Options));
+    }
+
+    #[tokio::test]
+    async fn mutation_response_preserves_receipt_and_error_codes() {
+        fn invalid() -> Response {
+            http::error(StatusCode::BAD_REQUEST, "invalid_change", "Invalid change.")
+        }
+
+        let operation_id = Uuid::new_v4();
+        let applied = mutation_response("applied", operation_id, invalid);
+        assert_eq!(applied.status(), StatusCode::OK);
+        let body = to_bytes(applied.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["data"],
+            json!({"applied":true,"operation_id":operation_id})
+        );
+
+        for (outcome, status, code) in [
+            ("denied", StatusCode::UNAUTHORIZED, "admin_unauthorized"),
+            ("invalid", StatusCode::BAD_REQUEST, "invalid_change"),
+            (
+                "fresh_required",
+                StatusCode::FORBIDDEN,
+                "owner_confirmation_required",
+            ),
+            (
+                "expired",
+                StatusCode::CONFLICT,
+                "owner_confirmation_expired",
+            ),
+            (
+                "passkey_changed",
+                StatusCode::CONFLICT,
+                "owner_confirmation_expired",
+            ),
+            (
+                "unknown",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "admin_unavailable",
+            ),
+        ] {
+            let response = mutation_response(outcome, operation_id, invalid);
+            assert_eq!(response.status(), status, "{outcome}");
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["code"].as_str(), Some(code), "{outcome}");
+        }
+    }
 
     #[test]
     fn challenge_is_session_bound_once_only_and_expires() {

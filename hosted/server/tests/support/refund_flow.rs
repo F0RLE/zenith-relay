@@ -1,7 +1,7 @@
 #[path = "refund_fixture.rs"]
 mod fixture;
 
-use super::{age_current_passkey, checkpoint};
+use super::checkpoint;
 use crate::support::Process;
 use fixture::{Merchant, balances};
 use sqlx::PgPool;
@@ -37,7 +37,14 @@ pub(super) async fn run(
             .unwrap()
             .is_empty()
     );
-    age_current_passkey(admin).await;
+    let aged = sqlx::query(
+        "UPDATE relay_hosted.admin_sessions SET created_at=now()-interval '6 minutes'
+         WHERE verifier=(SELECT verifier FROM relay_hosted.admin_sessions ORDER BY created_at DESC LIMIT 1)",
+    )
+    .execute(admin)
+    .await
+    .unwrap();
+    assert_eq!(aged.rows_affected(), 1);
     fs::write(exchange.join("refund-passkey-aged"), []).unwrap();
 
     assert_eq!(read_case(browser, exchange, "refund-approved").await, id);
@@ -178,9 +185,10 @@ pub(super) async fn run(
     fs::write(exchange.join("refund-failed"), []).unwrap();
     let declined = read_case(browser, exchange, "refund-declined").await;
     let audit: Vec<(String, String, bool)> = sqlx::query_as(
-        "SELECT r.state,a.action,a.actor_id=i.owner_user_id AND a.actor_id=k.user_id
+        "SELECT r.state,a.action,a.actor_id=i.owner_user_id AND p.id IS NOT NULL
          FROM relay_hosted.payment_refunds r JOIN relay_hosted.payment_refund_reviews a ON a.refund_id=r.id
-         JOIN relay_hosted.admin_credentials k ON k.passkey_id=a.confirmed_by_passkey_id
+         LEFT JOIN relay_hosted.owner_action_approvals p ON p.id=a.approval_id AND p.owner_id=a.actor_id
+         AND p.operation_id=a.operation_id AND p.purpose='payment_refund' AND p.consumed_at IS NOT NULL
          CROSS JOIN relay_hosted.installations i
          WHERE r.payment_id=$1 ORDER BY r.requested_at",
     ).bind(payment).fetch_all(admin).await.unwrap();

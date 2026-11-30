@@ -6,6 +6,7 @@ use reqwest::{Certificate, Client};
 use sqlx::PgPool;
 use std::{fs, path::Path, process::Command, time::Duration};
 use uuid::Uuid;
+use zenith_relay_core::WireApi;
 use zenith_relay_hosted::{
     config::Config,
     db,
@@ -78,7 +79,7 @@ async fn grant_roles(admin: &PgPool) {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL, built web assets, OpenSSL CLI and Chromium"]
+#[ignore = "requires disposable PostgreSQL, built web assets and Chromium"]
 async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_proxy() {
     let c = Cluster::new();
     let root = c.temp.path();
@@ -117,34 +118,7 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
 
     let cert = root.join("edge.pem");
     let tls_key = root.join("edge-key.pem");
-    let cert_result = crate::support::fixture_files::openssl()
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-days",
-            "1",
-            "-subj",
-            "/CN=localhost",
-            "-addext",
-            "subjectAltName=DNS:localhost",
-            "-addext",
-            "basicConstraints=critical,CA:FALSE",
-            "-addext",
-            "extendedKeyUsage=serverAuth",
-            "-out",
-        ])
-        .arg(&cert)
-        .arg("-keyout")
-        .arg(&tls_key)
-        .output()
-        .expect("OpenSSL CLI");
-    assert!(
-        cert_result.status.success(),
-        "cannot generate the fixture TLS certificate"
-    );
+    crate::support::fixture_files::self_signed_server_certificate("localhost", &cert, &tls_key);
     let http = Client::builder()
         .no_proxy()
         .retry(reqwest::retry::never())
@@ -155,7 +129,10 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
         .build()
         .unwrap();
     let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let dist = web.join("dist");
+    let dist = std::env::var_os("RELAY_HOSTED_TEST_WEB")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| web.join("dist"));
     let _edge = Process(
         Command::new("bun")
             .current_dir(&web)
@@ -257,8 +234,10 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
           now(),now()+interval '5 minutes',now(),now()+interval '24 hours',$2,true,'{overview.read}'
          FROM relay_hosted.installations i JOIN relay_hosted.users u ON u.id=i.owner_user_id",
     ).bind(device).bind(paired.verifier().as_slice()).execute(&admin).await.unwrap();
-    let route = proxy::Fixture::start().await;
+    let route = proxy::Fixture::start(WireApi::Responses).await;
     let source = Uuid::new_v4();
+    let mut proxy = CopyProxy::from_route(&route.proxy).unwrap();
+    proxy.binding_id = Some(Uuid::new_v4());
     let plan = CopyPlan {
         origin: origin.clone(),
         installation_id: iid,
@@ -267,9 +246,32 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
         source_id: source,
         label: "Synthetic copied source".to_owned(),
         endpoint: route.endpoint.clone(),
-        proxy: CopyProxy::from_route(&route.proxy),
+        proxy: Some(proxy),
     };
     let key = CopyKey::create(&target, plan.clone(), PROVIDER, Some(&route.proxy)).unwrap();
+    let cancelled = CopyKey::create(
+        &target,
+        CopyPlan {
+            operation_id: Uuid::new_v4(),
+            source_id: Uuid::new_v4(),
+            label: "Synthetic cancelled source".to_owned(),
+            ..plan.clone()
+        },
+        PROVIDER,
+        Some(&route.proxy),
+    )
+    .unwrap();
+    let conflict = CopyKey::create(
+        &target,
+        CopyPlan {
+            operation_id: Uuid::new_v4(),
+            label: "Synthetic conflicting source".to_owned(),
+            ..plan.clone()
+        },
+        PROVIDER,
+        Some(&route.proxy),
+    )
+    .unwrap();
     let bearer = proof(&key);
     let status = format!("{origin}{COPY_STATUS_PATH}");
     let commit = format!("{origin}{COPY_COMMIT_PATH}");
@@ -339,6 +341,8 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
         1
     );
     fs::write(exchange.join("review"), key.review().code()).unwrap();
+    fs::write(exchange.join("review-cancel"), cancelled.review().code()).unwrap();
+    fs::write(exchange.join("review-conflict"), conflict.review().code()).unwrap();
     checkpoint(&mut browser, &exchange.join("approved")).await;
     assert_eq!(
         post()
@@ -366,13 +370,61 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
         "committed"
     );
     let scope = proxy::activate_scope(&admin, owner).await;
-    let web_route = proxy::Fixture::start().await;
+    let web_route = proxy::Fixture::start(WireApi::Gemini).await;
     fs::write(
         exchange.join("web-model-route"),
         serde_json::json!({ "endpoint": web_route.endpoint, "proxy": web_route.proxy, "key": PROVIDER }).to_string(),
     )
     .unwrap();
     fs::write(exchange.join("committed"), []).unwrap();
+
+    checkpoint(&mut browser, &exchange.join("batch-reviewed")).await;
+    assert_eq!(
+        http.post(&commit)
+            .bearer_auth(proof(&cancelled).as_str())
+            .header("content-type", "application/octet-stream")
+            .body(format!("{PROVIDER}\n{}", route.proxy))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM relay_hosted.desktop_source_copies WHERE operation_id=$1",
+        )
+        .bind(cancelled.review().plan.operation_id)
+        .fetch_one(&admin)
+        .await
+        .unwrap(),
+        0
+    );
+    fs::write(exchange.join("batch-checked"), []).unwrap();
+    checkpoint(&mut browser, &exchange.join("cancelled")).await;
+    assert_eq!(
+        state(
+            http.post(&commit)
+                .bearer_auth(proof(&cancelled).as_str())
+                .header("content-type", "application/octet-stream")
+                .body(format!("{PROVIDER}\n{}", route.proxy))
+                .send()
+                .await
+                .unwrap()
+        )
+        .await,
+        "expired"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM relay_hosted.connection_secret_slots WHERE connection_id=$1",
+        )
+        .bind(cancelled.review().plan.source_id)
+        .fetch_one(&admin)
+        .await
+        .unwrap(),
+        0
+    );
 
     checkpoint(&mut browser, &exchange.join("simulate-check-interruption")).await;
     let abandoned: Uuid = fs::read_to_string(exchange.join("simulate-check-interruption"))
@@ -409,20 +461,86 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
         [0, 0, 0],
         "save, options and status reads do not probe"
     );
-    let _qualifier = Process(
-        c.cli("fixture_qualifier", &conf)
-            .args(["qualify-text", "--watch", "--vault-dir"])
-            .arg(&vault_dir)
-            .env("ZENITH_RELAY_HOSTED_VAULT_KEY_FILE", &vault_key)
-            .env(
-                "ZENITH_RELAY_HOSTED_VAULT_DATABASE_URL_FILE",
-                c.role_file("fixture_vault"),
-            )
-            .spawn()
-            .unwrap(),
+    let start_qualifier = || {
+        Process(
+            c.cli("fixture_qualifier", &conf)
+                .args(["qualify-text", "--watch", "--vault-dir"])
+                .arg(&vault_dir)
+                .env("ZENITH_RELAY_HOSTED_VAULT_KEY_FILE", &vault_key)
+                .env(
+                    "ZENITH_RELAY_HOSTED_VAULT_DATABASE_URL_FILE",
+                    c.role_file("fixture_vault"),
+                )
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let qualifier = start_qualifier();
+    checkpoint(&mut browser, &exchange.join("catalog-refresh-ready")).await;
+    let source = fs::read_to_string(exchange.join("catalog-refresh-ready"))
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    assert_eq!(
+        web_route.counts(),
+        [3, 1, 0],
+        "discovery, one successful check and one catalog-only rejection used the saved proxy"
     );
+    let wire: String =
+        sqlx::query_scalar("SELECT wire_api FROM relay_hosted.text_inventory WHERE source_id=$1")
+            .bind(source)
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    assert_eq!(wire, "gemini");
+    drop(qualifier);
+    let take_refresh = |ids: Vec<Uuid>| {
+        sqlx::query_scalar::<_, Option<serde_json::Value>>(
+            "SELECT relay_hosted.take_web_catalog_refresh($1,$2)",
+        )
+        .bind(&origin)
+        .bind(ids)
+        .fetch_one(&qp)
+    };
+    let reschedule = || {
+        sqlx::query("UPDATE relay_hosted.web_catalog_schedule SET next_at=clock_timestamp() WHERE (installation_id,source_id)=($1,$2)")
+            .bind(iid)
+            .bind(source)
+            .execute(&admin)
+    };
+    assert!(
+        take_refresh(Vec::new()).await.unwrap().is_none(),
+        "the persisted cadence survives worker restart"
+    );
+    assert_eq!(reschedule().await.unwrap().rows_affected(), 1);
+    assert!(take_refresh(vec![Uuid::new_v4()]).await.unwrap().is_none());
+    web_route.change_catalog();
+    let mut worker = start_qualifier();
+    checkpoint(&mut browser, &exchange.join("catalog-refresh-failure")).await;
+    web_route.set_catalog_unavailable(true);
+    assert_eq!(reschedule().await.unwrap().rows_affected(), 1);
+    checkpoint(&mut browser, &exchange.join("catalog-refresh-retry")).await;
+    web_route.set_catalog_unavailable(false);
+    assert_eq!(reschedule().await.unwrap().rows_affected(), 1);
     checkpoint(&mut browser, &exchange.join("desktop-pool-ready")).await;
+    assert!(worker.0.try_wait().unwrap().is_none());
+    assert_eq!(
+        web_route.counts(),
+        [6, 1, 0],
+        "scheduled work only reads the saved catalog"
+    );
+    drop(worker);
+    assert_eq!(reschedule().await.unwrap().rows_affected(), 1);
+    let (one, two) = tokio::join!(take_refresh(Vec::new()), take_refresh(Vec::new()));
+    let leases: Vec<_> = [one.unwrap(), two.unwrap()].into_iter().flatten().collect();
+    assert_eq!(leases.len(), 1, "competing workers do not refresh twice");
+    let lease = leases[0]["lease"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
     let reviewed_source = fs::read_to_string(exchange.join("desktop-pool-ready")).unwrap();
+    assert_eq!(reviewed_source, source.to_string());
     let device_record = paired.protected_record();
     let device_secret = device_record.split_once('\n').unwrap().1;
     let device_bearer = zeroize::Zeroizing::new(format!("rhd1.{iid}.{device}.{device_secret}"));
@@ -500,16 +618,36 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
         );
     }
     wait_exit(&mut browser).await;
+    let finish = || {
+        sqlx::query_scalar::<_, bool>("SELECT relay_hosted.finish_web_catalog_refresh($1,$2,$3)")
+            .bind(&origin)
+            .bind(lease)
+            .bind(vec!["stale-catalog-fixture"])
+            .fetch_one(&qp)
+    };
+    assert!(!finish().await.unwrap(), "parking fences the old read");
+    assert!(!finish().await.unwrap(), "the stale permit is consumed");
+    reschedule().await.unwrap();
+    assert!(
+        take_refresh(Vec::new()).await.unwrap().is_none(),
+        "parked source is not read"
+    );
+    let snapshot = sqlx::query_as::<_, (i64, Vec<String>)>(
+        "SELECT revision,models FROM relay_hosted.web_source_catalogs WHERE (installation_id,source_id)=($1,$2)",
+    ).bind(iid).bind(source).fetch_one(&admin).await.unwrap();
+    assert_eq!(
+        snapshot,
+        (
+            2,
+            vec!["fixture-text".into(), "provider-refreshed-fixture".into()]
+        )
+    );
     assert_eq!(
         web_route.counts(),
-        [2, 1, 0],
-        "one short check; the unlisted model is never dispatched"
+        [6, 1, 0],
+        "parking and subsequent reads do not probe"
     );
 
-    let source = fs::read_to_string(exchange.join("web-source"))
-        .unwrap()
-        .parse::<Uuid>()
-        .unwrap();
     let web_vault_pool = db::connect(&config, &c.dsn("fixture_vault")).await.unwrap();
     let web_vault = Vault::open(&web_vault_pool, &origin, &vault_dir, &vault_key)
         .await

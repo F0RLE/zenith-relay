@@ -1,16 +1,22 @@
+mod branding;
 mod diagnostics;
 #[cfg(test)]
 mod file_tests;
+mod public_pricing;
+pub(crate) use branding::LOGO_PATH;
+pub use branding::{BrandLogo, Branding};
 pub use diagnostics::CaptureLimits;
+pub use public_pricing::PublicPricing;
 use serde::{Deserialize, Serialize};
 use std::{
     env,
     fs::{self, File},
-    io::Read,
     net::SocketAddr,
     path::{Component, Path},
 };
 use url::{Host, Url};
+use uuid::Uuid;
+use zenith_relay_core::bounded_read;
 use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
@@ -18,11 +24,16 @@ use zeroize::Zeroizing;
 pub struct Config {
     pub server: Server,
     pub database: Database,
+    #[serde(default)]
     pub branding: Branding,
     pub auth: Option<Auth>,
     pub customer_oidc: Option<crate::identity::OidcSettings>,
+    pub customer_federation: Option<crate::identity::CustomerFederationSettings>,
+    pub owner_oidc: Option<crate::auth::OwnerOidcSettings>,
     #[serde(default)]
     pub policies: PolicyLinks,
+    #[serde(default)]
+    pub public_pricing: PublicPricing,
     #[serde(default)]
     pub network: crate::outbound::Network,
     #[serde(default)]
@@ -61,26 +72,31 @@ impl PolicyLinks {
         .flatten()
         {
             let error = "policy links must be public HTTPS URLs without credentials or parameters";
-            let url = Url::parse(link).map_err(|_| error)?;
-            if !link.starts_with("https://")
-                || link.len() > 2048
-                || link.contains('\\')
-                || link.chars().any(|c| c.is_control() || c.is_whitespace())
-                || url.domain().is_none()
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-            {
-                return Err(error);
-            }
-            *link = url.to_string();
-            if link.len() > 2048 {
-                return Err(error);
-            }
+            *link = public_https_url(link).ok_or(error)?;
         }
         Ok(())
     }
+}
+
+fn public_https_url(link: &str) -> Option<String> {
+    if !link.starts_with("https://")
+        || link.len() > 2048
+        || link.contains('\\')
+        || link.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let url = Url::parse(link).ok()?;
+    if url.domain().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.as_str().len() > 2048
+    {
+        return None;
+    }
+    Some(url.into())
 }
 
 #[derive(Deserialize)]
@@ -95,9 +111,50 @@ pub struct Server {
     pub bind: SocketAddr,
     pub public_origin: String,
     #[serde(default)]
+    pub landing_activity: bool,
+    #[serde(default)]
     pub web_api_intake: bool,
     #[serde(default)]
     pub web_model_checks: bool,
+    #[serde(default)]
+    pub text_websocket_qualification: bool,
+    #[serde(default)]
+    pub text_websocket_limits: WebSocketLimits,
+    #[serde(default = "default_text_drain_seconds")]
+    pub text_drain_seconds: u64,
+    #[serde(default)]
+    pub catalog_refresh_sources: Vec<Uuid>,
+}
+
+const fn default_text_drain_seconds() -> u64 {
+    180
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebSocketLimits {
+    pub per_worker: usize,
+    pub per_workspace: usize,
+}
+
+impl Default for WebSocketLimits {
+    fn default() -> Self {
+        Self {
+            per_worker: 32,
+            per_workspace: 20,
+        }
+    }
+}
+
+impl WebSocketLimits {
+    pub(crate) fn validate(self) -> Result<(), &'static str> {
+        if !(1..=2048).contains(&self.per_worker)
+            || !(1..=self.per_worker).contains(&self.per_workspace)
+        {
+            return Err("invalid text WebSocket limits");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -107,12 +164,6 @@ pub struct Database {
     pub connect_timeout_ms: u64,
     pub lock_timeout_ms: u64,
     pub statement_timeout_ms: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Branding {
-    pub name: String,
 }
 
 fn read_limited(path: &Path, limit: u64, _private: bool) -> Option<Zeroizing<String>> {
@@ -148,8 +199,8 @@ fn read_limited(path: &Path, limit: u64, _private: bool) -> Option<Zeroizing<Str
         }
     }
     let mut text = Zeroizing::new(String::new());
-    file.take(limit + 1).read_to_string(&mut text).ok()?;
-    (text.len() as u64 <= limit).then_some(text)
+    bounded_read::read_to_string(file, limit, &mut text).ok()?;
+    Some(text)
 }
 
 fn checked_text(text: &str) -> Result<&str, &'static str> {
@@ -172,6 +223,10 @@ impl Config {
             toml::from_str(checked_text(text)?).map_err(|_| "invalid configuration")?;
         if !c.server.bind.ip().is_loopback() || c.server.bind.port() == 0 {
             return Err("bind must be a loopback address with a nonzero port");
+        }
+        c.server.text_websocket_limits.validate()?;
+        if !(5..=3600).contains(&c.server.text_drain_seconds) {
+            return Err("text_drain_seconds must be between 5 and 3600");
         }
         let origin = Url::parse(&c.server.public_origin).map_err(|_| "invalid public origin")?;
         let local = match origin.host() {
@@ -199,12 +254,45 @@ impl Config {
         if c.server.web_model_checks && (!local || origin.scheme() != "https" || c.auth.is_none()) {
             return Err("web model checks require a local HTTPS qualification installation");
         }
+        let selected = &c.server.catalog_refresh_sources;
+        if !selected.is_empty()
+            && (!c.server.web_model_checks
+                || selected.len() > 128
+                || selected.iter().any(Uuid::is_nil)
+                || selected
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != selected.len())
+        {
+            return Err("catalog refresh requires web model checks and distinct source IDs");
+        }
         c.server.public_origin = canonical;
         if let Some(oidc) = &c.customer_oidc {
             oidc.validate(&origin)?;
-            if c.auth.is_none() {
-                return Err("customer qualification requires owner passkeys");
+        }
+        if let Some(federation) = &c.customer_federation {
+            federation.validate(&origin, c.customer_oidc.as_ref())?;
+        }
+        if (c.customer_oidc.is_some() || c.customer_federation.is_some()) && c.auth.is_none() {
+            return Err("customer qualification requires owner passkeys");
+        }
+        if let Some(owner) = &c.owner_oidc {
+            if c.auth.is_none() || origin.scheme() != "https" {
+                return Err("owner identity providers require HTTPS and owner passkeys");
             }
+            let customer_clients: Vec<_> = c
+                .customer_oidc
+                .iter()
+                .map(|p| p.client_id.as_str())
+                .chain(
+                    c.customer_federation
+                        .iter()
+                        .flat_map(|f| f.clients())
+                        .map(|(_, id)| id),
+                )
+                .collect();
+            owner.validate(&customer_clients)?;
         }
         let db = &c.database;
         if !(1..=64).contains(&db.max_connections)
@@ -214,18 +302,30 @@ impl Config {
         {
             return Err("invalid database limits");
         }
-        let name = &c.branding.name;
-        if name.trim() != name
-            || !(1..=64).contains(&name.chars().count())
-            || name.chars().any(char::is_control)
-        {
-            return Err("invalid branding name");
-        }
+        c.branding.validate()?;
         c.policies.validate()?;
+        c.public_pricing.validate()?;
         c.network.outbound_policy.validate()?;
         c.diagnostics.validate()?;
         Ok(c)
     }
+}
+
+pub(crate) fn private_credential(variable: &str, web: Option<&Path>) -> Option<Zeroizing<String>> {
+    let path = env::var_os(variable)?;
+    let path = Path::new(&path);
+    let value = read_limited(path, 4096, true)?;
+    if let Some(web) = web
+        && path
+            .canonicalize()
+            .ok()?
+            .starts_with(web.canonicalize().ok()?)
+    {
+        return None;
+    }
+    let text = value.trim_end_matches(['\r', '\n']);
+    (text.len() >= 16 && text.bytes().all(|b| b.is_ascii_graphic()))
+        .then(|| Zeroizing::new(text.into()))
 }
 
 pub fn database_url() -> Result<Zeroizing<String>, &'static str> {

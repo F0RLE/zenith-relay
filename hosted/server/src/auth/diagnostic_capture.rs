@@ -4,7 +4,7 @@ use axum::{
     body::to_bytes,
     extract::{Path, RawQuery},
 };
-use confirmation::{Approval, Context};
+use confirmation::{Execution, Mutation, Outcome, Submission};
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
@@ -21,6 +21,18 @@ struct Start {
 pub(super) struct Command {
     start: Start,
     limits: Option<CaptureLimits>,
+}
+
+impl confirmation::OwnerAction for Command {
+    fn audit(&self) -> (&'static str, Option<Uuid>) {
+        ("diagnostic_capture", Some(self.start.operation_id))
+    }
+}
+
+impl confirmation::StoredAction for Command {
+    fn attempts(admin: &Admin) -> &confirmation::CommandAttempts<Self> {
+        &admin.capture_starts
+    }
 }
 
 impl Command {
@@ -44,30 +56,35 @@ impl Command {
         }
         Some(Self { start, limits })
     }
+}
 
-    async fn apply(
-        &self,
-        s: &App,
-        tag: &hmac::Tag,
-        approval: Option<(&Context, &Approval)>,
-    ) -> sqlx::Result<Option<Value>> {
-        let query = sqlx::query_scalar(
+impl Mutation for Command {
+    type Data = Option<Value>;
+
+    async fn execute(&self, s: &App, proof: Execution<'_>) -> Outcome<Option<Value>> {
+        let result = proof.query(
+            &s.origin,
             "SELECT relay_hosted.start_diagnostic_capture($1,$2,$3,$4,$5::text::relay_hosted.capture_reason,
                 $6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+            |query| {
+                query
+                    .bind(self.start.operation_id)
+                    .bind(self.start.request_id)
+                    .bind(self.start.reason.code())
+                    .bind(self.start.seconds)
+                    .bind(self.limits.map(|c| c.max_seconds))
+                    .bind(self.limits.map(|c| c.max_events))
+                    .bind(self.limits.map(|c| c.max_bytes))
+                    .bind(self.limits.map(|c| c.max_events_per_second))
+            },
         )
-        .bind(&s.origin)
-        .bind(tag.as_ref())
-        .bind(self.start.operation_id)
-        .bind(self.start.request_id)
-        .bind(self.start.reason.code())
-        .bind(self.start.seconds)
-        .bind(self.limits.map(|c| c.max_seconds))
-        .bind(self.limits.map(|c| c.max_events))
-        .bind(self.limits.map(|c| c.max_bytes))
-        .bind(self.limits.map(|c| c.max_events_per_second));
-        confirmation::bind_proof(query, approval)
-            .fetch_one(&s.pool)
-            .await
+        .fetch_one(&s.pool)
+        .await;
+        Outcome::with_code(result, |value| value.as_ref()?.get("error")?.as_str())
+    }
+
+    async fn respond(&self, result: sqlx::Result<Option<Value>>) -> Response {
+        response(result).await
     }
 }
 
@@ -98,13 +115,15 @@ fn invalid() -> Response {
 }
 
 async fn response(data: Result<Option<Value>, sqlx::Error>) -> Response {
-    let v = match data {
-        Ok(Some(v)) => v,
-        Ok(None) => return denied(),
-        Err(_) => return unavailable(),
-    };
-    let (status, code, message) = match v.get("error").and_then(Value::as_str) {
-        None => return http::success(v),
+    match projection::required(data) {
+        Ok(data) => respond(data).await,
+        Err(response) => response.into_response(),
+    }
+}
+
+async fn respond(data: Value) -> Response {
+    let (status, code, message) = match data.get("error").and_then(Value::as_str) {
+        None => return http::success(data),
         Some("invalid_capture") => return invalid(),
         Some("not_found") => return http::not_found().await,
         Some("capture_disabled") => (
@@ -146,7 +165,7 @@ pub(super) async fn list(
     State(s): State<App>,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
-) -> Response {
+) -> http::ResponseResult {
     read(&s, &headers, query, None).await
 }
 
@@ -155,106 +174,83 @@ pub(super) async fn detail(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
     Path(id): Path<String>,
-) -> Response {
+) -> http::ResponseResult {
     read(&s, &headers, query, Some(&id)).await
 }
 
-async fn read(s: &App, headers: &HeaderMap, query: Option<String>, raw: Option<&str>) -> Response {
-    let (Some(admin), Some(token)) = (&s.auth, browser::cookie(headers, SESSION)) else {
-        return denied();
-    };
+async fn read(
+    s: &App,
+    headers: &HeaderMap,
+    query: Option<String>,
+    raw: Option<&str>,
+) -> http::ResponseResult {
+    let owner = OwnerProjection::new(s, headers)?;
     if query.is_some() {
-        return invalid();
+        return Err(invalid().into());
     }
     let id = match raw.map(Uuid::parse_str).transpose() {
         Ok(id) => id,
-        Err(_) => return http::not_found().await,
+        Err(_) => return Err(http::not_found().await.into()),
     };
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    let mut data = sqlx::query_scalar::<_, Option<Value>>(
-        "SELECT relay_hosted.owner_diagnostic_captures($1,$2,$3)",
-    )
-    .bind(&s.origin)
-    .bind(admin.tag(b"session-v1", &token).as_ref())
-    .bind(id)
-    .fetch_one(&s.pool)
-    .await;
+    let mut data = owner
+        .fetch(
+            db::current_installation_query!(closed "relay_hosted.owner_diagnostic_captures($1,$4,$5)"),
+            |query| query.bind(id),
+        )
+        .await?;
     if id.is_none()
-        && let Ok(Some(Value::Object(data))) = &mut data
+        && let Some(object) = data.as_object_mut()
     {
-        data.insert("config".into(), serde_json::json!(s.capture));
+        object.insert("config".into(), serde_json::json!(s.capture));
     }
-    response(data).await
+    Ok(respond(data).await)
 }
 
-pub(super) async fn receipt(State(s): State<App>, req: Request) -> Response {
-    prepare(&s, req, false).await
+pub(super) async fn submit(s: App, req: Request, submission: Submission) -> http::ResponseResult {
+    let prepared = confirmation::prepare_closed_change(&s, req, |req| async {
+        Command::parse(req, s.capture).await.ok_or_else(invalid)
+    })
+    .await?;
+    Ok(submission.run(&s, prepared).await)
 }
 
-pub(super) async fn options(State(s): State<App>, req: Request) -> Response {
-    prepare(&s, req, true).await
-}
-
-async fn prepare(s: &App, req: Request, issue_options: bool) -> Response {
-    let tag = match owner_mutation(s, req.headers()) {
-        Ok(tag) => tag,
-        Err(e) => return e.response(),
-    };
-    let Some(command) = Command::parse(req, s.capture).await else {
-        return invalid();
-    };
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    let result = command.apply(s, &tag, None).await;
-    if issue_options && matches!(&result, Ok(Some(data)) if data["error"] == "fresh_required") {
-        let admin = s.auth.as_ref().expect("authenticated");
-        return confirmation::start(s, &admin.capture_starts, tag, command).await;
-    }
-    response(result).await
-}
-
-pub(super) async fn verify(State(s): State<App>, Path(id): Path<String>, req: Request) -> Response {
-    let Some(admin) = &s.auth else {
-        return denied();
-    };
-    let (command, ctx, proof) =
-        match confirmation::verify(&s, &admin.capture_starts, &id, req).await {
-            Ok(verified) => verified,
-            Err(error) => return error.response(),
-        };
+pub(super) async fn verify(
+    State(s): State<App>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, confirmation::VerifyError> {
+    let (command, proof) = confirmation::verify::<Command>(&s, &id, req).await?;
     if command.limits != s.capture {
-        return http::error(
+        return Ok(http::error(
             StatusCode::CONFLICT,
             "capture_limits_changed",
             "Review the current diagnostic capture limits.",
-        );
+        ));
     }
-    response(command.apply(&s, &ctx.tag, Some((&ctx, &proof))).await).await
+    Ok(command.apply_confirmed(&s, &proof).await)
 }
 
-pub(super) async fn stop(State(s): State<App>, Path(raw): Path<String>, req: Request) -> Response {
-    let proof = match owner_mutation(&s, req.headers()) {
-        Ok(tag) => tag,
-        Err(e) => return e.response(),
-    };
-    let Ok(id) = Uuid::parse_str(&raw) else {
-        return http::not_found().await;
-    };
-    if req.uri().query().is_some()
-        || !matches!(
-            tokio::time::timeout(Duration::from_secs(5), to_bytes(req.into_body(), 0)).await,
-            Ok(Ok(v)) if v.is_empty()
-        )
-    {
-        return invalid();
-    }
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    response(
+pub(super) async fn stop(
+    State(s): State<App>,
+    Path(raw): Path<String>,
+    req: Request,
+) -> http::ResponseResult {
+    let (proof, id) = confirmation::prepare_closed_change(&s, req, |req| async move {
+        let Ok(id) = Uuid::parse_str(&raw) else {
+            return Err(http::not_found().await);
+        };
+        if req.uri().query().is_some()
+            || !matches!(
+                tokio::time::timeout(Duration::from_secs(5), to_bytes(req.into_body(), 0)).await,
+                Ok(Ok(v)) if v.is_empty()
+            )
+        {
+            return Err(invalid());
+        }
+        Ok(id)
+    })
+    .await?;
+    Ok(response(
         sqlx::query_scalar("SELECT relay_hosted.stop_diagnostic_capture($1,$2,$3)")
             .bind(&s.origin)
             .bind(proof.as_ref())
@@ -262,5 +258,5 @@ pub(super) async fn stop(State(s): State<App>, Path(raw): Path<String>, req: Req
             .fetch_one(&s.pool)
             .await,
     )
-    .await
+    .await)
 }

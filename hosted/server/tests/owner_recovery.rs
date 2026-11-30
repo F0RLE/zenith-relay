@@ -159,6 +159,18 @@ async fn local_recovery_replaces_authority_once_without_changing_customer_money(
 
     let before = owner_state(&admin).await;
     assert_eq!((before.2, before.3, before.4), (1, 1, 0));
+    // The recovery role need not have the authenticator storage key to reset it.
+    let fixture_envelope = zenith_relay_vault_envelope::Envelope::Hosted(b"recovery-fixture")
+        .seal(&[17; 32], &[9; 20])
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO relay_hosted.owner_totp_factors VALUES ($1,gen_random_uuid(),$2,1,clock_timestamp(),0)",
+    )
+    .bind(before.0)
+    .bind(fixture_envelope)
+    .execute(&admin)
+    .await
+    .unwrap();
     let device = paired_device_fixture(&admin).await;
     assert!(device_authorized(&runtime, &origin, installation, device).await);
     let workspace = funded_wallet(&admin).await;
@@ -212,6 +224,13 @@ async fn local_recovery_replaces_authority_once_without_changing_customer_money(
     };
     // Check revocation before normal startup also invalidates web sessions.
     assert_eq!(owner_state(&admin).await, (before.0, before.1 + 1, 1, 0, 1));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM relay_hosted.owner_totp_factors")
+            .fetch_one(&admin)
+            .await
+            .unwrap(),
+        0
+    );
     assert!(!device_authorized(&runtime, &origin, installation, device).await);
     assert_eq!(service_state(&admin).await, service);
     payment::assert_wallet(&admin, workspace, 10_000_000, 1).await;

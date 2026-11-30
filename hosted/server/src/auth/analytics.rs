@@ -1,7 +1,6 @@
 use super::*;
 use axum::extract::RawQuery;
 use serde::Deserialize;
-use serde_json::Value;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,10 +13,8 @@ pub(super) async fn overview(
     State(s): State<App>,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
-) -> Response {
-    let (Some(admin), Some(token)) = (&s.auth, browser::cookie(&headers, SESSION)) else {
-        return denied();
-    };
+) -> http::ResponseResult {
+    let owner = OwnerProjection::new(&s, &headers)?;
     let invalid = || {
         http::error(
             StatusCode::BAD_REQUEST,
@@ -25,33 +22,20 @@ pub(super) async fn overview(
             "Invalid overview filter.",
         )
     };
-    let raw = query.as_deref().unwrap_or_default();
-    if raw.len() > 416 {
-        return invalid();
-    }
-    let Ok(filter) = serde_urlencoded::from_str::<Filter>(raw) else {
-        return invalid();
-    };
+    let filter =
+        http::parse_bounded_query::<Filter>(query.as_deref(), 416).map_err(|_| invalid())?;
     let hours = filter.hours.unwrap_or(24);
     if !matches!(hours, 0 | 24 | 168 | 720) {
-        return invalid();
+        return Err(invalid().into());
     }
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
+    let view = owner
+        .fetch(
+            db::current_installation_query!(closed "relay_hosted.owner_usage_overview($1,$4,$5,$6)"),
+            |query| query.bind(hours).bind(filter.model),
+        )
+        .await?;
+    if view.get("error").is_some() {
+        return Err(invalid().into());
     }
-    let result = sqlx::query_scalar::<_, Option<Value>>(
-        "SELECT relay_hosted.owner_usage_overview($1,$2,$3,$4)",
-    )
-    .bind(&s.origin)
-    .bind(admin.tag(b"session-v1", &token).as_ref())
-    .bind(hours)
-    .bind(filter.model)
-    .fetch_one(&s.pool)
-    .await;
-    match result {
-        Ok(Some(v)) if v.get("error").is_none() => http::success(v),
-        Ok(Some(_)) => invalid(),
-        Ok(None) => denied(),
-        Err(_) => unavailable(),
-    }
+    Ok(http::success(view))
 }

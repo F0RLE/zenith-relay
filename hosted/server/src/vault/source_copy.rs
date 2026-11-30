@@ -1,4 +1,4 @@
-use super::{Error, ProvisionResult, Result, Vault, lock_transaction};
+use super::{Error, ProvisionResult, Result, Vault, lock_transaction, provision::ProxyInput};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 use zenith_relay_hosted_device::{CopyPlan, CopyProof, CopyState};
@@ -46,13 +46,16 @@ impl Vault {
         let ok: bool = sqlx::query_scalar("SELECT
             has_function_privilege('relay_hosted.source_copy_access(text,uuid,uuid,uuid,bytea,boolean)','EXECUTE')
             AND has_function_privilege('relay_hosted.finish_source_copy(text,uuid,uuid,uuid,bytea)','EXECUTE')
+            AND has_table_privilege('relay_hosted.desktop_copy_proxies','SELECT')
+            AND has_table_privilege('relay_hosted.desktop_copy_proxies','INSERT')
             AND has_function_privilege('relay_hosted.web_source_access(text,uuid,uuid,bytea)','EXECUTE')
             AND has_function_privilege('relay_hosted.finish_web_source(text,uuid,uuid,bytea)','EXECUTE')
-            AND NOT has_function_privilege('relay_hosted.approve_web_source(text,bytea,uuid,text,text,text[],boolean,bytea,bytea,bytea,bigint,bigint,boolean,boolean,bigint)','EXECUTE')
+            AND NOT has_function_privilege('relay_hosted.approve_web_source(text,bytea,uuid,text,text,text[],boolean,bytea,bytea)','EXECUTE')
             AND NOT has_function_privilege('relay_hosted.web_source_receipt(text,bytea,uuid)','EXECUTE')
             AND NOT has_any_column_privilege('relay_hosted.web_source_intakes','SELECT,INSERT,UPDATE')
             AND NOT has_table_privilege('relay_hosted.web_source_intakes','DELETE,TRUNCATE')
             AND NOT has_function_privilege('relay_hosted.review_source_copy(text,bytea,uuid,uuid,uuid,uuid,jsonb,bytea,bytea,bigint,bytea,bigint,bigint,boolean,boolean,bigint)','EXECUTE')
+            AND NOT has_function_privilege('relay_hosted.cancel_source_copy(text,bytea,uuid,uuid,uuid,uuid,jsonb,bytea,bytea,bigint)','EXECUTE')
             AND NOT has_any_column_privilege('relay_hosted.desktop_source_copies','SELECT,INSERT,UPDATE')
             AND NOT has_table_privilege('relay_hosted.desktop_source_copies','DELETE,TRUNCATE')")
             .fetch_one(&self.pool).await.map_err(|_| "cannot verify source copy role")?;
@@ -67,7 +70,7 @@ impl Vault {
         &self,
         origin: &str,
         proof: &CopyProof,
-    ) -> Result<Option<CopyState>> {
+    ) -> Result<Option<(CopyState, bool)>> {
         if proof.installation_id != self.installation {
             return Ok(None);
         }
@@ -75,11 +78,20 @@ impl Vault {
             .await
             .map_err(|_| Error::Database)?;
         let mut tx = self.pool.begin().await.map_err(|_| Error::Database)?;
-        grant(&mut tx, origin, proof, false)
-            .await?
-            .as_ref()
-            .map(state_of)
-            .transpose()
+        let Some(row) = grant(&mut tx, origin, proof, false).await? else {
+            return Ok(None);
+        };
+        let state = state_of(&row)?;
+        let reuse_proxy = if let (CopyState::Approved, Some(plan)) = (state, row.1)
+            && let Some(binding) = plan.proxy.as_ref().and_then(|p| p.binding_id)
+        {
+            self.active_proxy_copy(&mut tx, proof.device_id, binding)
+                .await?
+                .is_some()
+        } else {
+            false
+        };
+        Ok(Some((state, reuse_proxy)))
     }
 
     pub(crate) async fn commit_source_copy(
@@ -114,10 +126,12 @@ impl Vault {
         let (_, Some(plan), Some(tag)) = row else {
             return Err(Error::Database);
         };
-        if !plan.valid()
-            || plan.origin != origin
-            || !proof.matches_payload(&plan, &tag, provider, proxy)
-        {
+        if !plan.valid() || plan.origin != origin {
+            return Err(Error::Conflict);
+        }
+        let binding = plan.proxy.as_ref().and_then(|p| p.binding_id);
+        let reuse = proxy.is_none() && binding.is_some();
+        if !reuse && !proof.matches_payload(&plan, &tag, provider, proxy) {
             return Err(Error::Conflict);
         }
         // Like qualification, take the authority fence before the vault lock.
@@ -130,13 +144,37 @@ impl Vault {
         if current != Some(CopyState::Approved) {
             return Ok(current);
         }
+        let saved = if let Some(binding) = binding.filter(|_| reuse) {
+            self.files.bind_marker(Some(&self.marker))?;
+            let saved = self
+                .read_proxy_copy(&mut tx, proof.device_id, binding)
+                .await?;
+            let url = std::str::from_utf8(&saved).map_err(|_| Error::Storage)?;
+            if !proof.matches_payload(&plan, &tag, provider, Some(url)) {
+                return Err(Error::Conflict);
+            }
+            Some(saved)
+        } else {
+            None
+        };
+        let proxy = proxy
+            .map(str::as_bytes)
+            .or_else(|| saved.as_deref().map(Vec::as_slice));
+        let proxy = proxy.map(|url| match binding {
+            Some(binding) => ProxyInput::Shared {
+                device: proof.device_id,
+                binding,
+                url,
+            },
+            None => ProxyInput::Private(url),
+        });
         let result = self
             .stage_api(
                 &mut tx,
                 proof.operation_id,
                 plan.source_id,
                 provider.as_bytes(),
-                proxy.map(str::as_bytes),
+                proxy,
             )
             .await?;
         if result != ProvisionResult::Created {

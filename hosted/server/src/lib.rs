@@ -1,6 +1,8 @@
 pub mod access;
 pub mod accounting;
 pub mod auth;
+mod authenticator;
+pub mod backup_monitor;
 pub mod config;
 pub mod db;
 #[cfg(test)]
@@ -15,7 +17,11 @@ mod notifications;
 pub mod operations;
 pub mod outbound;
 pub mod payments;
+mod probes;
 pub mod qualification;
 pub mod setup;
+#[cfg(test)]
+#[path = "../tests/support/cluster.rs"]
+mod test_cluster;
 pub mod transfers;
 pub mod vault;

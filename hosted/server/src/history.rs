@@ -10,7 +10,7 @@ use axum::{
     routing::get,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -23,32 +23,47 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/hosted/v1/wallet/entries", get(page))
 }
 async fn models(State(s): State<App>, h: HeaderMap) -> Response {
-    let a = match identity::credential(&s, &h, false) {
-        Ok(a) => a,
-        Err(e) => return e.response(),
-    };
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return identity::unavailable();
-    }
-    match sqlx::query_scalar::<_, Option<Value>>(
-        "SELECT relay_hosted.customer_text_models($1,$2,$3,$4)",
+    identity::read_collection(
+        &s,
+        &h,
+        db::current_installation_query!(closed "relay_hosted.customer_text_models($1,$4,$5,$6)"),
+        "items",
     )
-    .bind(&s.origin)
-    .bind(a.provider)
-    .bind(a.binding)
-    .bind(a.session.as_ref())
-    .fetch_one(&s.pool)
     .await
-    {
-        Ok(Some(items)) => http::success(json!({"items":items})),
-        Ok(None) => identity::denied(),
-        Err(_) => identity::unavailable(),
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(try_from = "i32")]
+#[repr(i32)]
+enum Period {
+    #[default]
+    Day = 24,
+    Week = 168,
+    Month = 720,
+}
+
+impl Period {
+    fn hours(self) -> i32 {
+        self as i32
     }
 }
+
+impl TryFrom<i32> for Period {
+    type Error = &'static str;
+
+    fn try_from(hours: i32) -> Result<Self, Self::Error> {
+        [Self::Day, Self::Week, Self::Month]
+            .into_iter()
+            .find(|period| period.hours() == hours)
+            .ok_or("unsupported history period")
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Filter {
-    hours: Option<i32>,
+    #[serde(default)]
+    hours: Period,
     before: Option<Uuid>,
     id: Option<Uuid>,
 }
@@ -64,40 +79,23 @@ async fn page(State(s): State<App>, h: HeaderMap, RawQuery(raw): RawQuery) -> Re
             "Invalid history filter.",
         )
     };
-    let q = raw.as_deref().unwrap_or("");
-    if q.len() > 160 {
-        return bad();
-    }
-    let Ok(f) = serde_urlencoded::from_str::<Filter>(q) else {
+    let Ok(f) = http::parse_bounded_query::<Filter>(raw.as_deref(), 160) else {
         return bad();
     };
-    let hours = f.hours.unwrap_or(24);
-    if !matches!(hours, 24 | 168 | 720) || f.before.is_some() && f.id.is_some() {
+    if f.before.is_some() && f.id.is_some() {
         return bad();
     }
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return identity::unavailable();
-    }
-    match sqlx::query_scalar::<_, Option<Value>>(
-        "SELECT relay_hosted.customer_history($1,$2,$3,$4,$5,$6,$7,$8)",
-    )
-    .bind(&s.origin)
-    .bind(a.provider)
-    .bind(a.binding)
-    .bind(a.session.as_ref())
-    .bind("wallet")
-    .bind(hours)
-    .bind(f.before)
-    .bind(f.id)
-    .fetch_one(&s.pool)
-    .await
+    match a
+        .closed_read(db::current_installation_query!(closed
+            "relay_hosted.customer_history($1,$4,$5,$6,'wallet',$7,$8,$9)"
+        ))
+        .bind(f.hours.hours())
+        .bind(f.before)
+        .bind(f.id)
+        .fetch_one(&s.pool)
+        .await
     {
-        Ok(Some(Value::Array(mut rows))) => {
-            let more = rows.len() > 32;
-            rows.truncate(32);
-            let next = more.then(|| &rows[31]["id"]);
-            http::success(json!({"items":rows,"next_before":next}))
-        }
+        Ok(Some(Value::Array(rows))) => http::cursor_page("items", rows),
         Ok(None) => identity::denied(),
         _ => identity::unavailable(),
     }

@@ -35,26 +35,13 @@ pub(super) async fn interrupt_publication(
     let mut transaction = runtime.begin().await.unwrap();
     // Writing both the broadcast and its acknowledgement just before losing the
     // transaction must leave neither result visible on a different connection.
-    let (key, revision, counter): (Vec<u8>, i64, i64) = sqlx::query_as(
-        "SELECT k.credential_id,k.revision,(k.passkey #>> '{cred,counter}')::bigint
-         FROM relay_hosted.admin_credentials k JOIN relay_hosted.admin_sessions s
-         ON (s.credential_id,s.user_id)=(k.credential_id,k.user_id) WHERE s.verifier=$1",
-    )
-    .bind(&proof)
-    .fetch_one(admin)
-    .await
-    .unwrap();
     let result: String = sqlx::query_scalar(
-        "SELECT relay_hosted.change_service_notice($1,$2,$3,$4,2,'publish',NULL,NULL,$5,$6,$7,false,false,
-            floor(extract(epoch FROM clock_timestamp())*1000)::bigint+30000)",
+        "SELECT relay_hosted.change_service_notice($1,$2,$3,$4,2,'publish',NULL,NULL)",
     )
     .bind(origin)
     .bind(proof)
     .bind(id)
     .bind(aborted)
-    .bind(key)
-    .bind(revision)
-    .bind(counter + 1)
     .fetch_one(&mut *transaction)
     .await
     .unwrap();
@@ -90,7 +77,7 @@ pub(super) async fn expire_private_notice(
     .fetch_one(admin)
     .await
     .unwrap();
-    assert_eq!(delivered, (3, 2, 2, 2));
+    assert_eq!(delivered, (3, 2, 2, 0));
     sqlx::query(
         "UPDATE relay_hosted.service_notices SET published_at=now()-interval '31 days',
             updated_at=now()-interval '31 days',expires_at=now()-interval '1 day' WHERE id=$1",

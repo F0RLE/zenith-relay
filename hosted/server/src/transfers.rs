@@ -2,6 +2,7 @@
 use crate::{
     auth::browser,
     http,
+    probes::{self, Stores},
     vault::{Error, Vault},
 };
 use axum::{
@@ -27,6 +28,7 @@ struct Worker {
 pub async fn router(origin: &str, vault: Vault) -> Result<Router, &'static str> {
     vault.check_copy_worker(origin).await?;
     Ok(Router::new()
+        .merge(probes::routes(origin, Stores::Transfers(vault.clone())))
         .route(COPY_STATUS_PATH, get(status))
         .route(COPY_COMMIT_PATH, post(commit))
         .route("/api/hosted/v1/transfer/intake/{id}", post(web_source))
@@ -64,18 +66,22 @@ fn unavailable() -> Response {
     )
 }
 
-fn reply(proof: &CopyProof, result: Result<Option<CopyState>, Error>) -> Response {
-    let state = match result {
+fn reply(proof: &CopyProof, result: Result<Option<(CopyState, bool)>, Error>) -> Response {
+    let (state, reuse_proxy) = match result {
         Ok(Some(v)) => v,
         Ok(None) => return denied(),
-        Err(Error::Conflict | Error::Stale) => CopyState::Conflict,
+        Err(Error::Conflict | Error::Stale) => (CopyState::Conflict, false),
         Err(Error::Invalid) => return invalid(),
         Err(_) => return unavailable(),
     };
-    http::success(json!({
+    let mut data = json!({
         "installation_id":proof.installation_id, "device_id":proof.device_id,
         "operation_id":proof.operation_id, "state":state,
-    }))
+    });
+    if reuse_proxy {
+        data["reuse_proxy"] = json!(true);
+    }
+    http::success(data)
 }
 
 fn invalid() -> Response {
@@ -111,8 +117,8 @@ async fn commit(State(w): State<Arc<Worker>>, req: Request) -> Response {
         return unavailable();
     };
     match w.vault.copy_status(&w.origin, &proof).await {
-        Ok(Some(CopyState::Approved)) => (),
-        Ok(Some(CopyState::AwaitingApproval)) => return denied(),
+        Ok(Some((CopyState::Approved, _))) => (),
+        Ok(Some((CopyState::AwaitingApproval, _))) => return denied(),
         other => return reply(&proof, other),
     }
     let Some(body) = payload(req).await else {
@@ -133,7 +139,8 @@ async fn commit(State(w): State<Arc<Worker>>, req: Request) -> Response {
                 provider,
                 (!proxy.is_empty()).then_some(proxy),
             )
-            .await,
+            .await
+            .map(|state| state.map(|s| (s, false))),
     )
 }
 

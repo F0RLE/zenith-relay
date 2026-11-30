@@ -263,7 +263,7 @@ async fn native_pool_preparation_binds_the_review_to_the_source_and_action() {
 }
 
 #[tokio::test]
-async fn native_overview_accepts_scoped_metrics_and_uses_legacy_only_on_404() {
+async fn native_overview_checks_series_and_uses_earlier_endpoints_only_on_404() {
     use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
     use serde_json::json;
     use std::sync::{
@@ -279,6 +279,7 @@ async fn native_overview_accepts_scoped_metrics_and_uses_legacy_only_on_404() {
     }
 
     let calls = Arc::new(AtomicUsize::new(0));
+    let series_calls = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
         .route(
             "/api/hosted/v1/device/overview",
@@ -304,12 +305,67 @@ async fn native_overview_accepts_scoped_metrics_and_uses_legacy_only_on_404() {
                     Json(body).into_response()
                 }
             }),
+        )
+        .route(
+            "/api/hosted/v1/device/overview/series",
+            get(move || {
+                let n = series_calls.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    if n >= 7 {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    if n == 1 {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    let mut body = snapshot();
+                    let result = &mut body["data"]["result"];
+                    result["metrics"] =
+                        json!({"pool":null,"generation":{"samples":"1","tokens_per_second":42.5}});
+                    let mut buckets = vec![
+                        json!({"requests":"0","input_tokens":null,"output_tokens":null,"generation":null});
+                        24
+                    ];
+                    buckets[0] =
+                        json!({"requests":"3","input_tokens":"100","output_tokens":"12","generation":null});
+                    buckets[23] = json!({"requests":"7","input_tokens":"360","output_tokens":"30",
+                        "generation":{"samples":"1","tokens_per_second":42.5}});
+                    match n {
+                        2 => {
+                            buckets.pop();
+                        }
+                        3 => buckets[23]["requests"] = json!("6"),
+                        4 => buckets[23]["output_tokens"] = serde_json::Value::Null,
+                        5 => buckets[23]["output_tokens"] = json!("31"),
+                        6 => buckets[23]["generation"]["samples"] = json!("2"),
+                        _ => {}
+                    }
+                    result["buckets"] = json!(buckets);
+                    Json(body).into_response()
+                }
+            }),
         );
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", socket.local_addr().unwrap());
     let key = DeviceKey::generate(Destination::parse(&invite(&origin)).unwrap()).unwrap();
     let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
-    let metrics = key.overview(24).await.unwrap().result.metrics.unwrap();
+    let result = key.overview(24).await.unwrap().result;
+    let buckets = result.buckets.unwrap();
+    assert_eq!(buckets.len(), 24);
+    assert_eq!(buckets[23].input_tokens.as_deref(), Some("360"));
+    assert_eq!(
+        buckets[23].generation.as_ref().unwrap().tokens_per_second,
+        42.5
+    );
+    assert_eq!(key.overview(24).await.err(), Some("device_not_authorized"));
+    for _ in 0..5 {
+        assert_eq!(
+            key.overview(24).await.err(),
+            Some("invalid_device_response")
+        );
+    }
+    let result = key.overview(24).await.unwrap().result;
+    assert!(result.buckets.is_none());
+    let metrics = result.metrics.unwrap();
     assert_eq!(metrics.pool.unwrap().busy, "2");
     assert_eq!(metrics.generation.unwrap().tokens_per_second, 39.5);
     assert!(key.overview(24).await.unwrap().result.metrics.is_none());

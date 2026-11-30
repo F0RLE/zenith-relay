@@ -1,10 +1,13 @@
 //! Private connection storage. Only the transfer worker accepts browser source secrets.
 mod files;
 mod provision;
+mod recovery;
+mod shared_proxy;
 mod source_copy;
 mod source_intake;
 pub(crate) use files::read_operator_key;
 pub use provision::{ImportRoute, ProvisionResult};
+pub use recovery::{backup, check_restore, restore_archive, seed_recovery};
 
 use files::Files;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -33,6 +36,7 @@ pub enum Error {
     Bind,
     Role,
     Storage,
+    RecoverySeedRequired,
     Stale,
     Invalid,
     Conflict,
@@ -45,6 +49,7 @@ impl Error {
             Self::Bind => "vault binding could not be committed",
             Self::Role => "a separate vault database role is required",
             Self::Storage => "vault key or protected storage unavailable",
+            Self::RecoverySeedRequired => "vault recovery archive needs seeding in maintenance",
             Self::Stale => "secret revision is no longer current",
             Self::Invalid => "invalid secret or revision",
             Self::Conflict => "source or operation already belongs to a different import",
@@ -53,7 +58,30 @@ impl Error {
 }
 
 type Result<T> = std::result::Result<T, Error>;
-type Slot = (i64, Option<Uuid>, Option<Vec<u8>>);
+
+#[derive(sqlx::FromRow)]
+struct Slot {
+    revision: i64,
+    generation: Option<Uuid>,
+    manifest_digest: Option<Vec<u8>>,
+    shared_proxy_id: Option<Uuid>,
+}
+
+impl Slot {
+    fn unseal(&self, files: &Files, id: Uuid, purpose: Purpose) -> Result<Zeroizing<Vec<u8>>> {
+        let (Some(generation), Some(digest)) = (self.generation, self.manifest_digest.as_deref())
+        else {
+            return Err(Error::Stale);
+        };
+        files.unseal(
+            self.shared_proxy_id.unwrap_or(id),
+            purpose,
+            self.revision,
+            generation,
+            digest,
+        )
+    }
+}
 
 #[derive(Clone)]
 pub struct Vault {
@@ -93,12 +121,20 @@ impl Vault {
             "SELECT has_schema_privilege('relay_hosted','CREATE') OR
                 has_database_privilege(current_database(),'CREATE') OR
                 has_function_privilege('relay_hosted.bind_first_owner(uuid,bigint,text,uuid,bytea,jsonb,bigint)','EXECUTE') OR
+                has_function_privilege('relay_hosted.bind_first_owner_for_install(uuid,bigint,text,uuid,bytea,jsonb,bigint,bytea)','EXECUTE') OR
+                has_function_privilege('relay_hosted.complete_first_owner_login(text,bytea,bytea)','EXECUTE') OR
                 has_function_privilege('relay_hosted.owner_login_context(text)','EXECUTE') OR
                 has_function_privilege('relay_hosted.post_verified_payment(uuid,text,text,text,bigint)','EXECUTE') OR
                 has_any_column_privilege('relay_hosted.admin_credentials','SELECT') OR
                 has_table_privilege('relay_hosted.connection_secret_slots','DELETE, TRUNCATE') OR
                 has_table_privilege('relay_hosted.vault_bindings','DELETE, TRUNCATE') OR
                 has_any_column_privilege('relay_hosted.vault_bindings','UPDATE') OR
+                has_column_privilege('relay_hosted.vault_recovery_frames','ciphertext','SELECT') OR
+                has_any_column_privilege('relay_hosted.vault_recovery_frames','UPDATE') OR
+                has_table_privilege('relay_hosted.vault_recovery_frames','DELETE, TRUNCATE') OR
+                has_column_privilege('relay_hosted.connection_secret_slots','shared_proxy_id','UPDATE') OR
+                has_any_column_privilege('relay_hosted.desktop_copy_proxies','UPDATE') OR
+                has_table_privilege('relay_hosted.desktop_copy_proxies','DELETE, TRUNCATE') OR
                 has_table_privilege('relay_hosted.static_source_provisions','UPDATE, DELETE, TRUNCATE')",
         )
         .fetch_one(&mut *tx)
@@ -120,8 +156,31 @@ impl Vault {
         let files = Files::open(root, key, installation)?;
         let digest = files.bind_marker(known.as_deref())?;
         if known.is_none() {
+            let frame = files.verified_marker(&digest)?;
+            recovery::record_frame(&mut tx, installation, &digest, &frame).await?;
             sqlx::query("INSERT INTO relay_hosted.vault_bindings (installation_id,key_version,marker_digest) VALUES ($1,1,$2)")
                 .bind(installation).bind(digest.as_slice()).execute(&mut *tx).await.map_err(|_| Error::Bind)?;
+        } else {
+            let covered: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT FROM relay_hosted.vault_recovery_frames
+                     WHERE (installation_id,manifest_digest)=($1,$2)
+                 ) AND NOT EXISTS (
+                     SELECT FROM relay_hosted.connection_secret_slots s
+                     WHERE s.installation_id=$1 AND s.generation IS NOT NULL AND NOT EXISTS (
+                         SELECT FROM relay_hosted.vault_recovery_frames f
+                         WHERE (f.installation_id,f.manifest_digest)=(s.installation_id,s.manifest_digest)
+                     )
+                 )",
+            )
+            .bind(installation)
+            .bind(digest.as_slice())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| Error::Database)?;
+            if !covered {
+                return Err(Error::RecoverySeedRequired);
+            }
         }
         tx.commit().await.map_err(|_| Error::Bind)?;
         Ok(Self {
@@ -132,6 +191,30 @@ impl Vault {
         })
     }
 
+    pub(crate) async fn storage_binding_ready(&self, origin: &str) -> bool {
+        crate::db::storage_ready(&self.pool, origin).await
+            && matches!(
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (
+                        SELECT FROM relay_hosted.vault_bindings v
+                        JOIN relay_hosted.installations i ON i.id=v.installation_id
+                        WHERE i.singleton AND i.public_origin=$1 AND i.id=$2
+                        AND v.key_version=1 AND v.marker_digest=$3
+                    )",
+                )
+                .bind(origin)
+                .bind(self.installation)
+                .bind(self.marker.as_slice())
+                .fetch_one(&self.pool)
+                .await,
+                Ok(true)
+            )
+    }
+
+    pub(crate) fn storage_marker_ready(&self) -> bool {
+        self.files.verify_marker(&self.marker).is_ok()
+    }
+
     async fn slot(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -139,7 +222,7 @@ impl Vault {
         purpose: Purpose,
     ) -> Result<Option<Slot>> {
         sqlx::query_as(
-            "SELECT revision,generation,manifest_digest FROM relay_hosted.connection_secret_slots
+            "SELECT revision,generation,manifest_digest,shared_proxy_id FROM relay_hosted.connection_secret_slots
             WHERE installation_id=$1 AND connection_id=$2 AND purpose=$3",
         )
         .bind(self.installation)
@@ -179,11 +262,16 @@ impl Vault {
         let next = expected.checked_add(1).ok_or(Error::Invalid)?;
         match self.slot(tx, id, purpose).await? {
             None if expected == 0 => (),
-            Some((r, Some(_), Some(_))) if expected == r => (),
+            Some(slot)
+                if expected == slot.revision
+                    && slot.generation.is_some()
+                    && slot.shared_proxy_id.is_none() => {}
             _ => return Err(Error::Stale),
         }
         let generation = Uuid::new_v4();
-        let digest = self.files.seal(id, purpose, next, generation, data)?;
+        let digest = self
+            .seal_generation(tx, id, purpose, next, generation, data)
+            .await?;
         let changed = sqlx::query("INSERT INTO relay_hosted.connection_secret_slots
             (installation_id,connection_id,purpose,revision,generation,manifest_digest) VALUES ($1,$2,$3,$4,$5,$6)
             ON CONFLICT (installation_id,connection_id,purpose) DO UPDATE SET revision=EXCLUDED.revision,
@@ -197,6 +285,21 @@ impl Vault {
         Ok(next)
     }
 
+    async fn seal_generation(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+        purpose: Purpose,
+        revision: i64,
+        generation: Uuid,
+        data: &[u8],
+    ) -> Result<[u8; 32]> {
+        let frame = self.files.seal(id, purpose, revision, generation, data)?;
+        let digest = files::digest_of(&frame);
+        recovery::record_frame(tx, self.installation, &digest, &frame).await?;
+        Ok(digest)
+    }
+
     pub async fn read(
         &self,
         id: Uuid,
@@ -205,17 +308,12 @@ impl Vault {
     ) -> Result<Zeroizing<Vec<u8>>> {
         let mut tx = lock(&self.pool, false).await?;
         self.files.bind_marker(Some(&self.marker))?;
-        let Some((revision, Some(generation), Some(digest))) =
-            self.slot(&mut tx, id, purpose).await?
-        else {
-            return Err(Error::Stale);
-        };
-        if revision != expected {
-            return Err(Error::Stale);
-        }
-        let data = self
-            .files
-            .unseal(id, purpose, revision, generation, &digest)?;
+        let slot = self
+            .slot(&mut tx, id, purpose)
+            .await?
+            .filter(|slot| slot.revision == expected)
+            .ok_or(Error::Stale)?;
+        let data = slot.unseal(&self.files, id, purpose)?;
         tx.commit().await.map_err(|_| Error::Database)?;
         Ok(data)
     }
@@ -243,12 +341,12 @@ impl Vault {
         Ok(next)
     }
 
-    /// Run only for an isolated installation with no archived-generation retention.
+    /// Reclaim unreferenced local files; physical backup retention is managed separately.
     pub async fn collect_unreferenced(&self) -> Result<usize> {
         let mut tx = lock(&self.pool, true).await?;
         self.files.bind_marker(Some(&self.marker))?;
         let live = sqlx::query_scalar::<_, Uuid>(
-            "SELECT generation FROM relay_hosted.connection_secret_slots
+            "SELECT DISTINCT generation FROM relay_hosted.connection_secret_slots
             WHERE installation_id=$1 AND generation IS NOT NULL LIMIT 16385",
         )
         .bind(self.installation)

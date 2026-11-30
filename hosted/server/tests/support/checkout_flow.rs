@@ -1,4 +1,4 @@
-use super::{age_current_passkey, checkpoint};
+use super::checkpoint;
 use crate::{payment, support::Process};
 use sqlx::PgPool;
 use std::{
@@ -182,7 +182,6 @@ pub(super) async fn run(
     fs::write(exchange.join("checkout-ready"), []).unwrap();
     checkpoint(browser, &exchange.join("checkout-check-aged")).await;
     assert_eq!(create_next(&worker, &merchant).await, Ok(None));
-    age_current_passkey(admin).await;
     sqlx::query("UPDATE relay_hosted.checkout_builder SET checked_until=now()-interval '1 second'")
         .execute(admin)
         .await
@@ -256,9 +255,11 @@ pub(super) async fn run(
             (SELECT count(*) FROM relay_hosted.checkout_methods
                 WHERE disabled_at IS NULL AND merchant_binding_id=$1 AND method_code='card'),
             NOT EXISTS (SELECT FROM relay_hosted.checkout_builder_operations op
-                WHERE op.confirmed_by_passkey_id IS DISTINCT FROM (
-                    SELECT k.passkey_id FROM relay_hosted.admin_credentials k
-                    WHERE k.user_id=op.actor_id AND op.action IN ('publish','disable')))",
+                LEFT JOIN relay_hosted.owner_action_approvals a ON a.id=op.approval_id
+                AND a.operation_id=op.operation_id AND a.owner_id=op.actor_id
+                AND a.purpose='payment_method' AND a.consumed_at IS NOT NULL
+                WHERE op.confirmed_by_passkey_id IS NOT NULL OR op.approval_id IS DISTINCT FROM a.id
+                OR (a.id IS NOT NULL) <> (op.action IN ('publish','disable')))",
     )
     .bind(signer.binding)
     .fetch_one(admin)

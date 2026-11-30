@@ -10,36 +10,55 @@ mod desktop_confirmation;
 mod devices;
 mod diagnostic_capture;
 pub(crate) mod enrollment;
+mod federation;
+pub use federation::OwnerOidcSettings;
+#[cfg(all(test, feature = "caddy-tests"))]
+pub(crate) use federation::tests::linked_owner_fixture;
 mod notices;
 mod operations;
+mod owner_cookie;
 mod passkeys;
 mod payment_confirmation;
+mod projection;
 mod purchase_limit;
+mod referrals;
 mod refunds;
+mod session_keys;
+pub use session_keys::{BrowserCutover, BrowserSessionKeys};
 mod service;
 mod signin;
 mod source_copy;
 mod source_intake;
 mod source_model_check;
 mod source_serving;
-mod supply_confirmation;
+#[cfg(test)]
+mod tests;
+mod totp;
 mod usage;
 
 use crate::{config::Config, db, http};
 use axum::{
     Router,
-    extract::{Request, State},
+    extract::{Path, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use browser::{ATTEMPT, SESSION, Token};
+use owner_cookie::{CookieError, OwnerCookie};
+use projection::{OwnerProjection, owner_projection, owner_projection_value};
 use ring::{hmac, rand::SystemRandom};
+use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use webauthn_rs::prelude::{Url, Webauthn, WebauthnBuilder};
 
 type App = Arc<http::StateData>;
+
+fn parse_revision(raw: &str) -> Option<i64> {
+    http::parse_nonnegative_i64(raw).filter(|&value| value < i64::MAX)
+}
+const PROFILE_PAGE: &str = "/admin/profile";
 
 pub(crate) fn webauthn(c: &Config) -> Result<Option<Webauthn>, &'static str> {
     let Some(rp) = &c.auth else { return Ok(None) };
@@ -54,46 +73,73 @@ pub struct Admin {
     webauthn: Webauthn,
     key: hmac::Key,
     attempts: signin::Attempts,
+    federation: federation::Federation,
     passkeys: confirmation::Attempts<passkeys::Step>,
-    transitions: confirmation::Attempts<confirmation::Pending<service::Change>>,
-    payment_changes: confirmation::Attempts<confirmation::Pending<payment_confirmation::Command>>,
-    supply_changes: confirmation::Attempts<confirmation::Pending<supply_confirmation::Command>>,
+    totp: Option<totp::Key>,
+    totp_enrollments: confirmation::Attempts<totp::Enrollment>,
+    transitions: confirmation::CommandAttempts<service::Change>,
+    payment_changes: confirmation::CommandAttempts<payment_confirmation::Command>,
+    source_removals: confirmation::CommandAttempts<source_serving::Change>,
     source_intake_enabled: bool,
     web_model_checks: bool,
-    desktop_changes: confirmation::Attempts<confirmation::Pending<desktop_confirmation::Command>>,
-    notice_publications: confirmation::Attempts<confirmation::Pending<notices::Change>>,
-    capture_starts: confirmation::Attempts<confirmation::Pending<diagnostic_capture::Command>>,
-    customer_changes: confirmation::Attempts<confirmation::Pending<customer_access::Change>>,
+    desktop_changes: confirmation::CommandAttempts<desktop_confirmation::Command>,
+    capture_starts: confirmation::CommandAttempts<diagnostic_capture::Command>,
+    customer_changes: confirmation::CommandAttempts<customer_access::Change>,
 }
 
 impl Admin {
     pub fn configured(c: &Config) -> Result<Option<Self>, &'static str> {
+        Self::configured_for_website(c, None)
+    }
+
+    pub fn configured_for_website(
+        c: &Config,
+        web: Option<&std::path::Path>,
+    ) -> Result<Option<Self>, &'static str> {
+        Self::configured_with_sessions(c, web, None)
+    }
+
+    pub fn configured_with_sessions(
+        c: &Config,
+        web: Option<&std::path::Path>,
+        sessions: Option<&BrowserSessionKeys>,
+    ) -> Result<Option<Self>, &'static str> {
         let Some(webauthn) = webauthn(c)? else {
             return Ok(None);
         };
-        Ok(Some(Self {
+        let federation = federation::Federation::configured(c, web)?;
+        let totp = totp::Key::configured()?;
+        let mut admin = Self::new(c, webauthn, federation, totp)?;
+        if let Some(sessions) = sessions {
+            admin.key = sessions.owner();
+        }
+        Ok(Some(admin))
+    }
+
+    fn new(
+        c: &Config,
+        webauthn: Webauthn,
+        federation: federation::Federation,
+        totp: Option<totp::Key>,
+    ) -> Result<Self, &'static str> {
+        Ok(Self {
             webauthn,
             key: hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
                 .map_err(|_| "system randomness unavailable")?,
             attempts: signin::Attempts::default(),
+            federation,
             passkeys: confirmation::Attempts::default(),
+            totp,
+            totp_enrollments: confirmation::Attempts::default(),
             transitions: confirmation::Attempts::default(),
             payment_changes: confirmation::Attempts::default(),
-            supply_changes: confirmation::Attempts::default(),
+            source_removals: confirmation::Attempts::default(),
             source_intake_enabled: c.server.web_api_intake,
             web_model_checks: c.server.web_model_checks,
             desktop_changes: confirmation::Attempts::default(),
-            notice_publications: confirmation::Attempts::default(),
             capture_starts: confirmation::Attempts::default(),
             customer_changes: confirmation::Attempts::default(),
-        }))
-    }
-
-    fn tag(&self, purpose: &[u8], token: &Token) -> hmac::Tag {
-        let mut context = hmac::Context::with_key(&self.key);
-        context.update(purpose);
-        context.update(token.as_ref());
-        context.sign()
+        })
     }
 }
 
@@ -136,22 +182,25 @@ impl OwnerMutationError {
 }
 
 fn owner_mutation(s: &App, headers: &HeaderMap) -> Result<hmac::Tag, OwnerMutationError> {
-    use subtle::ConstantTimeEq;
-    let (Some(admin), Some(token)) = (&s.auth, browser::cookie(headers, SESSION)) else {
-        return Err(OwnerMutationError::SignedOut);
-    };
-    if !browser::same_origin(headers, &s.origin)
-        || !browser::one(headers, "x-relay-csrf")
-            .and_then(browser::decode)
-            .is_some_and(|v| bool::from(admin.tag(b"csrf-v1", &token).as_ref().ct_eq(v.as_ref())))
-    {
+    owner_mutation_context(s, headers).map(|(_, tag)| tag)
+}
+
+fn owner_mutation_context<'a>(
+    s: &'a App,
+    headers: &HeaderMap,
+) -> Result<(&'a Admin, hmac::Tag), OwnerMutationError> {
+    let cookie = OwnerCookie::read(s, headers).map_err(|_| OwnerMutationError::SignedOut)?;
+    if !browser::same_origin(headers, &s.origin) || !cookie.csrf_matches(headers) {
         return Err(OwnerMutationError::Forbidden);
     }
-    Ok(admin.tag(b"session-v1", &token))
+    Ok((cookie.admin, cookie.session_tag()))
 }
 
 pub(crate) fn routes() -> Router<App> {
+    use confirmation::Submission::{Direct, Options};
+
     Router::new()
+        .merge(federation::routes())
         .route(
             "/api/hosted/v1/auth/admin/sign-in/options",
             post(signin::options),
@@ -159,6 +208,18 @@ pub(crate) fn routes() -> Router<App> {
         .route(
             "/api/hosted/v1/auth/admin/sign-in/verify",
             post(signin::verify),
+        )
+        .route(
+            "/api/hosted/v1/auth/admin/sign-in/first-owner",
+            post(signin::first_owner),
+        )
+        .route(
+            "/api/hosted/v1/auth/admin/second-factor/verify",
+            post(signin::second_factor),
+        )
+        .route(
+            "/api/hosted/v1/auth/admin/second-factor/cancel",
+            post(signin::cancel),
         )
         .route("/api/hosted/v1/auth/admin/logout", post(logout))
         .route("/api/hosted/v1/admin/overview", get(overview))
@@ -170,6 +231,12 @@ pub(crate) fn routes() -> Router<App> {
         .route(
             "/api/hosted/v1/admin/passkeys/ceremonies/{id}",
             post(passkeys::advance),
+        )
+        .route("/api/hosted/v1/admin/totp", get(totp::read))
+        .route("/api/hosted/v1/admin/totp/options", post(totp::options))
+        .route(
+            "/api/hosted/v1/admin/totp/{id}",
+            post(totp::apply).delete(totp::cancel),
         )
         .route(
             "/api/hosted/v1/admin/overview/usage",
@@ -183,69 +250,67 @@ pub(crate) fn routes() -> Router<App> {
         )
         .route(
             "/api/hosted/v1/admin/customers/{id}",
-            get(customer_access::read).post(customer_access::receipt),
+            get(customer_access::read)
+                .post(|State(s), Path(id), req| customer_access::submit(s, id, req, Direct)),
         )
         .route(
             "/api/hosted/v1/admin/customers/{id}/options",
-            post(customer_access::options),
+            post(|State(s), Path(id), req| customer_access::submit(s, id, req, Options)),
         )
         .route(
             "/api/hosted/v1/admin/customers/confirmations/{id}/verify",
-            post(customer_access::verify),
+            post(confirmation::verify_mutation::<customer_access::Change>),
         )
         .route(
             "/api/hosted/v1/admin/payment-methods",
-            get(checkout::read).post(checkout::change),
+            get(checkout::read).post(|State(s), req| checkout::submit(s, req, Direct)),
         )
         .route(
             "/api/hosted/v1/admin/payment-methods/options",
-            post(checkout::options),
+            post(|State(s), req| checkout::submit(s, req, Options)),
         )
         .route("/api/hosted/v1/admin/payments", get(refunds::list))
+        .route("/api/hosted/v1/admin/referrals", get(referrals::read))
+        .route(
+            "/api/hosted/v1/admin/referrals/options",
+            post(referrals::options),
+        )
         .route(
             "/api/hosted/v1/admin/payments/refunds/{id}",
-            post(refunds::review),
+            post(|State(s), Path(id), req| refunds::submit(s, id, req, Direct)),
         )
         .route(
             "/api/hosted/v1/admin/payments/refunds/{id}/options",
-            post(refunds::options),
+            post(|State(s), Path(id), req| refunds::submit(s, id, req, Options)),
         )
         .route(
             "/api/hosted/v1/admin/payments/confirmations/{id}/verify",
-            post(payment_confirmation::verify),
+            post(confirmation::verify_mutation::<payment_confirmation::Command>),
         )
         .route("/api/hosted/v1/admin/notifications", get(notices::list))
         .route(
             "/api/hosted/v1/admin/notifications/{id}",
             post(notices::change),
         )
-        .route(
-            "/api/hosted/v1/admin/notifications/{id}/options",
-            post(notices::options),
-        )
-        .route(
-            "/api/hosted/v1/admin/notifications/confirmations/{id}/verify",
-            post(notices::verify),
-        )
         .route("/api/hosted/v1/admin/connections", get(connections::read))
         .route(
-            "/api/hosted/v1/admin/connections/intake/options",
-            post(source_intake::options),
+            "/api/hosted/v1/admin/connections/intake",
+            post(source_intake::approve),
         )
         .route(
             "/api/hosted/v1/admin/connections/intake/{id}",
-            get(source_intake::receipt),
+            get(source_intake::receipt).delete(source_intake::cancel),
         )
         .route(
             "/api/hosted/v1/admin/connections/{id}/checks",
-            get(source_model_check::read),
-        )
-        .route(
-            "/api/hosted/v1/admin/connections/{id}/checks/options",
-            post(source_model_check::options),
+            get(source_model_check::read).post(source_model_check::approve),
         )
         .route(
             "/api/hosted/v1/admin/connections/{id}/serving",
+            post(source_serving::change),
+        )
+        .route(
+            "/api/hosted/v1/admin/connections/{id}/serving/receipt",
             post(source_serving::receipt),
         )
         .route(
@@ -257,16 +322,12 @@ pub(crate) fn routes() -> Router<App> {
             get(purchase_limit::read).post(purchase_limit::change),
         )
         .route(
-            "/api/hosted/v1/admin/connections/{id}/purchase-limit/options",
-            post(purchase_limit::options),
-        )
-        .route(
             "/api/hosted/v1/admin/devices",
-            get(devices::list).post(devices::change),
+            get(devices::list).post(|State(s), req| devices::submit(s, req, Direct)),
         )
         .route(
             "/api/hosted/v1/admin/devices/options",
-            post(devices::options),
+            post(|State(s), req| devices::submit(s, req, Options)),
         )
         .route("/api/hosted/v1/device/connections", get(devices::inventory))
         .route(
@@ -280,6 +341,10 @@ pub(crate) fn routes() -> Router<App> {
         .route(
             "/api/hosted/v1/device/overview/metrics",
             get(devices::observations::overview_metrics),
+        )
+        .route(
+            "/api/hosted/v1/device/overview/series",
+            get(devices::observations::overview_series),
         )
         .route(
             "/api/hosted/v1/device/usage",
@@ -302,8 +367,16 @@ pub(crate) fn routes() -> Router<App> {
             post(source_copy::review),
         )
         .route(
+            "/api/hosted/v1/admin/source-copy/batch",
+            post(source_copy::review_batch),
+        )
+        .route(
             "/api/hosted/v1/admin/source-copy/options",
             post(source_copy::options),
+        )
+        .route(
+            "/api/hosted/v1/admin/source-copy/cancel",
+            post(source_copy::cancel),
         )
         .route(
             "/api/hosted/v1/admin/desktop/confirmations/{id}/verify",
@@ -316,39 +389,59 @@ pub(crate) fn routes() -> Router<App> {
         )
         .route(
             "/api/hosted/v1/admin/pools/rotation",
-            get(catalog::rotation::read).post(catalog::rotation::receipt),
-        )
-        .route(
-            "/api/hosted/v1/admin/pools/rotation/options",
-            post(catalog::rotation::options),
+            get(catalog::rotation::read).post(catalog::rotation::change),
         )
         .route(
             "/api/hosted/v1/admin/pools/members/{id}/models",
-            get(catalog::member_models::read).post(catalog::member_models::receipt),
-        )
-        .route(
-            "/api/hosted/v1/admin/pools/members/{id}/models/options",
-            post(catalog::member_models::options),
+            get(catalog::member_models::read).post(catalog::member_models::change),
         )
         .route(
             "/api/hosted/v1/admin/pools/model-display-order",
             get(catalog::display_order::read).put(catalog::display_order::change),
         )
         .route(
+            "/api/hosted/v1/admin/pools/model-price-drafts/preview",
+            post(catalog::price_drafts::preview),
+        )
+        .route(
+            "/api/hosted/v1/admin/pools/model-price-drafts",
+            post(catalog::price_drafts::save),
+        )
+        .route(
+            "/api/hosted/v1/admin/pools/model-price-drafts/publish",
+            post(catalog::price_drafts::publish),
+        )
+        .route(
             "/api/hosted/v1/admin/pools/model-rules/{id}",
             post(catalog::change),
         )
         .route(
-            "/api/hosted/v1/admin/pools/model-rules/{id}/options",
-            post(catalog::options),
+            "/api/hosted/v1/admin/models/{id}/tariff-templates",
+            get(catalog::templates::read).put(catalog::templates::change),
+        )
+        .route(
+            "/api/hosted/v1/admin/models/{id}/supply",
+            get(catalog::supply::read).post(catalog::supply::change),
+        )
+        .route(
+            "/api/hosted/v1/admin/pools/model-publications",
+            get(catalog::publications::read).post(catalog::publications::change),
+        )
+        .route(
+            "/api/hosted/v1/admin/pools/model-publications/receipt",
+            post(catalog::publications::receipt),
         )
         .route(
             "/api/hosted/v1/admin/supply/confirmations/{id}/verify",
-            post(supply_confirmation::verify),
+            post(confirmation::verify_mutation::<source_serving::Change>),
         )
         .route(
             "/api/hosted/v1/admin/operations/service",
             get(service::read),
+        )
+        .route(
+            "/api/hosted/v1/admin/operations/readiness",
+            get(service::readiness::read),
         )
         .route(
             "/api/hosted/v1/admin/operations/status",
@@ -360,11 +453,12 @@ pub(crate) fn routes() -> Router<App> {
         )
         .route(
             "/api/hosted/v1/admin/operations/diagnostic-sessions",
-            get(diagnostic_capture::list).post(diagnostic_capture::receipt),
+            get(diagnostic_capture::list)
+                .post(|State(s), req| diagnostic_capture::submit(s, req, Direct)),
         )
         .route(
             "/api/hosted/v1/admin/operations/diagnostic-sessions/options",
-            post(diagnostic_capture::options),
+            post(|State(s), req| diagnostic_capture::submit(s, req, Options)),
         )
         .route(
             "/api/hosted/v1/admin/operations/diagnostic-sessions/{id}/verify",
@@ -380,42 +474,67 @@ pub(crate) fn routes() -> Router<App> {
         )
         .route(
             "/api/hosted/v1/admin/operations/service/transitions",
-            post(service::receipt),
+            post(|State(s), req| service::submit(s, req, Direct)),
         )
         .route(
             "/api/hosted/v1/admin/operations/service/transitions/options",
-            post(service::options),
+            post(|State(s), req| service::submit(s, req, Options)),
         )
         .route(
             "/api/hosted/v1/admin/operations/service/transitions/{id}/verify",
-            post(service::verify),
+            post(confirmation::verify_mutation::<service::Change>),
         )
 }
 
-async fn access(s: &App, headers: &HeaderMap) -> Result<Option<(String, String)>, ()> {
-    let Some(token) = browser::cookie(headers, SESSION) else {
-        return Ok(None);
+pub(crate) fn public_methods() -> Router<App> {
+    Router::new().route(
+        "/api/hosted/v1/auth/admin/methods",
+        get(federation::methods),
+    )
+}
+
+pub(crate) async fn owner_session_active(s: &http::StateData, headers: &HeaderMap) -> bool {
+    let Ok(cookie) = OwnerCookie::read(s, headers) else {
+        return false;
     };
-    let admin = s.auth.as_ref().ok_or(())?;
-    db::closed_setup(&s.pool, &s.origin).await.map_err(|_| ())?;
-    let mode =
-        sqlx::query_scalar::<_, Option<String>>("SELECT relay_hosted.read_admin_overview($1, $2)")
-            .bind(&s.origin)
-            .bind(admin.tag(b"session-v1", &token).as_ref())
-            .fetch_one(&s.pool)
-            .await
-            .map_err(|_| ())?;
-    Ok(mode.map(|mode| (mode, hex::encode(admin.tag(b"csrf-v1", &token).as_ref()))))
+    let tag = cookie.session_tag();
+    let check = sqlx::query_scalar::<_, bool>("SELECT relay_hosted.owner_session_active($1,$2)")
+        .bind(&s.origin)
+        .bind(tag.as_ref())
+        .fetch_one(&s.pool);
+    matches!(
+        tokio::time::timeout(Duration::from_secs(1), check).await,
+        Ok(Ok(true))
+    )
+}
+
+async fn access<'a>(
+    s: &'a App,
+    headers: &HeaderMap,
+) -> Result<Option<(OwnerCookie<'a>, String)>, ()> {
+    let cookie = match OwnerCookie::read(s, headers) {
+        Ok(cookie) => cookie,
+        Err(CookieError::Missing) => return Ok(None),
+        Err(CookieError::Unconfigured) => return Err(()),
+    };
+    let mode = projection::refresh_mode(s, &cookie.session_tag())
+        .await
+        .map_err(|_| ())?;
+    Ok(mode.map(|mode| (cookie, mode)))
 }
 
 async fn overview(State(s): State<App>, headers: HeaderMap) -> Response {
     match access(&s, &headers).await {
-        Ok(Some((mode, csrf))) => {
-            let mut data = serde_json::json!({"service_mode":mode,"csrf_token":csrf});
-            if s.auth.as_ref().is_some_and(|a| a.source_intake_enabled) {
-                data["web_api_intake"] = true.into();
-            }
-            if s.auth.as_ref().is_some_and(|a| a.web_model_checks) {
+        Ok(Some((cookie, mode))) => {
+            let methods: &[&str] = if cookie.admin.source_intake_enabled {
+                &["api_key"]
+            } else {
+                &[]
+            };
+            let mut data = serde_json::json!({
+                "service_mode": mode, "csrf_token": cookie.csrf_token(), "connection_methods": methods
+            });
+            if cookie.admin.web_model_checks {
                 data["web_model_checks"] = true.into();
             }
             http::success(data)
@@ -426,27 +545,24 @@ async fn overview(State(s): State<App>, headers: HeaderMap) -> Response {
 }
 
 async fn logout(State(s): State<App>, headers: HeaderMap) -> Response {
-    use subtle::ConstantTimeEq;
     if !browser::same_origin(&headers, &s.origin) {
         return forbidden();
     }
-    let Some(token) = browser::cookie(&headers, SESSION) else {
-        return denied();
+    let cookie = match OwnerCookie::read(&s, &headers) {
+        Ok(cookie) => cookie,
+        Err(CookieError::Missing) => return denied(),
+        Err(CookieError::Unconfigured) => return unavailable(),
     };
-    let Some(admin) = &s.auth else {
-        return unavailable();
-    };
-    let Some(proof) = browser::one(&headers, "x-relay-csrf").and_then(browser::decode) else {
-        return forbidden();
-    };
-    if !bool::from(admin.tag(b"csrf-v1", &token).as_ref().ct_eq(&*proof)) {
+    if !cookie.csrf_matches(&headers) {
         return forbidden();
     }
+    let admin = cookie.admin;
+    admin.federation.cancel_attempt(&headers);
     if db::closed_setup(&s.pool, &s.origin).await.is_err() {
         return unavailable();
     }
     let ended = sqlx::query_scalar::<_, bool>("SELECT relay_hosted.end_admin_session($1)")
-        .bind(admin.tag(b"session-v1", &token).as_ref())
+        .bind(cookie.session_tag().as_ref())
         .fetch_one(&s.pool)
         .await;
     match ended {
@@ -458,6 +574,8 @@ async fn logout(State(s): State<App>, headers: HeaderMap) -> Response {
             };
             browser::set(&mut r, SESSION, None, 0);
             browser::set(&mut r, ATTEMPT, None, 0);
+            admin.attempts.cancel(&headers);
+            admin.federation.cancel(&headers, &mut r);
             r
         }
         Err(_) => unavailable(),
@@ -469,39 +587,80 @@ pub(crate) fn pages(state: App, dist: &std::path::Path) -> Router<App> {
     Router::new()
         .route_service("/admin", index.clone())
         .route_service("/admin/login", index.clone())
+        .route_service(PROFILE_PAGE, index.clone())
         .route_service("/admin/connections", index.clone())
         .route_service("/admin/pools", index.clone())
+        .route_service("/admin/models", index.clone())
         .route_service("/admin/notifications", index.clone())
         .route_service("/admin/payment-methods", index.clone())
         .route_service("/admin/payments", index.clone())
+        .route_service("/admin/referrals", index.clone())
         .route_service("/admin/usage", index.clone())
         .route_service("/admin/usage/requests/{id}", index.clone())
         .route_service("/admin/customers/{id}", index.clone())
         .route_service("/admin/operations", index.clone())
+        .route_service(service::SETUP_PAGE, index.clone())
         .route_service("/admin/overview", index)
         .route_layer(middleware::from_fn_with_state(state, page_gate))
 }
 
 async fn page_gate(State(s): State<App>, req: Request, next: Next) -> Response {
     let page = req.uri().path();
+    let query = req.uri().query().unwrap_or_default();
+    // A cross-site redirect does not send Strict cookies. Finish once the
+    // Relay page has loaded and can send a same-origin POST with those cookies.
+    if page == "/admin/login"
+        && (matches!(
+            query,
+            "identity=finish" | "identity=link" | "identity=failed" | "reauth=passkey"
+        ) || query
+            .strip_prefix("reauth=passkey&")
+            .and_then(usage::after_reauth)
+            .is_some())
+    {
+        return next.run(req).await;
+    }
     let target = match access(&s, req.headers()).await {
+        Ok(Some(_)) if page == "/admin/login" => {
+            if let Some(target) = usage::after_sign_in(query) {
+                return Redirect::to(&target).into_response();
+            }
+            "/admin/overview"
+        }
         Ok(Some(_))
             if matches!(
                 page,
                 "/admin/pools"
                     | "/admin/connections"
+                    | "/admin/models"
                     | "/admin/notifications"
                     | "/admin/payment-methods"
                     | "/admin/payments"
+                    | "/admin/referrals"
+                    | PROFILE_PAGE
                     | "/admin/usage"
                     | "/admin/operations"
+                    | service::SETUP_PAGE
             ) || page.starts_with("/admin/usage/requests/")
                 || page.starts_with("/admin/customers/") =>
         {
             page
         }
         Ok(Some(_)) => "/admin/overview",
-        Ok(None) => "/admin/login",
+        Ok(None) => {
+            if let Some(target) = req
+                .uri()
+                .path_and_query()
+                .map(|p| p.as_str())
+                .filter(|target| usage::page_target(target))
+            {
+                let query = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("return", target)
+                    .finish();
+                return Redirect::to(&format!("/admin/login?{query}")).into_response();
+            }
+            "/admin/login"
+        }
         Err(()) => return unavailable(),
     };
     if page == target {

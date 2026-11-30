@@ -5,15 +5,28 @@ use std::{
     sync::Mutex,
     time::Instant,
 };
+use tokio::sync::Semaphore;
 use webauthn_rs::prelude::{
-    DiscoverableAuthentication, DiscoverableKey, Passkey, PublicKeyCredential,
+    DiscoverableAuthentication, DiscoverableKey, Passkey, PublicKeyCredential, Uuid,
 };
 
 const LIFE: Duration = Duration::from_secs(120);
 const CAP: usize = 64;
+const MAX_PREPARING: usize = 2;
 
-#[derive(Default)]
-pub(super) struct Attempts(Mutex<Book>);
+pub(super) struct Attempts {
+    book: Mutex<Book>,
+    preparing: Semaphore,
+}
+
+impl Default for Attempts {
+    fn default() -> Self {
+        Self {
+            book: Mutex::default(),
+            preparing: Semaphore::new(MAX_PREPARING),
+        }
+    }
+}
 
 #[derive(Default)]
 struct Book {
@@ -22,9 +35,43 @@ struct Book {
 }
 
 struct Pending {
-    proof: DiscoverableAuthentication,
-    epochs: (i64, i64, i64),
+    phase: Phase,
     until: Instant,
+}
+
+enum Phase {
+    Passkey(DiscoverableAuthentication, Epochs),
+    Totp(SecondFactor),
+}
+
+#[derive(Clone, Copy, sqlx::FromRow)]
+pub(super) struct Epochs {
+    pub(super) installation_epoch: i64,
+    pub(super) user_epoch: i64,
+    pub(super) login_revision: i64,
+    pub(super) deadline_ms: i64,
+}
+
+pub(super) enum Source {
+    Passkey(Vec<u8>),
+    Identity(Uuid),
+}
+
+struct SecondFactor {
+    owner: Uuid,
+    source: Source,
+    epochs: Epochs,
+    factor: Uuid,
+    deadline_ms: i64,
+    checks_left: u8,
+}
+
+impl Attempts {
+    pub(super) fn cancel(&self, headers: &HeaderMap) {
+        if let Some(token) = browser::cookie(headers, ATTEMPT) {
+            self.book.lock().unwrap().take(&token);
+        }
+    }
 }
 
 impl Book {
@@ -39,6 +86,30 @@ impl Book {
         self.starts.push_back(now);
         true
     }
+
+    fn take(&mut self, token: &Token) -> Option<Pending> {
+        self.pending
+            .remove(&**token)
+            .filter(|p| p.until > Instant::now())
+    }
+
+    fn insert(&mut self, token: &Token, pending: Pending) -> bool {
+        let now = Instant::now();
+        self.pending.retain(|_, p| p.until > now);
+        if self.pending.len() >= CAP || pending.until <= now {
+            return false;
+        }
+        self.pending.insert(**token, pending);
+        true
+    }
+}
+
+fn busy() -> Response {
+    http::error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "admin_rate_limited",
+        "Too many sign-in attempts.",
+    )
 }
 
 pub(super) async fn options(State(s): State<App>, headers: HeaderMap) -> Response {
@@ -48,22 +119,20 @@ pub(super) async fn options(State(s): State<App>, headers: HeaderMap) -> Respons
     let Some(admin) = &s.auth else {
         return unavailable();
     };
+    let Ok(_preparing) = admin.attempts.preparing.try_acquire() else {
+        return http::retry_soon(busy());
+    };
     let now = Instant::now();
-    if !admin.attempts.0.lock().unwrap().budget(now) {
-        return http::error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "admin_rate_limited",
-            "Too many sign-in attempts.",
-        );
+    if !admin.attempts.book.lock().unwrap().budget(now) {
+        return busy();
     }
     if db::closed_setup(&s.pool, &s.origin).await.is_err() {
         return unavailable();
     }
-    let epochs =
-        sqlx::query_as::<_, (i64, i64, i64)>("SELECT * FROM relay_hosted.owner_login_context($1)")
-            .bind(&s.origin)
-            .fetch_one(&s.pool)
-            .await;
+    let epochs = sqlx::query_as::<_, Epochs>("SELECT * FROM relay_hosted.owner_login_context($1)")
+        .bind(&s.origin)
+        .fetch_one(&s.pool)
+        .await;
     let (Ok(epochs), Some(token), Ok((mut opts, proof))) = (
         epochs,
         browser::random(),
@@ -74,20 +143,22 @@ pub(super) async fn options(State(s): State<App>, headers: HeaderMap) -> Respons
     // Explicit button gesture rather than conditional autocomplete.
     opts.mediation = None;
     opts.public_key.timeout = Some(LIFE.as_millis() as u32);
-    let mut book = admin.attempts.0.lock().unwrap();
+    let mut book = admin.attempts.book.lock().unwrap();
     if let Some(old) = browser::cookie(&headers, ATTEMPT) {
         book.pending.remove(&*old);
     }
-    book.pending.insert(
-        *token,
+    if !book.insert(
+        &token,
         Pending {
-            proof,
-            epochs,
+            phase: Phase::Passkey(proof, epochs),
             until: now + LIFE,
         },
-    );
+    ) {
+        return busy();
+    }
     let mut r = http::success(opts);
     browser::set(&mut r, ATTEMPT, Some(&token), LIFE.as_secs() as u32);
+    admin.federation.cancel(&headers, &mut r);
     r
 }
 
@@ -101,10 +172,15 @@ pub(super) async fn verify(State(s): State<App>, req: Request) -> Response {
     let Some(token) = browser::cookie(req.headers(), ATTEMPT) else {
         return denied();
     };
-    let pending = admin.attempts.0.lock().unwrap().pending.remove(&*token);
-    let Some(p) = pending.filter(|p| p.until > Instant::now()) else {
+    let pending = admin.attempts.book.lock().unwrap().take(&token);
+    let Some(Pending {
+        phase: Phase::Passkey(authentication, epochs),
+        until,
+    }) = pending
+    else {
         return denied();
     };
+    let previous = browser::cookie(req.headers(), SESSION);
     let Some(credential) = crate::setup::credential::<PublicKeyCredential>(req).await else {
         return denied();
     };
@@ -120,15 +196,14 @@ pub(super) async fn verify(State(s): State<App>, req: Request) -> Response {
     if db::closed_setup(&s.pool, &s.origin).await.is_err() {
         return unavailable();
     }
-    let (installation_epoch, user_epoch, deadline) = p.epochs;
     let read = sqlx::query_as::<_, (i64, Json<Passkey>)>(
         "SELECT revision, passkey FROM relay_hosted.owner_verifier($1,$2,$3,$4,$5)",
     )
     .bind(&s.origin)
     .bind(user)
     .bind(id)
-    .bind(installation_epoch)
-    .bind(user_epoch)
+    .bind(epochs.installation_epoch)
+    .bind(epochs.user_epoch)
     .fetch_optional(&s.pool)
     .await;
     let (revision, key) = match read {
@@ -138,43 +213,274 @@ pub(super) async fn verify(State(s): State<App>, req: Request) -> Response {
     };
     let Ok(proof) = admin.webauthn.finish_discoverable_authentication(
         &credential,
-        p.proof,
+        authentication,
         &[DiscoverableKey::from(key)],
     ) else {
         return denied();
     };
-    if !proof.user_verified() || proof.cred_id().as_slice() != id || Instant::now() >= p.until {
+    if !proof.user_verified() || proof.cred_id().as_slice() != id || Instant::now() >= until {
         return denied();
     }
     let Some(session) = browser::random() else {
         return unavailable();
     };
-    let issued = sqlx::query_scalar::<_, bool>(
-        "SELECT relay_hosted.issue_admin_session($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+    let Ok(mut tx) = s.pool.begin().await else {
+        return unavailable();
+    };
+    let issued = sqlx::query_as::<_, (Option<Uuid>, i64)>(
+        "SELECT * FROM relay_hosted.complete_owner_passkey_login($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
     )
     .bind(&s.origin)
     .bind(user)
     .bind(id)
-    .bind(installation_epoch)
-    .bind(user_epoch)
+    .bind(epochs.installation_epoch)
+    .bind(epochs.user_epoch)
+    .bind(epochs.login_revision)
     .bind(revision)
-    .bind(deadline)
+    .bind(epochs.deadline_ms)
     .bind(i64::from(proof.counter()))
     .bind(proof.backup_state())
     .bind(proof.backup_eligible())
-    .bind(admin.tag(b"session-v1", &session).as_ref())
-    .fetch_one(&s.pool)
+    .bind(admin.session_tag(&session).as_ref())
+    .fetch_optional(&mut *tx)
     .await;
+    if issued.is_err()
+        || commit_sign_in(tx, admin, previous, matches!(issued, Ok(Some((None, _)))))
+            .await
+            .is_err()
+    {
+        return unavailable();
+    }
+    first_proof(
+        admin,
+        user,
+        Source::Passkey(id.to_vec()),
+        epochs,
+        &session,
+        issued,
+        None,
+    )
+}
+
+async fn commit_sign_in(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    admin: &Admin,
+    previous: Option<Token>,
+    signed_in: bool,
+) -> Result<(), sqlx::Error> {
+    if signed_in && let Some(previous) = previous {
+        sqlx::query_scalar::<_, bool>("SELECT relay_hosted.end_admin_session($1)")
+            .bind(admin.session_tag(&previous).as_ref())
+            .fetch_one(&mut *tx)
+            .await?;
+    }
+    tx.commit().await
+}
+
+pub(super) fn first_proof(
+    admin: &Admin,
+    owner: Uuid,
+    source: Source,
+    epochs: Epochs,
+    session: &Token,
+    issued: Result<Option<(Option<Uuid>, i64)>, sqlx::Error>,
+    destination: Option<&str>,
+) -> Response {
     match issued {
-        Ok(true) => {
-            let mut r = http::success(serde_json::json!({"signed_in": true}));
-            browser::set(&mut r, ATTEMPT, None, 0);
-            browser::set(&mut r, SESSION, Some(&session), 8 * 3600);
+        Ok(Some((None, _))) => signed_in(session, destination),
+        Ok(Some((Some(factor), deadline_ms))) => {
+            if admin.totp.is_none() {
+                return unavailable();
+            }
+            let Some(next) = browser::random() else {
+                return unavailable();
+            };
+            let phase = Phase::Totp(SecondFactor {
+                owner,
+                source,
+                epochs,
+                factor,
+                deadline_ms,
+                checks_left: totp::CHECKS_PER_ATTEMPT,
+            });
+            if !admin.attempts.book.lock().unwrap().insert(
+                &next,
+                Pending {
+                    phase,
+                    until: Instant::now() + LIFE,
+                },
+            ) {
+                return busy();
+            }
+            let mut data = serde_json::json!({"second_factor_required": true});
+            if let Some(destination) = destination {
+                data["destination"] = destination.into();
+            }
+            let mut r = http::success(data);
+            browser::set(&mut r, ATTEMPT, Some(&next), LIFE.as_secs() as u32);
             r
         }
-        Ok(false) => denied(),
+        Ok(None) => denied(),
         Err(_) => unavailable(),
     }
+}
+
+pub(super) async fn first_owner(State(s): State<App>, headers: HeaderMap) -> Response {
+    if !s.origin.starts_with("https://") || !browser::same_origin(&headers, &s.origin) {
+        return forbidden();
+    }
+    let Some(proof) = browser::cookie(&headers, browser::FIRST_OWNER) else {
+        return denied();
+    };
+    let (Some(admin), Some(session)) = (&s.auth, browser::random()) else {
+        return unavailable();
+    };
+    let Ok(mut tx) = s.pool.begin().await else {
+        return unavailable();
+    };
+    let issued =
+        sqlx::query_scalar::<_, bool>("SELECT relay_hosted.complete_first_owner_login($1,$2,$3)")
+            .bind(&s.origin)
+            .bind(browser::first_owner_proof(&proof).as_ref())
+            .bind(admin.session_tag(&session).as_ref())
+            .fetch_one(&mut *tx)
+            .await;
+    let Ok(issued) = issued else {
+        return unavailable();
+    };
+    if commit_sign_in(tx, admin, browser::cookie(&headers, SESSION), issued)
+        .await
+        .is_err()
+    {
+        return unavailable();
+    }
+    let mut response = if issued {
+        signed_in(&session, None)
+    } else {
+        denied()
+    };
+    browser::set(&mut response, browser::FIRST_OWNER, None, 0);
+    response
+}
+
+fn signed_in(session: &Token, destination: Option<&str>) -> Response {
+    let mut data = serde_json::json!({"signed_in": true});
+    if let Some(destination) = destination {
+        data["destination"] = destination.into();
+    }
+    let mut r = http::success(data);
+    browser::set(&mut r, ATTEMPT, None, 0);
+    browser::set(&mut r, SESSION, Some(session), 8 * 3600);
+    r
+}
+
+pub(super) async fn second_factor(State(s): State<App>, req: Request) -> Response {
+    if !browser::same_origin(req.headers(), &s.origin) {
+        return forbidden();
+    }
+    let Some(admin) = &s.auth else {
+        return unavailable();
+    };
+    let Some(token) = browser::cookie(req.headers(), ATTEMPT) else {
+        return totp::expired();
+    };
+    let pending = admin.attempts.book.lock().unwrap().take(&token);
+    let Some(Pending {
+        phase: Phase::Totp(first),
+        until,
+    }) = pending
+    else {
+        return totp::expired();
+    };
+    let Some(key) = &admin.totp else {
+        return unavailable();
+    };
+    let retry = |mut first: SecondFactor| {
+        first.checks_left -= 1;
+        if first.checks_left == 0 {
+            return totp::limited();
+        }
+        let kept = admin.attempts.book.lock().unwrap().insert(
+            &token,
+            Pending {
+                phase: Phase::Totp(first),
+                until,
+            },
+        );
+        if kept {
+            totp::invalid()
+        } else {
+            totp::expired()
+        }
+    };
+    let previous = browser::cookie(req.headers(), SESSION);
+    let Some(totp::LoginCode { code }) = crate::setup::credential(req).await else {
+        return retry(first);
+    };
+    if Instant::now() >= until {
+        return totp::expired();
+    }
+    let step = match totp::check_current(&s, key, first.owner, first.factor, &code).await {
+        Ok(Some(step)) => step,
+        Ok(None) => return retry(first),
+        Err(response) => return response.into_response(),
+    };
+    let Some(session) = browser::random() else {
+        return unavailable();
+    };
+    let (credential, identity) = match &first.source {
+        Source::Passkey(id) => (Some(id.as_slice()), None),
+        Source::Identity(id) => (None, Some(*id)),
+    };
+    let Ok(mut tx) = s.pool.begin().await else {
+        return unavailable();
+    };
+    let outcome = sqlx::query_scalar::<_, String>(
+        "SELECT relay_hosted.finish_owner_totp_login($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+    )
+    .bind(&s.origin)
+    .bind(first.owner)
+    .bind(credential)
+    .bind(identity)
+    .bind(first.epochs.installation_epoch)
+    .bind(first.epochs.user_epoch)
+    .bind(first.epochs.login_revision)
+    .bind(first.factor)
+    .bind(first.deadline_ms)
+    .bind(step)
+    .bind(admin.session_tag(&session).as_ref())
+    .fetch_one(&mut *tx)
+    .await;
+    if outcome.is_err()
+        || commit_sign_in(
+            tx,
+            admin,
+            previous,
+            matches!(outcome.as_deref(), Ok("signed_in")),
+        )
+        .await
+        .is_err()
+    {
+        return unavailable();
+    }
+    match outcome.as_deref() {
+        Ok("signed_in") => signed_in(&session, None),
+        Ok("invalid") => retry(first),
+        Ok("expired") => totp::expired(),
+        _ => unavailable(),
+    }
+}
+
+pub(super) async fn cancel(State(s): State<App>, headers: HeaderMap) -> Response {
+    if !browser::same_origin(&headers, &s.origin) {
+        return forbidden();
+    }
+    if let (Some(admin), Some(attempt)) = (&s.auth, browser::cookie(&headers, ATTEMPT)) {
+        admin.attempts.book.lock().unwrap().take(&attempt);
+    }
+    let mut r = StatusCode::NO_CONTENT.into_response();
+    browser::set(&mut r, ATTEMPT, None, 0);
+    r
 }
 
 #[cfg(test)]

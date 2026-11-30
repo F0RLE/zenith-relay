@@ -1,7 +1,8 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fs::File, io::Read, path::Path};
+use std::{fs::File, path::Path};
+use zenith_relay_core::bounded_read;
 
 const MAX_RECEIPTS: usize = 10_000;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -70,13 +71,10 @@ pub async fn restore_customer_access(
     {
         return Err("customer access evidence must be a regular file");
     }
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "cannot read customer access evidence")?;
-    if bytes.len() > MAX_BYTES {
-        return Err("customer access evidence exceeds the restore limit");
-    }
+    let bytes = bounded_read::read_bytes(file, MAX_BYTES as u64).map_err(|error| match error {
+        bounded_read::Error::TooLarge => "customer access evidence exceeds the restore limit",
+        bounded_read::Error::Io(_) => "cannot read customer access evidence",
+    })?;
     let evidence: AccessEvidence =
         serde_json::from_slice(&bytes).map_err(|_| "invalid customer access evidence")?;
     if evidence.version != 1

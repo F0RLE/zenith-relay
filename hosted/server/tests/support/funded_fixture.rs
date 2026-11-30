@@ -328,16 +328,16 @@ pub async fn run(
     let exchange = c.temp.path().join("checkpoints");
     fs::write(exchange.join("inventory-ready"), []).unwrap();
     super::checkpoint(browser, &exchange.join("rule-published")).await;
-    let serving: Vec<(i64, bool)> = sqlx::query_as(
-        "SELECT c.revision,c.paused FROM relay_hosted.source_serving_changes c
-         JOIN relay_hosted.admin_credentials k ON (k.passkey_id,k.user_id)=(c.confirmed_by_passkey_id,c.actor)
+    let serving: Vec<(i64, bool, bool)> = sqlx::query_as(
+        "SELECT c.revision,c.paused,num_nonnulls(c.confirmed_by_passkey_id,c.approval_id)=0
+         FROM relay_hosted.source_serving_changes c
          WHERE c.source_id=$1 ORDER BY c.revision",
     )
     .bind(source)
     .fetch_all(admin)
     .await
     .unwrap();
-    assert_eq!(serving, [(1, true), (2, false)]);
+    assert_eq!(serving, [(1, true, true), (2, false, true)]);
     let offer: Uuid =
         sqlx::query_scalar("SELECT id FROM relay_hosted.active_text_listings WHERE item=$1")
             .bind(item)
@@ -347,7 +347,7 @@ pub async fn run(
     let published = list().await.unwrap().json::<Value>().await.unwrap();
     assert_eq!(
         published["data"],
-        json!([{"id":"fixture-text","object":"model"}])
+        json!([{"id":"fixture-text","object":"model","max_input_bytes":40000,"max_output_tokens":30000}])
     );
     assert_eq!((up.reads.load(SeqCst), up.probes.load(SeqCst)), (2, 1));
     let purchases = || {
@@ -430,8 +430,10 @@ pub async fn run(
     fs::write(exchange.join("capture-request"), &logical).unwrap();
     super::checkpoint(browser, &exchange.join("capture-started")).await;
     let captures: (i64, i64) = sqlx::query_as(
-        "SELECT count(*),count(confirmed_by_passkey_id) FROM relay_hosted.diagnostic_capture_audit
-         WHERE action='start'",
+        "SELECT count(*),count(a.id) FROM relay_hosted.diagnostic_capture_audit c
+         LEFT JOIN relay_hosted.owner_action_approvals a ON a.id=c.approval_id AND a.operation_id=c.operation_id
+         AND a.owner_id=c.actor_id AND a.purpose='diagnostic_capture' AND a.consumed_at IS NOT NULL
+         WHERE c.action='start'",
     )
     .fetch_one(admin)
     .await
@@ -522,7 +524,6 @@ pub async fn run(
     };
     let spend_before_cap = ("310000".into(), "0".into(), false);
     assert_eq!(period().await.unwrap(), spend_before_cap);
-    super::age_current_passkey(admin).await;
     fs::write(exchange.join("purchase-recorded"), []).unwrap();
     super::checkpoint(browser, &exchange.join("limit-too-low")).await;
     // The source is idle. At one microUSD below the bound, there is no permit,
@@ -710,16 +711,114 @@ pub async fn run(
     // Start the two-source policy phase from durable state with its own ceremony window.
     restart_web().await;
     fs::write(exchange.join("selling-review-ready"), []).unwrap();
+    super::checkpoint(browser, &exchange.join("model-supply-ready")).await;
+    let reviewed_offer: Uuid = sqlx::query_scalar(
+        "SELECT id FROM relay_hosted.active_text_listings WHERE scope_id=$1 AND model='review-text'",
+    )
+    .bind(scope)
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO relay_hosted.text_subscription_capacity(offer_id,member_id,observation_id,
+            enabled,stream_qualified,qualified_until)
+         VALUES($1,gen_random_uuid(),gen_random_uuid(),true,false,clock_timestamp()+interval '5 minutes')",
+    )
+    .bind(reviewed_offer)
+    .execute(admin)
+    .await
+    .unwrap();
+    fs::write(exchange.join("model-supply-qualified"), []).unwrap();
+    super::checkpoint(browser, &exchange.join("model-supply-activated")).await;
+    sqlx::query("DELETE FROM relay_hosted.text_subscription_capacity WHERE offer_id=$1")
+        .bind(reviewed_offer)
+        .execute(admin)
+        .await
+        .unwrap();
+    fs::write(exchange.join("model-supply-expired"), []).unwrap();
+    for (phase, expected) in [
+        ("custom", ["review-text", "fixture-text"]),
+        ("reset", ["fixture-text", "review-text"]),
+    ] {
+        let reached = format!("catalog-order-{phase}");
+        super::checkpoint(browser, &exchange.join(&reached)).await;
+        let catalog: Value = list()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ids: Vec<_> = catalog["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected);
+        fs::write(exchange.join(format!("{reached}-verified")), []).unwrap();
+    }
     super::checkpoint(browser, &exchange.join("review-awaits-supplier-removal")).await;
+    let consent: Vec<(i64, String, Vec<Uuid>, bool)> = sqlx::query_as(
+        "SELECT p.revision,p.primary_kind,p.backup_sources,p.confirmed_by IS NULL
+         FROM relay_hosted.text_supply_policies p
+         WHERE p.scope_id=$1 AND p.model='review-text' ORDER BY p.revision",
+    )
+    .bind(scope)
+    .fetch_all(admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        consent,
+        [
+            (1, "subscription".into(), vec![source], true),
+            (2, "subscription".into(), vec![], true),
+            (3, "api".into(), vec![], true),
+        ]
+    );
     vault
         .revoke(second_source, Purpose::Proxy, 1)
         .await
         .unwrap();
     fs::write(exchange.join("review-supplier-removed"), []).unwrap();
+    super::checkpoint(browser, &exchange.join("publication-announced")).await;
+    // Only the disposable database crosses the notice window.
+    let due = sqlx::query(
+        "UPDATE relay_hosted.text_publication_plans
+         SET announced_at=clock_timestamp()-interval '25 hours',
+             effective_at=date_trunc('second',clock_timestamp())-interval '1 second'
+         WHERE model='review-text' AND resolution IS NULL AND rates IS NOT NULL",
+    )
+    .execute(admin)
+    .await
+    .unwrap();
+    assert_eq!(due.rows_affected(), 1);
+    fs::write(exchange.join("publication-due"), []).unwrap();
     super::checkpoint(browser, &exchange.join("selling-review-checked")).await;
+    let plans: Vec<(String, bool, bool)> = sqlx::query_as(
+        "SELECT p.resolution,p.actor_id=h.owner_user_id AND p.confirmer IS NULL,
+                CASE WHEN p.rates IS NULL THEN p.cancelled_by=h.owner_user_id AND p.cancel_confirmer IS NULL
+                    ELSE r.plan_id IS NOT NULL END
+         FROM relay_hosted.text_publication_plans p
+         JOIN relay_hosted.installations h ON h.id=p.installation_id
+         LEFT JOIN relay_hosted.text_publication_revisions r ON r.plan_id=p.id
+         WHERE p.model='review-text' ORDER BY p.resolution",
+    )
+    .fetch_all(admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        plans,
+        [
+            ("applied".into(), true, true),
+            ("cancelled".into(), true, true)
+        ]
+    );
     let old_write_paths_removed: bool = sqlx::query_scalar(
         "SELECT to_regprocedure('relay_hosted.change_text_rule(text,bytea,uuid,uuid,bigint,text,jsonb)') IS NULL
-             AND to_regprocedure('relay_hosted.change_purchase_limit(text,bytea,uuid,uuid,bigint,bigint)') IS NULL",
+             AND to_regprocedure('relay_hosted.change_purchase_limit(text,bytea,uuid,uuid,bigint,bigint,bytea,bigint,bigint,boolean,boolean,bigint)') IS NULL
+             AND to_regprocedure('relay_hosted.publish_text_price_batch(text,bytea,jsonb,bytea,bigint,bigint,boolean,boolean,bigint)') IS NULL",
     )
     .fetch_one(admin)
     .await
@@ -737,9 +836,9 @@ pub async fn run(
     assert_eq!(
         confirmations,
         [
-            ("admit".into(), 3, 3),
-            ("publish".into(), 5, 5),
-            ("suspend".into(), 2, 2)
+            ("admit".into(), 3, 0),
+            ("publish".into(), 5, 0),
+            ("suspend".into(), 2, 0)
         ]
     );
     let caps: Vec<(Option<i64>, bool)> = sqlx::query_as(
@@ -753,7 +852,11 @@ pub async fn run(
     .unwrap();
     assert_eq!(
         caps,
-        [(Some(929_999), true), (None, true), (Some(930_000), true)]
+        [
+            (Some(929_999), false),
+            (None, false),
+            (Some(930_000), false)
+        ]
     );
     let tariffs: Vec<(String, String, String, String)> = sqlx::query_as(
         "SELECT r.mode,o.input_rate::text,o.output_rate::text,o.cached_rate::text
@@ -779,6 +882,12 @@ pub async fn run(
                 "5.000000000000".into(),
                 "0.400000000000".into()
             ),
+            (
+                "model_markup".into(),
+                "4.000000000000".into(),
+                "6.000000000000".into(),
+                "1.000000000000".into()
+            ),
         ]
     );
     assert_eq!(models(&list().await.unwrap().json().await.unwrap()), 1);
@@ -787,18 +896,18 @@ pub async fn run(
     restart_web().await;
     fs::write(exchange.join("source-lifecycle-ready"), []).unwrap();
     super::checkpoint(browser, &exchange.join("source-lifecycle-checked")).await;
-    let lifecycle: Vec<(String, bool, i64)> = sqlx::query_as(
-        "SELECT c.action,c.paused,c.inventory_epoch FROM relay_hosted.source_serving_changes c
-         JOIN relay_hosted.admin_credentials k ON (k.passkey_id,k.user_id)=(c.confirmed_by_passkey_id,c.actor)
+    let lifecycle: Vec<(String, bool, i64, bool)> = sqlx::query_as(
+        "SELECT c.action,c.paused,c.inventory_epoch,num_nonnulls(c.confirmed_by_passkey_id,c.approval_id)=0
+         FROM relay_hosted.source_serving_changes c
          WHERE c.source_id=$1 AND c.revision>2 ORDER BY c.revision",
     ).bind(source).fetch_all(admin).await.unwrap();
     assert_eq!(
         lifecycle,
         [
-            ("park".into(), true, 3),
-            ("trash".into(), true, 4),
-            ("restore".into(), true, 5),
-            ("resume".into(), false, 5),
+            ("park".into(), true, 3, true),
+            ("trash".into(), true, 4, true),
+            ("restore".into(), true, 5, true),
+            ("resume".into(), false, 5, true),
         ]
     );
     assert_eq!(models(&list().await.unwrap().json().await.unwrap()), 0);
@@ -945,30 +1054,54 @@ pub async fn run(
     assert_eq!(partial.reconcile(&wp, "deadline").await, "settled");
     assert_eq!(wallet().await.unwrap(), (8_799_400, 0));
     fs::write(exchange.join("usage-credit-posted"), []).unwrap();
-    super::checkpoint(browser, &exchange.join("usage-checked")).await;
-    // A reconciliation failure must stop the text worker even when it is recorded.
+    let usage_checked = exchange.join("usage-checked");
+    super::checkpoint(browser, &usage_checked).await;
+    let current: Uuid = fs::read_to_string(usage_checked).unwrap().parse().unwrap();
+    // Age snapshots from the earlier phases without expiring the receipt check's snapshot.
+    sqlx::query(
+        "UPDATE relay_hosted.usage_reports SET expires_at=statement_timestamp()
+         WHERE workspace_id=$1 AND id<>$2 AND expires_at>statement_timestamp()",
+    )
+    .bind(a)
+    .bind(current)
+    .execute(admin)
+    .await
+    .unwrap();
+    // Consecutive reconciliation failures stay grouped; the same worker retries.
     sqlx::query("REVOKE EXECUTE ON FUNCTION relay_hosted.due_text() FROM fixture_inference")
         .execute(admin)
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Some(exit) = worker.0.try_wait().unwrap() {
-                assert!(!exit.success());
-                break;
+    let wait_reconciliation = |code, minimum| async move {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let observations: Option<i32> = sqlx::query_scalar(
+                    "SELECT observations FROM relay_hosted.operation_events
+                     WHERE job='request_reconciliation' AND code=$1 ORDER BY id DESC LIMIT 1",
+                )
+                .bind(code)
+                .fetch_optional(admin)
+                .await
+                .unwrap();
+                if observations.is_some_and(|n| n >= minimum) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
             }
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
-    })
-    .await
-    .expect("worker kept running after reconciliation failed");
+        })
+        .await
+        .expect("reconciliation observation");
+    };
+    wait_reconciliation("job_failed", 2).await;
+    assert!(worker.0.try_wait().unwrap().is_none());
     fs::write(exchange.join("operations-failed"), []).unwrap();
     super::checkpoint(browser, &exchange.join("operations-failure-seen")).await;
     sqlx::query("GRANT EXECUTE ON FUNCTION relay_hosted.due_text() TO fixture_inference")
         .execute(admin)
         .await
         .unwrap();
-    let _restarted = ready(serve()).await;
+    wait_reconciliation("job_recovered", 1).await;
+    assert!(worker.0.try_wait().unwrap().is_none());
     fs::write(exchange.join("operations-recovered"), []).unwrap();
     super::checkpoint(browser, &exchange.join("operations-checked")).await;
     assert_eq!(wallet().await.unwrap(), (8_799_400, 0));

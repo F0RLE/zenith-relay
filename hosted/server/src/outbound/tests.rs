@@ -141,7 +141,7 @@ async fn resolver_has_one_address_and_no_fallback() {
 }
 
 #[tokio::test]
-#[ignore = "requires Bun and OpenSSL CLI; uses an isolated loopback TLS fixture"]
+#[ignore = "requires Bun; uses an isolated loopback TLS fixture"]
 async fn qualified_client_verifies_tls_and_keeps_its_pin_after_failure() {
     use reqwest::Certificate;
     use serde_json::{Value, json};
@@ -157,7 +157,7 @@ async fn qualified_client_verifies_tls_and_keeps_its_pin_after_failure() {
             ClaimError, HostedAttempt, HostedBodyBinding, HostedDispatchAuthority,
             HostedExecutionError, HostedTextRuntime,
         },
-        observed_responses_models,
+        observed_hosted_models,
     };
 
     struct Fixture(Child);
@@ -185,32 +185,7 @@ async fn qualified_client_verifies_tls_and_keeps_its_pin_after_failure() {
     let dir = fixture_files::private_root();
     let cert = dir.path().join("cert.pem");
     let key = dir.path().join("key.pem");
-    let status = fixture_files::openssl()
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-days",
-            "1",
-            "-subj",
-            "/CN=fixture.test",
-            "-addext",
-            "subjectAltName=DNS:fixture.test",
-            "-addext",
-            "basicConstraints=critical,CA:FALSE",
-            "-addext",
-            "extendedKeyUsage=serverAuth",
-            "-out",
-        ])
-        .arg(&cert)
-        .arg("-keyout")
-        .arg(&key)
-        .output()
-        .unwrap()
-        .status;
-    assert!(status.success(), "cannot generate fixture certificate");
+    fixture_files::self_signed_server_certificate("fixture.test", &cert, &key);
     let leaf = Certificate::from_pem(&fs::read(&cert).unwrap()).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -246,12 +221,14 @@ async fn qualified_client_verifies_tls_and_keeps_its_pin_after_failure() {
                 attempt_id: id.into(),
                 source_id: source.id.clone(),
                 model_id: "fixture-text".into(),
+                wire_api: WireApi::Responses,
                 authority_revision: 1,
                 tariff_revision: 1,
                 bound_micro_usd: 100,
                 body_binding: HostedBodyBinding::from_bytes(&body),
                 max_input_bytes: 64,
                 max_output_tokens: 8,
+                gemini_cache: None,
             };
             engine
                 .execute(
@@ -286,18 +263,18 @@ async fn qualified_client_verifies_tls_and_keeps_its_pin_after_failure() {
     .expect("HTTPS fixture ready");
 
     assert_eq!(
-        observed_responses_models(&client, &source).await.unwrap(),
+        observed_hosted_models(&client, &source).await.unwrap(),
         ["fixture-text"]
     );
-    assert_eq!(
+    assert!(matches!(
         execute("denied").await,
         Err(HostedExecutionError::Claim(ClaimError::Denied))
-    );
-    assert_eq!(execute("ready").await.unwrap()["status"], "completed");
-    assert_eq!(
+    ));
+    assert_eq!(execute("ready").await.unwrap().body["status"], "completed");
+    assert!(matches!(
         execute("redirect").await,
         Err(HostedExecutionError::UpstreamStatus(307))
-    );
+    ));
     let wrong_name = https_client("wrong.test", address)
         .tls_certs_only([leaf])
         .build()

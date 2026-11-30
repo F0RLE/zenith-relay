@@ -1,17 +1,23 @@
 use super::*;
 use crate::accounting::Rate;
 use axum::extract::{Path, RawQuery};
-use confirmation::{Approval, Context};
-use serde::{Deserialize, Serialize};
+use confirmation::ChangeQuery;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 pub(super) mod display_order;
 pub(super) mod member_models;
+pub(super) mod price_drafts;
+pub(super) mod publications;
 mod review;
+mod revision;
 pub(super) mod rotation;
+pub(super) mod supply;
+pub(super) mod templates;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Prices {
     input: Rate,
@@ -49,11 +55,15 @@ enum Action {
     Suspend,
 }
 
-impl Action {
-    fn requires_proof(&self) -> bool {
-        matches!(self, Self::Admit | Self::Publish | Self::Suspend)
-    }
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SuspensionReason {
+    Security,
+    Capacity,
+    Authorization,
+}
 
+impl Action {
     fn as_str(&self) -> &'static str {
         match self {
             Self::Admit => "admit",
@@ -75,69 +85,85 @@ struct RequestChange {
     purchase_rates: Option<Prices>,
     source_markup: Option<SourceMarkup>,
     sale_rule: Option<review::Rule>,
+    suspension_reason: Option<SuspensionReason>,
 }
 
-pub(super) struct Change {
-    item: Uuid,
-    operation_id: Uuid,
-    revision: i64,
-    action: Action,
-    payload: Value,
+impl RequestChange {
+    fn validate(&self) -> Option<i64> {
+        let revision = parse_revision(&self.expected_revision)?;
+        if self.operation_id.is_nil()
+            || matches!(self.action, Action::Save)
+                != (self.rates.is_some()
+                    || self.purchase_rates.is_some()
+                    || self.source_markup.is_some())
+            || matches!(self.action, Action::Review) != self.sale_rule.is_some()
+            || (!matches!(self.action, Action::Suspend) && self.suspension_reason.is_some())
+            || [&self.rates, &self.purchase_rates]
+                .into_iter()
+                .flatten()
+                .any(|p| !p.valid())
+            || self.source_markup.as_ref().is_some_and(|source| {
+                parse_revision(&source.expected_revision).is_none()
+                    || matches!(source.percent, OptionalMarkup::Percent(p) if !p.fits_text_catalog())
+            })
+            || self.sale_rule.as_ref().is_some_and(|r| !r.valid())
+        {
+            return None;
+        }
+        Some(revision)
+    }
 }
 
-impl Change {
-    async fn execute(
-        &self,
-        s: &App,
-        tag: &hmac::Tag,
-        proof: Option<(&Context, &Approval)>,
-    ) -> sqlx::Result<String> {
-        let query = sqlx::query_scalar(
-            "SELECT relay_hosted.change_text_rule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
-        )
-        .bind(&s.origin)
-        .bind(tag.as_ref())
-        .bind(self.item)
-        .bind(self.operation_id)
-        .bind(self.revision)
-        .bind(self.action.as_str())
-        .bind(&self.payload);
-        confirmation::bind_proof(query, proof)
-            .fetch_one(&s.pool)
+fn valid_member_order(ids: &[Uuid]) -> bool {
+    let mut seen = BTreeSet::new();
+    ids.len() <= 128 && ids.iter().all(|id| !id.is_nil() && seen.insert(id))
+}
+
+async fn read_rule_settings(
+    s: &App,
+    id: Uuid,
+    headers: &HeaderMap,
+    sql: &'static str,
+) -> http::ResponseResult {
+    let view = OwnerProjection::new(s, headers)?
+        .fetch(sql, |query| query.bind(id))
+        .await?;
+    if view["result"] != "ok" {
+        return Err(http::not_found().await.into());
+    }
+    Ok(http::success(view))
+}
+
+async fn session_policy<C: DeserializeOwned, T>(
+    s: &App,
+    query: Option<String>,
+    req: Request,
+    invalid: fn() -> Response,
+    parse: impl FnOnce(C) -> Option<T>,
+) -> http::ResponseResult<(hmac::Tag, T)> {
+    confirmation::prepare_closed_change(s, req, |req| async move {
+        if query.is_some() {
+            return Err(invalid());
+        }
+        crate::setup::credential(req)
             .await
-    }
-
-    pub(super) async fn apply(&self, s: &App, ctx: &Context, proof: &Approval) -> Response {
-        respond(
-            self.execute(s, &ctx.tag, Some((ctx, proof))).await,
-            self.operation_id,
-        )
-        .await
-    }
-}
-
-fn revision(raw: &str) -> Option<i64> {
-    let n: i64 = raw.parse().ok()?;
-    ((0..i64::MAX).contains(&n) && n.to_string() == raw).then_some(n)
+            .and_then(parse)
+            .ok_or_else(invalid)
+    })
+    .await
 }
 
 pub(super) async fn read(State(s): State<App>, h: HeaderMap) -> Response {
-    let (Some(admin), Some(token)) = (&s.auth, browser::cookie(&h, SESSION)) else {
-        return denied();
-    };
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    match sqlx::query_scalar::<_, Option<Value>>("SELECT relay_hosted.owner_text_rules($1,$2)")
-        .bind(&s.origin)
-        .bind(admin.tag(b"session-v1", &token).as_ref())
-        .fetch_one(&s.pool)
-        .await
-    {
-        Ok(Some(items)) => http::success(json!({"items":items})),
-        Ok(None) => denied(),
-        Err(_) => unavailable(),
-    }
+    owner_projection_value(
+        &s,
+        &h,
+        db::current_installation_query!(closed "relay_hosted.owner_text_rules($1,$4)"),
+        None,
+    )
+    .await
+    .map_or_else(http::Rejection::into_response, |items| {
+        http::success(json!({"items":items}))
+    })
 }
 
 pub(super) async fn activity(
@@ -145,41 +171,37 @@ pub(super) async fn activity(
     h: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
-    let (Some(admin), Some(token)) = (&s.auth, browser::cookie(&h, SESSION)) else {
-        return denied();
-    };
-    if query.is_some() {
-        return http::error(
-            StatusCode::BAD_REQUEST,
-            "invalid_filter",
-            "Pool activity does not accept filters.",
-        );
-    }
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    match sqlx::query_scalar::<_, Option<Value>>("SELECT relay_hosted.owner_pool_activity($1,$2)")
-        .bind(&s.origin)
-        .bind(admin.tag(b"session-v1", &token).as_ref())
-        .fetch_one(&s.pool)
-        .await
-    {
-        Ok(Some(view)) => http::success(view),
-        Ok(None) => denied(),
-        Err(_) => unavailable(),
-    }
+    owner_projection(
+        &s,
+        &h,
+        db::current_installation_query!(closed "relay_hosted.owner_pool_activity($1,$4)"),
+        query.is_some().then_some(|| {
+            http::error(
+                StatusCode::BAD_REQUEST,
+                "invalid_filter",
+                "Pool activity does not accept filters.",
+            )
+        }),
+    )
+    .await
 }
 
-pub(super) async fn change(State(s): State<App>, Path(id): Path<String>, req: Request) -> Response {
-    submit(s, id, req, false).await
-}
-
-pub(super) async fn options(
+pub(super) async fn change(
     State(s): State<App>,
     Path(id): Path<String>,
     req: Request,
-) -> Response {
-    submit(s, id, req, true).await
+) -> http::ResponseResult {
+    let (tag, (item, revision, command)) =
+        confirmation::prepare_closed_change(&s, req, |req| async move {
+            let item = id.parse::<Uuid>().map_err(|_| invalid())?;
+            let command = crate::setup::credential::<RequestChange>(req)
+                .await
+                .ok_or_else(invalid)?;
+            let revision = command.validate().ok_or_else(invalid)?;
+            Ok((item, revision, command))
+        })
+        .await?;
+    Ok(apply_rule_change(&s, &tag, item, revision, command).await)
 }
 
 fn invalid() -> Response {
@@ -190,40 +212,13 @@ fn invalid() -> Response {
     )
 }
 
-async fn submit(s: App, id: String, req: Request, prepare: bool) -> Response {
-    let tag = match owner_mutation(&s, req.headers()) {
-        Ok(tag) => tag,
-        Err(e) => return e.response(),
-    };
-    let Ok(item) = id.parse::<Uuid>() else {
-        return invalid();
-    };
-    let Some(cmd) = crate::setup::credential::<RequestChange>(req).await else {
-        return invalid();
-    };
-    let Some(rev) = revision(&cmd.expected_revision) else {
-        return invalid();
-    };
-    if cmd.operation_id.is_nil()
-        || (prepare && !cmd.action.requires_proof())
-        || matches!(cmd.action, Action::Save)
-            != (cmd.rates.is_some() || cmd.purchase_rates.is_some() || cmd.source_markup.is_some())
-        || matches!(cmd.action, Action::Review) != cmd.sale_rule.is_some()
-        || [&cmd.rates, &cmd.purchase_rates]
-            .into_iter()
-            .flatten()
-            .any(|p| !p.valid())
-        || cmd.source_markup.as_ref().is_some_and(|source| {
-            revision(&source.expected_revision).is_none()
-                || matches!(source.percent, OptionalMarkup::Percent(p) if !p.fits_text_catalog())
-        })
-        || cmd.sale_rule.as_ref().is_some_and(|r| !r.valid())
-    {
-        return invalid();
-    }
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
+async fn apply_rule_change(
+    s: &App,
+    tag: &hmac::Tag,
+    item: Uuid,
+    revision: i64,
+    cmd: RequestChange,
+) -> Response {
     let payload = if let Some(rule) = cmd.sale_rule {
         let result = sqlx::query_scalar::<_, Option<Value>>(
             "SELECT relay_hosted.owner_text_price_inputs($1,$2,$3,$4)",
@@ -243,6 +238,8 @@ async fn submit(s: App, id: String, req: Request, prepare: bool) -> Response {
             return unavailable();
         };
         prepared
+    } else if let Some(reason) = cmd.suspension_reason {
+        json!({ "suspension_reason": reason })
     } else if cmd.purchase_rates.is_none() && cmd.source_markup.is_none() {
         cmd.rates.map_or_else(|| json!({}), |sale| json!(sale))
     } else {
@@ -258,28 +255,24 @@ async fn submit(s: App, id: String, req: Request, prepare: bool) -> Response {
         }
         Value::Object(payload)
     };
-    let change = Change {
-        item,
-        operation_id: cmd.operation_id,
-        revision: rev,
-        action: cmd.action,
-        payload,
-    };
-    let result = change.execute(&s, &tag, None).await;
-    if prepare && matches!(result.as_deref(), Ok("fresh_required")) {
-        let admin = s.auth.as_ref().expect("authenticated");
-        let command = supply_confirmation::Command::Rule(change);
-        return confirmation::start(&s, &admin.supply_changes, tag, command).await;
-    }
-    respond(result, change.operation_id).await
+    let result = sqlx::query_scalar(
+        "SELECT relay_hosted.change_text_rule($1,$2,$3,$4,$5,$6,$7,NULL,NULL,NULL,NULL,NULL,NULL)",
+    )
+    .bind(&s.origin)
+    .bind(tag.as_ref())
+    .bind(item)
+    .bind(cmd.operation_id)
+    .bind(revision)
+    .bind(cmd.action.as_str())
+    .bind(payload)
+    .fetch_one(&s.pool)
+    .await;
+    respond(result, cmd.operation_id).await
 }
 
 async fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
     match result.as_deref() {
-        Ok("applied") => http::success(json!({"operation_id":operation_id,"applied":true})),
         Ok("missing") => http::not_found().await,
-        Ok("invalid") => invalid(),
-        Ok("denied") => denied(),
         Ok("notice_required") => http::error(
             StatusCode::CONFLICT,
             "price_notice_required",
@@ -310,7 +303,29 @@ async fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
             "rule_changed",
             "Review the current model rule.",
         ),
-        Ok(code) => confirmation::error(code).unwrap_or_else(unavailable),
+        Ok(code) => confirmation::mutation_response(code, operation_id, invalid),
+        Err(e) if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("RH005") => {
+            publications::pending()
+        }
         Err(_) => unavailable(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn member_order_is_bounded_unique_and_non_nil() {
+        let mut ids: Vec<_> = (1..=128).rev().map(Uuid::from_u128).collect();
+        assert!(valid_member_order(&[]));
+        assert!(valid_member_order(&ids));
+        ids.push(Uuid::from_u128(129));
+        assert!(!valid_member_order(&ids));
+        ids.pop();
+        ids[127] = ids[0];
+        assert!(!valid_member_order(&ids));
+        ids[127] = Uuid::nil();
+        assert!(!valid_member_order(&ids));
     }
 }

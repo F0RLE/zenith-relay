@@ -5,11 +5,17 @@ use zeroize::Zeroizing;
 pub(crate) type Token = Zeroizing<[u8; 32]>;
 pub(super) const ATTEMPT: &str = "__Host-relay_admin_attempt";
 pub(super) const SESSION: &str = "__Host-relay_admin";
+pub(crate) const FIRST_OWNER: &str = "__Host-relay_first_owner";
+pub(crate) const FIRST_OWNER_SECONDS: u32 = 90;
 
 pub(crate) fn random() -> Option<Token> {
     let mut raw = Token::default();
     SystemRandom::new().fill(&mut *raw).ok()?;
     Some(raw)
+}
+
+pub(crate) fn first_owner_proof(token: &Token) -> ring::digest::Digest {
+    ring::digest::digest(&ring::digest::SHA256, token.as_ref())
 }
 
 pub(crate) fn one<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {

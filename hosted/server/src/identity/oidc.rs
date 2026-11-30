@@ -1,14 +1,13 @@
+mod named;
 mod token;
-use jsonwebtoken::jwk::JwkSet;
-use oauth2::PkceCodeChallenge;
-pub(super) use oauth2::{CsrfToken as Nonce, PkceCodeVerifier};
-use reqwest::{Client, Response, header};
+mod wire;
+pub(crate) use named::NamedProvider;
+pub(crate) use oauth2::{CsrfToken as Nonce, PkceCodeVerifier};
 use ring::hmac;
 use serde::Deserialize;
-use std::time::Duration;
 use url::{Host, Url};
 use uuid::Uuid;
-use zeroize::Zeroizing;
+pub(crate) use wire::{Failure, Registration, TokenAuth, Wire, callback_fields};
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +18,9 @@ pub struct OidcSettings {
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub jwks_uri: String,
+    #[serde(default)]
+    pub show_as_email: bool,
+    pub password_reset_url: Option<String>,
 }
 
 impl OidcSettings {
@@ -64,19 +66,24 @@ impl OidcSettings {
                 return Err(bad);
             }
         }
+        if let Some(link) = &self.password_reset_url {
+            let link = parse(link)?;
+            if !self.show_as_email || link.scheme() != "https" || link.origin() != iss.origin() {
+                return Err("customer password reset URL must use the HTTPS email issuer origin");
+            }
+        }
         Ok(())
     }
 }
 
 pub(super) struct Provider {
     pub settings: OidcSettings,
-    redirect: String,
     pub binding: [u8; 32],
     digest_key: hmac::Key,
-    http: Client,
+    wire: Wire,
 }
 
-fn tag(key: &hmac::Key, fields: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn tag(key: &hmac::Key, fields: &[&[u8]]) -> [u8; 32] {
     let mut ctx = hmac::Context::with_key(key);
     for f in fields {
         ctx.update(&(f.len() as u64).to_be_bytes());
@@ -102,37 +109,34 @@ impl Provider {
                 redirect.as_bytes(),
             ],
         );
-        let http = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|_| "cannot configure customer identity transport")?;
+        let wire = Wire::new(
+            Registration {
+                issuer: s.issuer.clone(),
+                id_token_issuer_alias: None,
+                client_id: s.client_id.clone(),
+                scope: "openid",
+                authorization_endpoint: s.authorization_endpoint.clone(),
+                token_endpoint: s.token_endpoint.clone(),
+                jwks_uri: s.jwks_uri.clone(),
+            },
+            redirect,
+            TokenAuth::Public,
+        )?;
         Ok(Self {
             settings: s,
-            redirect,
             binding,
             digest_key,
-            http,
+            wire,
         })
     }
 
-    pub fn authorize(&self, state: &str, nonce: &Nonce) -> (Url, PkceCodeVerifier) {
-        let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-        let mut url =
-            Url::parse(&self.settings.authorization_endpoint).expect("validated endpoint");
-        url.query_pairs_mut().extend_pairs([
-            ("client_id", self.settings.client_id.as_str()),
-            ("redirect_uri", &self.redirect),
-            ("response_type", "code"),
-            ("scope", "openid"),
-            ("nonce", nonce.secret()),
-            ("state", state),
-            ("code_challenge_method", "S256"),
-            ("code_challenge", challenge.as_str()),
-        ]);
-        (url, verifier)
+    pub fn authorize(
+        &self,
+        state: &str,
+        nonce: &Nonce,
+        email_link: bool,
+    ) -> (Url, PkceCodeVerifier) {
+        self.wire.authorize_for(state, Some(nonce), email_link)
     }
 
     pub async fn subject(
@@ -140,47 +144,30 @@ impl Provider {
         code: &str,
         verifier: PkceCodeVerifier,
         nonce: Nonce,
+        realm_binding: &[u8; 32],
+        email_since: Option<u64>,
     ) -> Result<[u8; 32], Failure> {
-        use Failure::*;
+        let sub = self
+            .wire
+            .verify_subject(code, verifier, Some(nonce), email_since)
+            .await?;
+        Ok(self.subject_digest(&sub, realm_binding))
+    }
+
+    fn subject_digest(&self, sub: &str, realm_binding: &[u8; 32]) -> [u8; 32] {
+        if realm_binding != &self.binding {
+            return tag(
+                &self.digest_key,
+                &[
+                    b"oidc-federated-subject-v1",
+                    realm_binding,
+                    &self.binding,
+                    sub.as_bytes(),
+                ],
+            );
+        }
         let s = &self.settings;
-        let response = self
-            .http
-            .post(&s.token_endpoint)
-            .header(header::ACCEPT, "application/json")
-            .form(&[
-                ("grant_type", "authorization_code"),
-                ("code", code),
-                ("client_id", &s.client_id),
-                ("redirect_uri", &self.redirect),
-                ("code_verifier", verifier.secret()),
-            ])
-            .send()
-            .await
-            .map_err(|_| Unavailable)?;
-        if response.status() == reqwest::StatusCode::BAD_REQUEST {
-            return Err(Denied);
-        }
-        #[derive(Deserialize)]
-        struct Exchange {
-            id_token: String,
-        }
-        let bytes = bounded_json(response, false).await?;
-        let Exchange { id_token } = serde_json::from_slice(&bytes).map_err(|_| Denied)?;
-        let id = Zeroizing::new(id_token);
-        let response = self
-            .http
-            .get(&s.jwks_uri)
-            .header(header::ACCEPT, "application/json, application/jwk-set+json")
-            .send()
-            .await
-            .map_err(|_| Unavailable)?;
-        let keys: JwkSet = serde_json::from_slice(&bounded_json(response, true).await?)
-            .map_err(|_| Unavailable)?;
-        if keys.keys.is_empty() || keys.keys.len() > 32 {
-            return Err(Unavailable);
-        }
-        let sub = token::subject(&id, &keys, &s.issuer, &s.client_id, nonce.secret())?;
-        Ok(tag(
+        tag(
             &self.digest_key,
             &[
                 b"oidc-subject-v1",
@@ -189,35 +176,52 @@ impl Provider {
                 s.client_id.as_bytes(),
                 sub.as_bytes(),
             ],
-        ))
+        )
     }
 }
 
-pub(super) enum Failure {
-    Denied,
-    Unavailable,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-async fn bounded_json(mut response: Response, jwks: bool) -> Result<Zeroizing<Vec<u8>>, Failure> {
-    let ct = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .map(str::trim);
-    let cap = if jwks { 65536 } else { 32768 };
-    if !response.status().is_success()
-        || !(ct == Some("application/json") || jwks && ct == Some("application/jwk-set+json"))
-        || response.content_length().is_some_and(|n| n > cap as u64)
-    {
-        return Err(Failure::Unavailable);
+    #[test]
+    fn custom_proof_keeps_its_pinned_registration_under_federation() {
+        let settings = OidcSettings {
+            id: Uuid::new_v4(),
+            issuer: "https://identity.example.test".into(),
+            client_id: "relay-test".into(),
+            authorization_endpoint: "https://identity.example.test/auth".into(),
+            token_endpoint: "https://identity.example.test/token".into(),
+            jwks_uri: "https://identity.example.test/keys".into(),
+            show_as_email: false,
+            password_reset_url: None,
+        };
+        let build =
+            |settings| Provider::new(settings, "https://relay.example.test", &[42; 32]).unwrap();
+        let custom = build(settings.clone());
+        let federation = [32; 32];
+        let federated = custom.subject_digest("fixture-subject", &federation);
+        assert_ne!(
+            federated,
+            custom.subject_digest("fixture-subject", &custom.binding)
+        );
+        let relabeled = build(OidcSettings {
+            show_as_email: true,
+            password_reset_url: Some("https://identity.example.test/reset".into()),
+            ..settings.clone()
+        });
+        assert_eq!(
+            relabeled.subject_digest("fixture-subject", &federation),
+            federated
+        );
+
+        let moved = OidcSettings {
+            jwks_uri: "https://identity.example.test/other-keys".into(),
+            ..settings
+        };
+        assert_ne!(
+            build(moved).subject_digest("fixture-subject", &federation),
+            federated
+        );
     }
-    let mut buf = Zeroizing::new(Vec::new());
-    while let Some(part) = response.chunk().await.map_err(|_| Failure::Unavailable)? {
-        if part.len() > cap - buf.len() {
-            return Err(Failure::Unavailable);
-        }
-        buf.extend_from_slice(&part);
-    }
-    Ok(buf)
 }

@@ -1,13 +1,13 @@
 //! Normal owner key management never grants local recovery authority.
 use super::*;
 use axum::extract::Path;
-use confirmation::{Approval, Context, Verification};
+use confirmation::Context;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use sqlx::types::Json;
 use std::time::Instant;
 use webauthn_rs::prelude::{
-    Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
+    CredentialID, Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
     RegisterPublicKeyCredential, Uuid,
 };
 
@@ -21,14 +21,8 @@ pub(super) enum Intent {
 }
 
 pub(super) enum Step {
-    Verify(Intent, Verification),
-    Create(Option<String>, Approval, PasskeyRegistration),
-    Confirm(
-        Option<String>,
-        Approval,
-        Box<Passkey>,
-        PasskeyAuthentication,
-    ),
+    Create(Option<String>, PasskeyRegistration),
+    Confirm(Option<String>, Box<Passkey>, PasskeyAuthentication),
 }
 
 fn passkey_error(status: StatusCode, code: &'static str) -> Response {
@@ -38,6 +32,9 @@ fn passkey_error(status: StatusCode, code: &'static str) -> Response {
         "last_passkey" => "Keep at least one owner passkey.",
         "passkey_limit" => "Owner passkey limit reached.",
         "passkey_changed" => "Passkeys changed. Try again.",
+        "different_passkey_required" => {
+            "Sign in with a different passkey before removing this one."
+        }
         "passkey_rate_limited" => "Too many passkey attempts.",
         _ => "Passkey ceremony expired or already used.",
     };
@@ -65,7 +62,6 @@ struct Challenge<T> {
 
 fn challenge<T: Serialize>(admin: &Admin, ctx: Context, pending: Step, options: T) -> Response {
     let step = match pending {
-        Step::Verify(..) => "verify",
         Step::Create(..) => "create",
         Step::Confirm(..) => "confirm",
     };
@@ -78,33 +74,29 @@ fn challenge<T: Serialize>(admin: &Admin, ctx: Context, pending: Step, options: 
 }
 
 pub(super) async fn list(State(s): State<App>, headers: HeaderMap) -> Response {
-    let (Some(admin), Some(token)) = (&s.auth, browser::cookie(&headers, SESSION)) else {
-        return denied();
-    };
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    match sqlx::query_scalar::<_, Option<Value>>("SELECT relay_hosted.owner_passkeys($1,$2)")
-        .bind(&s.origin)
-        .bind(admin.tag(b"session-v1", &token).as_ref())
-        .fetch_one(&s.pool)
-        .await
-    {
-        Ok(Some(projection)) => http::success(projection),
-        Ok(None) => denied(),
-        Err(_) => unavailable(),
-    }
+    owner_projection(
+        &s,
+        &headers,
+        db::current_installation_query!(closed "relay_hosted.owner_passkeys($1,$4)"),
+        None,
+    )
+    .await
+}
+
+#[derive(sqlx::FromRow)]
+struct EnrollmentContext {
+    owner_id: Uuid,
+    deadline_ms: i64,
+    sign_in_key: Option<Uuid>,
+    active_ids: Vec<Uuid>,
+    credentials: Vec<Vec<u8>>,
 }
 
 pub(super) async fn start(State(s): State<App>, req: Request) -> Response {
-    let tag = match owner_mutation(&s, req.headers()) {
-        Ok(tag) => tag,
+    let (admin, tag) = match owner_mutation_context(&s, req.headers()) {
+        Ok(proof) => proof,
         Err(e) => return e.response(),
     };
-    let admin = s
-        .auth
-        .as_ref()
-        .expect("owner mutation requires configured passkeys");
     let Some(intent) = crate::setup::credential::<Intent>(req).await else {
         return passkey_error(StatusCode::BAD_REQUEST, "invalid_passkey_change");
     };
@@ -112,13 +104,23 @@ pub(super) async fn start(State(s): State<App>, req: Request) -> Response {
     if db::closed_setup(&s.pool, &s.origin).await.is_err() {
         return unavailable();
     }
-    let Ok(mut rows) = confirmation::candidates(&s, &tag).await else {
-        return unavailable();
+    let keys = sqlx::query_as::<_, EnrollmentContext>(
+        "SELECT * FROM relay_hosted.owner_passkey_context($1,$2)",
+    )
+    .bind(&s.origin)
+    .bind(tag.as_ref())
+    .fetch_optional(&s.pool)
+    .await;
+    let keys = match keys {
+        Ok(Some(keys)) => keys,
+        Ok(None) => return denied(),
+        Err(_) => return unavailable(),
     };
-    let Some(first) = rows.first() else {
-        return denied();
+    let Some(current) = keys.sign_in_key else {
+        return confirmation::sign_in_required();
     };
-    let exclude = match &intent {
+    let ctx = Context::session(tag, keys.owner_id, keys.deadline_ms, now);
+    match intent {
         Intent::Add { label } => {
             if label.as_ref().is_some_and(|v| {
                 v.is_empty()
@@ -128,34 +130,41 @@ pub(super) async fn start(State(s): State<App>, req: Request) -> Response {
             }) {
                 return passkey_error(StatusCode::BAD_REQUEST, "invalid_passkey_change");
             }
-            if rows.len() >= KEY_LIMIT {
+            if keys.active_ids.len() >= KEY_LIMIT {
                 return status_error("passkey_limit");
             }
-            None
+            if !admin.passkeys.reserve(now) {
+                return passkey_error(StatusCode::TOO_MANY_REQUESTS, "passkey_rate_limited");
+            }
+            let exclude = keys
+                .credentials
+                .into_iter()
+                .map(CredentialID::from)
+                .collect();
+            let Some((mut options, state)) =
+                enrollment::options(&admin.webauthn, ctx.owner, Some(exclude))
+            else {
+                return unavailable();
+            };
+            let Some(timeout) = ctx.timeout() else {
+                return expired();
+            };
+            options.public_key.timeout = Some(timeout);
+            challenge(admin, ctx, Step::Create(label, state), options)
         }
         Intent::Revoke { passkey_id } => {
-            if !rows.iter().any(|row| row.passkey_id == *passkey_id) {
+            if !keys.active_ids.contains(&passkey_id) {
                 return status_error("passkey_changed");
             }
-            if rows.len() < 2 {
+            if keys.active_ids.len() < 2 {
                 return status_error("last_passkey");
             }
-            Some(*passkey_id)
+            if current == passkey_id {
+                return status_error("different_passkey_required");
+            }
+            change(&s, ctx, Change::Revoke(passkey_id)).await
         }
-    };
-    if !admin.passkeys.reserve(now) {
-        return passkey_error(StatusCode::TOO_MANY_REQUESTS, "passkey_rate_limited");
     }
-    let ctx = Context::new(tag, first, now);
-    rows.retain(|row| Some(row.passkey_id) != exclude);
-    let Some((mut options, auth)) = Verification::start(&admin.webauthn, rows) else {
-        return unavailable();
-    };
-    let Some(timeout) = ctx.timeout() else {
-        return expired();
-    };
-    options.public_key.timeout = Some(timeout);
-    challenge(admin, ctx, Step::Verify(intent, auth), options)
 }
 
 pub(super) async fn advance(
@@ -163,14 +172,10 @@ pub(super) async fn advance(
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    let tag = match owner_mutation(&s, req.headers()) {
-        Ok(tag) => tag,
+    let (admin, tag) = match owner_mutation_context(&s, req.headers()) {
+        Ok(proof) => proof,
         Err(e) => return e.response(),
     };
-    let admin = s
-        .auth
-        .as_ref()
-        .expect("owner mutation requires configured passkeys");
     let Ok(id) = Uuid::parse_str(&id) else {
         return expired();
     };
@@ -178,39 +183,11 @@ pub(super) async fn advance(
     let Some((ctx, step)) = pending else {
         return expired();
     };
-    match access(&s, req.headers()).await {
-        Ok(Some(_)) => (),
-        Ok(None) => return denied(),
-        Err(()) => return unavailable(),
-    };
+    if let Err(response) = projection::required(projection::refresh_mode(&s, &tag).await) {
+        return response.into_response();
+    }
     match step {
-        Step::Verify(intent, state) => {
-            let Some(assertion) = crate::setup::credential::<PublicKeyCredential>(req).await else {
-                return invalid();
-            };
-            let Some(approval) = state.verify(&admin.webauthn, &ctx, &assertion) else {
-                return invalid();
-            };
-            match intent {
-                Intent::Revoke { passkey_id } => {
-                    change(&s, ctx, approval, Change::Revoke(passkey_id)).await
-                }
-                Intent::Add { label } => {
-                    let exclude = state.credential_ids();
-                    let Some((mut options, state)) =
-                        enrollment::options(&admin.webauthn, ctx.owner, Some(exclude))
-                    else {
-                        return unavailable();
-                    };
-                    let Some(timeout) = ctx.timeout() else {
-                        return expired();
-                    };
-                    options.public_key.timeout = Some(timeout);
-                    challenge(admin, ctx, Step::Create(label, approval, state), options)
-                }
-            }
-        }
-        Step::Create(label, approval, state) => {
+        Step::Create(label, state) => {
             let Some(registration) =
                 crate::setup::credential::<RegisterPublicKeyCredential>(req).await
             else {
@@ -228,11 +205,11 @@ pub(super) async fn advance(
             challenge(
                 admin,
                 ctx,
-                Step::Confirm(label, approval, Box::new(key), proof),
+                Step::Confirm(label, Box::new(key), proof),
                 options,
             )
         }
-        Step::Confirm(label, approval, key, state) => {
+        Step::Confirm(label, key, state) => {
             let Some(assertion) = crate::setup::credential::<PublicKeyCredential>(req).await else {
                 return invalid();
             };
@@ -240,7 +217,7 @@ pub(super) async fn advance(
             else {
                 return invalid();
             };
-            change(&s, ctx, approval, Change::Add(&key, label.as_deref())).await
+            change(&s, ctx, Change::Add(&key, label.as_deref())).await
         }
     }
 }
@@ -250,7 +227,7 @@ enum Change<'a> {
     Revoke(Uuid),
 }
 
-async fn change(s: &App, ctx: Context, approval: Approval, change: Change<'_>) -> Response {
+async fn change(s: &App, ctx: Context, change: Change<'_>) -> Response {
     if ctx.timeout().is_none() {
         return expired();
     }
@@ -259,16 +236,11 @@ async fn change(s: &App, ctx: Context, approval: Approval, change: Change<'_>) -
         Change::Revoke(id) => (Some(id), None, None),
     };
     let result = sqlx::query_scalar::<_, String>(
-        "SELECT relay_hosted.change_owner_passkey($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+        "SELECT relay_hosted.change_owner_passkey($1,$2,$3,$4,$5,$6,$7,$8)",
     )
     .bind(&s.origin)
     .bind(ctx.tag.as_ref())
     .bind(ctx.owner)
-    .bind(approval.proof.cred_id().as_slice())
-    .bind(approval.revision)
-    .bind(i64::from(approval.proof.counter()))
-    .bind(approval.proof.backup_state())
-    .bind(approval.proof.backup_eligible())
     .bind(ctx.deadline_ms)
     .bind(revoke)
     .bind(key.map(|k| k.cred_id().as_slice()))
@@ -280,13 +252,10 @@ async fn change(s: &App, ctx: Context, approval: Approval, change: Change<'_>) -
         Ok("applied") => http::success(json!({
             "step": if revoke.is_some() { "revoked" } else { "added" }, "session_ended": false
         })),
-        Ok("signed_out") => {
-            let mut r = http::success(json!({"step":"revoked","session_ended":true}));
-            browser::set(&mut r, SESSION, None, 0);
-            r
-        }
         Ok("denied") => denied(),
         Ok("expired") => expired(),
+        Ok("sign_in_required") => confirmation::sign_in_required(),
+        Ok("different_passkey_required") => status_error("different_passkey_required"),
         Ok("last_passkey") => status_error("last_passkey"),
         Ok("passkey_limit") => status_error("passkey_limit"),
         Ok("changed") => status_error("passkey_changed"),

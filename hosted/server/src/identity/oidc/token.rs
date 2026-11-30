@@ -4,6 +4,7 @@ use jsonwebtoken::{
     jwk::{AlgorithmParameters, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse},
 };
 use serde::Deserialize;
+use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
@@ -22,16 +23,32 @@ struct Claims {
     exp: u64,
     iat: i64,
     nbf: Option<u64>,
-    nonce: String,
+    nonce: Option<String>,
     azp: Option<String>,
+    // These claims are required only for linking the configured email method.
+    email: Option<Value>,
+    email_verified: Option<Value>,
+    auth_time: Option<Value>,
 }
 
-pub(super) fn subject(
+#[cfg(test)]
+fn subject(
     token: &str,
     keys: &JwkSet,
     issuer: &str,
     client: &str,
     nonce: &str,
+) -> Result<String, Failure> {
+    subject_with_nonce(token, keys, &[issuer], client, Some(nonce), None)
+}
+
+pub(super) fn subject_with_nonce(
+    token: &str,
+    keys: &JwkSet,
+    issuers: &[&str],
+    client: &str,
+    nonce: Option<&str>,
+    email_since: Option<u64>,
 ) -> Result<String, Failure> {
     use Failure::Denied;
     let header = decode_header(token).map_err(|_| Denied)?;
@@ -64,7 +81,7 @@ pub(super) fn subject(
     let key = DecodingKey::from_jwk(key).map_err(|_| Denied)?;
     let mut validation = Validation::new(Algorithm::RS256);
     validation.set_required_spec_claims(&["iss", "sub", "aud", "exp"]);
-    validation.set_issuer(&[issuer]);
+    validation.set_issuer(issuers);
     validation.set_audience(&[client]);
     validation.leeway = 0;
     validation.validate_nbf = true;
@@ -79,13 +96,33 @@ pub(super) fn subject(
         Audience::One(value) => value == client,
         Audience::Many(values) => values.len() == 1 && values[0] == client,
     };
-    if claims.iss != issuer
+    if !issuers.contains(&claims.iss.as_str())
         || !audience
         || claims.exp <= now
         || claims.azp.as_deref().is_some_and(|azp| azp != client)
         || !(now as i64 - 210..=now as i64 + 30).contains(&claims.iat)
         || claims.nbf.is_some_and(|nbf| nbf > now)
-        || !bool::from(claims.nonce.as_bytes().ct_eq(nonce.as_bytes()))
+        || nonce.is_some_and(|expected| {
+            !claims
+                .nonce
+                .as_deref()
+                .is_some_and(|actual| bool::from(actual.as_bytes().ct_eq(expected.as_bytes())))
+        })
+        || email_since.is_some_and(|since| {
+            claims.email_verified.as_ref().and_then(Value::as_bool) != Some(true)
+                || !claims
+                    .email
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .is_some_and(|email| !email.trim().is_empty())
+                || !claims
+                    .auth_time
+                    .as_ref()
+                    .and_then(Value::as_u64)
+                    .is_some_and(|time| {
+                        time >= since.saturating_sub(30) && time <= claims.iat as u64
+                    })
+        })
         || !(1..=255).contains(&claims.sub.len())
         || !claims
             .sub

@@ -15,9 +15,15 @@ struct OverviewFilter {
     hours: i32,
 }
 
+enum OverviewView {
+    Totals,
+    Metrics,
+    Series,
+}
+
 enum Read {
     Access,
-    Overview { hours: i32, metrics: bool },
+    Overview { hours: i32, view: OverviewView },
     Usage(UsageFilter),
 }
 
@@ -34,7 +40,7 @@ pub(in crate::auth) async fn overview(
     h: HeaderMap,
     RawQuery(q): RawQuery,
 ) -> Response {
-    read_overview(s, h, q, false).await
+    read_overview(s, h, q, OverviewView::Totals).await
 }
 
 pub(in crate::auth) async fn overview_metrics(
@@ -42,15 +48,23 @@ pub(in crate::auth) async fn overview_metrics(
     h: HeaderMap,
     RawQuery(q): RawQuery,
 ) -> Response {
-    read_overview(s, h, q, true).await
+    read_overview(s, h, q, OverviewView::Metrics).await
 }
 
-async fn read_overview(s: App, h: HeaderMap, q: Option<String>, metrics: bool) -> Response {
+pub(in crate::auth) async fn overview_series(
+    State(s): State<App>,
+    h: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> Response {
+    read_overview(s, h, q, OverviewView::Series).await
+}
+
+async fn read_overview(s: App, h: HeaderMap, q: Option<String>, view: OverviewView) -> Response {
     observe(s, h, q, |q| {
         let f: OverviewFilter = serde_urlencoded::from_str(q).ok()?;
         valid_hours(f.hours).then_some(Read::Overview {
             hours: f.hours,
-            metrics,
+            view,
         })
     })
     .await
@@ -96,12 +110,11 @@ async fn observe(
     }
     let sql = match read {
         Read::Access => "SELECT relay_hosted.device_access($1,$2,$3,$4)",
-        Read::Overview { metrics: false, .. } => {
-            "SELECT relay_hosted.device_overview($1,$2,$3,$4,$5)"
-        }
-        Read::Overview { metrics: true, .. } => {
-            "SELECT relay_hosted.device_overview_metrics($1,$2,$3,$4,$5)"
-        }
+        Read::Overview { ref view, .. } => match view {
+            OverviewView::Totals => "SELECT relay_hosted.device_overview($1,$2,$3,$4,$5)",
+            OverviewView::Metrics => "SELECT relay_hosted.device_overview_metrics($1,$2,$3,$4,$5)",
+            OverviewView::Series => "SELECT relay_hosted.device_overview_series($1,$2,$3,$4,$5)",
+        },
         Read::Usage(_) => "SELECT relay_hosted.device_usage($1,$2,$3,$4,$5,$6,$7,$8,$9)",
     };
     let query = sqlx::query_scalar::<_, Option<Value>>(sql)

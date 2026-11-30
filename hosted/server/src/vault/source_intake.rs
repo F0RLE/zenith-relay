@@ -1,4 +1,4 @@
-use super::{Error, ProvisionResult, Result, Vault, lock_transaction};
+use super::{Error, ProvisionResult, Result, Vault, lock_transaction, provision::ProxyInput};
 use ring::{digest, hmac};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -52,7 +52,7 @@ impl Vault {
                 op,
                 source,
                 provider.as_bytes(),
-                proxy.as_ref().map(|v| v.as_bytes()),
+                proxy.as_ref().map(|v| ProxyInput::Private(v.as_bytes())),
             )
             .await?
             != ProvisionResult::Created

@@ -59,6 +59,21 @@ impl Rate {
         self.0 < SCALE * SCALE
     }
 
+    /// Round down so a public saving never overstates the exact difference.
+    pub(crate) fn saving_tenths(self, reference: Self) -> Option<u16> {
+        if self >= reference {
+            return None;
+        }
+        let tenths = ((reference.0 - self.0) * 1000 / reference.0) as u16;
+        (tenths > 0).then_some(tenths)
+    }
+
+    /// Round up at catalog precision so the result never exceeds the requested discount.
+    pub(crate) fn discounted(self, basis_points: u16) -> Option<Self> {
+        let retained = 10_000u128.checked_sub(u128::from(basis_points))?;
+        Some(Self((self.0 * retained).div_ceil(10_000)))
+    }
+
     /// Reduce the denominator first: even a valid full-width rate times 100% can exceed u128.
     pub(super) fn with_markup(self, percent: Self) -> Option<Self> {
         fn gcd(mut a: u128, mut b: u128) -> u128 {
@@ -76,5 +91,20 @@ impl Rate {
         }
         let marked = (self.0 / divisor).checked_mul(factor / rest)?;
         (marked <= MAX).then_some(Self(marked))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discount_keeps_exact_catalog_precision() {
+        let rate = "25.000000000001".parse::<Rate>().unwrap();
+        assert_eq!(rate.discounted(9500), "1.250000000001".parse().ok());
+        assert_eq!(rate.discounted(0), Some(rate));
+        assert_eq!(rate.discounted(10_000), Some(Rate(0)));
+        assert_eq!(rate.discounted(10_001), None);
+        assert_eq!(Rate(1).discounted(9999), Some(Rate(1)));
     }
 }

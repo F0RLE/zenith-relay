@@ -1,8 +1,8 @@
 use super::*;
-use axum::extract::{Path, RawQuery};
-use confirmation::{Approval, Context};
+use axum::extract::RawQuery;
+use confirmation::{Execution, Submission};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -16,38 +16,18 @@ pub(super) async fn list(
     State(s): State<App>,
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
-) -> Response {
-    let (Some(admin), Some(token)) = (&s.auth, browser::cookie(&headers, SESSION)) else {
-        return denied();
-    };
-    let raw = raw.as_deref().unwrap_or_default();
-    let Some(filter) = (raw.len() <= 96)
-        .then(|| serde_urlencoded::from_str::<Filter>(raw).ok())
-        .flatten()
-    else {
-        return invalid();
-    };
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    match sqlx::query_scalar::<_, Option<Value>>(
-        "SELECT relay_hosted.owner_refund_cases($1,$2,$3,$4)",
-    )
-    .bind(&s.origin)
-    .bind(admin.tag(b"session-v1", &token).as_ref())
-    .bind(filter.payment_id)
-    .bind(filter.before)
-    .fetch_one(&s.pool)
-    .await
+) -> http::ResponseResult {
+    let owner = OwnerProjection::new(&s, &headers)?;
+    let filter = http::parse_bounded_query::<Filter>(raw.as_deref(), 96).map_err(|_| invalid())?;
+    match owner
+        .fetch(
+            db::current_installation_query!(closed "relay_hosted.owner_refund_cases($1,$4,$5,$6)"),
+            |query| query.bind(filter.payment_id).bind(filter.before),
+        )
+        .await?
     {
-        Ok(Some(Value::Array(mut rows))) => {
-            let more = rows.len() > 32;
-            rows.truncate(32);
-            let next = more.then(|| &rows[31]["id"]);
-            http::success(json!({"items":rows,"next_before":next}))
-        }
-        Ok(None) => denied(),
-        _ => unavailable(),
+        Value::Array(rows) => Ok(http::cursor_page("items", rows)),
+        _ => Err(unavailable().into()),
     }
 }
 
@@ -64,34 +44,45 @@ pub(super) struct Decision {
     body: Review,
 }
 
+impl confirmation::OwnerAction for Decision {
+    fn audit(&self) -> (&'static str, Option<Uuid>) {
+        ("payment_refund", Some(self.body.operation_id))
+    }
+}
+
 impl Decision {
-    async fn execute(
-        &self,
-        s: &App,
-        tag: &hmac::Tag,
-        proof: Option<(&Context, &Approval)>,
-    ) -> sqlx::Result<String> {
-        let query = sqlx::query_scalar(
-            "SELECT relay_hosted.review_payment_refund($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
-        )
-        .bind(&s.origin)
-        .bind(tag.as_ref())
-        .bind(self.id)
-        .bind(self.body.operation_id)
-        .bind(&self.body.expected_state)
-        .bind(&self.body.action);
-        confirmation::bind_proof(query, proof)
-            .fetch_one(&s.pool)
-            .await
+    fn parse(id: Uuid, body: Review) -> Option<Self> {
+        (!body.operation_id.is_nil()
+            && body.expected_state == "requested"
+            && matches!(body.action.as_str(), "approve" | "decline"))
+        .then_some(Self { id, body })
     }
 
-    pub(super) async fn apply(
-        &self,
-        s: &App,
-        tag: &hmac::Tag,
-        proof: Option<(&Context, &Approval)>,
-    ) -> Response {
-        respond(self.execute(s, tag, proof).await, self.body.operation_id).await
+    pub(super) async fn execute(&self, s: &App, proof: Execution<'_>) -> sqlx::Result<String> {
+        let result = proof
+            .query(
+                &s.origin,
+                "SELECT relay_hosted.review_payment_refund($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                |query| {
+                    query
+                        .bind(self.id)
+                        .bind(self.body.operation_id)
+                        .bind(&self.body.expected_state)
+                        .bind(&self.body.action)
+                },
+            )
+            .fetch_one(&s.pool)
+            .await;
+        match result {
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("RH004") => {
+                Ok("balance".into())
+            }
+            other => other,
+        }
+    }
+
+    pub(super) async fn respond(&self, result: sqlx::Result<String>) -> Response {
+        respond(result, self.body.operation_id).await
     }
 }
 
@@ -103,53 +94,21 @@ fn invalid() -> Response {
     )
 }
 
-pub(super) async fn review(State(s): State<App>, Path(id): Path<String>, req: Request) -> Response {
-    submit(s, &id, req, false).await
-}
-
-pub(super) async fn options(
-    State(s): State<App>,
-    Path(id): Path<String>,
+pub(super) async fn submit(
+    s: App,
+    id: String,
     req: Request,
-) -> Response {
-    submit(s, &id, req, true).await
-}
-
-async fn submit(s: App, id: &str, req: Request, prepare: bool) -> Response {
-    let tag = match owner_mutation(&s, req.headers()) {
-        Ok(tag) => tag,
-        Err(e) => return e.response(),
-    };
-    let Ok(id) = id.parse::<Uuid>() else {
-        return http::not_found().await;
-    };
-    let Some(body) = crate::setup::credential::<Review>(req).await else {
-        return invalid();
-    };
-    if body.operation_id.is_nil()
-        || body.expected_state != "requested"
-        || !matches!(body.action.as_str(), "approve" | "decline")
-    {
-        return invalid();
-    }
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    let decision = Decision { id, body };
-    let result = decision.execute(&s, &tag, None).await;
-    if prepare && matches!(result.as_deref(), Ok("fresh_required")) {
-        let admin = s.auth.as_ref().expect("authenticated");
-        let command = payment_confirmation::Command::Refund(decision);
-        return confirmation::start(&s, &admin.payment_changes, tag, command).await;
-    }
-    respond(result, decision.body.operation_id).await
+    submission: Submission,
+) -> http::ResponseResult {
+    let (tag, decision) =
+        confirmation::prepare_path_change(&s, &id, req, Decision::parse, invalid).await?;
+    Ok(payment_confirmation::Command::Refund(decision)
+        .submit(&s, tag, submission)
+        .await)
 }
 
 async fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
     match result.as_deref() {
-        Ok("applied") => http::success(json!({"applied":true,"operation_id":operation_id})),
-        Ok("denied") => denied(),
-        Ok("invalid") => invalid(),
         Ok("missing") => http::not_found().await,
         Ok("conflict") => http::error(
             StatusCode::CONFLICT,
@@ -171,7 +130,7 @@ async fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
             "refund_closed",
             "Refunds are limited to local qualification.",
         ),
-        Ok(code) => confirmation::error(code).unwrap_or_else(unavailable),
+        Ok(code) => confirmation::mutation_response(code, operation_id, invalid),
         Err(_) => unavailable(),
     }
 }

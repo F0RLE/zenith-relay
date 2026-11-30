@@ -21,6 +21,7 @@ use serde::Serialize;
 use sqlx::PgPool;
 use std::{
     fs,
+    future::Future,
     io::Write,
     path::Path,
     sync::{Arc, Mutex},
@@ -64,6 +65,7 @@ struct Ceremony {
     db: PgPool,
     target: Target,
     origin: String,
+    sign_in: bool,
     until: Instant,
     step: Mutex<Step>,
     completed: Mutex<Option<oneshot::Sender<bool>>>,
@@ -190,13 +192,39 @@ async fn prove(State(s): State<Arc<Ceremony>>, req: Request) -> Response {
     if s.until <= Instant::now() {
         return denied();
     }
-    match s.target.store(&mut tx, &s.origin, &key).await {
+    let proof = if s.sign_in {
+        let Some(proof) = browser::random() else {
+            return unavailable();
+        };
+        Some(proof)
+    } else {
+        None
+    };
+    let hash = proof.as_ref().map(browser::first_owner_proof);
+    match s
+        .target
+        .store(&mut tx, &s.origin, &key, hash.as_ref().map(AsRef::as_ref))
+        .await
+    {
         Ok(true) => {
             if tx.commit().await.is_err() {
                 return unavailable();
             }
+            let mut data = serde_json::json!({"owner_bound":true});
+            if proof.is_some() {
+                data["continue_to_admin"] = true.into();
+            }
+            let mut response = http::success(data);
+            if let Some(proof) = &proof {
+                browser::set(
+                    &mut response,
+                    browser::FIRST_OWNER,
+                    Some(proof),
+                    browser::FIRST_OWNER_SECONDS,
+                );
+            }
             s.finish(true);
-            http::success(serde_json::json!({"owner_bound":true}))
+            response
         }
         Ok(false) => {
             s.finish(false);
@@ -217,7 +245,48 @@ pub async fn run(
     code_dir: &Path,
     operation: OwnerOperation,
 ) -> Result<()> {
+    run_with(c, pool, dist, code_dir, operation, async {
+        TcpListener::bind(c.server.bind)
+            .await
+            .map_err(|_| "cannot bind setup listener")
+    })
+    .await
+}
+
+#[cfg(unix)]
+pub async fn run_installer(
+    c: &Config,
+    pool: &PgPool,
+    dist: &Path,
+    code_dir: &Path,
+    socket: &Path,
+) -> Result<()> {
+    run_with(c, pool, dist, code_dir, OwnerOperation::Install, async {
+        if !socket.is_absolute() {
+            return Err("setup socket path must be absolute");
+        }
+        tokio::net::UnixListener::bind(socket).map_err(|_| "cannot bind setup socket")
+    })
+    .await
+}
+
+async fn run_with<L>(
+    c: &Config,
+    pool: &PgPool,
+    dist: &Path,
+    code_dir: &Path,
+    operation: OwnerOperation,
+    bind: impl Future<Output = Result<L>>,
+) -> Result<()>
+where
+    L: axum::serve::Listener,
+    L::Addr: std::fmt::Debug,
+{
     let origin = &c.server.public_origin;
+    let sign_in = matches!(operation, OwnerOperation::Install);
+    if sign_in && !origin.starts_with("https://") {
+        return Err("installer owner setup requires HTTPS");
+    }
     db::closed_setup(pool, origin).await?;
     let auth = crate::auth::webauthn(c)?.ok_or("configure auth.admin_rp_id for owner passkeys")?;
     let Some(target) = Target::load(pool, origin, operation).await? else {
@@ -242,9 +311,7 @@ pub async fn run(
         }
     }
     let token = secret();
-    let listener = TcpListener::bind(c.server.bind)
-        .await
-        .map_err(|_| "cannot bind setup listener")?;
+    let listener = bind.await?;
     let mut file = tempfile::Builder::new()
         .prefix("relay-setup-")
         .tempfile_in(&dir)
@@ -257,6 +324,7 @@ pub async fn run(
         db: pool.clone(),
         target,
         origin: origin.clone(),
+        sign_in,
         step: Mutex::new(Step::Start(token)),
         until: Instant::now() + LIFETIME,
         completed: Mutex::new(Some(result)),
@@ -266,6 +334,8 @@ pub async fn run(
         .route("/api/hosted/v1/setup/register", post(register))
         .route("/api/hosted/v1/setup/prove", post(prove));
     let page = operation.page();
+    let logo = c.branding.load_logo();
+    let app = http::setup_branding(app, c.branding.name.clone(), logo.as_ref());
     let app = http::website(app, dist, &[page])?
         .fallback(http::not_found)
         .method_not_allowed_fallback(http::wrong_method)

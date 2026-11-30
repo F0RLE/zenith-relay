@@ -1,24 +1,29 @@
 use super::{
-    Ingress, Text, source,
+    HostedTextRequest, Ingress,
+    cache_affinity::{Hint, Key},
+    dispatch_queue::Turn,
+    source,
     store::{Claim, Route},
 };
-use serde_json::Value;
+use axum::http::Uri;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
+use tokio::time::Instant;
 use uuid::Uuid;
 use zenith_relay_core::{
     gateway::hosted::{
-        ClaimError, HostedAttempt, HostedBodyBinding, HostedExecutionError, HostedTextRuntime,
-        HostedTextStream,
+        ClaimError, HostedAttempt, HostedBodyBinding, HostedExecutionError,
+        HostedResponsesConnection, HostedTextReply, HostedTextRuntime, HostedTextStream,
     },
     scheduler::rotation::{
-        AdmissionError, LeaseId, RequestId, RotationCandidate, RotationEngine, RotationRequest,
+        AdmissionError, LeaseId, RequestId, RotationCandidate, RotationEngine, RotationMode,
+        RotationRequest,
     },
 };
 
@@ -57,11 +62,13 @@ impl Drop for Slot {
 
 pub(super) struct RunningStream {
     pub upstream: HostedTextStream,
+    pub deadline: Instant,
+    pub affinity: Option<Hint>,
     _slot: Slot,
 }
 
 pub(super) enum Output {
-    Json(Value),
+    Json(Box<HostedTextReply>, Option<Hint>),
     Stream(Box<RunningStream>),
 }
 
@@ -74,28 +81,50 @@ pub(super) struct Admission {
     pub held: i64,
     pub tariff: i64,
     pub binding: HostedBodyBinding,
+    pub gemini_cache: Option<String>,
+    pub gemini_resume: bool,
+    pub cache_affinity: Option<Key>,
 }
 
 pub(super) async fn dispatch(
     ingress: &Ingress,
     a: Admission,
-    text: &Text,
-    bytes: &[u8],
+    text: &HostedTextRequest,
+    uri: Uri,
+    socket: Option<&HostedResponsesConnection>,
 ) -> Result<Output, HostedExecutionError> {
-    use HostedExecutionError::Unavailable;
+    use HostedExecutionError::{GeminiContinuationUnavailable, Unavailable};
     let store = &ingress.store;
     let seal = a.binding.commitment(&store.sealing);
-    let request = RotationRequest::new(
+    let mut request = RotationRequest::new(
         RequestId(ingress.selection.sequence.fetch_add(1, Ordering::Relaxed)),
         &text.model,
         &text.model,
     );
     let mut refused = BTreeSet::new();
+    let waiter = store
+        .dispatch_queue
+        .register(a.rid, a.space)
+        .ok_or(Unavailable)?;
+    let mut stream_deadline: Option<Instant> = None;
     loop {
-        let candidates = store
-            .candidates(a.rid, a.aid, a.kid, seal.as_ref())
+        let turn = waiter.turn().await.ok_or(Unavailable)?;
+        let (candidates, deadline) = store
+            .candidates(a.rid, a.aid, a.kid, seal.as_ref(), text.stream)
             .await
             .map_err(|_| Unavailable)?;
+        if text.stream && deadline.is_none_or(|end| end <= Instant::now()) {
+            return Err(Unavailable);
+        }
+        stream_deadline = match (stream_deadline, deadline) {
+            (Some(prior), Some(end)) => Some(prior.min(end)),
+            (_, end) => end,
+        };
+        request.preferred = a
+            .cache_affinity
+            .filter(|_| candidates.mode == RotationMode::Automatic)
+            .and_then(|key| store.cache_affinity.preferred(key, a.epoch, Instant::now()))
+            .map(|item| item.to_string());
         let engine = ingress
             .selection
             .for_scope(candidates.scope)
@@ -107,7 +136,7 @@ pub(super) async fn dispatch(
             if refused.contains(&route.item) {
                 continue;
             }
-            if route.busy {
+            if candidates.workspace_busy || route.busy {
                 wait = true;
                 continue;
             }
@@ -152,7 +181,19 @@ pub(super) async fn dispatch(
             };
             costs.remove(&selected.candidate_id);
             let route = &routes[&selected.candidate_id];
-            match execute_route(ingress, &a, route, text, bytes, slot).await {
+            match execute_route(
+                ingress,
+                &a,
+                route,
+                text,
+                &uri,
+                slot,
+                &turn,
+                socket,
+                stream_deadline,
+            )
+            .await
+            {
                 // Only a definitive pre-claim rejection can switch supply.
                 Err(Unavailable | HostedExecutionError::Claim(ClaimError::Denied)) => {
                     refused.insert(route.item);
@@ -162,21 +203,32 @@ pub(super) async fn dispatch(
             }
         }
         if !wait {
-            return Err(Unavailable);
+            return Err(if a.gemini_resume {
+                GeminiContinuationUnavailable
+            } else {
+                Unavailable
+            });
         }
-        // Re-read only the original reservation. PostgreSQL owns its claim deadline.
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        // The next turn rereads the original reservation and its database deadline.
+        turn.park();
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_route(
     ingress: &Ingress,
     a: &Admission,
     route: &Route,
-    text: &Text,
-    bytes: &[u8],
+    text: &HostedTextRequest,
+    uri: &Uri,
     slot: Slot,
+    turn: &Turn<'_>,
+    socket: Option<&HostedResponsesConnection>,
+    deadline: Option<Instant>,
 ) -> Result<Output, HostedExecutionError> {
+    if crate::outbound::text_wire(&route.endpoint) != text.wire {
+        return Err(HostedExecutionError::Unavailable);
+    }
     let runtime = runtime(ingress, route)
         .await
         .map_err(|_| HostedExecutionError::Unavailable)?;
@@ -187,31 +239,50 @@ async fn execute_route(
         attempt_id: a.aid.to_string(),
         source_id: route.source.to_string(),
         model_id: route.model.clone(),
+        wire_api: text.wire,
         authority_revision: a.epoch as u64,
         tariff_revision: a.tariff as u64,
         bound_micro_usd: a.held,
         body_binding: a.binding,
         max_input_bytes: route.input_bytes,
         max_output_tokens: text.max_output_tokens,
+        gemini_cache: a.gemini_cache.clone(),
     };
-    let incoming = axum::http::Request::post("/v1/responses")
-        .body(bytes)
-        .unwrap();
+    let incoming = axum::http::Request::post(uri).body(text.body()).unwrap();
     let authority = Claim {
         store: &ingress.store,
         route,
+        turn,
     };
+    let affinity = a.cache_affinity.map(|key| Hint {
+        key,
+        item: route.item,
+        epoch: a.epoch,
+    });
     if text.stream {
-        let upstream = runtime.start_stream(&attempt, incoming, &authority).await?;
+        let deadline = deadline
+            .filter(|end| *end > Instant::now())
+            .ok_or(HostedExecutionError::Unavailable)?;
+        let upstream = if let Some(socket) = socket {
+            runtime
+                .start_socket_stream(&attempt, text.body(), &authority, socket)
+                .await?
+        } else {
+            runtime
+                .start_stream(&attempt, incoming, &authority, deadline)
+                .await?
+        };
         Ok(Output::Stream(Box::new(RunningStream {
             upstream,
+            deadline,
+            affinity,
             _slot: slot,
         })))
     } else {
         runtime
             .execute(&attempt, incoming, &authority)
             .await
-            .map(Output::Json)
+            .map(|reply| Output::Json(Box::new(reply), affinity))
     }
 }
 
@@ -233,7 +304,7 @@ pub(super) async fn runtime(
         route.source,
         route.provider_revision,
         route.uses_proxy.then_some(route.proxy_revision),
-        &route.model,
+        Some(&route.model),
         &outbound,
     )
     .await?;

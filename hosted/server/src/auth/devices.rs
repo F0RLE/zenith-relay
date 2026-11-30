@@ -1,5 +1,6 @@
 use super::*;
 use axum::extract::RawQuery;
+use confirmation::{Execution, Mutation, Outcome, Submission};
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
@@ -32,17 +33,22 @@ pub(super) struct Change {
     manage_pool: bool,
 }
 
+impl confirmation::OwnerAction for Change {
+    fn audit(&self) -> (&'static str, Option<Uuid>) {
+        ("desktop_device", Some(self.operation))
+    }
+}
+
 impl Input {
     fn command(self) -> Option<Change> {
-        let revision = self.expected_revision.parse::<i64>().ok()?;
+        let revision = http::parse_nonnegative_i64(&self.expected_revision)?;
         let device_proof = self
             .approval_code
             .as_deref()
             .and_then(|code| DeviceKey::review_proof(self.device_id, code));
         if self.device_id.is_nil()
             || self.operation_id.is_nil()
-            || !(0..=2).contains(&revision)
-            || revision.to_string() != self.expected_revision
+            || revision > 2
             || !matches!(self.action.as_str(), "invite" | "approve" | "revoke")
             || (self.action == "invite") != self.label.is_some()
             || self.label.as_deref().is_some_and(|v| {
@@ -72,98 +78,68 @@ impl Input {
 }
 
 pub(super) async fn list(State(s): State<App>, h: HeaderMap) -> Response {
-    let (Some(admin), Some(token)) = (&s.auth, browser::cookie(&h, SESSION)) else {
-        return denied();
-    };
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    match sqlx::query_scalar::<_, Option<Value>>("SELECT relay_hosted.owner_devices($1,$2)")
-        .bind(&s.origin)
-        .bind(admin.tag(b"session-v1", &token).as_ref())
-        .fetch_one(&s.pool)
-        .await
-    {
-        Ok(Some(v)) => http::success(v),
-        Ok(None) => denied(),
-        Err(_) => unavailable(),
-    }
+    owner_projection(
+        &s,
+        &h,
+        db::current_installation_query!(closed "relay_hosted.owner_devices($1,$4)"),
+        None,
+    )
+    .await
 }
 
-pub(super) async fn change(State(s): State<App>, req: Request) -> Response {
-    prepare(s, req, false).await
+pub(super) async fn submit(s: App, req: Request, submission: Submission) -> http::ResponseResult {
+    let prepared = confirmation::prepare_closed_change(&s, req, |req| async {
+        crate::setup::credential::<Input>(req)
+            .await
+            .and_then(Input::command)
+            .ok_or_else(invalid)
+    })
+    .await?;
+    Ok(submission
+        .run_with_pending(&s, prepared, desktop_confirmation::Command::Device)
+        .await)
 }
 
-pub(super) async fn options(State(s): State<App>, req: Request) -> Response {
-    prepare(s, req, true).await
-}
+impl Mutation for Change {
+    type Data = String;
 
-async fn prepare(s: App, req: Request, challenge: bool) -> Response {
-    let tag = match owner_mutation(&s, req.headers()) {
-        Ok(tag) => tag,
-        Err(error) => return error.response(),
-    };
-    let Some(command) = crate::setup::credential::<Input>(req)
-        .await
-        .and_then(Input::command)
-    else {
-        return invalid();
-    };
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    let result = command.submit(&s, &tag, None).await;
-    if challenge && matches!(result.as_deref(), Ok("fresh_required")) {
-        let admin = s.auth.as_ref().expect("authenticated");
-        return confirmation::start(
-            &s,
-            &admin.desktop_changes,
-            tag,
-            desktop_confirmation::Command::Device(command),
-        )
-        .await;
-    }
-    outcome(command.operation, result)
-}
-
-impl Change {
-    async fn submit(
-        &self,
-        s: &App,
-        tag: &hmac::Tag,
-        approval: Option<(&confirmation::Context, &confirmation::Approval)>,
-    ) -> Result<String, sqlx::Error> {
+    async fn execute(&self, s: &App, proof: Execution<'_>) -> Outcome<String> {
         let scopes: Vec<_> = self.read_scopes.iter().map(|s| s.as_str()).collect();
-        confirmation::bind_proof(
-            sqlx::query_scalar(
-                "SELECT relay_hosted.change_device($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
-            )
-            .bind(&s.origin)
-            .bind(tag.as_ref())
-            .bind(self.operation)
-            .bind(self.device)
-            .bind(self.revision)
-            .bind(&self.action)
-            .bind(&self.label)
-            .bind(self.device_proof.as_ref().map(|p| p.as_slice()))
-            .bind(scopes)
-            .bind(self.manage_pool),
-            approval,
+        proof.query(
+            &s.origin,
+            "SELECT relay_hosted.change_device($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+            |query| {
+                query
+                    .bind(self.operation)
+                    .bind(self.device)
+                    .bind(self.revision)
+                    .bind(&self.action)
+                    .bind(&self.label)
+                    .bind(self.device_proof.as_ref().map(|p| p.as_slice()))
+                    .bind(scopes)
+                    .bind(self.manage_pool)
+            },
         )
         .fetch_one(&s.pool)
         .await
+        .into()
     }
 
-    pub(super) async fn apply(
-        self,
-        s: &App,
-        ctx: &confirmation::Context,
-        proof: &confirmation::Approval,
-    ) -> Response {
-        outcome(
-            self.operation,
-            self.submit(s, &ctx.tag, Some((ctx, proof))).await,
-        )
+    async fn respond(&self, result: sqlx::Result<String>) -> Response {
+        match result.as_deref() {
+            Ok("conflict") => http::error(
+                StatusCode::CONFLICT,
+                "device_changed",
+                "The device review changed or expired.",
+            ),
+            Ok("limit") => http::error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "device_limit",
+                "Device limit reached.",
+            ),
+            Ok(code) => confirmation::mutation_response(code, self.operation, invalid),
+            Err(_) => unavailable(),
+        }
     }
 }
 
@@ -173,26 +149,6 @@ fn invalid() -> Response {
         "invalid_pairing",
         "Invalid device review.",
     )
-}
-
-fn outcome(op: Uuid, result: Result<String, sqlx::Error>) -> Response {
-    match result.as_deref() {
-        Ok("applied") => desktop_confirmation::receipt(op),
-        Ok("denied") => denied(),
-        Ok("invalid") => invalid(),
-        Ok("conflict") => http::error(
-            StatusCode::CONFLICT,
-            "device_changed",
-            "The device review changed or expired.",
-        ),
-        Ok("limit") => http::error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "device_limit",
-            "Device limit reached.",
-        ),
-        Ok(other) => confirmation::error(other).unwrap_or_else(unavailable),
-        Err(_) => unavailable(),
-    }
 }
 
 fn device_denied() -> Response {

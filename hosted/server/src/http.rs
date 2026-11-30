@@ -12,11 +12,84 @@ use std::{path::Path, sync::Arc};
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
+use crate::config::{BrandLogo, LOGO_PATH};
+
+mod decimal;
+mod landing_activity;
+mod pagination;
+mod public_models;
+mod query;
+mod read_budget;
+pub(crate) use decimal::parse_nonnegative_i64;
+pub(crate) use pagination::{cursor_page, truncate_page};
+pub(crate) use query::parse_bounded_query;
+pub(crate) use read_budget::{ReadBudget, ReadError};
+
+pub(crate) type ResponseResult<T = Response> = Result<T, Rejection>;
+
+pub(crate) struct Rejection(Box<Response>);
+
+impl Rejection {
+    pub(crate) fn status(&self) -> StatusCode {
+        self.0.status()
+    }
+
+    pub(crate) fn into_response(self) -> Response {
+        *self.0
+    }
+}
+
+impl From<Response> for Rejection {
+    fn from(response: Response) -> Self {
+        Self(Box::new(response))
+    }
+}
+
+impl IntoResponse for Rejection {
+    fn into_response(self) -> Response {
+        Rejection::into_response(self)
+    }
+}
+
+impl std::fmt::Debug for Rejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Rejection").field(&self.status()).finish()
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rejection_preserves_status_headers_and_body() {
+    let original = (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, "2")],
+        "busy",
+    )
+        .into_response();
+    let error = Rejection::from(original);
+    assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
+    let restored = Err::<Response, _>(error).into_response();
+    assert_eq!(restored.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(restored.headers()[header::RETRY_AFTER], "2");
+    assert_eq!(
+        axum::body::to_bytes(restored.into_body(), 16)
+            .await
+            .unwrap(),
+        "busy"
+    );
+}
+
+// The landing page can request several public resources together.
+const QUEUED_PUBLIC_READS: usize = 8;
+
 pub struct StateData {
     pub pool: PgPool,
     pub origin: String,
     pub display_name: String,
+    pub logo: Option<BrandLogo>,
+    pub landing_activity: bool,
     pub policies: crate::config::PolicyLinks,
+    pub public_pricing: crate::config::PublicPricing,
     pub capture: Option<crate::config::CaptureLimits>,
     pub auth: Option<crate::auth::Admin>,
     pub customer: Option<crate::identity::Customer>,
@@ -28,14 +101,22 @@ struct Meta {
     request_id: Uuid,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct PublicConfig<'a> {
     display_name: &'a str,
-    login_methods: Vec<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logo_url: Option<&'a str>,
+    login_methods: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email_login_method: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    referrals_enabled: Option<bool>,
     registration_open: bool,
     studio_enabled: bool,
-    #[serde(skip_serializing_if = "crate::config::PolicyLinks::is_empty")]
-    policy_links: &'a crate::config::PolicyLinks,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    landing_activity: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_links: Option<&'a crate::config::PolicyLinks>,
 }
 
 #[derive(Serialize)]
@@ -108,11 +189,57 @@ async fn public_config(State(state): State<Arc<StateData>>) -> Response {
     }
     success(PublicConfig {
         display_name: &state.display_name,
-        login_methods: state.customer.iter().map(|c| c.provider_id()).collect(),
+        logo_url: state.logo.as_ref().map(|logo| logo.url.as_str()),
+        login_methods: state
+            .customer
+            .iter()
+            .flat_map(|c| c.login_methods())
+            .collect(),
+        email_login_method: state.customer.as_ref().and_then(|c| c.email_login_method()),
+        referrals_enabled: state
+            .customer
+            .as_ref()
+            .is_some_and(crate::identity::Customer::referrals_enabled)
+            .then_some(true),
         registration_open: false,
         studio_enabled: false,
-        policy_links: &state.policies,
+        landing_activity: state.landing_activity.then_some(true),
+        policy_links: (!state.policies.is_empty()).then_some(&state.policies),
     })
+}
+
+fn logo_route<S: Clone + Send + Sync + 'static>(
+    app: Router<S>,
+    logo: Option<&BrandLogo>,
+) -> Router<S> {
+    let png = logo.map(|logo| logo.png.clone());
+    app.route(
+        LOGO_PATH,
+        get(move || async move {
+            match png {
+                Some(bytes) => ([(header::CONTENT_TYPE, "image/png")], bytes).into_response(),
+                None => not_found().await,
+            }
+        }),
+    )
+}
+
+pub(crate) fn setup_branding<S: Clone + Send + Sync + 'static>(
+    app: Router<S>,
+    name: String,
+    logo: Option<&BrandLogo>,
+) -> Router<S> {
+    let logo_url = logo.map(|logo| logo.url.clone());
+    logo_route(app, logo).route(
+        "/api/hosted/v1/public/config",
+        get(move || async move {
+            success(PublicConfig {
+                display_name: &name,
+                logo_url: logo_url.as_deref(),
+                ..PublicConfig::default()
+            })
+        }),
+    )
 }
 
 pub(crate) async fn not_found() -> Response {
@@ -125,6 +252,32 @@ pub(crate) async fn wrong_method() -> Response {
         "method_not_allowed",
         "Method not allowed.",
     )
+}
+
+pub(crate) fn retry_soon(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+}
+
+async fn public_read(
+    State(budget): State<Arc<ReadBudget>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let unavailable = || {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "Service unavailable.",
+        )
+    };
+    match budget.run(next.run(request)).await {
+        Ok(response) => response,
+        Err(ReadError::Busy) => retry_soon(unavailable()),
+        Err(ReadError::TimedOut) => unavailable(),
+    }
 }
 
 pub(crate) async fn response_headers(req: Request, next: Next) -> Response {
@@ -171,13 +324,28 @@ pub(crate) fn website<S: Clone + Send + Sync + 'static>(
 
 pub fn router(state: StateData, web_dist: Option<&Path>) -> Result<Router, &'static str> {
     let state = Arc::new(state);
+    let mut public = crate::auth::public_methods()
+        .route("/api/hosted/v1/public/config", get(public_config))
+        .route("/api/hosted/v1/public/models", get(public_models::read));
+    if state.landing_activity {
+        public = public.merge(landing_activity::routes());
+    }
+    let public = public.route_layer(middleware::from_fn_with_state(
+        Arc::new(ReadBudget::new(&state.pool, QUEUED_PUBLIC_READS)),
+        public_read,
+    ));
     let mut app = crate::auth::routes()
         .merge(crate::identity::routes())
         .merge(crate::access::routes())
         .merge(crate::history::routes())
         .merge(crate::notifications::routes())
         .merge(crate::payments::routes())
-        .route("/api/hosted/v1/public/config", get(public_config));
+        .merge(public)
+        .merge(crate::probes::routes(
+            &state.origin,
+            crate::probes::Stores::Control(state.pool.clone()),
+        ));
+    app = logo_route(app, state.logo.as_ref());
     if let Some(dist) = web_dist {
         app = website(
             app,
@@ -191,4 +359,58 @@ pub fn router(state: StateData, web_dist: Option<&Path>) -> Result<Router, &'sta
         .method_not_allowed_fallback(wrong_method)
         .with_state(state)
         .layer(middleware::from_fn(response_headers)))
+}
+
+#[cfg(test)]
+mod branding_tests {
+    use super::*;
+    use axum::body::Bytes;
+
+    #[tokio::test]
+    async fn setup_exposes_branding_without_customer_capabilities_or_database_access() {
+        let png = Bytes::from_static(b"synthetic image bytes");
+        let logo = BrandLogo {
+            png: png.clone(),
+            url: format!("{LOGO_PATH}?v={}", "a0".repeat(32)),
+        };
+        let app = setup_branding(Router::new(), "Independent API".into(), Some(&logo))
+            .layer(middleware::from_fn(response_headers));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let config = client
+            .get(format!("{origin}/api/hosted/v1/public/config"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            config["data"],
+            serde_json::json!({
+                "display_name": "Independent API",
+                "logo_url": logo.url,
+                "login_methods": [],
+                "registration_open": false,
+                "studio_enabled": false,
+            })
+        );
+        let response = client
+            .get(format!("{origin}{}", logo.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "image/png");
+        assert_eq!(response.bytes().await.unwrap(), png);
+        server.abort();
+    }
 }

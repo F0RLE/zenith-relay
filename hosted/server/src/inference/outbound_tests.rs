@@ -1,8 +1,5 @@
-#[path = "../../tests/support/cluster.rs"]
-mod cluster;
-
 use super::*;
-use crate::{config::Config, fixture_files};
+use crate::{config::Config, test_cluster as cluster};
 use std::fs;
 
 #[tokio::test]
@@ -171,7 +168,13 @@ async fn outbound_observation_requires_the_same_pin_after_worker_restart() {
         outbound_policy,
         runtimes: Default::default(),
         selection: Selection::default(),
-        capacity: Arc::new(tokio::sync::Semaphore::new(1)),
+        authenticating: tokio::sync::Semaphore::new(1),
+        reads: ReadBudget::new(&wp, 0),
+        capacity: super::admission::Capacity::default(),
+        counting: tokio::sync::Semaphore::new(1),
+        images: Arc::new(tokio::sync::Semaphore::new(1)),
+        sockets: None,
+        drain: Default::default(),
     };
     let admin = PgPool::connect(&c.dsn("fixture_boot")).await.unwrap();
     let mut config: Value = sqlx::query_scalar("SELECT relay_hosted.text_offer_config($1,$2)")
@@ -183,6 +186,7 @@ async fn outbound_observation_requires_the_same_pin_after_worker_restart() {
     config["cost"] = json!(8);
     config["rate_revision"] = json!(1);
     config["busy"] = json!(false);
+    config["priority"] = json!(0);
     let approved: store::Route = serde_json::from_value(config).unwrap();
     let initial = worker(config_for_pin(PIN).network.outbound_policy);
     routing::runtime(&initial, &approved).await.unwrap();

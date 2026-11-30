@@ -38,7 +38,9 @@ async fn change(
 pub(super) async fn check(db: &PgPool, origin: &str, device: Uuid) {
     let mut tx = db.begin().await.unwrap();
     let audit: (i64, i64) = sqlx::query_as(
-        "SELECT count(*),count(confirmed_by_passkey_id) FROM relay_hosted.device_changes WHERE device_id=$1",
+        "SELECT count(*),count(a.id) FROM relay_hosted.device_changes c
+         LEFT JOIN relay_hosted.owner_action_approvals a ON a.id=c.approval_id AND a.operation_id=c.operation
+         AND a.purpose='desktop_device' AND a.consumed_at IS NOT NULL WHERE c.device_id=$1",
     )
     .bind(device)
     .fetch_one(&mut *tx)

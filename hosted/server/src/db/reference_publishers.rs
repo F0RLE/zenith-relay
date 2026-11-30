@@ -1,14 +1,16 @@
 use super::*;
-use crate::qualification::valid_model;
-use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
-use zenith_relay_core::model_metadata::{MAX_MODELS_DEV_JSON_BYTES, ModelMetadataCatalog};
+use std::{collections::BTreeMap, fs::File, path::Path};
+use zenith_relay_core::{
+    bounded_read, is_hosted_model_id,
+    model_metadata::{MAX_MODELS_DEV_JSON_BYTES, ModelMetadataCatalog},
+};
 
 fn publisher_pairs(source: &str) -> Result<BTreeMap<String, String>, &'static str> {
     let metadata = ModelMetadataCatalog::from_models_dev_json(source)
-        .map_err(|_| "invalid Relay reference metadata")?;
+        .map_err(|_| "invalid model reference metadata")?;
     let mut publishers = metadata.reference_publishers();
     publishers.retain(|model, publisher| {
-        valid_model(model)
+        is_hosted_model_id(model)
             && (1..=64).contains(&publisher.len())
             && publisher != "other"
             && publisher.as_bytes()[0].is_ascii_alphanumeric()
@@ -39,12 +41,11 @@ pub async fn import_catalog_publishers(
         return Err("expected a regular reference metadata file up to 64 MiB");
     }
     let mut source = String::new();
-    File::open(path)
-        .and_then(|file| file.take(LIMIT + 1).read_to_string(&mut source))
-        .map_err(|_| "cannot read reference metadata")?;
-    if source.len() as u64 > LIMIT {
-        return Err("reference metadata exceeds 64 MiB");
-    }
+    let file = File::open(path).map_err(|_| "cannot read reference metadata")?;
+    bounded_read::read_to_string(file, LIMIT, &mut source).map_err(|error| match error {
+        bounded_read::Error::TooLarge => "reference metadata exceeds 64 MiB",
+        bounded_read::Error::Io(_) => "cannot read reference metadata",
+    })?;
     let publishers = publisher_pairs(&source)?;
     closed_setup(pool, origin).await?;
     let mut tx = pool.begin().await.map_err(|_| FAILED)?;

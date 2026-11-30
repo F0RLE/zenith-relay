@@ -1,7 +1,6 @@
 use std::{
     fs,
     path::{Component, Path, PathBuf},
-    process::Command,
 };
 
 pub fn private_root() -> tempfile::TempDir {
@@ -41,9 +40,50 @@ pub fn setup_code(root: &Path) -> PathBuf {
     child(root, &name)
 }
 
-#[allow(dead_code)] // Shared by the TLS fixtures, not every integration binary.
-pub fn openssl() -> Command {
-    Command::new("openssl")
+#[allow(dead_code)] // Used by the outbound TLS and source-copy browser fixtures.
+pub fn self_signed_server_certificate(name: &str, cert: &Path, key: &Path) {
+    use openssl::{
+        asn1::{Asn1Integer, Asn1Time},
+        hash::MessageDigest,
+        pkey::PKey,
+        rsa::Rsa,
+        x509::{
+            X509, X509NameBuilder,
+            extension::{BasicConstraints, ExtendedKeyUsage, SubjectAlternativeName},
+        },
+    };
+
+    let private_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+    let mut subject = X509NameBuilder::new().unwrap();
+    subject.append_entry_by_text("CN", name).unwrap();
+    let subject = subject.build();
+    let mut certificate = X509::builder().unwrap();
+    certificate.set_version(2).unwrap();
+    let serial = Asn1Integer::from_bn(&openssl::bn::BigNum::from_u32(1).unwrap()).unwrap();
+    let start = Asn1Time::days_from_now(0).unwrap();
+    let end = Asn1Time::days_from_now(1).unwrap();
+    certificate.set_serial_number(&serial).unwrap();
+    certificate.set_subject_name(&subject).unwrap();
+    certificate.set_issuer_name(&subject).unwrap();
+    certificate.set_pubkey(&private_key).unwrap();
+    certificate.set_not_before(&start).unwrap();
+    certificate.set_not_after(&end).unwrap();
+    let names = SubjectAlternativeName::new()
+        .dns(name)
+        .build(&certificate.x509v3_context(None, None))
+        .unwrap();
+    certificate.append_extension(names).unwrap();
+    certificate
+        .append_extension(BasicConstraints::new().critical().build().unwrap())
+        .unwrap();
+    certificate
+        .append_extension(ExtendedKeyUsage::new().server_auth().build().unwrap())
+        .unwrap();
+    certificate
+        .sign(&private_key, MessageDigest::sha256())
+        .unwrap();
+    fs::write(cert, certificate.build().to_pem().unwrap()).unwrap();
+    fs::write(key, private_key.private_key_to_pem_pkcs8().unwrap()).unwrap();
 }
 
 #[test]

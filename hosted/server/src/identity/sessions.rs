@@ -1,4 +1,4 @@
-use super::{App, clear_browser_session, credential, denied, unavailable};
+use super::{App, clear_browser_session, credential, denied, read_collection, unavailable};
 use crate::{db, http};
 use axum::{
     Router,
@@ -7,7 +7,7 @@ use axum::{
     response::Response,
     routing::{delete, get},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use uuid::Uuid;
 
 pub(super) fn routes() -> Router<App> {
@@ -17,27 +17,13 @@ pub(super) fn routes() -> Router<App> {
 }
 
 async fn list(State(s): State<App>, headers: HeaderMap) -> Response {
-    let auth = match credential(&s, &headers, false) {
-        Ok(auth) => auth,
-        Err(error) => return error.response(),
-    };
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    match sqlx::query_scalar::<_, Option<Value>>(
-        "SELECT relay_hosted.read_customer_sessions($1,$2,$3,$4)",
+    read_collection(
+        &s,
+        &headers,
+        db::current_installation_query!(closed "relay_hosted.read_customer_sessions($1,$4,$5,$6)"),
+        "sessions",
     )
-    .bind(&s.origin)
-    .bind(auth.provider)
-    .bind(auth.binding)
-    .bind(auth.session.as_ref())
-    .fetch_one(&s.pool)
     .await
-    {
-        Ok(Some(sessions)) => http::success(json!({"sessions":sessions})),
-        Ok(None) => denied(),
-        Err(_) => unavailable(),
-    }
 }
 
 async fn revoke(State(s): State<App>, Path(id): Path<String>, headers: HeaderMap) -> Response {
@@ -55,17 +41,12 @@ async fn revoke(State(s): State<App>, Path(id): Path<String>, headers: HeaderMap
     if db::closed_setup(&s.pool, &s.origin).await.is_err() {
         return unavailable();
     }
-    match sqlx::query_scalar::<_, String>(
-        "SELECT relay_hosted.revoke_customer_session($1,$2,$3,$4,$5)",
-    )
-    .bind(&s.origin)
-    .bind(auth.provider)
-    .bind(auth.binding)
-    .bind(auth.session.as_ref())
-    .bind(id)
-    .fetch_one(&s.pool)
-    .await
-    .as_deref()
+    match auth
+        .query_scalar::<String>("SELECT relay_hosted.revoke_customer_session($1,$2,$3,$4,$5)")
+        .bind(id)
+        .fetch_one(&s.pool)
+        .await
+        .as_deref()
     {
         Ok("current") => clear_browser_session(
             &s,

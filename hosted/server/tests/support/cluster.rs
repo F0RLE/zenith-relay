@@ -68,7 +68,7 @@ impl Cluster {
     /// The copy has a different loopback port and is not started here.
     #[allow(dead_code)]
     pub fn base_backup(&self) -> Self {
-        let copy = Self::isolated(self.bin.clone(), self.password.clone());
+        let copy = self.restore_target();
         let mut command = Command::new(self.bin.join("pg_basebackup"));
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().to_ascii_uppercase().starts_with("PG") {
@@ -117,15 +117,27 @@ impl Cluster {
         copy
     }
 
+    #[allow(dead_code)]
+    pub fn restore_target(&self) -> Self {
+        Self::isolated(self.bin.clone(), self.password.clone())
+    }
+
     pub fn start(&self) {
+        self.start_with_options("-c unix_socket_directories=");
+    }
+
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    pub fn start_with_configured_socket(&self) {
+        self.start_with_options("");
+    }
+
+    fn start_with_options(&self, options: &str) {
         let started = self
             .control()
             .args([
                 "-o",
-                &format!(
-                    "-h 127.0.0.1 -p {} -c unix_socket_directories=",
-                    self.pg_port
-                ),
+                &format!("-h 127.0.0.1 -p {} {options}", self.pg_port),
                 "-l",
             ])
             .arg(self.temp.path().join("pg.log"))
@@ -147,7 +159,7 @@ impl Cluster {
         );
     }
 
-    fn data(&self) -> PathBuf {
+    pub fn data(&self) -> PathBuf {
         self.temp.path().join("pgdata")
     }
 

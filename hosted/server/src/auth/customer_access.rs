@@ -1,39 +1,29 @@
 use super::*;
-use crate::setup;
 use axum::extract::Path;
-use confirmation::{Approval, Context};
+use confirmation::{Execution, Mutation, Outcome, Submission};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use uuid::Uuid;
 
 pub(super) async fn read(
     State(s): State<App>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Response {
-    let (Some(admin), Some(token)) = (&s.auth, browser::cookie(&headers, SESSION)) else {
-        return denied();
-    };
+) -> http::ResponseResult {
+    let owner = OwnerProjection::new(&s, &headers)?;
     let Ok(id) = Uuid::parse_str(&id) else {
-        return http::not_found().await;
+        return Err(http::not_found().await.into());
     };
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
+    let value = owner
+        .fetch(
+            db::current_installation_query!(closed "relay_hosted.owner_customer_case($1,$4,$5)"),
+            |query| query.bind(id),
+        )
+        .await?;
+    if value["error"] == "not_found" {
+        return Err(http::not_found().await.into());
     }
-    match sqlx::query_scalar::<_, Option<Value>>(
-        "SELECT relay_hosted.owner_customer_case($1,$2,$3)",
-    )
-    .bind(&s.origin)
-    .bind(admin.tag(b"session-v1", &token).as_ref())
-    .bind(id)
-    .fetch_one(&s.pool)
-    .await
-    {
-        Ok(Some(value)) if value["error"] == "not_found" => http::not_found().await,
-        Ok(Some(value)) => http::success(value),
-        Ok(None) => denied(),
-        Err(_) => unavailable(),
-    }
+    Ok(http::success(value))
 }
 
 #[derive(Deserialize)]
@@ -53,13 +43,24 @@ pub(super) struct Change {
     reason: String,
 }
 
+impl confirmation::OwnerAction for Change {
+    fn audit(&self) -> (&'static str, Option<Uuid>) {
+        ("customer_access", Some(self.operation))
+    }
+}
+
+impl confirmation::StoredAction for Change {
+    fn attempts(admin: &Admin) -> &confirmation::CommandAttempts<Self> {
+        &admin.customer_changes
+    }
+}
+
 impl Change {
-    fn parse(raw: Input, target: Uuid) -> Option<Self> {
-        let expected: i64 = raw.expected_revision.parse().ok()?;
+    fn parse(target: Uuid, raw: Input) -> Option<Self> {
+        let expected = parse_revision(&raw.expected_revision)?;
         (!target.is_nil()
             && !raw.operation_id.is_nil()
-            && (1..i64::MAX).contains(&expected)
-            && expected.to_string() == raw.expected_revision
+            && expected > 0
             && matches!(
                 (raw.action.as_str(), raw.reason_code.as_str()),
                 ("suspend", "security_review" | "policy_review")
@@ -74,26 +75,27 @@ impl Change {
             reason: raw.reason_code,
         })
     }
+}
 
-    async fn execute(
-        &self,
-        s: &App,
-        tag: &hmac::Tag,
-        proof: Option<(&Context, &Approval)>,
-    ) -> sqlx::Result<String> {
-        let query = sqlx::query_scalar(
+impl Mutation for Change {
+    type Data = String;
+
+    async fn execute(&self, s: &App, proof: Execution<'_>) -> Outcome<String> {
+        proof.query(
+            &s.origin,
             "SELECT relay_hosted.change_customer_access($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+            |query| {
+                query
+                    .bind(self.target)
+                    .bind(self.operation)
+                    .bind(self.expected)
+                    .bind(&self.action)
+                    .bind(&self.reason)
+            },
         )
-        .bind(&s.origin)
-        .bind(tag.as_ref())
-        .bind(self.target)
-        .bind(self.operation)
-        .bind(self.expected)
-        .bind(&self.action)
-        .bind(&self.reason);
-        confirmation::bind_proof(query, proof)
-            .fetch_one(&s.pool)
-            .await
+        .fetch_one(&s.pool)
+        .await
+        .into()
     }
 
     async fn respond(&self, result: sqlx::Result<String>) -> Response {
@@ -124,56 +126,12 @@ fn invalid() -> Response {
     )
 }
 
-pub(super) async fn receipt(
-    State(s): State<App>,
-    Path(id): Path<String>,
+pub(super) async fn submit(
+    s: App,
+    id: String,
     req: Request,
-) -> Response {
-    submit(s, &id, req, false).await
-}
-
-pub(super) async fn options(
-    State(s): State<App>,
-    Path(id): Path<String>,
-    req: Request,
-) -> Response {
-    submit(s, &id, req, true).await
-}
-
-async fn submit(s: App, id: &str, req: Request, prepare: bool) -> Response {
-    let tag = match owner_mutation(&s, req.headers()) {
-        Ok(tag) => tag,
-        Err(error) => return error.response(),
-    };
-    let Ok(id) = Uuid::parse_str(id) else {
-        return http::not_found().await;
-    };
-    let Some(change) = setup::credential::<Input>(req)
-        .await
-        .and_then(|raw| Change::parse(raw, id))
-    else {
-        return invalid();
-    };
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    let result = change.execute(&s, &tag, None).await;
-    if prepare && matches!(result.as_deref(), Ok("fresh_required")) {
-        let admin = s.auth.as_ref().expect("authenticated");
-        return confirmation::start(&s, &admin.customer_changes, tag, change).await;
-    }
-    change.respond(result).await
-}
-
-pub(super) async fn verify(State(s): State<App>, Path(id): Path<String>, req: Request) -> Response {
-    let Some(admin) = &s.auth else {
-        return denied();
-    };
-    let (change, ctx, approval) =
-        match confirmation::verify(&s, &admin.customer_changes, &id, req).await {
-            Ok(verified) => verified,
-            Err(error) => return error.response(),
-        };
-    let result = change.execute(&s, &ctx.tag, Some((&ctx, &approval))).await;
-    change.respond(result).await
+    submission: Submission,
+) -> http::ResponseResult {
+    let prepared = confirmation::prepare_path_change(&s, &id, req, Change::parse, invalid).await?;
+    Ok(submission.run(&s, prepared).await)
 }

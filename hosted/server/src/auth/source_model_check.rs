@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::types::Json;
 use uuid::Uuid;
+use zenith_relay_core::is_hosted_model_id;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -29,23 +30,20 @@ struct ReceiptQuery {
     operation: Option<Uuid>,
 }
 
-pub(super) struct Change {
+struct Change {
     source: Uuid,
     op: Uuid,
     revision: i64,
     inputs: Bounds,
-    snapshot: Option<String>,
 }
 
 impl Change {
     fn parse(source: Uuid, input: Input) -> Option<Self> {
-        let revision: i64 = input.expected_revision.parse().ok()?;
+        let revision = http::parse_nonnegative_i64(&input.expected_revision)?;
         let b = &input.inputs;
         if source.is_nil()
             || input.operation_id.is_nil()
-            || revision < 0
-            || input.expected_revision != revision.to_string()
-            || !crate::qualification::valid_model(&b.model)
+            || !is_hosted_model_id(&b.model)
             || !crate::qualification::valid_bounds(
                 b.max_input_bytes,
                 b.max_output_tokens,
@@ -60,73 +58,41 @@ impl Change {
             revision,
             op: input.operation_id,
             inputs: input.inputs,
-            snapshot: None,
         })
     }
 
-    async fn execute(
-        &self,
-        s: &App,
-        tag: &hmac::Tag,
-        proof: Option<(&confirmation::Context, &confirmation::Approval)>,
-    ) -> sqlx::Result<Value> {
-        confirmation::bind_proof(
-            sqlx::query_scalar("SELECT relay_hosted.approve_web_model_check($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
-                .bind(&s.origin).bind(tag.as_ref()).bind(self.source).bind(self.op)
-                .bind(self.revision).bind(Json(&self.inputs)).bind(&self.snapshot),
-            proof,
-        )
-        .fetch_one(&s.pool)
-        .await
-    }
-
-    pub(super) async fn apply(
-        &self,
-        s: &App,
-        ctx: &confirmation::Context,
-        proof: &confirmation::Approval,
-    ) -> Response {
-        respond(self.execute(s, &ctx.tag, Some((ctx, proof))).await, self.op)
+    async fn execute(&self, s: &App, tag: &hmac::Tag) -> sqlx::Result<Value> {
+        sqlx::query_scalar("SELECT relay_hosted.approve_web_model_check($1,$2,$3,$4,$5,$6)")
+            .bind(&s.origin)
+            .bind(tag.as_ref())
+            .bind(self.source)
+            .bind(self.op)
+            .bind(self.revision)
+            .bind(Json(&self.inputs))
+            .fetch_one(&s.pool)
+            .await
     }
 }
 
-pub(super) async fn options(
+pub(super) async fn approve(
     State(s): State<App>,
     Path(source): Path<Uuid>,
     req: Request,
 ) -> Response {
-    let tag = match owner_mutation(&s, req.headers()) {
-        Ok(tag) => tag,
-        Err(e) => return e.response(),
-    };
-    let admin = s.auth.as_ref().expect("authenticated");
-    if !admin.web_model_checks {
-        return http::not_found().await;
+    let prepared = confirmation::prepare_closed_change(&s, req, |req| async {
+        if !s.auth.as_ref().is_some_and(|admin| admin.web_model_checks) {
+            return Err(http::not_found().await);
+        }
+        crate::setup::credential(req)
+            .await
+            .and_then(|input| Change::parse(source, input))
+            .ok_or_else(invalid)
+    })
+    .await;
+    match prepared {
+        Ok((tag, command)) => respond(command.execute(&s, &tag).await, command.op),
+        Err(response) => response.into_response(),
     }
-    let Some(mut command) = crate::setup::credential::<Input>(req)
-        .await
-        .and_then(|input| Change::parse(source, input))
-    else {
-        return invalid();
-    };
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    let result = command.execute(&s, &tag, None).await;
-    if let Ok(data) = &result
-        && data["state"] == "fresh_required"
-        && let Some(snapshot) = data["snapshot"].as_str().filter(|s| s.len() == 64)
-    {
-        command.snapshot = Some(snapshot.into());
-        return confirmation::start(
-            &s,
-            &admin.supply_changes,
-            tag,
-            supply_confirmation::Command::Check(command),
-        )
-        .await;
-    }
-    respond(result, command.op)
 }
 
 pub(super) async fn read(
@@ -134,36 +100,23 @@ pub(super) async fn read(
     Path(source): Path<Uuid>,
     RawQuery(q): RawQuery,
     h: HeaderMap,
-) -> Response {
-    let (Some(admin), Some(token)) = (&s.auth, browser::cookie(&h, SESSION)) else {
-        return denied();
-    };
-    if !admin.web_model_checks {
-        return http::not_found().await;
+) -> http::ResponseResult {
+    let owner = OwnerProjection::new(&s, &h)?;
+    if !owner.admin.web_model_checks {
+        return Err(http::not_found().await.into());
     }
-    let Ok(query) = connections::parse_query::<ReceiptQuery>(q.as_deref(), 64) else {
-        return invalid();
-    };
-    if source.is_nil() || query.operation.is_some_and(|op| op.is_nil()) {
-        return invalid();
+    let filter =
+        http::parse_bounded_query::<ReceiptQuery>(q.as_deref(), 64).map_err(|_| invalid())?;
+    if source.is_nil() || filter.operation.is_some_and(|op| op.is_nil()) {
+        return Err(invalid().into());
     }
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return unavailable();
-    }
-    match sqlx::query_scalar::<_, Option<Value>>(
-        "SELECT relay_hosted.owner_web_model_check($1,$2,$3,$4)",
-    )
-    .bind(&s.origin)
-    .bind(admin.tag(b"session-v1", &token).as_ref())
-    .bind(source)
-    .bind(query.operation)
-    .fetch_one(&s.pool)
-    .await
-    {
-        Ok(Some(data)) => http::success(data),
-        Ok(None) => denied(),
-        Err(_) => unavailable(),
-    }
+    owner
+        .fetch(
+            db::current_installation_query!(closed "relay_hosted.owner_web_model_check($1,$4,$5,$6)"),
+            |query| query.bind(source).bind(filter.operation),
+        )
+        .await
+        .map(http::success)
 }
 
 fn invalid() -> Response {
@@ -199,7 +152,6 @@ fn respond(result: sqlx::Result<Value>, op: Uuid) -> Response {
             "model_check_limit",
             "Model check limit reached.",
         ),
-        Some(other) => confirmation::error(other).unwrap_or_else(unavailable),
-        None => unavailable(),
+        _ => unavailable(),
     }
 }
