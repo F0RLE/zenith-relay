@@ -32,6 +32,11 @@ for (const path of ["connections", "pools"]) {
         return rect.left >= bounds.left && rect.right <= bounds.right && rect.top >= bounds.top && rect.bottom <= bounds.bottom;
       });
     })).toBe(true);
+    if (path === "pools") {
+      const normalEnd = await controls.locator(".owner-pool-actions .owner-resource-add").evaluate(el => el.getBoundingClientRect().right);
+      const selectedEnd = await bulk.getByRole("button").last().evaluate(el => el.getBoundingClientRect().right);
+      expect(selectedEnd).toBeCloseTo(normalEnd, 1);
+    }
     await selectAll.check();
     await expect(selectAll).toHaveJSProperty("indeterminate", false);
     await expect(controls.locator('.owner-resource-select')).toHaveAttribute("data-state", "checked");
@@ -53,11 +58,11 @@ for (const path of ["connections", "pools"]) {
     await selectAll.uncheck();
     await expect(bulk).toHaveCount(0);
     if (path === "pools") {
-      await expect(controls.getByRole("radiogroup", { name: "Скорость запросов" })).toBeVisible();
+      await expect(controls.getByRole("button", { name: "Поиск сохранённых подключений", exact: true })).toBeVisible();
       await expect(controls.getByRole("button", { name: "Настройки ротации пула" })).toBeVisible();
     } else {
       await expect(controls.getByRole("searchbox")).toBeVisible();
-      await expect(controls.getByRole("combobox")).toBeVisible();
+      await expect(controls.getByRole("combobox")).toHaveCount(3);
     }
     await expect(controls.locator(".owner-resource-summary")).toBeVisible();
     expect(await layout()).toEqual(before);

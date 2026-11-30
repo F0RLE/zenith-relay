@@ -1,9 +1,9 @@
 import { useCallback, useState } from "react";
 import { readOperationsEvents, readOperationsStatus } from "../../api/ownerOperations";
 import type { readOwnerOverview } from "../../api/ownerSession";
-import { RefreshCw } from "../../components/Icons";
 import { useLocale } from "../../i18n/LocaleProvider";
-import { ReportStatus, useReportRead } from "../usage/ReportTools";
+import { readinessPage } from "../app/routes";
+import { ReportRefreshButton, ReportStatus, useReportRead } from "../usage/ReportTools";
 import { OwnerDiagnosticCapture } from "./OwnerDiagnosticCapture";
 import { utcStamp } from "./ownerUsageDisplay";
 import "./owner-operations.css";
@@ -39,12 +39,10 @@ export function OwnerOperations({ session }: { session: Session }) {
   const stamp = (at: number) => <time dateTime={new Date(at).toISOString()}>{utcStamp(at, locale)}</time>;
   return <div className="owner-operations">
     <div className="operations-bar">
-      <div aria-live="polite">{status.data && <time dateTime={new Date(status.data.asOf).toISOString()}>
+      <div className="readiness-bar-info"><a href={readinessPage}>{t("readiness.title")}</a>
+        {status.data && <time dateTime={new Date(status.data.asOf).toISOString()}>
         {t("report.asOf", { time: utcStamp(status.data.asOf, locale) })}</time>}</div>
-      <button type="button" className="icon-button report-refresh" aria-label={t("operations.refresh")}
-        title={t("operations.refresh")} aria-disabled={loading} onClick={() => { if (!loading) refresh(); }}>
-        <RefreshCw aria-hidden="true" />
-      </button>
+      <ReportRefreshButton label={t("operations.refresh")} blocked={loading} onRefresh={refresh} />
     </div>
     <div className="operations-columns">
       <section aria-labelledby="operations-jobs">

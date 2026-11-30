@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { accountPlanOption, compareAccountPlans } from "../../../../../desktop/frontend/src/features/relay/accountPlans";
-import { compareStableText, toggle } from "../../../../../desktop/frontend/src/features/relay/poolHelpers";
+import { accountPlanOption, compareAccountPlans } from "../../../../../shared/frontend/accountPlans";
+import { compareStableText, toggle } from "../../../../../shared/frontend/collectionHelpers";
 import { Dialog } from "../../components/Dialog";
 import { Check, CheckCheck, Layers2, Plus, Search, Server, UserRound } from "../../components/Icons";
 import { OptionMenu } from "../../components/OptionMenu";
@@ -73,7 +73,7 @@ export function OwnerPoolAddDialog({ connections, change, onClose, onAdded }: {
     const statusLabel = t(status.label);
     return <label className="owner-pool-picker-option" key={item.id} data-kind={item.kind} data-selected={selectedIds.includes(item.id)}>
       <span className="owner-pool-picker-avatar" data-status={status.tone} aria-hidden="true">{item.kind === "account" ? <UserRound /> : <Server />}</span>
-      <span className="owner-pool-picker-copy"><strong title={item.name}>{item.name}</strong><small data-status={status.tone}>{statusLabel}</small>{endpoint && <small title={endpoint}>{endpoint}</small>}</span>
+      <span className="owner-pool-picker-copy"><strong data-relay-tooltip={item.name}>{item.name}</strong><small data-status={status.tone}>{statusLabel}</small>{endpoint && <small data-relay-tooltip={endpoint}>{endpoint}</small>}</span>
       {item.kind === "account" && <span className="owner-pool-picker-badges"><span>{planFor(item).label}</span>{item.account?.route && <span className="owner-pool-picker-route">{item.account.route}</span>}</span>}
       <input type="checkbox" aria-label={`${item.name}, ${statusLabel}`} checked={selectedIds.includes(item.id)} onChange={() => setSelectedIds(ids => toggle(ids, item.id))} />
     </label>;

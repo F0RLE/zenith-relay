@@ -2,7 +2,7 @@ export interface PaymentMethod { id: string; label: string }
 export interface TopUpRequest { microUsd: bigint; methodId: string }
 
 export const topUpLimits = { min: 1, max: 1000, step: 1 } as const;
-export const quickTopUpAmounts = [10, 25, 50, 100] as const;
+export const quickTopUpAmounts = [5, 10, 25, 50, 100, 200] as const;
 
 export function isTopUpAmount(microUsd: bigint): boolean {
   return microUsd >= BigInt(topUpLimits.min) * 1_000_000n

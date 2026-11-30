@@ -1,9 +1,8 @@
 import { parseCreditInput } from "./checkout";
 import { confirmPaymentAction } from "./ownerSession";
-import { control, record, uuidText } from "./control";
+import { control, isUnixSeconds, isUuid as uuid, record } from "./control";
 
 const path = "admin/payment-methods";
-const uuid = (v: unknown): v is string => typeof v === "string" && uuidText.test(v);
 const integer = (v: unknown, min: number, max: number): v is number =>
   typeof v === "number" && Number.isInteger(v) && v >= min && v <= max;
 const label = (v: unknown): v is string => typeof v === "string" && v.trim() === v && [...v].length >= 1 && [...v].length <= 64;
@@ -77,7 +76,7 @@ export async function readPaymentBuilder(signal?: AbortSignal) {
     || !Array.isArray(v.adapters) || !Array.isArray(v.published) || v.published.length > 16
     || !Array.isArray(v.methods_without_amounts) || v.methods_without_amounts.length > 16
     || (v.eligible_count !== null && !integer(v.eligible_count, 0, 16))
-    || (v.checked_until_s !== null && !integer(v.checked_until_s, 1, 253402300799))
+    || (v.checked_until_s !== null && !isUnixSeconds(v.checked_until_s))
     || !integer(v.published_open_limit, 1, 10)) throw new Error("Invalid checkout configuration");
   const saved = draft(v.draft);
   const noAmounts = v.methods_without_amounts.map(m => {

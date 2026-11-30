@@ -1,3 +1,4 @@
+import { isSortedHostedModelIds, maxHostedSourceModels } from "../../../../shared/frontend/hostedModels";
 import { control, record, uuidText } from "./control";
 import { confirmDesktopAction } from "./ownerSession";
 
@@ -21,9 +22,7 @@ export function parseDesktopPoolPreview(value: unknown, code: string): DesktopPo
   if (!record(value) || !validPoolReviewCode(value.operation_id) || value.operation_id !== code ||
     !validPoolReviewCode(value.source_id) || !label(value.source_label, 96) || !label(value.device_label, 64) ||
     (value.action !== "include" && value.action !== "exclude") || typeof value.applied !== "boolean" ||
-    !Array.isArray(value.models) || value.models.length === 0 || value.models.length > 128 ||
-    !value.models.every((model, i, all) => typeof model === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(model) &&
-      (i === 0 || all[i - 1] < model))) throw new Error("Invalid pool review");
+    !isSortedHostedModelIds(value.models, maxHostedSourceModels) || !value.models.length) throw new Error("Invalid pool review");
   return {
     operation_id: value.operation_id, source_id: value.source_id, source_label: value.source_label,
     device_label: value.device_label, action: value.action, applied: value.applied, models: value.models,

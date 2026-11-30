@@ -35,6 +35,11 @@
 .hosted-app .page-heading { min-height: 88px; padding-block: 24px; margin-bottom: 8px; border-bottom: 0; }
 .hosted-app :is(.page-heading, .relay-page-header) h1 { font-size: 28px; line-height: 36px; letter-spacing: -.035em; font-weight: 550; }
 .hosted-app .relay-page-header { min-height: 88px; padding-block: 24px; align-items: center; }
+.hosted-app .relay-page[data-page-heading-divider] :is(.page-heading:where(:not(.overview-heading)), .relay-page-header) {
+  border-block-end: var(--page-heading-divider-width, 1px) solid var(--border);
+}
+.hosted-app:has(.hosted-tools > .hosted-balance) { --hosted-tools-space: 280px; }
+.hosted-app .customer-page-heading { padding-inline-end: var(--hosted-tools-space); }
 .hosted-app .hosted-tools { --hosted-tools-gap: 8px; top: 24px; right: 32px; gap: var(--hosted-tools-gap); }
 .hosted-app .page-heading > .button { min-height: 40px; padding: 9px 16px; }
 @container relay-page (max-width: 620px) {
@@ -49,17 +54,22 @@
   --relay-border: var(--nav-border);
   background: var(--nav-bg); color: var(--nav-ink); border-right: 0;
 }
-.hosted-app .mode-picker { min-height: 88px; padding-block: 22px; }
+.hosted-app .mode-picker { padding-block: var(--space-2); }
 .hosted-app .sidebar-navigation { display: flex; flex: 1; min-height: 0; overflow-y: auto; }
 .hosted-app .sidebar-main-nav { display: flex; flex: 1; flex-direction: column; min-height: min-content; }
 .hosted-app .sidebar-account-nav { margin-block-start: auto; padding-block-start: 16px; }
-.hosted-app .mode-picker > .hosted-mode { width: 100%; min-height: 44px; border: 0; border-radius: 8px; background: transparent; color: var(--nav-brand); padding-inline: 12px; gap: 10px; text-align: left; transition: background-color 160ms ease; }
+.hosted-app .hosted-help-group {
+  border-block-start: 1px solid var(--nav-border);
+  margin-block-start: var(--space-1);
+  padding-block-start: var(--space-2);
+}
+.hosted-app .mode-picker > .hosted-mode { width: 100%; min-height: 44px; border: 0; border-radius: 8px; background: transparent; color: var(--nav-brand); padding-inline: 12px; gap: var(--space-3); text-align: left; transition: background-color 160ms ease; }
+.hosted-app .mode-picker > .hosted-mode:focus-visible { outline: 1px solid var(--nav-brand); outline-offset: -1px; }
 @media (hover: hover) and (pointer: fine) {
   .hosted-app .mode-picker > .hosted-mode:hover { background: var(--nav-hover); }
 }
-.hosted-app .hosted-brand-mark { width: 25px; height: 30px; stroke: currentColor; stroke-width: 1.6; flex-shrink: 0; }
-.hosted-app .hosted-mode strong { font-size: 25px; font-weight: 650; letter-spacing: -.035em; }
-.hosted-app .hosted-mode small { color: var(--nav-muted); font-size: 11px; margin-left: 8px; }
+.hosted-app .hosted-brand-mark { width: 20px; height: 24px; stroke: currentColor; stroke-width: 1.6; flex-shrink: 0; }
+.hosted-app .hosted-mode strong { font-size: 16px; font-weight: 600; line-height: 1.25; }
 .hosted-app .relay-sidebar nav :is(a, button) { width: 100%; min-height: 44px; display: flex; align-items: center; gap: 12px; padding: 0 12px; border: 0; border-radius: 8px; background: transparent; color: var(--nav-muted); font-size: 12px; font-weight: 450; text-align: start; text-decoration: none; box-shadow: none; transition: background-color 160ms ease, color 160ms ease; }
 .hosted-app .relay-sidebar nav .active { color: var(--nav-active-ink); background: var(--nav-active-bg); font-weight: 600; box-shadow: none; }
 .hosted-app .relay-sidebar nav a > span { min-width: 0; overflow: hidden; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
@@ -68,22 +78,44 @@
 .hosted-app .relay-sidebar nav :is(a, button):not(.active):focus-visible { color: var(--nav-ink); background: var(--nav-hover); }
 .hosted-app .relay-sidebar nav .active:focus-visible span { text-decoration: underline; text-underline-offset: 3px; }
 .hosted-app .sidebar-collapsed .relay-sidebar nav .active:focus-visible { outline: 1px solid var(--nav-brand); outline-offset: 2px; }
-.hosted-app .sidebar-nav-group, .hosted-app .sidebar-nav-utilities { gap: 6px; }
-.hosted-app .sidebar-footer { min-height: 62px; padding-block: 12px; border-top-color: var(--nav-border); }
-.hosted-app .sidebar-footer > nav { width: 100%; }
+.hosted-app .sidebar-nav-group { gap: 6px; }
 .hosted-app .sidebar-collapsed .mode-picker { padding-inline: 8px; }
 .hosted-app .sidebar-collapsed .hosted-mode { padding: 0; }
 
+@media (min-width: 1024px) {
+  .hosted-app .relay-shell {
+    --hosted-sidebar-width: 232px;
+    grid-template-columns: clamp(56px, calc(var(--hosted-sidebar-width) + var(--hosted-sidebar-drag-offset, 0px)), 232px) minmax(0, 1fr);
+  }
+  .hosted-app .relay-shell.sidebar-collapsed { --hosted-sidebar-width: 56px; }
+  .hosted-app .relay-sidebar { position: relative; }
+  .hosted-app .hosted-sidebar-grip {
+    position: absolute; inset: 0 -16px 0 auto; z-index: 1; width: 24px; padding: 0; border: 0;
+    background: transparent; color: color-mix(in srgb, var(--nav-muted) 54%, var(--nav-bg));
+    cursor: ew-resize; touch-action: none; user-select: none;
+  }
+  .hosted-sidebar-grip::before {
+    content: ""; position: absolute; left: 1px; top: 50%; width: 7px; height: 20px;
+    transform: translateY(-50%); box-sizing: border-box; border-inline: 2px solid currentColor; border-radius: 2px;
+  }
+  .hosted-app .hosted-sidebar-grip:is(:active, :focus-visible) { color: var(--nav-brand); }
+  .hosted-app .hosted-sidebar-grip:focus-visible::before { outline: 1px solid currentColor; outline-offset: 2px; }
+}
+@media (min-width: 1024px) and (hover: hover) and (pointer: fine) {
+  .hosted-sidebar-grip:not(:active, :focus-visible)::before { opacity: 0; }
+  .hosted-sidebar-grip:hover:not(:active, :focus-visible)::before {
+    opacity: 1;
+    /* A hover dwell, not an animation; keep it in reduced motion too. */
+    transition: opacity 0s 280ms !important;
+  }
+}
+
 /* Flat information surfaces; elevation belongs to overlays. */
-.hosted-app :is(.hosted-card, .hosted-fieldset, .balance-panel, .payment-panel, .usage-overview, .usage-extra-filters, .metric-band, .overview-analytics, .settings-group, .hosted-resource-controls, .account-card) {
+.hosted-app :is(.hosted-fieldset, .balance-panel, .payment-panel, .usage-overview, .metric-band, .overview-analytics, .settings-group, .account-card) {
   border-radius: var(--panel-radius); border-color: var(--border); box-shadow: none;
 }
 .hosted-app .table-shell { border-radius: 12px; border-color: var(--border); }
 .hosted-app :is(.overview-chart, .overview-token-trend, .settings-group > header, .account-card-main, .account-card-footer) { border-radius: 0; }
-.hosted-app .hosted-card { padding: 24px; }
-.hosted-app .hosted-card-list { gap: 20px; }
-.hosted-app .hosted-card > header { margin-bottom: 20px; }
-.hosted-app .hosted-card h2 { font-size: 16px; }
 .hosted-app .hosted-fieldset { border-radius: 10px; }
 
 /* Quiet shared controls: colour carries hierarchy, not floating keycap shadows. */
@@ -95,13 +127,32 @@
 }
 .hosted-app :is(.button, .relay-button) { padding: 9px 16px; }
 .hosted-app :is(.icon-button, .relay-icon-button) { width: 40px; height: 40px; padding: 0; }
-.hosted-app .hosted-balance { padding: 8px 12px; font-size: 13px; font-variant-numeric: tabular-nums; background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.hosted-app .button.quiet-button { --control-bg: transparent; color: var(--secondary); }
+.hosted-app .quiet-button:is(:focus-visible, [aria-expanded="true"], [data-active="true"]) { background: var(--accent-soft); color: var(--accent); }
+.hosted-app .quiet-button:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
+@media (forced-colors: none) {
+  .hosted-app .quiet-button { --control-edge: transparent; --control-border: transparent; }
+}
+.hosted-app .hosted-balance { max-inline-size: 124px; padding: 8px 12px; font-size: 13px; font-variant-numeric: tabular-nums; background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.hosted-balance > .relay-icon { flex: none; }
+.hosted-balance > span { overflow: hidden; text-overflow: ellipsis; }
 .hosted-app :is(.hosted-tools, .dialog-header) .icon-button { background: transparent; border-color: transparent; color: var(--secondary); }
 .hosted-app .hosted-tools .icon-button[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent); }
 .hosted-app :is(.primary-button, .relay-button.primary) { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
 .hosted-app .danger-button { color: var(--error); background: transparent; border-color: transparent; }
 .hosted-app .button[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); }
 .hosted-app .hosted-tools .notification-button[data-unread="true"] { color: light-dark(#986900, #f2c34f); }
+.hosted-app .hosted-tools .notification-button[data-unread="true"] > .relay-icon {
+  fill: currentColor; transform-origin: 50% 20%;
+  animation: notification-nudge 45s ease-in-out infinite;
+}
+@keyframes notification-nudge {
+  0%, 2%, 100% { transform: rotate(0); }
+  .3%, .9% { transform: rotate(-10deg); }
+  .6%, 1.2% { transform: rotate(10deg); }
+  1.5% { transform: rotate(-5deg); }
+  1.8% { transform: rotate(3deg); }
+}
 .hosted-app :is(.button, .icon-button, .relay-button, .relay-icon-button, .hosted-balance):disabled { box-shadow: none; opacity: .5; cursor: not-allowed; transform: none; }
 .hosted-app :is(.button, .icon-button, .relay-button, .relay-icon-button, .hosted-balance):not(:disabled):active { transform: translateY(1px); box-shadow: none; }
 .hosted-app .relay-sidebar :is(.relay-icon-button, .icon-button) { color: var(--nav-ink); background: transparent; border-color: var(--nav-border); box-shadow: none; }
@@ -117,10 +168,8 @@
 .hosted-app :is(.option-trigger, input:not([type="checkbox"]):not([type="radio"]), textarea, select) { border-radius: 8px; border-color: var(--border); background: var(--surface); color: var(--text); font-size: 13px; }
 .hosted-app :where(.option-trigger, select, input:not([type="checkbox"]):not([type="radio"])) { min-height: 40px; }
 .hosted-app .option-trigger { padding: 9px var(--control-chevron-inset); box-shadow: none; }
-.hosted-app .usage-filters { gap: 12px; margin-bottom: 20px; }
+.hosted-app .option-trigger.model-company-trigger { inline-size: 144px; max-inline-size: 100%; font-weight: 550; }
 .hosted-app .usage-filters .option-trigger { min-height: 40px; height: 40px; font-size: 12px; border-color: var(--border); background: var(--surface); }
-.hosted-app .usage-filter-trigger { flex-basis: 40px; width: 40px; height: 40px; }
-.hosted-app .usage-filter-trigger:is([aria-expanded="true"], [data-active="true"]) { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); }
 .hosted-app :is(.usage-filters, .settings-control-row, .overview-analytics-controls) .option-trigger { border-color: var(--border); background: var(--surface); }
 .hosted-app input::placeholder, .hosted-app textarea::placeholder { color: var(--muted); opacity: 1; }
 
@@ -142,16 +191,12 @@
 .hosted-app .usage-secondary-metrics .usage-metric-copy { align-items: center; text-align: center; gap: 4px; }
 .hosted-app .request-table :is(th, td) { padding-block: 16px; }
 .hosted-app .request-table th { font-weight: 450; line-height: 1.6; }
-.hosted-app .request-table .request-link { font-family: var(--font-body); }
 .hosted-app .pagination { padding-block: 12px; gap: 12px; }
 .hosted-app .status-badge { border-radius: 6px; }
 .hosted-app .settings-group > header { padding: 18px 24px; }
 .hosted-app .settings-group > header h2 { font-size: 14px; font-weight: 550; }
 .hosted-app .settings-control-row { padding: 18px 24px; }
-.hosted-app .settings-stack { gap: 24px; }
-.hosted-app .hosted-toolbar { gap: 12px; margin-block: 24px; }
 .hosted-app .account-card-footer .relay-button { flex: 0 1 auto; border: 1px solid var(--control-edge); border-radius: 8px; background: var(--control-bg); box-shadow: none; }
-.hosted-app .hosted-resource-body { padding: 18px 12px; }
 .hosted-app .account-identity h2 { font-weight: 550; }
 .hosted-app .account-kind-icon { border-top-left-radius: 15px; }
 
@@ -160,7 +205,7 @@
 .hosted-app .balance-panel > div { padding: 28px; gap: 24px; }
 .hosted-app .balance-panel strong { color: var(--text); font-size: 36px; line-height: 1.25; font-weight: 550; letter-spacing: -.035em; margin-top: 10px; }
 .hosted-app .payment-panel > header { padding: 22px 24px; }
-.hosted-app .payment-panel h2 { font-size: 16px; }
+.hosted-app .payment-panel h3 { font-size: 16px; }
 .hosted-app .payment-table :is(th, td) { padding: 16px 24px; }
 
 /* Overlays share the same paper, type and controls as their originating page. */
@@ -184,11 +229,10 @@
 .hosted-app :is(.demo-signed-out, .integration-unavailable) h1 { font-size: 28px; letter-spacing: -.035em; }
 
 /* Focus stays within the control; forced colors retain the system indicator. */
-.relay-app.hosted-app :is(a, button, input, textarea, select, summary, [tabindex]):focus-visible { outline: 0; outline-offset: 0; }
+.relay-app.hosted-app :is(a, button, input, textarea, select, summary, [tabindex]):where(:not(.copy-icon-button)):focus-visible { outline: 0; outline-offset: 0; }
 .relay-app.hosted-app :is(.button, .icon-button, .key-sort):focus-visible:not(.danger-button) { background: var(--accent-soft); }
 .relay-app.hosted-app .relay-sidebar :is(a, button):focus-visible { outline-color: var(--nav-brand); }
 .relay-app.hosted-app .relay-page:focus { outline: none; }
-.hosted-app .relay-toggle:focus-visible { filter: none; }
 
 @container relay-page (width > 560px) and (width < 1000px) {
   .hosted-app .relay-page-header.relay-workspace-header { grid-template-columns: minmax(0, 1fr) auto; gap: 14px; padding-right: 0; }
@@ -198,6 +242,7 @@
 }
 @media (hover: hover) and (pointer: fine) {
   .hosted-app :is(.button, .icon-button, .relay-button, .relay-icon-button, .hosted-balance):not(:disabled):hover { background: var(--accent-soft); border-color: var(--control-border); }
+  .hosted-app .button.quiet-button:not(:disabled):hover { color: var(--accent); }
   .hosted-app .option-trigger:not(:disabled):hover { background: var(--subtle); border-color: var(--control-border); }
   .hosted-app :is(.hosted-tools, .dialog-header) .icon-button:not(:disabled):hover { background: var(--accent-soft); border-color: transparent; }
   .hosted-app .button[aria-pressed="true"]:not(:disabled):hover { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); }
@@ -212,24 +257,28 @@
   .hosted-app .hosted-tools { right: 24px; }
   .hosted-app .usage-overview .usage-metric { padding: 16px; }
 }
-@container relay-page (min-width: 761px) {
-  .hosted-app .usage-filters { grid-template-columns: 140px 152px repeat(2, minmax(0, 1fr)); }
-}
 @media (max-width: 639px) {
-  .hosted-app .relay-page { padding: 0 16px 24px; }
+  .hosted-app:has(.hosted-tools > .hosted-balance) { --hosted-tools-space: 0px; }
+  .hosted-app .relay-page { --page-heading-divider-width: 0px; padding: 0 16px 24px; }
   .hosted-app .hosted-tools { position: sticky; inset: 0 auto auto; min-height: 68px; padding: 12px 16px; justify-content: flex-end; background: var(--bg); border-bottom: 1px solid var(--border); }
   .hosted-app .hosted-tools .mobile-menu { margin-right: auto; }
+  .hosted-app .hosted-balance { min-inline-size: 44px; max-inline-size: 96px; padding-inline: var(--space-2); }
   .hosted-app .page-heading, .hosted-app .page-heading:has(.button-row), .hosted-app .page-heading:has(> button), .hosted-app .relay-workspace-header { min-height: 80px; padding: 24px 0 20px; gap: 16px; flex-wrap: wrap; }
   .hosted-app :is(.page-heading, .relay-page-header) h1 { font-size: 24px; line-height: 32px; }
+  .hosted-app:not([data-workspace="owner"]) :where(
+    .api-keys-page > .page-heading,
+    .customer-models-page > .page-heading,
+    .usage-page > .relay-workspace-header,
+    .relay-shell[data-page="usage"] .relay-page > .customer-page-heading
+  ) > h1 { inline-size: 100%; text-align: center; }
+  .hosted-app .api-keys-page > .page-heading > h1 { margin-block-end: var(--space-2); }
   .hosted-app .relay-workspace-header h1, .hosted-app .usage-page .relay-workspace-header h1 { padding-right: 0; }
   .hosted-app :is(.button, .icon-button, .relay-button, .relay-icon-button, .hosted-balance, .option-trigger), .hosted-app .usage-filters .option-trigger, .hosted-app .page-heading > .button { min-height: 44px; }
   .hosted-app .usage-filters .option-trigger { height: 44px; }
-  .hosted-app :is(.icon-button, .relay-icon-button), .hosted-app .usage-filter-trigger { width: 44px; height: 44px; flex-basis: 44px; }
+  .hosted-app :is(.icon-button, .relay-icon-button) { width: 44px; height: 44px; flex-basis: 44px; }
   .hosted-app .relay-tabs button { min-height: 44px; padding-inline: 12px; }
   .hosted-app .relay-sidebar[data-open="true"] { width: min(296px, calc(100vw - 24px)); }
-  .hosted-app .drawer-close { top: 22px; right: 12px; }
-  .hosted-app .hosted-card { padding: 20px; }
-  .hosted-app .hosted-card-list { gap: 16px; }
+  .hosted-app .drawer-close { top: var(--space-2); right: 12px; }
   .hosted-app .metric-band > div { min-height: 68px; padding: 14px 12px; gap: 8px; }
   .hosted-app .metric-band strong { font-size: 22px; }
   .hosted-app .overview-analytics { margin-top: 20px; }
@@ -244,8 +293,6 @@
   .hosted-app .usage-overview .usage-metric { padding: 16px; }
   .hosted-app .usage-secondary-metrics .usage-metric { padding: 0; }
   .hosted-app .settings-control-row, .hosted-app .settings-group > header { padding: 16px; }
-  .hosted-app .resource-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .hosted-app .resource-summary span:last-child { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--border); }
   .hosted-app .balance-panel > div { padding: 24px 20px; }
   .hosted-app .balance-panel strong { font-size: 32px; }
   .hosted-app .payment-panel > header { padding: 16px 20px; }
@@ -257,8 +304,15 @@
   .hosted-app .dialog-body { padding: 20px 16px; }
   .hosted-app .notification-panel-header, .hosted-app .notification-entry { padding: 16px; }
 }
+@media (max-width: 385px) {
+  .hosted-app .hosted-balance { justify-content: center; padding-inline: var(--space-1); }
+  .hosted-app .hosted-balance > .relay-icon { display: none; }
+}
 @media (max-width: 360px) {
   .hosted-app .hosted-tools { --hosted-tools-gap: 4px; padding-inline: 12px; }
+}
+@media (pointer: coarse) and (min-width: 640px) {
+  .hosted-app:has(.hosted-tools > .hosted-balance) { --hosted-tools-space: 292px; }
 }
 @media (pointer: coarse) {
   .hosted-app :is(.button, .icon-button, .relay-button, .relay-icon-button, .hosted-balance), .hosted-app .page-heading > .button { min-height: 44px; }
@@ -274,5 +328,12 @@
   .hosted-app .relay-sidebar nav :is(a, button) { color: ButtonText; }
   .hosted-app .relay-sidebar nav .active { background: Highlight; color: HighlightText; }
   .relay-app.hosted-app :is(a, button, input, textarea, select, summary, [tabindex]):focus-visible, .relay-app.hosted-app .relay-sidebar :is(a, button):focus-visible { outline: 1px solid Highlight; outline-offset: 2px; }
+  .relay-app.hosted-app .mode-picker > .hosted-mode:focus-visible { outline-color: Highlight; }
+  .relay-app.hosted-app .relay-sidebar .hosted-sidebar-grip:focus-visible { outline: 0; }
+  .hosted-app .hosted-sidebar-grip::before { forced-color-adjust: none; border-color: ButtonText; }
+  .hosted-app .hosted-sidebar-grip:focus-visible::before { outline-color: Highlight; }
   .hosted-app :is(.button, .icon-button, .relay-button, .relay-icon-button, .hosted-balance, .option-trigger) { border-color: ButtonText; box-shadow: none; }
+  .hosted-app .button.quiet-button:is([aria-expanded="true"], [data-active="true"]) {
+    forced-color-adjust: none; background: Highlight; color: HighlightText; border-color: Highlight;
+  }
 }

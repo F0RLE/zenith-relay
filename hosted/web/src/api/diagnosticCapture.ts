@@ -1,5 +1,5 @@
-import { control, record, uuidText } from "./control";
-import { confirmWithPasskey } from "./ownerSession";
+import { control, isUnixMillis, isUuid, record } from "./control";
+import { confirmWithOwner } from "./ownerSession";
 
 export const captureReasons = ["request_timing", "stream_interruption", "pending_outcome"] as const;
 const states = ["active", "stopped", "expired", "exhausted", "revoked"] as const;
@@ -8,10 +8,10 @@ const milestones = ["dispatch_committed", "upstream_response", "first_stream_fra
 const path = "admin/operations/diagnostic-sessions";
 const invalid = (): never => { throw new Error("Invalid diagnostic capture response"); };
 const object = (v: unknown) => record(v) ? v : invalid();
-const uuid = (v: unknown) => typeof v === "string" && uuidText.test(v) ? v : invalid();
+const uuid = (v: unknown) => isUuid(v) ? v : invalid();
 const integer = (v: unknown, min: number, max: number) =>
   typeof v === "number" && Number.isInteger(v) && v >= min && v <= max ? v : invalid();
-const stamp = (v: unknown) => integer(v, 1, 253402300799999);
+const stamp = (v: unknown) => isUnixMillis(v) ? v : invalid();
 const choice = <T extends string>(values: readonly T[], v: unknown): T =>
   typeof v === "string" && values.includes(v as T) ? v as T : invalid();
 
@@ -73,7 +73,7 @@ export async function readCapture(id: string, signal: AbortSignal) {
 }
 
 export function startCapture(csrf: string, command: CaptureStart) {
-  return confirmWithPasskey(path, csrf, command, path, v => {
+  return confirmWithOwner(path, csrf, command, path, v => {
     if (!("session" in v)) return undefined;
     const s = parseSummary(v.session);
     if (v.version !== 1 || s.operation !== command.operation_id || s.request !== command.request_id || s.reason !== command.reason

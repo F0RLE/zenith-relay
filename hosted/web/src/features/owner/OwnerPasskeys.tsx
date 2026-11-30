@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { ControlError } from "../../api/control";
 import { authorizePasskeyChange, continuePasskeyChange, ownerPasskeyLimit, readOwnerPasskeys, type OwnerPasskey, type PasskeyContinuation } from "../../api/ownerPasskeys";
-import { supportsOwnerPasskey } from "../../api/ownerSession";
+import { OwnerConfirmationCancelled, supportsOwnerPasskey } from "../../api/ownerSession";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
+import { OwnerTotpSettings } from "./OwnerTotpSettings";
+import { OwnerIdentityLinks } from "./OwnerIdentityLinks";
 import "./owner-passkeys.css";
 
 type Flow = { step: "add" } | { step: "revoke"; id: string } | PasskeyContinuation;
@@ -18,13 +20,12 @@ const errors: Partial<Record<string, MessageKey>> = {
 
 export function OwnerPasskeys({ csrf, setup }: { csrf: string; setup: boolean }) {
   const { t, locale } = useLocale();
-  const summary = useRef<HTMLElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
   const addButton = useRef<HTMLButtonElement>(null);
   const running = useRef(false);
   const field = useRef<HTMLInputElement>(null);
   const commit = useRef<HTMLButtonElement>(null);
   const initiator = useRef<HTMLButtonElement>(null);
-  const [open, setOpen] = useState(false);
   const [keys, setKeys] = useState<OwnerPasskey[]>();
   const [version, setVersion] = useState(0);
   const [readFailed, setReadFailed] = useState(false);
@@ -37,7 +38,6 @@ export function OwnerPasskeys({ csrf, setup }: { csrf: string; setup: boolean })
   const canCreate = supported && typeof PublicKeyCredential.parseCreationOptionsFromJSON === "function";
 
   useEffect(() => {
-    if (!open && !setup) return;
     const controller = new AbortController();
     void readOwnerPasskeys(controller.signal).then(keys => {
       if (!controller.signal.aborted) { setKeys(keys); setReadFailed(false); }
@@ -47,7 +47,7 @@ export function OwnerPasskeys({ csrf, setup }: { csrf: string; setup: boolean })
       else setReadFailed(true);
     });
     return () => controller.abort();
-  }, [open, setup, version]);
+  }, [version]);
 
   useEffect(() => {
     if (flow) (flow.step === "add" ? field.current : commit.current)?.focus();
@@ -64,7 +64,7 @@ export function OwnerPasskeys({ csrf, setup }: { csrf: string; setup: boolean })
     setFlow(undefined);
     setName("");
     setError(undefined);
-    requestAnimationFrame(() => (initiator.current?.isConnected ? initiator.current : addButton.current ?? summary.current)?.focus());
+    requestAnimationFrame(() => (initiator.current?.isConnected ? initiator.current : addButton.current ?? heading.current)?.focus());
   }
 
   async function apply() {
@@ -85,9 +85,13 @@ export function OwnerPasskeys({ csrf, setup }: { csrf: string; setup: boolean })
         setName("");
         setAck(result.step === "added" ? "ownerPasskeys.added" : "ownerPasskeys.revoked");
         setVersion(n => n + 1);
-        summary.current?.focus();
+        heading.current?.focus();
       }
     } catch (err) {
+      if (err instanceof OwnerConfirmationCancelled) {
+        if (flow.step === "confirm") setFlow({ step: "add" });
+        return;
+      }
       if (err instanceof ControlError && err.status === 401) location.replace("/admin/login");
       else {
         const cancelled = err instanceof DOMException && err.name === "NotAllowedError";
@@ -104,16 +108,12 @@ export function OwnerPasskeys({ csrf, setup }: { csrf: string; setup: boolean })
   const revoke = flow?.step === "revoke" ? keys?.find(key => key.id === flow.id) : undefined;
   const title = t(setup && keys?.length === 1 ? "ownerPasskeys.setup" : "ownerPasskeys.title");
   const date = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
-  return <details className="owner-passkeys" onToggle={event => {
-    const expanded = event.currentTarget.open;
-    setOpen(expanded);
-    if (!expanded) { setFlow(undefined); setName(""); setError(undefined); setAck(undefined); }
-  }} onKeyDown={event => {
-    if (event.key === "Escape" && flow && !running.current) { event.preventDefault(); cancel(); }
-    if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
-  }}>
-    <summary ref={summary} onClick={event => { if (running.current) event.preventDefault(); }}>{title}</summary>
-    {open && <div className="owner-passkey-body" aria-busy={busy}>
+  return <div className="owner-passkeys">
+    <section className="owner-passkey-body" aria-labelledby="owner-passkeys-title" aria-busy={busy} onKeyDown={event => {
+      if (event.key === "Escape" && flow && !running.current) { event.preventDefault(); cancel(); }
+      if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+    }}>
+      <h3 id="owner-passkeys-title" ref={heading} tabIndex={-1}>{title}</h3>
       {!keys && !readFailed && <p role="status">{t("unavailable.connecting")}</p>}
       {readFailed && <div className="owner-passkey-actions">
         <p role="alert">{t("unavailable.server")}</p>
@@ -141,13 +141,14 @@ export function OwnerPasskeys({ csrf, setup }: { csrf: string; setup: boolean })
         {flow.step === "create" && <p>{t("ownerPasskeys.otherDevice")}</p>}
         <div className="owner-passkey-actions">
           <button ref={commit} type="submit" className={`key-button ${flow.step === "revoke" ? "key-secondary owner-passkey-revoke" : "key-primary"}`}
-            disabled={busy || readFailed}>{t(flow.step === "add" ? "ownerPasskeys.verifyExisting" : flow.step === "revoke"
+            disabled={busy || readFailed}>{t(flow.step === "add" ? "ownerPasskeys.next" : flow.step === "revoke"
               ? "ownerPasskeys.confirmRevoke" : flow.step === "create" ? "ownerPasskeys.create" : "ownerPasskeys.confirmNew")}</button>
           <button type="button" className="key-button key-secondary" disabled={busy} onClick={cancel}>{t("common.cancel")}</button>
         </div>
       </form>}
       {ack && <p role="status">{t(ack)}</p>}
       {error && <p className="owner-passkey-error" role="alert">{t(error)}</p>}
-    </div>}
-  </details>;
+    </section>
+    {!flow && <><OwnerIdentityLinks csrf={csrf} /><OwnerTotpSettings csrf={csrf} /></>}
+  </div>;
 }

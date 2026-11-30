@@ -15,6 +15,37 @@ export async function navigateCustomer(page, name) {
   await sections(page).getByRole("link", { name, exact: true }).click();
 }
 
+export async function checkCabinetSwitch({ owner, customer, origin }) {
+  const cookie = async (page, name) => (await page.context().cookies(origin)).find(item => item.name === name);
+  const context = await owner.context().browser().newContext({
+    viewport: { width: 1440, height: 900 },
+    locale: "en-US",
+    storageState: { origins: [], cookies: [
+      await cookie(owner, "__Host-relay_admin"),
+      await cookie(customer, "__Host-relay_customer"),
+    ] },
+  });
+  try {
+    const admin = await context.newPage();
+    await admin.goto(origin + "/admin/profile");
+    const open = admin.getByRole("link", { name: "Customer dashboard (opens in a new tab)", exact: true });
+    const [cabinet] = await Promise.all([context.waitForEvent("page"), open.click()]);
+    await expect(cabinet).toHaveURL(origin + "/app/overview");
+    const links = cabinet.locator(".sidebar-account-nav").getByRole("link");
+    await expect(links).toHaveText(["Profile", "Admin dashboard", "Help"]);
+    await cabinet.getByRole("link", { name: "Admin dashboard", exact: true }).click();
+    await expect(cabinet.locator('[data-workspace="owner"]')).toBeVisible();
+    await expect(cabinet).toHaveURL(origin + "/admin/overview");
+    await expect(admin).toHaveURL(origin + "/admin/profile");
+
+    await context.clearCookies({ name: "__Host-relay_admin" });
+    await cabinet.goto(origin + "/app/overview?from=admin");
+    await expect(links).toHaveText(["Profile", "Help"]);
+  } finally {
+    await context.close();
+  }
+}
+
 export async function setWorkspaceLanguage(page, locale) {
   await page.locator(".language-roller-trigger").click();
   await page.getByRole("listbox").press(locale[0]);
@@ -29,37 +60,72 @@ export async function checkCustomerShell({ mobile, desktop, origin }) {
   await menu(mobile).press("Enter");
   const drawer = mobile.getByRole("dialog", { name: "Navigation", exact: true });
   await expect(drawer).toBeVisible();
-  await expect(sections(mobile).getByRole("link")).toHaveText(["Overview", "Usage", "Models", "Status", "API keys", "Balance"]);
+  await expect(sections(mobile).getByRole("link")).toHaveText(["Overview", "API keys", "Usage", "Models", "Status", "Profile", "Help"]);
   await expect(drawer.getByRole("link", { name: "Overview" })).toHaveAttribute("aria-current", "page");
-  await expect(drawer.locator(".sidebar-account-nav").getByRole("link")).toHaveText(["API keys", "Balance"]);
-  await expect(drawer.getByRole("button", { name: "Close menu" }).first()).toBeFocused();
+  await expect(drawer.locator(".sidebar-account-nav").getByRole("link")).toHaveText(["Profile", "Help"]);
+  const logo = drawer.getByRole("link", { name: /, home$/ });
+  await expect(logo).toHaveAttribute("href", "/");
+  await expect(logo).toBeFocused();
   await mobile.keyboard.press("Shift+Tab");
-  await expect(drawer.getByRole("button", { name: "Sign out" })).toBeFocused();
+  await expect(drawer.getByRole("link", { name: "Help", exact: true })).toBeFocused();
+  await expect(drawer.getByRole("button", { name: "Sign out", exact: true })).toHaveCount(0);
   await mobile.keyboard.press("Escape");
   await expect(menu(mobile)).toBeFocused();
   await expect(drawer).toHaveCount(0);
+  const header = mobile.locator(".hosted-tools");
+  await expect(header.getByLabel("Profile", { exact: true })).toHaveCount(0);
+  for (const control of [balanceLink(mobile), header.locator(".notification-button"), header.getByRole("combobox"), header.locator("[data-theme-toggle]")]) {
+    await mobile.keyboard.press("Tab");
+    await expect(control).toBeFocused();
+  }
 
   const viewport = desktop.viewportSize();
+  const sidebar = desktop.locator(".relay-sidebar");
+  const collapse = sidebar.getByRole("button", { name: "Collapse menu", exact: true });
+  const expand = sidebar.getByRole("button", { name: "Expand menu", exact: true });
+  await desktop.setViewportSize({ width: 1024, height: 760 });
+  await expect(sidebar.getByRole("link", { name: /, home$/ })).toHaveAttribute("href", "/");
+  await collapse.press("Enter");
+  await expect(sidebar).toHaveCSS("width", "56px");
+  await expand.press("Enter");
+  await expect(sidebar).toHaveCSS("width", "232px");
   await desktop.setViewportSize({ width: 940, height: 760 });
-  await desktop.getByRole("button", { name: "Expand menu" }).click();
+  await expect(sidebar).toHaveCSS("width", "56px");
   await navigateCustomer(desktop, "Models");
-  await expect(desktop.getByRole("button", { name: "Collapse menu" })).toBeVisible();
+  await expect(collapse).toHaveCount(0);
   await expect(sections(desktop).getByRole("link", { name: "Models" })).toHaveAttribute("aria-current", "page");
-  const heading = desktop.getByRole("heading", { name: "Models and pricing" });
+  const heading = desktop.getByRole("heading", { name: "Models", level: 1, exact: true });
   await expect(heading).toBeVisible();
   await desktop.setViewportSize({ width: 640, height: 760 });
-  const tools = desktop.locator(".hosted-tools");
-  await expect(tools).toHaveCSS("position", "sticky");
-  expect((await heading.boundingBox()).y).toBeGreaterThanOrEqual((await tools.boundingBox()).height);
+  await expect(sidebar).toHaveCSS("width", "56px");
+  await expect(heading).toBeVisible();
   expect(await desktop.locator(".relay-content").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   const capture = process.env.RELAY_TEST_CATALOG_CAPTURE;
-  if (capture) await desktop.screenshot({ path: join(capture, "customer-640-expanded.png") });
-  await desktop.setViewportSize({ width: 940, height: 760 });
-  await desktop.getByRole("button", { name: "Collapse menu" }).click();
+  if (capture) await desktop.screenshot({ path: join(capture, "customer-640-rail.png") });
+  await desktop.setViewportSize({ width: 1024, height: 760 });
+  await expect(collapse).toBeVisible();
+  await collapse.press("Enter");
   await navigateCustomer(desktop, "Overview");
-  await expect(desktop.getByRole("button", { name: "Expand menu" })).toBeVisible();
+  await expect(expand).toBeVisible();
   await expect(desktop).toHaveURL(url => url.origin === origin && url.pathname === "/app/overview");
   if (viewport) await desktop.setViewportSize(viewport);
+
+  await navigateCustomer(mobile, "Profile");
+  const profile = mobile.getByRole("main");
+  await expect(profile.locator(".customer-profile-section > h2, .profile-account-heading"))
+    .toHaveText(["Balance", "Referrals", "Account & security"]);
+  const referrals = profile.getByRole("region", { name: "Referrals", exact: true });
+  await expect(referrals.getByRole("textbox", { name: "Invite link", exact: true })
+    .or(referrals.getByText("New referrals are disabled.", { exact: true }))).toBeVisible();
+  await expect(profile.getByRole("heading", { name: "Two-factor authentication", exact: true })).toBeVisible();
+  await expect(profile.getByRole("region", { name: "Account & security", exact: true })
+    .getByRole("button", { name: "Sign out", exact: true })).toBeVisible();
+  await expect(profile.getByRole("heading", { name: "Browser sessions", exact: true })).not.toBeFocused();
+  await balanceLink(mobile).click();
+  await expect(mobile).toHaveURL(origin + "/app/profile#balance");
+  await expect(profile.locator("section#balance")).toBeFocused();
+  await expect(profile.getByText("Available balance", { exact: true })).toBeInViewport({ ratio: 1 });
+  await navigateCustomer(mobile, "Overview");
 
   const theme = mobile.locator("[data-theme-toggle]");
   const before = await shell.getAttribute("data-theme");

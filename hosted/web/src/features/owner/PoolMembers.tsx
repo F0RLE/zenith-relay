@@ -23,7 +23,7 @@ function MemberCard({ member, requests, onEdit }: {
       meta={<span>{t(proxy ? "connections.proxyAssigned" : "connections.noProxyAssigned")}</span>} />
     <div className="owner-source-body">
       <div className="saved-source-state"><SourceServingStatus view={serving} /></div>
-      <div className="owner-source-models"><span>{t("pool.memberModels")}</span><strong>{models.length.toLocaleString(locale)}</strong></div>
+      <div className="owner-source-models"><span>{t("sourceCatalog.poolModels")}</span><strong>{models.length.toLocaleString(locale)}</strong></div>
     </div>
     <footer className="owner-resource-footer">
       <button type="button" className="relay-icon-button" aria-label={t("pool.editMemberNamed", { name: label })}
@@ -39,6 +39,7 @@ export function PoolMembers({ members, onEdit, onRotate, rotationRevision }: {
   const view = usePoolActivity(rotationRevision);
   const activity = livePoolActivity(view, members);
   const ordered = liveMemberOrder(members, view);
+  const strategy = view?.strategy === "round_robin" ? "roundRobin" : view?.strategy;
   const enabled = members.filter(member => member.serving.state === "enabled").length;
   return <>
     <section className="owner-resource-controls live-pool-summary" aria-label={t("pool.members")}>
@@ -49,14 +50,14 @@ export function PoolMembers({ members, onEdit, onRotate, rotationRevision }: {
       ]} /></div>
       {view?.strategy !== null && <div className="owner-resource-toolbar owner-pool-toolbar live-pool-toolbar">
         <OwnerPoolRuntime activity={activity} mode="automatic"
-          strategy={view?.strategy ? t(`pool.rotation.modes.${view.strategy}`) : undefined} />
+          strategy={strategy ? t(`pool.rotation.modes.${strategy}`) : undefined} />
         {onRotate && <button className="relay-icon-button live-rotation-trigger" type="button" aria-haspopup="dialog"
           aria-label={t("pool.routingSettings")} data-relay-tooltip={t("pool.routingSettings")} onClick={onRotate}>
           <SlidersHorizontal aria-hidden="true" />
         </button>}
       </div>}
     </section>
-    {members.length ? <div className="owner-resource-grid">{ordered.map(member =>
+    {members.length ? <div className="owner-resource-grid owner-pool-grid">{ordered.map(member =>
       <MemberCard key={member.id} member={member} requests={view ? activity.requests.get(member.id) ?? 0 : undefined}
         onEdit={() => onEdit(member.id)} />)}</div>
       : <p className="owner-resource-empty" role="status">{t("pool.noAdmittedMembers")}</p>}

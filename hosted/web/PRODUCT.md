@@ -8,9 +8,8 @@ web
 
 ## Users
 
-People connecting AI models to their own applications through an API, including
-people who need a short first-use explanation. The public entry must make the
-service understandable without requiring knowledge of the desktop Relay product.
+Write for people connecting their own apps to AI models through an API.
+First-time visitors should understand the service without knowing Relay Desktop.
 
 ## Product Purpose
 
@@ -19,29 +18,32 @@ contains models, API keys, usage and billing for API clients.
 
 ## Capabilities and Constraints
 
-The current implementation is a React/TypeScript frontend with synthetic
-development fixtures isolated from production builds. Production serves the
+The React/TypeScript frontend keeps synthetic test data out of production builds.
+Production serves the
 closed landing, public guide, operator policy links, local first-owner setup and
 passkey sign-in to a closed service overview with sign-out.
-An optional OIDC client lets the owner approve restricted customer access with
-a fresh passkey. Approved users can sign in, read their wallet, issue and manage
+Optional Google, Telegram and custom OIDC methods let the owner approve restricted
+customer access with a fresh passkey. Linked methods share one cabinet. Approved
+users can sign in, read their wallet, issue and manage
 their own one-time-disclosed keys, inspect request receipts and the matching
 wallet entries, see published models and sign out. The owner admits verified
 inventory in Pool, edits prices inline and publishes to the current testers.
 Connections lists saved API sources, proxy assignments and current verified models.
 Drafts and credential details never enter the customer catalog.
+Operators can opt in to a short anonymous list of active retail publications.
 Public registration and paid operations are not open. Real account status, prices and
 availability require connected backend evidence. Hosted owns its credentials
 and controls separately from Desktop.
 
 The public entry supports Russian, English and Simplified Chinese, light/dark
 themes, keyboard navigation and reduced motion. In the development preview, Start and the cabinet links open
-`/app/overview` directly, without a first-use dialog. A quieter Models & pricing
-action opens `/app/models`. All four initial FAQ answers stay visible.
+`/app/overview` directly, without a first-use dialog. Models & pricing jumps to
+`/#pricing`. Connection and contact follow in the same scrolling page.
 
 ## Brand Commitments
 
-Relay name; green, warm neutral and charcoal palette; short, plain-language copy.
+Relay Hosted name and mark by default, configurable per installation.
+Green, warm neutral and charcoal palette; short, plain-language copy.
 The public landing, customer and owner workspaces, and supporting screens share
 one visual identity.
 The desktop product and backend behavior remain outside that design scope.

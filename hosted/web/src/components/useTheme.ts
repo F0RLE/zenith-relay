@@ -6,6 +6,21 @@ import "./theme-transition.css";
 export type Theme = "light" | "dark";
 const storageKey = "relay-hosted-theme";
 
+function revealClip(width: number, height: number, x: number, y: number, radius: number) {
+  // Cubic segments keep the same shape topology from radius zero on the compositor.
+  const handle = radius * (4 * (Math.SQRT2 - 1) / 3);
+  const left = x - radius, right = x + radius, top = y - radius, bottom = y + radius;
+  const outline = `M0 0 H${width} V${height} H0 Z`;
+  const hole = [
+    `M${x} ${top}`,
+    `C${x + handle} ${top} ${right} ${y - handle} ${right} ${y}`,
+    `C${right} ${y + handle} ${x + handle} ${bottom} ${x} ${bottom}`,
+    `C${x - handle} ${bottom} ${left} ${y + handle} ${left} ${y}`,
+    `C${left} ${y - handle} ${x - handle} ${top} ${x} ${top} Z`,
+  ].join(" ");
+  return `path(evenodd, "${outline} ${hole}")`;
+}
+
 export function useTheme() {
   const [theme, setTheme] = useState<Theme>(() => {
     try {
@@ -16,14 +31,12 @@ export function useTheme() {
   });
   const current = useRef(theme);
   const generation = useRef(0);
-  const transition = useRef<ViewTransition | null>(null);
-  const animation = useRef<Animation | null>(null);
+  const stopTransition = useRef<(() => void) | null>(null);
   const fadeTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => () => {
     generation.current++;
-    transition.current?.skipTransition();
-    animation.current?.cancel();
+    stopTransition.current?.();
     window.clearTimeout(fadeTimer.current);
     document.documentElement.removeAttribute("data-theme-transition");
     document.documentElement.removeAttribute("data-theme-fade");
@@ -33,8 +46,8 @@ export function useTheme() {
     const next = current.current === "light" ? "dark" : "light";
     current.current = next;
     const token = ++generation.current;
-    transition.current?.skipTransition();
-    animation.current?.cancel();
+    stopTransition.current?.();
+    stopTransition.current = null;
     window.clearTimeout(fadeTimer.current);
     const root = document.documentElement;
     root.removeAttribute("data-theme-transition");
@@ -59,26 +72,46 @@ export function useTheme() {
     if (reducedMotion || !document.startViewTransition) { fallback(); return; }
 
     const box = event?.currentTarget.getBoundingClientRect();
-    const x = Math.max(0, Math.min(innerWidth, box ? box.left + box.width / 2 : innerWidth / 2));
-    const y = Math.max(0, Math.min(innerHeight, box ? box.top + box.height / 2 : innerHeight / 2));
-    const radius = Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y)) + 1;
-    // Capture complete palettes, not a mixture of per-button color transitions.
-    root.setAttribute("data-theme-transition", "circle");
+    const { innerWidth: width, innerHeight: height } = window;
+    const x = Math.max(0, Math.min(width, box ? box.left + box.width / 2 : width / 2));
+    const y = Math.max(0, Math.min(height, box ? box.top + box.height / 2 : height / 2));
+    const radius = Math.hypot(Math.max(x, width - x), Math.max(y, height - y)) + 1;
+    root.setAttribute("data-theme-transition", "capture");
     try {
-      const active = document.startViewTransition(apply);
-      transition.current = active;
+      const input = new AbortController();
+      const active = document.startViewTransition(() => {
+        // Capture only the old palette so the revealed page still receives input.
+        if (generation.current === token && !input.signal.aborted) root.setAttribute("data-theme-transition", "reveal");
+        apply();
+      });
+      let animation: Animation | undefined;
+      function stop() {
+        if (input.signal.aborted) return;
+        input.abort();
+        active.skipTransition();
+        animation?.cancel();
+      }
+      stopTransition.current = stop;
+      const options = { capture: true, passive: true, signal: input.signal };
+      for (const event of ["pointerdown", "wheel", "keydown"]) {
+        window.addEventListener(event, stop, options);
+      }
+      const scrollStart = window.scrollY;
+      window.addEventListener("scroll", () => { if (window.scrollY !== scrollStart) stop(); }, options);
       void active.ready.then(() => {
-        if (generation.current !== token) return;
-        animation.current = root.animate({ clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${radius}px at ${x}px ${y}px)`] }, {
-          duration: 450, easing: "cubic-bezier(.22, 1, .36, 1)", pseudoElement: "::view-transition-new(root)",
+        if (generation.current !== token || input.signal.aborted) return;
+        animation = root.animate({ clipPath: [revealClip(width, height, x, y, 0), revealClip(width, height, x, y, radius)] }, {
+          // Keep the finished mask until the browser removes the old snapshot.
+          duration: 450, easing: "cubic-bezier(.35, .12, .22, 1)", fill: "both", pseudoElement: "::view-transition-old(root)",
         });
-        return animation.current.finished;
-      }).catch(() => { /* A hidden tab or a newer toggle may skip the reveal. */ });
+        return animation.finished;
+      }).catch(stop);
       void active.finished.catch(fallback).finally(() => {
+        input.abort();
+        animation?.cancel();
         if (generation.current !== token) return;
         root.removeAttribute("data-theme-transition");
-        transition.current = null;
-        animation.current = null;
+        stopTransition.current = null;
       });
     } catch { fallback(); }
   }

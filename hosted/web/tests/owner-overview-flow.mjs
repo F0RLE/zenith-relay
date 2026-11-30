@@ -21,12 +21,13 @@ export async function checkOwnerOverview({ owner, customer, origin, api }) {
     expect((await http.get(endpoint + query)).status()).toBe(400);
 
   await owner.goto(url);
-  await expect(total).toHaveText("1.204000 USD");
+  await expect(total).toHaveText("$1.204000");
   const initial = await read("");
   expect(initial.totals.spend_micro_usd).toBe("1204000");
   // One verified charge, two cap refusals, a sent/queued pair closed on recovery, and one partial charge.
   expect(initial.totals.requests).toBe("6");
   expect(initial.totals.total_tokens).toBe("100000");
+  expect(BigInt(initial.totals.activity.input_tokens) + BigInt(initial.totals.activity.output_tokens)).toBe(100000n);
   expect(initial.as_of_ms - initial.from_ms).toBe(86400000);
   expect((await read("?model=fixture-text")).totals).toEqual(initial.totals);
   expect((await read("?model=Fixture-text")).totals.requests).toBe("0");
@@ -50,11 +51,10 @@ export async function checkOwnerOverview({ owner, customer, origin, api }) {
         const rect = element.getBoundingClientRect();
         return rect.left >= 0 && rect.right <= innerWidth;
       }))).toBe(true);
-    if (width === 320) expect(await report.evaluate(el => {
-      const time = el.querySelector("time").getBoundingClientRect();
-      const button = el.querySelector(".report-refresh").getBoundingClientRect();
-      return time.top >= button.top - 1 && time.bottom <= button.bottom + 1;
-    })).toBe(true);
+    await expect(report.locator("h1")).toHaveAttribute("data-relay-tooltip", /UTC/);
+    await expect(report.locator('a[href*="tab=errors"]')).toHaveCount(0);
+    await expect(owner.locator(".hosted-tools .hosted-balance")).toHaveCount(0);
+    await expect(report.locator('.owner-service-links a[href="/admin/operations"]')).toBeVisible();
     if (process.env.RELAY_TEST_HISTORY_UI_CAPTURE)
       await owner.screenshot({ path: join(process.env.RELAY_TEST_HISTORY_UI_CAPTURE, `owner-overview-${width}-${locale}-${theme}.png`), fullPage: true });
   }
@@ -67,7 +67,7 @@ export async function checkOwnerOverview({ owner, customer, origin, api }) {
     expect(response.status()).toBe(200);
     await expect(period(label)).toHaveAttribute("aria-pressed", "true");
     await expect(report.getByRole("table", { name: "Chart data" }).getByRole("row")).toHaveCount(rows);
-    await expect(total).toHaveText("1.204000 USD");
+    await expect(total).toHaveText("$1.204000");
   }
   const release = Promise.withResolvers(), finished = Promise.withResolvers();
   await owner.route(endpoint + "?hours=168", async route => {
@@ -82,7 +82,7 @@ export async function checkOwnerOverview({ owner, customer, origin, api }) {
     await period("7 days").click();
     await started;
     await period("All time").click();
-    await expect(total).toHaveText("1.204000 USD");
+    await expect(total).toHaveText("$1.204000");
   } finally { release.resolve(); }
   await finished.promise;
   await expect(report.getByRole("table", { name: "Chart data" }).getByRole("row")).toHaveCount(31);
@@ -101,11 +101,11 @@ export async function checkOwnerOverview({ owner, customer, origin, api }) {
   await expect(report.getByRole("alert")).toBeVisible();
   await expect(total).toHaveCount(0);
   await period("Retry").click();
-  await expect(total).toHaveText("1.204000 USD");
+  await expect(total).toHaveText("$1.204000");
 
   return async () => {
     await refresh.click();
-    await expect(total).toHaveText("1.200600 USD");
+    await expect(total).toHaveText("$1.200600");
     await expect(period("All time")).toHaveAttribute("aria-pressed", "true");
     const after = await read("?hours=0");
     expect(after.totals.requests).toBe(initial.totals.requests);

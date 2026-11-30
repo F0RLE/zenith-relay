@@ -4,6 +4,7 @@ import {
   type ChangeDevice, type DesktopReadScope, type DeviceList, type PairedDevice,
 } from "../../api/devices";
 import { ControlError, observeControl } from "../../api/control";
+import { OwnerConfirmationCancelled, ownerConfirmationMessage } from "../../api/ownerSession";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
 
@@ -51,9 +52,10 @@ function Manager({csrf}:Props) {
       await changeDevice(cmd,csrf);
       setList(await readDevices());setSelected(action==="invite"?op:"");setCode("");setLabel("");setGrants([]);setPool(false);setConfirm("");last.current=undefined;
     }catch(e){
+      if(e instanceof OwnerConfirmationCancelled)return;
       if(e instanceof ControlError && e.status===401)location.replace("/admin/login");
-      else if(e instanceof ControlError && e.status===409){setError("device.changed");setRetry(n=>n+1);}
-      else setError(e instanceof ControlError && e.code==="device_limit"?"device.limit":"device.retry");
+      else if(e instanceof ControlError && e.code==="device_changed"){setError("device.changed");setRetry(n=>n+1);}
+      else setError(ownerConfirmationMessage(e) ?? (e instanceof ControlError && e.code==="device_limit"?"device.limit":"device.retry"));
     }finally{flight.current=false;setBusy(false);}
   }
   const date=(n:number)=>new Intl.DateTimeFormat(locale,{dateStyle:"medium",timeStyle:"short",timeZone:"UTC"}).format(n*1000)+" UTC";

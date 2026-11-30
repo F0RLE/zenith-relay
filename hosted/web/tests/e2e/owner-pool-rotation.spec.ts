@@ -13,11 +13,17 @@ async function memberOrder(panel: Locator) {
 
 test("rotation retains Desktop composition without clipped controls in any strategy", async ({ page }, info) => {
   const panel = await openRotation(page);
-  await expect(panel.getByRole("radio")).toHaveCount(3);
+  await expect(panel.getByRole("radio")).toHaveText(["Автоматически", "По сроку подписки", "По кругу", "Основной и резерв"]);
   await expect(panel.getByRole("listitem")).toHaveCount(3);
-  await expect(panel.getByRole("button", { name: "Рекомендуемый", exact: true })).toHaveAttribute("aria-pressed", "true");
-  for (const [mode, screenshot] of [["Автоматически", "automatic"], ["По кругу", "weighted"], ["Основной и резерв", "failover"]] as const) {
+  await expect(panel.getByRole("button", { name: "Рекомендуемый", exact: true })).toHaveCount(0);
+  await expect(panel.getByRole("radio", { name: "Автоматически", exact: true })).toBeChecked();
+  for (const [mode, screenshot, manual] of [
+    ["Автоматически", "automatic", false], ["По сроку подписки", "expiry", false],
+    ["По кругу", "weighted", true], ["Основной и резерв", "failover", true],
+  ] as const) {
     await panel.getByRole("radio", { name: mode, exact: true }).click();
+    await expect(panel.locator(".owner-rotation-handle")).toHaveCount(manual ? 3 : 0);
+    await expect(panel.getByRole("switch")).toHaveCount(screenshot === "weighted" ? 1 : 0);
     if (screenshot === "weighted") {
       await panel.getByRole("switch").check();
       const box = (await panel.getByRole("switch").boundingBox())!;
@@ -28,9 +34,9 @@ test("rotation retains Desktop composition without clipped controls in any strat
     const box = (await panel.boundingBox())!;
     expect(box.x).toBeGreaterThanOrEqual(0);
     expect(box.x + box.width).toBeLessThanOrEqual(page.viewportSize()!.width);
-    expect(await panel.locator(".owner-rotation-editor, .owner-rotation-preset-options, .owner-rotation-modes, .owner-rotation-member").evaluateAll(nodes => nodes.every(node => node.scrollWidth <= node.clientWidth + 1))).toBe(true);
+    expect(await panel.locator(".owner-rotation-editor, .owner-rotation-strategy, .owner-rotation-modes, .owner-rotation-member").evaluateAll(nodes => nodes.every(node => node.scrollWidth <= node.clientWidth + 1))).toBe(true);
     expect(await panel.locator("button, input").evaluateAll(nodes => nodes.every(node => {
-      const box = node.getBoundingClientRect(); const parent = node.closest(".owner-rotation-member, .owner-rotation-modes, .owner-rotation-presets, .owner-rotation-shares")!.getBoundingClientRect();
+      const box = node.getBoundingClientRect(); const parent = node.closest(".owner-rotation-member, .owner-rotation-modes, .owner-rotation-shares")!.getBoundingClientRect();
       return box.left >= parent.left - 1 && box.right <= parent.right + 1 && box.top >= parent.top - 1 && box.bottom <= parent.bottom + 1;
     }))).toBe(true);
     expect(await panel.locator("input[placeholder]").evaluateAll(inputs => inputs.every(input => {
@@ -38,7 +44,14 @@ test("rotation retains Desktop composition without clipped controls in any strat
       canvas.font = `${style.fontSize} ${style.fontFamily}`;
       return canvas.measureText(input.getAttribute("placeholder")!).width + parseFloat(style.paddingLeft) + parseFloat(style.paddingRight) <= input.clientWidth + 1;
     }))).toBe(true);
-    if (box.width > 722) expect((await panel.locator(".owner-rotation-presets").boundingBox())!.width).toBe(196);
+    const strategy = (await panel.locator(".owner-rotation-strategy").boundingBox())!;
+    const members = (await panel.locator(".owner-rotation-content").boundingBox())!;
+    if (box.width > 720) {
+      expect(Math.abs(strategy.x + strategy.width - members.x)).toBeLessThan(1);
+      expect((await panel.getByRole("listitem").first().boundingBox())!.height).toBeLessThanOrEqual(48);
+    } else {
+      expect(strategy.y + strategy.height).toBeLessThanOrEqual(members.y + 1);
+    }
     await page.screenshot({ path: info.outputPath(`pool-rotation-${screenshot}.png`), fullPage: true, animations: "disabled" });
   }
 });
@@ -80,8 +93,13 @@ test("request-share switch keeps its thumb inside the track in both states", asy
 test("keyboard mode changes and numeric controls retain preview edits without save buttons", async ({ page }) => {
   const panel = await openRotation(page);
   const automatic = panel.getByRole("radio", { name: "Автоматически", exact: true });
+  const expiry = panel.getByRole("radio", { name: "По сроку подписки", exact: true });
   const round = panel.getByRole("radio", { name: "По кругу", exact: true });
   await automatic.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(expiry).toBeFocused();
+  await expect(expiry).toBeChecked();
+  await expect(panel.locator(".owner-rotation-handle, .owner-rotation-order-actions")).toHaveCount(0);
   await page.keyboard.press("ArrowRight");
   await expect(round).toBeFocused();
   await expect(round).toHaveAttribute("aria-checked", "true");
@@ -96,8 +114,13 @@ test("keyboard mode changes and numeric controls retain preview edits without sa
   await page.keyboard.press("Home");
   await expect(automatic).toBeFocused();
   await expect(panel.getByRole("spinbutton", { name: "Доля запросов: Code account", exact: true })).toHaveValue("8");
+  await page.keyboard.press("ArrowDown");
+  await expect(expiry).toBeChecked();
   await page.keyboard.press("Escape");
+  await expect(page.getByRole("heading", { name: "По сроку подписки", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Настройки ротации пула", exact: true }).click();
+  await expect(expiry).toBeChecked();
+  await expect(panel.getByRole("spinbutton", { name: "Доля запросов: Code account", exact: true })).toHaveValue("8");
   await expect(limit).toHaveValue("4");
   await limit.fill("");
   await expect(limit).toHaveAttribute("aria-valuetext", "Без лимита");
@@ -105,17 +128,24 @@ test("keyboard mode changes and numeric controls retain preview edits without sa
   await expect(panel.getByRole("button", { name: "Отменить", exact: true })).toHaveCount(0);
 });
 
-test("local presets restore defaults and preserve accounts-before-API semantics", async ({ page }) => {
+test("switching strategies never resets manual order, shares or limits", async ({ page }) => {
   const panel = await openRotation(page);
-  await panel.getByRole("spinbutton", { name: "Доля запросов: Code account", exact: true }).fill("7");
-  await expect(panel.locator(".owner-rotation-custom")).toHaveText("Свой");
-  await panel.getByRole("button", { name: "Аккаунты → API", exact: true }).click();
-  await expect(panel.getByRole("radio", { name: "Основной и резерв", exact: true })).toHaveAttribute("aria-checked", "true");
-  expect((await memberOrder(panel)).map(key => key!.split(":")[0])).toEqual(["account", "account", "source"]);
-  await panel.getByRole("button", { name: "Равномерно", exact: true }).click();
-  await expect(panel.getByRole("switch")).not.toBeChecked();
-  await panel.getByRole("button", { name: "Рекомендуемый", exact: true }).click();
-  expect(await panel.locator('input[type="number"]').evaluateAll(inputs => inputs.map(input => (input as HTMLInputElement).value))).toEqual(["1", "", "1", "", "1", ""]);
+  const weight = panel.getByRole("spinbutton", { name: "Доля запросов: Code account", exact: true });
+  const limit = panel.getByRole("spinbutton", { name: "Одновременных запросов: Code account", exact: true });
+  await weight.fill("7");
+  await limit.fill("6");
+  await panel.getByRole("radio", { name: "Основной и резерв", exact: true }).click();
+  await panel.getByRole("button", { name: "Переместить Code account вниз", exact: true }).click();
+  const reordered = await memberOrder(panel);
+  await expect(weight).toHaveCount(0);
+  await panel.getByRole("radio", { name: "По сроку подписки", exact: true }).click();
+  await expect(panel.locator(".owner-rotation-handle")).toHaveCount(0);
+  await expect(weight).toHaveValue("7");
+  await panel.getByRole("radio", { name: "По кругу", exact: true }).click();
+  await panel.getByRole("switch").check();
+  expect(await memberOrder(panel)).toEqual(reordered);
+  await expect(weight).toHaveValue("7");
+  await expect(limit).toHaveValue("6");
 });
 
 test("arrow and pointer reordering stay synchronized with participant cards", async ({ page }) => {
@@ -130,9 +160,19 @@ test("arrow and pointer reordering stay synchronized with participant cards", as
   await panel.getByRole("listitem").nth(1).scrollIntoViewIfNeeded();
   const handle = (await panel.getByRole("button", { name: "Переместить Text account", exact: true }).boundingBox())!;
   const target = (await panel.getByRole("listitem").nth(1).locator(".owner-rotation-identity").boundingBox())!;
-  await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
-  await page.mouse.down();
-  await page.mouse.move(target.x + target.width / 2, target.y + target.height / 2, { steps: 12 });
+  const dragToNext = async () => {
+    await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(target.x + target.width / 2, target.y + target.height / 2, { steps: 12 });
+    await expect(panel.locator("[data-drop-target]")).toHaveCount(1);
+  };
+  await dragToNext();
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  await expect(panel).toBeVisible();
+  await expect(panel.locator("[data-dragging], [data-drop-target]")).toHaveCount(0);
+  expect(await memberOrder(panel)).toEqual([original[1], original[0], original[2]]);
+  await dragToNext();
   await page.mouse.up();
   expect(await memberOrder(panel)).toEqual(original);
   await expect(panel.locator("[data-dragging], [data-drop-target]")).toHaveCount(0);
@@ -142,6 +182,15 @@ test("arrow and pointer reordering stay synchronized with participant cards", as
 test.describe("touch input", () => {
   test.use({ hasTouch: true });
   test("touch drag reorders while swiping a member still scrolls normally", async ({ page }) => {
+    if (page.viewportSize()!.width <= 390) {
+      await page.route("**/src/preview/snapshot.ts", async route => {
+        const response = await route.fetch();
+        await route.fulfill({ response, body: `${await response.text()}
+          previewSnapshot.owner.connections.push(...Array.from({ length: 8 }, (_, index) => ({
+            ...previewSnapshot.owner.connections[2], id: "source-" + index, name: "Extra source " + index,
+          })));` });
+      });
+    }
     const panel = await openRotation(page);
     await panel.getByRole("radio", { name: "По кругу", exact: true }).click();
     const original = await memberOrder(panel);
@@ -158,7 +207,8 @@ test.describe("touch input", () => {
     await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ ...start, id: 1 }] });
     for (let step = 1; step <= 10; step++) await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: start.x + (end.x - start.x) * step / 10, y: start.y + (end.y - start.y) * step / 10, id: 1 }] });
     await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-    await expect.poll(() => memberOrder(panel)).toEqual([original[1], original[0], original[2]]);
+    const reordered = [original[1], original[0], ...original.slice(2)];
+    await expect.poll(() => memberOrder(panel)).toEqual(reordered);
     await expect(panel.locator("[data-dragging], [data-drop-target]")).toHaveCount(0);
     if (page.viewportSize()!.width <= 390) {
       const scrolled = () => panel.evaluate(el => {
@@ -167,16 +217,17 @@ test.describe("touch input", () => {
         }
         return 0;
       });
-      await panel.getByRole("listitem").first().locator("strong").evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+      const swipeRow = panel.getByRole("listitem").nth(3).locator("strong");
+      await swipeRow.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
       const before = await scrolled();
       expect(before).toBeGreaterThan(0);
-      const name = (await panel.getByRole("listitem").first().locator("strong").boundingBox())!;
+      const name = (await swipeRow.boundingBox())!;
       const point = { x: name.x + name.width / 2, y: name.y + name.height / 2 };
       await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ ...point, id: 2 }] });
       for (let step = 1; step <= 8; step++) await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: point.x, y: point.y + step * 12, id: 2 }] });
       await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
       await expect.poll(scrolled).toBeLessThan(before);
-      expect(await memberOrder(panel)).toEqual([original[1], original[0], original[2]]);
+      expect(await memberOrder(panel)).toEqual(reordered);
     }
     await cdp.detach();
   });
@@ -202,13 +253,18 @@ test("membership removal and re-addition do not leave stale rotation rows or con
 });
 
 test("English and Chinese labels retain the same accessible responsive controls", async ({ page }) => {
-  for (const [locale, tab, automatic, round] of [["en", "Pool rotation settings", "Automatic", "Round robin"], ["zh-CN", "资源池轮换设置", "自动", "轮询"]] as const) {
+  for (const [locale, tab, automatic, expiry, round] of [
+    ["en", "Pool rotation settings", "Automatic", "Expiring first", "Round robin"],
+    ["zh-CN", "资源池轮换设置", "自动", "订阅即将到期优先", "轮询"],
+  ] as const) {
     await page.goto("/admin/pools");
     await page.evaluate(value => localStorage.setItem("relay-hosted-locale", value), locale);
     await page.reload();
     await page.getByRole("button", { name: tab, exact: true }).click();
     const panel = page.locator(".owner-pool-rotation");
     await expect(panel.getByRole("radio", { name: automatic, exact: true })).toBeVisible();
+    await panel.getByRole("radio", { name: expiry, exact: true }).click();
+    await expect(panel.getByRole("radio", { name: expiry, exact: true })).toBeChecked();
     await panel.getByRole("radio", { name: round, exact: true }).click();
     await panel.getByRole("switch").check();
     expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);

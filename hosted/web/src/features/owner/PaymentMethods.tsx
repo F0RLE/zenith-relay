@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ControlError } from "../../api/control";
-import { OwnerPasskeyError, type readOwnerOverview } from "../../api/ownerSession";
+import { OwnerConfirmationCancelled, ownerConfirmationMessage, type readOwnerOverview } from "../../api/ownerSession";
 import { changePaymentBuilder, checkoutSettings, readPaymentBuilder, type BuilderAction,
   type BuilderCommand, type PaymentBuilder } from "../../api/paymentBuilder";
 import { useLocale } from "../../i18n/LocaleProvider";
@@ -62,8 +62,10 @@ export function PaymentMethods({ session }: { session: Session }) {
         requestAnimationFrame(() => (action === "disable" ? publishedHeading : draftHeading).current?.focus());
       }
     } catch (error) {
+      if (error instanceof OwnerConfirmationCancelled) return;
+      const confirmationProblem = ownerConfirmationMessage(error);
       if (error instanceof ControlError && error.status === 401) location.replace("/admin/login");
-      else if (error instanceof OwnerPasskeyError) { setFault("paymentBuilder.verifyFailed"); }
+      else if (confirmationProblem) setFault(confirmationProblem);
       else if (error instanceof ControlError && (error.code === "revision_conflict" || error.code === "checkout_check_required"
           || error.code === "invalid_checkout_configuration" || error.code === "checkout_closed")) {
         setRetry(undefined); setConfirming(undefined);

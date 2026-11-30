@@ -123,7 +123,8 @@ describe("Server-owned model pricing", () => {
     expect(html).not.toContain("Pricing tier for");
     expect(html.match(/aria-pressed=/g)).toHaveLength(2);
     expect(html).not.toContain('role="combobox"');
-    expect(html).toContain('title="Maximum context window: 128K"');
+    expect(html).toContain('data-relay-tooltip="Maximum context window: 128K"');
+    expect(html).not.toContain('title="Maximum context window: 128K"');
     expect(html).not.toContain('<span>128K</span>');
     expect(html).toContain('aria-label="Short · ≤ 100K"');
     expect(html).toContain('aria-label="Long · &gt; 100K"');

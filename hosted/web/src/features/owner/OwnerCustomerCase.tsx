@@ -4,7 +4,7 @@ import {
   accessActions, accessReasons, accessStates, checkCustomerChange, confirmCustomerChange,
   readCustomerCase, reasonsFor, type AccessAction, type AccessChange, type AccessReason,
 } from "../../api/customerAccess";
-import { OwnerPasskeyError } from "../../api/ownerSession";
+import { OwnerConfirmationCancelled, ownerConfirmationMessage } from "../../api/ownerSession";
 import { defaultOwnerUsage, ownerUsageHref } from "../../api/ownerUsage";
 import { ChevronLeft } from "../../components/Icons";
 import { useLocale } from "../../i18n/LocaleProvider";
@@ -38,7 +38,7 @@ export function OwnerCustomerCase({ csrf }: { csrf: string }) {
     if (review && !unknown) initial.current?.focus();
   }, [review?.operation_id, unknown]);
   useEffect(() => {
-    if (!busy && (unknown || problem === "access.passkeyFailed")) confirm.current?.focus();
+    if (!busy && (unknown || problem)) confirm.current?.focus();
   }, [busy, unknown, problem]);
   useEffect(() => {
     if (!data || !focusAfterRead.current) return;
@@ -66,11 +66,16 @@ export function OwnerCustomerCase({ csrf }: { csrf: string }) {
       focusAfterRead.current = true;
       refresh();
     } catch (err) {
+      if (err instanceof OwnerConfirmationCancelled) {
+        requestAnimationFrame(() => confirm.current?.focus());
+        return;
+      }
+      const confirmationProblem = ownerConfirmationMessage(err);
       if (err instanceof ControlError && err.status === 401) location.replace("/admin/login");
       else if (err instanceof ControlError && err.code === "customer_access_changed") {
         setReview(undefined); setUnknown(false); setProblem("access.changed");
         focusAfterRead.current = true; refresh();
-      } else if (err instanceof OwnerPasskeyError) setProblem("access.passkeyFailed");
+      } else if (confirmationProblem) setProblem(confirmationProblem);
       else { setUnknown(true); setProblem("access.unknown"); }
     } finally { running.current = false; setBusy(false); }
   }

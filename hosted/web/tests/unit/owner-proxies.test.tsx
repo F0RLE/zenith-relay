@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { LocaleProvider } from "../../src/i18n/LocaleProvider";
 import { OwnerProxies } from "../../src/features/owner/OwnerProxies";
-import { assignProxyAccounts, parseProxyImport, safeProxyEndpoint } from "../../src/features/owner/proxyPresentation";
+import { assignProxyAccounts, exportProxyAddresses, parseProxyImport, safeProxyEndpoint } from "../../src/features/owner/proxyPresentation";
 import type { OwnerProxy } from "../../src/features/owner/proxyPresentation";
 
 const proxy = (id: string, assignedAccountIds: string[] = []): OwnerProxy => ({ id, endpoint: `http://${id}.example:8080`, assignedAccountIds, createdAtMs: 0 });
@@ -33,6 +33,16 @@ describe("admin proxy preview and safe summaries", () => {
     expect(parseProxyImport("http://saved.example:8080", [proxy("saved")]).duplicates).toBe(1);
     expect(safeProxyEndpoint("http://demo-user:demo-pass@host.example:8080")).toBe("http://host.example:8080");
     expect(safeProxyEndpoint("file:///private")).toBeNull();
+  });
+
+  test("a proxy export includes only valid addresses, without credentials or bindings", () => {
+    const entries: OwnerProxy[] = [
+      { ...proxy("first", ["account-ref"]), label: "display label", endpoint: "https://demo-user:demo-pass@proxy.example:8443" },
+      { ...proxy("second"), endpoint: "socks5h://[2001:db8::1]:1080" },
+      { ...proxy("third"), endpoint: "http://proxy.example:8080/?token=private-token" },
+    ];
+    expect(exportProxyAddresses(entries)).toEqual({ count: 2, text: "https://proxy.example:8443\nsocks5h://[2001:db8::1]:1080\n" });
+    expect(exportProxyAddresses(entries.slice(2))).toEqual({ count: 0, text: "" });
   });
 
   test("account reassignment is exclusive, preserves hidden bindings and does not mutate input", () => {

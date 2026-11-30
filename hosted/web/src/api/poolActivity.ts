@@ -1,6 +1,6 @@
+import { isHostedModelId } from "../../../../shared/frontend/hostedModels";
 import { control, record, uuidText } from "./control";
-import { isPoolMode, type PoolMode } from "./poolRotation";
-import { validDeclaredModel } from "./sourceIntake";
+import { isOrderedPoolMode, isPoolMode, type PoolMode } from "./poolRotation";
 
 interface Dispatches {
   source_id: string;
@@ -21,14 +21,14 @@ export function parsePoolActivity(value: unknown): PoolActivity {
   if (!record(value) || (!isPoolMode(value.strategy) && value.strategy !== null)
     || !Array.isArray(value.member_order) || value.member_order.length > 128
     || value.member_order.some((id: unknown) => typeof id !== "string" || id.length !== 36 || !uuidText.test(id))
-    || new Set(value.member_order).size !== value.member_order.length || (value.strategy !== "failover" && value.member_order.length)
+    || new Set(value.member_order).size !== value.member_order.length || (!isOrderedPoolMode(value.strategy) && value.member_order.length)
     || !Array.isArray(value.items) || value.items.length > 128 || (value.strategy === null && value.items.length))
     return invalid();
   const seen = new Set<string>();
   const items = value.items.map((row: unknown): Dispatches => {
     if (!record(row) || typeof row.source_id !== "string" || !uuidText.test(row.source_id)
       || typeof row.source !== "string" || !row.source.trim() || row.source.length > 96 || /\p{Cc}/u.test(row.source)
-      || typeof row.model !== "string" || !validDeclaredModel(row.model)
+      || !isHostedModelId(row.model)
       || typeof row.requests !== "number" || !Number.isSafeInteger(row.requests) || row.requests < 1 || row.requests > 128)
       return invalid();
     const key = `${row.source_id}:${row.model}`;

@@ -17,6 +17,10 @@ export const locales = [
   { code: "zh-CN", label: "简体中文", shortLabel: "中文", direction: "ltr", weekStart: 1, load: () => import("./messages/zh-CN.json").then(module => module.default) },
 ] as const satisfies readonly LocaleDefinition[];
 
+export function languageCode(locale: Locale) {
+  return locale.split("-")[0]!.toUpperCase();
+}
+
 export type Locale = (typeof locales)[number]["code"];
 export const defaultLocale: Locale = "en";
 export const localeStorageKey = "relay-hosted-locale";

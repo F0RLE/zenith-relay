@@ -23,9 +23,13 @@ export async function checkModelStatus({ page, foreign, owner, origin, api, mode
     expect(data.items[0].history).toHaveLength(n);
     expect(data.items[0].history.every(b => b.state === "unknown" && b.monitored_ms === 0)).toBe(true);
     expect(data.summary.requests).toBe(0);
+    expect(data.summary.completed).toBe(0);
     expect(data.items[0].history[0].requests).toBeNull();
+    expect(data.items[0].history[0].completed).toBeNull();
   }
 
+  let listingReads = 0;
+  page.on("request", request => { if (request.url() === api + "models") listingReads++; });
   await page.goto(origin + "/app/status");
   await expect(page.getByRole("heading", { name: "Status", exact: true })).toBeVisible();
   const history = page.getByRole("group", { name: "Availability history: " + model });
@@ -53,7 +57,11 @@ export async function checkModelStatus({ page, foreign, owner, origin, api, mode
     if (process.env.RELAY_TEST_STATUS_CAPTURE)
       await page.screenshot({ path: join(process.env.RELAY_TEST_STATUS_CAPTURE, `interval-${width}.png`) });
     await history.press("End");
-    await expect(tooltip.locator("dd").nth(2)).toContainText("0");
+    await expect(tooltip.locator("dl > div:not(.sr-only) > dt")).toHaveText(["Requested", "Completed", "Latency"]);
+    const values = tooltip.locator("dl > div:not(.sr-only) > dd");
+    await expect(values.first()).toHaveText("0");
+    await expect(values.nth(1)).toHaveText("0");
+    await expect(values.nth(2).locator("[aria-hidden=true]")).toHaveText("—");
     await history.press("Escape");
     await expect(tooltip).toHaveCount(0);
   }
@@ -83,4 +91,5 @@ export async function checkModelStatus({ page, foreign, owner, origin, api, mode
   }
   await page.getByRole("button", { name: "Retry" }).click();
   await expect(history).toBeVisible();
+  expect(listingReads).toBe(0);
 }

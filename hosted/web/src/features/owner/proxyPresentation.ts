@@ -1,4 +1,4 @@
-import type { ProxyPoolEntry } from "../../../../../desktop/frontend/src/features/relay/api/types/proxy";
+import type { ProxyPoolEntry } from "../../../../../shared/frontend/proxy";
 
 // Safe summaries only: proxy authentication never belongs to a browser snapshot.
 export type OwnerProxy = Pick<ProxyPoolEntry, "id" | "label" | "endpoint" | "assignedAccountIds" | "createdAtMs" | "lastCheck"> & { hasAuthentication?: boolean };
@@ -25,6 +25,14 @@ function parseProxy(value: string): { endpoint: string; hasAuthentication: boole
 
 export function safeProxyEndpoint(value: string): string | null {
   return parseProxy(value)?.endpoint ?? null;
+}
+
+export function exportProxyAddresses(entries: readonly Pick<OwnerProxy, "endpoint">[]) {
+  const endpoints = entries.flatMap(({ endpoint }) => {
+    const safe = safeProxyEndpoint(endpoint);
+    return safe ? [safe] : [];
+  });
+  return { count: endpoints.length, text: endpoints.length ? `${endpoints.join("\n")}\n` : "" };
 }
 
 export function parseProxyImport(content: string, existing: readonly OwnerProxy[] = []) {

@@ -42,15 +42,14 @@ test("language selection persists and fits the header in every locale", async ({
   await expect(page.locator(".language-native-chevron")).toHaveCount(0);
   for (const [code, label] of [["en", "English"], ["zh-CN", "简体中文"], ["ru", "Русский"]]) {
     await chooseLanguage(page, code!, label!);
-    const flag = page.locator(".language-trigger .language-flag");
-    await expect(flag).toBeVisible();
-    await expect(flag).toHaveAttribute("data-locale", code!);
-    await expect(flag).toHaveCSS("width", "24px");
-    await expect(flag).toHaveCSS("height", "16px");
-    const flagBox = (await flag.boundingBox())!;
+    const text = picker(page).locator(".language-code");
+    await expect(text).toBeVisible();
+    await expect(text).toHaveText(code!.split("-")[0]!.toUpperCase());
+    await expect(picker(page)).toHaveAccessibleName(new RegExp(`: ${label}$`));
+    const textBox = (await text.boundingBox())!;
     const pickerBox = (await picker(page).boundingBox())!;
-    expect(Math.abs(flagBox.x + flagBox.width / 2 - pickerBox.x - pickerBox.width / 2)).toBeLessThanOrEqual(1);
-    expect(Math.abs(flagBox.y + flagBox.height / 2 - pickerBox.y - pickerBox.height / 2)).toBeLessThanOrEqual(1);
+    expect(Math.abs(textBox.x + textBox.width / 2 - pickerBox.x - pickerBox.width / 2)).toBeLessThanOrEqual(1);
+    expect(Math.abs(textBox.y + textBox.height / 2 - pickerBox.y - pickerBox.height / 2)).toBeLessThanOrEqual(1);
     expect(await page.locator(".landing-header-actions").evaluate(element => {
       const rect = element.getBoundingClientRect();
       const brand = document.querySelector(".landing-header .landing-brand")!.getBoundingClientRect();
@@ -62,7 +61,7 @@ test("language selection persists and fits the header in every locale", async ({
   }
 });
 
-test("landing languages expand left as flags without moving the header", async ({ page }) => {
+test("landing language codes use the free space without moving the header", async ({ page }) => {
   await page.goto("/");
   await page.evaluate(() => document.fonts.ready);
   const control = picker(page);
@@ -72,45 +71,47 @@ test("landing languages expand left as flags without moving the header", async (
   await control.click();
   const menu = page.getByRole("listbox", { name: "Язык", exact: true });
   await expect(menu).toBeVisible();
-  await expect(menu.getByRole("option")).toHaveCount(3);
-  await expect(menu.locator(".language-flag")).toHaveCount(3);
+  await expect(menu.getByRole("option")).toHaveText(["RU", "EN", "ZH"]);
+  await expect(page.locator(".landing-header .language-flag")).toHaveCount(0);
   expect(await menu.evaluate(element => element.closest(".language-switcher") !== null)).toBe(true);
   const menuBox = (await menu.boundingBox())!;
   expect(menuBox.y).toBe(buttonBox.y);
-  expect(menuBox.x).toBeLessThan(buttonBox.x);
   expect(Math.abs(menuBox.x + menuBox.width - buttonBox.x - buttonBox.width)).toBeLessThan(1);
   const brandBox = (await controls.first().boundingBox())!;
-  expect(menuBox.x).toBeGreaterThanOrEqual(brandBox.x + brandBox.width + 11);
+  const precedingRight = brandBox.x + brandBox.width;
+  const available = Math.max(buttonBox.width, buttonBox.x + buttonBox.width - precedingRight - 12);
+  expect(Math.abs(menuBox.width - Math.min(3 * buttonBox.width + 8, available))).toBeLessThan(1);
+  expect(menuBox.x).toBeGreaterThanOrEqual(precedingRight);
   expect(await controls.evaluateAll(elements => elements.map(element => element.getBoundingClientRect().toJSON()))).toEqual(before);
   await expect(menu).toHaveAttribute("aria-orientation", "horizontal");
   await expect(menu).toHaveCSS("border-top-width", "0px");
   await expect(menu).toHaveCSS("box-shadow", "none");
-  await expect(menu).toHaveText("");
   await expect(page.locator(".language-menu")).toHaveCount(0);
   await expect(menu.getByRole("option", { name: "Русский", exact: true })).toHaveAttribute("aria-selected", "true");
   for (const option of await menu.getByRole("option").all()) {
     expect(await option.evaluate(element => element.getBoundingClientRect().height)).toBe(buttonBox.height);
     expect(await option.evaluate(element => element.getBoundingClientRect().width)).toBe(buttonBox.width);
     await expect(option).toHaveCSS("border-radius", "8px");
-    await expect(option.locator(".language-flag")).toHaveCSS("width", "24px");
-    await expect(option.locator(".language-flag")).toHaveCSS("height", "16px");
-    const optionBox = (await option.boundingBox())!, flagBox = (await option.locator(".language-flag").boundingBox())!;
-    expect(Math.abs(flagBox.x + flagBox.width / 2 - optionBox.x - optionBox.width / 2)).toBeLessThanOrEqual(1);
-    expect(Math.abs(flagBox.y + flagBox.height / 2 - optionBox.y - optionBox.height / 2)).toBeLessThanOrEqual(1);
   }
   expect(await menu.evaluate(element => {
     const rect = element.getBoundingClientRect();
     return rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight;
   })).toBe(true);
+  if (menuBox.width < 2 * buttonBox.width + 4) {
+    await menu.hover();
+    await page.mouse.wheel(0, buttonBox.width + 4);
+    await expect.poll(() => menu.evaluate(element => element.scrollLeft)).toBeGreaterThanOrEqual(buttonBox.width);
+  }
   await menu.getByRole("option", { name: "English", exact: true }).click();
   await expect(page.getByRole("listbox")).toHaveCount(0);
   await expect(control).toBeFocused();
   await expect(control).toHaveCSS("outline-style", "none");
-  await expect(control.locator(".language-flag")).toHaveAttribute("data-locale", "en");
+  await expect(control).toHaveText("EN");
   await expect(page.locator("html")).toHaveAttribute("lang", "en");
   await control.click();
-  await expect(page.getByRole("option", { name: "English", exact: true })).toHaveAttribute("aria-selected", "true");
-  await expect(page.getByRole("option")).toHaveCount(3);
+  const reopened = page.locator(".landing-language-switcher").getByRole("listbox");
+  await expect(reopened.getByRole("option", { name: "English", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(reopened.getByRole("option")).toHaveCount(3);
   await page.locator(".landing-header .key-icon").click();
   await expect(page.getByRole("listbox")).toHaveCount(0);
   await control.click();
@@ -136,14 +137,14 @@ test("inline language choices retain keyboard focus, navigation and dismissal", 
   await page.keyboard.press("ArrowLeft");
   await expect(page.getByRole("option", { name: "English", exact: true })).toHaveAttribute("data-active", "true");
   await page.keyboard.press("Enter");
-  await expect(control.locator(".language-flag")).toHaveAttribute("data-locale", "en");
+  await expect(control).toHaveText("EN");
   await expectKeyboardFocus(control, restingBackground);
   await page.keyboard.press("End");
   await expect(page.getByRole("option", { name: "简体中文", exact: true })).toHaveAttribute("data-active", "true");
   await page.keyboard.press("Home");
   await expect(page.getByRole("option", { name: "Русский", exact: true })).toHaveAttribute("data-active", "true");
   await page.keyboard.press("Escape");
-  await expect(control.locator(".language-flag")).toHaveAttribute("data-locale", "en");
+  await expect(control).toHaveText("EN");
   await expect(page.getByRole("listbox")).toHaveCount(0);
   await page.keyboard.press("ArrowUp");
   await page.keyboard.press("Tab");
@@ -181,7 +182,7 @@ test("inline languages remain usable during resize and scroll on narrow headers"
   await list.getByRole("option", { name: "简体中文", exact: true }).click();
   await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
   await page.setViewportSize({ width: 1024, height: 800 });
-  await expect(picker(page).locator(".language-flag")).toHaveAttribute("data-locale", "zh-CN");
+  await expect(picker(page)).toHaveText("ZH");
   await picker(page).click();
   await expect(page.getByRole("option", { name: "简体中文", exact: true })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByRole("option")).toHaveCount(3);
@@ -303,7 +304,7 @@ test("landing controls use flat actions and quiet header utilities", async ({ pa
   await expect(page.locator(".landing-header a.key-button")).toHaveAttribute("href", "/app/overview");
 });
 
-test("Hosted flag sits beside theme, preserves locale and fits both workspaces", async ({ page }) => {
+test("Hosted language code sits beside theme, preserves locale and fits both workspaces", async ({ page }) => {
   for (const path of ["/app/overview", "/admin/overview", "/preview.html?page=keys"]) {
     await page.goto(path);
     const theme = page.getByRole("button", { name: /^(Тёмная|Светлая) тема$/ });
@@ -322,13 +323,13 @@ test("Hosted flag sits beside theme, preserves locale and fits both workspaces",
     })).toBe(true);
     expect(await page.locator(".relay-content").evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
     await chooseLanguage(page, "en", "English");
-    const flag = page.locator(".language-roller-trigger .language-flag");
-    await expect(flag).toHaveAttribute("data-locale", "en");
-    await expect(flag).toHaveCSS("width", "24px");
-    await expect(flag).toHaveCSS("height", "16px");
+    const code = page.locator(".language-roller-trigger .language-code");
+    await expect(code).toHaveAttribute("data-locale", "en");
+    await expect(code).toHaveText("EN");
+    await expect(page.locator(".hosted-tools .language-flag")).toHaveCount(0);
     await expect(page.locator(".hosted-app")).toHaveAttribute("lang", "en");
     await page.reload();
-    await expect(flag).toHaveAttribute("data-locale", "en");
+    await expect(code).toHaveAttribute("data-locale", "en");
     await chooseLanguage(page, "ru", "Русский");
     await expect(page.getByRole("button", { name: "Настройки", exact: true, includeHidden: true })).toHaveCount(0);
     await picker(page).press("Space");

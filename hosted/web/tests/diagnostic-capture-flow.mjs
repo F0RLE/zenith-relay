@@ -1,14 +1,14 @@
 import { expect } from "@playwright/test";
 import { readFixture } from "../../test-support/files.mjs";
 import { join } from "node:path";
-import { forkOwnerSession, ownerAssertion } from "./owner-session.mjs";
+import { forkOwnerSession, recentOwnerConfirmation } from "./owner-session.mjs";
 
 export async function checkCapture({ owner, a, b, origin, api, ownerRead, issue, wait, exchange }) {
   await wait("capture-request");
   const target = readFixture(exchange, "capture-request");
   const path = api + "admin/operations/diagnostic-sessions";
   const options = path + "/options";
-  const verify = data => `${path}/${data.ceremony_id}/verify`;
+  const verify = data => `${path}/${data.confirmation_id}/verify`;
   const http = owner.context().request;
   const previousPreferences = await owner.evaluate(() => [localStorage.getItem("relay-hosted-theme"),
     localStorage.getItem("relay-hosted-locale")]);
@@ -19,11 +19,7 @@ export async function checkCapture({ owner, a, b, origin, api, ownerRead, issue,
   const post = (url, data, { client = http, token = csrf, from = origin } = {}) =>
     client.post(url, { data, headers: { Origin: from, "X-Relay-CSRF": token } });
   const send = body => post(path, body);
-  const prepare = async body => {
-    const r = await post(options, body);
-    expect(r.status()).toBe(200);
-    return (await r.json()).data;
-  };
+  const prepare = async body => recentOwnerConfirmation(await post(options, body));
   try {
     expect((await fetch(path)).status).toBe(401);
     for (const client of [a.context().request, b.context().request]) {
@@ -39,20 +35,18 @@ export async function checkCapture({ owner, a, b, origin, api, ownerRead, issue,
     }
     const withoutProof = await send(command);
     expect(withoutProof.status()).toBe(403);
-    expect((await withoutProof.json()).error.code).toBe("fresh_passkey_required");
+    expect((await withoutProof.json()).error.code).toBe("owner_confirmation_required");
     const original = await prepare(command);
-    const proof = await ownerAssertion(owner, original.options);
     const earlier = await previous.request.get(api + "admin/overview");
     expect(earlier.status()).toBe(200);
-    const foreign = await post(verify(original), proof, {
+    const foreign = await post(verify(original), {}, {
       client: previous.request, token: (await earlier.json()).data.csrf_token,
     });
     expect(foreign.status()).toBe(409);
-    expect((await foreign.json()).error.code).toBe("passkey_ceremony_expired");
-    const changed = await prepare({ ...command, reason: "pending_outcome", seconds: 30 });
-    const wrong = await post(verify(changed), proof);
+    expect((await foreign.json()).error.code).toBe("owner_confirmation_expired");
+    const wrong = await post(verify(original), { reason: "pending_outcome", seconds: 30 });
     expect(wrong.status()).toBe(400);
-    expect((await wrong.json()).error.code).toBe("invalid_credential");
+    expect((await wrong.json()).error.code).toBe("owner_totp_invalid");
     expect((await (await http.get(path)).json()).data.items).toEqual([]);
   } finally { await previous.close(); }
 
@@ -79,13 +73,14 @@ export async function checkCapture({ owner, a, b, origin, api, ownerRead, issue,
   const plan = owner.waitForRequest(r => r.url() === options);
   const verifyRoute = `${path}/*/verify`;
   const committed = async route => {
+    expect(route.request().postDataJSON()).toEqual({});
     const response = await route.fetch();
     expect(response.status()).toBe(200);
     ack = (await response.json()).data.session;
     await response.dispose();
     const replay = await post(route.request().url(), route.request().postDataJSON());
     expect(replay.status()).toBe(409);
-    expect((await replay.json()).error.code).toBe("passkey_ceremony_expired");
+    expect((await replay.json()).error.code).toBe("owner_confirmation_expired");
     await route.abort("failed");
   };
   await owner.route(verifyRoute, committed, { times: 1 });

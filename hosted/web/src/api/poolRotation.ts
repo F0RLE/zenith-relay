@@ -1,7 +1,6 @@
-import { control, record, uuidText } from "./control";
-import { confirmSupplyAction } from "./ownerSession";
+import { applyOwnerCommand, control, record, uuidText } from "./control";
 
-export type PoolMode = "automatic" | "failover";
+export type PoolMode = "automatic" | "round_robin" | "failover";
 type RotationMember = { source_id: string; label: string; paused: boolean };
 export type PoolRotation = {
   scope_id: string; revision: string; mode: PoolMode; members: RotationMember[];
@@ -16,7 +15,11 @@ const uuid = (v: unknown): v is string => typeof v === "string" && v.length === 
   && uuidText.test(v) && v !== "00000000-0000-0000-0000-000000000000";
 
 export function isPoolMode(value: unknown): value is PoolMode {
-  return value === "automatic" || value === "failover";
+  return value === "automatic" || isOrderedPoolMode(value);
+}
+
+export function isOrderedPoolMode(value: unknown): value is Exclude<PoolMode, "automatic"> {
+  return value === "round_robin" || value === "failover";
 }
 
 export function parsePoolRotation(data: Record<string, unknown>): PoolRotation {
@@ -38,5 +41,5 @@ export async function readPoolRotation(signal: AbortSignal) {
 }
 
 export function changePoolRotation(csrf: string, command: PoolRotationChange) {
-  return confirmSupplyAction(path, csrf, command);
+  return applyOwnerCommand(path, csrf, command);
 }

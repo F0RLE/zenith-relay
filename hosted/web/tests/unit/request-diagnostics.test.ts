@@ -27,6 +27,17 @@ test("owner diagnostic preserves exact identity and never infers origin from HTT
   ]) expect(() => readOwnerDiagnostic({ ...observation, ...fields }, request)).toThrow();
 });
 
+test("provider WebSocket expiry is an interruption, not an HTTP response", () => {
+  expect(readOwnerDiagnostic({
+    ...observation, attempt_id: event, code: "upstream_websocket_connection_limit",
+    origin: "provider", category: "protocol", summary_key: "diagnostics.upstreamWebsocketLimit",
+    cause_status: "confirmed", evidence: { http_status: null },
+  }, request)).toMatchObject({
+    attempt: event, origin: "provider", summary: "diagnostics.upstreamWebsocketLimit",
+    status: null, causeUnknown: false,
+  });
+});
+
 test("all diagnostic selectors round-trip, and rows must carry the matching observation", () => {
   const view = { errors: true, window: { from: at, to: at + 100 }, stage: "upstream_read", origin: "provider",
     category: "unknown", severity: "warning", code: "upstream_status" };

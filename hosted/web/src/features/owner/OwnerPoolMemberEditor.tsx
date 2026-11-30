@@ -1,5 +1,5 @@
 import { useId, useState } from "react";
-import { groupModels } from "../../../../../desktop/frontend/src/features/relay/modelGroups";
+import { groupModels } from "../../../../../shared/frontend/modelCatalog";
 import { Dialog } from "../../components/Dialog";
 import { ChevronDown, Pause, Search, Wallet } from "../../components/Icons";
 import { useLocale } from "../../i18n/LocaleProvider";
@@ -28,7 +28,7 @@ export function OwnerPoolMemberEditor({ member, change, onClose }: {
     onClose();
   };
   return <Dialog title={t("pool.editMember")} className="owner-member-dialog" onClose={onClose}>
-    <div className="owner-member-identity"><span title={member.name}>{member.name}</span><small>{t("common.account")}</small></div>
+    <div className="owner-member-identity"><span data-relay-tooltip={member.name}>{member.name}</span><small>{t("common.account")}</small></div>
     <div className="owner-member-tabs relay-tabs" role="tablist" aria-label={t("pool.editMember")} onKeyDown={event => {
       if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
       event.preventDefault();

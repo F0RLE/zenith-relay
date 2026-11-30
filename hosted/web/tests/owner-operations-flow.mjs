@@ -27,10 +27,13 @@ export async function checkOwnerOperations({ owner, a, b, origin, api, issue, wa
   const response = await http.get(events);
   expect(response.status()).toBe(200);
   expect(response.headers()["cache-control"]).toBe("no-store");
-  expect((await response.json()).data.items).toEqual([
+  const failures = (await response.json()).data.items;
+  expect(failures).toEqual([
     { id: expect.stringMatching(/^\d+$/), job: "request_reconciliation", code: "job_failed",
-      first_at_ms: expect.any(Number), last_at_ms: expect.any(Number), observations: 1 },
+      first_at_ms: expect.any(Number), last_at_ms: expect.any(Number), observations: expect.any(Number) },
   ]);
+  expect(failures[0].observations).toBeGreaterThanOrEqual(2);
+  expect(failures[0].last_at_ms).toBeGreaterThan(failures[0].first_at_ms);
   issue("operations-failure-seen");
   await wait("operations-recovered");
   await refresh.click();

@@ -1,6 +1,8 @@
 import { useRef, useState } from "react";
+import { noticeFields } from "../../api/notices";
 import { Bell, Plus } from "../../components/Icons";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { NoticeBody } from "../notifications/NoticeBody";
 import { NoticeFields } from "./NoticeFields";
 import "./owner-notifications.css";
 
@@ -18,6 +20,7 @@ export function OwnerNotificationsPage() {
   const createButton = useRef<HTMLButtonElement>(null);
   const editButtons = useRef(new Map<string, HTMLButtonElement>());
   const returnTo = useRef<string | null>(null);
+  const fields = editor ? noticeFields(editor.title, editor.message) : undefined;
 
   function finishEditor() {
     const target = returnTo.current;
@@ -36,11 +39,10 @@ export function OwnerNotificationsPage() {
     </header>
     <div className="owner-notices-surface">
       <div className="owner-notices-toolbar"><span><Bell aria-hidden="true" />{t("ownerNotices.allUsers")}</span><span className="owner-notices-state">{t("ownerNotices.drafts")}</span></div>
-      <p className="owner-notices-boundary" role="note">{t("ownerNotices.previewOnly")}</p>
       {editor ? <form className="owner-notice-editor" aria-label={t("ownerNotices.editor")} onSubmit={event => {
         event.preventDefault();
-        const next = { ...editor, title: editor.title.trim(), message: editor.message.trim() };
-        if (!next.title || !next.message) return;
+        if (!fields) return;
+        const next = { ...editor, ...fields };
         setDrafts(current => current.some(item => item.id === next.id) ? current.map(item => item.id === next.id ? next : item) : [next, ...current]);
         finishEditor();
       }}>
@@ -49,14 +51,14 @@ export function OwnerNotificationsPage() {
           <p id="owner-notice-delivery">{t("ownerNotices.deliveryUnavailable")}</p>
           <div className="owner-notice-actions">
             <button type="button" className="relay-button" onClick={finishEditor}>{t("common.cancel")}</button>
-            <button type="submit" className="relay-button" disabled={!editor.title.trim() || !editor.message.trim()}>{t("ownerNotices.saveDraft")}</button>
+            <button type="submit" className="relay-button" disabled={!fields}>{t("ownerNotices.saveDraft")}</button>
             <button type="button" className="relay-button primary" disabled aria-describedby="owner-notice-delivery">{t("ownerNotices.send")}</button>
           </div>
         </div>
       </form> : drafts.length === 0 ? <div className="owner-notices-empty"><Bell aria-hidden="true" /><h2>{t("ownerNotices.empty")}</h2></div> : <ul className="owner-notice-list" aria-label={t("ownerNotices.drafts")}>
         {drafts.map(draft => <li key={draft.id}>
           <article className="owner-notice-row" aria-label={draft.title}>
-            <div className="owner-notice-copy"><h2>{draft.title}</h2><p>{draft.message}</p><span className="owner-notice-draft-label">{t("ownerNotices.draft")}</span></div>
+            <div className="owner-notice-copy"><h2 dir="auto">{draft.title}</h2><NoticeBody message={draft.message} /><span className="owner-notice-draft-label">{t("ownerNotices.draft")}</span></div>
             <div className="owner-notice-actions">
               {deleting === draft.id ? <><span className="owner-notice-delete-question">{t("ownerNotices.deleteQuestion")}</span><button type="button" className="relay-button" onClick={() => { setDeleting(null); requestAnimationFrame(() => editButtons.current.get(draft.id)?.focus()); }}>{t("common.cancel")}</button><button type="button" className="relay-button owner-notice-delete" onClick={() => { setDrafts(current => current.filter(item => item.id !== draft.id)); setDeleting(null); requestAnimationFrame(() => createButton.current?.focus()); }}>{t("ownerNotices.delete")}</button></> : <><button ref={node => { if (node) editButtons.current.set(draft.id, node); else editButtons.current.delete(draft.id); }} type="button" className="relay-button" onClick={() => { returnTo.current = draft.id; setEditor({ ...draft }); }}>{t("common.edit")}</button><button type="button" className="relay-button" onClick={() => setDeleting(draft.id)}>{t("ownerNotices.delete")}</button></>}
             </div>

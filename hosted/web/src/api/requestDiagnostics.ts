@@ -1,4 +1,4 @@
-import { record, uuidText } from "./control";
+import { isUnixMillis, isUuid, record } from "./control";
 import type { MessageKey } from "../i18n/types";
 
 export const diagnosticStages = {
@@ -22,12 +22,13 @@ const messages = [
   "diagnostics.readTimeout", "diagnostics.terminalMissing", "diagnostics.responseLimit", "diagnostics.responseInvalid",
   "diagnostics.upstreamFailed", "diagnostics.streamDeadline", "diagnostics.deliveryClosed", "diagnostics.deliveryBackpressure",
   "diagnostics.evidenceUnavailable", "diagnostics.settlementDeferred",
+  "diagnostics.geminiContinuationUnavailable", "diagnostics.upstreamParentMissing", "diagnostics.messagesOverloaded",
+  "diagnostics.upstreamWebsocketLimit",
 ] as const satisfies readonly MessageKey[];
 const fail = (): never => { throw new Error("Invalid request diagnostic"); };
 const member = <T extends string>(v: unknown, values: readonly T[]): v is T => typeof v === "string" && values.includes(v as T);
-const timestamp = (v: unknown): number =>
-  typeof v === "number" && Number.isSafeInteger(v) && v > 0 && v <= 253402300799999 ? v : fail();
-const reference = (v: unknown): string => typeof v === "string" && uuidText.test(v) ? v : fail();
+const timestamp = (v: unknown): number => isUnixMillis(v) ? v : fail();
+const reference = (v: unknown): string => isUuid(v) ? v : fail();
 
 export function readOwnerDiagnostic(v: unknown, request: string) {
   if (!record(v) || v.diagnostic_version !== 1 || v.request_id !== request || v.correlation_id !== request

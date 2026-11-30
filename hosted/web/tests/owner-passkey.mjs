@@ -78,6 +78,16 @@ try {
     await waitForServer();
     const { checkOwnerPasskeys } = await import("./owner-passkeys-flow.mjs");
     await checkOwnerPasskeys(browser, origin, page, authenticators.get(page));
+  } else if (mode === "owner-totp") {
+    expect(await prove(page)).toBe(200);
+    await waitForServer();
+    const { checkOwnerTotp } = await import("./owner-totp-flow.mjs");
+    await checkOwnerTotp({ browser, origin, page, exchange: otherOrigin });
+  } else if (mode === "owner-federation") {
+    expect(await prove(page)).toBe(200);
+    await waitForServer();
+    const { checkOwnerFederation } = await import("./owner-federation-flow.mjs");
+    await checkOwnerFederation({ browser, origin, page });
   } else if (sourceCopy) {
     expect(await prove(page)).toBe(200);
     const { checkSourceCopy } = await import("./source-copy.mjs");

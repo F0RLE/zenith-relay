@@ -1,9 +1,11 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
+import { observeOverlayPosition } from "../../../../shared/frontend/observeOverlayPosition";
 import { Calendar, ChevronDown, ChevronLeft, ChevronRight, ChevronUp } from "./Icons";
 import { calendarDate, calendarDays, calendarWeekStart, displayCalendarDate, moveCalendarDays, moveCalendarMonths, parseCalendarInput, todayCalendarISO } from "./calendar-date";
 import { useLocale } from "../i18n/LocaleProvider";
+import { observeOutsideInteraction } from "./observeOutsideInteraction";
 import "./date-picker.css";
 
 export function DatePicker({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
@@ -100,19 +102,14 @@ export function DatePicker({ label, value, onChange }: { label: string; value: s
       popup.style.visibility = "visible";
     };
     place();
-    window.addEventListener("resize", place);
-    window.addEventListener("scroll", place, true);
-    window.visualViewport?.addEventListener("resize", place);
-    window.visualViewport?.addEventListener("scroll", place);
-    const resize = new ResizeObserver(place);
-    if (field.current) resize.observe(field.current);
-    if (input.current?.form) resize.observe(input.current.form);
+    const stopTracking = observeOverlayPosition(place, field.current, input.current?.form);
+    const viewport = window.visualViewport;
+    viewport?.addEventListener("resize", place);
+    viewport?.addEventListener("scroll", place);
     return () => {
-      resize.disconnect();
-      window.removeEventListener("resize", place);
-      window.removeEventListener("scroll", place, true);
-      window.visualViewport?.removeEventListener("resize", place);
-      window.visualViewport?.removeEventListener("scroll", place);
+      stopTracking();
+      viewport?.removeEventListener("resize", place);
+      viewport?.removeEventListener("scroll", place);
     };
   }, [open, view]);
 
@@ -126,16 +123,7 @@ export function DatePicker({ label, value, onChange }: { label: string; value: s
 
   useEffect(() => {
     if (!open) return;
-    const dismiss = (event: Event) => {
-      const target = event.target as Node;
-      if (!field.current?.contains(target) && !panel.current?.contains(target)) setOpen(false);
-    };
-    document.addEventListener("pointerdown", dismiss);
-    document.addEventListener("focusin", dismiss);
-    return () => {
-      document.removeEventListener("pointerdown", dismiss);
-      document.removeEventListener("focusin", dismiss);
-    };
+    return observeOutsideInteraction(() => setOpen(false), [field, panel], { events: ["pointerdown", "focusin"] });
   }, [open]);
 
   function move(next: string, focus = false) {

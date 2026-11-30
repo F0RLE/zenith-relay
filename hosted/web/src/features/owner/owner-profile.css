@@ -1,0 +1,37 @@
+.owner-profile {
+  display: grid;
+  gap: var(--space-3);
+  inline-size: min(100%, 38rem);
+  min-inline-size: 0;
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--panel-radius);
+  background: var(--surface);
+}
+.owner-profile > h2 {
+  margin: 0;
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 550;
+}
+.owner-profile-note {
+  margin: 0;
+  color: var(--secondary);
+  font-size: 14px;
+  line-height: 1.5;
+}
+.owner-profile-exit {
+  border-block-start: 1px solid var(--border);
+  padding-block-start: var(--space-2);
+}
+.hosted-app .owner-profile-exit .button {
+  min-block-size: 44px;
+  padding-inline: var(--space-2);
+  gap: var(--space-2);
+}
+.owner-profile-error { color: var(--error); }
+.hosted-app .sign-out-dialog .danger-button[aria-disabled="true"] { opacity: .55; cursor: wait; }
+
+@media (max-width: 639px) {
+  .owner-profile { padding-inline: var(--space-4); }
+}

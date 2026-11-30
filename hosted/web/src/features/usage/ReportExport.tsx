@@ -3,7 +3,7 @@ import { ControlError } from "../../api/control";
 import { downloadUsageReport, type UsageFilter } from "../../api/usageReport";
 import { Download } from "../../components/Icons";
 import { useLocale } from "../../i18n/LocaleProvider";
-import { reportErrorLabel } from "./ReportTools";
+import { reportErrorLabel, reportReadError } from "./ReportTools";
 
 export function ReportExport({ filter }: { filter: UsageFilter }) {
   const { t } = useLocale();
@@ -34,7 +34,7 @@ export function ReportExport({ filter }: { filter: UsageFilter }) {
     } catch (e) {
       if (controller.signal.aborted) return;
       if (e instanceof ControlError && e.status === 401) location.replace("/login");
-      else setError(e instanceof ControlError ? e.code ?? "unavailable" : "unavailable");
+      else setError(reportReadError(e));
     } finally {
       request.current = null;
       if (!controller.signal.aborted) setBusy(false);

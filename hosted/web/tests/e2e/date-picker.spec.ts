@@ -1,10 +1,11 @@
 import { expect, test } from "@playwright/test";
 import type { Page } from "@playwright/test";
+import { chooseKeyAction } from "./key-actions";
 
 async function editor(page: Page, mode: "create" | "edit" = "edit") {
   await page.goto("/app/keys");
   if (mode === "create") await page.locator(".page-heading").getByRole("button", { name: "Создать ключ", exact: true }).click();
-  else await page.getByRole("row", { name: "Editor", exact: true }).getByRole("button", { name: "Изменить", exact: true }).click();
+  else await chooseKeyAction(page.getByRole("row", { name: "Editor", exact: true }), "Изменить");
   const form = page.getByRole("form", { name: mode === "create" ? "Создать ключ" : "Настройки ключа", exact: true });
   const input = form.getByLabel("Действует до", { exact: true });
   const trigger = form.getByRole("button", { name: "Открыть календарь: Действует до", exact: true });
@@ -24,15 +25,15 @@ test("create chooses leap day and edit clears expiry back to account policy", as
   await form.getByRole("button", { name: "Создать ключ", exact: true }).click();
   await page.getByRole("button", { name: "Готово", exact: true }).click();
   const row = page.getByRole("row", { name: "Календарь", exact: true });
-  await expect(row.locator(".key-policy-cell .key-cell-value").last()).toHaveText("29.02.2028");
-  await row.getByRole("button", { name: "Изменить", exact: true }).click();
+  await expect(row.locator(".key-policy")).toHaveText("До 29.02.2028");
+  await chooseKeyAction(row, "Изменить");
   const edit = page.getByRole("form", { name: "Настройки ключа", exact: true });
   await expect(edit.getByLabel("Действует до", { exact: true })).toHaveValue("29.02.2028");
   await edit.getByRole("button", { name: "Открыть календарь: Действует до", exact: true }).click();
   await calendar.getByRole("button", { name: "Очистить дату", exact: true }).click();
   await expect(edit.getByLabel("Действует до", { exact: true })).toHaveValue("");
   await edit.getByRole("button", { name: "Сохранить", exact: true }).click();
-  await expect(row.locator(".key-policy-cell .key-cell-value").last()).toHaveText("По правилам кабинета");
+  await expect(row.locator(".key-policy")).toHaveText("По настройкам проекта");
 });
 
 test("calendar keyboard crosses months and years without submitting the editor", async ({ page }) => {
@@ -93,7 +94,7 @@ test("manual entry rejects impossible dates and clicking adjacent-month days wor
   await calendar.locator('[data-date="2028-03-01"]').click();
   await expect(input).toHaveValue("01.03.2028");
   await form.getByRole("button", { name: "Сохранить", exact: true }).click();
-  await expect(page.getByRole("row", { name: "Editor", exact: true }).locator(".key-policy-cell .key-cell-value").last()).toHaveText("01.03.2028");
+  await expect(page.getByRole("row", { name: "Editor", exact: true }).locator(".key-policy")).toHaveText("До 01.03.2028");
 });
 
 test("calendar matches both themes and fits the viewport without clipping or scroll lock", async ({ page }, testInfo) => {
@@ -195,7 +196,7 @@ test("clickable month heading selects months and years inside the same popup", a
   await calendar.locator('[data-date="2030-02-15"]').click();
   await expect(input).toHaveValue("15.02.2030");
   await form.getByRole("button", { name: "Сохранить", exact: true }).click();
-  await expect(page.getByRole("row", { name: "Editor", exact: true }).locator(".key-policy-cell .key-cell-value").last()).toHaveText("15.02.2030");
+  await expect(page.getByRole("row", { name: "Editor", exact: true }).locator(".key-policy")).toHaveText("До 15.02.2030");
 });
 
 test("period selection keeps arrow navigation and Escape returns one level at a time", async ({ page }) => {

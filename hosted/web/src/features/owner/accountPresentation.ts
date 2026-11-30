@@ -1,8 +1,7 @@
-// Pure Desktop presentation logic only. Never import its store, commands or IPC.
-import { buildAccountValueProjection, estimateRemainingApiEquivalent, formatAccountPayback, formatRemainingApiEquivalent } from "../../../../../desktop/frontend/src/features/relay/accountEconomics";
-import { formatAccountValueMicroUsd } from "../../../../../desktop/frontend/src/features/relay/poolFormatting";
-import { formatDetailedRemainingTime, formatWindowDuration, isFastSupplementalQuota } from "../../../../../desktop/frontend/src/features/relay/quotaFormatting";
-import type { ApiEquivalentSummary, QuotaSnapshot, QuotaWindow, QuotaWindowUsage } from "../../../../../desktop/frontend/src/features/relay/api/types";
+import { accountPaybackRatio, buildAccountValueProjection, createRemainingValueTotals, estimateRemainingApiEquivalent, formatAccountPayback, formatAccountValueMicroUsd, formatRemainingApiEquivalent } from "../../../../../shared/frontend/accountEconomics";
+import { formatDetailedRemainingTime, formatWindowDuration, isFastSupplementalQuota } from "../../../../../shared/frontend/quotaFormatting";
+import type { ApiEquivalentSummary } from "../../../../../shared/frontend/pricing";
+import type { QuotaSnapshot, QuotaWindow, QuotaWindowUsage } from "../../../../../shared/frontend/quota";
 import { defaultLocale, translate } from "../../i18n/catalog";
 import type { Locale } from "../../i18n/catalog";
 import type { MessageKey } from "../../i18n/types";
@@ -63,39 +62,29 @@ export function ownerAccountValue(account: OwnerAccountPresentation | undefined,
 export function ownerAccountTotals(accounts: readonly { id: string; account?: OwnerAccountPresentation }[], nowMs: number, locale: Locale = defaultLocale) {
   let used = 0, usageCount = 0, usageApproximate = false;
   let purchase = 0, recovered = 0, purchaseCount = 0, paybackApproximate = false;
-  const ledgers = new Set<string>();
-  const remaining = new Map<string, { microUsd: number; approximate: boolean; observedAt: number }>();
+  const remaining = createRemainingValueTotals();
   for (const { id, account } of accounts) {
-    const ledger = account?.quotaWindowUsage?.ledgerKey;
-    const key = ledger ? `ledger:${ledger}` : `account:${id}`;
-    ledgers.add(key);
-    const estimate = estimateRemainingApiEquivalent(account?.quota, account?.quotaWindowUsage, nowMs);
-    if (estimate) {
-      const observedAt = account?.quotaWindowUsage?.observedAtMs ?? 0;
-      if (!remaining.has(key) || observedAt > remaining.get(key)!.observedAt) remaining.set(key, { ...estimate, observedAt });
-    }
+    const evidence = account?.quotaWindowUsage;
+    const estimate = estimateRemainingApiEquivalent(account?.quota, evidence, nowMs);
+    remaining.observe(id, evidence?.ledgerKey, estimate, evidence?.observedAtMs ?? 0);
     if (!account?.apiEquivalent) continue;
+    const { apiEquivalent: usage, purchaseCostMicroUsd: cost } = account;
     usageCount += 1;
-    used += account.apiEquivalent.microUsd;
-    usageApproximate ||= account.apiEquivalent.unpricedTokens > 0;
-    const value = buildAccountValueProjection(account.apiEquivalent, account.quota, account.quotaWindowUsage, account.purchaseCostMicroUsd, nowMs);
-    if (value.purchaseCostMicroUsd == null || !Number.isSafeInteger(value.purchaseCostMicroUsd) || value.purchaseCostMicroUsd < 0 || value.payback == null) continue;
-    purchase += value.purchaseCostMicroUsd;
-    recovered += account.apiEquivalent.microUsd;
+    used += usage.microUsd;
+    usageApproximate ||= usage.unpricedTokens > 0;
+    if (cost == null || !Number.isSafeInteger(cost) || accountPaybackRatio(usage, cost) == null) continue;
+    purchase += cost;
+    recovered += usage.microUsd;
     purchaseCount += 1;
-    paybackApproximate ||= value.approximate;
+    paybackApproximate ||= usage.unpricedTokens > 0;
   }
-  const estimates = [...remaining.values()];
-  const remainingEstimate = estimates.length ? {
-    microUsd: estimates.reduce((sum, value) => sum + value.microUsd, 0),
-    approximate: estimates.length < ledgers.size || estimates.some(value => value.approximate),
-  } : null;
+  const { knownLedgers: remainingCount, totalLedgers: remainingTotalCount, estimate: remainingEstimate } = remaining.summary();
   const payback = purchase > 0 ? recovered / purchase : null;
   return {
     used: usageCount ? formatAccountValueMicroUsd(used, locale, usageApproximate || usageCount < accounts.length) : "—",
     remaining: formatRemainingApiEquivalent(remainingEstimate, locale),
     payback: formatAccountPayback(payback, locale, paybackApproximate || purchaseCount < accounts.length),
     paid: payback != null && payback >= 1,
-    usageCount, remainingCount: estimates.length, remainingTotalCount: ledgers.size, purchaseCount, accountCount: accounts.length,
+    usageCount, remainingCount, remainingTotalCount, purchaseCount, accountCount: accounts.length,
   };
 }

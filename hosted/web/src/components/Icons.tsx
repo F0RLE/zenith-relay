@@ -48,6 +48,17 @@ export const Cable = glyph("connection", <>
   <rect x="10.5" y="7.5" width="5" height="5" rx="1.5" />
   <path d="M15.5 10H18" />
 </>);
+export const Network = glyph("proxy", <>
+  <rect x="8" y="2.5" width="4" height="4" rx="1" />
+  <rect x="2.5" y="13.5" width="4" height="4" rx="1" />
+  <rect x="13.5" y="13.5" width="4" height="4" rx="1" />
+  <path d="M10 6.5v4m-5.5 3v-3h11v3" />
+</>);
+export const Globe = glyph("connection-check", <>
+  <circle cx="10" cy="10" r="7.5" />
+  <ellipse cx="10" cy="10" rx="3.3" ry="7.5" />
+  <path d="M2.5 10h15" />
+</>);
 export const Cloud = glyph("provider", <path d="M5 15.5a4 4 0 0 1-.5-8A5 5 0 0 1 14 6a4.8 4.8 0 0 1 1 9.5Z" />);
 export const Server = glyph("api-source", <><rect x="2.5" y="2.5" width="15" height="6" rx="1.5" /><rect x="2.5" y="11.5" width="15" height="6" rx="1.5" /><path d="M5.5 5.5h.5m-.5 9h.5" /></>);
 export const Pencil = glyph("edit", <><path d="m12.5 3.5 4 4M3 13l9.8-9.8a2.8 2.8 0 0 1 4 4L7 17l-4 1Z" /><path d="m3 13 4 4" /></>);
@@ -62,16 +73,16 @@ export const UserRound = glyph("user", <>
   <circle cx="10" cy="6" r="3.5" />
   <path d="M3.5 17.5v-1a5 5 0 0 1 5-5h3a5 5 0 0 1 5 5v1" />
 </>);
-export const ShieldCheck = glyph("security", <>
-  <path d="M10 2 3 4.5v5c0 4 3.5 6.8 7 8.5 3.5-1.7 7-4.5 7-8.5v-5zM6.5 9.5 9 12l4.5-5" />
-</>);
-export const ClipboardList = glyph("audit", <>
-  <path d="M6.5 4H4a1.5 1.5 0 0 0-1.5 1.5v11A1.5 1.5 0 0 0 4 18h12a1.5 1.5 0 0 0 1.5-1.5v-11A1.5 1.5 0 0 0 16 4h-2.5M6 10h8M6 14h5" />
-  <rect x="6.5" y="2" width="7" height="4" rx="1.5" />
-</>);
+const shieldOutline = "M10 2 3 4.5v5c0 4 3.5 6.8 7 8.5 3.5-1.7 7-4.5 7-8.5v-5z";
+export const Shield = glyph("protection", <path d={shieldOutline} />);
+export const ShieldCheck = glyph("security", <path d={`${shieldOutline}M6.5 9.5 9 12l4.5-5`} />);
+export const LogIn = glyph("sign-in", <path d="M12 3h5v14h-5M3 10h10m-4-4 4 4-4 4" />);
 export const LogOut = glyph("sign-out", <>
   <path d="M8 3H4.5A1.5 1.5 0 0 0 3 4.5v11A1.5 1.5 0 0 0 4.5 17H8M8 10h10m-3.5-3.5L18 10l-3.5 3.5" />
 </>);
+export const FileText = glyph("notes", <path d="M11.5 2.5H5A1.5 1.5 0 0 0 3.5 4v12A1.5 1.5 0 0 0 5 17.5h10a1.5 1.5 0 0 0 1.5-1.5V7.5l-5-5Zm0 0v5h5M7 10.5h6M7 14h6" />);
+export const Eye = glyph("show", <><path d="M2 10C4 6.5 6.7 5 10 5s6 1.5 8 5c-2 3.5-4.7 5-8 5s-6-1.5-8-5Z" /><circle cx="10" cy="10" r="2" /></>);
+export const EyeOff = glyph("hide", <path d="M3 3l14 14M8 5.2c.6-.1 1.3-.2 2-.2 3.3 0 6 1.5 8 5a12 12 0 0 1-2 2.6M5.2 6.8A13 13 0 0 0 2 10c2 3.5 4.7 5 8 5 1 0 2-.2 3-.5" />);
 
 // Utilities and actions use the same optical weight as the navigation.
 export const Menu = glyph("menu", <path d="M3 5h14M3 10h10M3 15h14" />);
@@ -87,12 +98,22 @@ export const Calendar = glyph("calendar", <>
   <rect x="2.5" y="4" width="15" height="13.5" rx="2.5" />
   <path d="M6.5 2v4M13.5 2v4M2.5 8.5h15M6.5 12h2M11.5 12h2" />
 </>);
+export const CalendarClock = glyph("subscription-expiry", <>
+  <path d="M9 17.5H5A2.5 2.5 0 0 1 2.5 15V6.5A2.5 2.5 0 0 1 5 4h10a2.5 2.5 0 0 1 2.5 2.5V9M6.5 2v4M13.5 2v4M2.5 8.5h15" />
+  <circle cx="14" cy="14" r="4" />
+  <path d="M14 12v2h1.5" />
+</>);
 export const Search = glyph("search", <><circle cx="8.5" cy="8.5" r="5.5" /><path d="m12.5 12.5 4.5 4.5" /></>);
+export const Mail = glyph("email", <>
+  <rect x="2.5" y="4.5" width="15" height="11" rx="2" />
+  <path d="m3 6 7 5 7-5" />
+</>);
 export const Copy = glyph("copy", <>
   <rect x="6.5" y="6.5" width="11" height="11" rx="2.5" />
   <path d="M3.5 13.5H3A1.5 1.5 0 0 1 1.5 12V3A1.5 1.5 0 0 1 3 1.5h9A1.5 1.5 0 0 1 13.5 3v.5" />
 </>);
 export const Download = glyph("download", <path d="M10 2.5v10m-3.5-3.5 3.5 3.5 3.5-3.5M3 13.5v3A1.5 1.5 0 0 0 4.5 18h11a1.5 1.5 0 0 0 1.5-1.5v-3" />);
+export const Upload = glyph("upload", <path d="M10 12.5v-10m-3.5 3.5L10 2.5 13.5 6M3 13.5v3A1.5 1.5 0 0 0 4.5 18h11a1.5 1.5 0 0 0 1.5-1.5v-3" />);
 export const RefreshCw = glyph("refresh", <path d="M16.5 7A7 7 0 0 0 4 5l-1.5 2m0-4v4h4M3.5 13A7 7 0 0 0 16 15l1.5-2m0 4v-4h-4" />);
 export const RotateCcw = glyph("reset", <path d="M3 8a7 7 0 1 1 1 7M3 3.5V8h4.5M10 6v4l2.5 1.5" />);
 export const SlidersHorizontal = glyph("filters", <>
@@ -119,6 +140,7 @@ export const ArrowUpRight = glyph("arrow-up-right", <path d="M5 15 15 5M5 5h10v1
 export const ArrowRight = glyph("arrow-right", <path d="M3 10h14m-6-6 6 6-6 6" />);
 export const ArrowUp = glyph("arrow-up", <path d="M10 17V3m-6 6 6-6 6 6" />);
 export const ArrowDown = glyph("arrow-down", <path d="M10 3v14m-6-6 6 6 6-6" />);
+export const ArrowUpDown = glyph("sort", <path d="M6 17V3M2.5 6.5 6 3l3.5 3.5M14 3v14m-3.5-3.5L14 17l3.5-3.5" />);
 export const ListOrdered = glyph("ordered-list", <><path d="M8 5h9M8 10h9M8 15h9M2.5 3.5H4V7M2.5 12.5c0-2 3-2 3-.2 0 1.2-3 2.1-3 4h3" /></>);
 export const Sparkles = glyph("automatic", <><path d="m11 3 1.8 5.2L18 10l-5.2 1.8L11 17l-1.8-5.2L4 10l5.2-1.8Z" /><path d="M4 2v4M2 4h4" /></>);
 export const GripVertical = glyph("reorder", <>{[5, 10, 15].map(y => <g key={y}><circle cx="7" cy={y} r=".8" fill="currentColor" stroke="none" /><circle cx="13" cy={y} r=".8" fill="currentColor" stroke="none" /></g>)}</>);
@@ -133,6 +155,7 @@ export const CheckCheck = glyph("read-all", <path d="m2 10 3.5 3.5L13 6M9 12l1.5
 export const CircleCheck = glyph("success", <><circle cx="10" cy="10" r="7.5" /><path d="m6.5 10 2.5 2.5 4.5-5" /></>);
 export const CircleX = glyph("error", <><circle cx="10" cy="10" r="7.5" /><path d="m7.5 7.5 5 5m0-5-5 5" /></>);
 export const CircleAlert = glyph("warning", <><circle cx="10" cy="10" r="7.5" /><path d="M10 5.5v5" /><circle cx="10" cy="14" r=".75" fill="currentColor" stroke="none" /></>);
+export const CircleHelp = glyph("help", <><circle cx="10" cy="10" r="7.5" /><path d="M7.75 7.5a2.25 2.25 0 1 1 3.4 1.94c-.75.46-1.15.81-1.15 1.56" /><circle cx="10" cy="14" r=".75" fill="currentColor" stroke="none" /></>);
 export const Clock3 = glyph("waiting", <><circle cx="10" cy="10" r="7.5" /><path d="M10 5.5V10h4" /></>);
 
 // Data and timing glyphs are small structural symbols, not decorative charts.
@@ -149,8 +172,6 @@ export const Gauge = glyph("speed", <>
   <circle cx="10" cy="10" r="1" fill="currentColor" stroke="none" />
   <path d="M7 16h6" />
 </>);
-export const Zap = glyph("fast", <path d="m11.5 2-8 9H9l-.5 7 8-9H11Z" />);
-export const Rocket = glyph("ultrafast", <><path d="M8 12c1-5 5-9 9-9 0 4-4 8-9 9Zm0 0-3-3-3 5 4 1 1 3 4-4-3-2Z" /><circle cx="13" cy="7" r="1.2" /><path d="m4 16-2 2" /></>);
 export const Cpu = glyph("processor", <><rect x="5" y="5" width="10" height="10" rx="2" /><path d="M8 2v3m4-3v3M8 15v3m4-3v3M2 8h3m-3 4h3m10-4h3m-3 4h3" /><rect x="8" y="8" width="4" height="4" rx=".5" /></>);
 export const Timer = glyph("duration", <>
   <circle cx="10" cy="11" r="6.5" />

@@ -5,6 +5,7 @@ test("participant toolbar shows current account and model with matching card hig
   await page.goto("/admin/pools");
   const toolbar = page.locator(".owner-pool-toolbar");
   await expect(toolbar.getByRole("heading", { name: "Распределение запросов", exact: true })).toBeVisible();
+  await expect(toolbar.getByRole("radiogroup", { name: "Скорость запросов", exact: true })).toHaveCount(0);
   await expect(toolbar).toContainText("Работает сейчас: Code account");
   await expect(toolbar).toContainText("В работе (1): demo-gpt");
   await expect(toolbar).not.toContainText("Следующий");
@@ -20,6 +21,21 @@ test("participant toolbar shows current account and model with matching card hig
   if (page.viewportSize()!.width > 1000) {
     expect(await toolbar.locator(".owner-pool-route > strong").evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
   }
+  const add = toolbar.getByRole("button", { name: "Добавить участника", exact: true });
+  await expect(page.getByRole("button", { name: "Добавить участника", exact: true })).toHaveCount(1);
+  await expect(add).toHaveText("");
+  await expect(add).toHaveAttribute("aria-haspopup", "dialog");
+  const addBox = (await add.boundingBox())!;
+  const refreshBox = (await toolbar.getByRole("button", { name: "Обновить подключения", exact: true }).boundingBox())!;
+  const toolbarBox = (await toolbar.boundingBox())!;
+  const detailsBox = (await toolbar.locator(".owner-resource-selection").boundingBox())!;
+  const endInset = await toolbar.evaluate(node => parseFloat(getComputedStyle(node).paddingInlineEnd));
+  expect(addBox.x).toBeGreaterThanOrEqual(refreshBox.x + refreshBox.width);
+  expect(addBox.y).toBeLessThan(refreshBox.y + refreshBox.height);
+  expect(toolbarBox.x + toolbarBox.width - addBox.x - addBox.width).toBeCloseTo(endInset, 1);
+  const width = page.viewportSize()!.width;
+  if (width <= 390) expect(addBox.y).toBeGreaterThanOrEqual(detailsBox.y + detailsBox.height);
+  if (width >= 768) expect(addBox.y + addBox.height / 2).toBeCloseTo(detailsBox.y + detailsBox.height / 2, 1);
   const settings = toolbar.getByRole("button", { name: "Настройки ротации пула", exact: true });
   await expect(settings).toHaveAttribute("aria-haspopup", "dialog");
   await page.screenshot({ path: info.outputPath("participants-activity.png"), fullPage: true, animations: "disabled" });
@@ -34,25 +50,6 @@ test("participant toolbar shows current account and model with matching card hig
   await page.screenshot({ path: info.outputPath("rotation-dialog.png"), animations: "disabled" });
   await page.keyboard.press("Escape");
   await expect(settings).toBeFocused();
-});
-
-test("speed is an accessible preview control and does not simulate new traffic", async ({ page }) => {
-  await page.goto("/admin/pools");
-  const speed = page.getByRole("radiogroup", { name: "Скорость запросов", exact: true });
-  const writes: string[] = [];
-  page.on("request", request => { if (request.method() !== "GET") writes.push(request.method()); });
-  await speed.getByRole("radio", { name: "Обычная", exact: true }).focus();
-  await page.keyboard.press("ArrowRight");
-  await expect(speed.getByRole("radio", { name: "Быстрая", exact: true })).toHaveAttribute("aria-checked", "true");
-  await expect(speed.getByRole("radio", { name: "Быстрая", exact: true })).toBeFocused();
-  await page.keyboard.press("End");
-  await expect(speed.getByRole("radio", { name: "Ультрабыстрая", exact: true })).toHaveAttribute("aria-checked", "true");
-  await page.getByRole("button", { name: "Настройки ротации пула", exact: true }).click();
-  await page.keyboard.press("Escape");
-  await expect(speed.getByRole("radio", { name: "Ультрабыстрая", exact: true })).toHaveAttribute("aria-checked", "true");
-  await expect(page.locator('.owner-resource-card[data-current="true"]')).toHaveCount(1);
-  await expect(page.locator(".owner-pool-active-models")).toHaveAttribute("data-active-request-count", "1");
-  expect(writes).toEqual([]);
 });
 
 test("compact search retains filtering without hiding the global activity", async ({ page }) => {

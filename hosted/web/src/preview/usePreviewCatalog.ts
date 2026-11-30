@@ -5,9 +5,11 @@ type VersionedSettings = { kind: "state"; revision: number; sender: string; sett
 
 /** Dev-only synthetic state. No durable storage, server write, credentials or session inference. */
 export function usePreviewCatalog(initial: OwnerCatalogSettings) {
-  const [settings, setSettings] = useState(initial);
   const identity = useRef(crypto.randomUUID());
-  const current = useRef<VersionedSettings>({ kind: "state", revision: 0, sender: identity.current, settings: initial });
+  const [state, setState] = useState<VersionedSettings>(() => ({
+    kind: "state", revision: 0, sender: identity.current, settings: initial,
+  }));
+  const current = useRef(state);
   const channel = useRef<BroadcastChannel | null>(null);
   useEffect(() => {
     if (typeof BroadcastChannel === "undefined") return;
@@ -24,7 +26,7 @@ export function usePreviewCatalog(initial: OwnerCatalogSettings) {
       const previous = current.current;
       if (data.revision < previous.revision || data.revision === previous.revision && data.sender <= previous.sender) return;
       current.current = data;
-      setSettings(data.settings);
+      setState(data);
     };
     transport.postMessage({ kind: "request" });
     return () => { transport.close(); channel.current = null; };
@@ -32,8 +34,8 @@ export function usePreviewCatalog(initial: OwnerCatalogSettings) {
   function onChange(next: OwnerCatalogSettings) {
     const state: VersionedSettings = { kind: "state", revision: current.current.revision + 1, sender: identity.current, settings: next };
     current.current = state;
-    setSettings(next);
+    setState(state);
     channel.current?.postMessage(state);
   }
-  return { settings, onChange };
+  return { settings: state.settings, onChange, edited: state.revision > 0 };
 }

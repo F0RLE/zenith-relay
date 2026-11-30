@@ -4,8 +4,9 @@ import { join } from "node:path";
 import { defaultLocale, formatMessage, isLocaleLoaded, isMessageKey, loadLocale, locales, resolveLocale, translate } from "../../src/i18n/catalog";
 import english from "../../src/i18n/messages/en.json" with { type: "json" };
 import type { MessageKey } from "../../src/i18n/types";
+import { formatDuration, formatMoney, formatSpeed, formatUsd } from "../../src/i18n/values";
 import { calendarDays, displayCalendarDate, parseCalendarInput } from "../../src/components/calendar-date";
-import { formatMoney, formatDuration, formatSpeed, supportSummary, usageTotals } from "../../src/features/usage/model";
+import { supportSummary, usageTotals } from "../../src/features/usage/model";
 import { overviewTimeline } from "../../src/features/overview/timeline";
 import { ownerAccountValue } from "../../src/features/owner/accountPresentation";
 import { previewRequests } from "../../src/preview/fixtures";
@@ -110,5 +111,20 @@ describe("English-first Hosted localization", () => {
     expect(usageTotals(previewRequests)).toEqual(expected);
     expect(formatMoney(-1234567n, 6, "ru")).toBe("−1,234567");
     expect(formatMoney(0n, 6, "zh-CN")).toBe("0.000000");
+  });
+
+  test("USD keeps the same precision with or without the currency symbol", () => {
+    for (const [value, locale, withSymbol, withoutSymbol] of [
+      [null, "ru", "—", "—"],
+      [0n, "en", "$0.00", "0.00"],
+      [42800000n, "ru", "$42,80", "42,80"],
+      [-1n, "ru", "−$0,000001", "−0,000001"],
+      [9007199254740993n, "zh-CN", "$9,007,199,254.740993", "9,007,199,254.740993"],
+    ] as const) {
+      expect(formatUsd(value, locale)).toBe(withSymbol);
+      expect(formatUsd(value, locale, "decimal")).toBe(withoutSymbol);
+    }
+    expect(formatMoney(60000n, 2)).toBe("0.06");
+    expect(formatMoney(500000n, 0)).toBe("1");
   });
 });

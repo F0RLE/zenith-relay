@@ -1,6 +1,7 @@
+import type { ModelFlag } from "../../api/memberModels";
 import type { OwnerAccountPresentation } from "./accountPresentation";
 import type { OwnerProxy } from "./proxyPresentation";
-import { sourceEndpoint, validSourceConfiguration } from "./sourcePresentation";
+import { sourceEndpoint, sourceModelIds, validSourceConfiguration } from "./sourcePresentation";
 import type { OwnerSourceConfiguration, OwnerSourcePresentation } from "./sourcePresentation";
 import type { OwnerMemberSettings } from "./poolMemberSettings";
 import { validMemberSettings } from "./poolMemberSettings";
@@ -10,6 +11,9 @@ import type { OwnerModelRules } from "./modelRules";
 export interface OwnerConnection {
   id: string; name: string; family: string; kind: "account" | "api";
   models: string[]; inPool: boolean; paused: boolean; trashed: boolean;
+  trashedAtMs?: number;
+  /** Browser preview only: null means the Desktop file did not establish a comparable identity. */
+  desktopIdentity?: string | null;
   account?: OwnerAccountPresentation;
   source?: OwnerSourcePresentation;
   modelPolicy?: { allowedModels: string[]; excludedModels: string[] };
@@ -22,13 +26,30 @@ export type ConnectionAction =
   | { type: "add"; connection: OwnerConnection }
   | { type: "addMembers"; ids: string[] }
   | { type: "saveSource"; id: string; configuration: OwnerSourceConfiguration }
+  | { type: "saveSourceModels"; id: string; changes: ModelFlag[] }
   | { type: "saveMember"; id: string; settings: OwnerMemberSettings }
-  | { type: "pool" | "pause" | "trash" | "restore"; id: string }
+  | { type: "pool" | "pause" | "restore"; id: string }
+  | { type: "trash"; id: string; atMs: number }
+  | { type: "purge"; ids: string[] }
   | { type: "move"; id: string; direction: -1 | 1 };
 
 // Only the explicitly injected demo store calls this reducer. No admission,
 // authentication or service-state claim is made without a future server adapter.
 export function updateConnections(current: OwnerConnection[], action: ConnectionAction): OwnerConnection[] {
+  if (action.type === "saveSourceModels") {
+    const source = current.find(item => item.id === action.id && item.kind === "api" && !item.trashed);
+    if (!source || !action.changes.length) return current;
+    const known = new Set(sourceModelIds(source.source, source.models));
+    const excluded = new Set(source.modelPolicy?.excludedModels);
+    for (const { model, allowed } of action.changes) {
+      if (!known.has(model) || allowed !== excluded.has(model)) return current;
+      if (allowed) excluded.delete(model);
+      else excluded.add(model);
+    }
+    return current.map(item => item !== source ? item : {
+      ...source, modelPolicy: { allowedModels: [], excludedModels: [...excluded].sort() },
+    });
+  }
   if (action.type === "saveMember") {
     if (!validMemberSettings(action.settings)) return current;
     const member = current.find(item => item.id === action.id);
@@ -58,19 +79,23 @@ export function updateConnections(current: OwnerConnection[], action: Connection
     if (!validSourceConfiguration(action.configuration)) return current;
     const previous = current.find(item => item.id === action.id);
     if (previous && (previous.kind !== "api" || previous.trashed)) return current;
-    const { name, baseUrl, wireApi, models } = action.configuration;
-    const targetChanged = sourceEndpoint(previous?.source?.baseUrl) !== sourceEndpoint(baseUrl) || previous?.source?.wireApi !== wireApi;
-    const modelsChanged = previous?.models.join("\n") !== models.join("\n");
+    const { name, baseUrl, wireApi } = action.configuration;
+    const previousSource = previous?.source;
+    const sameRoute = previousSource && sourceEndpoint(previousSource.baseUrl) === sourceEndpoint(baseUrl)
+      && previousSource.wireApi === wireApi;
     const connection: OwnerConnection = {
       ...(previous ?? { id: action.id, kind: "api", family: "connections.apiProvider", inPool: false, paused: false, trashed: false }),
-      name: name.trim(), models: [...models],
-      source: targetChanged
-        ? { baseUrl, wireApi, resolvedProtocolBindings: [], providerStats: null }
-        : { ...previous!.source!, ...(modelsChanged ? { resolvedProtocolBindings: (previous!.source!.resolvedProtocolBindings ?? []).map(binding => ({ ...binding, modelIds: binding.modelIds.filter(id => models.some(model => model.toLowerCase() === id.toLowerCase())) })) } : {}) },
+      name: name.trim(), models: sameRoute ? previous?.models ?? [] : [],
+      source: sameRoute ? previousSource : { baseUrl, wireApi, resolvedProtocolBindings: [], providerStats: null },
     };
     return previous ? current.map(item => item.id === action.id ? connection : item) : [...current, connection];
   }
   if (action.type === "add") return [...current, { ...action.connection, inPool: false, paused: false, trashed: false }];
+  if (action.type === "purge") {
+    const ids = new Set(action.ids);
+    const remaining = current.filter(item => !item.trashed || !ids.has(item.id));
+    return remaining.length === current.length ? current : remaining;
+  }
   if (action.type === "move") {
     const positions = current.flatMap((item, index) => item.inPool && !item.trashed ? [index] : []);
     const index = current.findIndex(item => item.id === action.id);
@@ -82,12 +107,14 @@ export function updateConnections(current: OwnerConnection[], action: Connection
     [copy[index], copy[target]] = [copy[target]!, copy[index]!];
     return copy;
   }
-  return current.map(item => {
-    if (item.id !== action.id) return item;
-    if (action.type === "trash") return { ...item, trashed: true, inPool: false };
-    if (action.type === "restore") return { ...item, trashed: false, inPool: false };
-    if (item.trashed) return item;
-    if (action.type === "pool") return { ...item, inPool: !item.inPool };
-    return { ...item, paused: !item.paused };
-  });
+  const item = current.find(entry => entry.id === action.id);
+  if (!item || item.trashed !== (action.type === "restore")) return current;
+  let next: OwnerConnection;
+  if (action.type === "trash") next = { ...item, trashed: true, trashedAtMs: action.atMs, inPool: false };
+  else if (action.type === "restore") {
+    const { trashedAtMs, ...restored } = item;
+    next = { ...restored, trashed: false, inPool: false };
+  } else if (action.type === "pool") next = { ...item, inPool: !item.inPool };
+  else next = { ...item, paused: !item.paused };
+  return current.map(entry => entry === item ? next : entry);
 }

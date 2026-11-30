@@ -1,6 +1,6 @@
 import { expect } from "@playwright/test";
 import { join } from "node:path";
-import { ownerAssertion, signInOwner } from "./owner-session.mjs";
+import { recentOwnerConfirmation, signInOwner } from "./owner-session.mjs";
 import { setWorkspaceLanguage } from "./customer-shell.mjs";
 
 export async function configureCheckout({ owner, ownerRead, customer, origin, api, issue, wait, getMethods, makeQuote, confirm }) {
@@ -8,7 +8,7 @@ export async function configureCheckout({ owner, ownerRead, customer, origin, ap
   const endpoint = api + "admin/payment-methods";
   const options = endpoint + "/options";
   const verification = api + "admin/payments/confirmations/";
-  const verify = challenge => `${verification}${challenge.ceremony_id}/verify`;
+  const verify = confirmation => `${verification}${confirmation.confirmation_id}/verify`;
   const buttons = name => owner.getByRole("button", { name, exact: true });
   const command = (revision, body) => ({ operation_id: crypto.randomUUID(), expected_revision: revision, command: body });
   const read = async () => {
@@ -25,14 +25,7 @@ export async function configureCheckout({ owner, ownerRead, customer, origin, ap
     expect(res.status()).toBe(status);
     if (code) expect((await res.json()).error.code).toBe(code);
   };
-  const prepare = async data => {
-    const response = await post(options, data);
-    expect(response.status()).toBe(200);
-    expect(response.headers()["cache-control"]).toBe("no-store");
-    const challenge = (await response.json()).data;
-    expect(challenge.options.publicKey.userVerification).toBe("required");
-    return challenge;
-  };
+  const prepare = async data => recentOwnerConfirmation(await post(options, data));
   const check = async () => {
     await buttons("Check draft").click();
     await expect(buttons("Publish")).toBeEnabled();
@@ -121,9 +114,8 @@ export async function configureCheckout({ owner, ownerRead, customer, origin, ap
   expect(await getMethods()).toEqual([]);
   const publishCurrent = () => command(current.revision, { action: "publish" });
   const expiring = await prepare(publishCurrent());
-  const expiringProof = await ownerAssertion(owner, expiring.options);
   issue("checkout-check-aged"); await wait("checkout-check-expired");
-  await reject(post(verify(expiring), expiringProof), 409, "checkout_check_required");
+  await reject(post(verify(expiring), {}), 409, "checkout_check_required");
   await buttons("Publish").click();
   await buttons("Confirm publication").click();
   await expect(owner.getByRole("alert")).toHaveText("The check expired. Check the saved draft again.");
@@ -140,19 +132,18 @@ export async function configureCheckout({ owner, ownerRead, customer, origin, ap
     await owner.goto(origin + "/admin/payment-methods");
     expect((await ownerRead()).csrf_token).not.toBe(oldCsrf);
     const publication = publishCurrent();
-    await reject(send(publication), 403, "fresh_passkey_required");
+    await reject(send(publication), 403, "owner_confirmation_required");
     await reject(post(options, publication, { client: customer }), 401);
     await reject(post(options, publication, { csrf: "00".repeat(32) }), 403);
     await reject(post(options, publication, { src: "https://foreign.invalid" }), 403);
-    const selected = await prepare(publication), other = await prepare(publishCurrent());
-    const proof = await ownerAssertion(owner, selected.options);
-    await reject(post(verify(selected), proof, { client: foreign.request, csrf: oldCsrf }), 409, "passkey_ceremony_expired");
-    await reject(post(verify(selected), proof, { src: "https://foreign.invalid" }), 403);
-    await reject(post(verify(other), proof), 400, "invalid_credential");
-    // A real assertion becomes obsolete if the owner edits the draft while its prompt is open.
+    const selected = await prepare(publication);
+    await reject(post(verify(selected), {}, { client: foreign.request, csrf: oldCsrf }), 409, "owner_confirmation_expired");
+    await reject(post(verify(selected), {}, { src: "https://foreign.invalid" }), 403);
+    await reject(post(verify(selected), { command: { action: "disable" } }), 400, "owner_totp_invalid");
+    // A pending confirmation becomes obsolete when its draft changes.
     await reject(send(command(current.revision, { action: "save", draft: current.draft })), 200);
-    await reject(post(verify(selected), proof), 409, "revision_conflict");
-    await reject(post(verify(selected), proof), 409, "passkey_ceremony_expired");
+    await reject(post(verify(selected), {}), 409, "revision_conflict");
+    await reject(post(verify(selected), {}), 409, "owner_confirmation_expired");
   } finally { await foreign.close(); }
   expect(await getMethods()).toEqual([]);
   current = await read();
@@ -166,9 +157,7 @@ export async function configureCheckout({ owner, ownerRead, customer, origin, ap
     await route.continue();
   };
   const cut = async route => {
-    const proof = route.request().postDataJSON();
-    expect(proof).toMatchObject({ type: "public-key" });
-    expect(proof).not.toHaveProperty("command");
+    expect(route.request().postDataJSON()).toEqual({});
     const res = await route.fetch();
     expect(res.status()).toBe(200);
     expect((await res.json()).data).toEqual({ applied: true, operation_id: attempts[0].operation_id });
@@ -246,7 +235,7 @@ export async function configureCheckout({ owner, ownerRead, customer, origin, ap
     expect(await getMethods()).toEqual(methods);
     current = await read();
     await reject(send(command(current.revision, { action: "disable", method_id: first[0].id })), 409, "revision_conflict");
-    await reject(send(command(current.revision, { action: "disable", method_id: methods[0].id })), 403, "fresh_passkey_required");
+    await reject(send(command(current.revision, { action: "disable", method_id: methods[0].id })), 403, "owner_confirmation_required");
     await buttons("Disable Card").click();
     await expect(buttons("Cancel")).toBeFocused();
     await fits(320);

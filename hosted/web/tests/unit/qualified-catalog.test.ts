@@ -28,12 +28,15 @@ test("publisher metadata is explicit and display-order snapshots contain complet
   const first = { model: "gpt-looking", publisher: null };
   const next = { model: "neutral-name", publisher: "sample-publisher" };
   const last = { model: "GPT-LOOKING", publisher: null };
-  expect(parseModelDisplayOrder({ revision, items: [next, first, last] }).items).toEqual([next, first, last]);
+  const snapshot = { revision, has_custom_order: true, items: [next, first, last] };
+  expect(parseModelDisplayOrder(snapshot)).toEqual(snapshot);
+  expect(parseModelDisplayOrder({ ...snapshot, has_custom_order: false }).has_custom_order).toBe(false);
   expect(parseListings([{ ...row, ...next }, { ...row, ...first }, { ...row, ...last }]).map(item => item.publisher))
     .toEqual(["sample-publisher", null, null]);
   for (const items of [[first, next, last], [first, first], [{ ...first, publisher: "other" }], [{ ...first, publisher: "Vendor\n" }], [{ model: "missing" }]])
-    expect(() => parseModelDisplayOrder({ revision, items })).toThrow();
-  expect(() => parseModelDisplayOrder({ revision: "1", items: [] })).toThrow();
+    expect(() => parseModelDisplayOrder({ ...snapshot, items })).toThrow();
+  expect(() => parseModelDisplayOrder({ ...snapshot, revision: "1" })).toThrow();
+  expect(() => parseModelDisplayOrder({ ...snapshot, has_custom_order: undefined })).toThrow();
 });
 test("parked inventory has neither a tariff nor publication authority", () => {
   expect(parseRules([parked])).toEqual([parked]);

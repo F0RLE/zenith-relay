@@ -1,248 +1,464 @@
 import { expect, test } from "@playwright/test";
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { previewModels } from "../../src/preview/models";
 import { formatModelPrice, pricePresentation, selectedModelVariant } from "../../src/features/models/model";
+
+const catalog = (page: Page) => page.locator(".customer-models-page:visible");
+const modelRow = (page: Page, id: string) => catalog(page).locator(`.price-row[data-model-id="${id}"]`);
+const activeDetails = (page: Page) => page.locator(".price-breakdown-panel:popover-open");
+const workspacePreview = "/preview.html?page=models";
+
+async function chooseCompany(root: Locator, name: string) {
+  await root.getByRole("combobox", { name: "Компания моделей", exact: true }).click();
+  await root.page().getByRole("listbox", { name: "Компания моделей", exact: true }).getByRole("option", { name, exact: true }).click();
+}
+
+async function alignedSlashes(root: Locator) {
+  await root.page().evaluate(() => document.fonts.ready);
+  for (const column of [".price-official", ".price-retail"]) {
+    const positions = await root.locator(`${column} .price-slash`).evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().x));
+    if (positions.length > 1) expect(Math.max(...positions) - Math.min(...positions), column).toBeLessThan(1);
+  }
+}
+
+async function nearPrice(trigger: Locator, panel: Locator) {
+  await expect(panel).toHaveAttribute("data-positioned", "true");
+  const text = await trigger.locator("[data-rate], .price-slash, .price-image-rate").evaluateAll(rates => {
+    const range = document.createRange();
+    const boxes = rates.map(rate => {
+      range.selectNodeContents(rate);
+      return range.getBoundingClientRect();
+    });
+    return {
+      left: Math.min(...boxes.map(box => box.left)), right: Math.max(...boxes.map(box => box.right)),
+      top: Math.min(...boxes.map(box => box.top)), bottom: Math.max(...boxes.map(box => box.bottom)),
+    };
+  });
+  const { x, y, width, height } = (await panel.boundingBox())!;
+  const { side, horizontal, arrow } = await panel.evaluate(node => {
+    const side = node.dataset.placement;
+    const horizontal = side === "right" || side === "left";
+    return { side, horizontal, arrow: parseFloat(node.style.getPropertyValue(horizontal ? "--tooltip-arrow-y" : "--tooltip-arrow-x")) };
+  });
+  const gap = side === "right" ? x - text.right : side === "left" ? text.left - x - width
+    : side === "bottom" ? y - text.bottom : text.top - y - height;
+  expect(gap, `Distance to the rendered price (${side})`).toBeCloseTo(8, 0);
+  const pointer = (horizontal ? y : x) + arrow;
+  expect(pointer).toBeGreaterThanOrEqual(horizontal ? text.top : text.left);
+  expect(pointer).toBeLessThanOrEqual(horizontal ? text.bottom : text.right);
+}
 
 async function fits(page: Page) {
   await page.evaluate(() => document.fonts.ready);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  expect(await page.locator(".relay-content").evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
-  const surfaces = page.locator(".models-page:visible :is(.page-heading, .catalog-frame, .catalog-model-heading, .catalog-choice-buttons, .catalog-choice-buttons button, .catalog-context, .catalog-row, .catalog-price)");
-  for (const element of await surfaces.all()) {
-    const bounds = await element.evaluate(node => ({ className: node.className, width: node.clientWidth, scroll: node.scrollWidth }));
-    expect(bounds.scroll, `${bounds.className} overflows its ${bounds.width}px width`).toBeLessThanOrEqual(bounds.width + 1);
-  }
-  for (const row of await page.locator(".models-page:visible .catalog-row").all()) {
-    if (await row.evaluate(element => getComputedStyle(element).display === "grid")) {
-      const name = await row.locator("th").boundingBox();
-      const protocol = await row.locator(".catalog-protocol-cell").boundingBox();
-      expect(Math.abs(name!.x - protocol!.x)).toBeLessThan(1);
-    } else {
-      for (const cell of await row.locator(":scope > th, :scope > td").all()) {
-        await expect(cell).toHaveCSS("text-align", "center");
-      }
-      for (const group of await row.locator(".catalog-model-heading, .catalog-price-main, .catalog-official, .catalog-context-value").all()) {
-        await expect(group).toHaveCSS("justify-content", "center");
-      }
-    }
+  expect(await page.locator(".relay-content").evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+  const metrics = await catalog(page).locator(".pricing-controls, .relay-tabs button, .price-table, .price-row, .price-row > *, .price-pair, .price-pager, .price-breakdown-trigger, .price-breakdown-panel:popover-open .hosted-tooltip-content, .copy-control, .copy-control input").evaluateAll(nodes =>
+    nodes.filter(node => node.getClientRects().length && getComputedStyle(node).position !== "absolute")
+      .map(node => ({ className: node.className, width: node.clientWidth, scroll: node.scrollWidth })));
+  for (const { className, width, scroll } of metrics)
+    expect(scroll, `${className} overflows its ${width}px width`).toBeLessThanOrEqual(width + 1);
+  if (await activeDetails(page).count()) {
+    expect(await activeDetails(page).evaluate(node => {
+      const box = node.getBoundingClientRect();
+      // Leave room for the Relay tooltip pointer.
+      return box.left >= 6 && box.right <= innerWidth - 6 && box.top >= 6 && box.bottom <= innerHeight - 6;
+    })).toBe(true);
   }
 }
 
-test("models routes show one framed catalog with component-specific comparisons", async ({ page }, testInfo) => {
+test("cabinet and landing share prices but use their own provider navigation", async ({ page, context }, testInfo) => {
+  await page.goto("/app/profile");
+  const profileHeading = page.getByRole("heading", { name: "Баланс и профиль", level: 1, exact: true });
+  await expect(profileHeading).toBeVisible();
+  const profileBox = (await profileHeading.boundingBox())!;
+  const landing = await context.newPage();
+  try {
+    await landing.route("**/public/models", route => route.fulfill({ status: 404 }));
+    await Promise.all([page.goto("/app/models"), landing.goto("/#pricing")]);
+    const models = catalog(page);
+    const reference = landing.locator("#pricing");
+    const prices = (root: Locator) => root.getByRole("table");
+    const heading = models.getByRole("heading", { name: "Модели", level: 1, exact: true });
+    await expect(heading).toBeVisible();
+    await expect(models.getByRole("heading", { name: "Цены", exact: true })).toHaveCount(0);
+    const { x, y, height } = (await heading.boundingBox())!;
+    expect({ x, y, height }).toEqual({ x: profileBox.x, y: profileBox.y, height: profileBox.height });
+    await expect(reference.getByRole("heading", { name: "Цены", level: 2, exact: true })).toBeVisible();
+    await expect(prices(models).getByRole("rowheader", { name: "gpt-6.2-astra", exact: true })).toBeVisible();
+    await expect(prices(reference).getByRole("rowheader", { name: "gpt-6.2-astra", exact: true })).toBeVisible();
+    await expect(page.locator(".relay-shell")).toHaveCount(1);
+    await expect(page.locator(".landing-stop")).toHaveCount(0);
+    const samePrices = async () => {
+      await expect(prices(models).getByRole("row")).toHaveText(await prices(reference).getByRole("row").allTextContents());
+      await expect(models.locator(".price-breakdown-summary :is([data-rate], .price-image-rate)").first()).toHaveCSS("text-decoration-line", "none");
+      await alignedSlashes(prices(models));
+      await alignedSlashes(prices(reference));
+      await fits(page);
+    };
+    await samePrices();
+    const frame = models.locator(".price-table-layout");
+    await expect(models.getByText(/^USD за 1 млн токенов · вход \/ выход/)).toBeHidden();
+    await expect(frame).toHaveCSS("border-radius", "12px");
+    await expect(prices(models)).toHaveAccessibleDescription(/^USD за 1 млн токенов · вход \/ выход/);
+    const selected = models.locator('.relay-tabs button[aria-pressed="true"]');
+    await expect(selected).toHaveCount(2);
+    await expect(selected.first()).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    await expect(selected.first()).toHaveCSS("border-bottom-color", "rgba(0, 0, 0, 0)");
+    await expect(reference.locator('.pricing-tabs button[aria-pressed="true"]').first()).toHaveCSS("border-bottom-width", "2px");
+    await expect(models.getByRole("button", { name: "Следующая компания" })).toHaveCount(0);
+    await expect(reference.getByRole("combobox", { name: "Компания моделей" })).toHaveCount(0);
+    const controls = (await models.locator(".pricing-controls").boundingBox())!;
+    const toolbar = (await page.locator(".hosted-tools").boundingBox())!;
+    const tableBox = (await frame.boundingBox())!;
+    expect(controls.y).toBeGreaterThanOrEqual(Math.max(y + height, toolbar.y + toolbar.height));
+    expect(tableBox.y - controls.y - controls.height).toBeGreaterThanOrEqual(16);
+    if (testInfo.project.name.startsWith("desktop")) {
+      await expect(prices(models).getByRole("columnheader").first()).toHaveCSS("padding-block", "16px");
+      expect((await prices(models).locator(".price-row").first().boundingBox())!.height).toBeGreaterThanOrEqual(64);
+      expect((await prices(reference).locator(".price-row").first().boundingBox())!.height).toBeLessThan(56);
+    }
+    async function alignedPhoneFilters() {
+      if (!testInfo.project.name.startsWith("mobile")) return;
+      const kinds = (await models.locator(".pricing-controls > .relay-tabs:not(.pricing-context)").boundingBox())!;
+      const trigger = models.getByRole("combobox", { name: "Компания моделей" });
+      const company = (await trigger.boundingBox())!;
+      const [left, right] = await models.locator(".pricing-context button").evaluateAll(buttons =>
+        buttons.map(button => button.getBoundingClientRect().toJSON()));
+      expect(kinds.x).toBeCloseTo(controls.x);
+      expect(company.x + company.width).toBeCloseTo(controls.x + controls.width);
+      expect(company.y).toBe(kinds.y);
+      expect(company.height).toBe(kinds.height);
+      expect(await trigger.locator(".option-value").evaluate(label => label.scrollWidth <= label.clientWidth + 1)).toBe(true);
+      expect(left.x).toBeCloseTo(controls.x);
+      expect(right.right).toBeCloseTo(controls.x + controls.width);
+      expect(left.y).toBe(right.y);
+      expect(left.width).toBeCloseTo(right.width, 1);
+      expect(left.height).toBe(right.height);
+      expect(left.y - company.y - company.height).toBeCloseTo(company.x - kinds.x - kinds.width);
+      expect(left.height).toBeGreaterThanOrEqual(44);
+    }
+    await alignedPhoneFilters();
+    const actions: (string | RegExp)[] = [/^Длинный ·/];
+    if (testInfo.project.name.startsWith("mobile")) actions.unshift("Следующие модели");
+    for (const name of actions) {
+      for (const root of [reference, models]) {
+        const button = root.getByRole("button", { name, exact: true });
+        await button.press("Enter");
+        await expect(button).toBeFocused();
+        await expect(button).toHaveCSS("outline-style", "solid");
+      }
+      await samePrices();
+    }
+    await chooseCompany(models, "Anthropic");
+    await reference.getByRole("button", { name: "Следующая компания", exact: true }).click();
+    await samePrices();
+    for (const root of [reference, models]) await root.getByRole("button", { name: "Изображения", exact: true }).click();
+    await alignedPhoneFilters();
+    const openAiUnit = /^За 1 изображение 1024 × 1024 в низком качестве/;
+    await expect(prices(models)).toHaveAccessibleDescription(openAiUnit);
+    await expect(models.getByText(openAiUnit).filter({ visible: true })).toHaveCount(0);
+    for (const root of [reference, models]) await root.getByRole("button", { name: "2K", exact: true }).click();
+    await samePrices();
+    await chooseCompany(models, "Google");
+    await reference.getByRole("button", { name: "Следующая компания", exact: true }).click();
+    await samePrices();
+    await expect(page).toHaveURL(/\/app\/models$/);
+    await expect(models.getByRole("button", { name: "2K", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(prices(models)).toHaveAccessibleDescription(/^За 1 изображение 2048 × 2048/);
+    const imagePrice = models.locator(".price-breakdown-trigger").first();
+    await imagePrice.click();
+    await expect(activeDetails(page)).toContainText("2048 × 2048");
+    await nearPrice(imagePrice, activeDetails(page));
+    await expect(prices(reference).locator(".price-breakdown-trigger")).toHaveCount(0);
+    await page.screenshot({ path: testInfo.outputPath("models-pricing-images.png") });
+  } finally {
+    await landing.close();
+  }
+});
+
+test("hover shows the price components and separate cache lifetimes in the cabinet preview", async ({ page }, testInfo) => {
+  await page.goto("/app/models");
+  const models = catalog(page);
+  const first = modelRow(page, "gpt-6.2-astra").locator(".price-breakdown-trigger");
+  const next = modelRow(page, "gpt-6-astra").locator(".price-breakdown-trigger");
+  const details = activeDetails(page);
+  await first.hover();
+  await expect(details).toHaveCount(0);
+  await page.mouse.move(1, 100);
+  // A pointer passing over a price must not leave a delayed panel behind.
+  await page.waitForTimeout(600);
+  await expect(details).toHaveCount(0);
+  await first.hover();
+  await expect(first).toHaveAttribute("aria-expanded", "true");
+  await expect(details).toHaveClass(/\brelay-tooltip\b/);
+  expect(await details.evaluate(node => getComputedStyle(node, "::before").content)).toBe('""');
+  await expect(first.locator(":scope > svg")).toHaveCount(0);
+  if (testInfo.project.name === "desktop-light") await expect(details).toHaveAttribute("data-placement", "right");
+  await nearPrice(first, details);
+  await expect(details.locator(".hosted-tooltip-note")).toContainText("USD за 1 млн токенов");
+  const openAIComponents = ["Вход", "Выход", "Чтение кэша", "Запись кэша"];
+  await expect(details.locator(".price-breakdown-rates dt")).toHaveText(openAIComponents);
+  await expect(details.locator(".price-breakdown-rates dd")).toHaveText(["$0,24", "$1,2", "$0,024", "$0,24"]);
+  await expect(details.locator('[data-component="cacheRead"]')).toHaveCSS("border-block-start-width", "1px");
+  await expect(details.locator('[data-component="cacheWrite"]')).toHaveCSS("border-block-start-width", "0px");
+  await details.hover();
+  await expect(details).toBeVisible();
+  if (testInfo.project.name.startsWith("mobile")) {
+    await page.mouse.move(1, 100);
+    await expect(details).toHaveCount(0);
+  }
+  await next.hover();
+  await expect(first).toHaveAttribute("aria-expanded", "false");
+  await expect(next).toHaveAttribute("aria-expanded", "true");
+  await expect(details.locator(".price-breakdown-rates dt")).toHaveText(openAIComponents);
+  await expect(details.locator(".price-breakdown-rates dd")).toHaveText(["$0,3", "$1,5", "$0,03", "$0,3"]);
+  await models.locator(".pricing-controls").hover();
+  await expect(details).toHaveCount(0);
+  await chooseCompany(models, "Anthropic");
+  const claude = modelRow(page, "claude-fable-5-2").locator(".price-breakdown-trigger");
+  const tableBefore = await models.getByRole("table").boundingBox();
+  await claude.hover();
+  await expect(details.locator(".price-breakdown-rates dt")).toHaveText([
+    "Вход", "Выход", "Чтение кэша", "Запись кэша · 5 мин", "Запись кэша · 1 час",
+  ]);
+  await expect(details.locator('[data-component="cacheWrite5m"] strong')).toHaveText("$0,3");
+  await expect(details.locator('[data-component="cacheWrite1h"] strong')).toHaveText("$0,48");
+  expect(await models.getByRole("table").boundingBox()).toEqual(tableBefore);
+  await fits(page);
+  await page.screenshot({ path: testInfo.outputPath("models-claude-tariff.png") });
+  await page.keyboard.press("Escape");
+  await expect(details).toHaveCount(0);
+});
+
+test.describe("touch pricing", () => {
+  test.use({ hasTouch: true });
+  test("a tap opens the price breakdown and a second or outside tap dismisses it", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "mobile-dark", "Touch at 320px.");
+    await page.goto("/app/models");
+    const price = modelRow(page, "gpt-6.2-astra").locator(".price-breakdown-trigger");
+    const panel = activeDetails(page);
+    await price.tap();
+    await expect(panel.locator('[data-component="cacheRead"] strong')).toHaveText("$0,024");
+    await nearPrice(price, panel);
+    await fits(page);
+    await price.tap();
+    await expect(panel).toHaveCount(0);
+    await price.tap();
+    await expect(panel).toBeVisible();
+    await catalog(page).getByRole("button", { name: "Текст", exact: true }).tap();
+    await expect(panel).toHaveCount(0);
+  });
+});
+
+test("customer catalog preserves the published rates and model information", async ({ page }, testInfo) => {
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));
-  for (const [name, path] of [["customer", "/app/models"], ["owner", "/admin/models"], ["preview", "/preview.html?page=models"]] as const) {
-    await page.goto(path);
-    const models = page.locator(".models-page:visible");
-    await expect(models.getByRole("heading", { name: "Модели и цены", level: 1, exact: true })).toBeVisible();
-    await expect(models.locator(".catalog-row")).toHaveCount(previewModels.length);
-    await expect(models.locator(".catalog-offer, .catalog-intro, .catalog-list-heading")).toHaveCount(0);
-    await expect(models.locator(".catalog-frame")).toHaveCount(1);
-    await expect(models.locator(".catalog-toolbar, .catalog-controls")).toHaveCount(0);
-    await expect(models.locator(".catalog-meta, .catalog-demo-note, .catalog-unit")).toHaveCount(0);
-    await expect(models.locator(".page-heading button, .catalog-start")).toHaveCount(0);
-    await expect(models.getByRole("button", { name: "Получить API-ключ", exact: true })).toHaveCount(0);
-    await expect(models.locator(".catalog-tier, th button, th [role=group]")).toHaveCount(0);
-    await expect(models.locator("th").filter({ hasText: "Standard" })).toHaveCount(0);
-    for (const model of previewModels) {
-      const row = models.locator(`[data-model-id="${model.id}"]`);
-      await expect(row.locator(".catalog-protocols")).toHaveText(model.protocols.join(" · "));
-      await expect(row.locator("th .catalog-protocols")).toHaveCount(0);
-      for (const component of ["input", "output", "cacheRead", "cacheWrite"] as const) {
-        const price = pricePresentation(selectedModelVariant(model) ?? model, component);
-        const cell = row.locator(`[data-component="${component}"]`);
-        await expect(cell.locator("strong")).toHaveText(formatModelPrice(price.price, "ru"));
-        await expect(cell.locator(".catalog-saving")).toHaveCount(price.discount === null ? 0 : 1);
-        await expect(cell.locator("s")).toHaveCount(price.official === null ? 0 : 1);
-      }
+  await page.goto(workspacePreview);
+  const models = catalog(page);
+  await expect(models.locator(".page-heading")).toHaveText("Модели");
+  await expect(page.locator(".relay-shell")).toHaveCount(1);
+  await expect(page.locator(".landing-stop, .catalog-frame")).toHaveCount(0);
+  const table = models.getByRole("table", { name: "Модели" });
+  await expect(models.getByText(/^USD за 1 млн токенов · вход \/ выход/)).toBeHidden();
+  await expect(table).toHaveAccessibleDescription(/USD.*вход \/ выход/);
+  await expect(table.getByRole("columnheader")).toHaveText(["Модель", "Официальная цена", "Цена Relay Hosted", "Скидка"]);
+  for (const model of previewModels) {
+    await chooseCompany(models, model.publisher!);
+    await expect(models.getByRole("combobox", { name: "Компания моделей" })).toHaveText(model.publisher!);
+    const row = modelRow(page, model.id);
+    await expect(row).toBeVisible();
+    await expect(table.locator(".price-row")).toHaveCount(1);
+    for (const component of ["input", "output"] as const) {
+      const price = pricePresentation(selectedModelVariant(model) ?? model, component);
+      await expect(row.locator(`.price-retail [data-rate="${component}"]`)).toHaveText(formatModelPrice(price.price, "ru", 2));
+      await expect(row.locator(`.price-official s[data-rate="${component}"]`)).toHaveText(formatModelPrice(price.official, "ru", 2));
     }
-    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(row.locator(".price-discount")).toHaveCount(1);
+    await expect(table.getByText(model.protocols[0]!, { exact: true })).toHaveCount(0);
+    const details = row.getByRole("button", { name: `Детали тарифа модели ${model.name}`, exact: true });
+    await expect(details).toHaveAccessibleDescription(await row.locator(".price-retail .price-pair").innerText().then(text => text.replace(/\s+/g, " ")));
+    await details.click();
+    await expect(details).toHaveAttribute("aria-expanded", "true");
+    await expect(activeDetails(page).getByText(model.protocols[0]!, { exact: true })).toBeVisible();
+    await expect(activeDetails(page).locator('[data-component="cacheRead"] strong'))
+      .toHaveText(formatModelPrice(pricePresentation(selectedModelVariant(model) ?? model, "cacheRead").price, "ru"));
     await fits(page);
-    await page.screenshot({ path: testInfo.outputPath(`models-${name}.png`) });
+    await page.keyboard.press("Escape");
+    await expect(activeDetails(page)).toHaveCount(0);
   }
+  await chooseCompany(models, "OpenAI");
+  await expect(modelRow(page, "demo-gpt")).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.mouse.move(0, 0);
+  await page.screenshot({ path: testInfo.outputPath("models-customer.png") });
   expect(errors).toEqual([]);
 });
 
-test("desktop catalog columns keep equal spacing and prices share a row baseline", async ({ page }, testInfo) => {
-  test.skip(testInfo.project.name !== "desktop-light", "Explicit desktop widths run once; other tests cover responsive projects.");
-  await page.goto("/app/models");
-  const rows = page.locator(".models-page:visible .catalog-row");
-  await expect(rows).toHaveCount(previewModels.length);
-  await page.evaluate(() => document.fonts.ready);
-  for (const width of [1410, 1440, 1480, 1920]) {
-    await page.setViewportSize({ width, height: 1000 });
-    const grid = await page.locator(".catalog-table thead th").evaluateAll(headers => headers.slice(0, -1).map(header => {
-      const bounds = header.getBoundingClientRect();
-      return { width: bounds.width, center: bounds.x + bounds.width / 2 };
-    }));
-    expect(Math.max(...grid.map(column => column.width)) - Math.min(...grid.map(column => column.width))).toBeLessThan(0.2);
-    const steps = grid.slice(1).map((column, index) => column.center - grid[index]!.center);
-    expect(Math.max(...steps) - Math.min(...steps)).toBeLessThan(0.2);
-    const heights: number[] = [];
-    for (const row of await rows.all()) {
-      heights.push((await row.boundingBox())!.height);
-      const prices = await row.locator(".catalog-price-main").evaluateAll(values => values.map(value => value.getBoundingClientRect().top));
-      expect(Math.max(...prices) - Math.min(...prices)).toBeLessThan(1);
-    }
-    expect(Math.max(...heights) - Math.min(...heights)).toBeLessThan(1);
-    await expect(rows.locator("th button, .catalog-tier")).toHaveCount(0);
-    for (const button of await rows.first().locator(".catalog-context .catalog-choice-buttons button").all()) {
-      expect((await button.boundingBox())!.height).toBeLessThan(35);
-    }
+test("model pages keep publisher order and align the price slashes", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== "desktop-light" && testInfo.project.name !== "mobile-dark", "Explicit wide and narrow checks.");
+  const ids = Array.from({ length: 11 }, (_, i) => `test-order-${11 - i}`);
+  await page.route(/\/src\/preview\/snapshot\.ts(?:\?.*)?$/, async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: `${await response.text()}\n{
+      const base = previewSnapshot.models[0];
+      previewSnapshot.models.push(...${JSON.stringify(ids)}.map((id, index) => ({
+        ...base, id, name: id, pricingVariants: undefined,
+        rates: { input: index % 2 ? "20" : "0.000000000001", output: "0" },
+        comparison: index % 2 ? undefined : { officialRates: { input: "10", output: "50" } },
+      })));
+    }` });
+  });
+  await page.goto(workspacePreview);
+  const models = catalog(page);
+  const shown = () => models.locator(".price-row").evaluateAll(rows => rows.map(node => node.getAttribute("data-model-id")));
+  const pager = models.locator('[data-kind="models"]');
+  const limit = testInfo.project.name === "desktop-light" ? 10 : 4;
+  await expect.poll(shown).toEqual(["demo-gpt", ...ids.slice(0, limit - 1)]);
+  await expect(modelRow(page, ids[1]!).locator(".price-missing-rate")).toBeVisible();
+  await alignedSlashes(models);
+  if (testInfo.project.name === "desktop-light") {
+    await page.setViewportSize({ width: 1920, height: 1000 });
+    await alignedSlashes(models);
     await fits(page);
-    if (width === 1440) await page.locator(".catalog-frame").screenshot({ path: testInfo.outputPath("models-even-spacing.png"), animations: "disabled" });
   }
+  await expect(pager.getByRole("button").first()).toBeDisabled();
+  await pager.getByRole("button", { name: "Следующие модели" }).click();
+  await expect.poll(shown).toEqual(ids.slice(limit - 1, limit * 2 - 1));
+  if (limit === 4) {
+    await pager.getByRole("button", { name: "Следующие модели" }).click();
+    await expect.poll(shown).toEqual(ids.slice(7));
+  }
+  await expect(pager.getByRole("button").last()).toBeDisabled();
+  await fits(page);
+  await chooseCompany(models, "Anthropic");
+  await expect(modelRow(page, "demo-claude")).toBeVisible();
+  await expect(pager).toHaveCount(0);
+  await chooseCompany(models, "OpenAI");
+  await expect.poll(shown).toEqual(["demo-gpt", ...ids.slice(0, limit - 1)]);
 });
 
-test("context bands use published prices while tier selection stays out of the catalog", async ({ page }, testInfo) => {
-  await page.goto("/app/models");
-  const models = page.locator(".models-page:visible");
-  const row = models.locator('[data-model-id="demo-gpt"]');
-  const context = row.getByRole("group", { name: "Тарифный контекст модели GPT", exact: true });
-  await expect(models.getByRole("searchbox")).toHaveCount(0);
+test("pricing details keep context selection display-only and survive company navigation", async ({ page }, testInfo) => {
+  await page.goto(workspacePreview);
+  const row = modelRow(page, "demo-gpt");
+  const toggle = row.getByRole("button", { name: "Детали тарифа модели GPT" });
   await expect(row).toHaveAttribute("data-variant-id", "standard-short");
-  await expect(row.locator("th button, .catalog-tier")).toHaveCount(0);
-  await expect(row.getByRole("combobox", { name: "Тариф модели GPT", exact: true })).toHaveCount(0);
-  await expect(context.getByRole("combobox")).toHaveCount(0);
-  await expect(context.getByRole("button")).toHaveText(["≤ 100 тыс.", "> 100 тыс."]);
+  await row.locator(".copy-control button").focus();
+  await page.keyboard.press("Tab");
+  await expect(toggle).toBeFocused();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  const details = activeDetails(page);
+  const context = details.getByRole("group", { name: "Тарифный контекст модели GPT" });
   await expect(context).toHaveAccessibleDescription("Максимальное окно контекста: 128 тыс.");
-  await expect(row.locator(".catalog-context-value")).not.toHaveText(/^128 тыс\./);
-  const short = context.getByRole("button", { name: "Короткий · ≤ 100 тыс.", exact: true });
-  const long = context.getByRole("button", { name: "Длинный · > 100 тыс.", exact: true });
+  const short = context.getByRole("button", { name: "Короткий · ≤ 100 тыс." });
+  const long = context.getByRole("button", { name: "Длинный · > 100 тыс." });
   await expect(short).toHaveAttribute("aria-pressed", "true");
-  const shortBox = (await short.boundingBox())!;
-  const longBox = (await long.boundingBox())!;
-  expect(shortBox.y).toBe(longBox.y);
-  expect(longBox.x).toBeGreaterThan(shortBox.x);
-  if (testInfo.project.name.startsWith("mobile")) expect(shortBox.height).toBeGreaterThanOrEqual(44);
-  await long.focus();
+  if (testInfo.project.name.startsWith("mobile")) expect((await short.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await page.keyboard.press("Tab");
+  await expect(short).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(long).toBeFocused();
   await page.keyboard.press("Space");
   await expect(long).toHaveAttribute("aria-pressed", "true");
-  await expect(short).toHaveAttribute("aria-pressed", "false");
   await expect(row).toHaveAttribute("data-variant-id", "standard-long");
-  await expect(row.locator('[data-component="input"] strong')).toHaveText("$0,8");
-  await expect(page.getByRole("listbox")).toHaveCount(0);
+  await expect(row.locator(".price-retail .price-pair")).toHaveText("$0,80 / $2,40");
+  await expect(details.locator('[data-component="cacheRead"] strong')).toHaveText("$0,2");
+  await nearPrice(toggle, details);
+  await expect(details.getByRole("combobox")).toHaveCount(0);
   await fits(page);
-  await page.screenshot({ path: testInfo.outputPath("models-context-inline.png"), animations: "disabled" });
-  await short.focus();
-  await page.keyboard.press("Enter");
-  await expect(row).toHaveAttribute("data-variant-id", "standard-short");
-  await expect(row.locator('[data-component="input"] strong')).toHaveText("$0,4");
-  await expect(models.locator('[data-model-id="demo-claude"] [role="combobox"]')).toHaveCount(0);
-  await expect(models.locator(".catalog-model-name")).toHaveText(["GPT", "Claude", "Gemini"]);
-  await expect(page.getByRole("dialog")).toHaveCount(0);
-  await fits(page);
-  await models.locator(".catalog-table").scrollIntoViewIfNeeded();
-  await page.screenshot({ path: testInfo.outputPath("models-catalog.png") });
+  await page.screenshot({ path: testInfo.outputPath("models-details.png") });
+  await page.keyboard.press("Escape");
+  await expect(toggle).toBeFocused();
+  await expect(details).toHaveCount(0);
+  await chooseCompany(catalog(page), "Anthropic");
+  await chooseCompany(catalog(page), "OpenAI");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(row).toHaveAttribute("data-variant-id", "standard-long");
+  await toggle.click();
+  await short.click();
+  await expect(row.locator(".price-retail .price-pair")).toHaveText("$0,40 / $1,20");
 });
 
-test("server default tiers remain implicit and multiple context bands keep an anchored menu", async ({ page }, testInfo) => {
-  // Isolated module fixture; never add synthetic combinations to the actual catalog.
+test("three published bounds open the existing context menu without inventing tiers", async ({ page }) => {
   await page.route(/\/src\/preview\/models\.ts(?:\?.*)?$/, async route => {
     const response = await route.fetch();
     await route.fulfill({ response, body: `${await response.text()}\n{
-      const model = previewModels[0];
-      const base = model.pricingVariants[0];
-      previewModels[0] = { ...model, contextTokens: 1000000, defaultPricingVariantId: "middle", pricingVariants: [
+      const model = previewModels[0], base = model.pricingVariants[0];
+      previewModels[0] = { ...model, defaultPricingVariantId: "middle", pricingVariants: [
         { ...base, id: "last", contextBand: "above272k", rates: { input: "1.2" } },
         { ...base, id: "base", contextBand: "base" },
         { ...base, id: "middle", contextBand: "above128k", rates: { input: "0.8" } },
         model.pricingVariants.find(variant => variant.tier === "flex")
       ] };
-      previewModels.push({ ...previewModels[0], id: "test-bounded-pair", name: "Bounded pair", defaultPricingVariantId: "middle",
-        pricingVariants: previewModels[0].pricingVariants.filter(variant => variant.id === "middle" || variant.id === "last") });
-      previewModels.push({ ...model, id: "test-default-flex", name: "Published default", defaultPricingVariantId: "flex-short" });
     }` });
   });
-  await page.goto("/app/models");
-  const row = page.locator('.models-page:visible [data-model-id="demo-gpt"]');
-  await expect(page.locator(".catalog-row th button, .catalog-tier")).toHaveCount(0);
-  const context = row.getByRole("combobox", { name: "Тарифный контекст модели GPT", exact: true });
+  await page.goto(workspacePreview);
+  const row = modelRow(page, "demo-gpt");
   await expect(row).toHaveAttribute("data-variant-id", "middle");
+  await row.getByRole("button", { name: "Детали тарифа модели GPT" }).click();
+  const context = activeDetails(page).getByRole("combobox", { name: "Тарифный контекст модели GPT" });
   await expect(context).toHaveText("> 128 тыс. · ≤ 272 тыс.");
   await context.scrollIntoViewIfNeeded();
-  const before = await row.boundingBox();
+  const before = await activeDetails(page).boundingBox();
   await context.click();
-  expect(await row.boundingBox()).toEqual(before);
+  expect(await activeDetails(page).boundingBox()).toEqual(before);
   await expect(page.getByRole("option")).toHaveText(["Короткий · ≤ 128 тыс.", "> 128 тыс. · ≤ 272 тыс.", "Длинный · > 272 тыс."]);
-  const menu = (await page.getByRole("listbox").boundingBox())!;
-  expect(menu.x).toBeGreaterThanOrEqual(0);
-  expect(menu.x + menu.width).toBeLessThanOrEqual(page.viewportSize()!.width);
-  expect(menu.y).toBeGreaterThanOrEqual(0);
-  expect(menu.y + menu.height).toBeLessThanOrEqual(page.viewportSize()!.height);
-  await fits(page);
-  await page.screenshot({ path: testInfo.outputPath("models-three-contexts.png"), animations: "disabled" });
+  await expect(page.getByRole("listbox")).toBeInViewport();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("listbox")).toHaveCount(0);
+  await expect(activeDetails(page)).toBeVisible();
+  await context.click();
   await page.keyboard.press("End");
   await page.keyboard.press("Enter");
   await expect(row).toHaveAttribute("data-variant-id", "last");
-  await expect(row.locator('[data-component="input"] strong')).toHaveText("$1,2");
+  await expect(row.locator(".price-retail .price-pair")).toHaveText("$1,20 / —");
   await expect(context).toBeFocused();
-  await context.click();
-  await page.keyboard.press("Home");
-  await page.keyboard.press("Enter");
-  await expect(row).toHaveAttribute("data-variant-id", "base");
-  await expect(context).toBeVisible();
-  const flex = page.locator('[data-model-id="test-default-flex"]');
-  await expect(flex).toHaveAttribute("data-variant-id", "flex-short");
-  await expect(flex.locator('[data-component="input"] strong')).toHaveText("$0,2");
-  await expect(flex.locator('[data-component="cacheWrite"] strong')).toHaveText("—");
-  await expect(flex.locator("s, .catalog-saving, th button")).toHaveCount(0);
-  await expect(flex.locator(".catalog-context-value")).toHaveText("128 тыс.");
-  const bounded = page.locator('[data-model-id="test-bounded-pair"]');
-  await expect(bounded.getByRole("combobox")).toHaveCount(0);
-  const boundedChoices = bounded.locator(".catalog-context .catalog-choice-buttons button");
-  await expect(boundedChoices).toHaveCount(2);
-  const pair = await boundedChoices.evaluateAll(buttons => buttons.map(button => button.getBoundingClientRect().y));
-  expect(pair[0]).toBe(pair[1]);
-  await boundedChoices.last().click();
-  await expect(bounded).toHaveAttribute("data-variant-id", "last");
   await fits(page);
 });
 
-test("models copy exact IDs without text or layout shifts and keep failure recoverable", async ({ page }, testInfo) => {
-  await page.goto("/app/models");
+test("model IDs copy without a layout shift and can be selected when clipboard access fails", async ({ page }) => {
+  await page.goto(workspacePreview);
   await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { (window as unknown as { copiedModel: string }).copiedModel = text; } } }));
-  const row = page.locator('.models-page:visible [data-model-id="demo-gpt"]');
-  await row.scrollIntoViewIfNeeded();
-  const copy = row.getByRole("button", { name: "Скопировать ID модели GPT", exact: true });
+  const row = modelRow(page, "demo-gpt");
+  const copy = row.getByRole("button", { name: "Скопировать ID модели GPT: demo-gpt" });
+  await copy.scrollIntoViewIfNeeded();
   const before = await row.boundingBox();
   const buttonBefore = await copy.boundingBox();
   await copy.click();
   expect(await page.evaluate(() => (window as unknown as { copiedModel: string }).copiedModel)).toBe("demo-gpt");
+  await expect(row.getByRole("status")).toHaveText("Скопировано.");
   await expect(row.getByRole("status")).toHaveClass("sr-only");
-  await expect(row.locator(".copy-control .form-note")).toHaveCount(0);
   expect(await row.boundingBox()).toEqual(before);
   expect(await copy.boundingBox()).toEqual(buttonBefore);
-  if (await row.evaluate(element => getComputedStyle(element).display === "table-row")) {
-    const cell = await row.locator(".catalog-actions").boundingBox();
-    const button = await copy.boundingBox();
-    expect(cell).not.toBeNull();
-    expect(button).not.toBeNull();
-    expect(Math.abs(button!.x + button!.width / 2 - cell!.x - cell!.width / 2)).toBeLessThan(1);
-    expect(Math.abs(button!.y + button!.height / 2 - cell!.y - cell!.height / 2)).toBeLessThan(1);
-  }
-  await page.mouse.move(0, 0);
-  await page.locator(".models-page:visible .catalog-table").screenshot({ path: testInfo.outputPath("models-copy-centered.png") });
-  await expect(row.getByRole("status")).toHaveCount(0);
   await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async () => { throw new Error("Test clipboard refusal"); } } }));
-  await row.getByRole("button", { name: "Скопировать ID модели GPT", exact: true }).click();
+  await copy.click();
   await expect(row.getByRole("textbox")).toHaveValue("demo-gpt");
+  await expect(row.getByRole("textbox")).toBeFocused();
   await fits(page);
-  await row.screenshot({ path: testInfo.outputPath("models-copy-fallback.png") });
 });
 
-for (const [locale, title] of [["en", "Models and pricing"], ["ru", "Модели и цены"], ["zh-CN", "模型与价格"]] as const) {
-  test(`models ${locale} pricing stays localized and within the viewport`, async ({ page }, testInfo) => {
+for (const [locale, title] of [["en", "Models"], ["ru", "Модели"], ["zh-CN", "模型"]] as const) {
+  test(`models ${locale} pricing stays localized and within the viewport`, async ({ page }) => {
     await page.addInitScript(value => localStorage.setItem("relay-hosted-locale", value), locale);
-    await page.goto("/app/models");
-    const models = page.locator(".models-page:visible");
-    await expect(models.getByRole("heading", { name: title, exact: true })).toBeVisible();
+    await page.goto(workspacePreview);
+    const models = catalog(page);
+    await expect(models.getByRole("table", { name: title, exact: true })).toBeVisible();
+    await models.locator(".price-breakdown-trigger").click();
     const text = await models.innerText();
     if (locale !== "ru") expect(text).not.toMatch(/\p{Script=Cyrillic}/u);
     if (locale !== "zh-CN") expect(text).not.toMatch(/\p{Script=Han}/u);
     expect(text).not.toMatch(/modelCatalog\.|\{(?:price|percent|name)\}/);
     await fits(page);
-    await models.locator(".catalog-table").scrollIntoViewIfNeeded();
-    await page.screenshot({ path: testInfo.outputPath(`models-${locale}.png`) });
   });
 }
+
+test("owner edits models inside Pool and the customer still sees a price table", async ({ page }) => {
+  await page.goto("/admin/pools?tab=models");
+  await expect(page.getByRole("table", { name: "Модели" }).getByRole("rowheader")).toHaveCount(previewModels.length);
+  await page.getByRole("button", { name: "Настроить GPT" }).click();
+  await expect(page.getByRole("region", { name: "GPT", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Пул", exact: true })).toBeVisible();
+  await expect(catalog(page)).toHaveCount(0);
+  await page.goto(workspacePreview);
+  await expect(catalog(page).getByRole("table")).toBeVisible();
+  await fits(page);
+});

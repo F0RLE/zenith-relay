@@ -1,14 +1,13 @@
-import { control, record, uuidText } from "./control";
+import { control, isUnixSeconds as time, isUuid as uuid, record } from "./control";
+import { readOperationCursorPage, type OperationPageFilter } from "./cursorPage";
 import { readRefund, refundAmount } from "./refunds";
+import { parseUnsignedDecimal } from "./wireDecimal";
 
 const usdCent = 10_000n;
-const uuid = (v: unknown): v is string => typeof v === "string" && uuidText.test(v);
-const time = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0 && v <= 253402300799;
 const label = (v: unknown): v is string => typeof v === "string" && v.trim() === v && [...v].length > 0 && [...v].length <= 64;
 const units = (v: unknown, max: bigint) => {
-  if (typeof v !== "string" || !/^(0|[1-9]\d{0,10})$/.test(v)) throw new Error("Invalid checkout amount");
-  const n = BigInt(v);
-  if (n > max) throw new Error("Invalid checkout amount");
+  const n = parseUnsignedDecimal(v, 11, max);
+  if (n === null) throw new Error("Invalid checkout amount");
   return n;
 };
 const credit = (v: unknown) => {
@@ -54,7 +53,8 @@ export async function quoteTopUp(csrf: string, method: string, amount: bigint) {
     credit(v.credit_micro_usd) !== amount) throw new Error("Unexpected checkout quote");
   const fee = payable(v.fee_minor), total = payable(v.payable_minor);
   if (total !== amount + fee) throw new Error("Invalid checkout total");
-  return { id: v.id, credit: amount, fee, total, expiresAt: v.expires_at_s };
+  const bonus = v.welcome_bonus_micro_usd === undefined ? 0n : units(v.welcome_bonus_micro_usd, 15_000_000n);
+  return { id: v.id, credit: amount, fee, total, bonus, expiresAt: v.expires_at_s };
 }
 
 export type CheckoutQuote = Awaited<ReturnType<typeof quoteTopUp>>;
@@ -86,16 +86,8 @@ export async function readTopUp(id: string) {
   return item;
 }
 
-export async function readTopUps(filter?: { operation_id: string } | { before: string }, signal?: AbortSignal) {
-  const v = await control("payments" + (filter ? "?" + new URLSearchParams(filter) : ""), signal ? { signal } : {});
-  if (!Array.isArray(v.items) || v.items.length > 32 || v.next_before !== null && !uuid(v.next_before))
-    throw new Error("Invalid payment list");
-  const items = v.items.map(payment);
-  if (new Set(items.map(i => i.id)).size !== items.length ||
-    (v.next_before !== null && v.next_before !== items.at(-1)?.id) ||
-    (filter && "operation_id" in filter && (items.length > 1 || items.some(i => i.operation !== filter.operation_id))))
-    throw new Error("Invalid payment page");
-  return { items, next: v.next_before };
+export function readTopUps(filter?: OperationPageFilter, signal?: AbortSignal) {
+  return readOperationCursorPage("payment", filter, signal, payment, item => item.operation);
 }
 
 export async function confirmTopUp(csrf: string, quote: string, operation: string) {

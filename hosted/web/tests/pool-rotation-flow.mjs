@@ -1,5 +1,6 @@
 import { expect } from "@playwright/test";
 import { join } from "node:path";
+import { poolModelsTab } from "./pool-members.mjs";
 
 export async function checkPoolRotation({ owner, customer, endpoint, proof, list }) {
   const path = new URL("rotation", endpoint).href;
@@ -19,14 +20,14 @@ export async function checkPoolRotation({ owner, customer, endpoint, proof, list
   };
   expect((await customer.request.get(path)).status()).toBe(401);
   expect((await owner.request.get(path + "?scope=" + initial.scope_id)).status()).toBe(400);
-  expect((await proof.post(path + "/options", draft, { client: customer.request })).status()).toBe(401);
-  expect((await proof.post(path + "/options", draft, { site: "https://outside.invalid" })).status()).toBe(403);
-  expect((await proof.post(path + "/options", draft, { token: "0".repeat(64) })).status()).toBe(403);
-  expect((await proof.post(path + "/options", { ...draft, mode: "round_robin" })).status()).toBe(400);
-  expect((await proof.post(path + "/options", { ...draft, member_order: [desired[0], desired[0]] })).status()).toBe(400);
-  const unsigned = await proof.post(path, draft);
-  expect(unsigned.status()).toBe(403);
-  expect((await unsigned.json()).error.code).toBe("fresh_passkey_required");
+  expect((await proof.post(path, draft, { client: customer.request })).status()).toBe(401);
+  expect((await proof.post(path, draft, { site: "https://outside.invalid" })).status()).toBe(403);
+  expect((await proof.post(path, draft, { token: "0".repeat(64) })).status()).toBe(403);
+  expect((await proof.post(path, { ...draft, mode: "weighted_round_robin" })).status()).toBe(400);
+  expect((await proof.post(path, { ...draft, mode: "subscription_expiry", member_order: [...desired].reverse() })).status()).toBe(400);
+  expect((await proof.post(path, { ...draft, mode: "round_robin", member_order: [] })).status()).toBe(400);
+  expect((await proof.post(path, { ...draft, member_order: [desired[0], desired[0]] })).status()).toBe(400);
+  expect((await proof.post(path + "/options", draft)).status()).toBe(404);
 
   const catalog = await list();
   await owner.bringToFront();
@@ -34,6 +35,8 @@ export async function checkPoolRotation({ owner, customer, endpoint, proof, list
   const opener = owner.getByRole("button", { name: "Pool rotation settings", exact: true });
   const dialog = owner.getByRole("dialog", { name: "Pool rotation settings", exact: true });
   const automatic = dialog.getByRole("radio", { name: "Automatic", exact: true });
+  const expiry = dialog.getByRole("radio", { name: "Expiring first", exact: true });
+  const roundRobin = dialog.getByRole("radio", { name: "Round robin", exact: true });
   const failover = dialog.getByRole("radio", { name: "Primary & reserve", exact: true });
   const save = dialog.getByRole("button", { name: "Save", exact: true });
   const rank = dialog.getByRole("list", { name: "Member order", exact: true });
@@ -41,9 +44,21 @@ export async function checkPoolRotation({ owner, customer, endpoint, proof, list
   async function edit() {
     await opener.click();
     await expect(automatic).toBeChecked();
-    await expect(dialog.getByRole("radio")).toHaveCount(2);
+    await expect(dialog.getByRole("radio")).toHaveCount(4);
+    await expect(expiry).toBeDisabled();
+    await expect(expiry).toHaveAccessibleDescription("Subscription dates are unavailable.");
     await expect(dialog.getByRole("spinbutton")).toHaveCount(0);
+    await expect(dialog.getByRole("switch")).toHaveCount(0);
+    await expect(dialog.getByRole("list", { name: "Members", exact: true }).getByRole("listitem")).toHaveCount(initial.members.length);
+    await expect(dialog.locator(".owner-rotation-handle, .owner-rotation-order-actions")).toHaveCount(0);
+    await expect(save).toBeDisabled();
     await expect(rank).toBeHidden();
+    await automatic.press("ArrowDown");
+    await expect(roundRobin).toBeFocused();
+    await expect(roundRobin).toBeChecked();
+    await roundRobin.press("ArrowUp");
+    await expect(automatic).toBeFocused();
+    await expect(save).toBeDisabled();
     await automatic.press("End");
     await expect(failover).toBeChecked();
     await expect(failover).toBeFocused();
@@ -57,14 +72,17 @@ export async function checkPoolRotation({ owner, customer, endpoint, proof, list
   expect(await read()).toEqual(initial);
   await edit();
   const commands = [];
-  const track = async route => { commands.push(route.request().postDataJSON()); await route.continue(); };
-  await owner.route(path + "/options", track);
-  await owner.route(proof.verification + "*/verify", async route => {
-    const response = await route.fetch();
-    expect(response.status()).toBe(200);
-    await response.dispose();
+  const track = async route => {
+    if (route.request().method() !== "POST") return route.continue();
+    commands.push(route.request().postDataJSON());
+    if (commands.length !== 1) return route.continue();
+    const committed = await route.fetch();
+    expect(committed.status()).toBe(200);
+    expect((await committed.json()).data).toEqual({ applied: true, operation_id: commands[0].operation_id });
+    await committed.dispose();
     await route.abort("failed");
-  }, { times: 1 });
+  };
+  await owner.route(path, track);
   try {
     await save.click();
     await expect(dialog.getByRole("alert")).toHaveText(/Could not confirm the change/);
@@ -72,7 +90,7 @@ export async function checkPoolRotation({ owner, customer, endpoint, proof, list
     await dialog.getByRole("button", { name: "Retry", exact: true }).click();
     await expect(dialog).toBeHidden();
   } finally {
-    await owner.unroute(path + "/options", track);
+    await owner.unroute(path, track);
   }
   expect(commands).toHaveLength(2);
   expect(commands[1]).toEqual(commands[0]);
@@ -81,7 +99,7 @@ export async function checkPoolRotation({ owner, customer, endpoint, proof, list
   expect(current.mode).toBe("failover");
   expect(current.members.map(row => row.source_id)).toEqual(desired);
   expect((await proof.post(path, commands[0])).status()).toBe(200);
-  const stale = await proof.post(path + "/options", draft);
+  const stale = await proof.post(path, draft);
   expect(stale.status()).toBe(409);
   expect((await stale.json()).error.code).toBe("pool_rotation_changed");
   expect(await list()).toEqual(catalog);
@@ -90,6 +108,29 @@ export async function checkPoolRotation({ owner, customer, endpoint, proof, list
   await owner.reload();
   const currentOrder = () => owner.locator(".live-pool-card").evaluateAll(rows => rows.map(row => row.dataset.sourceId));
   await expect.poll(currentOrder).toEqual(desired);
+
+  async function confirmMode() {
+    const confirmation = owner.waitForResponse(response => response.url() === path && response.request().method() === "POST");
+    await save.click();
+    const saved = await confirmation;
+    expect(saved.status(), saved.ok() ? "Save rotation change" : (await saved.json()).error.code).toBe(200);
+    await expect(dialog).toBeHidden();
+  }
+
+  await opener.click();
+  await expect(failover).toBeChecked();
+  await failover.press("ArrowLeft");
+  await expect(roundRobin).toBeChecked();
+  await expect(roundRobin).toBeFocused();
+  await dialog.getByRole("button", { name: `Move ${labels[0]} down`, exact: true }).press("Enter");
+  const originalOrder = [...desired].reverse();
+  await confirmMode();
+  const cycle = await read();
+  expect(cycle.mode).toBe("round_robin");
+  expect(cycle.members.map(row => row.source_id)).toEqual(originalOrder);
+  await expect(owner.locator(".live-pool-strategy")).toHaveText("Round robin");
+  await expect.poll(currentOrder).toEqual(originalOrder);
+  expect(await list()).toEqual(catalog);
 
   if (process.env.RELAY_TEST_CATALOG_CAPTURE) {
     const viewport = owner.viewportSize();
@@ -105,13 +146,15 @@ export async function checkPoolRotation({ owner, customer, endpoint, proof, list
       await owner.setViewportSize({ width, height: 700 });
       await theme(palette);
       await opener.click();
-      await expect(rank.locator(".owner-rotation-name strong")).toHaveText(labels);
+      await expect(roundRobin).toBeChecked();
+      await expect(rank.locator(".owner-rotation-name strong")).toHaveText(initial.members.map(row => row.label));
       expect(await dialog.evaluate(node => {
         const rect = node.getBoundingClientRect();
         return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight
-          && node.scrollWidth <= node.clientWidth && [...node.querySelectorAll(".owner-rotation-order-actions button")].every(button => {
+          && node.scrollWidth <= node.clientWidth && [...node.querySelectorAll('[role="radio"], .owner-rotation-order-actions button')].every(button => {
             const box = button.getBoundingClientRect();
-            return box.width >= 44 && box.height >= 44 && box.left >= rect.left && box.right <= rect.right;
+            const height = innerWidth > 540 && button.matches('[role="radio"]') ? 38 : 44;
+            return box.width >= 44 && box.height >= height && box.left >= rect.left && box.right <= rect.right;
           });
       })).toBe(true);
       await owner.screenshot({ path: join(process.env.RELAY_TEST_CATALOG_CAPTURE, `live-rotation-${width}-${palette}.png`) });
@@ -127,21 +170,12 @@ export async function checkPoolRotation({ owner, customer, endpoint, proof, list
     await owner.emulateMedia({ reducedMotion: null });
   }
   await opener.click();
-  await expect(failover).toBeChecked();
+  await expect(roundRobin).toBeChecked();
   await automatic.click();
-  const start = owner.waitForResponse(response => response.url() === path + "/options");
-  const confirmation = owner.waitForResponse(response =>
-    response.url().startsWith(proof.verification) && response.request().method() === "POST").catch(() => undefined);
-  await save.click();
-  const options = await start;
-  expect(options.status(), options.ok() ? "Restore Automatic" : (await options.json()).error.code).toBe(200);
-  const verify = await confirmation;
-  expect(verify, "Passkey verification response").toBeDefined();
-  expect(verify.status(), verify.ok() ? "Confirm Automatic" : (await verify.json()).error.code).toBe(200);
-  await expect(dialog).toBeHidden();
+  await confirmMode();
   const restored = await read();
   expect(restored.mode).toBe("automatic");
-  expect(restored.members.map(row => row.source_id)).toEqual(desired);
+  expect(restored.members.map(row => row.source_id)).toEqual(originalOrder);
   expect(await list()).toEqual(catalog);
-  await owner.getByRole("button", { name: "Model rules", exact: true }).click();
+  await poolModelsTab(owner).click();
 }

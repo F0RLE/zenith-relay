@@ -1,19 +1,23 @@
 import { useState } from "react";
 import { LandingLanguageSwitcher } from "../../components/LandingLanguageSwitcher";
-import { RelayMark } from "../../components/RelayMark";
+import { SiteHomeLink } from "../../components/SiteBrand";
 import { ThemeIcon } from "../../components/ThemeIcon";
 import type { useTheme } from "../../components/useTheme";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { PublicAccessButton, type PublicAccessAction } from "../public/PublicCustomerAccess";
 
-export function PublicHeader({ brand, theme, toggleTheme, cabinet = false }: ReturnType<typeof useTheme> & { brand: string; cabinet?: boolean }) {
+export function PublicHeader({ theme, toggleTheme, action, inert, context }: ReturnType<typeof useTheme> & {
+  action: PublicAccessAction | undefined; inert?: boolean; context?: string | undefined;
+}) {
   const { t } = useLocale();
   const [open, setOpen] = useState(false);
-  return <header className="landing-header"><div className="landing-container landing-header-inner">
-    <a className="landing-brand" href="/" aria-label={brand === "Relay" ? t("landing.home") : brand}><RelayMark className="landing-mark" /><strong>{brand}</strong></a>
+  return <header className="landing-header" inert={inert} aria-hidden={inert || undefined}><div className="landing-container landing-header-inner">
+    <SiteHomeLink className="landing-brand" markClass="landing-mark" />
+    {context && <span className="landing-header-context">{context}</span>}
     <div className="landing-header-actions">
       <LandingLanguageSwitcher open={open} onOpenChange={setOpen} />
       <button type="button" className="key-button key-secondary key-icon" data-theme-toggle aria-label={t(theme === "light" ? "theme.dark" : "theme.light")} onClick={toggleTheme}><ThemeIcon theme={theme} /></button>
-      {cabinet && <a className="key-button key-secondary" href="/app/overview">{t("landing.cabinet")}</a>}
+      <PublicAccessButton action={action} className="landing-dashboard" />
     </div>
   </div></header>;
 }

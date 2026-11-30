@@ -1,5 +1,5 @@
-import { modelIdKey, uniqueModelIds } from "../../../../../desktop/frontend/src/features/relay/modelGroups";
-import { memberModelIsEnabled, modelSelectionPayload } from "../../../../../desktop/frontend/src/features/relay/components/poolMemberEditorModel";
+import { modelIdKey, uniqueModelIds } from "../../../../../shared/frontend/modelCatalog";
+import { memberModelIsEnabled, modelSelectionPayload } from "../../../../../shared/frontend/modelSelection";
 import type { OwnerConnection } from "./model";
 
 export interface OwnerMemberSettings {

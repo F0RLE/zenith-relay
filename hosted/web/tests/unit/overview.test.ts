@@ -3,6 +3,7 @@ import { overviewTimeline } from "../../src/features/overview/timeline";
 import type { OverviewRange } from "../../src/features/overview/timeline";
 import { usageTotals } from "../../src/features/usage/model";
 import { previewRequests } from "../../src/preview/fixtures";
+import { previewUsageMetrics } from "../../src/preview/overviewMetrics";
 
 const asOf = "2026-10-20T14:32:00Z";
 const sample = previewRequests.find(row => row.accounting === "posted")!;
@@ -113,5 +114,28 @@ describe("overview rolling timeline", () => {
       expect(result.buckets[0]!.rows).toEqual([]);
     }
     expect(() => overviewTimeline([], "all", "invalid")).toThrow(RangeError);
+  });
+});
+
+test("preview speed counts only measured visible output after the first token", () => {
+  const measured = {
+    ...sample,
+    execution: "completed" as const,
+    tokens: { ...sample.tokens, output: 61, reasoning: 10 },
+    timing: { firstTokenMs: 20, generationMs: 50, totalMs: 70 },
+  };
+  const unmeasured = [
+    { ...measured, tokens: { ...measured.tokens, output: 62 } },
+    { ...measured, tokens: { ...measured.tokens, reasoning: null } },
+    { ...measured, execution: "failed" as const },
+    { ...measured, timing: { ...measured.timing, totalMs: 49 } },
+  ];
+  expect(previewUsageMetrics([...unmeasured, measured]).activity).toMatchObject({
+    speed_samples: 1n,
+    generated_tokens: 50n,
+    generation_ms: 50n,
+    elapsed_ms: 70n,
+    first_token_samples: 1n,
+    first_token_ms: 20n,
   });
 });

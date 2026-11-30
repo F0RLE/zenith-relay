@@ -1,0 +1,74 @@
+.customer-avatar {
+  display: grid;
+  place-items: center;
+  inline-size: 36px;
+  block-size: 36px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 550;
+}
+.customer-avatar .relay-icon { inline-size: 16px; block-size: 16px; }
+
+.profile-account-heading {
+  display: flex;
+  align-items: center;
+  min-block-size: 32px;
+  margin: 0;
+  font-size: 16px;
+  line-height: 1.35;
+  font-weight: 550;
+}
+.profile-account-fields {
+  display: grid;
+  padding-block: var(--space-1);
+  border-block: 1px solid var(--border);
+}
+.profile-setting-row {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) fit-content(42%);
+  align-items: center;
+  gap: var(--space-2);
+  min-block-size: 44px;
+}
+.profile-setting-identity { grid-template-columns: 36px minmax(0, 1fr) fit-content(42%); padding-block: var(--space-1); }
+.profile-setting-icon { display: grid; place-items: center; color: var(--secondary); }
+.hosted-app .profile-setting-icon .relay-icon { inline-size: 16px; block-size: 16px; }
+.profile-setting-label { min-inline-size: 0; overflow-wrap: anywhere; text-wrap: pretty; }
+.profile-setting-label h3 { font: inherit; }
+.profile-account-name {
+  display: block;
+  overflow: hidden;
+  font-size: 16px;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hosted-app .button.profile-setting-action {
+  min-block-size: 44px;
+  min-inline-size: 44px;
+  padding: var(--space-1) var(--space-2);
+  text-align: end;
+  white-space: normal;
+}
+.profile-setting-row > .profile-setting-action { justify-self: end; }
+.profile-setting-action[aria-busy="true"] { opacity: .6; cursor: progress; }
+.profile-security-factor[data-enabled="true"] .profile-setting-icon { color: var(--accent); }
+.hosted-app .profile-account-exit .profile-setting-action { padding-inline-start: var(--space-1); }
+
+.request-dialog.customer-account-dialog { inline-size: min(26rem, calc(100% - 24px)); }
+.hosted-app .customer-account-dialog .dialog-header { min-block-size: auto; padding-block: var(--space-2); }
+.hosted-app .customer-account-dialog .dialog-body { gap: var(--space-4); padding-block: var(--space-4); }
+.customer-name-form, .customer-name-form label, .customer-link-dialog-content { display: grid; min-inline-size: 0; }
+.customer-name-form, .customer-link-dialog-content { gap: var(--space-3); }
+.customer-name-form label { gap: var(--space-1); }
+.customer-name-form label span { color: var(--secondary); }
+.hosted-app .customer-name-form input { min-inline-size: 0; min-block-size: 44px; font-size: 16px; }
+.hosted-app .customer-name-form input[aria-invalid="true"] { border-color: var(--error); }
+.profile-account-dialog-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: var(--space-2); }
+.hosted-app .profile-account-dialog-actions .button { min-block-size: 44px; white-space: normal; }
+.hosted-app .profile-account-dialog-actions a:not(:focus-visible) { text-decoration: none; }
+.hosted-app .profile-account-dialog-actions .danger-button { background: var(--error-soft); }
+.hosted-app .profile-account-dialog-actions .danger-button:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
+.profile-account-dialog-actions .button[aria-disabled="true"] { opacity: .6; cursor: progress; }

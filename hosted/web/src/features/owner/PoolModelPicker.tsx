@@ -22,7 +22,7 @@ export function PoolModelPicker({ candidates, blocked, close, admit }: {
   return <Dialog className="owner-source-dialog live-pool-picker" title={t("pool.addMember")} onClose={close}>
     {!candidates.length ? <>
       <p>{t("pool.noQualifiedModels")}</p>
-      <a className="entry-account-link" href="/admin/connections">{t("nav.connections")}</a>
+      <a className="entry-account-link" href="/admin/connections?tab=api">{t("nav.connections")}</a>
     </> : <form onSubmit={event => { event.preventDefault(); if (!blocked && selected) admit(selected); }}>
       {candidates.length > 6 && <label className="owner-resource-search"><Search aria-hidden="true" />
         <input type="search" data-initial-focus aria-label={t("pool.findQualifiedModel")} placeholder={t("pool.findQualifiedModel")}

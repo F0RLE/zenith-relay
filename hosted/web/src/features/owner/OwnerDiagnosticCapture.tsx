@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ControlError, uuidText } from "../../api/control";
 import { captureReasons, readCapture, readCaptures, startCapture, stopCapture,
   type CaptureDetail, type CapturePage, type CaptureReason, type CaptureStart } from "../../api/diagnosticCapture";
-import { OwnerPasskeyError, type readOwnerOverview } from "../../api/ownerSession";
+import { OwnerConfirmationCancelled, ownerConfirmationMessage, type readOwnerOverview } from "../../api/ownerSession";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
 import { ReportStatus } from "../usage/ReportTools";
@@ -123,9 +123,9 @@ export function OwnerDiagnosticCapture({ session, revision }: {
       setSelected(done.id);
       heading.current?.focus();
     } catch (e) {
+      if (e instanceof OwnerConfirmationCancelled) return;
       if (!unauthenticated(e)) {
-        const message = e instanceof OwnerPasskeyError ? "capture.verify"
-          : e instanceof ControlError && e.code ? problems[e.code] : undefined;
+        const message = ownerConfirmationMessage(e) ?? (e instanceof ControlError && e.code ? problems[e.code] : undefined);
         setProblem(message ? { message } : { message: fallback, recovery });
         heading.current?.focus();
       }
@@ -206,7 +206,7 @@ export function OwnerDiagnosticCapture({ session, revision }: {
         </div>
         <div className="capture-meta">
           <span>{t(reasonLabel[chosen.reason])}</span>
-          {isActive && <time dateTime={new Date(chosen.expires).toISOString()} title={utcStamp(chosen.expires, locale)}>
+          {isActive && <time dateTime={new Date(chosen.expires).toISOString()} data-relay-tooltip={utcStamp(chosen.expires, locale)}>
             {error ? t("capture.expires", { time: utcStamp(chosen.expires, locale) })
               : t("capture.remaining", { seconds: n(Math.max(0, Math.ceil((chosen.expires - page.asOf) / 1000))) })}</time>}
           {chosen.ended !== null && <time dateTime={new Date(chosen.ended).toISOString()}>{utcStamp(chosen.ended, locale)}</time>}

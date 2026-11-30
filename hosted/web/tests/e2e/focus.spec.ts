@@ -1,9 +1,11 @@
 import { expect, test } from "@playwright/test";
+import { chooseKeyAction, keyMenu } from "./key-actions";
 
 test("inline key editor keeps keyboard navigation without focus rings or trapped Tab", async ({ page }, testInfo) => {
   await page.goto("/app/keys");
-  const edit = page.getByRole("button", { name: "Изменить", exact: true }).first();
-  await edit.click();
+  const row = page.getByRole("row", { name: "Editor", exact: true });
+  const edit = keyMenu(row);
+  await chooseKeyAction(row, "Изменить");
   const editor = page.getByRole("form", { name: "Настройки ключа", exact: true });
   const name = editor.getByRole("textbox", { name: "Название", exact: true });
   await expect(name).toBeFocused();
@@ -20,7 +22,7 @@ test("inline key editor keeps keyboard navigation without focus rings or trapped
   await expect(editor.getByLabel("Действует до", { exact: true })).toHaveCSS("outline-style", "none");
   await editor.getByRole("button", { name: "Сохранить", exact: true }).focus();
   await page.keyboard.press("Tab");
-  await expect(page.getByRole("row", { name: "My project", exact: true }).getByRole("button", { name: "Изменить", exact: true })).toBeFocused();
+  await expect(keyMenu(page.getByRole("row", { name: "My project", exact: true }))).toBeFocused();
   await name.focus();
   await page.screenshot({ path: testInfo.outputPath("key-input-keyboard-focus.png") });
   await page.keyboard.press("Escape");
@@ -77,7 +79,7 @@ test("Hosted search has no outer focus ring in either workspace or theme", async
 test("system high contrast retains accessible keyboard focus", async ({ page }) => {
   await page.emulateMedia({ forcedColors: "active" });
   await page.goto("/app/keys");
-  await page.getByRole("button", { name: "Изменить", exact: true }).first().click();
+  await chooseKeyAction(page.getByRole("row", { name: "Editor", exact: true }), "Изменить");
   const name = page.getByRole("textbox", { name: "Название", exact: true });
   await expect(name).toBeFocused();
   await expect(name).toHaveCSS("outline-style", "solid");

@@ -1,11 +1,13 @@
 import { expect } from "@playwright/test";
 import { join } from "node:path";
-import { forkOwnerSession, ownerAssertion } from "./owner-session.mjs";
 
 export async function checkServiceNotices({ a, b, owner, origin, api, ownerRead, login, issue, wait }) {
   const ownerHttp = owner.context().request;
   const customer = a.context().request;
   const later = b.context().request;
+  const bell = a.locator(".hosted-tools .notification-button");
+  const icon = bell.locator("svg");
+  const panel = a.getByRole("dialog", { name: "Notifications", exact: true });
   const endpoint = api + "admin/notifications";
   const inbox = api + "notifications";
   const items = async (client, url = inbox) => {
@@ -29,7 +31,6 @@ export async function checkServiceNotices({ a, b, owner, origin, api, ownerRead,
     return (await items(ownerHttp, endpoint)).find(n => n.title === title);
   };
   const privateTitle = "Initial service notice";
-  const previous = await forkOwnerSession(owner, origin);
   await owner.getByRole("link", { name: "Notifications", exact: true }).click();
   await expect(owner).toHaveURL(origin + "/admin/notifications");
   await expect(owner.getByRole("heading", { name: "Notifications", exact: true })).toBeVisible();
@@ -43,46 +44,30 @@ export async function checkServiceNotices({ a, b, owner, origin, api, ownerRead,
   const row = owner.getByRole("article", { name: privateTitle });
   await expect(row).toBeVisible();
   expect(await items(customer)).toEqual([]);
+  await bell.click();
+  await expect(panel.getByText("No notifications yet", { exact: true })).toBeVisible();
+  await expect(bell).toHaveAttribute("data-unread", "false");
+  await a.keyboard.press("Escape");
 
   const path = endpoint + "/" + privateNotice.id;
   const options = path + "/options";
-  const verification = endpoint + "/confirmations/";
   const ownerCsrf = (await ownerRead()).csrf_token;
   const post = (url, data, client = ownerHttp, token = ownerCsrf, site = origin) =>
     mutation(client, url, token, data, site);
   const change = (...args) => post(path, ...args);
   const rawPublish = command(1, { action: "publish" });
-  let proof, verify;
-  try {
-    for (const url of [path, options]) {
-      expect((await post(url, rawPublish, customer)).status()).toBe(401);
-      expect((await post(url, rawPublish, ownerHttp, "0".repeat(64))).status()).toBe(403);
-      expect((await post(url, rawPublish, ownerHttp, ownerCsrf, "https://foreign.invalid")).status()).toBe(403);
-    }
-    const withoutProof = await change(rawPublish);
-    expect(withoutProof.status()).toBe(403);
-    expect((await withoutProof.json()).error.code).toBe("fresh_passkey_required");
-    expect((await post(options, command(1, { action: "discard" }))).status()).toBe(400);
-    const prepared = await post(options, rawPublish);
-    expect(prepared.status()).toBe(200);
-    const challenge = (await prepared.json()).data;
-    verify = `${verification}${challenge.ceremony_id}/verify`;
-    proof = await ownerAssertion(owner, challenge.options);
-    const earlier = await previous.request.get(api + "admin/overview");
-    expect(earlier.status()).toBe(200);
-    const wrong = await post(verify, proof, previous.request, (await earlier.json()).data.csrf_token);
-    expect(wrong.status()).toBe(409);
-    expect((await wrong.json()).error.code).toBe("passkey_ceremony_expired");
-    expect(await items(customer)).toEqual([]);
-  } finally { await previous.close(); }
+  expect((await change(rawPublish, customer)).status()).toBe(401);
+  expect((await change(rawPublish, ownerHttp, "0".repeat(64))).status()).toBe(403);
+  expect((await change(rawPublish, ownerHttp, ownerCsrf, "https://foreign.invalid")).status()).toBe(403);
+  expect((await post(options, rawPublish)).status()).toBe(404);
+  expect(await items(customer)).toEqual([]);
   await row.getByRole("button", { name: "Edit", exact: true }).click();
   await owner.getByLabel("Message", { exact: true }).fill("Only the first tester can see this notice.");
   await owner.getByRole("button", { name: "Save draft", exact: true }).click();
   await expect(row).toContainText("Only the first tester can see this notice.");
-  const stale = await post(verify, proof);
+  const stale = await change(rawPublish);
   expect(stale.status()).toBe(409);
   expect((await stale.json()).error.code).toBe("notice_changed");
-  expect((await post(verify, proof)).status()).toBe(409);
   await row.getByRole("button", { name: "Send", exact: true }).click();
   await row.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(row.getByRole("button", { name: "Send", exact: true })).toBeFocused();
@@ -91,27 +76,23 @@ export async function checkServiceNotices({ a, b, owner, origin, api, ownerRead,
   await wait("notice-confirm");
 
   const writes = [];
-  const record = async route => { writes.push(route.request().postDataJSON()); await route.continue(); };
   const cut = async route => {
+    writes.push(route.request().postDataJSON());
+    if (writes.length !== 1) return route.continue();
     const result = await route.fetch();
     expect(result.status()).toBe(200);
     expect((await result.json()).data).toEqual({ operation_id: writes[0].operation_id, applied: true });
     await result.dispose();
-    const replay = await post(route.request().url(), route.request().postDataJSON());
-    expect(replay.status()).toBe(409);
-    expect((await replay.json()).error.code).toBe("passkey_ceremony_expired");
     await route.abort("failed");
   };
-  const verifyRoute = `${verification}*/verify`;
-  await owner.route(verifyRoute, cut, { times: 1 });
-  await owner.route(options, record);
+  await owner.route(path, cut);
   try {
     await row.getByRole("button", { name: "Send", exact: true }).click();
     await row.getByRole("button", { name: "Confirm sending", exact: true }).click();
     await expect(owner.getByRole("alert")).toHaveText(/No confirmation received/);
     await row.getByRole("button", { name: "Retry", exact: true }).click();
     await expect(row).toContainText("Recipients: 1");
-  } finally { await owner.unroute(options, record); await owner.unroute(verifyRoute, cut); }
+  } finally { await owner.unroute(path, cut); }
   expect(writes).toHaveLength(2);
   expect(writes[1]).toEqual(writes[0]);
   expect((await ownerRead()).csrf_token).toBe(ownerCsrf);
@@ -147,12 +128,29 @@ export async function checkServiceNotices({ a, b, owner, origin, api, ownerRead,
   expect((await mark(later, bToken, [shared.id, privateNotice.id])).status()).toBe(404);
   expect((await items(later)).map(n => [n.id, n.read])).toEqual([[shared.id, false]]);
 
-  const bell = a.locator(".hosted-tools .notification-button");
-  const panel = a.getByRole("dialog", { name: "Notifications" });
   await a.setViewportSize({ width: 320, height: 740 });
-  await a.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+  await a.emulateMedia({ colorScheme: "dark", reducedMotion: "no-preference" });
   await a.reload();
   await expect(bell).toHaveAttribute("data-unread", "true");
+  await expect(panel).toHaveCount(0);
+  await expect(icon).toHaveCSS("fill", await icon.evaluate(el => getComputedStyle(el).color));
+  expect(await bell.evaluate(el => getComputedStyle(el, "::after").content)).toBe("none");
+  await expect(icon).toHaveCSS("animation-name", "notification-nudge");
+  await expect(icon).toHaveCSS("animation-duration", "45s");
+  const [nudge, ...rest] = await icon.evaluate(el => {
+    const animation = el.getAnimations().find(item => item instanceof CSSAnimation && item.animationName === "notification-nudge");
+    animation.pause();
+    return [135, 900, 44999].map(time => {
+      animation.currentTime = time;
+      return getComputedStyle(el).transform;
+    });
+  });
+  const still = "matrix(1, 0, 0, 1, 0, 0)";
+  expect(nudge).not.toBe(still);
+  expect(rest).toEqual([still, still]);
+  await a.emulateMedia({ reducedMotion: "reduce" });
+  await expect(icon).toHaveCSS("animation-name", "none");
+  await expect(icon).toHaveCSS("fill", await icon.evaluate(el => getComputedStyle(el).color));
   await bell.click();
   await expect(panel.getByRole("heading", { name: shared.title, exact: true })).toBeVisible();
   await expect(panel.getByText("<b>Plain text, not markup.</b>", { exact: false })).toBeVisible();
@@ -181,6 +179,7 @@ export async function checkServiceNotices({ a, b, owner, origin, api, ownerRead,
   }
   await panel.getByRole("button", { name: "Mark as read" }).click();
   await expect(bell).toHaveAttribute("data-unread", "false");
+  await expect(icon).toHaveCSS("fill", "none");
   await expect(panel.getByRole("button", { name: "Mark as read" })).toHaveCount(0);
   await expect(panel.getByRole("heading", { name: privateTitle, exact: true })).toBeVisible();
   const aToken = await csrf(customer);

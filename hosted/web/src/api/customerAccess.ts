@@ -1,5 +1,5 @@
 import { ControlError, control, record, uuidText } from "./control";
-import { confirmWithPasskey } from "./ownerSession";
+import { confirmWithOwner } from "./ownerSession";
 
 export const accessStates = { active: "access.active", suspended: "access.suspended", closed: "access.closed" } as const;
 export const accessActions = { suspend: "access.suspend", reinstate: "access.reinstate", close: "access.close" } as const;
@@ -46,7 +46,7 @@ function receipt(data: Record<string, unknown>, workspace: string, command: Acce
 }
 
 export function confirmCustomerChange(csrf: string, workspace: string, command: AccessChange) {
-  return confirmWithPasskey(endpoint(workspace), csrf, command, "admin/customers/confirmations",
+  return confirmWithOwner(endpoint(workspace), csrf, command, "admin/customers/confirmations",
     data => receipt(data, workspace, command));
 }
 
@@ -57,7 +57,7 @@ export async function checkCustomerChange(csrf: string, workspace: string, comma
     if (!receipt(data, workspace, command)) throw new Error("Invalid access receipt");
     return true;
   } catch (e) {
-    if (e instanceof ControlError && e.code === "fresh_passkey_required") return false;
+    if (e instanceof ControlError && e.code === "owner_confirmation_required") return false;
     throw e;
   }
 }

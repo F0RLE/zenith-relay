@@ -1,0 +1,119 @@
+.hosted-app .request-dialog.owner-account-import { width: min(100% - 24px, 540px); }
+.hosted-app .owner-account-import > .dialog-body { padding-block-start: var(--space-4); }
+.owner-account-import-source, .owner-account-import-review, .owner-account-import-field {
+  display: grid;
+  min-inline-size: 0;
+  gap: var(--space-3);
+}
+.owner-account-import-source p, .owner-account-import-note { margin: 0; color: var(--secondary); }
+.owner-account-import-source p[role="alert"] { color: var(--error); }
+.hosted-app .owner-account-import .owner-account-import-file {
+  justify-content: start;
+  min-block-size: 60px;
+  padding: var(--space-3) var(--space-4);
+  border-style: dashed;
+  background: var(--control-bg);
+  text-align: start;
+}
+.hosted-app .owner-account-import-file[aria-disabled="true"] { opacity: .6; cursor: wait; }
+.hosted-app .owner-account-import-file > svg { width: 20px; height: 20px; flex: none; color: var(--accent); }
+.owner-account-import-file > span { display: grid; gap: var(--space-1); }
+.owner-account-import-file strong { font-weight: inherit; }
+.owner-account-import-file small { font-size: 12px; font-weight: 400; color: var(--secondary); }
+.hosted-app .owner-account-import .owner-account-import-file[data-drag-over] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.owner-account-drop {
+  position: fixed;
+  z-index: 90;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: var(--space-4);
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  pointer-events: none;
+}
+.owner-account-drop > div {
+  display: grid;
+  justify-items: center;
+  gap: var(--space-3);
+  padding: var(--space-5) var(--space-6);
+  border: 1px dashed var(--accent);
+  border-radius: var(--panel-radius);
+  background: var(--surface);
+  color: var(--text);
+  text-align: center;
+}
+.owner-account-drop svg { width: 24px; height: 24px; color: var(--accent); }
+.owner-account-drop strong { font-weight: 600; }
+.owner-account-import-field { gap: var(--space-1); }
+.owner-account-import-field > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0 var(--space-2);
+}
+.owner-account-import-field label { font-weight: 550; }
+.hosted-app .owner-account-import-field .quiet-button { padding-inline: var(--space-2); }
+.hosted-app .owner-account-import-field textarea {
+  min-inline-size: 0;
+  inline-size: 100%;
+  min-block-size: 112px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--control-edge);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--text);
+  caret-color: var(--accent);
+  font: inherit;
+  line-height: 1.5;
+  resize: vertical;
+}
+.hosted-app .owner-account-import-field textarea:focus-visible { border-color: var(--accent); }
+.hosted-app .owner-account-import-field textarea[aria-invalid="true"] { border-color: var(--error); }
+.owner-account-import-review { gap: var(--space-2); }
+.owner-account-import-list-heading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.owner-account-import-list-heading h3 { margin: 0; font-size: 14px; font-weight: 550; }
+.owner-account-import-list {
+  margin: 0;
+  padding: 0;
+  border-block: 1px solid var(--border);
+  list-style: none;
+}
+.owner-account-import-list > li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-1);
+  min-block-size: 52px;
+  padding-block: var(--space-1);
+}
+.owner-account-import-list > li + li { border-block-start: 1px solid var(--border); }
+.owner-account-import-list[data-inspect] > li { grid-template-columns: minmax(0, 1fr) auto; }
+.owner-account-import-identity { display: grid; gap: var(--space-1); overflow-wrap: anywhere; }
+.owner-account-import-list small { color: var(--secondary); font-size: 12px; }
+.owner-account-import-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-block-start: var(--space-2);
+}
+.owner-account-import-actions > :first-child:not(:only-child) { margin-inline-end: auto; }
+.hosted-app .owner-account-import-actions .relay-button { min-block-size: 44px; white-space: normal; }
+@media (hover: hover) {
+  .hosted-app .owner-account-import .owner-account-import-file:not([aria-disabled="true"]):hover {
+    background: var(--accent-soft);
+    border-color: var(--control-border);
+  }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .hosted-app .owner-account-import-field textarea { font-size: 16px; }
+}

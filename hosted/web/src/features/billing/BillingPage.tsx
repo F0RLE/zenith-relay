@@ -1,61 +1,97 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { Plus } from "../../components/Icons";
-import { Dialog } from "../../components/Dialog";
+import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
+import { CreditCard, Wallet } from "../../components/Icons";
 import { OptionMenu } from "../../components/OptionMenu";
 import { useFormatters } from "../../i18n/format";
 import { useLocale } from "../../i18n/LocaleProvider";
-import type { MessageKey } from "../../i18n/types";
 import { BillingHistory } from "./BillingHistory";
 import { parseTopUpAmount, quickTopUpAmounts, topUpLimits } from "./model";
 import type { PaymentMethod, TopUpRequest } from "./model";
+import { playTopUpChime } from "./topUpChime";
 
-export interface PaymentOperation { id: string; at: string; kind: string; amount: bigint; status: string; method?: string }
-export function BillingPage({ balance, operations, paymentMethods, asOf, onTopUp, active = true }: { balance: bigint; operations: PaymentOperation[]; paymentMethods: readonly PaymentMethod[]; asOf: string; onTopUp: (request: TopUpRequest) => void; active?: boolean }) {
+export interface PaymentOperation { id: string; at: string; kind: string; amount: bigint; status: string }
+const creditFeedbackMs = 1_750;
+const creditFeedbackTiming = { "--topup-feedback-duration": `${creditFeedbackMs}ms` } as CSSProperties;
+
+export function BillingPage({ balance, operations, paymentMethods, asOf, onTopUp, active = true }: { balance: bigint; operations: PaymentOperation[]; paymentMethods: readonly PaymentMethod[]; asOf: string; onTopUp: (request: TopUpRequest) => bigint | null; active?: boolean }) {
   const { t, localize } = useLocale();
-  const { formatMoney } = useFormatters();
-  const [dialog, setDialog] = useState<PaymentOperation | null>(null);
+  const { formatMoney, formatUsd } = useFormatters();
   const [amount, setAmount] = useState("25");
   const [methodId, setMethodId] = useState(paymentMethods[0]?.id ?? "");
-  const [error, setError] = useState<MessageKey | "">("");
-  const [receipt, setReceipt] = useState<{ amount: bigint; method: string } | null>(null);
+  const [credit, setCredit] = useState<bigint | null>(null);
   const amountInput = useRef<HTMLInputElement>(null);
+  const restoreAmountFocus = useRef(false);
   const formId = useId();
   const parsedAmount = parseTopUpAmount(amount);
   const selectedMethod = paymentMethods.find(method => method.id === methodId);
-  useEffect(() => { if (!active) setDialog(null); }, [active]);
-  function updateAmount(value: string) { setAmount(value); setError(""); setReceipt(null); }
-  function submitTopUp() {
-    if (parsedAmount === null) {
-      setError("billing.invalidAmount");
-      amountInput.current?.focus();
+  const ready = parsedAmount !== null && selectedMethod !== undefined;
+  const invalidAmount = amount !== "" && parsedAmount === null;
+  const creditedText = active && credit !== null ? formatUsd(credit) : null;
+
+  useEffect(() => {
+    if (!active) {
+      restoreAmountFocus.current = false;
+      setCredit(null);
       return;
     }
-    if (!selectedMethod) { setError("billing.chooseAPaymentMethod"); return; }
-    onTopUp({ microUsd: parsedAmount, methodId: selectedMethod.id });
-    setReceipt({ amount: parsedAmount, method: selectedMethod.label });
+    if (credit !== null) {
+      const timer = window.setTimeout(() => setCredit(null), creditFeedbackMs);
+      return () => window.clearTimeout(timer);
+    }
+    if (restoreAmountFocus.current && document.activeElement === document.body)
+      amountInput.current?.focus({ preventScroll: true });
+    restoreAmountFocus.current = false;
+  }, [active, credit]);
+
+  function submitTopUp(form: HTMLFormElement) {
+    if (!active || credit !== null || !ready) return;
+    const credited = onTopUp({ microUsd: parsedAmount, methodId: selectedMethod.id });
+    if (credited === null) return;
+    restoreAmountFocus.current = !!form.querySelector(":focus-visible");
+    setCredit(credited);
     setAmount("");
-    setError("");
+    void playTopUpChime();
   }
-  return <>
-    <header className="page-heading"><h1>{t("nav.balance")}</h1></header>
-    <div className="billing-layout">
-    <section className="balance-panel" aria-label={t("nav.balance")}><div>
-      <div><p>{t("billing.availableBalance")}</p><strong>{formatMoney(balance, 2)} USD</strong></div>
-      <form className="balance-topup-form" aria-label={t("billing.topUpBalance")} aria-describedby={!paymentMethods.length ? `${formId}-unavailable` : undefined} noValidate onSubmit={event => { event.preventDefault(); submitTopUp(); }}>
-        <div className="topup-amount-field"><label htmlFor={`${formId}-amount`}>{t("billing.amountUsd")}</label><input ref={amountInput} id={`${formId}-amount`} type="number" inputMode="numeric" min={topUpLimits.min} max={topUpLimits.max} step={topUpLimits.step} required placeholder={t("billing.amountPlaceholder")} value={amount} aria-invalid={!!error && parsedAmount === null} aria-describedby={error ? `${formId}-error` : undefined} onChange={event => updateAmount(event.target.value)} />
-          <div className="topup-presets" role="group" aria-label={t("billing.quickAmount")}>{quickTopUpAmounts.map(preset => <button key={preset} type="button" aria-label={`${preset} USD`} aria-pressed={parsedAmount === BigInt(preset) * 1_000_000n} onClick={() => updateAmount(String(preset))}>{preset}</button>)}</div>
+  return <div className="billing-layout">
+    <div className="balance-panel" data-confirming-topup={creditedText !== null || undefined}
+      style={creditedText === null ? undefined : creditFeedbackTiming}>
+      <div inert={creditedText !== null}>
+      <div className="topup-balance-row"><p>{t("billing.availableBalance")}</p><strong>{formatUsd(balance)}</strong></div>
+      <form className="balance-topup-form" aria-label={t("billing.topUpBalance")} aria-describedby={!paymentMethods.length ? `${formId}-unavailable` : undefined} noValidate onSubmit={event => { event.preventDefault(); submitTopUp(event.currentTarget); }}>
+        <div className="topup-amount-field">
+          <label htmlFor={`${formId}-amount`}>{t("billing.amountUsd")}</label>
+          <div className="topup-amount-input">
+            <span aria-hidden="true">$</span>
+            <input ref={amountInput} id={`${formId}-amount`} type="number" inputMode="numeric"
+              min={topUpLimits.min} max={topUpLimits.max} step={topUpLimits.step} required
+              placeholder={t("billing.amountPlaceholder")} value={amount}
+              aria-invalid={invalidAmount} aria-describedby={invalidAmount ? `${formId}-error` : undefined}
+              onChange={event => setAmount(event.target.value)} />
+          </div>
+          {invalidAmount && <p className="topup-error" id={`${formId}-error`} role="alert">{t("billing.invalidAmount")}</p>}
+          <div className="topup-presets" role="group" aria-label={t("billing.quickAmount")}>
+            {quickTopUpAmounts.map(preset => <button key={preset} type="button"
+              aria-pressed={parsedAmount === BigInt(preset) * 1_000_000n} onClick={() => setAmount(String(preset))}>
+              ${preset}
+            </button>)}
+          </div>
         </div>
-        <div className="topup-method-field"><span>{t("billing.paymentMethod")}</span><OptionMenu label={t("billing.paymentMethod")} value={selectedMethod?.id ?? ""} options={[{ value: "", label: t(paymentMethods.length ? "billing.chooseAMethod" : "billing.notAvailableYet") }, ...paymentMethods.map(method => ({ value: method.id, label: localize(method.label) }))]} disabled={!paymentMethods.length} onChange={value => { setMethodId(value); setError(""); setReceipt(null); }} /></div>
-        {error && <p className="topup-error" id={`${formId}-error`} role="alert">{t(error)}</p>}
-        <button type="submit" className="button primary-button" disabled={!paymentMethods.length || !amount.trim()}><Plus aria-hidden="true" />{t("billing.topUp")}</button>
+        <div className="topup-method-field">
+          <span aria-hidden="true">{t("billing.paymentMethod")}</span>
+          <OptionMenu label={t("billing.paymentMethod")} value={selectedMethod?.id ?? ""} listClassName="topup-method-options"
+            options={[{ value: "", label: t(paymentMethods.length ? "billing.chooseAMethod" : "billing.notAvailableYet") },
+              ...paymentMethods.map(method => ({ value: method.id, label: localize(method.label),
+                icon: method.id === "card" ? <CreditCard aria-hidden="true" /> : method.id === "crypto" ? <Wallet aria-hidden="true" /> : undefined }))]}
+            disabled={!paymentMethods.length} onChange={setMethodId} />
+        </div>
+        <button type="submit" className="button primary-button" disabled={!ready}>
+          {ready ? t("billing.topUpAmount", { amount: `$${formatMoney(parsedAmount, 0)}` }) : t("billing.topUp")}
+        </button>
         {!paymentMethods.length && <p className="topup-error" id={`${formId}-unavailable`}>{t("billing.paymentMethodsAreNotAvailableYet")}</p>}
-        <p className="topup-receipt" role="status">{receipt && t("billing.receipt", { amount: formatMoney(receipt.amount, 2), method: localize(receipt.method) })}</p>
       </form>
-    </div></section>
-    <BillingHistory operations={operations} asOf={asOf} onSelect={setDialog} />
+      </div>
+      {creditedText !== null && <span className="topup-confirmation" aria-hidden="true"><span>+{creditedText}</span></span>}
+      <span className="sr-only" role="status">{creditedText && t("billing.receipt", { amount: creditedText })}</span>
     </div>
-    {dialog && <Dialog title={t("billing.paymentOperation")} onClose={() => setDialog(null)}>
-      <dl className="detail-list"><div><dt>{t("billing.operationId")}</dt><dd><code>{dialog.id}</code></dd></div><div><dt>{t("common.type")}</dt><dd>{localize(dialog.kind)}</dd></div><div><dt>{t("common.amount")}</dt><dd>{formatMoney(dialog.amount, 2)} USD</dd></div>{dialog.method && <div><dt>{t("billing.paymentMethod")}</dt><dd>{localize(dialog.method)}</dd></div>}<div><dt>{t("common.status")}</dt><dd>{localize(dialog.status)}</dd></div></dl>
-    </Dialog>}
-  </>;
+    <BillingHistory operations={operations} asOf={asOf} />
+  </div>;
 }

@@ -1,15 +1,16 @@
 import { useRef, useState } from "react";
 import { createPasskey, getAssertion } from "../../api/ownerSession";
-import { LanguageSwitcher } from "../../components/LanguageSwitcher";
-import { RelayMark } from "../../components/RelayMark";
-import { useTheme } from "../../components/useTheme";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { EntryFrame } from "../public/EntryFrame";
 
 type Proof = { token: string; options: PublicKeyCredentialRequestOptionsJSON };
 
-async function send<T>(step: "start" | "register" | "prove", token: string, data: unknown): Promise<T> {
+async function send<T>(
+  step: "start" | "register" | "prove", token: string, data: unknown, acceptCookie = false,
+): Promise<T> {
   const r = await fetch(`/api/hosted/v1/setup/${step}`, {
-    method: "POST", credentials: "omit", mode: "same-origin", redirect: "error", cache: "no-store",
+    method: "POST", credentials: acceptCookie ? "same-origin" : "omit",
+    mode: "same-origin", redirect: "error", cache: "no-store",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: JSON.stringify(data), signal: AbortSignal.timeout(10000),
   });
@@ -21,7 +22,7 @@ async function send<T>(step: "start" | "register" | "prove", token: string, data
 
 export function OwnerSetup({ recovery = false }: { recovery?: boolean }) {
   const { t } = useLocale();
-  const { theme } = useTheme();
+  const title = t(recovery ? "setup.recovery" : "setup.owner");
   const code = useRef<HTMLInputElement>(null);
   const [proof, setProof] = useState<Proof>();
   const [phase, setPhase] = useState<"ready" | "busy" | "done" | "failed">("ready");
@@ -43,8 +44,19 @@ export function OwnerSetup({ recovery = false }: { recovery?: boolean }) {
       } else {
         const key = await getAssertion(proof.options);
         setProof(undefined);
-        const saved = await send<{ owner_bound: boolean }>("prove", proof.token, key);
+        const saved = await send<{ owner_bound: boolean; continue_to_admin?: true }>(
+          "prove", proof.token, key, !recovery,
+        );
         if (saved.owner_bound !== true) throw new Error("Owner not confirmed");
+        if (saved.continue_to_admin === true && !recovery) {
+          // If the exchange fails after enrollment, /admin still offers normal passkey sign-in.
+          await fetch("/api/hosted/v1/auth/admin/sign-in/first-owner", {
+            method: "POST", credentials: "same-origin", mode: "same-origin", redirect: "error",
+            cache: "no-store", signal: AbortSignal.timeout(10000),
+          }).catch(() => undefined);
+          location.replace("/admin");
+          return;
+        }
         setPhase("done");
       }
     } catch {
@@ -54,16 +66,13 @@ export function OwnerSetup({ recovery = false }: { recovery?: boolean }) {
       running.current = false;
     }
   }
-  return <div className="relay-app landing hosted-entry" data-theme={theme} style={{ colorScheme: theme }}>
-    <header className="hosted-entry-header"><span className="landing-brand"><RelayMark className="landing-mark" /><strong>Relay</strong></span><LanguageSwitcher /></header>
-    <main className="integration-unavailable hosted-entry-content">
-      <h1>{t(recovery ? "setup.recovery" : "setup.owner")}</h1>
+  return <EntryFrame title={title} standalone>
+      <h1>{title}</h1>
       {phase === "done" ? <p role="status">{t(recovery ? "setup.recovered" : "setup.saved")}</p>
         : phase === "failed" ? <p role="alert">{t(recovery ? "setup.recoveryFailed" : "setup.failed")}</p>
         : <form className="owner-setup-form" onSubmit={event => { event.preventDefault(); void proceed(); }} aria-busy={phase === "busy"}>
           {!proof && <label>{t(recovery ? "setup.recoveryCode" : "setup.code")}<input ref={code} type="password" autoComplete="off" spellCheck={false} required maxLength={64} disabled={phase === "busy"} /></label>}
           <button className="key-button key-primary" type="submit" disabled={phase === "busy"}>{t(!proof ? "setup.register" : recovery ? "setup.replace" : "setup.confirm")}</button>
         </form>}
-    </main>
-  </div>;
+  </EntryFrame>;
 }

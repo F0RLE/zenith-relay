@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { componentTokens, componentTotal, formatMoney, supportSummary, tokenTotal, usageTotals } from "../../src/features/usage/model";
+import { componentTokens, componentTotal, supportSummary, tokenTotal, usageTotals } from "../../src/features/usage/model";
 import { previewRequests, priceDemoComponent } from "../../src/preview/fixtures";
 
 describe("request tokens and money presentation", () => {
@@ -15,15 +15,13 @@ describe("request tokens and money presentation", () => {
     expect(tokenTotal(tokens)).toBeNull();
     expect(componentTokens(tokens).input).toBeNull();
     expect(componentTotal({ input: 0n, output: null, cacheRead: 0n, cacheWrite: 0n })).toBeNull();
-    expect(formatMoney(null)).toBe("—");
-    expect(formatMoney(0n)).toBe("0.000000");
   });
 
-  test("formatting preserves microUSD beyond Number.MAX_SAFE_INTEGER", () => {
-    expect(formatMoney(9007199254740993n)).toBe("9,007,199,254.740993");
-    expect(formatMoney(-1234567n)).toBe("−1.234567");
-    expect(formatMoney(999999n, 2)).toBe("1.00");
-    expect(formatMoney(60000n, 2)).toBe("0.06");
+  test("keeps measured zero but omits regular input when cache counters disagree", () => {
+    const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
+    expect(tokenTotal(tokens)).toBe(0);
+    expect(componentTokens(tokens).input).toBe(0);
+    expect(componentTokens({ ...tokens, input: 10, cacheRead: 8, cacheWrite: 3 }).input).toBeNull();
   });
 
   test("synthetic components use integer rounding, not floating point money", () => {
@@ -57,7 +55,8 @@ describe("request tokens and money presentation", () => {
 
   test("summaries preserve missing posted charge and reconcile groups", () => {
     const original = previewRequests.find(row => row.accounting === "posted")!;
-    expect(usageTotals([{ ...original, billing: { ...original.billing, postedMicroUsd: null } }]).charge).toBeNull();
+    const missingCharge = { ...original, billing: { ...original.billing, postedMicroUsd: null } };
+    expect(usageTotals([original, missingCharge, original]).charge).toBeNull();
     const total = usageTotals(previewRequests);
     const byKey = ["editor", "project", "bot"].map(id => usageTotals(previewRequests.filter(row => row.key.id === id)));
     expect(byKey.reduce((sum, group) => sum + group.charge!, 0n)).toBe(total.charge!);
@@ -67,13 +66,29 @@ describe("request tokens and money presentation", () => {
 
   test("only posted API charges enter spending, never held or pending amounts", () => {
     const original = previewRequests.find(row => row.accounting === "posted")!;
+    const posted = 9007199254740993n;
     const rows = [
-      { ...original, billing: { ...original.billing, postedMicroUsd: 123n, reservedMicroUsd: 9000000n } },
+      { ...original, billing: { ...original.billing, postedMicroUsd: posted, reservedMicroUsd: 9000000n } },
+      { ...original, billing: { ...original.billing, postedMicroUsd: 1n } },
       { ...original, accounting: "held" as const, billing: { ...original.billing, postedMicroUsd: 4000000n, reservedMicroUsd: 5000000n } },
       { ...original, accounting: "pending" as const, billing: { ...original.billing, postedMicroUsd: 6000000n } },
     ];
-    expect(usageTotals(rows).charge).toBe(123n);
-    expect(usageTotals(rows).pending).toBe(2);
+    expect(usageTotals(rows)).toMatchObject({ charge: posted + 1n, pending: 2 });
+  });
+
+  test("token summaries retain partial counters and distinguish unknown from measured zero", () => {
+    const unknown = previewRequests.find(row => row.execution === "running")!;
+    const completed = previewRequests.find(row => row.accounting === "posted")!;
+    const measured = { ...completed, tokens: { ...unknown.tokens, input: 200, output: 0, cacheRead: 50 } };
+    const partial = { ...unknown, tokens: { ...unknown.tokens, input: 100, cacheWrite: 0 } };
+    expect(usageTotals([unknown])).toMatchObject({
+      known: 0, tokenCounts: { input: null, output: null, cacheRead: null, cacheWrite: null },
+      generation: null, e2e: null,
+    });
+    expect(usageTotals([unknown, measured, partial])).toMatchObject({
+      known: 1, tokens: 200, tokenCounts: { input: 300, output: 0, cacheRead: 50, cacheWrite: 0 },
+      generation: 0, e2e: 0,
+    });
   });
 
   test("support copy uses an allowlist, not an object dump", () => {

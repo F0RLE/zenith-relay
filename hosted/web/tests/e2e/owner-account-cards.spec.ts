@@ -24,7 +24,7 @@ test("Hosted cards use the Desktop hierarchy with dense responsive columns", asy
   await page.screenshot({ path: testInfo.outputPath("desktop-account-anatomy.png"), fullPage: true });
 });
 
-test("wide viewports add card columns instead of stretching account and provider cards", async ({ page }, testInfo) => {
+test("pool cards fill the row evenly while Connections keeps compact columns", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== "desktop-light", "One dedicated wide-screen geometry matrix");
   for (const width of [1440, 1920, 2560, 3440]) {
     await page.setViewportSize({ width, height: 1000 });
@@ -33,14 +33,27 @@ test("wide viewports add card columns instead of stretching account and provider
       const grid = page.locator(".owner-resource-grid:visible");
       await expect(grid.locator(".owner-resource-card").first()).toBeVisible();
       const gridSize = await grid.evaluate(el => ({ width: el.clientWidth, columns: getComputedStyle(el).gridTemplateColumns.split(" ").length }));
-      const sizes = await grid.locator(".owner-resource-card").evaluateAll(cards => cards.map(card => ({ width: card.getBoundingClientRect().width, overflowing: card.scrollWidth > card.clientWidth })));
+      const sizes = await grid.locator(".owner-resource-card").evaluateAll(cards => cards.map(card => {
+        const { width, bottom } = card.getBoundingClientRect();
+        return { width, bottom, overflowing: card.scrollWidth > card.clientWidth };
+      }));
       expect(sizes.length).toBeGreaterThan(0);
+      const tracks = Math.floor((gridSize.width + 10) / 290);
+      const columns = path === "pools" ? Math.min(sizes.length, tracks) : tracks;
+      const trackWidth = (gridSize.width - (columns - 1) * 10) / columns;
       for (const size of sizes) {
-        expect(size.width).toBeCloseTo(Math.min(340, (gridSize.width - (gridSize.columns - 1) * 10) / gridSize.columns), 0);
+        expect(size.width).toBeCloseTo(path === "pools" ? trackWidth : Math.min(340, trackWidth), 0);
         expect(size.width).toBeGreaterThanOrEqual(280);
         expect(size.overflowing).toBe(false);
       }
-      expect(gridSize.columns).toBe(Math.floor((gridSize.width + 10) / 290));
+      if (path === "connections") expect(gridSize.columns).toBe(columns);
+      else {
+        expect(sizes.every(size => size.bottom === sizes[0]!.bottom)).toBe(true);
+        const sections = await grid.locator("[data-kind=api] .owner-source-body > *")
+          .evaluateAll(items => items.map(item => item.getBoundingClientRect().height));
+        expect(sections).toHaveLength(2);
+        expect(Math.abs(sections[0]! - sections[1]!)).toBeLessThan(1);
+      }
       expect(await page.locator(".relay-content").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
       await page.screenshot({ path: testInfo.outputPath(`${path}-${width}-compact-cards.png`) });
     }
@@ -53,11 +66,13 @@ test("card action menu supports keyboard, dismissal and viewport containment", a
   const menu = page.getByRole("menu", { name: "Действия: Code account", exact: true });
   await trigger.focus();
   await page.keyboard.press("ArrowDown");
-  await expect(page.getByRole("menuitem", { name: "Приостановить", exact: true })).toBeFocused();
+  await expect(menu.getByRole("menuitem", { name: "Заметки", exact: true })).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(menu.getByRole("menuitem", { name: "Войти заново", exact: true })).toBeFocused();
   await page.keyboard.press("End");
   await expect(page.getByRole("menuitem", { name: "В корзину", exact: true })).toBeFocused();
   await page.keyboard.press("Home");
-  await expect(page.getByRole("menuitem", { name: "Приостановить", exact: true })).toBeFocused();
+  await expect(menu.getByRole("menuitem", { name: "Заметки", exact: true })).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(menu).toHaveCount(0);
   await expect(trigger).toBeFocused();
@@ -76,10 +91,11 @@ test("card action menu supports keyboard, dismissal and viewport containment", a
 
 test("long synthetic names stay on one line and missing telemetry never becomes fake quota", async ({ page }, testInfo) => {
   await page.goto("/admin/connections");
-  await page.getByRole("button", { name: "Добавить подключение", exact: true }).click();
+  await page.getByRole("button", { name: "Войти", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Открыть форму", exact: true }).click();
   const name = "СинтетическийАккаунтБезТелеметрии".repeat(2);
   await page.getByRole("dialog").getByLabel("Имя", { exact: true }).fill(name);
-  await page.getByRole("dialog").getByRole("button", { name: "Добавить", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Добавить тестовую учётную запись", exact: true }).click();
   const card = page.getByRole("article", { name, exact: true });
   await expect(card.getByRole("heading", { name, exact: true })).toHaveCSS("text-overflow", "ellipsis");
   await expect(card.getByRole("heading", { name, exact: true })).toHaveAttribute("data-relay-tooltip", name);
@@ -87,6 +103,7 @@ test("long synthetic names stay on one line and missing telemetry never becomes 
   const firstHeader = (await page.getByRole("article", { name: "Code account", exact: true }).locator("header").boundingBox())!;
   expect(header.height).toBe(firstHeader.height);
   await expect(card.getByRole("status")).toHaveText("Квоты ещё не получены");
+  await expect(card.locator(".owner-account-route")).toHaveText("Codex");
   await expect(card.getByRole("meter")).toHaveCount(0);
   await expect(card.locator(".owner-account-subscription, .owner-account-token")).toHaveCount(0);
   await expect(card.locator(".owner-account-values dd")).toHaveText(["—", "—", "—"]);

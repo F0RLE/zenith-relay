@@ -117,11 +117,11 @@ test("selected, search and exhausted inventory have honest empty states", async 
   await expect(dialog.getByRole("button", { name: "Новый провайдер", exact: true })).toBeEnabled();
 });
 
-for (const [locale, title] of [["en", "Add connections to pool"], ["zh-CN", "添加连接到资源池"]] as const) {
+for (const [locale, label, title] of [["en", "Add member", "Add connections to pool"], ["zh-CN", "添加成员", "添加连接到资源池"]] as const) {
   test(`pool picker keeps ${locale} text and controls inside the dialog`, async ({ page }) => {
     await page.addInitScript(value => localStorage.setItem("relay-hosted-locale", value), locale);
     await page.goto("/admin/pools");
-    await page.locator(".relay-page-actions:visible > button").click();
+    await page.locator(".owner-pool-actions").getByRole("button", { name: label, exact: true }).click();
     const dialog = page.getByRole("dialog", { name: title, exact: true });
     await expect(dialog).toBeVisible();
     expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);

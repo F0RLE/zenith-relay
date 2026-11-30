@@ -1,5 +1,6 @@
 import { expect } from "@playwright/test";
 import { join } from "node:path";
+import { navigateCustomer } from "./customer-shell.mjs";
 
 export async function checkCustomerAccess({ owner, a, b, api, origin, login, signOwner, account, funded }) {
   const workspace = (await account(a)).workspace_id, other = (await account(b)).workspace_id;
@@ -15,8 +16,9 @@ export async function checkCustomerAccess({ owner, a, b, api, origin, login, sig
   });
   const verifyMatch = url => url.pathname.startsWith("/api/hosted/v1/admin/customers/confirmations/") && url.pathname.endsWith("/verify");
   const status = value => owner.locator(".customer-case-status").getByText(value, { exact: true });
+  const confirmChange = page => page.getByRole("button", { name: "Confirm change", exact: true });
 
-  await a.getByRole("link", { name: "Account security" }).click();
+  await navigateCustomer(a, "Profile");
   await expect(a.getByRole("heading", { name: "Close account" })).toBeVisible();
   await expect(a.getByRole("link", { name: "Contact support" })).toHaveAttribute("href", "https://docs.example.org/support");
   await expect(a.locator(".account-closure-reference code")).toHaveText(workspace);
@@ -47,14 +49,16 @@ export async function checkCustomerAccess({ owner, a, b, api, origin, login, sig
   const suspend = owner.getByRole("button", { name: "Suspend access" });
   await suspend.click();
   await expect(owner.getByLabel("Reason")).toBeFocused();
-  await expect(owner.getByRole("button", { name: "Confirm with passkey" })).toBeDisabled();
+  await expect(confirmChange(owner)).toBeDisabled();
   await owner.keyboard.press("Escape");
   await expect(suspend).toBeFocused();
   await suspend.click();
   await owner.getByLabel("Reason").selectOption("security_review");
   const confirmed = owner.waitForResponse(r => verifyMatch(new URL(r.url())));
-  await owner.getByRole("button", { name: "Confirm with passkey" }).click();
-  expect((await confirmed).status()).toBe(200);
+  await confirmChange(owner).click();
+  const confirmation = await confirmed;
+  expect(confirmation.status()).toBe(200);
+  expect(confirmation.request().postDataJSON()).toEqual({});
   await expect(status("Suspended")).toBeVisible();
   expect((await ownerHttp.post(endpoint + "/options", { headers, data: closeStale })).status()).toBe(409);
   expect((await a.request.get(api + "account")).status()).toBe(401);
@@ -63,7 +67,7 @@ export async function checkCustomerAccess({ owner, a, b, api, origin, login, sig
   await expect(a.getByRole("alert")).toHaveText(/Access was not granted/);
 
   await owner.getByRole("button", { name: "Reinstate access" }).click();
-  await owner.getByRole("button", { name: "Confirm with passkey" }).click();
+  await confirmChange(owner).click();
   await expect(status("Active")).toBeVisible();
   expect((await a.request.get(api + "account")).status()).toBe(401);
   await login(a);
@@ -97,7 +101,7 @@ export async function checkCustomerAccess({ owner, a, b, api, origin, login, sig
       await closeButton.click();
       await expect(panel.getByRole("button", { name: "Cancel" })).toBeFocused();
       await owner.keyboard.press("Tab");
-      const confirm = panel.getByRole("button", { name: "Confirm with passkey" });
+      const confirm = confirmChange(panel);
       await expect(confirm).toBeFocused();
       await expect(confirm).toHaveCSS("outline-style", "solid");
       expect(await panel.evaluate(el => document.documentElement.scrollWidth <= innerWidth &&
@@ -115,10 +119,12 @@ export async function checkCustomerAccess({ owner, a, b, api, origin, login, sig
     expect((await route.fetch()).status()).toBe(200);
     await route.abort();
   }, { times: 1 });
-  await owner.getByRole("button", { name: "Confirm with passkey" }).click();
+  await confirmChange(owner).click();
   const close = (await options).postDataJSON();
   await expect(owner.getByRole("button", { name: "Check result" })).toBeFocused();
-  expect((await ownerHttp.post(sentProof.url, { headers, data: sentProof.body })).status()).toBe(409);
+  const used = await ownerHttp.post(sentProof.url, { headers, data: sentProof.body });
+  expect(used.status()).toBe(409);
+  expect((await used.json()).error.code).toBe("owner_confirmation_expired");
   expect((await ownerHttp.post(otherEndpoint, { headers, data: close })).status()).toBe(409);
   const readReceipt = owner.waitForResponse(r => r.url() === endpoint && r.request().method() === "POST");
   await owner.getByRole("button", { name: "Check result" }).click();

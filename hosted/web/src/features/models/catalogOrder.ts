@@ -1,5 +1,4 @@
-import { groupModels, modelIdKey, type ModelGroup } from "../../../../../desktop/frontend/src/features/relay/modelGroups";
-import { reorderById } from "../../../../../desktop/frontend/src/features/relay/pages/pool/modelRulesModel";
+import { groupModels, modelIdKey, reorderById, type ModelGroup } from "../../../../../shared/frontend/modelCatalog";
 import type { CustomerModel } from "./model";
 
 /** Reuse Relay's company identity; never infer a provider from a model name. */

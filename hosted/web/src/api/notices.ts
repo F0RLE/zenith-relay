@@ -1,7 +1,10 @@
+import { isHostedModelId } from "../../../../shared/frontend/hostedModels";
+import { parseScheduledChange, publicationTime, type ScheduledChange } from "./catalog";
 import { control, record, uuidText } from "./control";
-import { confirmOwnerAction } from "./ownerSession";
+import { postOwnerOperation } from "./ownerSession";
 
-export type Notice = { id: string; title: string; message: string };
+type ModelChange = { model: string } & (ScheduledChange | { action: "cancel"; effective_at_s: number; rates: null });
+export type Notice = { id: string; title: string; message: string; suspendedModel?: string; modelChange?: ModelChange };
 type PublishedNotice = Notice & { publishedAt: number; read: boolean };
 export type OwnerNotice = Notice & { revision: number } & (
   { publishedAt: null; recipients: null } | { publishedAt: number; recipients: number });
@@ -9,18 +12,31 @@ export type NoticeCommand = { operation_id: string; expected_revision: number; c
   | { action: "save"; title: string; message: string }
   | { action: "publish" | "discard" } };
 
+export const noticeTitleLimit = 120;
+export const noticeMessageLimit = 4000;
+
 export function noticeFields(title: string, message: string) {
   const fields = { title: title.trim(), message: message.trim() };
-  if (fields.title.length < 1 || fields.title.length > 120 || fields.message.length < 1 || fields.message.length > 4000
+  if (fields.title.length < 1 || fields.title.length > noticeTitleLimit || fields.message.length < 1 || fields.message.length > noticeMessageLimit
     || /[\u0000-\u001f\u007f-\u009f]/u.test(fields.title) || /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u.test(fields.message)) return;
   return fields;
 }
 
-function item(v: unknown) {
+function item(v: unknown): Notice {
   if (!record(v) || typeof v.id !== "string" || !uuidText.test(v.id)
     || typeof v.title !== "string" || typeof v.message !== "string" || !noticeFields(v.title, v.message))
     throw new Error("Invalid notification");
-  return { id: v.id, title: v.title, message: v.message };
+  const event = v.model_change, model = v.suspended_model;
+  const notice = { id: v.id, title: v.title, message: v.message };
+  if (model !== undefined) {
+    if (!isHostedModelId(model) || !timestamp(v.published_at_ms) || event !== undefined) throw new Error("Invalid model suspension notice");
+    return { ...notice, suspendedModel: model };
+  }
+  if (event === undefined) return notice;
+  if (!timestamp(v.published_at_ms) || !record(event) || !isHostedModelId(event.model)) throw new Error("Invalid model change notice");
+  if (event.action === "cancel" && event.rates === null && publicationTime(event.effective_at_s))
+    return { ...notice, modelChange: { model: event.model, action: "cancel", rates: null, effective_at_s: event.effective_at_s } };
+  return { ...notice, modelChange: { model: event.model, ...parseScheduledChange(event) } };
 }
 
 function timestamp(v: unknown): v is number {
@@ -33,7 +49,7 @@ function items(data: Record<string, unknown>, max: number): unknown[] {
 }
 
 export function parseOwnerNotices(data: Record<string, unknown>): OwnerNotice[] {
-  return items(data, 48).map(v => {
+  return items(data, 112).map(v => {
     if (!record(v) || typeof v.revision !== "number" || !Number.isInteger(v.revision) || v.revision < 1 || v.revision > 2147483647)
       throw new Error("Invalid notification revision");
     const draft = { ...item(v), revision: v.revision };
@@ -49,20 +65,12 @@ export async function ownerNotices(signal: AbortSignal) {
   return parseOwnerNotices(await control("admin/notifications", { signal }));
 }
 
-export async function changeNotice(id: string, csrf: string, command: NoticeCommand) {
-  const path = "admin/notifications/" + id;
-  if (command.command.action === "publish") {
-    return confirmOwnerAction(path, csrf, command, "admin/notifications/confirmations");
-  }
-  const data = await control(path, {
-    method: "POST", headers: { "Content-Type": "application/json", "X-Relay-CSRF": csrf },
-    body: JSON.stringify(command),
-  });
-  if (data.applied !== true || data.operation_id !== command.operation_id) throw new Error("Notification not acknowledged");
+export function changeNotice(id: string, csrf: string, command: NoticeCommand) {
+  return postOwnerOperation(`admin/notifications/${id}`, csrf, command);
 }
 
 export function parseCustomerNotices(data: Record<string, unknown>): PublishedNotice[] {
-  return items(data, 32).map(v => {
+  return items(data, 96).map(v => {
     if (!record(v) || !timestamp(v.published_at_ms) || typeof v.read !== "boolean") throw new Error("Invalid inbox notification");
     return { ...item(v), publishedAt: v.published_at_ms, read: v.read };
   });

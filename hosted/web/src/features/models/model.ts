@@ -1,10 +1,8 @@
 import type { Locale } from "../../i18n/catalog";
+import type { Listing } from "../../api/catalog";
 import { higherRate, modelRate } from "./retailRate";
 export { modelRate } from "./retailRate";
-import type { TokenRateSet } from "../../../../../desktop/frontend/src/features/relay/api/types/pricing";
-import { PRICE_CONTEXT_THRESHOLDS } from "../../../../../desktop/frontend/src/features/relay/api/types/pricing";
-import { priceContextRanges } from "../../../../../desktop/frontend/src/features/relay/components/sourcePriceEditorModel";
-import type { PriceBand, PriceSchedule } from "../../../../../desktop/frontend/src/features/relay/components/sourcePriceEditorModel";
+import { PRICE_CONTEXT_THRESHOLDS, priceContextRanges, type PriceBand, type PriceSchedule, type TokenRateSet } from "../../../../../shared/frontend/pricing";
 
 /** Exact decimal USD per million. Missing is not free. */
 export type ModelRateComponent = keyof TokenRateSet;
@@ -24,7 +22,7 @@ export interface ModelPricing {
 
 /** Resolved customer offers, not raw provider quotes or proof of route support.
  * The host resolves core overlays and qualifies retail comparisons before publishing.
- * Tier identities and input-token bands reuse the Desktop/core pricing contract. */
+ * Tier identities and input-token bands come from the shared pricing contract. */
 export interface ModelPricingVariant extends ModelPricing {
   id: string;
   tier: PriceSchedule;
@@ -39,6 +37,8 @@ export interface CustomerModel {
   description: string;
   rates: ModelRates;
   revision: string;
+  scheduledChange?: Listing["scheduled_change"];
+  pricePublication?: Listing["price_publication"];
   publisher?: string;
   /** Stable company identity from Relay catalog metadata, never the account/source kind. */
   catalogProvider?: string | null;
@@ -61,7 +61,7 @@ export function modelTierVariant(model: CustomerModel, current: ModelPricingVari
   return variants.find(variant => variant.contextBand === current.contextBand) ?? variants[0];
 }
 
-/** Presentation only: use the same ranges as Desktop, never infer bands from max context. */
+/** Price bands describe input-token rates, not the model's maximum context. */
 export function modelContextRanges(model: CustomerModel, tier: PriceSchedule) {
   const bands = [...new Set((model.pricingVariants ?? []).filter(variant => variant.tier === tier).map(variant => variant.contextBand))];
   const threshold = (band: PriceBand) => band === "base" ? 0 : PRICE_CONTEXT_THRESHOLDS[band];
@@ -78,8 +78,8 @@ export function pricePresentation(model: ModelPricing, component: ModelRateCompo
   return { price, official: comparable ? official : null, discount };
 }
 
-export function formatModelPrice(value: string | null, locale: Locale): string {
+export function formatModelPrice(value: string | null, locale: Locale, minimumFractionDigits = 0): string {
   const rate = modelRate(value);
   if (rate === null) return "—";
-  return `$${new Intl.NumberFormat(locale, { maximumFractionDigits: 12 }).format(rate as Intl.StringNumericLiteral)}`;
+  return `$${new Intl.NumberFormat(locale, { minimumFractionDigits, maximumFractionDigits: 12 }).format(rate as Intl.StringNumericLiteral)}`;
 }

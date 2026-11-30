@@ -1,19 +1,109 @@
-.hosted-app .usage-page .request-link-label { display: none; }
-@media (max-width: 639px) {
-  .hosted-app .usage-page .request-table tbody tr { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; padding: 12px 14px; }
-  .hosted-app .usage-page .request-table td { padding: 0; min-height: 0; }
-  .hosted-app .usage-page .request-table td::before { display: none; }
-  .hosted-app .usage-page .request-table [data-column="model"] { grid-column: 1; grid-row: 1; order: 0; }
-  .hosted-app .usage-page .request-table [data-column="model"] small { display: none; }
-  .hosted-app .usage-page .request-table [data-column="status"] { grid-column: 2; grid-row: 1; order: 0; justify-self: end; }
-  .hosted-app .usage-page .request-table [data-column="time"] { grid-column: 1 / -1; grid-row: 2; color: var(--muted); font-size: 11px; }
-  .hosted-app .usage-page .request-table [data-column="cost"] { grid-column: 1; grid-row: 3; align-self: center; order: 0; font-size: 13px; font-variant-numeric: tabular-nums; }
-  .hosted-app .usage-page .request-table [data-column="cost"]:not(:has(.pending-text))::after { content: " USD"; color: var(--muted); font-size: 11px; }
-  .hosted-app .usage-page .request-table [data-column="request"] { grid-column: 2; grid-row: 3; order: 0; }
-  .hosted-app .usage-page .request-table .request-link { display: inline-flex; align-items: center; min-height: 44px; font-size: 11px; }
-  .hosted-app .usage-page .request-link-id { display: none; }
-  .hosted-app .usage-page .request-link-label { display: inline; }
+.hosted-app .table-status { display: inline-flex; vertical-align: middle; color: var(--accent); }
+.hosted-app .table-status[data-status="failed"] { color: var(--error); }
+.hosted-app .table-status[data-status="running"] { color: var(--info); }
+.hosted-app .table-status[data-status="warning"] { color: var(--warning); }
+.hosted-app .usage-page .request-table :is(th, td) { padding: 12px 6px; overflow-wrap: anywhere; }
+.hosted-app .usage-page .request-table th { font-size: 13px; line-height: 18px; }
+.hosted-app .usage-page .request-table td { font-size: 14px; line-height: 20px; }
+.hosted-app .usage-page .request-table .model-name { font: 600 14px/20px var(--font-body); }
+.hosted-app .usage-page .request-table :is(th, td):is([data-column="model"], [data-column="reasoning"], [data-column="protocol"], [data-column="tier"], [data-column="key"]) { text-align: start; }
+.hosted-app .usage-page .request-table :is(th, td):is([data-column="timing"], [data-column="speed"], [data-column="tokens"], [data-column="cost"]) { text-align: end; font-variant-numeric: tabular-nums; }
+.hosted-app .usage-page .request-table :is(th, td)[data-column="request"] { padding: 0 4px; }
+.hosted-app .usage-page .request-table time { display: inline-flex; flex-wrap: wrap; justify-content: center; gap: 0 6px; font-variant-numeric: tabular-nums; }
+.hosted-app .usage-page .request-table time > span { white-space: nowrap; }
+.hosted-app .usage-page .request-table td[data-column="reasoning"] { overflow-wrap: normal; }
+.hosted-app .usage-page .request-table :is(td small, td code) { font-size: 13px; }
+.hosted-app .usage-page .request-details-trigger { display: inline-grid; place-items: center; width: 44px; height: 44px; border-color: transparent; background: transparent; color: var(--secondary); }
+.hosted-app .usage-page .request-details-trigger:is(:hover, :focus-visible) { background: var(--accent-soft); color: var(--accent); }
+.hosted-app .usage-page .aggregate-table td:not(:first-child) { font-variant-numeric: tabular-nums; }
+.hosted-app .usage-page .pagination { font-size: 13px; }
+
+.request-table col[data-column="time"] { width: 8.5%; }
+.request-table col[data-column="status"] { width: 5%; }
+.request-table col[data-column="model"] { width: 13%; }
+.request-table col[data-column="reasoning"] { width: 12%; }
+.request-table col[data-column="protocol"], .request-table col[data-column="speed"] { width: 8.5%; }
+.request-table col[data-column="tier"] { width: 7%; }
+.request-table col[data-column="timing"] { width: 11%; }
+.request-table col[data-column="tokens"] { width: 6%; }
+.request-table col[data-column="cost"] { width: 9.5%; }
+.request-table col[data-column="request"] { width: 52px; }
+@container relay-page (width > 1060px) {
+  .request-table[data-layout="compact"] col[data-column="time"] { width: 11%; }
+  .request-table[data-layout="compact"] col[data-column="status"] { width: 56px; }
+  .request-table[data-layout="compact"] col[data-column="model"] { width: auto; }
+  .request-table[data-layout="compact"] col[data-column="reasoning"] { width: 15%; }
+  .request-table[data-layout="compact"] col[data-column="key"] { width: 11%; }
+  .request-table[data-layout="compact"] col[data-column="timing"] { width: 16%; }
+  .request-table[data-layout="compact"] col[data-column="tokens"] { width: 8%; }
+  .request-table[data-layout="compact"] col[data-column="cost"] { width: 13%; }
+}
+@container relay-page (max-width: 1060px) {
+  .request-table :is([data-column="protocol"], [data-column="tier"], [data-column="speed"]) { display: none; }
+  .request-table col[data-column="time"] { width: 11%; }
+  .request-table col[data-column="status"] { width: 56px; }
+  .request-table col[data-column="model"] { width: auto; }
+  .request-table col[data-column="reasoning"] { width: 15%; }
+  .request-table col[data-column="key"] { width: 11%; }
+  .request-table col[data-column="timing"] { width: 16%; }
+  .request-table col[data-column="tokens"] { width: 8%; }
+  .request-table col[data-column="cost"] { width: 13%; }
+}
+@container relay-page (max-width: 900px) {
+  .request-table col[data-column="time"] { width: 90px; }
+  .request-table col[data-column="reasoning"] { width: 126px; }
+  .request-table col[data-column="key"] { width: 80px; }
+  .request-table col[data-column="timing"] { width: 116px; }
+  .request-table col[data-column="tokens"] { width: 65px; }
+  .request-table col[data-column="cost"] { width: 98px; }
+}
+@container relay-page (max-width: 820px) {
+  .request-table [data-column="tokens"] { display: none; }
+}
+@container relay-page (max-width: 700px) {
+  .hosted-app .usage-page .request-table, .hosted-app .usage-page .request-table tbody { display: block; }
+  .hosted-app .usage-page .request-table :is(colgroup, thead) { display: none; }
+  .hosted-app .usage-page .request-table tbody tr {
+    --request-status-track: calc(16px + var(--space-2));
+    --request-details-track: calc(44px + var(--space-2));
+    display: grid;
+    grid-template-columns: var(--request-status-track) minmax(0, 1fr) fit-content(40%) var(--request-details-track);
+    grid-template-areas: "status model cost details" ". time time details";
+    align-items: start;
+    row-gap: var(--space-1);
+    padding: var(--space-3) var(--space-1) var(--space-3) var(--space-3);
+    border-bottom: 1px solid var(--border);
+  }
+  .hosted-app .usage-page .request-table tbody tr:has(td[data-column="reasoning"][data-label]) {
+    grid-template-areas: "status model cost details" ". time time details" ". reasoning reasoning details";
+  }
+  .hosted-app .usage-page .request-table tbody tr:last-child, .hosted-app .usage-page .request-table td { border: 0; }
+  .hosted-app .usage-page .request-table td { height: auto; padding: 0; min-width: 0; text-align: start; }
+  .hosted-app .usage-page .request-table td[data-column="model"] { grid-area: model; padding-inline-end: var(--space-2); }
+  .hosted-app .usage-page .request-table [data-column="status"] { grid-area: status; display: flex; align-items: center; min-height: 20px; }
+  .hosted-app .usage-page .request-table .table-status svg { inline-size: 16px; block-size: 16px; }
+  .hosted-app .usage-page .request-table td[data-column="cost"] { grid-area: cost; text-align: end; font-size: 13px; font-weight: 550; }
+  .hosted-app .usage-page .request-table td:is([data-column="time"], [data-column="reasoning"]) { color: var(--secondary); font-size: 12px; line-height: 16px; text-align: center; }
+  .hosted-app .usage-page .request-table [data-column="time"] { grid-area: time; }
+  .hosted-app .usage-page .request-table td[data-column="reasoning"] { grid-area: reasoning; overflow-wrap: anywhere; }
+  .hosted-app .usage-page .request-table [data-column="reasoning"][data-label]::before { content: attr(data-label) ": "; }
+  .hosted-app .usage-page .request-table [data-column="reasoning"]:not([data-label]) { display: none; }
+  .hosted-app .usage-page .request-table td[data-column="request"] { grid-area: details; display: grid; align-self: center; justify-self: end; padding: 0; }
   .hosted-app .usage-page .request-table :is([data-column="key"], [data-column="timing"], [data-column="tokens"], [data-column="protocol"], [data-column="tier"], [data-column="speed"]) { display: none; }
+}
+@container relay-page (384px <= width <= 700px) {
+  .hosted-app .usage-page .request-table tbody tr:has(td[data-column="reasoning"][data-label]) {
+    grid-template-columns: var(--request-status-track) minmax(0, 1fr) max-content minmax(0, max-content) minmax(0, 1fr) var(--request-details-track);
+    grid-template-areas: "status model model cost cost details" ". . time reasoning . details";
+  }
+  .hosted-app .usage-page .request-table td[data-column="reasoning"][data-label] {
+    border-inline-start: 1px solid var(--border);
+    margin-inline-start: var(--space-2);
+    padding-inline-start: var(--space-2);
+    text-align: start;
+  }
+}
+@media (max-width: 639px) {
   .hosted-app .usage-page .aggregate-table { min-width: 0; width: 100%; }
   .hosted-app .usage-page .aggregate-table thead { display: none; }
   .hosted-app .usage-page .aggregate-table tbody { display: block; }
@@ -26,6 +116,5 @@
   .hosted-app .usage-page .aggregate-table td:nth-child(3) { grid-column: 2; grid-row: 2; text-align: right; }
   .hosted-app .usage-page .aggregate-table td:last-child { grid-column: 2; grid-row: 1; padding-top: 4px; text-align: right; }
   .hosted-app .usage-page .aggregate-table td[data-label]::before { content: attr(data-label); display: block; margin-bottom: 4px; font-size: 10px; color: var(--muted); }
-  .hosted-app .usage-page .aggregate-table .group-charge::after { content: " USD"; font-size: 10px; color: var(--muted); }
   .hosted-app .usage-page .aggregate-table td small { margin-top: 4px; font-size: 10px; }
 }

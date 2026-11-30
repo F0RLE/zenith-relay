@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ControlError } from "../../api/control";
-import { OwnerPasskeyError } from "../../api/ownerSession";
-import { changePoolRotation, isPoolMode, readPoolRotation, type PoolRotation, type PoolRotationChange } from "../../api/poolRotation";
+import { changePoolRotation, isOrderedPoolMode, isPoolMode, readPoolRotation, type PoolRotation, type PoolRotationChange } from "../../api/poolRotation";
 import { Dialog } from "../../components/Dialog";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
@@ -53,14 +52,14 @@ export function LivePoolRotation({ csrf, close, saved }: {
     setReload(n => n + 1);
   }
 
-  const orderChanged = snapshot && draft?.mode === "failover"
+  const orderChanged = snapshot && draft && isOrderedPoolMode(draft.mode)
     && draft.members.some((row, index) => row.id !== snapshot.members[index]?.source_id);
   const dirty = !!(snapshot && draft && (draft.mode !== snapshot.mode || orderChanged));
   async function save() {
     if (!snapshot || !draft || !isPoolMode(draft.mode) || !dirty || saving.current) return;
     const command = pending ?? {
       operation_id: crypto.randomUUID(), scope_id: snapshot.scope_id, expected_revision: snapshot.revision,
-      mode: draft.mode, member_order: draft.mode === "failover"
+      mode: draft.mode, member_order: isOrderedPoolMode(draft.mode)
         ? draft.members.map(row => row.id) : snapshot.members.map(row => row.source_id),
     };
     saving.current = true;
@@ -72,13 +71,7 @@ export function LivePoolRotation({ csrf, close, saved }: {
     } catch (e) {
       if (e instanceof ControlError && e.status === 401) location.replace("/admin/login");
       else if (e instanceof ControlError && (e.status === 409 || e.status === 400)) reread("pool.rotation.changed");
-      else if (e instanceof ControlError && e.code === "passkey_rate_limited") {
-        setPending(undefined);
-        setError("ownerPasskeys.rate");
-      } else if (e instanceof OwnerPasskeyError) {
-        setPending(undefined);
-        setError("access.passkeyFailed");
-      } else {
+      else {
         setPending(command);
         setError("catalog.retry");
       }
@@ -93,7 +86,7 @@ export function LivePoolRotation({ csrf, close, saved }: {
     <div className="live-rotation-pane">
       {snapshot && draft ? <fieldset className="live-rotation-form" disabled={busy || !!pending}>
         <legend className="sr-only">{t("pool.rotation.strategy")}</legend>
-        <OwnerPoolRotation embedded restricted policy={draft} connections={snapshot.members.map(row => ({
+        <OwnerPoolRotation restricted policy={draft} connections={snapshot.members.map(row => ({
           id: row.source_id, name: row.label, kind: "api", paused: row.paused,
         }))} onChange={next => { setDraft(next); setError(undefined); }} />
       </fieldset> : !readFailed && <p className="live-rotation-note" role="status">{t("unavailable.connecting")}</p>}

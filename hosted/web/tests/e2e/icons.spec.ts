@@ -7,8 +7,7 @@ async function expectConsistentIcons(page: Page) {
   const glyphs = await page.locator("svg.relay-icon:visible").evaluateAll(elements => elements.map(element => {
     const svg = element as SVGSVGElement, style = getComputedStyle(svg), geometry = svg.getBBox();
     return { name: svg.dataset.icon, width: parseFloat(style.width), height: parseFloat(style.height),
-      stroke: style.strokeWidth, fill: style.fill, color: style.color, hidden: svg.getAttribute("aria-hidden"),
-      unreadBell: svg.dataset.icon === "notifications" && !!svg.closest('.notification-button[data-unread="true"]'),
+      stroke: style.strokeWidth, fill: style.fill, hidden: svg.getAttribute("aria-hidden"),
       noticeEmpty: !!svg.closest(".owner-notices-empty"),
       proxyEmpty: !!svg.closest(".owner-proxy-empty"),
       role: svg.getAttribute("role"), label: svg.getAttribute("aria-label"),
@@ -22,7 +21,7 @@ async function expectConsistentIcons(page: Page) {
     else if (glyph.proxyEmpty) expect(glyph.width, glyph.name).toBe(28);
     else expect([14, 16, 18, 20], glyph.name).toContain(glyph.width);
     expect(glyph.stroke, glyph.name).toBe("1.5px");
-    expect(glyph.fill, glyph.name).toBe(glyph.unreadBell ? glyph.color : "none");
+    expect(glyph.fill, glyph.name).toBe("none");
     if (glyph.label) {
       expect(glyph.role, glyph.name).toBe("img");
       expect(glyph.hidden, glyph.name).not.toBe("true");
@@ -45,23 +44,17 @@ test("all customer and owner pages use one icon system without changing page lay
 
 test("request details and notification controls keep their semantics and actions", async ({ page }) => {
   await page.goto("/app/usage");
-  await page.getByRole("button", { name: "Детали запроса demo_request_0003", exact: true }).click();
+  await page.getByRole("button", { name: "Подробнее: demo_request_0003", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Сведения о запросе", exact: true });
   await expect(dialog.getByRole("img", { name: "Завершён", exact: true })).toBeVisible();
   await expectConsistentIcons(page);
   await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
-  const bell = page.getByRole("button", { name: /^Уведомления:/ });
-  await expect(bell).toHaveAccessibleName("Уведомления: одно новое");
-  expect(await bell.evaluate(element => getComputedStyle(element, "::after").content)).toBe("none");
-  await expect(bell.locator("svg")).toHaveCSS("fill", await bell.evaluate(element => getComputedStyle(element).color));
+  const bell = page.getByRole("button", { name: "Уведомления: нет новых", exact: true });
   await bell.click();
   await expect(page.getByRole("dialog", { name: "Уведомления", exact: true })).toBeVisible();
   await expectConsistentIcons(page);
-  await page.getByRole("button", { name: "Отметить прочитанным", exact: true }).click();
   await page.keyboard.press("Escape");
-  await expect(bell).toHaveAccessibleName("Уведомления: нет новых");
-  await expect(bell.locator("svg")).toHaveCSS("fill", "none");
-  expect(await bell.evaluate(element => getComputedStyle(element, "::after").content)).toBe("none");
+  await expect(bell).toBeFocused();
 });
 
 test("landing shares functional glyphs while its mark and woven artwork stay separate", async ({ page }) => {

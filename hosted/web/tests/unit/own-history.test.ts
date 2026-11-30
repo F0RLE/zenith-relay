@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { readReceipt, readWalletEntry } from "../../src/api/history";
+import { readUsageReceipt } from "../../src/api/usageReport";
 
 const id = "8e21c512-ad5c-4feb-b083-237f227193ea";
 const row = { request_id: id, key_id: id, model: "example", started_at_s: 1, tariff_revision: "1",
@@ -12,6 +13,24 @@ test("known zero, unknown and large exact receipts remain distinct", () => {
   expect(readReceipt({...row,execution:"uncertain",accounting:"pending",basis:null,
     output_tokens:null,total_tokens:null,charge_micro_usd:null,wallet_receipt_id:null})).toMatchObject({charge:null,output:null,total:null});
   expect(readReceipt({...row,hold_micro_usd:"9223372036854775807"}).hold).toBe(9223372036854775807n);
+});
+
+test("a receipt can total more tokens than fit in one i64 field", () => {
+  const large = { ...row, input_tokens: "9223372036854775807", output_tokens: "9223372036854775807",
+    total_tokens: "18446744073709551614" };
+  expect(readReceipt(large).total).toBe(18446744073709551614n);
+  expect(() => readReceipt({ ...large, total_tokens: "18446744073709551615" })).toThrow("Invalid history response");
+});
+
+test("image receipts show units without inventing token usage", () => {
+  const image = { ...row, model: "gpt-image-2.6-sunburst", operation: "image_generation", image_count: 1,
+    input_tokens: null, cached_tokens: null, output_tokens: null, total_tokens: null, charge_micro_usd: row.hold_micro_usd,
+    started_at_ms: 1000, usage_quality: "unknown" };
+  expect(readUsageReceipt(image)).toMatchObject({ image: { count: 1 }, total: null, charge: 2000000n });
+  expect(readUsageReceipt({ ...image, operation: "image_edit" })).toMatchObject({ image: { count: 1 }, total: null });
+  expect(() => readUsageReceipt({ ...image, image_count: 2 })).toThrow();
+  expect(() => readUsageReceipt({ ...image, charge_micro_usd: "0" })).toThrow();
+  expect(() => readUsageReceipt({ ...image, usage_quality: "final" })).toThrow();
 });
 
 test("malformed or contradictory financial evidence is not displayed", () => {

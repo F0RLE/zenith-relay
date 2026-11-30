@@ -2,14 +2,14 @@ import { expect, test } from "@playwright/test";
 import type { Page } from "@playwright/test";
 
 // Isolated dev fixtures, never a customer account or a server payment.
-async function seedHistory(page: Page, mode: "large" | "periods" | "unknown" | "empty" = "large") {
+async function seedHistory(page: Page, mode: "large" | "eight-payments" | "periods" | "unknown" | "empty" = "large") {
   await page.route(/\/src\/preview\/snapshot\.ts(?:\?.*)?$/, async route => {
     const response = await route.fetch();
     const body = await response.text();
     await route.fulfill({ response, body: `${body}\n{
       const now = Date.parse(previewSnapshot.asOf);
       const base = previewSnapshot.requests.find(row => row.accounting === "posted" && row.billing.postedMicroUsd !== null);
-      previewSnapshot.payments = Array.from({ length: ${mode === "empty" ? 0 : 50} }, (_, i) => ({
+      previewSnapshot.payments = Array.from({ length: ${mode === "empty" ? 0 : mode === "eight-payments" ? 8 : 50} }, (_, i) => ({
         id: "history_payment_" + i,
         at: new Date(now - (i + 0.5) * 86400000).toISOString(),
         kind: i % 4 === 0 ? "Возврат платежа" : "Пополнение",
@@ -39,44 +39,84 @@ async function choose(page: Page, label: string, option: string) {
   await page.getByRole("option", { name: option, exact: true }).click();
 }
 
-test("50 payments stay paginated, sorted and filterable", async ({ page }, testInfo) => {
+test("eight payments fit on one page with a responsive filter toolbar", async ({ page }, testInfo) => {
+  await seedHistory(page, "eight-payments");
+  await page.goto("/app/profile#balance");
+  const history = page.getByRole("region", { name: "История платежей", exact: true });
+  const heading = history.getByRole("heading", { name: "История платежей", exact: true });
+  const filters = history.locator(".payment-filters");
+  const pager = history.getByRole("navigation", { name: "Страницы платежей", exact: true });
+  await expect(history.locator("tbody tr")).toHaveCount(8);
+  await expect(pager.getByRole("status")).toHaveText("1–8 из 8");
+  await expect(pager.getByRole("button")).toHaveCount(0);
+  await expect(filters.getByRole("combobox")).toHaveText(["Всё время", "Операции", "Статусы"]);
+  await page.evaluate(() => document.fonts.ready);
+  const title = (await heading.boundingBox())!;
+  const toolbar = (await filters.boundingBox())!;
+  const wide = testInfo.project.use.viewport!.width >= 768;
+  if (wide) {
+    expect(toolbar.x).toBeGreaterThan(title.x + title.width);
+    expect(toolbar.y + toolbar.height / 2).toBeCloseTo(title.y + title.height / 2, 0);
+  } else {
+    expect(toolbar.y).toBeGreaterThan(title.y + title.height);
+  }
+  expect(await history.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  expect(await history.locator(".table-scroll").evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await (wide ? history : history.locator(":scope > header")).screenshot({ path: testInfo.outputPath("single-page-payments.png") });
+});
+
+test("50 payments stay in eight-row pages, sorted and filterable", async ({ page }, testInfo) => {
   await seedHistory(page);
-  await page.goto("/app/billing");
+  await page.goto("/app/profile");
   const rows = page.locator(".payment-table tbody tr");
   const pager = page.getByRole("navigation", { name: "Страницы платежей", exact: true });
-  await expect(rows).toHaveCount(10);
-  await expect(rows.first()).toContainText("−1,00");
-  const balance = (await page.locator(".billing-layout .balance-panel").boundingBox())!;
+  const range = pager.getByRole("status");
+  const previous = pager.getByRole("button", { name: "Предыдущая страница", exact: true });
+  const next = pager.getByRole("button", { name: "Следующая страница", exact: true });
+  await expect(rows).toHaveCount(8);
+  await expect(rows.first().getByRole("cell", { name: "−$1,00", exact: true })).toBeVisible();
+  const balanceCard = page.locator(".billing-layout .balance-panel");
+  const balance = (await balanceCard.boundingBox())!;
+  const submit = (await balanceCard.getByRole("button", { name: "Пополнить на $25", exact: true }).boundingBox())!;
+  const padding = await balanceCard.locator(":scope > div").evaluate(element => parseFloat(getComputedStyle(element).paddingBottom));
+  expect(balance.y + balance.height - submit.y - submit.height).toBeCloseTo(padding, 0);
   const history = (await page.locator(".billing-layout .payment-panel").boundingBox())!;
   if (history.x > balance.x + balance.width) {
-    expect(Math.abs(balance.y + balance.height - history.y - history.height)).toBeLessThan(1);
+    expect(history.y).toBeCloseTo(balance.y, 0);
+    expect(history.height).toBeCloseTo(balance.height, 0);
   }
-  await expect(pager.getByRole("status")).toHaveText("1–10 из 50");
-  await expect(pager.getByRole("button", { name: "Предыдущая страница", exact: true })).toBeDisabled();
-  await pager.getByRole("button", { name: "Следующая страница", exact: true }).click();
-  await expect(pager.getByRole("status")).toHaveText("11–20 из 50");
-  await expect(rows.first()).toContainText("+11,00");
-  for (const size of [25, 50]) {
-    await choose(page, "Строк", String(size));
-    await expect(rows).toHaveCount(size);
-    await expect(pager.getByRole("status")).toHaveText(`1–${size} из 50`);
-  }
-  await expect(pager.getByRole("button", { name: "Следующая страница", exact: true })).toBeDisabled();
-  await choose(page, "Строк", "10");
-  await pager.getByRole("button", { name: "Следующая страница", exact: true }).click();
+  await expect(range).toHaveText("1–8 из 50");
+  await expect(pager.getByRole("combobox")).toHaveCount(0);
+  await expect(previous).toBeDisabled();
+  await next.click();
+  await expect(range).toHaveText("9–16 из 50");
+  await expect(rows).toHaveCount(8);
+  await expect(rows.nth(1).getByRole("cell", { name: "+$10,00", exact: true })).toBeVisible();
+  await previous.click();
+  await expect(range).toHaveText("1–8 из 50");
+  await next.click();
   await choose(page, "Тип платежа", "Возврат платежа");
-  await expect(pager.getByRole("status")).toHaveText("1–10 из 13");
+  await expect(range).toHaveText("1–8 из 13");
+  await next.click();
+  await expect(range).toHaveText("9–13 из 13");
+  await expect(rows).toHaveCount(5);
+  await expect(next).toBeDisabled();
+  if (history.x > balance.x + balance.width) {
+    expect((await page.locator(".billing-layout .payment-panel").boundingBox())!.height)
+      .toBeCloseTo((await balanceCard.boundingBox())!.height, 0);
+  }
   await choose(page, "Период платежей, UTC", "Последние 7 дней");
   await expect(rows).toHaveCount(2);
+  await expect(range).toHaveText("1–2 из 2");
+  await expect(next).toHaveCount(0);
   await choose(page, "Статус платежа", "Зачислено");
   await expect(page.getByText("Платежей не найдено", { exact: true })).toBeVisible();
-  await expect(pager.getByRole("status")).toHaveText("0 записей");
+  await expect(range).toHaveText("0 записей");
   await page.getByRole("button", { name: "Сбросить фильтры платежей", exact: true }).click();
-  await expect(rows).toHaveCount(10);
-  await expect(pager.getByRole("status")).toHaveText("1–10 из 50");
+  await expect(rows).toHaveCount(8);
+  await expect(range).toHaveText("1–8 из 50");
   await pager.scrollIntoViewIfNeeded();
-  const value = pager.locator(".option-trigger .option-value");
-  expect(await value.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  expect(await pager.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   if (testInfo.project.name.startsWith("mobile")) {
     expect((await rows.first().boundingBox())!.height).toBeLessThan(125);
@@ -100,7 +140,7 @@ test("5000 requests and 100 key groups paginate without changing totals", async 
   const before = await totals.innerText();
   if (testInfo.project.name.startsWith("mobile")) {
     expect((await requests.first().boundingBox())!.height).toBeLessThan(140);
-    await requests.first().getByRole("button", { name: "Детали запроса history_request_0", exact: true }).click();
+    await requests.first().getByRole("button", { name: "Подробнее: history_request_0", exact: true }).click();
     await expect(page.getByRole("dialog")).toContainText("Модель 0");
     await page.keyboard.press("Escape");
   }
@@ -139,7 +179,7 @@ test("Balance has no spending block while Usage retains rolling periods", async 
   await expect(page.getByRole("button", { name: "Расход по запросам", exact: true })).toHaveCount(0);
   await page.goto("/app/usage");
   const charge = page.locator(".usage-metric").filter({ has: page.getByText("Списано", { exact: true }) }).locator("strong");
-  for (const [label, expected] of [["Последние 24 часа", "1,000000 USD"], ["Последние 7 дней", "3,000000 USD"], ["Последние 30 дней", "4,000000 USD"]]) {
+  for (const [label, expected] of [["Последние 24 часа", "$1,00"], ["Последние 7 дней", "$3,00"], ["Последние 30 дней", "$4,00"]]) {
     await choose(page, "Период, UTC", label!);
     await expect(charge).toHaveText(expected!);
   }
@@ -149,7 +189,7 @@ test("unknown charges and empty histories are not presented as known charges", a
   await seedHistory(page, "unknown");
   await page.goto("/app/usage");
   const charge = page.locator(".usage-metric").filter({ has: page.getByText("Списано", { exact: true }) });
-  await expect(charge.locator("strong")).toHaveText("— USD");
+  await expect(charge.locator("strong")).toHaveText("—");
   await expect(charge).toHaveAttribute("data-relay-tooltip", "Часть итоговых сумм недоступна");
   await page.unroute(/\/src\/preview\/snapshot\.ts(?:\?.*)?$/);
   await seedHistory(page, "empty");
@@ -157,5 +197,5 @@ test("unknown charges and empty histories are not presented as known charges", a
   await expect(page.getByText("Платежей пока нет", { exact: true })).toBeVisible();
   await expect(page.getByRole("navigation", { name: "Страницы платежей", exact: true }).getByRole("status")).toHaveText("0 записей");
   await page.goto("/app/usage");
-  await expect(charge.locator("strong")).toHaveText("0,000000 USD");
+  await expect(charge.locator("strong")).toHaveText("$0,00");
 });

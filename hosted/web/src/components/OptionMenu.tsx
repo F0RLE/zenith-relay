@@ -1,9 +1,11 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { observeOverlayPosition } from "../../../../shared/frontend/observeOverlayPosition";
 import { Check, ChevronDown } from "./Icons";
+import { observeOutsideInteraction } from "./observeOutsideInteraction";
 
-export function OptionMenu({ label, value, options, onChange, disabled = false, triggerClassName = "", listClassName = "", attached = false, iconOnly = false, excludeSelected = false, orientation = "vertical" }: {
+export function OptionMenu({ label, value, options, onChange, disabled = false, triggerClassName = "", listClassName = "", attached = false, iconOnly = false, excludeSelected = false, orientation = "vertical", tooltip }: {
   label: string;
   value: string;
   options: { value: string; label: string; shortLabel?: string; lang?: string; icon?: ReactNode }[];
@@ -15,6 +17,7 @@ export function OptionMenu({ label, value, options, onChange, disabled = false, 
   iconOnly?: boolean;
   excludeSelected?: boolean;
   orientation?: "vertical" | "horizontal";
+  tooltip?: string;
 }) {
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
@@ -52,26 +55,12 @@ export function OptionMenu({ label, value, options, onChange, disabled = false, 
       panel.style.visibility = "visible";
     };
     place();
-    window.addEventListener("resize", place);
-    window.addEventListener("scroll", place, true);
-    return () => {
-      window.removeEventListener("resize", place);
-      window.removeEventListener("scroll", place, true);
-    };
+    return observeOverlayPosition(place);
   }, [open, choices.length, attached, orientation]);
 
   useEffect(() => {
     if (!open) return;
-    const dismiss = (event: Event) => {
-      const target = event.target as Node;
-      if (!trigger.current?.contains(target) && !list.current?.contains(target)) setOpen(false);
-    };
-    document.addEventListener("pointerdown", dismiss);
-    document.addEventListener("focusin", dismiss);
-    return () => {
-      document.removeEventListener("pointerdown", dismiss);
-      document.removeEventListener("focusin", dismiss);
-    };
+    return observeOutsideInteraction(() => setOpen(false), [trigger, list], { events: ["pointerdown", "focusin"] });
   }, [open]);
 
   useEffect(() => {
@@ -97,6 +86,7 @@ export function OptionMenu({ label, value, options, onChange, disabled = false, 
 
   return <div className="option-menu" data-attached={attached || undefined}>
     <button ref={trigger} type="button" role="combobox" className={`option-trigger ${triggerClassName}`} aria-label={iconOnly ? `${label}: ${current?.label}` : label}
+      data-relay-tooltip={open ? undefined : tooltip}
       aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? id : undefined}
       aria-activedescendant={open ? `${id}-${active}` : undefined} disabled={disabled || choices.length === 0}
       onClick={() => { setActive(selected); search.current.text = ""; setOpen(!open); }}
@@ -123,6 +113,6 @@ export function OptionMenu({ label, value, options, onChange, disabled = false, 
           if (index >= 0) { setActive(index); setOpen(true); }
         }
       }}><span className="option-value" lang={current?.lang}>{current?.icon}<span className={iconOnly ? "option-value-label-hidden" : undefined}>{current?.shortLabel ?? current?.label}</span></span><ChevronDown aria-hidden="true" /></button>
-    {panel && (attached ? panel : createPortal(panel, trigger.current?.closest("dialog") ?? trigger.current?.closest(".relay-app") ?? document.body))}
+    {panel && (attached ? panel : createPortal(panel, trigger.current?.closest("dialog, [popover]") ?? trigger.current?.closest(".relay-app") ?? document.body))}
   </div>;
 }

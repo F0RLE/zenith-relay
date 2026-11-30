@@ -1,29 +1,58 @@
-import { ControlError, control as request, record, uuidText } from "./control";
+import { ControlError, control as request, controlResponse, record, uuidText } from "./control";
 export { ControlError as OwnerApiError } from "./control";
 
-export class OwnerPasskeyError extends Error {
-  constructor() { super("Owner confirmation failed"); }
+export class OwnerConfirmationCancelled extends Error {}
+
+const confirmationMessages = {
+  owner_confirmation_expired: "ownerConfirmation.expired",
+  owner_recent_sign_in_required: "ownerConfirmation.signInRequired",
+  owner_totp_expired: "ownerTotp.settingsExpired",
+  owner_totp_rate_limited: "ownerTotp.limited",
+} as const;
+
+export function ownerConfirmationMessage(error: unknown) {
+  if (error instanceof ControlError && error.code && Object.hasOwn(confirmationMessages, error.code))
+    return confirmationMessages[error.code as keyof typeof confirmationMessages];
 }
 
-function mode(v: unknown): v is "setup" | "maintenance" | "qualification" {
+export type OwnerConfirmationPrompt =
+  | { method: "totp"; verify: (code: string) => Promise<void> }
+  | { method: "sign-in"; different: boolean };
+type Prompt = (request: OwnerConfirmationPrompt) => Promise<void>;
+let prompt: Prompt | undefined;
+
+export function bindOwnerConfirmation(next: Prompt) {
+  prompt = next;
+  return () => { if (prompt === next) prompt = undefined; };
+}
+
+export async function withOwnerSignIn<T>(action: () => Promise<T>) {
+  try { return await action(); }
+  catch (error) {
+    if (prompt && error instanceof ControlError &&
+      (error.code === "owner_recent_sign_in_required" || error.code === "different_passkey_required")) {
+      await prompt({ method: "sign-in", different: error.code === "different_passkey_required" });
+      throw new OwnerConfirmationCancelled();
+    }
+    throw error;
+  }
+}
+
+export function isServiceMode(v: unknown): v is "setup" | "maintenance" | "qualification" {
   return v === "setup" || v === "maintenance" || v === "qualification";
 }
 
 export async function readOwnerOverview(signal: AbortSignal) {
   const data = await request("admin/overview", { signal });
-  if (!mode(data.service_mode) || typeof data.csrf_token !== "string" || !/^[a-f0-9]{64}$/.test(data.csrf_token)
-    || [data.web_api_intake, data.web_model_checks].some(value => value !== undefined && typeof value !== "boolean")) {
+  const methods = data.connection_methods;
+  if (!isServiceMode(data.service_mode) || typeof data.csrf_token !== "string" || !/^[a-f0-9]{64}$/.test(data.csrf_token)
+    || !Array.isArray(methods) || methods.length > 1 || methods.some(method => method !== "api_key")
+    || (data.web_model_checks !== undefined && typeof data.web_model_checks !== "boolean")) {
     throw new Error("Invalid owner overview");
   }
-  return { mode: data.service_mode, csrf: data.csrf_token, webApiIntake: data.web_api_intake === true,
+  const connectionMethods: "api_key"[] = methods.length === 1 ? ["api_key"] : [];
+  return { mode: data.service_mode, csrf: data.csrf_token, connectionMethods,
     webModelChecks: data.web_model_checks === true } as const;
-}
-
-export async function readService() {
-  const data = await request("admin/operations/service");
-  if (!mode(data.mode) || typeof data.revision !== "string" || !/^[1-9]\d{0,18}$/.test(data.revision))
-    throw new Error("Invalid service state");
-  return { mode: data.mode, revision: data.revision };
 }
 
 export async function changeCustomerAccess(csrf: string, operation: string, revision: string, ids: string[], pause: boolean) {
@@ -46,30 +75,44 @@ export function confirmDesktopAction<T extends { operation_id: string }>(path: s
 }
 
 export async function confirmOwnerAction<T extends { operation_id: string }>(path: string, csrf: string, command: T, verify = path) {
-  await confirmWithPasskey(path, csrf, command, verify, data =>
+  await confirmWithOwner(path, csrf, command, verify, data =>
     data.applied === true && data.operation_id === command.operation_id ? true : undefined);
 }
 
-export async function confirmWithPasskey<R>(path: string, csrf: string, command: object, verify: string,
-  receipt: (data: Record<string, unknown>) => R | undefined) {
-  const post = (route: string, body: unknown) => request(route, {
+export async function postOwnerOperation<T extends { operation_id: string }>(path: string, csrf: string, command: T) {
+  const data = await request(path, {
+    method: "POST", headers: { "Content-Type": "application/json", "X-Relay-CSRF": csrf }, body: JSON.stringify(command),
+  });
+  if (data.applied !== true || data.operation_id !== command.operation_id) throw new Error("Operation not acknowledged");
+}
+
+export function postOwnerConfirmation(path: string, csrf: string, body: unknown) {
+  return request(path, {
     method: "POST", headers: { "Content-Type": "application/json", "X-Relay-CSRF": csrf }, body: JSON.stringify(body),
   });
-  const start = await post(`${path}/options`, command);
+}
+
+export async function confirmWithOwner<R>(path: string, csrf: string, command: object, verify: string,
+  receipt: (data: Record<string, unknown>) => R | undefined) {
+  const post = (route: string, body: unknown) => postOwnerConfirmation(route, csrf, body);
+  const start = await withOwnerSignIn(() => post(`${path}/options`, command));
   const prior = receipt(start);
   if (prior !== undefined) return prior;
-  if (typeof start.ceremony_id !== "string" || !uuidText.test(start.ceremony_id) || !record(start.options))
+  const id = start.confirmation_id;
+  if (typeof id !== "string" || !uuidText.test(id) || (start.method !== "totp" && start.method !== "recent_verification"))
     throw new Error("Invalid confirmation options");
-  const proof = await getAssertion(assertionOptions(start.options.publicKey)).catch(() => { throw new OwnerPasskeyError(); });
-  try {
-    const acknowledged = receipt(await post(`${verify}/${start.ceremony_id}/verify`, proof));
+  const apply = async (body: object) => {
+    const acknowledged = receipt(await post(`${verify}/${id}/verify`, body));
     if (acknowledged === undefined) throw new Error("Operation not acknowledged");
     return acknowledged;
-  } catch (error) {
-    if (error instanceof ControlError && (error.code === "invalid_credential"
-      || error.code === "passkey_ceremony_expired" || error.code === "passkey_changed")) throw new OwnerPasskeyError();
-    throw error;
-  }
+  };
+  if (start.method === "recent_verification") return withOwnerSignIn(() => apply({}));
+  const confirm = prompt;
+  if (!confirm) throw new Error("Owner code prompt unavailable");
+  let acknowledged: R | undefined;
+  await withOwnerSignIn(() => confirm({ method: "totp", verify: async code => { acknowledged = await apply({ code }); } }));
+  if (acknowledged === undefined) throw new Error("Operation not acknowledged");
+  return acknowledged;
 }
 
 function assertionOptions(pk: unknown): PublicKeyCredentialRequestOptionsJSON {
@@ -101,7 +144,20 @@ export async function signInOwner() {
   const data = await request("auth/admin/sign-in/verify", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(proof),
   });
-  if (data.signed_in !== true) throw new Error("Sign-in not confirmed");
+  if (data.signed_in === true && data.second_factor_required === undefined) return "signed-in";
+  if (data.second_factor_required === true && data.signed_in === undefined) return "code";
+  throw new Error("Sign-in not confirmed");
+}
+
+export async function verifyOwnerCode(code: string) {
+  const data = await request("auth/admin/second-factor/verify", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }),
+  });
+  if (data.signed_in !== true || data.second_factor_required !== undefined) throw new Error("Sign-in not confirmed");
+}
+
+export function cancelOwnerCode() {
+  return controlResponse("auth/admin/second-factor/cancel", { method: "POST" });
 }
 
 export async function signOutOwner(csrf: string) {

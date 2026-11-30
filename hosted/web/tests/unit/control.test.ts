@@ -1,5 +1,17 @@
 import { expect, spyOn, test } from "bun:test";
-import { controlResponse } from "../../src/api/control";
+import { controlResponse, isUnixMillis, isUnixSeconds } from "../../src/api/control";
+
+test("wire timestamps preserve integer bounds separately for seconds and milliseconds", () => {
+  for (const [accept, upper] of [
+    [isUnixSeconds, 253_402_300_799], [isUnixMillis, 253_402_300_799_999],
+  ] as const) {
+    expect(accept(1)).toBe(true);
+    expect(accept(upper)).toBe(true);
+    for (const value of [0, -1, 1.5, null, undefined, "1", NaN, Infinity, upper + 1]) {
+      expect(accept(value)).toBe(false);
+    }
+  }
+});
 
 test("control requests stay inside the same-origin API namespace", async () => {
   const fetch = spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}"));

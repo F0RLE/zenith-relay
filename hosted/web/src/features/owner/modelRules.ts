@@ -1,8 +1,6 @@
-import { modelIdKey } from "../../../../../desktop/frontend/src/features/relay/modelGroups";
 import { canonicalRetailRate, modelRate } from "../models/retailRate";
 import { selectedModelVariant } from "../models/model";
 import type { CustomerModel, ModelRateComponent, ModelRates } from "../models/model";
-import type { OwnerConnection } from "./model";
 import { catalogGroups } from "../models/catalogOrder";
 
 /** Server-wide policy, separate from a member's allowlist and current route health. */
@@ -24,17 +22,6 @@ export function projectOwnerCatalog(models: readonly CustomerModel[], settings: 
   return catalogGroups(models, settings.modelDisplayOrder).flatMap(group => group.models)
     .filter(model => settings.rules[model.id]?.enabled !== false)
     .map(model => applyOwnerModelRule(model, settings.rules[model.id]));
-}
-
-export function poolRuleModels(models: readonly CustomerModel[], connections: readonly OwnerConnection[]) {
-  const inventory = new Set(connections.filter(member => member.inPool && !member.trashed).flatMap(member => member.models.map(modelIdKey)));
-  const seen = new Set<string>();
-  return models.filter(model => {
-    const id = modelIdKey(model.id);
-    if (!inventory.has(id) || seen.has(id)) return false;
-    seen.add(id);
-    return true;
-  });
 }
 
 export function parseModelRate(text: string): string | null | undefined {

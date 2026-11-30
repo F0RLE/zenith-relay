@@ -1,6 +1,15 @@
 import { expect } from "@playwright/test";
 import { join } from "node:path";
 
+export function poolModelsTab(owner) {
+  return owner.getByRole("button", { name: "Models", exact: true });
+}
+
+export function openPoolModel(owner, model) {
+  return owner.getByRole("region", { name: "Models", exact: true })
+    .getByRole("button", { name: `Configure ${model}`, exact: true }).click();
+}
+
 export async function addPoolModel(owner, source, model) {
   await owner.getByRole("button", { name: "Add member", exact: true }).click();
   const picker = owner.getByRole("dialog", { name: "Add member", exact: true });
@@ -73,5 +82,7 @@ export async function checkPoolActivity({ owner, customer, api, sourceId, model 
   }
   if (previous) await owner.setViewportSize(previous);
   await owner.emulateMedia({ colorScheme: null, reducedMotion: null });
-  await owner.getByRole("button", { name: "Model rules", exact: true }).click();
+  await poolModelsTab(owner).click();
+  const detail = owner.getByRole("region", { name: model, exact: true });
+  if (!await detail.isVisible()) await openPoolModel(owner, model);
 }

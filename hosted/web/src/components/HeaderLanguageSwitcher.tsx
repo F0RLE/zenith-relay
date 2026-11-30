@@ -1,9 +1,9 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { locales } from "../i18n/catalog";
-import { useLocale } from "../i18n/LocaleProvider";
+import { languageCode } from "../i18n/registry";
 import { ChevronLeft, ChevronRight } from "./Icons";
-import { LanguageFlag } from "./LanguageFlag";
+import { useLanguagePicker } from "./useLanguagePicker";
 import "./language-switcher.css";
 import "./header-language-switcher.css";
 
@@ -11,40 +11,25 @@ const wrap = (index: number) => ((index % locales.length) + locales.length) % lo
 
 /** A draft language replaces the two neighboring utilities until explicitly chosen. */
 export function HeaderLanguageSwitcher({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
-  const { locale, setLocale, t } = useLocale();
-  const id = useId();
-  const root = useRef<HTMLDivElement>(null);
-  const trigger = useRef<HTMLButtonElement>(null);
+  const { locale, t, selected, id, root, trigger, list, show, close, choose, openWithKey, matchKey } = useLanguagePicker(open, onOpenChange);
   const rail = useRef<HTMLDivElement>(null);
-  const list = useRef<HTMLDivElement>(null);
-  const restore = useRef<"trigger" | "previous" | "next" | null>(null);
   const wheel = useRef(0);
-  const search = useRef({ text: "", at: 0 });
-  const selected = locales.findIndex(entry => entry.code === locale);
-  // Unwrapped positions retain each flag's DOM identity as it rolls through the rail.
+  // Unwrapped positions retain the choice's DOM identity while rolling.
   const [cursor, setCursor] = useState(selected);
   const [session, setSession] = useState(0);
   const current = locales[selected]!;
   const slots = [-2, -1, 0, 1, 2].map(offset => cursor + offset);
 
-  function show(index = selected) {
+  function showAt(index = selected) {
     setCursor(index);
     setSession(value => value + 1);
     wheel.current = 0;
-    search.current = { text: "", at: 0 };
-    restore.current = null;
-    onOpenChange(true);
+    show();
   }
 
-  function close(focus: typeof restore.current = null) {
-    restore.current = focus;
-    onOpenChange(false);
-  }
-
-  function choose(index: number) {
+  function chooseSlot(index: number) {
     setCursor(index);
-    setLocale(locales[wrap(index)]!.code);
-    close("trigger");
+    choose(wrap(index));
   }
 
   function preview(index: number) {
@@ -53,16 +38,6 @@ export function HeaderLanguageSwitcher({ open, onOpenChange }: { open: boolean; 
       return current + (distance > locales.length / 2 ? distance - locales.length : distance);
     });
   }
-
-  useLayoutEffect(() => {
-    if (open) list.current?.focus({ preventScroll: true });
-    else if (restore.current) {
-      const target = restore.current === "trigger" ? trigger.current
-        : restore.current === "next" ? root.current?.nextElementSibling : root.current?.previousElementSibling;
-      if (target instanceof HTMLElement) target.focus({ preventScroll: true });
-      restore.current = null;
-    }
-  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -81,37 +56,23 @@ export function HeaderLanguageSwitcher({ open, onOpenChange }: { open: boolean; 
         wheel.current = 0;
       }
     };
-    const outside = (event: Event) => {
-      if (!root.current?.contains(event.target as Node)) onOpenChange(false);
-    };
-    const blur = () => onOpenChange(false);
     element?.addEventListener("wheel", scroll, { passive: false });
-    document.addEventListener("pointerdown", outside);
-    document.addEventListener("focusin", outside);
-    window.addEventListener("blur", blur);
-    return () => {
-      element?.removeEventListener("wheel", scroll);
-      document.removeEventListener("pointerdown", outside);
-      document.removeEventListener("focusin", outside);
-      window.removeEventListener("blur", blur);
-    };
-  }, [open, onOpenChange]);
+    return () => element?.removeEventListener("wheel", scroll);
+  }, [open]);
 
   return <div ref={root} className="language-switcher language-roller" data-open={open || undefined}>
     <button ref={trigger} type="button" role="combobox" className="language-roller-trigger" aria-label={`${t("language.label")}: ${current.label}`}
       aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? id : undefined} aria-hidden={open || undefined} tabIndex={open ? -1 : 0}
-      onClick={() => show()} onKeyDown={event => {
-        if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
-          event.preventDefault(); show(event.key === "Home" ? 0 : event.key === "End" ? locales.length - 1 : selected);
-        }
-      }}><LanguageFlag locale={locale} /></button>
+      onClick={() => showAt()} onKeyDown={event => openWithKey(event, showAt)}>
+      <span className="language-code" data-locale={locale} aria-hidden="true">{languageCode(locale)}</span>
+    </button>
     <div ref={rail} className="language-roller-rail" aria-hidden={!open || undefined} inert={!open}
       onKeyDown={event => {
         if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close("trigger"); return; }
         if (event.key === "Tab") { event.preventDefault(); close(event.shiftKey ? "previous" : "next"); return; }
         if (["Enter", " "].includes(event.key)) {
           if (event.target instanceof HTMLElement && event.target.closest(".language-roller-step")) return;
-          event.preventDefault(); choose(cursor); return;
+          event.preventDefault(); chooseSlot(cursor); return;
         }
         if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
           event.preventDefault();
@@ -119,13 +80,8 @@ export function HeaderLanguageSwitcher({ open, onOpenChange }: { open: boolean; 
           else setCursor(index => index + (["ArrowRight", "ArrowDown"].includes(event.key) ? 1 : -1));
           return;
         }
-        if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
-          event.preventDefault();
-          const text = (Date.now() - search.current.at < 600 ? search.current.text : "") + event.key.toLocaleLowerCase();
-          search.current = { text, at: Date.now() };
-          const index = locales.findIndex(entry => entry.label.toLocaleLowerCase().startsWith(text) || entry.code.toLowerCase().startsWith(text));
-          if (index >= 0) preview(index);
-        }
+        const match = matchKey(event);
+        if (match !== undefined) preview(match);
       }}>
       <button type="button" className="language-roller-step" data-direction="previous" tabIndex={-1}
         aria-label={`${t("language.previous")}: ${locales[wrap(cursor - 1)]!.label}`}
@@ -139,7 +95,9 @@ export function HeaderLanguageSwitcher({ open, onOpenChange }: { open: boolean; 
           aria-setsize={locales.length} aria-posinset={wrap(index) + 1}
           aria-selected={index === cursor} aria-hidden={offset !== 0 || undefined} data-active={index === cursor} data-outside={offset !== 0 || undefined} tabIndex={-1}
           style={{ "--language-slot": offset } as CSSProperties}
-          onPointerDown={event => event.preventDefault()} onClick={() => choose(index)}><LanguageFlag locale={entry.code} /></button>;
+          onPointerDown={event => event.preventDefault()} onClick={() => chooseSlot(index)}>
+          <span className="language-code" data-locale={entry.code} aria-hidden="true">{languageCode(entry.code)}</span>
+        </button>;
       })}
       </div>
       <button type="button" className="language-roller-step" data-direction="next" tabIndex={-1}

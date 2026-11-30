@@ -1,6 +1,9 @@
-import { control, record, uuidText } from "./control";
-import { confirmSupplyAction } from "./ownerSession";
-import { qualifiedSourceEndpoint, validDeclaredModel } from "./sourceIntake";
+import { isHostedModelId, isSortedHostedModelIds, maxHostedSourceModels } from "../../../../shared/frontend/hostedModels";
+import { modelIdKey } from "../../../../shared/frontend/modelCatalog";
+import { control, isUnixMillis as timestamp, record, uuidText } from "./control";
+import { confirmSupplyAction, postOwnerOperation } from "./ownerSession";
+import { qualifiedSourceEndpoint } from "./sourceIntake";
+import { isNonnegativeI64 } from "./wireDecimal";
 
 export type Serving = {
   revision: string;
@@ -14,6 +17,13 @@ export type ServingChange = {
   action: "pause" | "resume" | "park" | "trash" | "restore" | "remove";
 };
 
+export type ObservedCatalog = {
+  models: string[];
+  revision: string;
+  observed_at_ms?: number;
+  changes?: { at_ms: number; added: string[]; removed: string[] };
+};
+
 export interface SavedSource {
   id: string;
   label: string | null;
@@ -21,19 +31,41 @@ export interface SavedSource {
   proxy_bound: boolean;
   verified_models: string[];
   serving: Serving | null;
+  trashed_at_ms?: number;
   endpoint?: string;
   declared_models?: string[];
+  observed_catalog?: ObservedCatalog;
+  catalog_refresh_failed?: true;
 }
 export interface ConnectionPage { items: SavedSource[]; next_after: string | null }
-export type ConnectionView = "api" | "trash";
+export type ConnectionView = "api" | "proxies" | "trash";
 const invalid = (): never => { throw new Error("Invalid connection inventory"); };
 const uuid = (v: unknown): v is string => typeof v === "string" && v.length === 36 && uuidText.test(v);
-const model = (v: unknown): v is string => typeof v === "string" && validDeclaredModel(v);
+const sortedSourceModels = (value: unknown): value is string[] => isSortedHostedModelIds(value, maxHostedSourceModels);
+
+function parseObservedCatalog(value: unknown): ObservedCatalog {
+  if (!record(value) || !isNonnegativeI64(value.revision) || value.revision === "0"
+    || !sortedSourceModels(value.models)) return invalid();
+  const result: ObservedCatalog = { models: value.models, revision: value.revision };
+  if (value.observed_at_ms !== undefined) {
+    if (!timestamp(value.observed_at_ms)) return invalid();
+    result.observed_at_ms = value.observed_at_ms;
+  }
+  if (value.changes !== undefined) {
+    const change = value.changes;
+    if (!record(change) || !timestamp(change.at_ms) || result.observed_at_ms === undefined
+      || change.at_ms > result.observed_at_ms || !sortedSourceModels(change.added) || !sortedSourceModels(change.removed)
+      || (!change.added.length && !change.removed.length)) return invalid();
+    const current = new Set(result.models);
+    if (change.added.some(id => !current.has(id)) || change.removed.some(id => current.has(id))) return invalid();
+    result.changes = { at_ms: change.at_ms, added: change.added, removed: change.removed };
+  }
+  return result;
+}
 
 export function parseServing(value: unknown): Serving | null {
   if (value === null) return null;
-  if (!record(value) || typeof value.revision !== "string" || !/^(?:0|[1-9]\d{0,18})$/.test(value.revision)
-    || value.revision.trim() !== value.revision || BigInt(value.revision) > 9_223_372_036_854_775_807n
+  if (!record(value) || !isNonnegativeI64(value.revision)
     || (value.state !== "enabled" && value.state !== "paused" && value.state !== "trashed")
     || typeof value.in_pool !== "boolean" || typeof value.draining !== "boolean"
     || (value.revision === "0" && value.state !== "enabled") || (value.state === "enabled" && value.draining)
@@ -49,23 +81,34 @@ export function parseConnections(raw: unknown, after?: string, view?: Connection
       || (v.label !== null && (typeof v.label !== "string" || !v.label || v.label.trim() !== v.label
         || v.label.length > 96 || /\p{Cc}/u.test(v.label)))
       || (v.credential_state !== "stored" && v.credential_state !== "revoked") || typeof v.proxy_bound !== "boolean"
-      || !Array.isArray(v.verified_models) || v.verified_models.length > 128 || !v.verified_models.every(model)
-      || v.verified_models.some((m, i, all) => i > 0 && m <= all[i - 1]!)
+      || !sortedSourceModels(v.verified_models)
       || (v.credential_state === "revoked" && v.verified_models.length !== 0)) return invalid();
     const serving = parseServing(v.serving);
     if ((serving === null) !== (v.credential_state === "revoked")) return invalid();
     if (view && (view === "trash") !== (serving?.state === "trashed")) return invalid();
+    if (view === "proxies" && (!serving || v.proxy_bound !== true)) return invalid();
+    const trashedAt = v.trashed_at_ms;
+    if (trashedAt !== undefined && (!timestamp(trashedAt) || serving?.state !== "trashed")) return invalid();
     const intake = v.endpoint !== undefined || v.declared_models !== undefined;
-    let spec: Pick<SavedSource, "endpoint" | "declared_models"> = {};
+    let spec: Pick<SavedSource, "endpoint" | "declared_models" | "observed_catalog" | "catalog_refresh_failed"> = {};
     if (intake) {
       if (typeof v.endpoint !== "string" || qualifiedSourceEndpoint(v.endpoint) !== v.endpoint
-        || !Array.isArray(v.declared_models) || v.declared_models.length > 128 || !v.declared_models.every(model)
-        || new Set(v.declared_models.map(id => id.toLowerCase())).size !== v.declared_models.length) return invalid();
+        || !Array.isArray(v.declared_models) || v.declared_models.length > maxHostedSourceModels
+        || !v.declared_models.every(isHostedModelId)
+        || new Set(v.declared_models.map(modelIdKey)).size !== v.declared_models.length) return invalid();
       spec = { endpoint: v.endpoint, declared_models: v.declared_models };
+    }
+    if (v.observed_catalog !== undefined || v.catalog_refresh_failed !== undefined) {
+      if (!intake || serving?.state !== "enabled") return invalid();
+      if (v.observed_catalog !== undefined) spec.observed_catalog = parseObservedCatalog(v.observed_catalog);
+      if (v.catalog_refresh_failed !== undefined) {
+        if (v.catalog_refresh_failed !== true) return invalid();
+        spec.catalog_refresh_failed = true;
+      }
     }
     previous = v.id;
     return { id: v.id, label: v.label, credential_state: v.credential_state, proxy_bound: v.proxy_bound,
-      verified_models: v.verified_models, serving, ...spec };
+      verified_models: v.verified_models, serving, ...spec, ...(trashedAt === undefined ? {} : { trashed_at_ms: trashedAt }) };
   });
   const next = raw.next_after;
   if (next !== null && (!uuid(next) || items.length !== 32 || next !== previous)) return invalid();
@@ -84,12 +127,12 @@ function servingPath(source: string) {
 }
 
 export function changeSourceServing(source: string, csrf: string, command: ServingChange) {
-  return confirmSupplyAction(servingPath(source), csrf, command);
+  const path = servingPath(source);
+  return command.action === "remove"
+    ? confirmSupplyAction(path, csrf, command)
+    : postOwnerOperation(path, csrf, command);
 }
 
-export async function checkSourceServing(source: string, csrf: string, command: ServingChange) {
-  const data = await control(servingPath(source), {
-    method: "POST", headers: { "Content-Type": "application/json", "X-Relay-CSRF": csrf }, body: JSON.stringify(command),
-  });
-  if (data.applied !== true || data.operation_id !== command.operation_id) return invalid();
+export function checkSourceServing(source: string, csrf: string, command: ServingChange) {
+  return postOwnerOperation(`${servingPath(source)}/receipt`, csrf, command);
 }

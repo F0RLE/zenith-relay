@@ -11,11 +11,11 @@ export async function virtualOwnerKey(page, existingSession) {
   return { cdp, authenticatorId };
 }
 
-export async function signInOwner(page, origin, status = 200) {
+export async function signInOwner(page, origin, status = 200, destination = "/admin/overview") {
   const reply = page.waitForResponse(r => r.url() === origin + "/api/hosted/v1/auth/admin/sign-in/verify");
   await page.getByRole("button", { name: "Sign in with a passkey" }).click();
   expect((await reply).status()).toBe(status);
-  if (status === 200) await expect(page).toHaveURL(origin + "/admin/overview");
+  if (status === 200) await expect(page).toHaveURL(origin + destination);
 }
 
 export function ownerAssertion(page, options) {
@@ -25,9 +25,23 @@ export function ownerAssertion(page, options) {
   }, options.publicKey);
 }
 
-export async function renewOwnerSession(page, origin) {
-  await page.getByRole("button", { name: "Sign out" }).click();
+export async function recentOwnerConfirmation(response) {
+  expect(response.status()).toBe(200);
+  expect(response.headers()["cache-control"]).toBe("no-store");
+  const { data } = await response.json();
+  expect(data).toEqual({ confirmation_id: expect.stringMatching(/^[a-f0-9-]{36}$/), method: "recent_verification" });
+  return data;
+}
+
+export async function signOutFromProfile(page, origin) {
+  if (new URL(page.url()).pathname !== "/admin/profile") await page.goto(origin + "/admin/profile");
+  await page.getByRole("main").getByRole("button", { name: "Sign out", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Sign out", exact: true }).click();
   await expect(page).toHaveURL(origin + "/admin/login");
+}
+
+export async function renewOwnerSession(page, origin) {
+  await signOutFromProfile(page, origin);
   await signInOwner(page, origin);
   await expect(page).toHaveURL(origin + "/admin/overview");
 }
@@ -52,6 +66,8 @@ export async function checkOwnerSession(origin, owner, foreign) {
   const options = api + "auth/admin/sign-in/options";
   const read = api + "admin/overview";
   const logout = api + "auth/admin/logout";
+  const profile = "/admin/profile";
+  const loginFor = target => "/admin/login?" + new URLSearchParams({ return: target });
   const opts = { headers: { Origin: origin } };
   const ctx = owner.context(), request = ctx.request;
   const login = (page, status) => signInOwner(page, origin, status);
@@ -89,15 +105,20 @@ export async function checkOwnerSession(origin, owner, foreign) {
   expect((await request.post(verify, { ...opts, data: replay })).status()).toBe(401);
   expect((await request.get(read)).status()).toBe(401);
 
+  await owner.goto(origin + profile);
+  await expect(owner).toHaveURL(origin + loginFor(profile));
+  await expect(owner.getByRole("heading", { name: "Owner security" })).toHaveCount(0);
   const proof = owner.waitForRequest(r => r.url() === verify);
   const cookieAtStart = owner.waitForResponse(r => r.url() === options).then(async () => {
     return (await ctx.cookies()).find(c => c.name === "__Host-relay_admin_attempt");
   });
-  await login(owner, 200);
+  await signInOwner(owner, origin, 200, profile);
+  await expect(owner.getByRole("heading", { name: "Set up a backup passkey" })).toBeVisible();
+  await owner.goto(origin + "/admin");
   await expect(owner).toHaveURL(origin + "/admin/overview");
   await expect(owner.getByText("The service is in setup.", { exact: false })).toBeVisible();
   await expect(owner.getByText("No requests found", { exact: true })).toBeVisible();
-  await expect(owner.locator(".report-chart-stack")).toHaveCount(0);
+  await expect(owner.locator(".overview-chart-stack")).toHaveCount(0);
   await expect(owner.locator(".relay-sidebar a[href='/admin/overview']")).toHaveAttribute("aria-current", "page");
   expect(await owner.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await owner.setViewportSize({ width: 1080, height: 720 });
@@ -113,11 +134,12 @@ export async function checkOwnerSession(origin, owner, foreign) {
   });
   expect(again.status()).toBe(401);
   await owner.reload();
-  await expect(owner.getByRole("button", { name: "Sign out" })).toBeVisible();
+  await expect(owner.getByRole("button", { name: "Sign out", exact: true })).toHaveCount(0);
   await owner.goto(origin + "/admin");
   await expect(owner).toHaveURL(origin + "/admin/overview");
   const projection = (await (await request.get(read)).json()).data;
-  expect(Object.keys(projection).sort()).toEqual(["csrf_token", "service_mode"]);
+  expect(Object.keys(projection).sort()).toEqual(["connection_methods", "csrf_token", "service_mode"]);
+  expect(projection.connection_methods).toEqual([]);
   expect(projection.service_mode).toBe("setup");
   for (const headers of [{ Origin: origin }, { Origin: origin, "X-Relay-CSRF": "0".repeat(64) },
     { Origin: "https://foreign.example", "X-Relay-CSRF": projection.csrf_token }]) {
@@ -126,15 +148,61 @@ export async function checkOwnerSession(origin, owner, foreign) {
   expect((await request.get(read)).status()).toBe(200);
   expect((await request.post(origin + "/v1/responses", opts)).status()).toBe(404);
   expect((await request.post(api + "payments", opts)).status()).toBe(401);
-  await owner.getByRole("button", { name: "Sign out" }).click();
+  const profileLink = owner.locator(".sidebar-account-nav").getByRole("link", { name: "Profile", exact: true });
+  await profileLink.click();
+  await expect(owner).toHaveURL(origin + profile);
+  await expect(profileLink).toHaveAttribute("aria-current", "page");
+  const exit = owner.getByRole("main").getByRole("button", { name: "Sign out", exact: true });
+  const dialog = owner.getByRole("dialog", { name: "Sign out of your account?", exact: true });
+  const confirm = dialog.getByRole("button", { name: "Sign out", exact: true });
+  await exit.click();
+  const cancel = dialog.getByRole("button", { name: "Cancel", exact: true });
+  await expect(cancel).toBeFocused();
+  await cancel.click();
+  await expect(exit).toBeFocused();
+  expect((await request.get(read)).status()).toBe(200);
+  if (shots) await owner.screenshot({ path: join(shots, "owner-profile.png") });
+  await owner.route(logout, async route => {
+    expect(route.request().headers()["x-relay-csrf"]).toBe(projection.csrf_token);
+    await route.fulfill({ status: 503 });
+  }, { times: 1 });
+  await exit.click();
+  await confirm.click();
+  await expect(dialog.getByRole("alert")).toContainText("Sign-out was not confirmed.");
+  expect((await request.get(read)).status()).toBe(200);
+  await confirm.click();
   await expect(owner).toHaveURL(origin + "/admin/login");
   expect((await ctx.cookies()).some(c => c.name === active.name)).toBe(false);
   await ctx.addCookies([active]);
   expect((await request.get(read)).status()).toBe(401);
   await owner.goto(origin + "/admin/overview");
   await expect(owner).toHaveURL(origin + "/admin/login");
+  const to = Date.now(), from = to - 3600000;
+  const query = `?from_ms=${from}&to_ms=${to}&tab=errors`;
+  const usage = "/admin/usage" + query;
+  const detail = "/admin/usage/requests/00000000-0000-4000-8000-000000000018" + query;
+  await owner.goto(origin + detail);
+  await expect(owner).toHaveURL(origin + loginFor(detail));
+  expect((await request.get(read)).status()).toBe(401);
+  await signInOwner(owner, origin, 200, detail);
+  const details = owner.getByRole("dialog", { name: "Request details", exact: true });
+  await expect(details.getByText("Request not found in retained history.")).toBeVisible();
+  await details.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(owner).toHaveURL(origin + usage);
+  await expect(owner.getByRole("link", { name: "Errors", exact: true })).toHaveAttribute("aria-current", "page");
+  await expect(owner.getByText("No requests requiring attention in this interval", { exact: true })).toBeVisible();
+  const { csrf_token: caseSession } = (await (await request.get(read)).json()).data;
+  const endedInOtherTab = await request.post(logout, { headers: { Origin: origin, "X-Relay-CSRF": caseSession } });
+  expect(endedInOtherTab.status()).toBe(200);
+  await owner.getByRole("button", { name: "Refresh usage" }).click();
+  await expect(owner).toHaveURL(origin + loginFor(usage));
   // Keep a new, still-valid session across a real process restart in the Rust harness.
-  await login(owner, 200);
-  await expect(owner).toHaveURL(origin + "/admin/overview");
+  await signInOwner(owner, origin, 200, usage);
   expect((await request.get(read)).status()).toBe(200);
+  const resume = await request.get(origin + loginFor(detail), { maxRedirects: 0 });
+  expect(resume.status()).toBe(303);
+  expect(resume.headers().location).toBe(detail);
+  const reject = await request.get(origin + loginFor("//other.example/admin/usage"), { maxRedirects: 0 });
+  expect(reject.status()).toBe(303);
+  expect(reject.headers().location).toBe("/admin/overview");
 }

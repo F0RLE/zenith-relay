@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
-import { parseOverview, usageLink } from "../../src/api/usageReport";
-import { reportView } from "../../src/features/usage/ReportTools";
+import { ControlError } from "../../src/api/control";
+import { parseOverview, readUsageReceipt, usageLink } from "../../src/api/usageReport";
+import { reportReadError, reportView, retainReceipt } from "../../src/features/usage/ReportTools";
 
 const report = "db86359e-23f8-4bf8-9dca-989e8f582e3b";
 const keyId = "a19e516a-9a68-4e90-a2d5-01ca6fc31880";
@@ -17,11 +18,45 @@ const payload = () => ({
 
 test("a report preserves exact integer values, separate incomplete counts and UTC bounds", () => {
   const view = parseOverview(payload(), { report });
+  expect(view.totals.activity).toBeNull();
   expect(view.totals.spend).toBe(9007199254740993n);
   expect(view.totals.tokens).toBe(9223372036854775808n);
   expect(view.buckets.map(b => b.tokens).slice(0, 3)).toEqual([null, 9223372036854775808n, 0n]);
   expect(view.buckets.at(-1)?.to).toBe(stamp);
   expect(view.keys[0]?.id).toBe(keyId);
+});
+
+test("activity reconciles exact sums while allowing empty buckets and unmeasured timing", () => {
+  const p = payload();
+  const activity = {
+    input_tokens: "9223372036854775800", output_tokens: "8",
+    cache_read_tokens: "2", cache_input_tokens: "9223372036854775800", cache_write_tokens: "0",
+    speed_samples: "1", generated_tokens: "7", generation_ms: "100", elapsed_ms: "170",
+    first_token_samples: "0", first_token_ms: null,
+  };
+  const zero = {
+    input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_input_tokens: null, cache_write_tokens: null,
+    speed_samples: "0", generated_tokens: null, generation_ms: null, elapsed_ms: null,
+    first_token_samples: "0", first_token_ms: null,
+  };
+  const buckets = [{ ...unknown, activity: zero }, { ...exact, activity }, ...p.buckets.slice(2)];
+  const totals = { ...p.totals, activity };
+  const stats = parseOverview({ ...p, totals, buckets }, { report });
+  expect(stats.buckets[0]?.activity?.cache_read_tokens).toBeNull();
+  expect(stats.buckets[2]?.activity).toBeNull();
+  expect(stats.totals.activity).toMatchObject({
+    input_tokens: 9223372036854775800n, cache_write_tokens: 0n, generation_ms: 100n, first_token_ms: null,
+  });
+  expect(() => parseOverview({ ...p, buckets, totals: { ...totals, activity: { ...activity, cache_read_tokens: "1" } } }, { report })).toThrow();
+  for (const malformed of [
+    { ...activity, cache_input_tokens: "0" },
+    { ...activity, input_tokens: "4" },
+    { ...activity, first_token_samples: "1", first_token_ms: "71" },
+    { ...activity, first_token_samples: "2", first_token_ms: "0" },
+  ]) {
+    expect(() => parseOverview({ ...p, totals: { ...totals, activity: malformed },
+      buckets: [buckets[0], { ...exact, activity: malformed }, ...buckets.slice(2)] }, { report })).toThrow();
+  }
 });
 
 test("mixed snapshots, mismatched aggregates and unsupported coverage fail closed", () => {
@@ -35,6 +70,23 @@ test("mixed snapshots, mismatched aggregates and unsupported coverage fail close
   ]) expect(() => parseOverview(v, { report })).toThrow();
 });
 
+test("customer metrics validate evidence and field bounds even when the buckets match", () => {
+  const p = payload();
+  for (const totals of [
+    { ...unknown, total_tokens: "0" },
+    { ...exact, token_samples: 2 },
+    { ...unknown, partial_tokens: 2 },
+    { ...unknown, unsettled: 2 },
+    { ...empty, spend_micro_usd: "1" },
+    { ...unknown, requests: 8193 },
+    { ...unknown, requests: "1" },
+    { ...exact, spend_micro_usd: "1".repeat(25) },
+  ]) {
+    const buckets = [totals, ...p.buckets.slice(1).map(() => empty)];
+    expect(() => parseOverview({ ...p, totals, buckets }, { report })).toThrow("Invalid usage report");
+  }
+});
+
 test("a drill-down preserves period, bucket and exact model, including names that resemble a default", () => {
   for (const model of ["all", "name:v1/next"]) {
     const url = new URL(usageLink({ report, bucket: 0, model, keyId, execution: "uncertain" }, 720), "http://localhost");
@@ -45,4 +97,38 @@ test("a drill-down preserves period, bucket and exact model, including names tha
   expect(reportView(false, "?execution=confirmed")).toBeNull();
   expect(reportView(false, "?model=a&model=b")).toBeNull();
   expect(reportView(false, "?id=" + report + "&key_id=" + keyId)).toBeNull();
+});
+
+test("receipt timings preserve older snapshots and reject unmeasured generation rates", () => {
+  const receipt = {
+    request_id: report, key_id: keyId, model: "fixture", currency: "USD", precision: 6,
+    started_at_ms: stamp, started_at_s: Math.floor(stamp / 1000), usage_quality: "final",
+    execution: "completed", accounting: "settled", basis: "provider_final", tariff_revision: "1",
+    input_tokens: "12", output_tokens: "8", cached_tokens: "0", total_tokens: "20",
+    hold_micro_usd: "20", charge_micro_usd: "12", credit: null, wallet_receipt_id: keyId,
+  };
+  expect(readUsageReceipt(receipt)).toMatchObject({ elapsed: null, generation: null });
+  expect(readUsageReceipt({ ...receipt, elapsed_ms: 0, generation_tokens_per_second: null }))
+    .toMatchObject({ elapsed: 0, generation: null });
+  expect(readUsageReceipt({ ...receipt, elapsed_ms: 305, generation_tokens_per_second: 16.25 }))
+    .toMatchObject({ elapsed: 305, generation: 16.25 });
+  for (const extra of [
+    { elapsed_ms: 90001 }, { elapsed_ms: "42" }, { generation_tokens_per_second: 10 },
+    { elapsed_ms: 0, generation_tokens_per_second: 10 },
+    { elapsed_ms: 42, generation_tokens_per_second: 0 },
+    { elapsed_ms: 42, generation_tokens_per_second: 1001 },
+    { execution: "incomplete", elapsed_ms: 42 },
+  ]) expect(() => readUsageReceipt({ ...receipt, ...extra })).toThrow();
+});
+
+test("only temporary read failures retain the last receipt", () => {
+  for (const failure of [
+    new ControlError(503, "customer_unavailable"), new ControlError(503, "admin_unavailable"),
+    new ControlError(502, "relay_edge_refused"), new ControlError(429),
+    new TypeError("Network error"), new DOMException("Timeout", "TimeoutError"),
+  ]) expect(retainReceipt(reportReadError(failure))).toBe(true);
+  for (const failure of [
+    new ControlError(401), new ControlError(403), new ControlError(404),
+    new ControlError(404, "report_not_found"), new ControlError(400),
+  ]) expect(retainReceipt(reportReadError(failure))).toBe(false);
 });

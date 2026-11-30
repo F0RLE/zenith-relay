@@ -1,7 +1,7 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { ControlError } from "../../api/control";
 import { approveDesktopPoolReview, readDesktopPoolReview, validPoolReviewCode, type DesktopPoolPreview } from "../../api/desktopPool";
-import { OwnerPasskeyError } from "../../api/ownerSession";
+import { OwnerConfirmationCancelled, ownerConfirmationMessage } from "../../api/ownerSession";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
 
@@ -14,6 +14,14 @@ export function DesktopPoolReview({ csrf, onApplied }: { csrf: string; onApplied
   const flight = useRef(false);
   const field = useRef<HTMLInputElement>(null);
   const submit = useRef<HTMLButtonElement>(null);
+  const nextFocus = useRef<"field" | "submit" | null>(null);
+
+  useLayoutEffect(() => {
+    if (busy || nextFocus.current === null) return;
+    const target = nextFocus.current === "submit" ? submit : field;
+    nextFocus.current = null;
+    target.current?.focus();
+  }, [busy, preview]);
 
   async function run(mode: "review" | "approve") {
     const operation = code.trim();
@@ -27,16 +35,18 @@ export function DesktopPoolReview({ csrf, onApplied }: { csrf: string; onApplied
         setPreview({ ...preview, applied: true });
         onApplied();
       } else {
-        setPreview(await readDesktopPoolReview(operation));
-        requestAnimationFrame(() => submit.current?.focus());
+        const review = await readDesktopPoolReview(operation);
+        nextFocus.current = "submit";
+        setPreview(review);
       }
     } catch (e) {
+      if (e instanceof OwnerConfirmationCancelled) return;
       if (e instanceof ControlError && e.status === 401) location.replace("/admin/login");
       else if (e instanceof ControlError && (e.status === 404 || e.status === 409 && e.code === "desktop_pool_changed")) {
+        nextFocus.current = "field";
         setError("desktopPool.changed");
         setPreview(undefined);
-        requestAnimationFrame(() => field.current?.focus());
-      } else setError(e instanceof OwnerPasskeyError ? "access.passkeyFailed" : "desktopPool.retry");
+      } else setError(ownerConfirmationMessage(e) ?? "desktopPool.retry");
     } finally {
       flight.current = false;
       setBusy(false);
@@ -44,8 +54,8 @@ export function DesktopPoolReview({ csrf, onApplied }: { csrf: string; onApplied
   }
 
   const reset = () => {
+    nextFocus.current = "field";
     setPreview(undefined); setError(undefined); setCode("");
-    requestAnimationFrame(() => field.current?.focus());
   };
   return <details className="device-panel">
     <summary>{t("desktopPool.title")}</summary>

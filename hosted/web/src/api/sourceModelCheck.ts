@@ -1,9 +1,9 @@
+import { isHostedModelId } from "../../../../shared/frontend/hostedModels";
 import { control, record, uuidText } from "./control";
-import { confirmSupplyAction } from "./ownerSession";
-import { validDeclaredModel } from "./sourceIntake";
+import { postOwnerOperation } from "./ownerSession";
 
 export const checkLimits = {
-  max_input_bytes: [14, 60000],
+  max_input_bytes: [14, 4 * 1024 * 1024],
   max_output_tokens: [1, 1000000],
   tokens_per_byte: [1, 16],
   overhead_tokens: [0, 65536],
@@ -23,7 +23,7 @@ const path = (source: string) => {
 };
 
 export function approveModelCheck(source: string, csrf: string, command: CheckCommand) {
-  return confirmSupplyAction(path(source), csrf, command);
+  return postOwnerOperation(path(source), csrf, command);
 }
 
 export async function readModelCheck(source: string, operation?: string, signal?: AbortSignal): Promise<CheckReceipt | null> {
@@ -31,7 +31,7 @@ export async function readModelCheck(source: string, operation?: string, signal?
   const { check } = await control(path(source) + (operation ? `?operation=${operation}` : ""), signal ? { signal } : {});
   if (check === null) return null;
   if (!record(check) || typeof check.operation_id !== "string" || !uuidText.test(check.operation_id)
-    || operation && check.operation_id !== operation || typeof check.model !== "string" || !validDeclaredModel(check.model)
+    || operation && check.operation_id !== operation || !isHostedModelId(check.model)
     || !states.includes(check.state as State)) throw new Error("Invalid model check receipt");
   return { operation: check.operation_id, model: check.model, state: check.state as State };
 }

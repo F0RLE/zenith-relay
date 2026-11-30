@@ -1,7 +1,12 @@
 import type { HostedSnapshot } from "../features/app/data";
-import { previewRequests } from "./fixtures";
+import { previewKeys, previewRequests } from "./fixtures";
 import { previewOwnerAccount } from "./ownerAccounts";
 import { previewModels } from "./models";
+const lastRequests = new Map<string, number>();
+for (const { key, startedAt } of previewRequests) {
+  const at = Date.parse(startedAt);
+  lastRequests.set(key.id, Math.max(lastRequests.get(key.id) ?? at, at));
+}
 
 export const previewSnapshot: HostedSnapshot = {
   asOf: "2026-10-20T14:32:00Z",
@@ -18,20 +23,22 @@ export const previewSnapshot: HostedSnapshot = {
       { id: "demo_account_2", name: "Text account", family: "common.account", kind: "account", models: ["demo-gpt"], inPool: true, paused: false, trashed: false, account: previewOwnerAccount(Date.parse("2026-10-20T14:32:00Z"), "low") },
       { id: "demo_provider_1", name: "Primary API", family: "connections.apiProvider", kind: "api", models: ["demo-gpt", "demo-claude", "demo-gemini"], inPool: true, paused: false, trashed: false, source: {
         baseUrl: "https://api.example.com/v1", wireApi: "responses",
+        observedCatalog: { models: ["demo-claude", "demo-gemini", "demo-gpt"], revision: "2",
+          observed_at_ms: Date.parse("2026-10-20T14:30:00Z"),
+          changes: { at_ms: Date.parse("2026-10-20T14:15:00Z"), added: ["demo-gemini"], removed: ["demo-retired"] } },
         resolvedProtocolBindings: [{ wireApi: "responses", modelIds: ["demo-gpt"] }, { wireApi: "messages", modelIds: ["demo-claude"] }, { wireApi: "chat_completions", modelIds: ["demo-gemini"] }],
         // Synthetic provider observations, unrelated to customer API charges.
         providerStats: { provider: "billing", status: "available", balanceMicroUsd: 125800000, spentMicroUsd: 15400000, requests: null, totalTokens: null, asOfMs: Date.parse("2026-10-20T14:32:00Z") },
       } },
-      { id: "demo_provider_2", name: "Backup API", family: "connections.apiProvider", kind: "api", models: ["demo-gemini"], inPool: false, paused: false, trashed: false, source: { baseUrl: "https://backup.example.com/v1", wireApi: "chat_completions", resolvedProtocolBindings: [], providerStats: null } },
+      { id: "demo_provider_2", name: "Backup API", family: "connections.apiProvider", kind: "api", models: ["demo-gemini"], inPool: false, paused: false, trashed: false, source: { baseUrl: "https://backup.example.com/v1", wireApi: "chat_completions", resolvedProtocolBindings: [], providerStats: null,
+        observedCatalog: { models: ["demo-gemini"], revision: "1", observed_at_ms: Date.parse("2026-10-20T14:30:00Z") } } },
     ],
     customers: [{ id: "demo_customer_1", name: "Personal project", status: "status.active", keys: 2 }, { id: "demo_customer_2", name: "Test bot", status: "status.active", keys: 1 }],
     events: [{ id: "demo_event_1", at: "2026-10-20T14:00:00Z", action: "Configuration created", target: "Primary pool" }],
   },
-  keys: [...new Map(previewRequests.map(record => [record.key.id, {
-    id: record.key.id, name: record.key.name, mask: record.key.mask,
-    models: [...new Set(previewRequests.filter(request => request.key.id === record.key.id).map(request => request.model.id))],
-    dailyLimit: null, expires: null, revoked: false,
-  }])).values()],
+  keys: previewKeys.map(({ identity, models, dailyLimit }) => ({
+    ...identity, models, dailyLimit, expires: null, status: "active", lastRequestAt: lastRequests.get(identity.id) ?? null,
+  })),
   paymentMethods: [
     { id: "card", label: "billing.bankCard" },
     { id: "crypto", label: "billing.cryptocurrency" },

@@ -46,7 +46,7 @@ test("activity keeps observed IDs and includes work draining after a member leav
 test("invalid or repeated dispatch data fails closed", () => {
   const row = { source_id: source, source: "API source", model: "Fixture-text", requests: 1 };
   for (const view of [
-    { strategy: "round_robin", items: [] }, { strategy: null, items: [row] },
+    { strategy: "weighted_round_robin", items: [] }, { strategy: null, items: [row] },
     { strategy: "automatic", items: [row, row] },
     { strategy: "automatic", member_order: [source], items: [] },
     { strategy: "failover", member_order: [source, source], items: [] },
@@ -59,6 +59,8 @@ test("saved order ranks only members, with new or unranked connections last", ()
   const { members } = inventoryForPool([binding(), binding({ source_id: other })]);
   const state = parsePoolActivity({ strategy: "failover", member_order: [crypto.randomUUID(), other], items: [] });
   expect(liveMemberOrder(members, state).map(member => member.id)).toEqual([other, source]);
+  const cycle = parsePoolActivity({ ...state, strategy: "round_robin" });
+  expect(liveMemberOrder(members, cycle).map(member => member.id)).toEqual([other, source]);
   expect(livePoolActivity(state, members).current).toEqual([]);
 });
 
@@ -66,7 +68,8 @@ test("live rotation exposes only backed modes and rejects invalid policy snapsho
   const member = { source_id: source, label: "Member", paused: true };
   const snapshot = { scope_id: crypto.randomUUID(), revision: "a".repeat(64), mode: "failover", members: [member] };
   expect(parsePoolRotation(snapshot)).toEqual(snapshot);
-  for (const corrupted of [{ mode: "round_robin" }, { members: [member, member] }, { revision: 1 },
+  expect(parsePoolRotation({ ...snapshot, mode: "round_robin" }).mode).toBe("round_robin");
+  for (const corrupted of [{ mode: "weighted_round_robin" }, { members: [member, member] }, { revision: 1 },
     { members: [{ ...member, paused: "false" }] }, { members: [{ ...member, label: "\n" }] }]) {
     expect(() => parsePoolRotation({ ...snapshot, ...corrupted })).toThrow();
   }

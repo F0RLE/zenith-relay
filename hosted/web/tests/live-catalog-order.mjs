@@ -2,15 +2,18 @@ import { expect } from "@playwright/test";
 import { join } from "node:path";
 import { navigateCustomer } from "./customer-shell.mjs";
 
-export async function checkLiveCatalogOrder({ owner, customer, endpoint, list, csrf }) {
+export async function checkLiveCatalogOrder({ owner, customer, endpoint, list, csrf, issue, wait }) {
   const url = new URL("model-display-order", endpoint).href;
   const read = async () => (await (await owner.request.get(url)).json()).data;
-  const rules = owner.getByRole("region", { name: "Model rules", exact: true });
+  const rules = owner.getByRole("region", { name: "Models", exact: true });
   const grip = rules.getByRole("button", { name: "Move company OpenAI", exact: true });
+  const reset = rules.getByRole("button", { name: "Reset order", exact: true });
   const ids = model => model.map(item => item.model);
   const order = async () => ids((await read()).items);
   const published = await list();
   const first = await read();
+  expect(first.has_custom_order).toBe(false);
+  await expect(reset).toBeDisabled();
   expect(first.items).toEqual([{ model: "fixture-text", publisher: null }, { model: "review-text", publisher: "openai" }]);
   const command = { expected_revision: first.revision, model_display_order: ["review-text", "fixture-text"] };
   const put = async (data, opts = {}) => (opts.client ?? owner.request).put(url, {
@@ -33,7 +36,7 @@ export async function checkLiveCatalogOrder({ owner, customer, endpoint, list, c
   await grip.press("ArrowUp");
   expect((await (await conflict).json()).error.code).toBe("model_order_changed");
   await expect.poll(order).toEqual(["review-text", "fixture-text"]);
-  await expect(rules.locator(".live-rule-group").first()).toHaveAttribute("data-group-id", "catalog-openai");
+  await expect(rules.locator("tbody[data-group-id]").first()).toHaveAttribute("data-group-id", "catalog-openai");
   await expect(rules.getByRole("alert")).toHaveCount(0);
 
   const response = owner.waitForResponse(r => r.url() === url && r.request().method() === "PUT" && r.ok());
@@ -43,21 +46,32 @@ export async function checkLiveCatalogOrder({ owner, customer, endpoint, list, c
   await expect.poll(order).toEqual(["fixture-text", "review-text"]);
   const poolUrl = owner.url();
   await owner.reload();
-  await owner.getByRole("button", { name: "Model rules", exact: true }).click();
-  await expect(rules.locator(".live-rule-group").first()).toHaveAttribute("data-group-id", "catalog-other");
+  await expect(rules.locator("tbody[data-group-id]").first()).toHaveAttribute("data-group-id", "catalog-other");
   await grip.press("Home");
   await expect.poll(order).toEqual(["review-text", "fixture-text"]);
-  await expect(rules.locator(".live-rule-group").first()).toHaveAttribute("data-group-id", "catalog-openai");
+  await expect(rules.locator("tbody[data-group-id]").first()).toHaveAttribute("data-group-id", "catalog-openai");
+  await expect(reset).toBeEnabled();
+  issue("catalog-order-custom");
+  await wait("catalog-order-custom-verified");
   const after = await list();
   expect(after).toEqual([published[1], published[0]]);
-  const catalog = customer.locator(".catalog-table");
+  const catalog = customer.locator(".customer-models-page");
   await navigateCustomer(customer, "Models");
   await customer.reload();
-  await expect(catalog.locator(".catalog-company")).toHaveText(["OpenAI", "Other"]);
-  await expect(catalog.locator(".catalog-model-name")).toHaveText(ids(after));
+  const publisher = catalog.getByRole("combobox", { name: "Model company", exact: true });
+  await expect(publisher).toHaveText("OpenAI");
+  await expect(catalog.getByRole("rowheader")).toHaveAccessibleName(after[0].model);
+  await publisher.click();
+  await customer.getByRole("option", { name: "Other", exact: true }).click();
+  await expect(publisher).toHaveText("Other");
+  await expect(catalog.getByRole("rowheader")).toHaveAccessibleName(after[1].model);
   await expect(catalog.locator(".catalog-editor,.owner-model-drag-handle")).toHaveCount(0);
   await navigateCustomer(customer, "Status");
   const statusRows = customer.locator(".model-status-table .model-status-name");
+  const company = customer.getByRole("combobox", { name: "Model company", exact: true });
+  await expect(statusRows).toHaveText([after[0].model]);
+  await company.click();
+  await customer.getByRole("option", { name: "All companies", exact: true }).click();
   await expect(statusRows).toHaveText(ids(after));
   await customer.getByRole("button", { name: "7 days", exact: true }).click();
   await expect(statusRows).toHaveText(ids(after));
@@ -70,21 +84,48 @@ export async function checkLiveCatalogOrder({ owner, customer, endpoint, list, c
       await owner.evaluate(theme => localStorage.setItem("relay-hosted-theme", theme), theme);
       await owner.goto(poolUrl);
       await expect(owner.locator(".hosted-entry")).toHaveAttribute("data-theme", theme);
-      await owner.getByRole("button", { name: "Model rules", exact: true }).click();
-      await expect(rules.locator(".live-rule-group").first()).toHaveAttribute("data-group-id", "catalog-openai");
+      await expect(rules.locator("tbody[data-group-id]").first()).toHaveAttribute("data-group-id", "catalog-openai");
       expect(await rules.evaluate(el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= innerWidth &&
         [...el.querySelectorAll("button,input,select")].every(control => {
           const { left, right } = control.getBoundingClientRect();
           return left >= 0 && right <= innerWidth;
         }))).toBe(true);
-      await owner.screenshot({ path: join(process.env.RELAY_TEST_CATALOG_CAPTURE, `live-model-rules-${width}-${theme}.png`) });
+      await owner.screenshot({ path: join(process.env.RELAY_TEST_CATALOG_CAPTURE, `live-pool-models-${width}-${theme}.png`) });
     }
     await owner.evaluate(value => {
       if (value === null) localStorage.removeItem("relay-hosted-theme");
       else localStorage.setItem("relay-hosted-theme", value);
     }, preference);
     await owner.goto(poolUrl);
-    await owner.getByRole("button", { name: "Model rules", exact: true }).click();
     if (viewport) await owner.setViewportSize(viewport);
   }
+
+  const custom = await read();
+  expect(custom.has_custom_order).toBe(true);
+  const staleReset = await put({ expected_revision: first.revision, model_display_order: [] });
+  expect(staleReset.status()).toBe(409);
+  expect((await staleReset.json()).error.code).toBe("model_order_changed");
+  expect((await put({ expected_revision: custom.revision, model_display_order: ["fixture-text"] })).status()).toBe(400);
+  expect(await read()).toEqual(custom);
+
+  const resetResponse = owner.waitForResponse(r => r.url() === url && r.request().method() === "PUT" && r.ok());
+  await reset.press("Enter");
+  const restored = (await (await resetResponse).json()).data;
+  expect(restored.revision).not.toBe(custom.revision);
+  expect(restored).toEqual({ ...first, revision: restored.revision });
+  await expect(reset).toBeDisabled();
+  await expect(reset).toBeFocused();
+  const noOp = await put({ expected_revision: restored.revision, model_display_order: [] });
+  expect(noOp.status()).toBe(200);
+  expect((await noOp.json()).data).toEqual(restored);
+  issue("catalog-order-reset");
+  await wait("catalog-order-reset-verified");
+  await owner.reload();
+  await expect(reset).toBeDisabled();
+  await expect(rules.locator("tbody[data-group-id]").first()).toHaveAttribute("data-group-id", "catalog-other");
+  expect(await list()).toEqual(published);
+  await navigateCustomer(customer, "Models");
+  await customer.reload();
+  await expect(publisher).toHaveText("Other");
+  await expect(catalog.getByRole("rowheader")).toHaveAccessibleName(published[0].model);
 }

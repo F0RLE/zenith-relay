@@ -33,14 +33,13 @@ export function StatusValue({ metric, values, interval = false }: { metric: Stat
         break;
       case "cache":
         if (cacheBps !== null) {
-          value = percent(cacheBps / 10000);
+          value = (cacheBps / 10000).toLocaleString(locale, { style: "percent", minimumFractionDigits: 2, maximumFractionDigits: 2 });
           detail = samples(cacheSamples, "modelStatus.samples");
         }
         break;
     }
   }
   if (value === undefined) return <><span aria-hidden="true">—</span><span className="sr-only">{t("modelStatus.noData")}</span></>;
-  const showDetail = interval || metric === "availability";
-  return <><span title={!showDetail ? detail : undefined}>{value}</span>
-    {detail && <small className={showDetail ? "model-status-coverage" : "sr-only"}>{detail}</small>}</>;
+  return <><span data-relay-tooltip={!interval && metric !== "availability" ? detail : undefined}>{value}</span>
+    {detail && <small className="sr-only">{detail}</small>}</>;
 }

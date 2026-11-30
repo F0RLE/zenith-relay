@@ -1,8 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { maxHostedModelIdLength } from "../../../../../shared/frontend/hostedModels";
 import type { SavedSource } from "../../api/connections";
 import { ControlError } from "../../api/control";
-import { OwnerPasskeyError } from "../../api/ownerSession";
-import { validDeclaredModel } from "../../api/sourceIntake";
+import { qualifiedSourceWire, validDeclaredModel } from "../../api/sourceIntake";
 import { approveModelCheck, checkLimits, checkPending, readModelCheck } from "../../api/sourceModelCheck";
 import type { CheckCommand, CheckReceipt } from "../../api/sourceModelCheck";
 import { useLocale } from "../../i18n/LocaleProvider";
@@ -19,8 +19,8 @@ const labels = {
 } as const;
 const empty = { max_input_bytes: "", max_output_tokens: "", tokens_per_byte: "", overhead_tokens: "" };
 
-export function SourceModelCheck({ source, csrf, allowed, onVerified }: {
-  source: SavedSource; csrf: string; allowed: boolean; onVerified: () => void;
+export function SourceModelCheck({ source, csrf, allowed, onSettled }: {
+  source: SavedSource; csrf: string; allowed: boolean; onSettled: () => void;
 }) {
   const { t } = useLocale();
   const form = useId();
@@ -34,15 +34,19 @@ export function SourceModelCheck({ source, csrf, allowed, onVerified }: {
   const [retry, setRetry] = useState(0);
   const [readFailed, setReadFailed] = useState(false);
   const [error, setError] = useState<"modelCheck.unconfirmedApproval" | "modelCheck.alreadyVerified" |
-    "modelCheck.changed" | "modelCheck.limit" | "catalog.retry">();
+    "modelCheck.changed" | "modelCheck.limit">();
   const refreshed = useRef<string | undefined>(undefined);
   const opener = useRef<HTMLButtonElement>(null);
   const active = checkPending(check ?? null);
   const redundantModel = check?.state === "verified" && source.verified_models.length === 1 && source.verified_models[0] === check.model;
-  const valid = validDeclaredModel(model) && fields.every(([key]) => {
+  const inputProduct = Number(draft.max_input_bytes) * Number(draft.tokens_per_byte);
+  const inputTooLarge = inputProduct > checkLimits.max_input_bytes[1];
+  const valid = !inputTooLarge && validDeclaredModel(model, qualifiedSourceWire(source.endpoint ?? "")) && fields.every(([key]) => {
     const [min, max] = checkLimits[key];
     return /^\d{1,7}$/.test(draft[key]) && Number(draft[key]) >= min && Number(draft[key]) <= max;
   });
+  const verified = new Set(source.verified_models.map(id => id.toLowerCase()));
+  const suggested = source.observed_catalog?.models.filter(id => !verified.has(id.toLowerCase()));
 
   useEffect(() => {
     const controller = new AbortController();
@@ -55,9 +59,9 @@ export function SourceModelCheck({ source, csrf, allowed, onVerified }: {
         if (receipt && operation === receipt.operation) {
           setPending(undefined); setError(undefined); setExpanded(false);
         }
-        if (receipt?.state === "verified" && refreshed.current !== receipt.operation) {
+        if ((receipt?.state === "verified" || receipt?.state === "not_verified") && refreshed.current !== receipt.operation) {
           refreshed.current = receipt.operation;
-          onVerified();
+          onSettled();
         }
         if (checkPending(receipt)) timer = window.setTimeout(next, 1500);
       } catch (e) {
@@ -72,7 +76,7 @@ export function SourceModelCheck({ source, csrf, allowed, onVerified }: {
     };
     void poll();
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [source.id, operation, retry, onVerified]);
+  }, [source.id, operation, retry, onSettled]);
 
   async function submit() {
     if (!allowed || !source.serving || sending || active || check === undefined || readFailed || !valid) return;
@@ -85,14 +89,13 @@ export function SourceModelCheck({ source, csrf, allowed, onVerified }: {
       setCheck(undefined); setExpanded(false);
       setOperation(command.operation_id); setRetry(n => n + 1);
     } catch (e) {
-      if (e instanceof OwnerPasskeyError) setError("catalog.retry");
-      else if (e instanceof ControlError && e.status < 500) {
+      if (e instanceof ControlError && e.status < 500) {
         if (e.status === 401) { location.replace("/admin/login"); return; }
         setPending(undefined); setOperation(undefined); setRetry(n => n + 1);
         setError(e.code === "model_check_already_verified" ? "modelCheck.alreadyVerified"
           : e.code === "model_check_limit" ? "modelCheck.limit" : "modelCheck.changed");
       } else {
-        // Read that operation before offering to send the same confirmation again.
+        // Check this operation before offering to submit again.
         setPending(command); setCheck(undefined); setOperation(command.operation_id);
         setReadFailed(false); setRetry(n => n + 1);
         setError("modelCheck.unconfirmedApproval");
@@ -113,13 +116,17 @@ export function SourceModelCheck({ source, csrf, allowed, onVerified }: {
         disabled={sending} aria-controls={expanded ? form : undefined} onClick={() => setExpanded(!expanded)}>{t("modelCheck.title")}</button>
       {expanded && <form id={form} className="owner-source-form" onSubmit={event => { event.preventDefault(); void submit(); }}>
         <div className="owner-source-fields">
-          <label>{t("source.modelId")}<input value={model} onChange={e => setModel(e.currentTarget.value)} maxLength={128}
-            autoComplete="off" spellCheck={false} disabled={sending || !!pending} /></label>
+          <label>{t("source.modelId")}<input value={model} onChange={e => setModel(e.currentTarget.value)} maxLength={maxHostedModelIdLength}
+            list={suggested?.length ? `${form}-models` : undefined} autoComplete="off" spellCheck={false} disabled={sending || !!pending} /></label>
+          {!!suggested?.length && <datalist id={`${form}-models`}>{suggested.map(id => <option key={id} value={id} />)}</datalist>}
           <fieldset className="owner-model-check-limits"><legend>{t("modelCheck.limits")}</legend>
             {fields.map(([key, label]) => <label key={key}>{t(label)}
               <input value={draft[key]} onChange={e => setDraft(d => ({ ...d, [key]: e.target.value }))}
-                inputMode="numeric" maxLength={7} disabled={sending || !!pending} /></label>)}
+                inputMode="numeric" maxLength={7} disabled={sending || !!pending}
+                aria-invalid={key === "max_input_bytes" && inputTooLarge || undefined}
+                aria-describedby={key === "max_input_bytes" && inputTooLarge ? `${form}-input-limit` : undefined} /></label>)}
           </fieldset>
+          {inputTooLarge && <small id={`${form}-input-limit`} role="status">{t("modelCheck.inputLimit")}</small>}
         </div>
         <small className="owner-source-preview-note">{t("modelCheck.cost")}</small>
         <div className="catalog-actions owner-source-form-actions">

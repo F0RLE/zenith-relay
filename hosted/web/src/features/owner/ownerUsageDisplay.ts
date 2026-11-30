@@ -1,5 +1,6 @@
 import type { Locale } from "../../i18n/catalog";
-import { formatMoney } from "../usage/model";
+import { formatMoney } from "../../i18n/values";
+import type { RequestTone } from "../usage/RequestIndicators";
 
 export const executionLabel = { reserved: "receipt.hold", dispatched: "ownerUsage.permit", completed: "status.completed",
   incomplete: "receipt.incomplete", failed: "status.error", uncertain: "receipt.uncertain" } as const;
@@ -7,6 +8,12 @@ export const accountingLabel = { held: "status.held", pending: "report.awaitingA
   settled: "report.settled", released: "report.released" } as const;
 export const issueLabel = { execution: "ownerUsage.causeUnknown", settlement: "report.awaitingAccounting",
   usage_evidence: "ownerUsage.usageUnconfirmed", credit_pending: "ownerUsage.creditPending" } as const;
+
+export function requestOutcome(execution: keyof typeof executionLabel) {
+  const running = execution === "reserved" || execution === "dispatched";
+  const tone: RequestTone = running ? "running" : execution === "completed" || execution === "failed" ? execution : "warning";
+  return { tone, status: running ? "status.running" as const : executionLabel[execution] };
+}
 
 export function utcStamp(at: number, locale: Locale, exact = false) {
   return new Intl.DateTimeFormat(locale, { timeZone: "UTC", year: "numeric", month: "short", day: "numeric",

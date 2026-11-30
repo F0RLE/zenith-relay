@@ -21,6 +21,19 @@
 .operations-pager { justify-content:end; margin-block-start:8px; }
 .owner-operations [aria-disabled="true"] { opacity:.55; cursor:default; }
 .owner-operations button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.readiness-bar-info, .readiness-actions { display:flex; align-items:center; flex-wrap:wrap; gap:4px 16px; }
+.readiness-bar-info a, .readiness-checks .operation-meta a { color:var(--accent); }
+.readiness-bar-info a { display:inline-flex; align-items:center; min-height:44px; }
+.readiness-checks { margin-block-start:24px; }
+.owner-readiness h2 { margin:0; font-size:16px; line-height:1.4; font-weight:550; }
+.readiness-checks h2 { margin-block-end:8px; }
+.owner-readiness .operation-meta { margin:0; align-items:baseline; }
+.readiness-checks .operation-meta a { padding-block:5px; }
+.owner-readiness .readiness-form { grid-column:1/-1; margin:8px 0 0; width:min(100%, 440px); }
+.readiness-form .key-button { min-height:44px; white-space:normal; }
+.readiness-form p { margin:0; color:var(--secondary); }
+.readiness-form [role="alert"] { color:var(--error); }
+.readiness-actions { gap:8px; }
 .capture-section { margin-block-start:28px; }
 .capture-heading, .capture-toolbar { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:4px 16px; }
 .capture-heading { margin-block-end:8px; }

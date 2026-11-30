@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { changeSourceServing, checkSourceServing, type SavedSource, type Serving, type ServingChange } from "../../api/connections";
 import { ControlError } from "../../api/control";
-import { OwnerPasskeyError } from "../../api/ownerSession";
+import { OwnerConfirmationCancelled, ownerConfirmationMessage } from "../../api/ownerSession";
 import { Dialog } from "../../components/Dialog";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
@@ -76,17 +76,23 @@ export function useSourceServing({ sources, csrf, stale, refresh, focusTab }: {
       setSettling({ id: source.id, revision: command.expected_revision });
       refresh();
     } catch (error) {
+      if (error instanceof OwnerConfirmationCancelled) {
+        if (phase) retry = { ...target, phase };
+        else if (command.action === "remove") setReview({ ...target, action: "remove" });
+        return;
+      }
+      const confirmationProblem = ownerConfirmationMessage(error);
       if (error instanceof ControlError && error.status === 401) location.replace("/admin/login");
-      else if (phase === "lookup" && error instanceof ControlError && error.code === "fresh_passkey_required") {
+      else if (phase === "lookup" && error instanceof ControlError && error.code === "source_serving_not_applied") {
         retry = { ...target, phase: "retry" };
         key = "catalog.retry";
       } else if (error instanceof ControlError && (error.status === 404 || error.code === "source_serving_changed"
         || error.code === "source_draining")) {
         key = "sourceServing.changed";
         refresh();
-      } else if (error instanceof OwnerPasskeyError) {
+      } else if (confirmationProblem) {
         if (phase) retry = { ...target, phase };
-        key = "access.passkeyFailed";
+        key = confirmationProblem;
       } else if (error instanceof ControlError && [400, 403, 429].includes(error.status)) {
         if (phase) retry = { ...target, phase };
         key = "catalog.retry";

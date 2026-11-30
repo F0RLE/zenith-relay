@@ -44,3 +44,18 @@ test("fixed windows end at the snapshot; invalid filters and mixed totals fail c
     { ...p, buckets: [known, { ...unknown, total_tokens: "0" }, ...p.buckets.slice(2)] },
   ]) expect(() => parseOwnerUsageOverview(invalid, filter)).toThrow();
 });
+
+test("owner metrics validate evidence and keep their own exact decimal limits", () => {
+  const p = payload();
+  const ownerOnly = { ...known, requests: "9".repeat(19), spend_micro_usd: "9".repeat(39) };
+  const rest = p.buckets.slice(1).map(() => empty);
+  expect(parseOwnerUsageOverview({ ...p, totals: ownerOnly, buckets: [ownerOnly, ...rest] }, filter).totals.spend)
+    .toBe(BigInt(ownerOnly.spend_micro_usd));
+  for (const totals of [
+    { ...unknown, partial_tokens: "2" },
+    { ...empty, total_tokens: null },
+    { ...ownerOnly, requests: "9".repeat(20) },
+    { ...ownerOnly, spend_micro_usd: "9".repeat(40) },
+  ]) expect(() => parseOwnerUsageOverview({ ...p, totals, buckets: [totals, ...rest] }, filter))
+    .toThrow("Invalid owner usage overview");
+});

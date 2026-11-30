@@ -1,44 +1,65 @@
 import { createRoot } from "react-dom/client";
 import { lazy, Suspense, useEffect, useState } from "react";
+import { ControlError } from "./api/control";
+import { readCustomer } from "./api/customer";
 import { fetchPublicConfig, type ClosedSite } from "./api/publicConfig";
 import { OwnerSetup } from "./features/setup/OwnerSetup";
 import { OwnerEntry, ownerPage } from "./features/owner/OwnerEntry";
 import { PublicPage } from "./features/public/PublicPage";
 import { CustomerEntry } from "./features/public/CustomerEntry";
-import { customerPages } from "./features/app/routes";
+import { EntryFrame } from "./features/public/EntryFrame";
+import { PublicCustomerAccess } from "./features/public/PublicCustomerAccess";
+import { customerPageAt } from "./features/app/routes";
+import { useCabinetNavigation } from "./features/app/useCabinetNavigation";
 import { LandingPage } from "./features/landing/LandingPage";
-import { LanguageSwitcher } from "./components/LanguageSwitcher";
-import { RelayMark } from "./components/RelayMark";
-import { useTheme } from "./components/useTheme";
+import { SiteBrandProvider } from "./components/SiteBrand";
 import { LocaleProvider, useLocale } from "./i18n/LocaleProvider";
 import "./styles.css";
 import "./features/app/entry.css";
 
 const Preview = import.meta.env.DEV
-  ? lazy(() => import("./preview/PreviewApp").then(module => ({ default: module.PreviewApp })))
+  ? lazy(async () => ({ default: (await preparePreview()).ready ?? UnavailablePage }))
   : null;
-const publicPage = location.pathname === "/docs" ? "guide" : location.pathname === "/legal" ? "legal" : null;
 
-function UnavailablePage({ site }: { site?: ClosedSite } = {}) {
+function publicPageAt(pathname: string) {
+  return pathname === "/docs" ? "guide" : pathname === "/legal" ? "legal" : null;
+}
+
+async function preparePreview() {
+  try { return { ready: (await import("./preview/PreviewApp")).PreviewApp }; }
+  catch { return { ready: null }; }
+}
+
+async function prepareCustomer(signal: AbortSignal) {
+  try { return { ready: await readCustomer(signal) }; }
+  catch (error) {
+    return error instanceof ControlError && error.status === 401 ? { login: true as const } : { ready: null };
+  }
+}
+
+function UnavailablePage({ configured = false }: { configured?: boolean } = {}) {
   const { t } = useLocale();
-  const { theme } = useTheme();
-  return <div className="relay-app landing hosted-entry" data-theme={theme} style={{ colorScheme: theme }}>
-    <header className="hosted-entry-header"><a className="landing-brand" href="/"><RelayMark className="landing-mark" /><strong>{site?.displayName ?? "Relay"}</strong></a><LanguageSwitcher /></header>
-    <main className="integration-unavailable hosted-entry-content">
-    {import.meta.env.DEV ? <><h1>Relay Hosted</h1><p>{t("unavailable.connection")}</p><p>{t("unavailable.details")}</p></>
-      : <h1>{t(site ? "unavailable.setup" : "unavailable.server")}</h1>}
+  return <EntryFrame>
+    <h1>{t(configured ? "unavailable.setup" : "unavailable.server")}</h1>
+    {import.meta.env.DEV && <p>{t("unavailable.details")}</p>}
     <div className="hosted-entry-actions"><a className="key-button key-primary" href="/">{t("unavailable.home")}</a>
     {import.meta.env.DEV && <a className="key-button key-secondary" href="/preview.html">{t("unavailable.preview")}</a>}</div>
-  </main></div>;
+  </EntryFrame>;
 }
 
 function Entry() {
-  const { t } = useLocale();
-  if (import.meta.env.PROD && location.pathname === "/setup/owner") return <OwnerSetup />;
-  if (import.meta.env.PROD && location.pathname === "/setup/recovery") return <OwnerSetup recovery />;
-  if (!import.meta.env.DEV) return <ServerEntry />;
+  return import.meta.env.DEV ? <PreviewEntry /> : <ServerEntry />;
+}
+
+function PreviewEntry() {
+  const { pathname, ready: Cabinet, restorePosition, onCabinetClick } = useCabinetNavigation(preparePreview);
+  const publicPage = publicPageAt(pathname);
   if (publicPage) return <PublicPage kind={publicPage} />;
-  return location.pathname === "/" ? <LandingPage /> : Preview && /^\/(?:app|admin)(?:\/|$)/.test(location.pathname) && location.pathname !== "/admin/login" ? <Suspense fallback={<main className="integration-unavailable" role="status">{t("shell.openingDashboard")}</main>}><Preview /></Suspense> : <UnavailablePage />;
+  if (pathname === "/") return <LandingPage onCabinetClick={onCabinetClick} restorePosition={restorePosition} />;
+  if (Cabinet) return <Cabinet />;
+  if (Cabinet !== null && Preview && /^\/(?:app|admin)(?:\/|$)/.test(pathname) && pathname !== "/admin/login")
+    return <Suspense fallback={null}><Preview /></Suspense>;
+  return <UnavailablePage />;
 }
 
 function ServerEntry() {
@@ -54,20 +75,31 @@ function ServerEntry() {
       .finally(() => window.clearTimeout(timer));
     return () => { mounted = false; window.clearTimeout(timer); controller.abort(); };
   }, []);
-  useEffect(() => {
-    if (site && site !== "loading") document.title = site.displayName;
-  }, [site]);
   if (site === "loading") return <main className="integration-unavailable" aria-busy="true" role="status">{t("unavailable.connecting")}</main>;
-  if (!site) return <UnavailablePage />;
-  const owner = ownerPage(location.pathname);
-  if (owner) return <OwnerEntry brand={site.displayName} page={owner} customerConfigured={!!site.loginProvider} />;
-  const login = location.pathname === "/login";
-  const customerPage = customerPages.find(p => location.pathname === `/app/${p.id}`);
-  if (site.loginProvider && (customerPage || login || location.pathname === "/app"))
-    return <CustomerEntry brand={site.displayName} provider={site.loginProvider} login={login}
-      page={customerPage?.id ?? "overview"} support={site.policyLinks?.support} />;
-  if (publicPage) return <PublicPage kind={publicPage} site={site} />;
-  return location.pathname === "/" ? <LandingPage site={site} /> : <UnavailablePage site={site} />;
+  const setup = location.pathname === "/setup/owner" || location.pathname === "/setup/recovery";
+  return <SiteBrandProvider brand={site ?? { displayName: "API" }}>
+    {setup ? <OwnerSetup recovery={location.pathname === "/setup/recovery"} />
+      : site ? <ServerPage site={site} /> : <UnavailablePage />}
+  </SiteBrandProvider>;
+}
+
+function ServerPage({ site }: { site: ClosedSite }) {
+  const { pathname, ready, restorePosition, onCabinetClick } = useCabinetNavigation(prepareCustomer);
+  const owner = ownerPage(pathname);
+  if (owner) return <OwnerEntry page={owner} />;
+  const login = pathname === "/login";
+  const customerPage = customerPageAt(new URL(location.href));
+  if (site.loginMethods && (customerPage || login))
+    return <CustomerEntry methods={site.loginMethods} login={login}
+      page={customerPage ?? "overview"} support={site.policyLinks?.support} initialAccount={ready}
+      referralsEnabled={site.referralsEnabled === true} />;
+  const publicPage = publicPageAt(pathname);
+  if (!publicPage && pathname !== "/") return <UnavailablePage configured />;
+  return <PublicCustomerAccess methods={site.loginMethods} referralsEnabled={site.referralsEnabled === true}>{(action, signIn, requireSignIn) =>
+    publicPage ? <PublicPage kind={publicPage} site={site} action={action} signIn={signIn} />
+      : <LandingPage site={site} action={action} signIn={signIn}
+        onCabinetClick={event => onCabinetClick(event, requireSignIn)} restorePosition={restorePosition} />
+  }</PublicCustomerAccess>;
 }
 
 createRoot(document.getElementById("root")!).render(<LocaleProvider><Entry /></LocaleProvider>);

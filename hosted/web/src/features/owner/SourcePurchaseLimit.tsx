@@ -5,13 +5,13 @@ import type { readOwnerOverview } from "../../api/ownerSession";
 import { changePurchaseLimit, purchaseLimitInput, purchaseLimitMicros, readPurchaseLimit, type PurchaseLimitChange } from "../../api/purchaseLimit";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
-import { formatMoney } from "../usage/model";
+import { formatMoney } from "../../i18n/values";
 
 type Session = Awaited<ReturnType<typeof readOwnerOverview>>;
 type Draft = { capped: boolean; dollars: string; revision: string };
 
-export function SourcePurchaseLimit({ source, session }: {
-  source: SavedSource; session: Session;
+export function SourcePurchaseLimit({ source, session, onBusyChange }: {
+  source: SavedSource; session: Session; onBusyChange?: (busy: boolean) => void;
 }) {
   const { t, locale } = useLocale();
   const name = useId(), hintId = `${name}-hint`;
@@ -53,7 +53,7 @@ export function SourcePurchaseLimit({ source, session }: {
 
   async function save() {
     if (flight.current || !view || !fields || !changed || limit === undefined || readOnly) return;
-    flight.current = true; version.current++; setBusy(true); setError(undefined);
+    flight.current = true; version.current++; setBusy(true); onBusyChange?.(true); setError(undefined);
     const revision = fields.revision;
     if (!pending.current || pending.current.expected_revision !== revision || pending.current.limit_micro_usd !== limit)
       pending.current = { operation_id: crypto.randomUUID(), expected_revision: revision, limit_micro_usd: limit };
@@ -69,7 +69,7 @@ export function SourcePurchaseLimit({ source, session }: {
         pending.current = undefined;
         setView(undefined); setDraft(undefined); setError("purchaseLimit.changed"); setReload(n => n + 1);
       } else setError("catalog.retry");
-    } finally { flight.current = false; setBusy(false); }
+    } finally { flight.current = false; setBusy(false); onBusyChange?.(false); }
   }
 
   function money(n: bigint) {

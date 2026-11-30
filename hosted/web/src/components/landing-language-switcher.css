@@ -23,7 +23,6 @@
 @media (forced-colors: active) {
   .landing-home .landing-language-choice { color: ButtonText; }
   .landing-home .landing-language-choices { mask-image: none; }
-  .landing-home .landing-language-choice .language-flag { forced-color-adjust: none; }
   .landing-home .landing-language-choice[aria-selected="true"] { border-color: Highlight; }
   .landing-home .landing-language-choices:focus-visible .landing-language-choice[data-active="true"] { outline: 1px solid Highlight; outline-offset: -3px; }
 }

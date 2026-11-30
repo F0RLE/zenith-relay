@@ -86,10 +86,10 @@ export function CheckoutDraftFields({ adapters, fields, noAmounts, changed }: {
               </span> : <span className="payment-caption">{t(s.fee_payer === "customer" ? "paymentBuilder.customer" : "paymentBuilder.merchant")}</span>}
               <span className="payment-order-controls">
                 {fields.methods.length > 1 && <>
-                  <button type="button" className="text-button" aria-label={up} title={up} disabled={i === 0} onClick={() => move(i, -1)}><ArrowUp /></button>
-                  <button type="button" className="text-button" aria-label={down} title={down} disabled={i + 1 === fields.methods.length} onClick={() => move(i, 1)}><ArrowDown /></button>
+                  <button type="button" className="text-button" aria-label={up} data-relay-tooltip={up} disabled={i === 0} onClick={() => move(i, -1)}><ArrowUp /></button>
+                  <button type="button" className="text-button" aria-label={down} data-relay-tooltip={down} disabled={i + 1 === fields.methods.length} onClick={() => move(i, 1)}><ArrowDown /></button>
                 </>}
-                <button type="button" className="text-button" aria-label={remove} title={remove}
+                <button type="button" className="text-button" aria-label={remove} data-relay-tooltip={remove}
                   onClick={() => changed({ ...fields, methods: fields.methods.filter((_, index) => index !== i) })}><X /></button>
               </span>
             </div>

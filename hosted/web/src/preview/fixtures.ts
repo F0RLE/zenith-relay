@@ -1,15 +1,15 @@
 import type { ComponentId, RequestRecord, TokenCounters } from "../features/usage/model";
 import { componentTokens } from "../features/usage/model";
 
-const keys = [
-  { id: "editor", name: "Editor", mask: "demo_…7P2" },
-  { id: "project", name: "My project", mask: "demo_…9K4" },
-  { id: "bot", name: "Bot", mask: "demo_…3B8" },
+export const previewKeys = [
+  { identity: { id: "editor", name: "Editor", mask: "demo_…7P2" }, models: ["demo-gpt"], dailyLimit: null },
+  { identity: { id: "project", name: "My project", mask: "demo_…9K4" }, models: ["demo-claude"], dailyLimit: null },
+  { identity: { id: "bot", name: "Bot", mask: "demo_…3B8" }, models: ["demo-gemini"], dailyLimit: 5 },
 ];
 const models = [
-  { id: "demo-gpt", name: "GPT", reasoningEffort: "reasoning.high" },
-  { id: "demo-claude", name: "Claude", reasoningEffort: "reasoning.medium" },
-  { id: "demo-gemini", name: "Gemini", reasoningEffort: "reasoning.notRequested" },
+  { id: "demo-gpt", name: "GPT" },
+  { id: "demo-claude", name: "Claude" },
+  { id: "demo-gemini", name: "Gemini" },
 ];
 
 // Synthetic fixture arithmetic only; real charges are supplied by the Hosted API.
@@ -47,7 +47,9 @@ export const previewRequests: RequestRecord[] = Array.from({ length: 36 }, (_, i
   return {
     id: `demo_request_${String(index + 1).padStart(4, "0")}`,
     startedAt: new Date(Date.UTC(2026, 9, day, running ? 14 : 14 - Math.floor(index / 4), running ? 31 : 31 - (index % 4) * 7, 45 - index % 10)).toISOString(),
-    model: models[family]!, key: keys[index % keys.length]!,
+    model: models[family]!, key: previewKeys[family]!.identity,
+    reasoning: family === 0 ? { requested: index === 0 ? "reasoning.medium" : "reasoning.high", effective: "reasoning.high" }
+      : { requested: family === 1 ? "reasoning.medium" : "reasoning.notRequested", effective: null },
     execution: running ? "running" : failed ? "failed" : "completed",
     accounting: running ? "held" : pending ? "pending" : "posted",
     protocol: ["Responses", "Messages", "Gemini"][family]!,

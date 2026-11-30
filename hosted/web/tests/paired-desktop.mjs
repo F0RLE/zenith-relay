@@ -12,7 +12,7 @@ export async function pairDesktop({owner, ownerRead, origin, exchange, wait, iss
   const unsigned={action:"invite",operation_id:id,device_id:id,expected_revision:"0",label:"Unsigned invitation"};
   const denied=await post(url,unsigned);
   expect(denied.status()).toBe(403);
-  expect((await denied.json()).error.code).toBe("fresh_passkey_required");
+  expect((await denied.json()).error.code).toBe("owner_confirmation_required");
   expect((await read()).items).toHaveLength(0);
   await owner.getByRole("button",{name:"Desktop",exact:true}).click();
   await owner.getByText("Paired devices",{exact:true}).click();
@@ -56,13 +56,14 @@ export async function pairDesktop({owner, ownerRead, origin, exchange, wait, iss
   const changed=posted();
   let expiration;
   await owner.route(`${verify}*/verify`,async route=>{
+    expect(route.request().postDataJSON()).toEqual({});
     const response=await route.fetch();
     expect(response.status()).toBe(200);
     await response.dispose();
     expiration=(await read()).items[0].expires_at_s;
     const replay=await post(route.request().url(),route.request().postDataJSON());
     expect(replay.status()).toBe(409);
-    expect((await replay.json()).error.code).toBe("passkey_ceremony_expired");
+    expect((await replay.json()).error.code).toBe("owner_confirmation_expired");
     await route.abort("failed");
   },{times:1});
   await approve.click();
@@ -100,6 +101,7 @@ export async function pairDesktop({owner, ownerRead, origin, exchange, wait, iss
 
 export async function revokeDesktop(owner) {
   await owner.getByRole("link",{name:"Connections",exact:true}).click();
+  await owner.getByRole("button",{name:"API sources",exact:true}).click();
   await owner.getByRole("button",{name:"Desktop",exact:true}).click();
   await owner.getByText("Paired devices",{exact:true}).click();
   await expect(owner.getByText(/Last used:/)).toBeVisible();

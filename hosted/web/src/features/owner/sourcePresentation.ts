@@ -1,10 +1,11 @@
-import type { SourceSummary, SourceWireApi } from "../../../../../desktop/frontend/src/features/relay/api/types/source";
-import { effectiveSourceProtocolBindings } from "../../../../../desktop/frontend/src/features/relay/sourceProtocolBindings";
+import type { ProtocolBindingSource, SourceWireApi } from "../../../../../shared/frontend/sourceProtocolBindings";
+import type { SourceObservations } from "../../../../../shared/frontend/sourceStats";
+import type { ObservedCatalog } from "../../api/connections";
 
 /** Safe host projection; never include a provider key or native credentials. */
-export type OwnerSourcePresentation = Pick<SourceSummary,
-  "baseUrl" | "wireApi" | "protocolBindings" | "resolvedProtocolBindings" | "providerStats" | "refreshState"
->;
+export type OwnerSourcePresentation = Omit<ProtocolBindingSource, "models"> & SourceObservations & {
+  baseUrl: string; observedCatalog?: ObservedCatalog;
+};
 
 export const sourceProtocolLabels = {
   responses: "Responses", chat_completions: "Chat Completions", messages: "Messages",
@@ -26,22 +27,13 @@ export function validSourceEndpoint(value: string) {
   } catch { return false; }
 }
 
-export interface OwnerSourceConfiguration { name: string; baseUrl: string; wireApi: SourceWireApi; models: string[] }
-
-export function validSourceModelId(value: string) {
-  return value.length > 0 && value.length <= 200 && !/\s/.test(value);
-}
+export interface OwnerSourceConfiguration { name: string; baseUrl: string; wireApi: SourceWireApi }
 
 export function validSourceConfiguration(value: OwnerSourceConfiguration) {
   return value.name.trim().length > 0 && value.name.length <= 80 && validSourceEndpoint(value.baseUrl)
-    && Object.hasOwn(sourceProtocolLabels, value.wireApi) && value.models.length <= 256
-    && value.models.every(validSourceModelId)
-    && new Set(value.models.map(id => id.toLowerCase())).size === value.models.length;
+    && Object.hasOwn(sourceProtocolLabels, value.wireApi);
 }
 
-export function sourceModelProtocols(source: OwnerSourcePresentation | undefined, models: string[], model: string) {
-  if (!source) return [];
-  return [...new Set(effectiveSourceProtocolBindings({ ...source, models })
-    .filter(binding => binding.modelIds.some(id => id.toLowerCase() === model.toLowerCase()))
-    .map(binding => sourceProtocolLabels[binding.wireApi]))];
+export function sourceModelIds(source: OwnerSourcePresentation | undefined, models: string[]) {
+  return [...new Set([...(source?.observedCatalog?.models ?? []), ...models])].sort();
 }

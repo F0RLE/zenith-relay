@@ -11,20 +11,29 @@ THESIS: An API connection expressed as a woven field. Refuse the small wordmark
 over an empty ASCII background and the standard copy-plus-dashboard split hero.
 
 OWN-WORLD: A pine-green field whose outer edges align with the existing
-1328px reading column, visible header content, FAQ and footer without widening them,
-pale green threads, warm neutral quiet
-sections, locally served Golos Text, flat seams and softly raised controls. Green
+1328px reading column, visible header content and footer seam. Use pale green
+threads, warm neutral sections, locally served Golos Text and flat seams. Green
 owns the opening, not just its buttons. No imitation cloth textures or 3D objects.
 
 STORY: Understand that Relay connects AI models to your apps; enter the cabinet
-with optional help, or read four already-visible answers. No invented statistics.
+when available, or scroll from the opening to centered prices and an inline
+client selector with inline instructions. Keep the three sections in one
+document with a sticky header. A wheel gesture, short swipe or page key moves
+one stop at a time, with centered content and no neighboring section visible
+at rest on standard-height displays. On desktop viewports above 1000px wide
+and 1080px tall, keep the hero close to the header and let sections follow
+their content height, with a smooth turn between reachable stops. Hero, prices,
+connection and footer share the header's outer edges. Tall guides retain
+native scrolling. The footer groups policies/support between the brand and
+Back to top, after the guide.
 
 FIRST VIEWPORT: Compact navigation above one wide green surface. A two-line
-headline fills the upper region; brief API copy and Start sit beneath. Three
+headline fills the upper region; closed sites show their status and the pricing
+link, while preview keeps its Start action. Three
 interlaced bundles cross the entire lower region, labelled application / Relay /
-model. Constant-speed request strokes are the single authored motion; pause when
-offscreen or hidden and remain still under reduced motion. On phones the strands
-crop to their central crossing rather than shrinking into illegible decoration.
+model. Constant-speed request strokes pause when offscreen or hidden. On phones
+the strands crop around their central crossing. Reduced motion makes turns
+instant and removes fades.
 
 FORM: Grounded candidate 4, woven graphic systems; seed:6c2264b12379c6c6. The seven
 candidates, in order, were type specimens, transit maps, film-program graphics,
@@ -50,6 +59,8 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
 ## Constraints
 
 RU / EN / zh-CN, shared theme preference, guide and direct-entry links, existing
-language picker behavior, keyboard and touch access, 320px layouts. Four FAQ
-answers stay open. The diagram is illustrative, not a live activity indicator.
-No backend, provider calls, customer data, deployment or desktop rebuild.
+language picker behavior, keyboard and touch access, 320px layouts. The weave
+is illustrative unless the server opts into the coarse activity projection.
+Use the anonymous projection for
+published prices. Label calculated preview rates in the Relay column, distinct
+from the linked official reference and from live rates.

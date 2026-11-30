@@ -1,12 +1,11 @@
-import { control, record, uuidText } from "./control";
+import { control, isUnixSeconds, isUuid as uuid, record } from "./control";
+import { parseIdCursorPage } from "./cursorPage";
 import { confirmPaymentAction } from "./ownerSession";
-
-const uuid = (v: unknown): v is string => typeof v === "string" && uuidText.test(v);
+import { parseUnsignedDecimal } from "./wireDecimal";
 
 export function refundAmount(v: unknown) {
-  if (typeof v !== "string" || !/^(0|[1-9]\d{0,10})$/.test(v)) throw new Error("Invalid refund amount");
-  const n = BigInt(v);
-  if (n > 10_000_000_000n || n % 10_000n !== 0n) throw new Error("Invalid refund amount");
+  const n = parseUnsignedDecimal(v, 11, 10_000_000_000n);
+  if (n === null || n % 10_000n !== 0n) throw new Error("Invalid refund amount");
   return n;
 }
 
@@ -19,8 +18,7 @@ export const refundIsOpen = (state: State) => state === "requested" || state ===
 
 export function readRefund(v: unknown) {
   if (!record(v) || !uuid(v.id) || !uuid(v.payment_id) || typeof v.state !== "string" ||
-    !Object.hasOwn(refundLabels, v.state) || typeof v.requested_at_s !== "number" ||
-    !Number.isSafeInteger(v.requested_at_s) || v.requested_at_s <= 0 || v.requested_at_s > 253402300799)
+    !Object.hasOwn(refundLabels, v.state) || !isUnixSeconds(v.requested_at_s))
     throw new Error("Invalid refund");
   const state = v.state as State, amount = refundAmount(v.amount_micro_usd);
   const posted = state === "succeeded" || state === "failed";
@@ -46,17 +44,14 @@ export async function readRefundCases(paymentId: string | null, before?: string,
   if (paymentId) query.set("payment_id", paymentId);
   if (before) query.set("before", before);
   const v = await control("admin/payments?" + query, signal ? { signal } : {});
-  if (!Array.isArray(v.items) || v.items.length > 32 || (v.next_before !== null && !uuid(v.next_before)))
-    throw new Error("Invalid refund page");
-  const items = v.items.map(item => {
+  const invalidPage = "Invalid refund page";
+  const page = parseIdCursorPage(v.items, v.next_before, item => {
     if (!record(item) || typeof item.label !== "string" || !item.label || [...item.label].length > 64 || !uuid(item.workspace_id))
       throw new Error("Invalid payment case");
     return { ...readRefund(item), label: item.label, workspace: item.workspace_id };
-  });
-  if (new Set(items.map(item => item.id)).size !== items.length ||
-    (paymentId && items.some(item => item.paymentId !== paymentId)) ||
-    (v.next_before !== null && v.next_before !== items.at(-1)?.id)) throw new Error("Invalid refund page");
-  return { items, next: v.next_before };
+  }, invalidPage);
+  if (paymentId && page.items.some(item => item.paymentId !== paymentId)) throw new Error(invalidPage);
+  return page;
 }
 
 export type RefundAction = "approve" | "decline";

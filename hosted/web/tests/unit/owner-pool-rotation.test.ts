@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { OwnerConnection } from "../../src/features/owner/model";
-import { applyRotationPreset, currentRotationPreset, movePoolRotationMember, poolRotationKey, reconcilePoolRotation, updatePoolRotationMember, usesRequestShares } from "../../src/features/owner/poolRotation";
+import { movePoolRotationMember, poolRotationKey, reconcilePoolRotation, updatePoolRotationMember, usesManualOrder, usesRequestShares } from "../../src/features/owner/poolRotation";
 import type { PoolRoutingPolicy } from "../../src/features/owner/poolRotation";
 
 const connection = (id: string, kind: "account" | "api" = "account", changes: Partial<OwnerConnection> = {}): OwnerConnection => ({ id, kind, name: id, family: "Test", models: [], inPool: true, paused: false, trashed: false, ...changes });
@@ -35,27 +35,34 @@ describe("owner pool rotation preview", () => {
     expect(changed.members.map(member => member.weight)).toEqual([1, 7]);
   });
 
-  test("keeps preview presets independent and makes weighted cycling explicit", () => {
-    const original = updatePoolRotationMember(initial(), "source:api", "maxConcurrency", 8);
-    expect(currentRotationPreset(original)).toBe("custom");
-    const reserve = applyRotationPreset(original, "accounts_first");
-    expect(reserve.mode).toBe("failover");
-    expect(reserve.members.map(member => member.kind)).toEqual(["account", "account", "source"]);
-    expect(reserve.members.every(member => member.weight === 1 && member.maxConcurrency === 0)).toBe(true);
-    for (const preset of ["recommended", "even", "accounts_first"] as const) expect(currentRotationPreset(applyRotationPreset(original, preset))).toBe(preset);
-    expect(usesRequestShares("round_robin")).toBe(false);
-    expect(usesRequestShares("weighted_round_robin")).toBe(true);
-    expect(original.members[0]!.maxConcurrency).toBe(8);
+  test("shares Desktop's order and request-share rules", () => {
+    for (const [mode, manual, shares] of [
+      ["automatic", false, true],
+      ["subscription_expiry", false, true],
+      ["round_robin", true, false],
+      ["weighted_round_robin", true, true],
+      ["failover", true, false],
+    ] as const) {
+      expect(usesManualOrder(mode)).toBe(manual);
+      expect(usesRequestShares(mode)).toBe(shares);
+      const policy = { ...initial(), mode };
+      expect(movePoolRotationMember(policy, 0, 1) === policy).toBe(!manual);
+    }
   });
 
   test("moves only existing members in manual-order strategies", () => {
     const auto = initial();
     expect(movePoolRotationMember(auto, 0, 2)).toBe(auto);
-    const manual = { ...auto, mode: "round_robin" as const };
+    const manual = updatePoolRotationMember(
+      updatePoolRotationMember({ ...auto, mode: "round_robin" }, "source:api", "weight", 7),
+      "source:api", "maxConcurrency", 8,
+    );
     expect(movePoolRotationMember(manual, -1, 0)).toBe(manual);
     expect(movePoolRotationMember(manual, 0, 9)).toBe(manual);
     expect(movePoolRotationMember(manual, 0, 0)).toBe(manual);
-    expect(movePoolRotationMember(manual, 0, 2).members.map(member => member.id)).toEqual(["account-a", "account-b", "api"]);
+    const moved = movePoolRotationMember(manual, 0, 2);
+    expect(moved.members.map(member => member.id)).toEqual(["account-a", "account-b", "api"]);
+    expect(moved.members[2]).toEqual({ id: "api", kind: "source", weight: 7, maxConcurrency: 8 });
     expect(manual.members.map(member => member.id)).toEqual(["api", "account-a", "account-b"]);
   });
 

@@ -1,6 +1,6 @@
 import { expect } from "@playwright/test";
 import { join } from "node:path";
-import { ownerAssertion } from "./owner-session.mjs";
+import { recentOwnerConfirmation, signInOwner } from "./owner-session.mjs";
 
 export async function checkRefunds({ a, b, owner, ownerRead, origin, api, acctA, acctB, issue, wait }, original) {
   const customer = a.context().request, peer = b.context().request, admin = owner.context().request;
@@ -23,7 +23,7 @@ export async function checkRefunds({ a, b, owner, ownerRead, origin, api, acctA,
   };
   const history = a.locator("#top-up-history");
   const refresh = () => history.getByRole("button", { name: "Refresh payments" }).click();
-  const customerStatus = (state, amount) => expect(history.getByText(`${state} · ${amount} USD`, { exact: true })).toBeVisible();
+  const customerStatus = (state, amount) => expect(history.getByText(`${state} · $${amount}`, { exact: true })).toBeVisible();
   const refundRows = owner.locator(".owner-refunds li");
   const details = id => refundRows.filter({ has: owner.locator(`a[href$="${id}"]`) });
   const adminRefresh = () => owner.getByRole("button", { name: "Refresh refunds" }).click();
@@ -35,9 +35,14 @@ export async function checkRefunds({ a, b, owner, ownerRead, origin, api, acctA,
   expect((await post(peer, request, acctB.csrf_token, filled("2000000"))).status()).toBe(404);
   expect((await post(customer, request, acctB.csrf_token, filled("2000000"))).status()).toBe(403);
   expect((await post(customer, request, acctA.csrf_token, filled("2000000"), "https://foreign.invalid")).status()).toBe(403);
-  expect((await post(customer, request, acctA.csrf_token, filled("2000001"))).status()).toBe(400);
+  for (const amount of ["0", "2000001"]) {
+    const rejected = await post(customer, request, acctA.csrf_token, filled(amount));
+    expect(rejected.status(), amount).toBe(400);
+    expect((await rejected.json()).error.code).toBe("invalid_refund");
+  }
   expect((await customer.get(api + "admin/payments")).status()).toBe(401);
 
+  await a.bringToFront();
   await a.setViewportSize({ width: 320, height: 760 });
   await a.goto(billing);
   const open = () => history.getByRole("button", { name: "Request refund", exact: true }).click();
@@ -73,6 +78,7 @@ export async function checkRefunds({ a, b, owner, ownerRead, origin, api, acctA,
   expect((await post(customer, request, acctA.csrf_token, filled("2000000"))).status()).toBe(409);
   await expectWallet("10000000");
 
+  await owner.bringToFront();
   await owner.setViewportSize({ width: capture ? 1040 : 320, height: 760 });
   await owner.emulateMedia({ colorScheme: capture ? "dark" : "light" });
   await owner.goto(origin + "/admin/overview");
@@ -108,20 +114,25 @@ export async function checkRefunds({ a, b, owner, ownerRead, origin, api, acctA,
   expect((await post(admin, decision(requested.id), old, { ...command, expected_state: "queued" })).status()).toBe(400);
   const stale = await post(admin, decision(requested.id), old, command);
   expect(stale.status()).toBe(403);
-  expect((await stale.json()).error.code).toBe("fresh_passkey_required");
+  expect((await stale.json()).error.code).toBe("owner_confirmation_required");
+  const requireLogin = await post(admin, options, old, command);
+  expect(requireLogin.status()).toBe(403);
+  expect((await requireLogin.json()).error.code).toBe("owner_recent_sign_in_required");
+  const confirm = () => row.getByRole("button", { name: "Confirm refund", exact: true }).click();
+  await confirm();
+  const signIn = owner.getByRole("dialog", { name: "Sign in again" }).getByRole("link", { name: "Sign in again" });
+  await signIn.click();
+  await signInOwner(owner, origin, 200, "/admin/payments");
+  const csrf = (await ownerRead()).csrf_token;
+  expect(csrf).not.toBe(old);
+  await expect(row).toHaveText(/Refund requested/);
+  await expectWallet("10000000");
+  await openReview();
 
-  const prepare = async action => {
-    const started = await post(admin, options, old, { ...command, action });
-    expect(started.status()).toBe(200);
-    const challenge = (await started.json()).data;
-    expect(challenge.options.publicKey.userVerification).toBe("required");
-    return challenge;
-  };
-  const approve = await prepare("approve"), decline = await prepare("decline");
-  const proof = await ownerAssertion(owner, approve.options);
-  const wrong = await post(admin, `${verification}${decline.ceremony_id}/verify`, old, proof);
+  const prepared = await recentOwnerConfirmation(await post(admin, options, csrf, command));
+  const wrong = await post(admin, `${verification}${prepared.confirmation_id}/verify`, csrf, { action: "decline" });
   expect(wrong.status()).toBe(400);
-  expect((await wrong.json()).error.code).toBe("invalid_credential");
+  expect((await wrong.json()).error.code).toBe("owner_totp_invalid");
   await expectWallet("10000000");
   expect((await currentPayment()).refund.state).toBe("requested");
 
@@ -131,19 +142,17 @@ export async function checkRefunds({ a, b, owner, ownerRead, origin, api, acctA,
     await route.continue();
   }, { times: 1 });
   await owner.route(api + verification + "*/verify", async route => {
-    const assertion = route.request().postDataJSON();
-    expect(assertion).toMatchObject({ type: "public-key" });
-    expect(assertion).not.toHaveProperty("action");
+    const proof = route.request().postDataJSON();
+    expect(proof).toEqual({});
     const result = await route.fetch();
     expect(result.status()).toBe(200);
     expect((await result.json()).data).toEqual({ applied: true, operation_id: applied.operation_id });
     await result.dispose();
-    const spent = await post(admin, route.request().url().slice(api.length), old, assertion);
+    const spent = await post(admin, route.request().url().slice(api.length), csrf, proof);
     expect(spent.status()).toBe(409);
-    expect((await spent.json()).error.code).toBe("passkey_ceremony_expired");
+    expect((await spent.json()).error.code).toBe("owner_confirmation_expired");
     await route.abort();
   }, { times: 1 });
-  const confirm = () => row.getByRole("button", { name: "Confirm refund", exact: true }).click();
   await confirm();
   await expect(owner.getByRole("alert")).toHaveText(/Couldn’t confirm the decision/);
   expect(applied).toMatchObject({ action: "approve", expected_state: "requested" });
@@ -155,14 +164,14 @@ export async function checkRefunds({ a, b, owner, ownerRead, origin, api, acctA,
   expect(replay.request().postDataJSON()).toEqual(applied);
   expect((await replay.json()).data).toEqual({ applied: true, operation_id: applied.operation_id });
   await expect(row).toHaveText(/Approved · awaiting payment provider/);
-  expect((await ownerRead()).csrf_token).toBe(old);
-  expect((await post(admin, decision(requested.id), old, applied)).status()).toBe(200);
-  expect((await post(admin, decision(requested.id), old, { ...applied, action: "decline" })).status()).toBe(409);
-  expect((await post(admin, decision(requested.id), old, command)).status()).toBe(409);
+  expect((await ownerRead()).csrf_token).toBe(csrf);
+  expect((await post(admin, decision(requested.id), csrf, applied)).status()).toBe(200);
+  expect((await post(admin, decision(requested.id), csrf, { ...applied, action: "decline" })).status()).toBe(409);
+  expect((await post(admin, decision(requested.id), csrf, command)).status()).toBe(409);
   await refresh();
   await customerStatus("Approved · awaiting payment provider", "2.00");
-  await expect(a.locator(".entry-wallet dd")).toHaveText(["8.00 USD", "2.000000 USD"]);
-  await expect(a.locator(".wallet-reserve-breakdown")).toHaveText(/For refunds.*2\.000000 USD/);
+  await expect(a.locator(".entry-wallet dd")).toHaveText(["$8.00", "$2.00"]);
+  await expect(a.locator(".wallet-reserve-breakdown")).toHaveText(/For refunds.*\$2\.00/);
   await expectWallet("8000000", "2000000");
   issue("refund-approved", requested.id);
 
@@ -179,8 +188,8 @@ export async function checkRefunds({ a, b, owner, ownerRead, origin, api, acctA,
   expect((await read(peer, "wallet/entries?id=" + refunded.refund.receipt_id)).items).toEqual([]);
   expect((await post(customer, request, acctA.csrf_token, filled("8010000"))).status()).toBe(409);
   await history.getByRole("link", { name: "Refund receipt" }).click();
-  await expect(a).toHaveURL(billing + "?id=" + refunded.refund.receipt_id);
-  await expect(a.getByRole("listitem").filter({ hasText: "Payment refund" })).toHaveText(/−2\.000000 USD/);
+  await expect(a).toHaveURL(origin + "/app/profile?id=" + refunded.refund.receipt_id);
+  await expect(a.getByRole("listitem").filter({ hasText: "Payment refund" })).toHaveText(/−\$2\.00/);
 
   await a.goto(billing);
   const openNext = async n => {
@@ -197,7 +206,7 @@ export async function checkRefunds({ a, b, owner, ownerRead, origin, api, acctA,
   issue("refund-second-approved", second.id); await wait("refund-failed");
   await refresh(); await customerStatus("Refund failed", "1.00");
   await expectWallet("8000000");
-  await expect(a.getByRole("listitem").filter({ hasText: "Refund reserve released" })).toHaveText(/1\.000000 USD/);
+  await expect(a.getByRole("listitem").filter({ hasText: "Refund reserve released" })).toHaveText(/\$1\.00/);
 
   const third = await openNext("0.50"); await customerStatus("Refund requested", "0.50"); await adminRefresh();
   await row.getByRole("button", { name: "Decline", exact: true }).click();

@@ -1,9 +1,11 @@
 import { expect } from "@playwright/test";
 import { join } from "node:path";
-import { signInOwner, virtualOwnerKey } from "./owner-session.mjs";
+import { setWorkspaceLanguage } from "./customer-shell.mjs";
+import { signInOwner, signOutFromProfile, virtualOwnerKey } from "./owner-session.mjs";
 
 export async function checkOwnerPasskeys(browser, origin, backup, originalKey) {
   const overview = origin + "/admin/overview";
+  const profile = origin + "/admin/profile";
   const read = origin + "/api/hosted/v1/admin/overview";
   const list = origin + "/api/hosted/v1/admin/passkeys";
   const start = list + "/ceremonies";
@@ -17,26 +19,17 @@ export async function checkOwnerPasskeys(browser, origin, backup, originalKey) {
     Origin: origin, "X-Relay-CSRF": (await snapshot(page, read)).csrf_token,
   });
   const post = (page, headers, url, data) => page.request.post(url, { headers, data });
-  const begin = async (page, headers, data) => {
-    const response = await post(page, headers, start, data);
-    expect(response.status()).toBe(200);
-    const state = (await response.json()).data;
-    expect(state.step).toBe("verify");
-    expect(state.options.publicKey.userVerification).toBe("required");
-    return state;
-  };
-  const assertKey = (page, state) => page.evaluate(async options => {
-    const key = await navigator.credentials.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options) });
-    return key.toJSON();
-  }, state.options.publicKey);
-
   expect((await backup.request.get(list)).status()).toBe(401);
   expect((await post(backup, { Origin: origin }, start, { action: "add" })).status()).toBe(401);
   await backup.setViewportSize({ width: 320, height: 740 });
   await backup.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+  await backup.goto(profile);
+  await expect(backup).toHaveURL(origin + "/admin/login?return=%2Fadmin%2Fprofile");
+  await signInOwner(backup, origin, 200, "/admin/profile");
+  await expect(backup.getByRole("heading", { name: "Profile", exact: true })).toBeVisible();
   await backup.goto(overview);
-  await signInOwner(backup, origin);
-  await expect(backup).toHaveURL(overview);
+  await backup.getByRole("main").getByRole("link", { name: "Owner security", exact: true }).click();
+  await expect(backup).toHaveURL(profile);
   const initial = (await snapshot(backup, list)).passkeys;
   expect(initial).toHaveLength(1);
   expect(Object.keys(initial[0]).sort()).toEqual(["created_ms", "current", "id", "label"]);
@@ -49,19 +42,16 @@ export async function checkOwnerPasskeys(browser, origin, backup, originalKey) {
   expect(last.status()).toBe(409);
   expect((await last.json()).error.code).toBe("last_passkey");
 
-  const spent = await begin(backup, headers, add);
-  const proof = await assertKey(backup, spent);
-  const other = await begin(backup, headers, add);
-  expect((await post(backup, headers, finish(other), proof)).status()).toBe(400);
+  const started = await post(backup, headers, start, add);
+  expect(started.status()).toBe(200);
+  const spent = (await started.json()).data;
+  expect(spent.step).toBe("create");
   expect((await post(backup, headers, finish(spent), {})).status()).toBe(400);
-  expect((await post(backup, headers, finish(spent), proof)).status()).toBe(409);
+  expect((await post(backup, headers, finish(spent), {})).status()).toBe(409);
   expect((await snapshot(backup, list)).passkeys).toEqual(initial);
 
   const panel = backup.locator(".owner-passkeys");
-  const summary = panel.locator("summary");
-  await expect(summary).toHaveText("Set up a backup passkey");
-  await summary.focus();
-  await backup.keyboard.press("Enter");
+  await expect(panel.getByRole("heading", { name: "Set up a backup passkey" })).toBeVisible();
   const addButton = panel.getByRole("button", { name: "Add passkey" });
   await addButton.click();
   await expect(panel.getByLabel("Name (optional)")).toBeFocused();
@@ -69,9 +59,11 @@ export async function checkOwnerPasskeys(browser, origin, backup, originalKey) {
   await expect(addButton).toBeFocused();
   await addButton.click();
   await panel.getByLabel("Name (optional)").fill(add.label);
-  const creation = backup.waitForResponse(r => r.url().startsWith(start + "/") && r.status() === 200);
-  await panel.getByRole("button", { name: "Verify existing passkey" }).click();
-  const createOptions = (await (await creation).json()).data.options.publicKey;
+  const creation = backup.waitForResponse(r => r.url() === start && r.status() === 200);
+  await panel.locator("form").getByRole("button", { name: "Continue", exact: true }).click();
+  const authorization = (await (await creation).json()).data;
+  expect(authorization.step).toBe("create");
+  const createOptions = authorization.options.publicKey;
   expect(createOptions.authenticatorSelection.residentKey).toBe("required");
   expect(createOptions.excludeCredentials).toHaveLength(1);
   const first = (await originalKey.cdp.send("WebAuthn.getCredentials", { authenticatorId: originalKey.authenticatorId })).credentials;
@@ -88,19 +80,17 @@ export async function checkOwnerPasskeys(browser, origin, backup, originalKey) {
   expect(enrolled.map(key => key.current)).toEqual([true, false]);
   expect(await backup.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   const shots = process.env.RELAY_TEST_OWNER_SCREENSHOT_DIR;
-  const language = backup.locator(".language-select");
-  await language.selectOption("ru");
-  await expect(backup.locator("html")).toHaveAttribute("lang", "ru");
+  await setWorkspaceLanguage(backup, "ru");
   expect(await backup.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  const actionEdges = await panel.locator("li > button").evaluateAll(buttons => buttons.map(button => button.getBoundingClientRect().right));
+  const actionEdges = await panel.locator(".owner-passkey-body li > button").evaluateAll(buttons => buttons.map(button => button.getBoundingClientRect().right));
   expect(actionEdges).toHaveLength(2);
   expect(actionEdges[0]).toBe(actionEdges[1]);
   if (shots) await panel.screenshot({ path: join(shots, "owner-passkeys-phone.png") });
-  await language.selectOption("en");
+  await setWorkspaceLanguage(backup, "en");
 
   // New sessions must genuinely sign in with both stored credentials.
-  await backup.getByRole("button", { name: "Sign out" }).click();
-  await expect(backup).toHaveURL(origin + "/admin/login");
+  await signOutFromProfile(backup, origin);
+  expect((await backup.request.get(read)).status()).toBe(401);
   await signInOwner(backup, origin);
   await expect(backup).toHaveURL(overview);
   const original = await browser.newPage({ viewport: { width: 1080, height: 740 } });
@@ -108,32 +98,51 @@ export async function checkOwnerPasskeys(browser, origin, backup, originalKey) {
   await cdp.send("WebAuthn.addCredential", { authenticatorId, credential: first[0] });
   await original.goto(overview);
   await signInOwner(original, origin);
+  await original.goto(profile);
   const a = await session(original), b = await session(backup);
   expect((await snapshot(backup, list)).passkeys.map(key => key.current)).toEqual([false, true]);
-  await original.locator(".owner-passkeys summary").click();
   await expect(original.getByRole("button", { name: "Revoke Spare device" })).toBeVisible();
   if (shots) await original.locator(".owner-passkeys").screenshot({ path: join(shots, "owner-passkeys-desktop.png") });
 
-  const removeBackup = await begin(original, a, revoke(enrolled[1].id));
-  expect(removeBackup.options.publicKey.allowCredentials).toHaveLength(1);
-  const approveBackupRemoval = await assertKey(original, removeBackup);
-  // An authenticated owner with a different session cannot use this challenge.
-  expect((await post(backup, b, finish(removeBackup), approveBackupRemoval)).status()).toBe(409);
+  // A different session cannot advance a ceremony, and cannot remove its own key.
+  const pending = (await (await post(original, a, start, add)).json()).data;
+  expect(pending.step).toBe("create");
+  expect((await post(backup, b, finish(pending), {})).status()).toBe(409);
+  const current = await post(backup, b, start, revoke(enrolled[1].id));
+  expect(current.status()).toBe(409);
+  expect((await current.json()).error.code).toBe("different_passkey_required");
 
-  await summary.click();
+  await backup.goto(profile);
+  await panel.getByRole("button", { name: "Revoke Spare device" }).click();
+  await panel.locator("form").getByRole("button", { name: "Revoke passkey", exact: true }).click();
+  const reauth = backup.getByRole("dialog");
+  await expect(reauth).toBeVisible();
+  const reauthLink = reauth.getByRole("link", { name: "Sign in again" });
+  await expect(reauthLink).toHaveAttribute("href", "/admin/login?reauth=passkey&return=%2Fadmin%2Fprofile");
+  const previous = await browser.newContext();
+  try {
+    await previous.addCookies(await backup.context().cookies(origin));
+    await reauthLink.click();
+    await expect(backup).toHaveURL(origin + "/admin/login?reauth=passkey&return=%2Fadmin%2Fprofile");
+    await signInOwner(backup, origin, 200, "/admin/profile");
+    expect((await previous.request.get(read)).status()).toBe(401);
+    expect((await snapshot(backup, list)).passkeys).toHaveLength(2);
+  } finally { await previous.close(); }
+
   await panel.getByRole("button", { name: "Revoke Owner passkey" }).click();
-  await expect(panel.getByRole("button", { name: "Verify and revoke" })).toBeFocused();
+  const confirmRevoke = panel.locator("form").getByRole("button", { name: "Revoke passkey", exact: true });
+  await expect(confirmRevoke).toBeFocused();
   let firstRemoval;
-  await backup.route(new RegExp(`${start}/[0-9a-f-]+$`), async route => {
+  await backup.route(start, async route => {
     const [one, two] = await Promise.all([
-      post(original, a, finish(removeBackup), approveBackupRemoval),
+      post(original, a, start, revoke(enrolled[1].id)),
       route.fetch(),
     ]);
     firstRemoval = one.status();
     await route.fulfill({ response: two });
   }, { times: 1 });
-  const removeOriginal = backup.waitForResponse(r => r.url().startsWith(start + "/") && r.request().method() === "POST");
-  await panel.getByRole("button", { name: "Verify and revoke" }).click();
+  const removeOriginal = backup.waitForResponse(r => r.url() === start && r.request().method() === "POST");
+  await confirmRevoke.click();
   const secondRemoval = (await removeOriginal).status();
   expect([firstRemoval, secondRemoval].sort()).toEqual([200, 401]);
   const [surviving, revoked] = firstRemoval === 200 ? [original, backup] : [backup, original];
@@ -141,7 +150,6 @@ export async function checkOwnerPasskeys(browser, origin, backup, originalKey) {
   const remaining = (await snapshot(surviving, list)).passkeys;
   expect(remaining).toHaveLength(1);
   expect(remaining[0].id).toBe(firstRemoval === 200 ? enrolled[0].id : enrolled[1].id);
-  expect((await post(original, a, finish(removeBackup), approveBackupRemoval)).status()).toBe(409);
   await revoked.goto(overview);
   await signInOwner(revoked, origin, 401);
 }

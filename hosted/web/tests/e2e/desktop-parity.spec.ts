@@ -7,13 +7,13 @@ test.beforeEach(async ({ page }) => {
 
 test("overview uses a headline chart and responsive related chart pairs", async ({ page }, testInfo) => {
   const charts = page.locator(".overview-chart-stack > .overview-chart");
-  await expect(charts).toHaveCount(5);
-  await expect(page.getByRole("img", { name: /Точные значения доступны/ })).toHaveCount(5);
+  await expect(charts).toHaveCount(4);
+  await expect(page.getByRole("img", { name: /Точные значения доступны/ })).toHaveCount(4);
   await expect(page.locator(".overview-note, .overview-bottom, .preview-note, .topbar")).toHaveCount(0);
   await expect(page.locator(".overview-chart.tokens .overview-chart-summary")).toHaveText("94,3 тыс.");
-  await expect(page.locator(".overview-token-trend-summary small")).toHaveText(/Попадания в кэш: 32\s%/);
-  await expect(page.locator(".overview-chart.tokens .overview-chart-summary")).toHaveAttribute("data-relay-tooltip", /^94\s280 токенов · 24 из 28 запросов с данными$/);
-  await expect(page.locator(".overview-chart.cost .overview-chart-summary")).toHaveText("0,041544 USD");
+  await expect(page.locator(".overview-token-trend-summary small")).toHaveText(/^31,9\s*% попадания$/);
+  await expect(page.locator(".overview-chart.tokens .overview-chart-summary")).toHaveAttribute("data-relay-tooltip", /^94\s280 токенов · 24 из 28 запросов с данными · Частично: 2$/);
+  await expect(page.locator(".overview-chart.cost .overview-chart-summary")).toHaveText("$0,041544");
   expect(await charts.evaluateAll(items => items.every((item, index) => {
     const bounds = item.getBoundingClientRect(), previous = items[index - 1]?.getBoundingClientRect();
     const plot = item.querySelector('.overview-chart-plot, .overview-token-trend-plot')!.getBoundingClientRect();
@@ -26,12 +26,11 @@ test("overview uses a headline chart and responsive related chart pairs", async 
   if (size.width >= 640) {
     const sidebar = page.locator(".relay-sidebar");
     await expect(sidebar).toHaveCSS("width", size.width >= 1024 ? "232px" : "56px");
-    await page.getByRole("button", { name: size.width >= 1024 ? "Свернуть меню" : "Развернуть меню", exact: true }).click();
-    await expect(sidebar).toHaveCSS("width", size.width >= 1024 ? "56px" : "232px");
+    if (size.width >= 1024) {
+      await sidebar.getByRole("button", { name: "Свернуть меню", exact: true }).click();
+      await expect(sidebar).toHaveCSS("width", "56px");
+    }
     await expect(page.getByRole("button", { name: "Обзор", exact: true })).toBeVisible();
-  }
-  if (size.width >= 1024) {
-    await expect(page.locator(".desktop-overview .page-heading")).toHaveCSS("min-height", "88px");
   }
   await expect(page.locator(".overview-metrics")).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -43,18 +42,19 @@ test("overview charts follow the command header without a counter strip or utili
   await expect(page.locator(".overview-heading").getByRole("combobox", { name: "Модель статистики" })).toBeVisible();
   await expect(page.locator(".overview-heading").getByRole("group", { name: "Период статистики" })).toBeVisible();
   await expect(page.locator(".overview-analytics-header, .overview-metrics, [aria-label='Сводка запросов']")).toHaveCount(0);
-  await expect(page.locator(".overview-heading + .overview-analytics")).toHaveCount(1);
+  await expect(page.locator(".overview-heading + .overview-chart-stack")).toHaveCount(1);
   const checkHeader = async () => {
     const layout = await page.locator(".hosted-overview").evaluate(element => {
       const tools = document.querySelector(".hosted-tools")!.getBoundingClientRect();
       const header = element.querySelector(".overview-heading")!.getBoundingClientRect();
       const charts = element.querySelector(".overview-chart-stack")!.getBoundingClientRect();
-      const parts = Array.from(element.querySelectorAll(".overview-heading h1, .overview-controls .option-menu, .overview-controls .relay-tabs"));
+      const parts = Array.from(element.querySelectorAll(".overview-heading h1, .overview-heading > .option-menu, .overview-period"));
       const bounds = parts.map(part => part.getBoundingClientRect());
       const apart = (a: DOMRect, b: DOMRect) => a.bottom <= b.top + 1 || a.top >= b.bottom - 1 || a.right <= b.left + 1 || a.left >= b.right - 1;
       return {
         noOverlap: bounds.every((part, i) => apart(part, tools) && bounds.slice(i + 1).every(next => apart(part, next))),
         within: bounds.every(part => part.left >= header.left && part.right <= header.right + 1),
+        onOneRow: bounds.every(part => Math.abs(part.top + part.height / 2 - (bounds[0]!.top + bounds[0]!.height / 2)) <= 2),
         gap: charts.top - header.bottom,
         chartTop: charts.top,
         overflow: element.scrollWidth > element.clientWidth,
@@ -62,13 +62,14 @@ test("overview charts follow the command header without a counter strip or utili
     });
     expect(layout.noOverlap).toBe(true);
     expect(layout.within).toBe(true);
+    if (page.viewportSize()!.width >= 1024) expect(layout.onOneRow).toBe(true);
     expect(layout.gap).toBeCloseTo(page.viewportSize()!.width < 640 ? 16 : 20, 0);
     expect(layout.chartTop).toBeLessThan(340);
     expect(layout.overflow).toBe(false);
   };
   await checkHeader();
-  if (page.viewportSize()!.width >= 640) {
-    await page.locator(".hosted-mode").click();
+  if (page.viewportSize()!.width >= 1024) {
+    await page.getByRole("button", { name: "Свернуть меню", exact: true }).click();
     await checkHeader();
   }
   await page.screenshot({ path: testInfo.outputPath("overview-compact-header.png") });
@@ -80,10 +81,13 @@ test("desktop chart presentation preserves missing observations and exact UTC wi
   await expect(points.first()).toHaveAttribute("data-interval", /20.10.2026, 07:32 — 20.10.2026, 08:32 UTC/);
   expect(await points.evaluateAll(items => items.some(item => /^20\.10\.2026, 0[0-6]:/.test(item.getAttribute("data-interval") ?? "")))).toBe(false);
   await expect(page.locator("#overview-statistics")).toHaveAttribute("data-relay-tooltip", /19.10.2026, 14:32 — 20.10.2026, 14:32 UTC/);
-  const speed = page.locator(".overview-chart.speed");
-  await expect(speed.locator(".overview-chart-summary")).toHaveAttribute("data-relay-tooltip", /Выходные токены.*Измерено 24 из 28 запросов/);
+  const speed = page.locator(".overview-chart.performance");
+  await expect(speed.locator(".overview-chart-summary")).toHaveAttribute("data-relay-tooltip", /Видимые токены.*Измерено 22 из 28 запросов/);
   await expect(speed.locator(".hosted-chart-dot").last()).toHaveAttribute("data-interval", /14:32 UTC/);
-  await speed.locator(".hosted-chart-canvas").focus();
+  const plot = speed.locator(".hosted-chart-canvas");
+  await plot.scrollIntoViewIfNeeded();
+  await plot.focus();
+  await plot.press("End");
   await expect(speed.getByRole("tooltip")).toContainText("13:32 — 20.10.2026, 14:32 UTC");
   await expect(speed.getByRole("tooltip")).not.toContainText("Неполный интервал");
   await page.getByRole("button", { name: "7 дней", exact: true }).click();
@@ -105,12 +109,13 @@ test("desktop chart presentation preserves missing observations and exact UTC wi
 test("charts use available desktop width without the old dashboard cap", async ({ page }, testInfo) => {
   test.skip(!testInfo.project.name.startsWith("desktop"), "Desktop layout width");
   await page.setViewportSize({ width: 2560, height: 1200 });
-  const content = (await page.locator(".desktop-overview").boundingBox())!;
+  const content = (await page.locator(".hosted-overview").boundingBox())!;
   expect(content.width).toBeGreaterThan(2000);
   expect(content.x).toBe(264);
   const charts = await page.locator(".overview-chart-stack > article").evaluateAll(items => items.map(item => item.getBoundingClientRect().width));
-  expect(new Set(charts.slice(1)).size).toBe(1);
-  expect(Math.abs(charts[0]! - charts[1]! * 2 - 20)).toBeLessThanOrEqual(1);
+  expect(charts[0]).toBe(charts[1]);
+  expect(charts[2]).toBe(charts[3]);
+  expect(Math.abs(charts[0]! - charts[2]! * 2 - 20)).toBeLessThanOrEqual(1);
   await page.getByRole("button", { name: "7 дней", exact: true }).click();
   await expect(page.getByRole("table", { name: "Данные графиков", exact: true }).locator("tbody tr")).toHaveCount(7);
   await page.screenshot({ path: testInfo.outputPath("desktop-parity-wide.png") });
@@ -133,9 +138,8 @@ test("responsive sidebar and focused chart tooltips stay within the browser", as
   await expect(page.locator(".relay-sidebar")).toHaveCSS("width", "232px");
   await page.setViewportSize({ width: 768, height: 1000 });
   await expect(page.locator(".relay-sidebar")).toHaveCSS("width", "56px");
-  await page.getByRole("button", { name: "Развернуть меню", exact: true }).click();
+  await expect(page.locator(".hosted-sidebar-grip")).toHaveCount(0);
   await page.setViewportSize({ width: 1440, height: 1000 });
-  await page.setViewportSize({ width: 768, height: 1000 });
   await expect(page.locator(".relay-sidebar")).toHaveCSS("width", "232px");
   await page.setViewportSize({ width: 320, height: 740 });
   const plot = page.locator(".tokens .hosted-chart-canvas");
@@ -155,27 +159,33 @@ test("usage tabs and filter actions stay clear of shell tools", async ({ page },
   await expect(page.locator(".usage-overview")).toBeVisible();
   await page.getByRole("group", { name: "Представление использования" }).getByRole("button", { name: "Модели", exact: true }).click();
   const header = page.locator(".usage-page .relay-workspace-header");
+  const more = page.getByRole("button", { name: "Дополнительные фильтры", exact: true });
+  await expect(more).toBeVisible();
   const checkHeader = async () => {
     const layout = await header.evaluate(element => {
       const bounds = (selector: string) => document.querySelector(selector)!.getBoundingClientRect().toJSON();
-      return { header: element.getBoundingClientRect().toJSON(), tabs: bounds(".usage-page .relay-page-navigation"), filters: bounds(".usage-filters"), actions: bounds(".usage-key-controls .option-trigger"), refresh: bounds(".usage-refresh"), tools: bounds(".hosted-tools") };
+      const controls = [...document.querySelectorAll(".usage-filters > :is(.option-menu, input, button)")]
+        .map(control => control.getBoundingClientRect().toJSON());
+      return { header: element.getBoundingClientRect().toJSON(), tabs: bounds(".usage-page .relay-page-navigation"),
+        filters: bounds(".usage-filters"), controls, tools: bounds(".hosted-tools") };
     });
     expect(layout.tabs.bottom).toBeLessThanOrEqual(layout.header.bottom + 1);
     expect(layout.filters.top).toBeGreaterThanOrEqual(layout.header.bottom - 1);
-    expect(layout.actions.left).toBeGreaterThanOrEqual(layout.filters.left);
-    expect(layout.actions.right).toBeLessThanOrEqual(layout.filters.right + 1);
-    expect(layout.refresh.left).toBeGreaterThanOrEqual(layout.actions.left);
-    expect(layout.refresh.right).toBeLessThanOrEqual(layout.filters.right + 1);
-    expect(layout.actions.top >= layout.tools.bottom || layout.actions.right <= layout.tools.left).toBe(true);
+    expect(layout.controls).toHaveLength(6);
+    expect(layout.controls.every(control => control.left >= layout.filters.left && control.right <= layout.filters.right + 1)).toBe(true);
+    expect([layout.tabs, ...layout.controls].every(control =>
+      control.top >= layout.tools.bottom || control.right <= layout.tools.left)).toBe(true);
     expect(await header.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
     expect(await page.locator(".relay-content").evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
   };
   await checkHeader();
-  if (page.viewportSize()!.width >= 640) {
-    await page.locator(".hosted-mode").click();
+  if (page.viewportSize()!.width >= 1024) {
+    await page.getByRole("button", { name: "Свернуть меню", exact: true }).click();
     await checkHeader();
   }
-  await page.getByRole("button", { name: "Обновить использование", exact: true }).click();
-  await expect(page.locator(".usage-page .form-note[role='status']")).toHaveCount(0);
+  await more.click();
+  await expect(page.getByRole("group", { name: "Дополнительные фильтры", exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(more).toHaveAttribute("aria-expanded", "false");
   await page.screenshot({ path: testInfo.outputPath("usage-header.png") });
 });

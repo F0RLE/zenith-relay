@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import type { Locator } from "@playwright/test";
+import { keyMenu } from "./key-actions";
 
 async function material(control: Locator) {
   return control.evaluate(element => {
@@ -22,10 +23,12 @@ test("Hosted key actions align with utilities without crowding", async ({ page }
     expect(box.y).toBe(tools.y + (page.viewportSize()!.width >= 640 ? 0 : 12));
   }
   if (page.viewportSize()!.width >= 640) {
-    expect(Math.abs(action.y - tools.y)).toBeLessThanOrEqual(1);
     expect(tools.x - action.x - action.width).toBeGreaterThanOrEqual(16);
+    expect(action.y + action.height > tools.y && tools.y + tools.height > action.y).toBe(true);
   } else {
     expect(action.y - tools.y - tools.height).toBeGreaterThanOrEqual(16);
+    expect(action.x).toBe(title.x);
+    expect(action.y - title.y - title.height).toBeGreaterThanOrEqual(16);
   }
   expect(action.x >= title.x + title.width + 16 || action.y >= title.y + title.height).toBe(true);
   expect(await page.locator(".relay-content").evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
@@ -36,25 +39,49 @@ test("Hosted key actions align with utilities without crowding", async ({ page }
   await expect(create).toBeFocused();
 });
 
+test("customer keys, usage and models center only their titles on phones", async ({ page }) => {
+  const mobile = page.viewportSize()!.width < 640;
+  for (const path of ["/app/keys", "/app/usage", "/app/models", "/admin/usage"]) {
+    await page.goto(path);
+    const title = page.locator("#hosted-content").getByRole("heading", { level: 1 });
+    await expect(title).toBeVisible();
+    if (!mobile || path.startsWith("/admin")) {
+      await expect(title).not.toHaveCSS("text-align", "center");
+      continue;
+    }
+    await page.evaluate(() => document.fonts.ready);
+    const offset = await title.evaluate(element => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const text = range.getBoundingClientRect();
+      const frame = element.closest(".relay-page")!.getBoundingClientRect();
+      return (text.left + text.right - frame.left - frame.right) / 2;
+    });
+    expect(Math.abs(offset), path).toBeLessThan(1);
+  }
+});
+
 test("Hosted shares the landing type and soft action material", async ({ page }, testInfo) => {
   await page.goto("/app/billing");
-  const topUp = page.getByRole("button", { name: "Пополнить", exact: true });
+  const topUp = page.getByRole("button", { name: "Пополнить на $25", exact: true });
   await expect(topUp).toBeVisible();
   const primary = await material(topUp);
   expect(primary.font).toContain("Golos Text");
   expect(primary.radius).toBe("8px");
   expect(primary.shadow).toBe("none");
-  const dark = await page.locator(".hosted-app").getAttribute("data-theme") === "dark";
-  expect(primary.background).toBe("rgb(240, 242, 220)");
-  expect(primary.color).toBe("rgb(22, 76, 60)");
+  expect(primary.background).toBe("rgb(245, 246, 242)");
+  expect(primary.color).toBe("rgb(18, 60, 44)");
   await expect(page.locator(".balance-panel")).toHaveCSS("border-radius", "16px");
-  await expect(page.locator(".balance-panel strong")).toHaveText("42,80 USD");
+  await expect(page.locator(".balance-panel strong")).toHaveText("$42,80");
   await page.screenshot({ path: testInfo.outputPath("branded-billing.png") });
   await expect(page.getByRole("spinbutton", { name: "Сумма, USD", exact: true })).toHaveValue("25");
   await topUp.click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
-  const operation = page.getByRole("region", { name: "Платёжные операции", exact: true }).locator("tbody tr").first().getByRole("button", { name: "Пополнение", exact: true });
-  await operation.click();
+  const operation = page.getByRole("region", { name: "Платёжные операции", exact: true }).locator("tbody tr").first();
+  await expect(operation).toContainText("+$25,00");
+  await expect(operation.getByRole("button")).toHaveCount(0);
+  const setup = page.getByRole("button", { name: "Настроить 2FA", exact: true });
+  await setup.click();
   const dialog = page.getByRole("dialog");
   const close = dialog.getByRole("button", { name: "Закрыть", exact: true });
   await expect(dialog).toBeVisible();
@@ -64,15 +91,14 @@ test("Hosted shares the landing type and soft action material", async ({ page },
   expect(secondary.shadow).toBe("none");
   expect(secondary.background).toBe("rgba(0, 0, 0, 0)");
   await expect(dialog).toHaveCSS("border-radius", "16px");
-  await expect(dialog).toContainText("Банковская карта");
-  await page.screenshot({ path: testInfo.outputPath("branded-payment-operation.png") });
+  await page.screenshot({ path: testInfo.outputPath("branded-account-dialog.png") });
   await page.keyboard.press("Escape");
-  await expect(operation).toBeFocused();
+  await expect(setup).toBeFocused();
 });
 
 test("Hosted actions support a quiet press, visible keyboard focus and reduced motion", async ({ page }) => {
   await page.goto("/app/billing");
-  const topUp = page.getByRole("button", { name: "Пополнить", exact: true });
+  const topUp = page.getByRole("button", { name: /^Пополнить(?: на \$|$)/ });
   await topUp.hover();
   await expect(topUp).toHaveCSS("transform", "none");
   await expect(topUp).toHaveCSS("box-shadow", "none");
@@ -82,13 +108,13 @@ test("Hosted actions support a quiet press, visible keyboard focus and reduced m
   await page.mouse.up();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(topUp).toBeDisabled();
-  await page.getByRole("button", { name: "25 USD", exact: true }).click();
+  await page.getByRole("button", { name: "$25", exact: true }).click();
   await page.mouse.move(0, 0);
   await page.keyboard.press("Tab");
   await topUp.focus();
   await expect(topUp).toBeFocused();
-  await expect(topUp).toHaveCSS("outline-style", "none");
-  await expect(topUp).toHaveCSS("outline-width", "0px");
+  await expect(topUp).toHaveCSS("outline-style", "solid");
+  await expect(topUp).toHaveCSS("outline-offset", "-4px");
   await page.emulateMedia({ reducedMotion: "reduce" });
   await topUp.hover();
   await expect(topUp).toHaveCSS("transform", "none");
@@ -119,17 +145,10 @@ test("shared Hosted design preserves route layouts and semantic states", async (
       await page.screenshot({ path: testInfo.outputPath("branded-usage.png") });
     }
     if (path === "/app/keys") {
-      const dark = await page.locator(".hosted-app").getAttribute("data-theme") === "dark";
-      await expect(page.locator(".danger-button").first()).toHaveCSS("color", dark ? "rgb(255, 168, 164)" : "rgb(165, 45, 42)");
-    }
-    if (path!.startsWith("/admin/")) {
-      const header = page.locator(".relay-workspace-header:visible");
-      const width = (await header.boundingBox())!.width;
-      if (width > 560) {
-        const tabs = (await header.locator(".relay-page-navigation").boundingBox())!;
-        const actions = (await header.locator(".relay-page-actions").boundingBox())!;
-        expect(Math.abs(tabs.y - actions.y)).toBeLessThanOrEqual(2);
-      }
+      await keyMenu(page.getByRole("row", { name: "Editor", exact: true })).click();
+      const revoke = page.getByRole("menuitem", { name: "Отозвать", exact: true });
+      await expect(revoke).toHaveCSS("color-scheme", "dark");
+      await expect(revoke).toHaveCSS("color", "rgb(255, 168, 164)");
     }
   }
 });
@@ -161,15 +180,16 @@ test("chart and usage summaries group data without oversized or detached metrics
     const summary = page.locator(selector!);
     await expect(summary).toBeVisible();
     await expect(summary).toHaveCSS("border-radius", "16px");
+    await page.evaluate(() => document.fonts.ready);
     expect(await page.locator(valueSelector!).evaluateAll(values => values.every(value => {
       const bounds = value.getBoundingClientRect();
-      const cell = value.closest(".usage-metric") ?? value.parentElement!;
+      const cell = value.closest(".usage-metric, .hosted-chart-header")!;
       return value.scrollWidth <= value.clientWidth
         && bounds.left >= cell.getBoundingClientRect().left
         && bounds.right <= cell.getBoundingClientRect().right;
     }))).toBe(true);
     if (path === "/app/usage") {
-      await expect(summary.locator(".usage-metrics strong").last()).toHaveText("0,041544 USD");
+      await expect(summary.locator(".usage-metrics strong").last()).toHaveText("$0,041544");
       await expect(summary.locator(".usage-secondary-metrics")).toHaveCSS("border-radius", "0px");
       const bounds = (await summary.boundingBox())!;
       const details = (await summary.locator(".usage-overview-details").boundingBox())!;

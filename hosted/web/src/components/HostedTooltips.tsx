@@ -1,12 +1,8 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import type { CSSProperties } from "react";
 import { createPortal } from "react-dom";
-import { positionTooltip } from "../../../../desktop/frontend/src/features/relay/components/ui/tooltipPosition";
-import type { TooltipPosition } from "../../../../desktop/frontend/src/features/relay/components/ui/tooltipPosition";
-import "./hosted-tooltips.css";
+import { HostedTooltipBubble, openHostedTooltip, placeHostedTooltip, tooltipHoverDelayMs } from "./HostedTooltipBubble";
 
 const selector = "[data-relay-tooltip]";
-const hoverDelay = 550;
 type Hint = { anchor: HTMLElement; label: string };
 
 function findAnchor(target: EventTarget | null) {
@@ -29,46 +25,54 @@ function hintText(anchor: HTMLElement) {
 // modal dialogs without bringing Desktop IPC or runtime into Hosted.
 export function HostedTooltips() {
   const [hint, setHint] = useState<Hint | null>(null);
-  const [position, setPosition] = useState<TooltipPosition | null>(null);
   const tooltipRef = useRef<HTMLDivElement>(null);
   const currentAnchor = useRef<HTMLElement | null>(null);
   const id = useId();
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let dismissedByEscape = false;
     const cancelTimer = () => { clearTimeout(timer); timer = undefined; };
     const hide = () => { cancelTimer(); currentAnchor.current = null; setHint(null); };
-    const activate = (target: EventTarget | null, immediate: boolean) => {
+    const activate = (target: EventTarget | null, source: "hover" | "focus" | "press") => {
       const anchor = findAnchor(target);
-      if (!anchor || (immediate && !anchor.matches(":focus-visible"))) { hide(); return; }
+      if (!anchor || (source === "focus" && !anchor.matches(":focus-visible"))) { hide(); return; }
       const label = hintText(anchor);
       if (!label) { hide(); return; }
       hide();
       currentAnchor.current = anchor;
       const show = () => {
         if (!anchor.isConnected || currentAnchor.current !== anchor) return;
-        setPosition(null);
         setHint({ anchor, label });
       };
-      if (immediate) show(); else timer = setTimeout(show, hoverDelay);
+      if (source === "hover") timer = setTimeout(show, tooltipHoverDelayMs); else show();
     };
     const over = (event: MouseEvent) => {
-      if (findAnchor(event.target) !== findAnchor(event.relatedTarget)) activate(event.target, false);
+      if (findAnchor(event.target) !== findAnchor(event.relatedTarget)) activate(event.target, "hover");
     };
     const out = (event: MouseEvent) => {
       if (findAnchor(event.relatedTarget) === currentAnchor.current) return;
       if (currentAnchor.current === document.activeElement && currentAnchor.current?.matches(":focus-visible")) return;
       hide();
     };
-    const focus = (event: FocusEvent) => activate(event.target, true);
+    // Closing a dialog with Escape can restore focus to its trigger.
+    const focus = (event: FocusEvent) => {
+      if (!dismissedByEscape) activate(event.target, "focus");
+    };
+    const pointerdown = () => { dismissedByEscape = false; hide(); };
+    const press = (event: MouseEvent) => {
+      if (findAnchor(event.target)?.hasAttribute("data-relay-tooltip-press")) activate(event.target, "press");
+    };
     const keydown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") hide();
+      dismissedByEscape = event.key === "Escape";
+      if (dismissedByEscape) hide();
     };
     document.addEventListener("mouseover", over, true);
     document.addEventListener("mouseout", out, true);
     document.addEventListener("focusin", focus, true);
     document.addEventListener("focusout", hide, true);
-    document.addEventListener("pointerdown", hide, true);
+    document.addEventListener("pointerdown", pointerdown, true);
+    document.addEventListener("click", press, true);
     document.addEventListener("keydown", keydown, true);
     window.addEventListener("scroll", hide, true);
     window.addEventListener("resize", hide);
@@ -79,7 +83,8 @@ export function HostedTooltips() {
       document.removeEventListener("mouseout", out, true);
       document.removeEventListener("focusin", focus, true);
       document.removeEventListener("focusout", hide, true);
-      document.removeEventListener("pointerdown", hide, true);
+      document.removeEventListener("pointerdown", pointerdown, true);
+      document.removeEventListener("click", press, true);
       document.removeEventListener("keydown", keydown, true);
       window.removeEventListener("scroll", hide, true);
       window.removeEventListener("resize", hide);
@@ -90,14 +95,14 @@ export function HostedTooltips() {
   useLayoutEffect(() => {
     const tooltip = tooltipRef.current;
     if (!hint || !tooltip) return;
-    tooltip.showPopover?.();
+    openHostedTooltip(tooltip);
     const anchor = hint.anchor.getBoundingClientRect();
     const preferred = hint.anchor.dataset["relayTooltipPlacement"];
     const placement = preferred === "top" || preferred === "bottom" || preferred === "left" || preferred === "right"
       ? preferred : hint.anchor.closest(".relay-sidebar") ? "right" : "bottom";
-    setPosition(positionTooltip(anchor, { width: tooltip.offsetWidth, height: tooltip.offsetHeight },
-      { width: window.innerWidth, height: window.innerHeight }, placement));
+    placeHostedTooltip(tooltip, anchor, placement);
     const ids = new Set(hint.anchor.getAttribute("aria-describedby")?.split(/\s+/).filter(Boolean));
+    if ([...ids].some(value => document.getElementById(value)?.textContent?.trim() === hint.label)) return;
     ids.add(id);
     hint.anchor.setAttribute("aria-describedby", [...ids].join(" "));
     return () => {
@@ -119,9 +124,7 @@ export function HostedTooltips() {
   }, [hint]);
 
   const host = hint?.anchor.closest("dialog[open]") ?? hint?.anchor.closest(".hosted-app");
-  return hint && host ? createPortal(<div ref={tooltipRef} id={id} role="tooltip" popover="manual"
-    className="relay-tooltip hosted-tooltip" data-positioned={!!position} data-placement={position?.placement} data-instant="true"
-    style={position ? { left: position.left, top: position.top, "--relay-tooltip-arrow-left": `${position.arrowLeft}px`, "--relay-tooltip-arrow-top": `${position.arrowTop}px` } as CSSProperties : undefined}>
+  return hint && host ? createPortal(<HostedTooltipBubble ref={tooltipRef} id={id}>
     {hint.label}
-  </div>, host) : null;
+  </HostedTooltipBubble>, host) : null;
 }

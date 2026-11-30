@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { ControlError, uuidText } from "../../api/control";
 import { customerCasePath } from "../../api/customerAccess";
-import { OwnerPasskeyError, type readOwnerOverview } from "../../api/ownerSession";
+import { OwnerConfirmationCancelled, ownerConfirmationMessage, type readOwnerOverview } from "../../api/ownerSession";
 import { readRefundCases, refundLabels, reviewRefund, type RefundAction } from "../../api/refunds";
 import { RefreshCw } from "../../components/Icons";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
-import { formatMoney } from "../usage/model";
+import { formatMoney } from "../../i18n/values";
 import "../billing/refunds.css";
 
 type Session = Awaited<ReturnType<typeof readOwnerOverview>>;
@@ -47,9 +47,8 @@ export function PaymentRefunds({ session }: { session: Session }) {
     running.current = true; setBusy(true); setProblem(undefined);
     try { await fn(); }
     catch (err) {
-      if (denied(err)) return;
-      const message = err instanceof OwnerPasskeyError ? "paymentBuilder.verifyFailed"
-        : err instanceof ControlError && err.code ? problems[err.code] : undefined;
+      if (err instanceof OwnerConfirmationCancelled || denied(err)) return;
+      const message = ownerConfirmationMessage(err) ?? (err instanceof ControlError && err.code ? problems[err.code] : undefined);
       setProblem(message ?? (applying ? "refund.reviewUnconfirmed" : "unavailable.server"));
     } finally { running.current = false; setBusy(false); }
   }
@@ -70,7 +69,7 @@ export function PaymentRefunds({ session }: { session: Session }) {
   return <section className="owner-refunds" aria-label={t("refund.title")} aria-busy={busy || (!page && !problem && valid)}>
     <div className="owner-refund-header">
       <h2 ref={heading} tabIndex={-1}>{t("refund.requests")}</h2>
-      {valid && <button type="button" className="button refund-refresh" aria-label={t("refund.refresh")} title={t("refund.refresh")}
+      {valid && <button type="button" className="button refund-refresh" aria-label={t("refund.refresh")} data-relay-tooltip={t("refund.refresh")}
         disabled={busy || (!page && !problem)} onClick={() => void run(() => load(before))}><RefreshCw aria-hidden="true" /></button>}
     </div>
     {!valid && <p role="alert">{t("refund.invalidPayment")}</p>}

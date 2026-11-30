@@ -1,33 +1,7 @@
-import type { PoolRoutingPolicy, RotationPreset } from "../../../../../desktop/frontend/src/features/relay/api/types";
+import { usesManualOrder, type PoolRoutingPolicy } from "../../../../../shared/frontend/poolRotation";
 import type { OwnerConnection } from "./model";
 
-export { rotationModeName, usesRequestShares } from "../../../../../desktop/frontend/src/features/relay/pages/pool/rotationModes";
-export type { PoolRoutingPolicy, RotationPreset };
-
-// Hosted preview presets only; live routing remains server-owned.
-export function applyRotationPreset(policy: PoolRoutingPolicy, preset: RotationPreset): PoolRoutingPolicy {
-  const mode = preset === "recommended" ? "automatic" : preset === "even" ? "round_robin" : "failover";
-  const defaults = policy.members.map(member => ({ ...member, weight: 1, maxConcurrency: 0 }));
-  const members = preset === "accounts_first"
-    ? [...defaults.filter(member => member.kind === "account"), ...defaults.filter(member => member.kind === "source")]
-    : defaults;
-  return { ...policy, mode, members };
-}
-
-export function currentRotationPreset(policy: PoolRoutingPolicy): RotationPreset | "custom" {
-  if (policy.members.some(member => member.maxConcurrency !== 0)) return "custom";
-  if (policy.mode === "automatic") return policy.members.every(member => member.weight === policy.members[0]?.weight) ? "recommended" : "custom";
-  if (policy.mode === "round_robin") return "even";
-  if (policy.mode === "failover") {
-    let sourceSeen = false;
-    for (const member of policy.members) {
-      if (member.kind === "source") sourceSeen = true;
-      else if (sourceSeen) return "custom";
-    }
-    return "accounts_first";
-  }
-  return "custom";
-}
+export { rotationModeName, rotationStrategies, usesManualOrder, usesRequestShares, type PoolRoutingPolicy, type PoolRotationStrategy } from "../../../../../shared/frontend/poolRotation";
 
 export function poolRotationKey(member: { kind: "account" | "source"; id: string }) {
   return `${member.kind}:${member.id}`;
@@ -53,7 +27,7 @@ export function reconcilePoolRotation(policy: PoolRoutingPolicy, connections: re
 }
 
 export function movePoolRotationMember(policy: PoolRoutingPolicy, from: number, to: number): PoolRoutingPolicy {
-  if (policy.mode === "automatic" || from === to || !policy.members[from] || !policy.members[to]) return policy;
+  if (!usesManualOrder(policy.mode) || from === to || !policy.members[from] || !policy.members[to]) return policy;
   const members = [...policy.members];
   const [member] = members.splice(from, 1);
   members.splice(to, 0, member!);

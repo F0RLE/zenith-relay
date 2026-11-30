@@ -1,14 +1,11 @@
 import { expect } from "@playwright/test";
 import { fixtureExists } from "../../test-support/files.mjs";
 import { join } from "node:path";
-import { supplyConfirmation } from "./supply-confirmation.mjs";
 
 export async function checkPurchaseLimit({ owner, customer, origin, api, sourceId, ownerRead, issue, wait, exchange }) {
   const endpoint = api + `admin/connections/${sourceId}/purchase-limit`;
   const oh = owner.context().request, ah = customer.context().request;
   const csrf = async () => (await ownerRead()).csrf_token;
-  const proof = supplyConfirmation(owner, origin, api, csrf);
-  const options = endpoint + "/options";
   const send = (client, token, data, from = origin) =>
     client.post(endpoint, { headers: { Origin: from, "X-Relay-CSRF": token }, data });
   const command = (revision, limit) => ({
@@ -22,12 +19,17 @@ export async function checkPurchaseLimit({ owner, customer, origin, api, sourceI
   };
   await wait("purchase-recorded");
   await owner.getByRole("link", { name: "Connections", exact: true }).click();
+  await owner.getByRole("button", { name: "API sources", exact: true }).click();
   const panel = owner.locator(".source-purchase");
-  const expand = () => owner.getByRole("article", { name: "Test connection", exact: true })
-    .getByRole("button", { name: "Purchase limit", exact: true }).click();
+  const editor = owner.getByRole("dialog", { name: "Edit API connection", exact: true });
+  const expand = async () => {
+    await owner.getByRole("article", { name: "Test connection", exact: true })
+      .getByRole("button", { name: "Edit API connection: Test connection", exact: true }).click();
+    await editor.getByRole("tab", { name: "Settings", exact: true }).click();
+  };
   await expand();
   const monthly = panel.getByRole("radio", { name: "Monthly limit" });
-  const unlimited = panel.getByRole("radio", { name: "No Relay limit" });
+  const unlimited = panel.getByRole("radio", { name: "No purchase limit" });
   const amount = panel.getByLabel("Limit (USD)");
   const save = panel.getByRole("button", { name: "Save", exact: true });
   await expect(unlimited).toBeChecked();
@@ -43,10 +45,7 @@ export async function checkPurchaseLimit({ owner, customer, origin, api, sourceI
   expect((await send(oh, "0".repeat(64), low)).status()).toBe(403);
   expect((await send(oh, token, low, "https://elsewhere.invalid")).status()).toBe(403);
   expect((await send(oh, token, { operation_id: low.operation_id, expected_revision: "0" })).status()).toBe(400);
-  expect((await proof.post(options, low, { client: ah })).status()).toBe(401);
-  const stale = await send(oh, token, low);
-  expect(stale.status()).toBe(403);
-  expect((await stale.json()).error.code).toBe("fresh_passkey_required");
+  expect((await oh.post(endpoint + "/options", { headers: { Origin: origin, "X-Relay-CSRF": token }, data: low })).status()).toBe(404);
   await unlimited.press("ArrowRight");
   await expect(monthly).toBeChecked();
   await amount.fill("0.1234567");
@@ -63,17 +62,10 @@ export async function checkPurchaseLimit({ owner, customer, origin, api, sourceI
 
   // A concurrent edit disables the cap but does not erase recorded spend.
   await amount.fill("0.93");
-  const selected = await proof.prepare(endpoint, command("1", "930000"));
-  const signed = await proof.assertion(selected);
+  const selected = command("1", "930000");
   const disable = command("1", null);
-  const other = await proof.prepare(endpoint, disable);
-  const mismatched = await proof.post(proof.path(other), signed);
-  expect(mismatched.status()).toBe(400);
-  expect((await mismatched.json()).error.code).toBe("invalid_credential");
-  expect((await read()).revision).toBe("1");
-  const removing = await proof.prepare(endpoint, disable);
-  expect((await proof.post(proof.path(removing), await proof.assertion(removing))).status()).toBe(200);
-  const outdated = await proof.post(proof.path(selected), signed);
+  expect((await send(oh, token, disable)).status()).toBe(200);
+  const outdated = await send(oh, token, selected);
   expect(outdated.status()).toBe(409);
   expect((await outdated.json()).error.code).toBe("purchase_limit_changed");
   await save.click();
@@ -83,30 +75,26 @@ export async function checkPurchaseLimit({ owner, customer, origin, api, sourceI
 
   const writes = [];
   const observe = async route => {
+    if (route.request().method() !== "POST") return route.continue();
     writes.push(route.request().postDataJSON());
-    await route.continue();
-  };
-  await owner.route(options, observe);
-  await owner.route(proof.verification + "*/verify", async route => {
-    const signed = route.request().postDataJSON();
-    expect(signed).toMatchObject({ type: "public-key" });
-    expect(signed).not.toHaveProperty("limit_micro_usd");
+    if (writes.length !== 1) return route.continue();
     const committed = await route.fetch();
     expect(committed.status()).toBe(200);
     expect((await committed.json()).data).toEqual({ applied: true, operation_id: writes[0].operation_id });
     await committed.dispose();
     await route.abort("failed");
-  }, { times: 1 });
+  };
+  await owner.route(endpoint, observe);
   try {
     await monthly.check();
     await amount.fill("0.93");
     await save.click();
     await expect(panel.getByRole("alert")).toHaveText(/Could not confirm the change/);
-    const receipt = owner.waitForResponse(r => r.url() === options && r.ok());
+    const receipt = owner.waitForResponse(r => r.url() === endpoint && r.request().method() === "POST" && r.ok());
     await save.click();
     expect((await (await receipt).json()).data).toEqual({ applied: true, operation_id: writes[0].operation_id });
     await expect(save).toBeDisabled();
-  } finally { await owner.unroute(options, observe); }
+  } finally { await owner.unroute(endpoint, observe); }
   expect(writes).toHaveLength(2);
   expect(writes[0]).toMatchObject({ expected_revision: "2", limit_micro_usd: "930000" });
   expect(writes[1]).toEqual(writes[0]);
@@ -138,5 +126,5 @@ export async function checkPurchaseLimit({ owner, customer, origin, api, sourceI
   issue("limit-set");
   await expect.poll(() => fixtureExists(exchange, "receipts-closed"), { timeout: 110000 }).toBe(true);
   expect(await read()).toMatchObject({ revision: "3", accounted_micro_usd: "730000", outstanding_micro_usd: "0", remaining_micro_usd: "200000" });
-  await owner.getByRole("dialog", { name: "Purchase limit" }).getByRole("button", { name: "Close", exact: true }).click();
+  await editor.getByRole("button", { name: "Close", exact: true }).click();
 }

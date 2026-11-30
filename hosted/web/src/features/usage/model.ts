@@ -1,9 +1,13 @@
+import { knownTokenTotal, tokensPerSecond, uncachedInputTokens } from "../../../../../shared/frontend/usageMath";
 import { defaultLocale, translate } from "../../i18n/catalog";
 import type { Locale } from "../../i18n/catalog";
+import type { MessageKey } from "../../i18n/types";
+import { formatInteger, formatMoney, formatTime } from "../../i18n/values";
 
-export type Execution = "completed" | "running" | "failed";
-export type Accounting = "posted" | "pending" | "held";
+type Execution = "completed" | "running" | "failed";
+type Accounting = "posted" | "pending" | "held";
 export type ComponentId = "input" | "cacheRead" | "cacheWrite" | "output";
+type ReasoningEffort = Extract<MessageKey, `reasoning.${string}`>;
 
 export interface TokenCounters {
   input: number | null;
@@ -17,7 +21,8 @@ export interface TokenCounters {
 export interface RequestRecord {
   id: string;
   startedAt: string;
-  model: { id: string; name: string; reasoningEffort: string };
+  model: { id: string; name: string };
+  reasoning: { requested: ReasoningEffort | null; effective: ReasoningEffort | null };
   key: { id: string; name: string; mask: string };
   execution: Execution;
   accounting: Accounting;
@@ -43,13 +48,12 @@ export const executionLabels = { completed: "status.completed", running: "status
 export const accountingLabels = { posted: "status.posted", pending: "status.pending", held: "status.held" } as const;
 
 export function tokenTotal(tokens: TokenCounters): number | null {
-  return tokens.input === null || tokens.output === null ? null : tokens.input + tokens.output;
+  return knownTokenTotal(tokens.input, tokens.output);
 }
 
 export function componentTokens(tokens: TokenCounters): Record<ComponentId, number | null> {
   return {
-    input: tokens.input === null || tokens.cacheRead === null || tokens.cacheWrite === null
-      ? null : tokens.input - tokens.cacheRead - tokens.cacheWrite,
+    input: uncachedInputTokens(tokens.input, tokens.cacheRead, tokens.cacheWrite),
     cacheRead: tokens.cacheRead,
     cacheWrite: tokens.cacheWrite,
     output: tokens.output,
@@ -61,54 +65,45 @@ export function componentTotal(components: Record<ComponentId, bigint | null>): 
   return values.some(value => value === null) ? null : values.reduce<bigint>((sum, value) => sum + value!, 0n);
 }
 
-export function formatInteger(value: number | null, locale: Locale = defaultLocale): string {
-  return value === null ? "—" : value.toLocaleString(locale);
+export function generationSpeed({ tokens, timing }: RequestRecord): number | null {
+  return tokensPerSecond(tokens.output, timing.generationMs);
 }
 
-export function formatMoney(value: bigint | null, digits = 6, locale: Locale = defaultLocale): string {
-  if (value === null) return "—";
-  const negative = value < 0n;
-  const magnitude = negative ? -value : value;
-  const divisor = 10n ** BigInt(6 - digits);
-  const rounded = (magnitude + divisor / 2n) / divisor;
-  const base = 10n ** BigInt(digits);
-  const decimal = new Intl.NumberFormat(locale).formatToParts(1.1).find(part => part.type === "decimal")!.value;
-  return `${negative ? "−" : ""}${(rounded / base).toLocaleString(locale)}${digits ? decimal + (rounded % base).toString().padStart(digits, "0") : ""}`;
-}
-
-export function formatTime(iso: string, locale: Locale = defaultLocale): string {
-  return new Date(iso).toLocaleString(locale, { timeZone: "UTC", dateStyle: "short", timeStyle: "medium" });
-}
-
-export function formatDuration(ms: number | null, locale: Locale = defaultLocale): string {
-  return ms === null ? "—" : new Intl.NumberFormat(locale, { style: "unit", unit: "second", unitDisplay: "short", maximumFractionDigits: 2 }).format(ms / 1000);
-}
-
-export function generationSpeed(record: RequestRecord): number | null {
-  return record.tokens.output === null || !record.timing.generationMs
-    ? null : record.tokens.output / record.timing.generationMs * 1000;
-}
+const summaryTokenFields = ["input", "output", "cacheRead", "cacheWrite"] as const;
 
 export function usageTotals(rows: readonly RequestRecord[]) {
-  const known = rows.filter(row => tokenTotal(row.tokens) !== null);
-  const finished = rows.filter(row => row.execution !== "running");
-  const measured = rows.filter(row => generationSpeed(row) !== null);
-  const posted = rows.filter(row => row.accounting === "posted");
-  const output = measured.reduce((sum, row) => sum + row.tokens.output!, 0);
-  const generationMs = measured.reduce((sum, row) => sum + row.timing.generationMs!, 0);
-  const totalMs = measured.reduce((sum, row) => sum + row.timing.totalMs!, 0);
-  return {
-    count: rows.length, known: known.length, tokens: known.reduce((sum, row) => sum + tokenTotal(row.tokens)!, 0),
-    success: rows.filter(row => row.execution === "completed").length, finished: finished.length,
-    charge: posted.some(row => row.billing.postedMicroUsd === null) ? null
-      : posted.reduce((sum, row) => sum + row.billing.postedMicroUsd!, 0n),
-    pending: rows.filter(row => row.accounting !== "posted").length,
-    generation: generationMs ? output / generationMs * 1000 : null, e2e: totalMs ? output / totalMs * 1000 : null,
-  };
-}
+  const tokenCounts: Record<ComponentId, number | null> = { input: null, output: null, cacheRead: null, cacheWrite: null };
+  let known = 0, tokens = 0, success = 0, finished = 0, pending = 0;
+  let timedOutput = 0, generationMs = 0, totalMs = 0;
+  let charge: bigint | null = 0n;
 
-export function formatSpeed(value: number | null, locale: Locale = defaultLocale): string {
-  return value === null ? "—" : translate(locale, "usage.tokensPerSecond", { value: value.toLocaleString(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 }) });
+  for (const row of rows) {
+    const total = tokenTotal(row.tokens);
+    if (total !== null) { known++; tokens += total; }
+    for (const field of summaryTokenFields) {
+      const count = row.tokens[field];
+      if (count !== null) tokenCounts[field] = (tokenCounts[field] ?? 0) + count;
+    }
+    if (row.execution === "completed") success++;
+    if (row.execution !== "running") finished++;
+    if (row.accounting !== "posted") pending++;
+    else if (charge !== null) {
+      const amount = row.billing.postedMicroUsd;
+      charge = amount === null ? null : charge + amount;
+    }
+    if (row.tokens.output !== null && row.timing.generationMs) {
+      timedOutput += row.tokens.output;
+      generationMs += row.timing.generationMs;
+      totalMs += row.timing.totalMs ?? 0;
+    }
+  }
+
+  return {
+    count: rows.length, known, tokens, tokenCounts,
+    success, finished, charge, pending,
+    generation: tokensPerSecond(timedOutput, generationMs),
+    e2e: tokensPerSecond(timedOutput, totalMs),
+  };
 }
 
 export function supportSummary(record: RequestRecord, locale: Locale = defaultLocale): string {

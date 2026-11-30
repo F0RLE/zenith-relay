@@ -20,6 +20,9 @@ const page = { version: 1, partial: true, items: [event], next_before: null };
 test("operations pages require canonical ordered cursors and real saved counts", () => {
   expect(parseOperationsEvents({ ...page, items: [] })).toEqual({ items: [], partial: true, next: null });
   expect(parseOperationsEvents(page, "9007199254740994").items[0]?.count).toBe(2);
+  expect(parseOperationsEvents(page, "9223372036854775807").items[0]?.id).toBe(event.id);
+  for (const before of ["0", "09007199254740994", "9223372036854775808"])
+    expect(() => parseOperationsEvents(page, before)).toThrow("Invalid operations response");
   expect(() => parseOperationsEvents(page, event.id)).toThrow();
   expect(() => parseOperationsEvents({ ...page, items: [event, event] })).toThrow();
   expect(() => parseOperationsEvents({ ...page, items: [{ ...event, code: "job_recovered" }] })).toThrow();

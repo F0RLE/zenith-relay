@@ -1,12 +1,14 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import type { ReactNode, RefObject } from "react";
+import { observeOverlayPosition } from "../../../../../shared/frontend/observeOverlayPosition";
 import { CheckCheck, X } from "../../components/Icons";
+import { observeOutsideInteraction } from "../../components/observeOutsideInteraction";
 import { useLocale } from "../../i18n/LocaleProvider";
 import "./notifications.css";
 
-export function NotificationPopover({ anchor, unread, onRead, reading, onClose, children }: {
+export function NotificationPopover({ anchor, unread = 0, onRead, reading, onClose, children }: {
   anchor: RefObject<HTMLButtonElement | null>;
-  unread: number; onRead: () => void; reading?: boolean; onClose: () => void; children: ReactNode;
+  unread?: number; onRead?: () => void; reading?: boolean; onClose: () => void; children?: ReactNode;
 }) {
   const { t, locale } = useLocale();
   const panel = useRef<HTMLElement>(null);
@@ -29,33 +31,21 @@ export function NotificationPopover({ anchor, unread, onRead, reading, onClose, 
       root.style.visibility = "visible";
     };
     place();
-    const observer = new ResizeObserver(place);
-    observer.observe(root);
-    window.addEventListener("resize", place);
-    window.addEventListener("scroll", place, true);
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("resize", place);
-      window.removeEventListener("scroll", place, true);
-    };
+    return observeOverlayPosition(place, root);
   }, [anchor, locale]);
 
   useEffect(() => { closeButton.current?.focus({ preventScroll: true }); }, []);
   useEffect(() => {
-    const outside = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (!panel.current?.contains(target) && !anchor.current?.contains(target)) onClose();
-    };
     const escape = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
       anchor.current?.focus({ preventScroll: true });
       onClose();
     };
-    document.addEventListener("pointerdown", outside, true);
+    const stopDismissal = observeOutsideInteraction(onClose, [panel, anchor], { capture: true });
     document.addEventListener("keydown", escape, true);
     return () => {
-      document.removeEventListener("pointerdown", outside, true);
+      stopDismissal();
       document.removeEventListener("keydown", escape, true);
     };
   }, [anchor, onClose]);
@@ -69,13 +59,13 @@ export function NotificationPopover({ anchor, unread, onRead, reading, onClose, 
       {unread > 0 && <span className="notification-count" aria-label={unread === 1 ? t("notifications.oneNew")
         : t("notifications.unreadCount", { count: unread.toLocaleString(locale) })}>{unread.toLocaleString(locale)}</span>}</div>
       <div className="notification-panel-actions">
-        {unread > 0 && <button type="button" className="notification-mark-read" disabled={reading}
+        {unread > 0 && onRead && <button type="button" className="notification-mark-read" disabled={reading}
           aria-label={t("notifications.markAsRead")} data-relay-tooltip={t("notifications.readAll")}
           onClick={() => { closeButton.current?.focus({ preventScroll: true }); onRead(); }}><CheckCheck aria-hidden="true" /></button>}
         <button ref={closeButton} type="button" className="notification-close" aria-label={t("notifications.closeNotifications")}
           onClick={() => { anchor.current?.focus({ preventScroll: true }); onClose(); }}><X aria-hidden="true" /></button>
       </div>
     </header>
-    {children}
+    {children ?? <p className="notification-feed-state">{t("notifications.empty")}</p>}
   </section>;
 }

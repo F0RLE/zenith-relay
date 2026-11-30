@@ -1,3 +1,4 @@
+import { parseCatalogIdentity } from "./catalog";
 import { control, record } from "./control";
 
 export const statusStates = {
@@ -13,6 +14,7 @@ export interface StatusMetrics {
   operationalMs: number;
   requestMs: number;
   requests: number | null;
+  completed: number | null;
   latencyMs: number | null;
   latencySamples: number;
   cacheBps: number | null;
@@ -29,7 +31,7 @@ function metrics(v: unknown, expectedSpan: number): StatusMetrics {
   if (!record(v) || typeof v.state !== "string" || !Object.hasOwn(statusStates, v.state))
     throw new Error("Invalid model status");
   const spanMs = integer(v.span_ms), monitoredMs = integer(v.monitored_ms), operationalMs = integer(v.operational_ms);
-  const requestMs = integer(v.request_ms), requests = nullable(v.requests);
+  const requestMs = integer(v.request_ms), requests = nullable(v.requests), completed = nullable(v.completed);
   const latencyMs = nullable(v.latency_ms), latencySamples = integer(v.latency_samples);
   const cacheBps = nullable(v.cache_bps), cacheSamples = integer(v.cache_samples);
   const state = v.state as StatusState;
@@ -38,10 +40,11 @@ function metrics(v: unknown, expectedSpan: number): StatusMetrics {
     || (state === "operational") !== (spanMs > 0 && operationalMs === spanMs)
     || (state === "unavailable" && operationalMs !== 0)
     || (requests === null) !== (requestMs === 0) || (requests ?? 0) > 8192
+    || (completed === null) !== (requests === null) || (completed ?? 0) > (requests ?? 0)
     || cacheSamples > (requests ?? 0) || (cacheBps === null) !== (cacheSamples === 0) || (cacheBps ?? 0) > 10000
-    || latencySamples > (requests ?? 0) || (latencyMs === null) !== (latencySamples === 0) || (latencyMs ?? 0) > 90_000)
+    || latencySamples > (completed ?? 0) || (latencyMs === null) !== (latencySamples === 0) || (latencyMs ?? 0) > 90_000)
     throw new Error("Invalid model status coverage");
-  return { state, spanMs, monitoredMs, operationalMs, requestMs, requests, latencyMs, latencySamples, cacheBps, cacheSamples };
+  return { state, spanMs, monitoredMs, operationalMs, requestMs, requests, completed, latencyMs, latencySamples, cacheBps, cacheSamples };
 }
 
 export function parseModelStatus(data: unknown, hours: StatusHours) {
@@ -57,12 +60,13 @@ export function parseModelStatus(data: unknown, hours: StatusHours) {
   });
   const seen = new Set<string>();
   const items = data.items.map((row: unknown) => {
-    if (!record(row) || typeof row.model !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(row.model) ||
-      row.model.trim() !== row.model || seen.has(row.model) || !Array.isArray(row.history) || row.history.length !== windows.length)
+    if (!record(row) || !Array.isArray(row.history) || row.history.length !== windows.length)
       throw new Error("Invalid model status row");
-    seen.add(row.model);
+    const identity = parseCatalogIdentity(row);
+    if (seen.has(identity.model)) throw new Error("Invalid model status row");
+    seen.add(identity.model);
     const history = row.history;
-    return { model: row.model, metrics: metrics(row.metrics, span),
+    return { ...identity, metrics: metrics(row.metrics, span),
       intervals: windows.map((w, i) => ({ ...w, metrics: metrics(history[i], step) })) };
   });
   return { items, summary: metrics(data.summary, span * items.length) };

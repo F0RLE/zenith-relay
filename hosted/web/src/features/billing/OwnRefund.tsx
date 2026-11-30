@@ -4,13 +4,15 @@ import { ControlError } from "../../api/control";
 import { refundIsOpen, refundLabels, requestRefund } from "../../api/refunds";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
-import { formatMoney } from "../usage/model";
+import { customerWalletEntryPath } from "../app/routes";
+import { useFormatters } from "../../i18n/format";
 import "./refunds.css";
 
 export function OwnRefund({ payment, csrf, disabled, onUpdate }: {
   payment: TopUp; csrf: string; disabled: boolean; onUpdate: (p: TopUp) => void;
 }) {
-  const { t, locale } = useLocale();
+  const { t } = useLocale();
+  const { formatUsd: money } = useFormatters();
   const [editing, setEditing] = useState(false);
   const [input, setInput] = useState("");
   const [pending, setPending] = useState(false);
@@ -23,7 +25,6 @@ export function OwnRefund({ payment, csrf, disabled, onUpdate }: {
   const canRequest = payment.refundable > 0n && (!current || !refundIsOpen(current.state));
   const amount = parseCreditInput(input);
   const valid = amount !== null && amount > 0n && amount <= payment.refundable;
-  const money = (n: bigint) => `${formatMoney(n, 2, locale)} USD`;
 
   async function submit() {
     if (running.current || disabled || (!attempt.current && (!valid || amount === null))) return;
@@ -54,7 +55,7 @@ export function OwnRefund({ payment, csrf, disabled, onUpdate }: {
       {current && <span ref={status} tabIndex={-1} className="refund-state" data-state={current.state}>
         {t(refundLabels[current.state])} · {money(current.amount)}</span>}
       {current?.receipt && current.state === "succeeded" && <a className="entry-account-link checkout-receipt"
-        href={"/app/billing?id=" + current.receipt}>{t("refund.receipt")}</a>}
+        href={customerWalletEntryPath(current.receipt)}>{t("refund.receipt")}</a>}
       {canRequest && !editing && <button type="button" className="button refund-trigger" ref={trigger} disabled={disabled}
         onClick={() => { setEditing(true); requestAnimationFrame(() => field.current?.focus()); }}>{t("refund.request")}</button>}
     </div>
@@ -66,11 +67,11 @@ export function OwnRefund({ payment, csrf, disabled, onUpdate }: {
       </label>
       <small>{t("refund.limit", { amount: money(payment.refundable) })}</small>
       <div className="refund-actions">
-        <button type="button" className="key-button key-secondary" disabled={disabled || pending} onClick={() => {
+        <button type="button" className="button" disabled={disabled || pending} onClick={() => {
           setEditing(false); setProblem(undefined);
           requestAnimationFrame(() => trigger.current?.focus());
         }}>{t("common.cancel")}</button>
-        <button type="submit" className="key-button key-primary" disabled={disabled || pending || (!valid && !attempt.current)}>
+        <button type="submit" className="button primary-button" disabled={disabled || pending || (!valid && !attempt.current)}>
           {t(problem === "refund.unconfirmed" ? "common.retry" : "refund.sendRequest")}</button>
       </div>
     </form>}

@@ -1,26 +1,57 @@
 import { describe, expect, test } from "bun:test";
-import { customerPages, hostedPageUrl, ownerPages, readHostedRoute } from "../../src/features/app/routes";
+import { customerPageAt, customerPages, customerWalletEntryPath, hostedPageUrl, ownerAccountPages, ownerMainPages, ownerPages, readHostedRoute } from "../../src/features/app/routes";
 import { updateConnections } from "../../src/features/owner/model";
 import { previewSnapshot } from "../../src/preview/snapshot";
 
 describe("Hosted frontend routes", () => {
   test("customer status follows models and retains the legacy preview route", () => {
-    expect(customerPages.map(page => page.id)).toEqual(["overview", "usage", "models", "status", "keys", "billing"]);
+    expect(customerPages.map(page => page.id)).toEqual(["overview", "keys", "usage", "models", "status", "profile"]);
     expect(readHostedRoute(new URL("https://example.test/preview.html?page=status"))).toEqual({ area: "customer", page: "status", found: true });
     expect(hostedPageUrl("customer", "status", new URL("https://example.test/app/models")).pathname).toBe("/app/status");
   });
-  test("owner navigation includes notifications after usage and no retired route aliases", () => {
-    expect(ownerPages.map(page => page.id)).toEqual(["overview", "connections", "pools", "models", "usage", "notifications"]);
+  test("owner navigation keeps profile separate and does not restore retired route aliases", () => {
+    expect(ownerMainPages.map(page => page.id)).toEqual(["overview", "connections", "pools", "usage", "notifications"]);
+    expect(ownerAccountPages.map(page => page.id)).toEqual(["profile"]);
     for (const id of ["tariffs", "access", "customers", "payments", "operations", "audit"]) {
       expect(readHostedRoute(new URL(`https://example.test/admin/${id}`)).found).toBe(false);
     }
   });
   test("every canonical destination has a distinct area and page", () => {
-    for (const page of customerPages) expect(readHostedRoute(new URL(`https://example.test/app/${page.id}`))).toEqual({ area: "customer", page: page.id, found: true });
-    for (const page of ownerPages) expect(readHostedRoute(new URL(`https://example.test/admin/${page.id}`))).toEqual({ area: "owner", page: page.id, found: true });
+    for (const page of customerPages) {
+      const url = new URL(`https://example.test/app/${page.id}`);
+      expect(customerPageAt(url)).toBe(page.id);
+      expect(readHostedRoute(url)).toEqual({ area: "customer", page: page.id, found: true });
+    }
+    for (const page of ownerPages) expect(readHostedRoute(new URL(`https://example.test/admin/${page.id}`)))
+      .toEqual({ area: "owner", page: page.id, found: true, ...(page.id === "pools" && { poolTab: "members" }) });
+  });
+  test("old admin model bookmarks open the same Pool tab as the canonical route", () => {
+    for (const path of ["/admin/pools?tab=models", "/admin/models", "/admin/models/"]) {
+      expect(readHostedRoute(new URL(path, "https://example.test"))).toEqual({ area: "owner", page: "pools", found: true, poolTab: "models" });
+    }
+    expect(readHostedRoute(new URL("https://example.test/admin/pools?tab=unknown")).poolTab).toBe("members");
+  });
+  test("profile bookmarks keep receipt routes and section jumps reachable", () => {
+    const origin = "https://example.test";
+    for (const [path, profileSection] of [
+      [customerWalletEntryPath("entry"), undefined], ["/app/billing?id=entry", undefined],
+      ["/app/profile?tab=unsupported#unknown", undefined], ["/app/profile?tab=referrals", "referrals"],
+      ["/app/profile?tab=security", "security"], ["/app/overview?panel=account", "security"],
+      ["/app/profile?tab=security#balance", "balance"], ["/app/profile#security", "security"], ["/app/profile#account", "security"],
+      ["/app/profile?tab=account", "security"],
+      ["/preview.html?page=billing", undefined], ["/preview.html?page=profile&tab=security", "security"],
+    ] as const) {
+      const url = new URL(path, origin);
+      expect(readHostedRoute(url)).toEqual({ area: "customer", page: "profile", found: true, ...(profileSection ? { profileSection } : {}) });
+      expect(customerPageAt(url)).toBe(url.pathname.startsWith("/app/") ? "profile" : undefined);
+    }
+    expect(hostedPageUrl("customer", "profile", new URL("/app/billing?id=entry#bookmark", origin), "security").href)
+      .toBe(`${origin}/app/profile#security`);
+    expect(hostedPageUrl("customer", "profile", new URL("/preview.html?page=billing", origin), "referrals").href)
+      .toBe(`${origin}/preview.html?page=profile#referrals`);
   });
   test("unknown, local and cross-area destinations are not overview aliases", () => {
-    for (const path of ["/app/connections", "/app/local", "/admin/billing", "/admin/status", "/app/overview/private", "/administrator/overview", "/app/profiles", "/app/integrations"]) expect(readHostedRoute(new URL(`https://example.test${path}`)).found).toBe(false);
+    for (const path of ["/app/connections", "/app/local", "/admin/billing", "/admin/profile/security", "/admin/status", "/app/overview/private", "/administrator/overview", "/app/profiles", "/app/integrations"]) expect(readHostedRoute(new URL(`https://example.test${path}`)).found).toBe(false);
   });
   test("canonical links drop stale query and hash, legacy preview stays compatible", () => {
     expect(hostedPageUrl("customer", "keys", new URL("https://example.test/app/models?welcome=1#old")).href).toBe("https://example.test/app/keys");
@@ -66,12 +97,15 @@ describe("Hosted synthetic resource state", () => {
     expect(updateConnections(current, { type: "addMembers", ids: [] })).toBe(current);
   });
   test("trash and restore cannot silently reactivate a source", () => {
-    const trashed = updateConnections(connections, { type: "trash", id: connections[0]!.id });
-    expect(trashed[0]?.inPool).toBe(false);
+    const atMs = 1700000001234;
+    const trashed = updateConnections(connections, { type: "trash", id: connections[0]!.id, atMs });
+    expect(trashed[0]).toMatchObject({ trashed: true, trashedAtMs: atMs, inPool: false });
     const restored = updateConnections(trashed, { type: "restore", id: connections[0]!.id });
-    expect(restored[0]?.trashed).toBe(false);
-    expect(restored[0]?.inPool).toBe(false);
+    expect(restored[0]).toMatchObject({ trashed: false, inPool: false });
+    expect(restored[0]?.trashedAtMs).toBeUndefined();
     expect(updateConnections(trashed, { type: "pool", id: connections[0]!.id })[0]?.inPool).toBe(false);
+    expect(updateConnections(trashed, { type: "purge", ids: [connections[0]!.id, connections[1]!.id] })).toEqual(connections.slice(1));
+    expect(updateConnections(restored, { type: "purge", ids: [connections[0]!.id] })).toBe(restored);
   });
   test("reordering respects pool membership and does not mutate fixtures", () => {
     const first = connections[0]!.id;

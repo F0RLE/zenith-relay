@@ -1,30 +1,25 @@
-import { control, record, uuidText } from "./control";
+import { control, isUnixSeconds as timestamp, isUuid as uuid, record } from "./control";
+import { readOperationCursorPage, type OperationPageFilter } from "./cursorPage";
+
+export type KeyStatus = "active" | "paused" | "revoked" | "expired";
 
 export interface OwnKey {
-  id: string; name: string; prefix: string; status: "active" | "revoked" | "expired";
-  operation_id: string; replaces_key_id: string | null; expires_at_s: number;
+  id: string; name: string; prefix: string; status: KeyStatus;
+  operation_id: string; replaces_key_id: string | null; expires_at_s: number; last_request_at_s: number | null;
 }
-const uuid = (v: unknown): v is string => typeof v === "string" && uuidText.test(v);
 function masked(v: unknown): OwnKey {
   if (!record(v) || !uuid(v.id) || !uuid(v.operation_id) || !("replaces_key_id" in v)
     || (v.replaces_key_id !== null && !uuid(v.replaces_key_id)) || typeof v.name !== "string"
     || !v.name.trim() || [...v.name].length > 80 || v.prefix !== "rlk_" + v.id.replaceAll("-", "").slice(0,12)
-    || (v.status !== "active" && v.status !== "revoked" && v.status !== "expired")
-    || typeof v.expires_at_s !== "number" || !Number.isSafeInteger(v.expires_at_s) || v.expires_at_s <= 0 || v.expires_at_s > 253402300799
+    || (v.status !== "active" && v.status !== "paused" && v.status !== "revoked" && v.status !== "expired")
+    || !timestamp(v.expires_at_s) || (v.last_request_at_s !== null && !timestamp(v.last_request_at_s))
     || "secret" in v || "verifier" in v) throw new Error("Invalid masked key");
   return { id:v.id, name:v.name, prefix:v.prefix as string, status:v.status, operation_id:v.operation_id,
-    replaces_key_id:v.replaces_key_id, expires_at_s:v.expires_at_s };
+    replaces_key_id:v.replaces_key_id, expires_at_s:v.expires_at_s, last_request_at_s:v.last_request_at_s };
 }
-export async function readKeys(filter?: { before: string } | { operation_id: string }, signal?: AbortSignal) {
-  const data = await control("keys" + (filter ? "?" + new URLSearchParams(filter) : ""), signal ? { signal } : {});
-  if (!Array.isArray(data.keys) || data.keys.length > 32 || (data.next_before !== null && !uuid(data.next_before)))
-    throw new Error("Invalid key list");
-  const keys = data.keys.map(masked);
-  if (new Set(keys.map(k => k.id)).size !== keys.length
-    || (data.next_before !== null && data.next_before !== keys.at(-1)?.id)
-    || (filter && "operation_id" in filter && (keys.length > 1 || keys.some(k => k.operation_id !== filter.operation_id))))
-    throw new Error("Invalid key page");
-  return { keys, next: data.next_before };
+export async function readKeys(filter?: OperationPageFilter, signal?: AbortSignal) {
+  const { items: keys, next } = await readOperationCursorPage("key", filter, signal, masked, item => item.operation_id);
+  return { keys, next };
 }
 export async function issueKey(csrf: string, op: string, name: string, original: string | null) {
   const v = await control("keys", { method: "POST", headers: { "Content-Type":"application/json", "X-Relay-CSRF":csrf },
@@ -35,6 +30,13 @@ export async function issueKey(csrf: string, op: string, name: string, original:
   if (typeof v.secret !== "string" || !/^rlk_[a-f0-9]{32}\.[a-f0-9]{64}$/.test(v.secret)
     || !v.secret.startsWith(`rlk_${key.id.replaceAll("-", "")}.`)) throw new Error("Invalid new credential");
   return { key, secret:v.secret };
+}
+export async function setKeyPaused(csrf: string, id: string, paused: boolean) {
+  const v = await control("keys/" + encodeURIComponent(id), { method: "PATCH",
+    headers: { "Content-Type": "application/json", "X-Relay-CSRF": csrf }, body: JSON.stringify({ paused }) });
+  const key = masked(v.key);
+  if (key.id !== id || key.status !== (paused ? "paused" : "active")) throw new Error("Key state not confirmed");
+  return key;
 }
 export async function revokeKey(csrf: string, id: string) {
   const v = await control("keys/" + encodeURIComponent(id), { method:"DELETE", headers:{"X-Relay-CSRF":csrf} });

@@ -1,6 +1,7 @@
 import type { Rule } from "../../api/catalog";
 import type { Serving } from "../../api/connections";
 import type { PoolActivity } from "../../api/poolActivity";
+import { isOrderedPoolMode } from "../../api/poolRotation";
 
 export interface PoolMember {
   id: string;
@@ -42,7 +43,7 @@ export function livePoolActivity(view: PoolActivity | undefined, members: readon
 }
 
 export function liveMemberOrder(members: PoolMember[], view: PoolActivity | undefined) {
-  if (view?.strategy !== "failover") return members;
+  if (!view || !isOrderedPoolMode(view.strategy)) return members;
   const ranks = new Map(view.member_order.map((id, rank) => [id, rank]));
   const rank = (member: PoolMember) => ranks.get(member.id) ?? ranks.size;
   return [...members].sort((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id, "en"));

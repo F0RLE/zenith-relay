@@ -23,7 +23,7 @@ export async function checkCheckout({ a, b, secondA, owner, ownerRead, origin, a
     method_id, credit_micro_usd,
   })).quote;
   const confirmation = q => ({ quote_id: q.id, operation_id: crypto.randomUUID() });
-  const wallet = dollars => expect(a.locator(".entry-wallet dd")).toHaveText(dollars + " USD");
+  const wallet = dollars => expect(a.locator(".entry-wallet dd")).toHaveText(`$${dollars}`);
   const history = a.locator("#top-up-history");
   const readPayment = async id => (await get(a, "payments/" + id)).payment;
   const refresh = () => history.getByRole("button", { name: "Refresh payments" }).click();
@@ -57,7 +57,7 @@ export async function checkCheckout({ a, b, secondA, owner, ownerRead, origin, a
   const reviewHeading = a.getByRole("heading", { name: "Review top-up" });
   await expect(reviewHeading).toBeFocused();
   const totals = a.locator(".checkout-totals");
-  for (const [label, value] of [["Wallet credit", "10.00 USD"], ["Processing fee", "0.50 USD"], ["Total to pay", "10.50 USD"]])
+  for (const [label, value] of [["Wallet credit", "$10.00"], ["Processing fee", "$0.50"], ["Total to pay", "$10.50"]])
     await expect(totals.locator("div").filter({ hasText: label }).locator("dd")).toHaveText(value);
   expect(await a.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   const actions = await a.locator(".checkout-actions button").evaluateAll(bs => bs.map(b => b.getBoundingClientRect().top));
@@ -75,6 +75,13 @@ export async function checkCheckout({ a, b, secondA, owner, ownerRead, origin, a
     method_id: bank.id, credit_micro_usd: "12500000",
   });
   expect(rejectedChoice.status()).toBe(400);
+  for (const credit_micro_usd of ["0", "01000000", "+1000000", "9223372036854775808"]) {
+    const rejectedAmount = await request(a, "POST", "payments/quotes", {
+      method_id: card.id, credit_micro_usd,
+    });
+    expect(rejectedAmount.status(), credit_micro_usd).toBe(400);
+    expect((await rejectedAmount.json()).error.code).toBe("invalid_checkout");
+  }
   const invalidCsrf = await request(a, "POST", "payments/quotes", {
     method_id: card.id, credit_micro_usd: "10000000",
   }, acctB);
@@ -224,8 +231,8 @@ export async function checkCheckout({ a, b, secondA, owner, ownerRead, origin, a
   expect((await get(a, "payments")).items).toHaveLength(4);
   expect((await get(b, "account")).wallet.available_micro_usd).toBe("0");
   await history.getByRole("link", { name: "Wallet entry" }).click();
-  await expect(a).toHaveURL(origin + path + "?id=" + paid.receipt_id);
-  await expect(a.getByRole("listitem").filter({ hasText: "Credited" })).toHaveText(/10\.000000 USD/);
+  await expect(a).toHaveURL(origin + "/app/profile?id=" + paid.receipt_id);
+  await expect(a.getByRole("listitem").filter({ hasText: "Credited" })).toHaveText(/\$10\.00/);
   await a.goto(origin + "/app/overview");
   await a.setViewportSize({ width: 360, height: 760 });
   if (process.env.RELAY_CHECKOUT_SCREENSHOTS) {

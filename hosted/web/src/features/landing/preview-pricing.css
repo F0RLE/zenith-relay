@@ -1,0 +1,54 @@
+.pricing-preview .price-pager[data-kind="providers"] > span {
+  inline-size: 10ch;
+  overflow: clip;
+}
+/* The provider pages share one cell so the tallest table holds the frame in place. */
+.pricing-provider-viewport {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  overflow: clip;
+}
+.pricing-provider-slide { grid-area: 1 / 1; visibility: hidden; }
+.pricing-provider-slide[data-price-slide="current"] { visibility: visible; }
+
+/* Reserve a page of rows so a smaller provider doesn't move the controls. */
+@container pricing (width > 560px) {
+  .pricing-provider-viewport { min-block-size: calc(37px + 4 * 61px); }
+  @media (width > 700px) and (height > 900px) {
+    .pricing-preview[data-price-kind="text"] .pricing-provider-viewport { min-block-size: calc(37px + 10 * 45px); }
+  }
+}
+@container pricing (width <= 560px) {
+  .pricing-provider-viewport { min-block-size: 29rem; }
+}
+@media (width <= 700px), (height <= 900px) {
+  .pricing-preview[data-price-kind="text"] .pricing-preview-pagination { min-block-size: 44px; }
+}
+@container pricing (width <= 780px) {
+  .pricing-preview .pricing-context {
+    order: 1; flex-basis: 100%; flex-wrap: nowrap; justify-content: center; min-block-size: 44px;
+  }
+  .pricing-preview .pricing-context > button { max-inline-size: 50%; text-wrap: balance; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .pricing-provider-viewport[data-price-direction] {
+    --price-slide-travel: calc(100% + var(--space-4));
+    --price-slide-direction: 1;
+    --price-slide-timing: 360ms cubic-bezier(.36, 0, .32, 1);
+  }
+  .pricing-provider-viewport[data-price-direction="previous"] { --price-slide-direction: -1; }
+  .pricing-provider-viewport[data-price-direction] > [data-price-slide="current"] {
+    animation: pricing-provider-enter var(--price-slide-timing);
+  }
+  .pricing-provider-viewport[data-price-direction] > [data-price-slide="leaving"] {
+    animation: pricing-provider-leave var(--price-slide-timing);
+  }
+  @keyframes pricing-provider-enter {
+    from { transform: translateX(calc(var(--price-slide-travel) * var(--price-slide-direction))); }
+  }
+  @keyframes pricing-provider-leave {
+    from { visibility: visible; transform: none; }
+    to { visibility: visible; transform: translateX(calc(-1 * var(--price-slide-travel) * var(--price-slide-direction))); }
+  }
+}

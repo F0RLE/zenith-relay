@@ -1,26 +1,36 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { Layers2, ListMinus, ListPlus, Pause, Play, Plus, RefreshCw, RotateCcw, Search, SlidersHorizontal, Trash, Users } from "../../components/Icons";
+import { CircleAlert, CircleCheck, Cloud, Layers2, ListMinus, ListPlus, Pause, Play, Plus, RefreshCw, Search, SlidersHorizontal, Trash, UserRound, Users } from "../../components/Icons";
 import { Dialog } from "../../components/Dialog";
 import { OptionMenu } from "../../components/OptionMenu";
+import { ownerPoolTabs, type OwnerPoolTab } from "../app/routes";
 import type { CustomerModel } from "../models/ModelsPage";
+import { AccountLoginNotes, emptyLoginNotes, type LoginNotes } from "./AccountLoginNotes";
 import type { ConnectionAction, OwnerConnection } from "./model";
 import { OwnerResourceCard } from "./OwnerResourceCard";
+import { ConnectionCommandButton, ConnectionControls, type ConnectionFilter } from "./ConnectionControls";
+import { OwnerConnectionsHeader, useOwnerConnectionsTab } from "./OwnerConnectionsHeader";
 import { OwnerSectionHeader } from "./OwnerSectionHeader";
+import { ResourceAddButton } from "./ResourceAddButton";
 import { ResourceSelection } from "./ResourceSelection";
 import { OwnerResourceSummary } from "./OwnerResourceSummary";
 import { OwnerSourceDialog } from "./OwnerSourceDialog";
 import { OwnerPoolAddDialog } from "./OwnerPoolAddDialog";
 import { OwnerProxies } from "./OwnerProxies";
+import { PreviewAutomations } from "./PreviewAutomations";
+import { PreviewAccountImport } from "./PreviewAccountImport";
+import { makePreviewAccount, previewMethodForRoute, type PreviewAccount, type PreviewSignInMethod } from "./previewAccounts";
+import { PreviewConnectionSignIn, takePreviewSignInLink } from "./PreviewConnectionSignIn";
+import { PreviewConnectionTrash } from "./PreviewConnectionTrash";
+import { useResourceSelection } from "./useResourceSelection";
 import { OwnerPoolRotation } from "./OwnerPoolRotation";
 import { OwnerPoolMemberEditor } from "./OwnerPoolMemberEditor";
-import { OwnerPoolRuntime, OwnerPoolSpeedControl } from "./OwnerPoolRuntime";
-import { OwnerModelRulesView } from "./OwnerModelRules";
-import type { OwnerModelRules } from "./modelRules";
-import type { OwnerPoolSpeed } from "./OwnerPoolRuntime";
+import { OwnerPoolRuntime } from "./OwnerPoolRuntime";
+import { PreviewModelCatalog } from "./PreviewModelCatalog";
+import type { OwnerCatalogSettings } from "./modelRules";
 import { poolActivityKey, projectPoolActivity } from "./poolActivity";
 import type { OwnerPoolActivity } from "./poolActivity";
-import { movePoolRotationMember, reconcilePoolRotation } from "./poolRotation";
+import { movePoolRotationMember, reconcilePoolRotation, usesManualOrder } from "./poolRotation";
 import type { PoolRoutingPolicy } from "./poolRotation";
 import type { OwnerProxy } from "./proxyPresentation";
 import type { ResourceStat } from "./OwnerResourceSummary";
@@ -46,13 +56,13 @@ function BulkAction({ label, icon, disabled = false, danger = false, onClick }: 
   return <button type="button" className={`relay-button${danger ? " danger-button" : ""}`} aria-label={t(label)} data-relay-tooltip={t(label)} disabled={disabled} onClick={onClick}>{icon}<span>{t(label)}</span></button>;
 }
 
-function ResourceControls({ stats, accounts, nowMs, valuesVisible, onToggleValues, query, onQuery, filter, onFilter, options, visible, selected, onSelectAll, children, pool }: {
+function PoolResourceControls({ stats, accounts, nowMs, valuesVisible, onToggleValues, query, onQuery, filter, onFilter, options, visible, selected, onSelectAll, children, pool }: {
   stats: ResourceStat[]; accounts: OwnerConnection[]; nowMs: number; valuesVisible: boolean; onToggleValues: () => void;
   query: string; onQuery: (value: string) => void;
   filter: string; onFilter: (value: string) => void;
   options: { value: string; label: MessageKey }[];
   visible: number; selected: number; onSelectAll: () => void; children?: ReactNode;
-  pool?: { context: ReactNode; actions: ReactNode };
+  pool: { context: ReactNode; onRotate: () => void; onAdd: () => void };
 }) {
   const { t, locale } = useLocale();
   const controls = useRef<HTMLElement>(null);
@@ -63,127 +73,247 @@ function ResourceControls({ stats, accounts, nowMs, valuesVisible, onToggleValue
   useEffect(() => { if (searchOpen) searchRef.current?.focus(); }, [searchOpen]);
   useEffect(() => {
     if (previousSelected.current > 0 && selected === 0 && document.activeElement === document.body && controls.current?.getClientRects().length) {
-      controls.current.querySelector<HTMLInputElement>(pool && !searchOpen ? 'input[type="checkbox"]' : 'input[type="search"]')?.focus();
+      controls.current.querySelector<HTMLInputElement>(searchOpen ? 'input[type="search"]' : 'input[type="checkbox"]')?.focus();
     }
     previousSelected.current = selected;
   }, [selected]);
   return <section ref={controls} className="owner-resource-controls" aria-label={t("connections.manageConnections")}>
     <OwnerResourceSummary stats={stats} accounts={accounts} nowMs={nowMs} valuesVisible={valuesVisible} />
-    <div className={`owner-resource-toolbar${pool ? " owner-pool-toolbar" : ""}`}>
+    <div className="owner-resource-toolbar owner-pool-toolbar">
       <div className="owner-resource-selection">
         <ResourceSelection label={t("connections.selectAllVisibleConnections")} checked={visible > 0 && selected === visible} mixed={selected > 0 && selected < visible} disabled={!visible} onChange={onSelectAll} />
-        {selected ? <span role="status">{t("connections.selectedCount", { count: selected.toLocaleString(locale) })}</span> : pool?.context ?? <span>{t("connections.selectAll")}</span>}
+        {selected ? <span role="status">{t("connections.selectedCount", { count: selected.toLocaleString(locale) })}</span> : pool.context}
       </div>
       <div className="owner-resource-actions-slot" data-selecting={selected > 0 || undefined}>
-        {pool ? <div className="owner-pool-actions" inert={selected > 0} aria-hidden={selected > 0 || undefined}>
-          {pool.actions}
+        <div className="owner-pool-actions" inert={selected > 0} aria-hidden={selected > 0 || undefined}>
+          <button className="relay-icon-button" type="button" aria-haspopup="dialog" aria-label={t("pool.routingSettings")} data-relay-tooltip={t("pool.routingSettings")} onClick={pool.onRotate}><SlidersHorizontal aria-hidden="true" /></button>
           <button className="relay-icon-button" type="button" aria-label={t("pool.searchMembers")} data-relay-tooltip={t("pool.searchMembers")} aria-expanded={searchOpen} aria-controls={filterId} onClick={() => { if (searchOpen) { onQuery(""); onFilter("all"); } setSearchOpen(value => !value); }}><Search aria-hidden="true" /></button>
           <button className="relay-icon-button owner-values-toggle" type="button" aria-label={t("connections.showAccountEstimates")} data-relay-tooltip={t(valuesVisible ? "connections.hideAccountEstimates" : "connections.showAccountEstimates")} aria-pressed={valuesVisible} onClick={onToggleValues}><span aria-hidden="true">$</span></button>
           <span className="owner-disabled-action" tabIndex={0} data-relay-tooltip={t("connections.refreshUnavailable")}><button className="relay-icon-button" type="button" aria-label={t("connections.refreshConnections")} disabled><RefreshCw aria-hidden="true" /></button></span>
-        </div> : <div className="owner-resource-filters" inert={selected > 0} aria-hidden={selected > 0 || undefined}>
-          <label className="owner-resource-search"><Search aria-hidden="true" /><input type="search" aria-label={t("connections.searchConnections")} placeholder={t("connections.findAConnection")} value={query} onChange={event => onQuery(event.target.value)} /></label>
-          <OptionMenu label={t("connections.connectionState")} value={filter} onChange={onFilter} options={options.map(item => ({ ...item, label: t(item.label) }))} />
-          <button className="relay-icon-button owner-values-toggle" type="button" aria-label={t("connections.showAccountEstimates")} data-relay-tooltip={t(valuesVisible ? "connections.hideAccountEstimates" : "connections.showAccountEstimates")} aria-pressed={valuesVisible} onClick={onToggleValues}><span aria-hidden="true">$</span></button>
-          <span className="owner-disabled-action" tabIndex={0} data-relay-tooltip={t("connections.refreshUnavailable")}><button className="relay-icon-button" type="button" aria-label={t("connections.refreshConnections")} disabled><RefreshCw aria-hidden="true" /></button></span>
-        </div>}
+          <ResourceAddButton label={t("pool.addMember")} onClick={pool.onAdd} />
+        </div>
         {selected > 0 && <div className="owner-resource-bulk" role="group" aria-label={t("connections.actionsForSelectedConnections")}>{children}</div>}
       </div>
-      {pool && <div className="owner-pool-filter-row" id={filterId} hidden={!searchOpen} inert={selected > 0}>
+      <div className="owner-pool-filter-row" id={filterId} hidden={!searchOpen} inert={selected > 0}>
         <label className="owner-resource-search"><Search aria-hidden="true" /><input ref={searchRef} type="search" aria-label={t("connections.searchConnections")} placeholder={t("connections.findAConnection")} value={query} onChange={event => onQuery(event.target.value)} /></label>
         <OptionMenu label={t("connections.connectionState")} value={filter} onChange={onFilter} options={options.map(item => ({ ...item, label: t(item.label) }))} />
-      </div>}
+      </div>
     </div>
   </section>;
 }
 
-function useSelection(visible: OwnerConnection[]) {
-  const [ids, setIds] = useState<string[]>([]);
-  const selected = visible.filter(item => ids.includes(item.id));
-  return {
-    selected,
-    clear: () => setIds([]),
-    toggle: (id: string) => setIds(current => current.includes(id) ? current.filter(value => value !== id) : [...current, id]),
-    toggleAll: () => setIds(selected.length === visible.length ? [] : visible.map(item => item.id)),
-  };
+function matches(connection: OwnerConnection, query: string, models: CustomerModel[], locale: Locale, localize: (value: string) => string) {
+  return [connection.name, connection.source?.baseUrl, connection.account?.plan, connection.account?.route,
+    connection.family, localize(connection.family), ...connection.models.map(id => models.find(model => model.id === id)?.name ?? id)]
+    .join(" ").toLocaleLowerCase(locale).includes(query.trim().toLocaleLowerCase(locale));
 }
 
-function matches(connection: OwnerConnection, query: string, models: CustomerModel[], locale: Locale, localize: (value: string) => string) {
-  return `${connection.name} ${connection.source?.baseUrl ?? ""} ${connection.family} ${localize(connection.family)} ${connection.models.map(id => models.find(model => model.id === id)?.name ?? id).join(" ")}`.toLocaleLowerCase(locale).includes(query.trim().toLocaleLowerCase(locale));
+type AccountFacet = "plan" | "route";
+type AccountDialog =
+  | { kind: "add"; method?: PreviewSignInMethod }
+  | { kind: "import" }
+  | { kind: "notes" | "reauth"; id: string };
+const accountFacetLabel = (item: OwnerConnection, field: AccountFacet) => item.account?.[field]?.trim() ?? "";
+const facetValue = (label: string) => `value:${label}`;
+
+function accountFacetOptions(items: OwnerConnection[], field: AccountFacet, all: string, unknown: string, locale: Locale) {
+  const labels = [...new Set(items.map(item => accountFacetLabel(item, field)))];
+  labels.sort((a, b) => a && b ? a.localeCompare(b, locale) : Number(!a) - Number(!b));
+  return [{ value: "all", label: all }, ...labels.map(label => ({ value: facetValue(label), label: label || unknown }))];
 }
 
 export function ConnectionsPage({ connections, models, change, active = true, asOf, proxies = [], onProxiesChange }: ResourceProps) {
   const { t, locale, localize } = useLocale();
-  const [tab, setTab] = useState("account");
+  const [tab, selectTab] = useOwnerConnectionsTab(active);
   const [valuesVisible, setValuesVisible] = useState(true);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
-  const [dialog, setDialog] = useState<"add" | { id: string } | null>(null);
-  const [sourceEditor, setSourceEditor] = useState<{ id?: string; section?: "connection" | "models" } | null>(null);
-  const [name, setName] = useState("");
-  const [modelIds, setModelIds] = useState<string[]>([]);
+  const [planFilter, setPlanFilter] = useState("all");
+  const [authFilter, setAuthFilter] = useState("all");
+  const [groupByPlan, setGroupByPlan] = useState(false);
+  const [accountDialog, setAccountDialog] = useState<AccountDialog | null>(null);
+  const [importedCount, setImportedCount] = useState<number>();
+  const [accountNotes, setAccountNotes] = useState(() => new Map<string, LoginNotes>());
+  const [automationOpen, setAutomationOpen] = useState(false);
+  const [sourceEditor, setSourceEditor] = useState<{ id?: string } | null>(null);
   const [proxyImportOpen, setProxyImportOpen] = useState(false);
   const inventory = connections.filter(item => !item.trashed);
-  const visible = connections.filter(item => (tab === "trash" ? item.trashed : !item.trashed && item.kind === tab)
-    && matches(item, query, models, locale, localize)
-    && (filter === "all" || filter === "pool" && item.inPool || filter === "outside" && !item.inPool || filter === "paused" && item.paused));
-  const selection = useSelection(visible);
-  const detail = dialog && dialog !== "add" ? connections.find(item => item.id === dialog.id) : undefined;
-  useEffect(() => { if (!active) { setDialog(null); setSourceEditor(null); selection.clear(); } }, [active]);
-  function bulk(type: "pool" | "trash" | "restore", inPool?: boolean) {
-    for (const item of selection.selected) if (type !== "pool" || item.inPool !== inPool) change({ type, id: item.id });
+  const isAccount = tab === "accounts";
+  const kind = isAccount ? "account" : "api";
+  const items = inventory.filter(item => item.kind === kind);
+  const dialogAccount = accountDialog && "id" in accountDialog ? items.find(item => item.id === accountDialog.id) : undefined;
+  const reauthMethod = previewMethodForRoute(dialogAccount?.account?.route);
+  const planOptions = accountFacetOptions(items, "plan", t("connections.filterAll"), t("common.unknown"), locale);
+  const authOptions = accountFacetOptions(items, "route", t("connections.filterAll"), t("common.unknown"), locale);
+  const plan = isAccount && planOptions.some(option => option.value === planFilter) ? planFilter : "all";
+  const auth = isAccount && authOptions.some(option => option.value === authFilter) ? authFilter : "all";
+  const hasError = (item: OwnerConnection) => item.account?.quotaStatus === "failed" || item.account?.quotaStatus === "requires_reauth";
+  const inPoolCount = items.filter(item => item.inPool).length;
+  const errorCount = items.filter(hasError).length;
+  const visible = items.filter(item => matches(item, query, models, locale, localize)
+    && (filter === "all" || filter === "pool" && item.inPool || filter === "outside" && !item.inPool
+      || filter === "paused" && item.paused || filter === "errors" && hasError(item))
+    && (plan === "all" || plan === facetValue(accountFacetLabel(item, "plan")))
+    && (auth === "all" || auth === facetValue(accountFacetLabel(item, "route"))));
+  const selection = useResourceSelection(visible);
+  function resetFilters() {
+    setQuery(""); setFilter("all"); setPlanFilter("all"); setAuthFilter("all"); selection.clear();
+  }
+  useEffect(() => {
+    const method = active && tab === "accounts" ? takePreviewSignInLink() : undefined;
+    setAccountDialog(method ? { kind: "add", method } : null);
+    setImportedCount(undefined);
+    setSourceEditor(null); setProxyImportOpen(false); setAutomationOpen(false);
+    resetFilters();
+  }, [active, tab]);
+  useEffect(() => {
+    setAccountNotes(current => {
+      const remaining = new Map([...current].filter(([id]) => connections.some(item => item.id === id)));
+      return remaining.size === current.size ? current : remaining;
+    });
+  }, [connections]);
+  function closeAccountDialog() { setAccountDialog(null); }
+  function openAccountImport() {
+    setImportedCount(undefined);
+    setAccountDialog({ kind: "import" });
+  }
+  function addPreviewAccount(account: PreviewAccount) {
+    const connection = makePreviewAccount(account, models.map(model => model.id));
+    change({ type: "add", connection });
+    return connection.id;
+  }
+  function rememberNotes(id: string, notes: LoginNotes) {
+    setAccountNotes(current => {
+      const next = new Map(current);
+      if (Object.values(notes).some(Boolean)) next.set(id, notes);
+      else next.delete(id);
+      return next;
+    });
+  }
+  function changeFilter(setValue: (value: string) => void) {
+    return (value: string) => { setValue(value); selection.clear(); };
+  }
+  const stateOptions = [
+    { value: "all", label: t(isAccount ? "connections.filterAll" : "connections.allStates") },
+    { value: "pool", label: t("connections.inPool") },
+    { value: "outside", label: t("connections.outsidePool") },
+    ...(isAccount ? [{ value: "errors", label: t("connections.withErrors") }] : []),
+    { value: "paused", label: t("connections.disabled") },
+  ];
+  const filters: ConnectionFilter[] = [{
+    label: isAccount ? "nav.pool" : "connections.connectionState", value: filter, prefix: isAccount,
+    options: stateOptions, onChange: changeFilter(setFilter),
+  }];
+  if (isAccount) filters.push(
+    { label: "connections.subscription", value: plan, prefix: true, options: planOptions, onChange: changeFilter(setPlanFilter) },
+    { label: "connections.authFilter", value: auth, prefix: true, options: authOptions, onChange: changeFilter(setAuthFilter) },
+  );
+  const groups = isAccount && groupByPlan
+    ? planOptions.slice(1).map(option => ({ ...option, items: visible.filter(item => facetValue(accountFacetLabel(item, "plan")) === option.value) }))
+    : null;
+  function bulk(type: "pool" | "trash", inPool?: boolean) {
+    const atMs = Date.now();
+    for (const { id, inPool: member } of selection.selected) {
+      if (type === "trash") change({ type, id, atMs });
+      else if (member !== inPool) change({ type, id });
+    }
     selection.clear();
   }
+  const renderCard = (connection: OwnerConnection) => <OwnerResourceCard key={connection.id} connection={connection}
+    models={models} nowMs={Date.parse(asOf)} active={active} change={change} valuesVisible={valuesVisible}
+    selected={selection.selected.some(item => item.id === connection.id)} onSelect={() => selection.toggle(connection.id)}
+    onEditNotes={isAccount ? () => setAccountDialog({ kind: "notes", id: connection.id }) : undefined}
+    onSignInAgain={isAccount && previewMethodForRoute(connection.account?.route)
+      ? () => setAccountDialog({ kind: "reauth", id: connection.id }) : undefined}
+    onEditSource={() => setSourceEditor({ id: connection.id })} />;
   return <>
-    <OwnerSectionHeader title="nav.connections" group="connections.connectionType"
-      tabs={[["account", "connections.accounts"], ["api", "connections.apiProviders"], ["proxy", "ownerProxies.title"], ["trash", "connections.trash"]]}
-      tab={tab} select={id => { setTab(id); setFilter("all"); setDialog(null); setSourceEditor(null); setProxyImportOpen(false); selection.clear(); }}
-      action={<button className="relay-button primary" type="button" onClick={() => { if (tab === "proxy") { setProxyImportOpen(true); return; } if (tab !== "account") { setSourceEditor({}); return; } setName(""); setModelIds(models.map(model => model.id)); setDialog("add"); }}><Plus aria-hidden="true" />{t(tab === "proxy" ? "ownerProxies.import" : "connections.addConnection")}</button>} />
-    {tab === "proxy" ? <OwnerProxies entries={proxies} accounts={connections.filter(item => item.kind === "account" && !item.trashed)} onChange={onProxiesChange} active={active} importOpen={proxyImportOpen} onImportClose={() => setProxyImportOpen(false)} onImport={() => setProxyImportOpen(true)} /> : <>
-    <ResourceControls stats={[{ label: "connections.total", value: inventory.length, icon: <Users aria-hidden="true" /> }, { label: "connections.inPool", value: inventory.filter(item => item.inPool).length, icon: <Layers2 aria-hidden="true" /> }, { label: "connections.paused", value: inventory.filter(item => item.paused).length, icon: <Pause aria-hidden="true" /> }, { label: "connections.inTrash", value: connections.length - inventory.length, icon: <Trash aria-hidden="true" /> }]}
-      accounts={inventory} nowMs={Date.parse(asOf)} valuesVisible={valuesVisible} onToggleValues={() => setValuesVisible(value => !value)}
-      query={query} onQuery={value => { setQuery(value); selection.clear(); }} filter={filter} onFilter={value => { setFilter(value); selection.clear(); }}
-      options={tab === "trash" ? [{ value: "all", label: "connections.allStates" }] : [{ value: "all", label: "connections.allStates" }, { value: "pool", label: "connections.inPool" }, { value: "outside", label: "connections.outsidePool" }, { value: "paused", label: "connections.paused" }]}
-      visible={visible.length} selected={selection.selected.length} onSelectAll={selection.toggleAll}>
-      {tab === "trash" ? <BulkAction label="connections.restoreOutsidePool" icon={<RotateCcw aria-hidden="true" />} onClick={() => bulk("restore")} /> : <>
-        <BulkAction label="connections.addToPool" icon={<ListPlus aria-hidden="true" />} disabled={selection.selected.every(item => item.inPool)} onClick={() => bulk("pool", true)} />
-        <BulkAction label="connections.removeFromPool" icon={<ListMinus aria-hidden="true" />} disabled={selection.selected.every(item => !item.inPool)} onClick={() => bulk("pool", false)} />
-        <BulkAction label="connections.moveToTrash" icon={<Trash aria-hidden="true" />} danger onClick={() => bulk("trash")} />
-      </>}
-    </ResourceControls>
-    <div className="owner-resource-grid">{visible.map(connection => <OwnerResourceCard key={connection.id} connection={connection} models={models} nowMs={Date.parse(asOf)} active={active} change={change} valuesVisible={valuesVisible} selected={selection.selected.some(item => item.id === connection.id)} onSelect={() => selection.toggle(connection.id)} onDetails={() => setDialog({ id: connection.id })} onEditSource={() => setSourceEditor({ id: connection.id })} onSourceModels={connection.trashed ? undefined : () => setSourceEditor({ id: connection.id, section: "models" })} />)}</div>
-    {!visible.length && <p className="owner-resource-empty" role="status">{t(query || filter !== "all" ? "connections.noConnectionsFound" : tab === "trash" ? "connections.trashIsEmpty" : "connections.noSavedConnections")}</p>}
+    <OwnerConnectionsHeader tab={tab} select={selectTab}
+      accountActions={{
+        openImport: openAccountImport,
+        openSignIn: () => setAccountDialog({ kind: "add" }),
+      }}
+      action={tab === "proxies" ? <button className="relay-button primary" type="button" aria-haspopup="dialog" onClick={() => setProxyImportOpen(true)}><Plus aria-hidden="true" />{t("ownerProxies.import")}</button>
+        : tab === "automations" ? <button className="relay-button primary" type="button" aria-haspopup="dialog" onClick={() => setAutomationOpen(true)}><Plus aria-hidden="true" />{t("automations.add")}</button> : null} />
+    {tab === "proxies" && <OwnerProxies entries={proxies} accounts={inventory.filter(item => item.kind === "account")} onChange={onProxiesChange}
+      active={active} importOpen={proxyImportOpen} onImportClose={() => setProxyImportOpen(false)} onImport={() => setProxyImportOpen(true)} />}
+    {tab === "trash" && <PreviewConnectionTrash connections={connections} change={change} active={active} />}
+    <PreviewAutomations connections={connections} active={active && tab === "automations"}
+      adding={automationOpen} onCloseAdd={() => setAutomationOpen(false)} />
+    {(isAccount || tab === "api") && <>
+      {isAccount && <p className="sr-only" role="status">{importedCount === undefined ? "" :
+        t("connections.importDone", { count: importedCount.toLocaleString(locale) })}</p>}
+      <ConnectionControls stats={[
+        { label: "connections.total", value: items.length, icon: isAccount ? <UserRound /> : <Cloud /> },
+        { label: "connections.inPool", value: inPoolCount, icon: <CircleCheck data-tone={inPoolCount ? "ready" : undefined} /> },
+        { label: "connections.withErrors", value: errorCount, icon: <CircleAlert data-tone={errorCount ? "error" : undefined} /> },
+        { label: "connections.disabled", value: items.filter(item => item.paused).length, icon: <Pause /> },
+      ]} query={query} onQuery={changeFilter(setQuery)} filters={filters}
+        addAction={!isAccount && <ResourceAddButton variant="primary" label={t("connections.addSource")} onClick={() => setSourceEditor({})} />}
+        tools={<>
+          {isAccount && <ConnectionCommandButton label="connections.groupBySubscription" icon={<Layers2 />}
+            pressed={groupByPlan} onClick={() => setGroupByPlan(value => !value)} />}
+          <ConnectionCommandButton label={isAccount ? "connections.showAccountEstimates" : "connections.showSourceEstimates"}
+            hint={isAccount ? valuesVisible ? "connections.hideAccountEstimates" : "connections.showAccountEstimates"
+              : valuesVisible ? "connections.hideSourceEstimates" : "connections.showSourceEstimates"}
+            icon={<span aria-hidden="true">$</span>} pressed={valuesVisible} onClick={() => setValuesVisible(value => !value)} />
+          <span className="owner-disabled-action" tabIndex={0}
+            data-relay-tooltip={t(isAccount ? "connections.quotaRefreshUnavailable" : "connections.refreshUnavailable")}>
+            <ConnectionCommandButton label="connections.refreshConnections" icon={<RefreshCw />} disabled />
+          </span>
+        </>}
+        selection={{ visible: visible.length, count: selection.selected.length, toggleAll: selection.toggleAll, clear: selection.clear,
+          actions: <>
+            <ConnectionCommandButton label="connections.addToPool" icon={<ListPlus />}
+              disabled={selection.selected.every(item => item.inPool)} onClick={() => bulk("pool", true)} />
+            <ConnectionCommandButton label="connections.removeFromPool" icon={<ListMinus />}
+              disabled={selection.selected.every(item => !item.inPool)} onClick={() => bulk("pool", false)} />
+            <ConnectionCommandButton label="connections.moveToTrash" icon={<Trash />} danger onClick={() => bulk("trash")} />
+          </>,
+        }} />
+      <div className="owner-resource-grid">{groups ? groups.filter(group => group.items.length).map(group => <Fragment key={group.value}>
+        <h2 className="owner-connection-plan-heading">{group.label} <span>{group.items.length.toLocaleString(locale)}</span></h2>
+        {group.items.map(renderCard)}
+      </Fragment>) : visible.map(renderCard)}</div>
+      {!visible.length && <p className="owner-resource-empty" role="status">{t(items.length ? "connections.noConnectionsFound" : "connections.noSavedConnections")}</p>}
     </>}
-    {dialog === "add" && <Dialog title={t("connections.addConnection")} onClose={() => setDialog(null)}><form className="demo-form" onSubmit={event => {
-      event.preventDefault(); if (!name.trim() || !modelIds.length) return;
-      change({ type: "add", connection: { id: crypto.randomUUID(), name: name.trim(), kind: "account", family: "common.account", models: modelIds, inPool: false, paused: false, trashed: false } });
-      setTab("account"); setQuery(""); setFilter("all"); selection.clear(); setDialog(null);
-    }}>
-      <label>{t("common.name")}<input required data-initial-focus maxLength={80} value={name} onChange={event => setName(event.target.value)} /></label>
-      <fieldset className="hosted-fieldset"><legend>{t("nav.models")}</legend>{models.map(model => <label className="checkbox-row" key={model.id}><input type="checkbox" checked={modelIds.includes(model.id)} onChange={event => setModelIds(current => event.target.checked ? [...current, model.id] : current.filter(id => id !== model.id))} />{model.name}</label>)}</fieldset>
-      <button type="submit" className="button primary-button" disabled={!name.trim() || !modelIds.length}>{t("common.add")}</button>
-    </form></Dialog>}
-    {sourceEditor && <OwnerSourceDialog connection={connections.find(item => item.id === sourceEditor.id)} initialSection={sourceEditor.section} change={action => { change(action); setTab("api"); setQuery(""); setFilter("all"); selection.clear(); }} onClose={() => setSourceEditor(null)} />}
-    {detail && <Dialog title={detail.name} onClose={() => setDialog(null)}>
-      <dl className="detail-list"><div><dt>{t("connections.source")}</dt><dd>{localize(detail.family)}</dd></div><div><dt>{t("nav.models")}</dt><dd>{detail.models.map(id => models.find(model => model.id === id)?.name ?? id).join(", ")}</dd></div><div><dt>{t("nav.pool")}</dt><dd>{t(detail.inPool ? "connections.participating" : "connections.notParticipating")}</dd></div></dl>
-      <p className="form-note">{t("connections.detailsUnavailable")}</p>
-      <div className="button-row">{detail.trashed ? <button className="button" type="button" onClick={() => { change({ type: "restore", id: detail.id }); setDialog(null); }}>{t("connections.restoreOutsidePool")}</button> : <>
-        <button className="button" type="button" onClick={() => { change({ type: "pool", id: detail.id }); setDialog(null); }}>{t(detail.inPool ? "connections.removeFromPool" : "connections.addToPool")}</button>
-        <button className="button" type="button" onClick={() => { change({ type: "pause", id: detail.id }); setDialog(null); }}>{t(detail.paused ? "connections.resume" : "connections.pause")}</button>
-        <button className="button danger-button" type="button" onClick={() => { change({ type: "trash", id: detail.id }); setDialog(null); }}>{t("connections.moveToTrash")}</button>
-      </>}</div>
-    </Dialog>}
+    {active && isAccount && accountDialog?.kind === "add" &&
+      <PreviewConnectionSignIn initialMethod={accountDialog.method} initialFormOpen={!!accountDialog.method} onClose={closeAccountDialog}
+        onComplete={({ notes, ...account }) => {
+          rememberNotes(addPreviewAccount(account), notes);
+          resetFilters();
+          closeAccountDialog();
+        }} />}
+    {active && isAccount &&
+      <PreviewAccountImport existing={connections} open={accountDialog?.kind === "import"} onOpen={openAccountImport}
+        onClose={closeAccountDialog} onImport={accounts => {
+        for (const account of accounts) addPreviewAccount(account);
+        setImportedCount(accounts.length);
+        resetFilters();
+        closeAccountDialog();
+      }} />}
+    {active && isAccount && accountDialog?.kind === "notes" && dialogAccount &&
+      <Dialog className="owner-account-notes" title={t("connections.notes")} onClose={closeAccountDialog}>
+        <AccountLoginNotes notes={accountNotes.get(dialogAccount.id) ?? emptyLoginNotes} initialFocus
+          onChange={notes => rememberNotes(dialogAccount.id, notes)} />
+      </Dialog>}
+    {active && isAccount && accountDialog?.kind === "reauth" && dialogAccount && reauthMethod &&
+      <PreviewConnectionSignIn key={dialogAccount.id} target={{ name: dialogAccount.name, method: reauthMethod,
+        notes: accountNotes.get(dialogAccount.id) ?? emptyLoginNotes, onNotesChange: notes => rememberNotes(dialogAccount.id, notes) }}
+        onClose={closeAccountDialog} onComplete={closeAccountDialog} />}
+    {active && tab === "api" && sourceEditor && <OwnerSourceDialog connection={connections.find(item => item.id === sourceEditor.id)} catalogModels={models} change={action => { change(action); resetFilters(); }} onClose={() => setSourceEditor(null)} />}
   </>;
 }
 
-export function PoolPage({ connections, models, change, active = true, asOf, poolActivity, modelRules, onModelRulesChange, modelDisplayOrder, onModelOrderChange }: ResourceProps & { modelRules: OwnerModelRules; onModelRulesChange: (rules: OwnerModelRules) => void; modelDisplayOrder: string[]; onModelOrderChange: (order: string[]) => void }) {
+export function PoolPage({ connections, models, change, active = true, asOf, poolActivity, tab, onTabChange, catalogSettings, onCatalogSettingsChange }: ResourceProps & {
+  tab: OwnerPoolTab; onTabChange: (tab: OwnerPoolTab) => void;
+  catalogSettings: OwnerCatalogSettings; onCatalogSettingsChange: (settings: OwnerCatalogSettings) => void;
+}) {
   const { t, locale, localize } = useLocale();
-  const [tab, setTab] = useState<"members" | "models">("members");
   const [rotationOpen, setRotationOpen] = useState(false);
-  const [serviceTier, setServiceTier] = useState<OwnerPoolSpeed>("standard");
   const [valuesVisible, setValuesVisible] = useState(true);
   const [add, setAdd] = useState(false);
   const [memberEditorId, setMemberEditorId] = useState<string | null>(null);
-  const [sourceEditor, setSourceEditor] = useState<{ id: string; section?: "connection" | "models" } | null>(null);
+  const [sourceEditor, setSourceEditor] = useState<{ id: string } | null>(null);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
   const [rotationPolicy, setRotationPolicy] = useState<PoolRoutingPolicy>(() => reconcilePoolRotation({ version: 3, mode: "automatic", members: [] }, connections));
@@ -196,7 +326,7 @@ export function PoolPage({ connections, models, change, active = true, asOf, poo
   const candidates = connections.filter(connection => !connection.inPool && !connection.trashed);
   const activity = projectPoolActivity(members, poolActivity);
   const visible = members.filter(item => matches(item, query, models, locale, localize) && (filter === "all" || filter === "paused" && item.paused || filter === "enabled" && !item.paused));
-  const selection = useSelection(visible);
+  const selection = useResourceSelection(visible);
   const editedMember = members.find(member => member.id === memberEditorId && member.kind === "account");
   useEffect(() => { if (!active) { setAdd(false); setRotationOpen(false); setSourceEditor(null); setMemberEditorId(null); selection.clear(); } }, [active]);
   function bulk(type: "pool" | "pause", paused?: boolean) {
@@ -212,13 +342,15 @@ export function PoolPage({ connections, models, change, active = true, asOf, poo
     });
   }
   return <>
-    <header className="relay-page-header relay-workspace-header"><h1>{t("nav.pool")}</h1>
-      <div className="relay-page-navigation"><div className="relay-tabs" role="group" aria-label={t("nav.pool")}>{(["members", "models"] as const).map(value => <button key={value} type="button" className={tab === value ? "active" : ""} aria-pressed={tab === value} onClick={() => { setTab(value); selection.clear(); }}>{t(value === "members" ? "pool.members" : "modelRules.title")}</button>)}</div></div>
-      {tab === "members" && <div className="relay-page-actions"><button type="button" className="relay-button primary" onClick={() => setAdd(true)}><Plus aria-hidden="true" />{t("pool.addMember")}</button></div>}
-    </header>
+    <OwnerSectionHeader title="nav.pool" group="pool.poolSection" tabs={ownerPoolTabs} tab={tab}
+      select={next => { onTabChange(next); selection.clear(); }} />
     <div hidden={tab !== "members"}>
-      <ResourceControls stats={[{ label: "pool.memberCount", value: members.length, icon: <Users aria-hidden="true" /> }, { label: "pool.enabled", value: members.filter(item => !item.paused).length, icon: <Play aria-hidden="true" /> }, { label: "connections.paused", value: members.filter(item => item.paused).length, icon: <Pause aria-hidden="true" /> }, { label: "connections.outsidePool", value: candidates.length, icon: <ListMinus aria-hidden="true" /> }]}
-        pool={{ context: <OwnerPoolRuntime activity={activity} mode={currentRotation.mode} />, actions: <><OwnerPoolSpeedControl value={serviceTier} onChange={setServiceTier} /><button className="relay-icon-button" type="button" aria-haspopup="dialog" aria-label={t("pool.routingSettings")} data-relay-tooltip={t("pool.routingSettings")} onClick={() => setRotationOpen(true)}><SlidersHorizontal aria-hidden="true" /></button></> }}
+      <PoolResourceControls stats={[{ label: "pool.memberCount", value: members.length, icon: <Users aria-hidden="true" /> }, { label: "pool.enabled", value: members.filter(item => !item.paused).length, icon: <Play aria-hidden="true" /> }, { label: "connections.paused", value: members.filter(item => item.paused).length, icon: <Pause aria-hidden="true" /> }, { label: "connections.outsidePool", value: candidates.length, icon: <ListMinus aria-hidden="true" /> }]}
+        pool={{
+          context: <OwnerPoolRuntime activity={activity} mode={currentRotation.mode} />,
+          onRotate: () => setRotationOpen(true),
+          onAdd: () => setAdd(true),
+        }}
         accounts={members} nowMs={Date.parse(asOf)} valuesVisible={valuesVisible} onToggleValues={() => setValuesVisible(value => !value)}
         query={query} onQuery={value => { setQuery(value); selection.clear(); }} filter={filter} onFilter={value => { setFilter(value); selection.clear(); }}
         options={[{ value: "all", label: "connections.allStates" }, { value: "enabled", label: "pool.enabled" }, { value: "paused", label: "connections.paused" }]}
@@ -226,17 +358,18 @@ export function PoolPage({ connections, models, change, active = true, asOf, poo
         <BulkAction label="connections.pause" icon={<Pause aria-hidden="true" />} disabled={selection.selected.every(item => item.paused)} onClick={() => bulk("pause", true)} />
         <BulkAction label="connections.resume" icon={<Play aria-hidden="true" />} disabled={selection.selected.every(item => !item.paused)} onClick={() => bulk("pause", false)} />
         <BulkAction label="connections.removeFromPool" icon={<ListMinus aria-hidden="true" />} onClick={() => bulk("pool")} />
-      </ResourceControls>
-      <div className="owner-resource-grid">{visible.map(member => {
+      </PoolResourceControls>
+      <div className="owner-resource-grid owner-pool-grid">{visible.map(member => {
         const index = members.findIndex(item => item.id === member.id);
-        return <OwnerResourceCard key={member.id} connection={member} models={models} nowMs={Date.parse(asOf)} active={active} change={changePool} valuesVisible={valuesVisible} position={index} totalMembers={members.length} allowReorder={currentRotation.mode !== "automatic"} currentRequests={activity.memberRequests.get(poolActivityKey(member)) ?? 0} selected={selection.selected.some(item => item.id === member.id)} onSelect={() => selection.toggle(member.id)} onEditMember={() => setMemberEditorId(member.id)} onEditSource={() => setSourceEditor({ id: member.id })} onSourceModels={() => setSourceEditor({ id: member.id, section: "models" })} />;
+        return <OwnerResourceCard key={member.id} connection={member} models={models} nowMs={Date.parse(asOf)} active={active} change={changePool} valuesVisible={valuesVisible} position={index} totalMembers={members.length} allowReorder={usesManualOrder(currentRotation.mode)} currentRequests={activity.memberRequests.get(poolActivityKey(member)) ?? 0} selected={selection.selected.some(item => item.id === member.id)} onSelect={() => selection.toggle(member.id)} onEditMember={() => setMemberEditorId(member.id)} onEditSource={() => setSourceEditor({ id: member.id })} />;
       })}</div>
       {!visible.length && <p className="owner-resource-empty" role="status">{t(query || filter !== "all" ? "pool.noMembersFound" : "pool.empty")}</p>}
     </div>
-    <div hidden={tab !== "models"}><OwnerModelRulesView models={models} connections={connections} rules={modelRules} onChange={onModelRulesChange} displayOrder={modelDisplayOrder} onOrderChange={onModelOrderChange} active={active && tab === "models"} /></div>
-    {rotationOpen && <Dialog title={t("pool.routingSettings")} className="owner-rotation-dialog" onClose={() => setRotationOpen(false)}><OwnerPoolRotation embedded policy={currentRotation} connections={connections} onChange={setRotationPolicy} /></Dialog>}
+    <div hidden={tab !== "models"}><PreviewModelCatalog models={models} connections={connections}
+      settings={catalogSettings} update={onCatalogSettingsChange} active={active && tab === "models"} /></div>
+    {rotationOpen && <Dialog title={t("pool.routingSettings")} className="owner-rotation-dialog" onClose={() => setRotationOpen(false)}><OwnerPoolRotation policy={currentRotation} connections={connections} onChange={setRotationPolicy} /></Dialog>}
     {editedMember && <OwnerPoolMemberEditor key={editedMember.id} member={editedMember} change={change} onClose={() => setMemberEditorId(null)} />}
-    {sourceEditor && <OwnerSourceDialog connection={connections.find(item => item.id === sourceEditor.id)} initialSection={sourceEditor.section} change={change} onClose={() => setSourceEditor(null)} />}
+    {sourceEditor && <OwnerSourceDialog connection={connections.find(item => item.id === sourceEditor.id)} catalogModels={models} change={change} onClose={() => setSourceEditor(null)} />}
     {add && <OwnerPoolAddDialog connections={connections} change={change} onClose={() => setAdd(false)} onAdded={() => { setQuery(""); setFilter("all"); selection.clear(); setAdd(false); }} />}
   </>;
 }

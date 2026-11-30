@@ -8,6 +8,8 @@ test("language navigation replaces only bell and theme in the same header row wi
   const bell = header.locator(".notification-button");
   const theme = header.locator('[data-language-companion]').last();
   const balance = header.locator(".hosted-balance");
+  await expect(picker.locator(".language-code")).toHaveText("RU");
+  await expect(header.locator(".language-flag")).toHaveCount(0);
   const before = { header: await header.boundingBox(), bell: await bell.boundingBox(), theme: await theme.boundingBox(), balance: await balance.boundingBox() };
   await picker.click();
   const list = header.getByRole("listbox", { name: "Язык", exact: true });
@@ -33,20 +35,21 @@ test("language navigation replaces only bell and theme in the same header row wi
   expect(box.height).toBe(before.bell!.height);
   await rail.getByRole("button", { name: /^Следующий язык:/ }).click();
   await expect(list.getByRole("option", { name: "English", exact: true })).toHaveAttribute("aria-selected", "true");
-  await page.screenshot({ path: testInfo.outputPath("header-inline-flags.png") });
+  await expect(list.getByRole("option")).toHaveText("EN");
+  await page.screenshot({ path: testInfo.outputPath("header-inline-language.png") });
   await list.getByRole("option", { name: "English", exact: true }).click();
   await expect(list).toBeHidden();
   await expect(bell).toBeVisible();
   await expect(theme).toBeVisible();
   await expect(picker).toBeFocused();
-  await expect(picker.locator(".language-flag")).toHaveAttribute("data-locale", "en");
+  await expect(picker.locator(".language-code")).toHaveAttribute("data-locale", "en");
   expect(await header.boundingBox()).toEqual(before.header);
   await expect(page.locator(".hosted-app")).toHaveAttribute("lang", "en");
   await page.reload();
-  await expect(picker.locator(".language-flag")).toHaveAttribute("data-locale", "en");
+  await expect(picker.locator(".language-code")).toHaveAttribute("data-locale", "en");
 });
 
-test("wheel previews flags in both directions without committing or scrolling the page", async ({ page }) => {
+test("wheel previews languages in both directions without committing or scrolling the page", async ({ page }) => {
   const picker = page.locator(".language-roller-trigger");
   const content = page.locator(".relay-content");
   await picker.click();
@@ -67,7 +70,7 @@ test("wheel previews flags in both directions without committing or scrolling th
   await expect(list.getByRole("option", { name: "简体中文", exact: true })).toHaveAttribute("aria-selected", "true");
   await page.keyboard.press("Escape");
   await expect(picker).toBeFocused();
-  await expect(picker.locator(".language-flag")).toHaveAttribute("data-locale", "ru");
+  await expect(picker.locator(".language-code")).toHaveAttribute("data-locale", "ru");
   await picker.click();
   await list.hover();
   await page.mouse.wheel(0, 100);
@@ -125,10 +128,9 @@ test("inline navigation retains reduced motion, high contrast and stable geometr
     await expect(arrow).toHaveCSS("transition-duration", "0s");
     expect(await arrow.evaluate(el => getComputedStyle(el).color !== getComputedStyle(el.parentElement!).backgroundColor)).toBe(true);
   }
-  for (const flag of await list.locator(".language-flag").all()) {
-    expect(await flag.evaluate(el => getComputedStyle(el).transitionDuration.split(",").every(value => parseFloat(value) <= .08))).toBe(true);
-    await expect(flag).toHaveCSS("transform", "none");
-    await expect(flag).toHaveCSS("forced-color-adjust", "none");
+  for (const code of await list.locator(".language-code").all()) {
+    expect(await code.evaluate(el => getComputedStyle(el).transitionDuration.split(",").every(value => parseFloat(value) <= .08))).toBe(true);
+    await expect(code).toHaveCSS("transform", "none");
   }
   for (const width of [320, 390, 768, 1440]) {
     await page.setViewportSize({ width, height: 844 });
@@ -143,7 +145,7 @@ test("inline navigation retains reduced motion, high contrast and stable geometr
   await expect(picker).toBeFocused();
 });
 
-test("rolling preserves flag identity and closing keeps an inert exit transition", async ({ page }) => {
+test("rolling preserves option identity and closing keeps an inert exit transition", async ({ page }) => {
   const picker = page.locator(".language-roller-trigger");
   const header = page.locator(".hosted-tools");
   await expect(picker).toBeVisible();
@@ -170,7 +172,7 @@ test("rolling preserves flag identity and closing keeps an inert exit transition
   expect(await header.boundingBox()).toEqual(before);
 });
 
-test("rapid reversals and reopen settle on the committed flag without changing header size", async ({ page }) => {
+test("rapid reversals and reopen settle on the committed language without changing header size", async ({ page }) => {
   const picker = page.locator(".language-roller-trigger");
   const header = page.locator(".hosted-tools");
   await expect(picker).toBeVisible();
@@ -203,9 +205,9 @@ test("touch users can browse and confirm languages with forty-four pixel targets
     const page = await context.newPage();
     for (const width of [320, 390, 1024]) {
       await page.setViewportSize({ width, height: 844 });
-      await page.goto("/admin/overview");
+      await page.goto("/app/overview");
       const picker = page.locator(".language-roller-trigger");
-      const committed = await picker.locator(".language-flag").getAttribute("data-locale");
+      const committed = await picker.locator(".language-code").getAttribute("data-locale");
       const choices = ["ru", "en", "zh-CN"];
       const nextLocale = choices[(choices.indexOf(committed!) + 1) % choices.length];
       await picker.tap();
@@ -215,10 +217,10 @@ test("touch users can browse and confirm languages with forty-four pixel targets
         await expect(control).toHaveCSS("height", "44px");
       }
       await page.locator('.language-roller-step[data-direction="next"]').tap();
-      await expect(list.getByRole("option").locator(".language-flag")).toHaveAttribute("data-locale", nextLocale!);
+      await expect(list.getByRole("option").locator(".language-code")).toHaveAttribute("data-locale", nextLocale!);
       await expect(page.locator("html")).toHaveAttribute("lang", committed!);
       await list.getByRole("option").tap();
-      await expect(picker.locator(".language-flag")).toHaveAttribute("data-locale", nextLocale!);
+      await expect(picker.locator(".language-code")).toHaveAttribute("data-locale", nextLocale!);
       await expect(page.locator(".notification-button")).toBeVisible();
     }
   } finally { await context.close(); }
@@ -248,13 +250,13 @@ test("visible arrows preview both directions and retain wheel browsing across th
   await expect(async () => {
     expect(await list.evaluate(el => {
       const viewport = el.getBoundingClientRect();
-      return [...el.querySelectorAll('[data-outside] .language-flag')].every(flag => {
-        const bounds = flag.getBoundingClientRect();
+      return [...el.querySelectorAll('[data-outside] .language-code')].every(code => {
+        const bounds = code.getBoundingClientRect();
         return bounds.right <= viewport.left || bounds.left >= viewport.right;
       });
     })).toBe(true);
   }).toPass({ timeout: 3_000 });
   await page.keyboard.press("Escape");
   await expect(rail.getByRole("button")).toHaveCount(0);
-  await expect(page.locator(".language-roller-trigger .language-flag")).toHaveAttribute("data-locale", "ru");
+  await expect(page.locator(".language-roller-trigger .language-code")).toHaveAttribute("data-locale", "ru");
 });

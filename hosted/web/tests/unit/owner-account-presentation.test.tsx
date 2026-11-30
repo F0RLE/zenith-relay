@@ -3,8 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { OwnerAccountBody } from "../../src/features/owner/OwnerAccountBody";
 import { ownerAccountTotals, ownerAccountValue, ownerQuotaPercent, ownerQuotaWindows, ownerRemainingTime } from "../../src/features/owner/accountPresentation";
 import { previewOwnerAccount } from "../../src/preview/ownerAccounts";
-import { buildAccountValueProjection, formatAccountPayback, formatRemainingApiEquivalent } from "../../../../desktop/frontend/src/features/relay/accountEconomics";
-import { formatAccountValueMicroUsd } from "../../../../desktop/frontend/src/features/relay/poolFormatting";
+import { buildAccountValueProjection, formatAccountPayback, formatAccountValueMicroUsd, formatRemainingApiEquivalent } from "../../../../shared/frontend/accountEconomics";
 import { LocaleProvider } from "../../src/i18n/LocaleProvider";
 
 const now = Date.parse("2026-10-20T14:32:00Z");

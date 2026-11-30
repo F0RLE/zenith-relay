@@ -1,10 +1,11 @@
+import { readFile } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
 import type { Page } from "@playwright/test";
 import { previewSnapshot } from "../../src/preview/snapshot";
 
 async function openProxies(page: Page) {
   await page.goto("/admin/connections");
-  const navigation = page.getByRole("group", { name: "Тип подключения", exact: true });
+  const navigation = page.getByRole("group", { name: "Разделы подключений", exact: true });
   await navigation.getByRole("button", { name: "Прокси", exact: true }).click();
   return page.locator(".owner-proxies");
 }
@@ -42,6 +43,11 @@ test("proxy workspace matches launcher flows without network side effects or sto
   await expect(workspace).not.toContainText("demo-user");
   await expect(workspace).not.toContainText("demo-pass");
   const first = workspace.getByRole("article", { name: "http://proxy-one.example:8080", exact: true });
+  await expect(first).toHaveClass(/owner-resource-card/);
+  expect(await first.locator(".owner-proxy-details").evaluate(element => getComputedStyle(element).gridTemplateColumns.split(" ").length)).toBe(2);
+  const actionWidths = await first.locator("footer > *").evaluateAll(cells => cells.map(cell => cell.getBoundingClientRect().width));
+  expect(actionWidths).toHaveLength(3);
+  expect(Math.max(...actionWidths) - Math.min(...actionWidths)).toBeLessThan(1);
   await expect(first).toContainText("Не проверен");
   await expect(first.getByRole("button", { name: "Проверить подключение", exact: true })).toBeDisabled();
   await expect(first.getByRole("button", { name: "Проверить скорость", exact: true })).toBeDisabled();
@@ -55,6 +61,11 @@ test("proxy workspace matches launcher flows without network side effects or sto
   await page.screenshot({ path: testInfo.outputPath("proxy-accounts.png"), fullPage: true });
   await manager.getByRole("button", { name: "Сохранить", exact: true }).click();
   await expect(first.locator(".owner-proxy-account-count")).toHaveText("1");
+  const search = workspace.getByRole("searchbox", { name: "Поиск прокси", exact: true });
+  await search.fill(account.name);
+  await expect(workspace.getByRole("article")).toHaveCount(1);
+  await expect(first).toBeVisible();
+  await search.fill("");
   await first.getByRole("button", { name: /^Действия:/ }).click();
   await page.getByRole("menuitem", { name: "Переименовать прокси", exact: true }).click();
   const rename = page.getByRole("dialog", { name: "Переименовать прокси", exact: true });
@@ -71,10 +82,70 @@ test("proxy workspace matches launcher flows without network side effects or sto
   await workspace.getByRole("button", { name: "Удалить выбранные прокси", exact: true }).click();
   await page.getByRole("dialog").getByRole("button", { name: "Удалить", exact: true }).click();
   await expect(workspace.getByRole("article")).toHaveCount(2);
-  await workspace.getByRole("searchbox", { name: "Поиск прокси", exact: true }).fill("proxy-two");
+  await search.fill("proxy-two");
   await expect(workspace.getByRole("article")).toHaveCount(1);
   expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain("demo-pass");
   expect(mutations).toEqual([]);
+});
+
+test("proxy export targets the card, the selected entries or all addresses", async ({ page }, testInfo) => {
+  const workspace = await openProxies(page);
+  await importProxies(page, "http://demo-user:demo-pass@proxy-one.example:8080\nproxy-two.example:3128\nsocks5h://[2001:db8::1]:1080");
+  const clipboard = await page.evaluateHandle(() => {
+    const writes: string[] = [];
+    Object.defineProperty(navigator.clipboard, "writeText", { value: async (text: string) => { writes.push(text); } });
+    return writes;
+  });
+  const first = workspace.getByRole("article", { name: "http://proxy-one.example:8080", exact: true });
+  const second = workspace.getByRole("article", { name: "http://proxy-two.example:3128", exact: true });
+  await second.getByRole("checkbox").check();
+  const trigger = first.getByRole("button", { name: /^Действия:/ });
+  await trigger.focus();
+  await trigger.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  const exportItem = page.getByRole("menuitem", { name: "Экспортировать", exact: true });
+  await expect(exportItem).toBeFocused();
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("dialog", { name: "Экспорт прокси", exact: true });
+  await expect(dialog).toContainText("Адресов: 1. Без логинов и паролей.");
+  await fits(page);
+  await page.screenshot({ path: testInfo.outputPath("proxy-export.png"), fullPage: true });
+  await dialog.getByRole("button", { name: "Копировать", exact: true }).click();
+  await expect(dialog.getByRole("status")).toHaveText("Скопировано.");
+  expect(await clipboard.jsonValue()).toEqual(["http://proxy-one.example:8080\n"]);
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
+
+  const download = async (addressList: string) => {
+    const event = page.waitForEvent("download");
+    await dialog.getByRole("button", { name: "Скачать файл", exact: true }).click();
+    const file = await event;
+    expect(file.suggestedFilename()).toBe("relay-proxies.txt");
+    expect(await readFile(await file.path(), "utf8")).toBe(addressList);
+    await expect(dialog).toHaveCount(0);
+  };
+  await workspace.getByRole("button", { name: "Экспортировать выбранные прокси", exact: true }).click();
+  await download("http://proxy-two.example:3128\n");
+  await workspace.getByRole("button", { name: "Снять выделение", exact: true }).click();
+  await workspace.getByRole("searchbox", { name: "Поиск прокси", exact: true }).fill("proxy-two");
+  await workspace.getByRole("button", { name: "Экспортировать все прокси", exact: true }).click();
+  await expect(dialog).toContainText("Адресов: 3.");
+  await download("http://proxy-one.example:8080\nhttp://proxy-two.example:3128\nsocks5h://[2001:db8::1]:1080\n");
+});
+
+test("proxy export keeps file and manual copy available if clipboard access is refused", async ({ page }) => {
+  const workspace = await openProxies(page);
+  await importProxies(page, "proxy.example:8080");
+  await page.evaluate(() => {
+    Object.defineProperty(navigator.clipboard, "writeText", { value: () => Promise.reject(new Error("Copy denied")) });
+  });
+  await workspace.getByRole("button", { name: "Экспортировать все прокси", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Экспорт прокси", exact: true });
+  await dialog.getByRole("button", { name: "Копировать", exact: true }).click();
+  await expect(dialog.getByRole("status")).toContainText("Копирование недоступно.");
+  await expect(dialog.getByRole("textbox")).toHaveValue("http://proxy.example:8080\n");
+  await expect(dialog.getByRole("button", { name: "Скачать файл", exact: true })).toBeEnabled();
+  await fits(page);
 });
 
 test("proxy import validates rows, masks input and keeps its dialog within the viewport", async ({ page }, testInfo) => {

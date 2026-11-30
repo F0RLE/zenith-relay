@@ -1,12 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { ControlError } from "../../api/control";
 import { endCustomerSession, readCustomerSessions, type BrowserSession } from "../../api/customerSessions";
-import { ChevronLeft } from "../../components/Icons";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
 import "./account-sessions.css";
-
-export const accountPanelUrl = "/app/overview?panel=account";
 
 export function AccountSessions({ csrf, workspace, support }: { csrf: string; workspace: string; support: string | undefined }) {
   const { t, locale } = useLocale();
@@ -22,8 +19,7 @@ export function AccountSessions({ csrf, workspace, support }: { csrf: string; wo
   const locked = useRef(false);
   const date = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "medium" });
 
-  const focusHeading = () => heading.current?.focus({ preventScroll: true });
-  useEffect(() => { focusHeading(); }, []);
+  const focusHeading = () => heading.current?.focus();
   useEffect(() => {
     const request = new AbortController();
     void readCustomerSessions(request.signal).then(result => {
@@ -36,12 +32,12 @@ export function AccountSessions({ csrf, workspace, support }: { csrf: string; wo
     return () => request.abort();
   }, [csrf, revision]);
   useEffect(() => {
-    if (target) cancelButton.current?.focus({ preventScroll: true });
+    if (target) cancelButton.current?.focus();
   }, [target]);
 
   function cancel() {
     setTarget(undefined);
-    requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }));
+    requestAnimationFrame(() => trigger.current?.focus());
   }
 
   async function revoke(id: string) {
@@ -72,14 +68,12 @@ export function AccountSessions({ csrf, workspace, support }: { csrf: string; wo
   return <div className="account-sessions" onKeyDown={e => {
     if (e.key === "Escape" && target && !locked.current && !e.defaultPrevented) { e.preventDefault(); cancel(); }
   }}>
-    <header className="page-heading customer-page-heading"><h1 ref={heading} tabIndex={-1}>{t("sessions.accountSecurity")}</h1></header>
-    <a className="account-sessions-back" href="/app/overview"><ChevronLeft />{t("nav.overview")}</a>
     <section className="account-session-panel" aria-labelledby="browser-sessions-title" aria-busy={busy || (!rows && !error)}>
-      <h2 id="browser-sessions-title">{t("sessions.browserSessions")}</h2>
+      <h3 id="browser-sessions-title" ref={heading} tabIndex={-1}>{t("sessions.browserSessions")}</h3>
       {!rows && !error && <p role="status">{t("unavailable.connecting")}</p>}
       {error && <div className="account-session-feedback">
         <p role="alert">{t(error)}</p>
-        <button className="key-button key-secondary" type="button" onClick={() => {
+        <button className="button" type="button" onClick={() => {
           focusHeading(); setError(undefined); setRevision(n => n + 1);
         }}>{t("sessions.refresh")}</button>
       </div>}
@@ -91,22 +85,22 @@ export function AccountSessions({ csrf, workspace, support }: { csrf: string; wo
             <dt>{t("sessions.lastActivity")}</dt><dd>{time(row.lastSeenAt)}</dd>
           </dl>
         </div>
-        <button type="button" className="key-button key-secondary" aria-expanded={target === row.id}
+        {!row.current && <button type="button" className="button" aria-expanded={target === row.id}
           aria-controls={target === row.id ? "session-confirmation" : undefined}
-          aria-label={row.current ? undefined : t("sessions.endLabel", { time: date.format(row.createdAt) })}
+          aria-label={t("sessions.endLabel", { time: date.format(row.createdAt) })}
           disabled={!!target} onClick={e => { trigger.current = e.currentTarget; setEnded(false); setTarget(row.id); }}>
-          {t(row.current ? "shell.signOut" : "sessions.end")}
-        </button>
+          {t("sessions.end")}
+        </button>}
         {target === row.id && <div id="session-confirmation" className="account-session-confirm">
-          <p id="session-consequence">{t(row.current ? "sessions.confirmCurrent" : "sessions.confirmOther")}</p>
+          <p id="session-consequence">{t("sessions.confirmOther")}</p>
           <div>
-            <button ref={cancelButton} className="key-button key-secondary" type="button" disabled={busy} onClick={cancel}>
+            <button ref={cancelButton} className="button" type="button" disabled={busy} onClick={cancel}>
               {t("common.cancel")}
             </button>
-            <button className="key-button key-secondary account-session-destructive" type="button"
+            <button className="button danger-button" type="button"
               aria-describedby="session-consequence" disabled={busy}
               onClick={e => { if (e.detail <= 1) void revoke(row.id); }}>
-              {t(row.current ? "sessions.confirmSignOut" : "sessions.confirmEnd")}
+              {t("sessions.confirmEnd")}
             </button>
           </div>
         </div>}
@@ -114,10 +108,10 @@ export function AccountSessions({ csrf, workspace, support }: { csrf: string; wo
       {ended && <p className="account-session-feedback" role="status">{t("sessions.ended")}</p>}
     </section>
     {support && <section className="account-session-panel account-closure" aria-labelledby="account-closure-title">
-      <h2 id="account-closure-title">{t("access.close")}</h2>
+      <h3 id="account-closure-title">{t("access.close")}</h3>
       <p>{t("access.supportHint")}</p>
       <div className="account-closure-reference"><span>{t("ownerUsage.workspaceId")}</span><code>{workspace}</code></div>
-      <a className="key-button key-secondary" href={support} rel="noreferrer">{t("public.policy.support")}</a>
+      <a className="button" href={support} rel="noreferrer">{t("public.policy.support")}</a>
     </section>}
   </div>;
 }

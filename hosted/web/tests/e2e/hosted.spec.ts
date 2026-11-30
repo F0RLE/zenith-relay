@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import type { Page } from "@playwright/test";
+import { chooseKeyAction, keyGroup } from "./key-actions";
 import { customerPages, ownerPages } from "../../src/features/app/routes";
 import messages from "../../src/i18n/messages/ru.json" with { type: "json" };
 
@@ -19,8 +20,13 @@ test("Hosted customer routes and owner routes stay separate with no desktop or b
     for (const destination of pages) {
       await navigate(page, messages[destination.name]);
       await expect(page).toHaveURL(new RegExp(`/${base}/${destination.id}$`));
-      await expect(page.getByRole("heading", { level: 1 })).toHaveText(messages[destination.id === "models" ? "modelCatalog.title" : destination.name]);
-      expect(await page.locator("body").innerText()).not.toMatch(/демо|вымышл|макет|учебн|до перезагрузки/iu);
+      const pricingExample = base === "app" && destination.id === "models";
+      const heading = base === "app" && destination.id === "profile" ? "profile.title" : destination.name;
+      await expect(page.getByRole("heading", { level: 1 })).toHaveText(messages[heading]);
+      if (pricingExample) await expect(page.getByRole("table", { name: "Модели", exact: true })).toBeVisible();
+      const body = await page.locator("body").innerText();
+      const sampleColumn = messages["landing.estimatedPrice"].replace("{name}", "Relay Hosted");
+      expect(pricingExample ? body.replaceAll(sampleColumn, "") : body).not.toMatch(/демо|вымышл|макет|учебн|до перезагрузки/iu);
       await expect(page.locator(".preview-note")).toHaveCount(0);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
@@ -36,7 +42,7 @@ test("Hosted links support reload, Back and unknown-route handling", async ({ pa
   await page.goto("/app");
   await expect(page).toHaveURL(/\/app\/overview$/);
   await navigate(page, "API-ключи");
-  await navigate(page, "Баланс");
+  await navigate(page, "Профиль");
   await page.goBack();
   await expect(page.getByRole("heading", { name: "API-ключи", exact: true })).toBeVisible();
   await page.reload();
@@ -51,7 +57,7 @@ test("Hosted links support reload, Back and unknown-route handling", async ({ pa
   }
 });
 
-test("demo key creation, one-time display, edit and revoke never persist credentials", async ({ page }) => {
+test("demo key creation, edit and revoke never persist credentials", async ({ page }) => {
   await page.goto("/app/keys");
   await page.getByRole("button", { name: "Создать ключ", exact: true }).click();
   await page.getByLabel("Название", { exact: true }).fill("Учебный клиент");
@@ -60,19 +66,20 @@ test("demo key creation, one-time display, edit and revoke never persist credent
   const created = page.getByRole("region", { name: "Ключ создан", exact: true });
   await expect(created).toBeVisible();
   await expect(created).not.toContainText(/демо|вымышл|макет|учебн/iu);
-  await expect(created.locator("code")).toContainText("demo_not_a_real_key_");
+  await expect(created.locator("code, input, textarea")).toHaveCount(0);
+  await expect(created.getByRole("button", { name: "Скопировать", exact: true })).toBeFocused();
   await created.getByRole("button", { name: "Готово", exact: true }).click();
   const card = page.getByRole("row", { name: "Учебный клиент", exact: true });
-  await expect(card).toContainText("5 USD");
+  await expect(card).toContainText("$5,00");
   await navigate(page, "Модели"); await navigate(page, "API-ключи");
   await expect(card).toBeVisible();
   await expect(page.getByText(/demo_not_a_real_key_/)).toHaveCount(0);
-  await card.getByRole("button", { name: "Изменить", exact: true }).click();
+  await chooseKeyAction(card, "Изменить");
   await page.getByLabel("Дневной лимит, USD", { exact: true }).fill("7");
   await page.getByRole("button", { name: "Сохранить", exact: true }).click();
-  await expect(card).toContainText("7 USD");
-  await card.getByRole("button", { name: "Отозвать", exact: true }).click();
-  await card.getByRole("button", { name: "Да, отозвать", exact: true }).click();
+  await expect(card).toContainText("$7,00");
+  await chooseKeyAction(card, "Отозвать");
+  await keyGroup(card).getByRole("button", { name: "Да, отозвать", exact: true }).click();
   await expect(card).toContainText("Отозван");
   expect(await page.evaluate(() => JSON.stringify({ ...localStorage, ...sessionStorage }))).not.toMatch(/Учебный клиент|demo_not_a_real_key_|demo_customer/);
   await page.reload(); await expect(card).toHaveCount(0);
@@ -81,32 +88,29 @@ test("demo key creation, one-time display, edit and revoke never persist credent
 test("Back and Forward preserve the model catalog without dialogs or scroll locks", async ({ page }) => {
   await page.goto("/app/overview");
   await navigate(page, "Модели");
-  await expect(page.getByRole("heading", { name: "Модели и цены", exact: true })).toBeVisible();
-  await expect(page.locator(".models-page:visible")).toContainText("demo-gpt");
+  const models = page.getByRole("table", { name: "Модели", exact: true });
+  await expect(models.getByRole("rowheader", { name: "gpt-6.2-astra", exact: true })).toBeVisible();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.goBack();
   await expect(page.getByRole("heading", { name: "Обзор", exact: true })).toBeVisible();
   await expect(page.locator("dialog[open]")).toHaveCount(0);
   await expect(page.locator("body")).not.toHaveCSS("overflow", "hidden");
   await page.goForward();
-  await expect(page.getByRole("heading", { name: "Модели и цены", exact: true })).toBeVisible();
-  await expect(page.locator(".models-page:visible")).toContainText("demo-gpt");
+  await expect(models.getByRole("rowheader", { name: "gpt-6.2-astra", exact: true })).toBeVisible();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page.locator("body")).not.toHaveCSS("overflow", "hidden");
 });
 
 test("connection inventory and pool share only the in-memory demo state", async ({ page }) => {
   await page.goto("/admin/connections");
-  await page.getByRole("button", { name: "API-провайдеры", exact: true }).click();
-  await page.getByRole("button", { name: "Добавить подключение", exact: true }).click();
+  await page.getByRole("button", { name: "Источники API", exact: true }).click();
+  await page.getByRole("button", { name: "Добавить источник", exact: true }).click();
   await expect(page.getByRole("dialog")).toContainText("ключи провайдеров не принимаются, запросы не отправляются");
   await page.getByLabel("Имя", { exact: true }).fill("Учебный резерв");
   await page.getByRole("textbox", { name: "Адрес API", exact: true }).fill("https://synthetic.example.com/v1");
   const dialog = page.getByRole("dialog");
-  await dialog.getByRole("button", { name: "Модели", exact: true }).click();
-  await dialog.getByRole("textbox", { name: "ID модели", exact: true }).fill("synthetic-pool-model");
-  await dialog.getByRole("button", { name: "Добавить модель", exact: true }).click();
-  await page.getByRole("button", { name: "Добавить", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "Модели", exact: true })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Добавить", exact: true }).click();
   const card = page.getByRole("article", { name: "Учебный резерв", exact: true });
   await expect(card).toHaveAttribute("data-status", "idle");
   await card.getByRole("button", { name: "Добавить в пул", exact: true }).click();
@@ -114,10 +118,10 @@ test("connection inventory and pool share only the in-memory demo state", async 
   await card.getByRole("button", { name: "Убрать из пула", exact: true }).click();
   await expect(card).not.toBeVisible();
   await navigate(page, "Подключения");
-  await page.getByRole("button", { name: "API-провайдеры", exact: true }).click();
+  await page.getByRole("button", { name: "Источники API", exact: true }).click();
   await expect(card).toHaveAttribute("data-status", "idle");
   await page.reload();
-  await page.getByRole("button", { name: "API-провайдеры", exact: true }).click();
+  await page.getByRole("button", { name: "Источники API", exact: true }).click();
   await expect(card).toHaveCount(0);
 });
 
@@ -129,10 +133,12 @@ test("mobile navigation traps focus, dismisses and returns to its trigger", asyn
   const drawer = page.getByRole("dialog", { name: "Навигация", exact: true });
   await expect(drawer).toBeVisible();
   await expect(page.locator(".relay-content")).toHaveAttribute("inert", "");
-  const first = drawer.getByRole("button", { name: "Закрыть меню", exact: true }).first();
+  const first = drawer.getByRole("link", { name: "Relay Hosted, главная", exact: true });
+  await expect(drawer.getByRole("button", { name: "Закрыть меню", exact: true })).toBeVisible();
+  const last = drawer.getByRole("link", { name: "Помощь", exact: true });
   await expect(first).toBeFocused();
   await page.keyboard.press("Shift+Tab");
-  await expect(drawer.getByRole("button", { name: "Выйти", exact: true })).toBeFocused();
+  await expect(last).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(first).toBeFocused();
   await page.keyboard.press("Escape");

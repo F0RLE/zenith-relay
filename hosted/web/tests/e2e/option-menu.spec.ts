@@ -66,7 +66,8 @@ test("keyboard navigation, cancel, typeahead and Tab use fill feedback without f
   await expect(trigger).toBeFocused();
   await expect(trigger).toHaveText("Все модели");
   await expect(trigger).toHaveCSS("outline-style", "none");
-  const closedFill = await page.locator(".overview-controls .relay-tabs button.active").evaluate(element => getComputedStyle(element).backgroundColor);
+  const period = page.locator(".overview-period .relay-tabs button.active");
+  const closedFill = await period.evaluate(element => getComputedStyle(element).backgroundColor);
   await expect(trigger).toHaveCSS("background-color", closedFill);
   await trigger.press("ArrowDown");
   await trigger.press("ArrowDown");
@@ -83,6 +84,11 @@ test("keyboard navigation, cancel, typeahead and Tab use fill feedback without f
   await trigger.press("Tab");
   await expect(page.getByRole("listbox")).toHaveCount(0);
   await expect(trigger).not.toBeFocused();
+  await trigger.press("ArrowDown");
+  await expect(page.getByRole("listbox")).toBeVisible();
+  await period.focus();
+  await expect(page.getByRole("listbox")).toHaveCount(0);
+  await expect(period).toBeFocused();
 });
 
 test("usage period never gains a ring when switching from keyboard to pointer", async ({ page }) => {

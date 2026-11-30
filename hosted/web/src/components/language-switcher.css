@@ -1,4 +1,5 @@
 .language-switcher { --language-control-size: 40px; position: relative; display: inline-flex; justify-self: start; flex-shrink: 0; }
+.language-switcher .language-code { font-size: 12px; font-weight: 650; line-height: 1; }
 .language-switcher .option-menu { position: relative; }
 :is(.landing, .hosted-app) .language-switcher .key-button:is(.language-trigger, .language-select) { position: relative; display: inline-flex; align-items: center; justify-content: center; width: var(--language-control-size); min-width: var(--language-control-size); height: var(--language-control-size); min-height: var(--language-control-size); padding: 0; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--secondary); box-shadow: none; cursor: pointer; transition: background-color 160ms ease; }
 :is(.landing, .hosted-app) .language-switcher .key-button.language-select { appearance: none; color: transparent; background-image: none; }

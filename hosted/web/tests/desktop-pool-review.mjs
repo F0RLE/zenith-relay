@@ -28,7 +28,10 @@ export async function checkDesktopPoolReview(page, exchange, source, name, model
     await approve.click();
     await expect(dialog.getByText("Pool membership updated.")).toBeVisible();
     writeFixture(exchange, `desktop-pool-${action}-done`);
-    if (action === "include") await dialog.getByRole("button", { name: "Clear review" }).click();
+    if (action === "include") {
+      await dialog.getByRole("button", { name: "Clear review" }).click();
+      await expect(dialog.getByLabel("Pool review code from Desktop")).toBeFocused();
+    }
   }
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await expect(row.getByText(/Outside pool/)).toBeVisible();

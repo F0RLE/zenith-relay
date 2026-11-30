@@ -1,5 +1,6 @@
 import { expect } from "@playwright/test";
 import { join } from "node:path";
+import { poolModelsTab } from "./pool-members.mjs";
 
 const fixture = "fixture-text", review = "review-text";
 const flags = allowed => [fixture, review].map(model => ({ model, allowed }));
@@ -28,14 +29,12 @@ export async function checkMemberModels({ owner, customer, endpoint, list, proof
   expect((await fetch(path)).status).toBe(401);
   await reject(customer.request.get(path), 401);
   await reject(owner.request.get(path + "?model=" + fixture), 400, "invalid_member_models");
-  for (const route of [path, path + "/options"]) {
-    await reject(proof.post(route, draft, { client: customer.request }), 401);
-    await reject(proof.post(route, draft, { site: "https://foreign.invalid" }), 403);
-    await reject(proof.post(route, draft, { token: "0".repeat(64) }), 403);
-    await reject(proof.post(route, { ...draft, changes: [...draft.changes, draft.changes[0]] }), 400, "invalid_member_models");
-  }
-  await reject(proof.post(path, draft), 403, "fresh_passkey_required");
-  await reject(proof.post(path + "/options", { ...draft, changes: [{ model: "not-admitted", allowed: false }] }),
+  await reject(proof.post(path, draft, { client: customer.request }), 401);
+  await reject(proof.post(path, draft, { site: "https://foreign.invalid" }), 403);
+  await reject(proof.post(path, draft, { token: "0".repeat(64) }), 403);
+  await reject(proof.post(path, { ...draft, changes: [...draft.changes, draft.changes[0]] }), 400, "invalid_member_models");
+  await reject(proof.post(path + "/options", draft), 404);
+  await reject(proof.post(path, { ...draft, changes: [{ model: "not-admitted", allowed: false }] }),
     409, "member_models_changed");
   expect(await read()).toEqual(initial);
 
@@ -53,7 +52,7 @@ export async function checkMemberModels({ owner, customer, endpoint, list, proof
 
   await owner.route(path, route => route.fulfill({ status: 503 }), { times: 1 });
   await pencil.click();
-  await expect(dialog.getByRole("alert")).toHaveText("Cannot connect to a compatible Relay server.");
+  await expect(dialog.getByRole("alert")).toHaveText("Cannot connect to the server.");
   await expect(dialog.getByRole("switch")).toHaveCount(0);
   await retry.click();
   await expect(modelSwitch(fixture)).toBeChecked();
@@ -93,22 +92,24 @@ export async function checkMemberModels({ owner, customer, endpoint, list, proof
   await modelSwitch(review).uncheck();
   expect(await list()).toEqual(published);
   const writes = [];
-  const track = async route => { writes.push(route.request().postDataJSON()); await route.continue(); };
-  await owner.route(path + "/options", track);
-  await owner.route(proof.verification + "*/verify", async route => {
+  const track = async route => {
+    if (route.request().method() !== "POST") return route.continue();
+    writes.push(route.request().postDataJSON());
+    if (writes.length !== 1) return route.continue();
     const committed = await route.fetch();
     expect(committed.status()).toBe(200);
     expect((await committed.json()).data).toEqual({ applied: true, operation_id: writes[0].operation_id });
     await committed.dispose();
     await route.abort();
-  }, { times: 1 });
+  };
+  await owner.route(path, track);
   try {
     await save.click();
     await expect(dialog.getByRole("alert")).toHaveText(/Could not confirm the change/);
     await expect(modelSwitch(review)).toBeDisabled();
     await retry.click();
     await expect(dialog).toBeHidden();
-  } finally { await owner.unroute(path + "/options", track); }
+  } finally { await owner.unroute(path, track); }
   expect(writes).toHaveLength(2);
   expect(writes[1]).toEqual(writes[0]);
   expect(writes[0].changes).toEqual(flags(false));
@@ -131,11 +132,10 @@ export async function checkMemberModels({ owner, customer, endpoint, list, proof
   })).toBe(true);
   await capture("live-member-models-320-dark.png");
 
-  // An edit confirmed elsewhere makes this local draft stale.
+  // An edit saved elsewhere makes this local draft stale.
   await modelSwitch(fixture).check();
   const external = expected(disabled, [{ model: review, allowed: true }]);
-  const challenge = await proof.prepare(path, external);
-  await reject(proof.post(proof.path(challenge), await proof.assertion(challenge)), 200);
+  await reject(proof.post(path, external), 200);
   await save.click();
   await expect(dialog.getByRole("alert")).toHaveText("Model settings changed. Review the current selection.");
   await expect(modelSwitch(fixture)).not.toBeChecked();
@@ -153,5 +153,5 @@ export async function checkMemberModels({ owner, customer, endpoint, list, proof
     else localStorage.setItem("relay-hosted-theme", preference);
   }, themePreference);
   await owner.emulateMedia({ reducedMotion: null });
-  await owner.getByRole("button", { name: "Model rules", exact: true }).click();
+  await poolModelsTab(owner).click();
 }

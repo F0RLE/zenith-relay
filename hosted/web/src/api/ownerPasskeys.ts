@@ -1,5 +1,5 @@
 import { control, record, uuidText } from "./control";
-import { createPasskey, getAssertion } from "./ownerSession";
+import { createPasskey, getAssertion, withOwnerSignIn } from "./ownerSession";
 
 const path = "admin/passkeys";
 const ceremonies = `${path}/ceremonies`;
@@ -57,17 +57,14 @@ function result(data: Record<string, unknown>): Result {
 }
 
 export async function authorizePasskeyChange(csrf: string, intent: Intent) {
-  const data = await post(ceremonies, csrf, intent);
-  if (data.step !== "verify") throw new Error("Expected passkey verification");
-  const { ceremonyId, publicKey } = proofOptions(data);
-  const next = result(await post(`${ceremonies}/${ceremonyId}`, csrf, await getAssertion(publicKey)));
+  const next = result(await withOwnerSignIn(() => post(ceremonies, csrf, intent)));
   if (intent.action === "add" ? next.step !== "create" : next.step !== "revoked") throw new Error("Unexpected passkey result");
   return next;
 }
 
 export async function continuePasskeyChange(csrf: string, step: PasskeyContinuation) {
   const proof = step.step === "create" ? await createPasskey(step.publicKey) : await getAssertion(step.publicKey);
-  const next = result(await post(`${ceremonies}/${step.ceremonyId}`, csrf, proof));
+  const next = result(await withOwnerSignIn(() => post(`${ceremonies}/${step.ceremonyId}`, csrf, proof)));
   if (step.step === "create" ? next.step !== "confirm" : next.step !== "added") throw new Error("Unexpected passkey result");
   return next;
 }

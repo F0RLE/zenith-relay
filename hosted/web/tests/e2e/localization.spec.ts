@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import type { Page } from "@playwright/test";
+import { chooseKeyAction, keyGroup } from "./key-actions";
 import { readFileSync } from "node:fs";
 import { formatMessage, locales, localeStorageKey } from "../../src/i18n/catalog";
 import type { Locale } from "../../src/i18n/catalog";
@@ -12,7 +13,7 @@ async function choose(page: Page, locale: Locale) {
   const trigger = page.locator(".language-roller-trigger");
   await trigger.click();
   for (let i = 0; i < locales.length; i++) {
-    if (await page.locator('.language-roller-list [data-active="true"] .language-flag').getAttribute("data-locale") === locale) break;
+    if (await page.locator('.language-roller-list [data-active="true"] .language-code').getAttribute("data-locale") === locale) break;
     await page.locator('.language-roller-step[data-direction="next"]').click();
   }
   await page.locator('.language-roller-list [data-active="true"]').click();
@@ -47,8 +48,11 @@ for (const { code } of locales) test(`${code}: every Hosted route, request detai
   await page.goto("/app/overview");
   await choose(page, code);
   const routes = [
-    ["/app/overview", "nav.overview"], ["/app/usage", "nav.usage"], ["/app/models", "modelCatalog.title"], ["/app/keys", "nav.keys"], ["/app/billing", "nav.balance"], ["/app/status", "common.status"],
-    ["/admin/overview", "nav.overview"], ["/admin/connections", "nav.connections"], ["/admin/pools", "nav.pool"], ["/admin/models", "modelCatalog.title"], ["/admin/usage", "nav.usage"],
+    ["/app/overview", "nav.overview"], ["/app/usage", "nav.usage"], ["/app/models", "nav.models"], ["/app/keys", "nav.keys"], ["/app/status", "common.status"],
+    ["/app/profile", "profile.title"],
+    ["/admin/profile", "nav.profile"],
+    ["/admin/overview", "nav.overview"], ["/admin/connections", "nav.connections"], ["/admin/pools", "nav.pool"],
+    ["/admin/pools?tab=models", "nav.pool"], ["/admin/usage", "nav.usage"],
   ] as const;
   for (const [route, heading] of routes) {
     await page.goto(route);
@@ -59,9 +63,20 @@ for (const { code } of locales) test(`${code}: every Hosted route, request detai
     if (code !== "zh-CN") expect(text).not.toMatch(/\p{Script=Han}/u);
     expect(text).not.toMatch(/\{(?:count|name|label|amount|value|period)\}/);
     await fits(page);
+    if (route === "/admin/pools?tab=models") {
+      await expect(page.getByRole("table", { name: t("nav.models"), exact: true })).toBeVisible();
+      await expect(page.getByRole("searchbox", { name: t("ownerCatalog.search"), exact: true })).toBeVisible();
+    }
+    if (route === "/app/profile") {
+      await expect(page.getByRole("main").getByRole("heading", { level: 2 }))
+        .toHaveText([t("nav.balance"), t("profile.referrals"), t("profile.security")]);
+      await expect(page.getByRole("textbox", { name: t("referral.link"), exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: t("security.enable"), exact: true })).toBeVisible();
+    }
     if (route === "/admin/connections") await page.screenshot({ path: testInfo.outputPath(`connections-${code}.png`) });
   }
-  await page.locator(".request-link").first().click();
+  await page.goto("/app/usage");
+  await page.getByRole("button", { name: `${t("usage.moreDetails")}: demo_request_0001`, exact: true }).click();
   const details = page.getByRole("dialog", { name: t("request.requestDetails") });
   await expect(details.getByText(t("request.requestInProgress"), { exact: true })).toBeVisible();
   await details.locator(".request-technical-details > summary").click();
@@ -70,7 +85,8 @@ for (const { code } of locales) test(`${code}: every Hosted route, request detai
   await page.screenshot({ path: testInfo.outputPath(`request-${code}.png`) });
   await details.getByRole("button", { name: t("common.close"), exact: true }).click();
   await page.locator(".notification-button").click();
-  await expect(page.getByRole("heading", { name: t("notifications.accountingIsStillBeingFinalized"), exact: true })).toBeVisible();
+  const inbox = page.getByRole("dialog", { name: t("shell.notifications"), exact: true });
+  await expect(inbox.getByText(t("notifications.empty"), { exact: true })).toBeVisible();
   await fits(page);
 });
 
@@ -94,20 +110,20 @@ test("switching locale preserves typed key policy, dates, confirmations and filt
   await page.getByRole("button", { name: "完成", exact: true }).click();
   const row = page.getByRole("row", { name: "My проект 中文", exact: true });
   await expect(row).toContainText("2028/02/29");
-  await row.getByRole("button", { name: "重新签发", exact: true }).click();
-  await expect(row.getByRole("button", { name: "确认重新签发", exact: true })).toBeVisible();
+  await chooseKeyAction(row, "重新签发");
+  await expect(keyGroup(row).getByRole("button", { name: "确认重新签发", exact: true })).toBeVisible();
   await choose(page, "en");
   // Leaving the row deliberately disarms destructive confirmations.
   await expect(row).toHaveAttribute("data-revoked", "false");
-  await row.getByRole("button", { name: "Reissue", exact: true }).click();
-  await expect(row.getByRole("button", { name: "Yes, reissue", exact: true })).toBeVisible();
+  await chooseKeyAction(row, "Reissue");
+  await expect(keyGroup(row).getByRole("button", { name: "Yes, reissue", exact: true })).toBeVisible();
   await expect(row).toContainText("02/29/2028");
-  await row.getByRole("button", { name: "Cancel", exact: true }).click();
+  await keyGroup(row).getByRole("button", { name: "Cancel", exact: true }).click();
   await page.goto("/app/usage");
   await page.getByRole("combobox", { name: "Model", exact: true }).click();
-  await page.getByRole("option", { name: "GPT", exact: true }).click();
+  await page.getByRole("option", { name: "demo-gpt", exact: true }).click();
   await choose(page, "ru");
-  await expect(page.getByRole("combobox", { name: "Модель", exact: true })).toHaveText("GPT");
+  await expect(page.getByRole("combobox", { name: "Модель", exact: true })).toHaveText("demo-gpt");
 });
 
 test("locale syncs across tabs without losing a draft, and switching works when storage is denied", async ({ page, context }) => {

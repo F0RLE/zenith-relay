@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import type { Locator } from "@playwright/test";
+import { chooseKeyAction, keyGroup, keyMenu } from "./key-actions";
 
 test("trailing chevrons share a twelve-pixel inset across selectors and disclosures", async ({ page }, testInfo) => {
   async function checkInset(control: Locator) {
@@ -27,7 +28,7 @@ test("trailing chevrons share a twelve-pixel inset across selectors and disclosu
   await expect(pageSize).toContainText("16");
   await checkInset(pageSize);
 
-  await page.getByRole("button", { name: "Детали запроса demo_request_0003", exact: true }).click();
+  await page.getByRole("button", { name: "Подробнее: demo_request_0003", exact: true }).click();
   const disclosure = page.getByRole("dialog").locator(".request-technical-details > summary");
   await checkInset(disclosure);
   await disclosure.click();
@@ -40,7 +41,7 @@ test("trailing chevrons share a twelve-pixel inset across selectors and disclosu
 test("customer and owner actions share flat controls and reachable sizes", async ({ page }) => {
   const height = page.viewportSize()!.width <= 639 ? "44px" : "40px";
   await page.goto("/admin/connections");
-  const primary = page.getByRole("button", { name: "Добавить подключение", exact: true });
+  const primary = page.getByRole("button", { name: "Войти", exact: true });
   const open = page.getByRole("button", { name: /^Действия:/ }).first();
   for (const control of [primary, open]) {
     await expect(control).toHaveCSS("height", height);
@@ -49,14 +50,16 @@ test("customer and owner actions share flat controls and reachable sizes", async
     await expect(control).toHaveCSS("box-shadow", "none");
   }
   await page.goto("/app/keys");
-  const edit = page.getByRole("button", { name: "Изменить", exact: true }).first();
+  const row = page.getByRole("row", { name: "Editor", exact: true });
+  const edit = keyMenu(row);
   await expect(edit).toHaveCSS("height", height);
   await expect(edit).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   await expect(edit).toHaveCSS("box-shadow", "none");
-  const revoke = page.getByRole("button", { name: "Отозвать", exact: true }).first();
-  await expect(revoke).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-  await expect(revoke).not.toHaveCSS("color", await edit.evaluate(element => getComputedStyle(element).color));
   await edit.click();
+  const revoke = page.getByRole("menuitem", { name: "Отозвать", exact: true });
+  await expect(revoke).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(revoke).not.toHaveCSS("color", await page.getByRole("menuitem", { name: "Изменить" }).evaluate(element => getComputedStyle(element).color));
+  await page.getByRole("menuitem", { name: "Изменить" }).click();
   const editor = page.getByRole("form", { name: "Настройки ключа", exact: true });
   await expect(editor.getByRole("button", { name: "Сохранить", exact: true })).toHaveCSS("height", height);
   await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -69,30 +72,31 @@ test("customer and owner actions share flat controls and reachable sizes", async
 test("key row actions use background-only hover and retain keyboard focus", async ({ page }, testInfo) => {
   await page.goto("/app/keys");
   const row = page.locator('.key-row[data-revoked="false"]').first();
-  await expect(row.locator(".key-actions button")).toHaveCount(3);
-  const edit = row.getByRole("button", { name: "Изменить", exact: true });
-  for (const action of await row.locator(".key-actions button").all()) {
+  await expect(row.getByRole("button")).toHaveCount(1);
+  const edit = keyMenu(row);
+  await edit.click();
+  await expect(page.getByRole("menuitem")).toHaveText(["Изменить", "Перевыпустить", "Приостановить", "Отозвать"]);
+  for (const action of await page.getByRole("menuitem").all()) {
     await action.hover();
-    await expect(action).toHaveCSS("border-color", "rgba(0, 0, 0, 0)");
+    await expect(action).toHaveCSS("border-top-width", "0px");
     await expect(action).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
     await expect(action).toHaveCSS("box-shadow", "none");
     await expect(action).toHaveCSS("outline-style", "none");
   }
-  await edit.hover();
-  await expect(edit).toHaveCSS("border-color", "rgba(0, 0, 0, 0)");
+  await page.getByRole("menuitem", { name: "Изменить" }).hover();
   await page.screenshot({ path: testInfo.outputPath("keys-hover-no-border.png") });
-  await edit.click();
+  await page.getByRole("menuitem", { name: "Изменить" }).click();
   await expect(page.getByRole("form", { name: "Настройки ключа", exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(edit).toBeFocused();
   await expect(edit).toHaveCSS("outline-style", "none");
   await expect(edit).toHaveCSS("outline-width", "0px");
   await expect(edit).toHaveCSS("border-color", "rgba(0, 0, 0, 0)");
-  await row.getByRole("button", { name: "Перевыпустить", exact: true }).click();
-  const confirm = row.getByRole("button", { name: "Да, перевыпустить", exact: true });
+  await chooseKeyAction(row, "Перевыпустить");
+  const confirm = keyGroup(row).getByRole("button", { name: "Да, перевыпустить", exact: true });
   await confirm.hover();
-  await expect(confirm).toHaveCSS("border-color", "rgba(0, 0, 0, 0)");
-  await row.getByRole("button", { name: "Отмена", exact: true }).click();
+  await expect(confirm).toBeEnabled();
+  await keyGroup(row).getByRole("button", { name: "Отмена", exact: true }).click();
   await expect(confirm).toHaveCount(0);
 });
 
@@ -184,15 +188,18 @@ test("narrow desktop keeps headings clear of the extended utility header", async
 
 test("tablet touch controls keep forty-four pixel targets", async ({ browser }, testInfo) => {
   test.skip(testInfo.project.name !== "desktop-light", "One dedicated coarse-pointer viewport");
-  const context = await browser.newContext({ viewport: { width: 1024, height: 1000 }, hasTouch: true, baseURL: testInfo.project.use.baseURL! });
+  const context = await browser.newContext({ viewport: { width: 1024, height: 1000 }, hasTouch: true,
+    baseURL: testInfo.project.use.baseURL!, storageState: testInfo.project.use.storageState! });
   try {
     const page = await context.newPage();
     await page.goto("/admin/connections");
-    for (const control of [page.getByRole("button", { name: "Добавить подключение", exact: true }), page.getByRole("button", { name: /^Действия:/ }).first(), page.getByRole("button", { name: /^Уведомления:/ })]) {
+    for (const control of [page.getByRole("button", { name: "Войти", exact: true }), page.getByRole("button", { name: /^Действия:/ }).first()]) {
       await expect(control).toHaveCSS("height", "44px");
     }
+    await expect(page.locator(".notification-button")).toHaveCount(0);
     await page.goto("/app/keys");
-    for (const control of [page.getByRole("button", { name: /^(Тёмная|Светлая) тема$/ }), page.locator(".language-switcher").getByRole("combobox")]) {
+    for (const control of [page.getByRole("button", { name: /^(Тёмная|Светлая) тема$/ }),
+      page.locator(".language-roller-trigger"), page.getByRole("button", { name: /^Уведомления:/ })]) {
       await expect(control).toHaveCSS("height", "44px");
       await expect(control).toHaveCSS("width", "44px");
     }

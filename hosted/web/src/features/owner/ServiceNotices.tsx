@@ -2,9 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import { Bell, Plus } from "../../components/Icons";
 import { ControlError } from "../../api/control";
 import { changeNotice, noticeFields, ownerNotices, type NoticeCommand, type OwnerNotice } from "../../api/notices";
-import { OwnerPasskeyError, type readOwnerOverview } from "../../api/ownerSession";
+import type { readOwnerOverview } from "../../api/ownerSession";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
+import { NoticeBody } from "../notifications/NoticeBody";
+import { noticeCopy } from "../notifications/noticeCopy";
 import { NoticeFields } from "./NoticeFields";
 import "./owner-notifications.css";
 
@@ -68,7 +70,6 @@ export function ServiceNotices({ session }: { session: Session }) {
     } catch (error) {
       const code = error instanceof ControlError ? error.code : undefined;
       if (error instanceof ControlError && error.status === 401) location.replace("/admin/login");
-      else if (error instanceof OwnerPasskeyError) setFault("ownerNotices.verifyFailed");
       else if (code === "notice_changed") {
         close(true); setFault("ownerNotices.changed");
       } else if (code === "notice_no_audience" || code === "notice_capacity" || code === "invalid_notice") {
@@ -104,8 +105,10 @@ export function ServiceNotices({ session }: { session: Session }) {
     {!rows && !readFailed && <p className="notice-feedback" role="status">{t("unavailable.connecting")}</p>}
     {rows?.length === 0 && !intent && <div className="owner-notices-empty"><h2>{t("notifications.empty")}</h2></div>}
     {rows && rows.length > 0 && <ul className="owner-notice-list" aria-label={t("shell.notifications")} inert={intent?.action === "save" || undefined}>
-      {rows.map(n => <li key={n.id}><article className="owner-notice-row" aria-label={n.title}>
-        <div className="owner-notice-copy"><h2 dir="auto">{n.title}</h2><p dir="auto">{n.message}</p>
+      {rows.map(n => {
+        const { title, message } = noticeCopy(n, t, locale);
+        return <li key={n.id}><article className="owner-notice-row" aria-label={title}>
+        <div className="owner-notice-copy"><h2 dir="auto">{title}</h2><NoticeBody message={message} plain={!!(n.suspendedModel || n.modelChange)} />
           <span className="owner-notice-draft-label">{n.publishedAt === null ? t("ownerNotices.draft") : <>
             {t("ownerNotices.publishedTo", { count: n.recipients.toLocaleString(locale) })} · <time dateTime={new Date(n.publishedAt).toISOString()}>{date.format(n.publishedAt)}</time>
           </>}</span>
@@ -124,7 +127,7 @@ export function ServiceNotices({ session }: { session: Session }) {
               onClick={() => begin({ action: "publish", id: n.id, revision: n.revision })}>{t("ownerNotices.send")}</button>
           </>}
         </div>}
-      </article></li>)}
+      </article></li>; })}
     </ul>}
   </section>;
 }

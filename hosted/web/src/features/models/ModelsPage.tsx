@@ -1,11 +1,12 @@
 import { useId, useState } from "react";
 import { CopyButton } from "../../components/CopyButton";
 import { useLocale } from "../../i18n/LocaleProvider";
-import { CatalogChoice } from "./CatalogChoice";
+import { ModelContext } from "./ModelContext";
 import { ModelCacheWritePrice, ModelPrice } from "./ModelPrice";
-import { modelContextRanges, selectedModelVariant } from "./model";
-import type { CustomerModel, ModelPricingVariant } from "./model";
-import { groupModels } from "../../../../../desktop/frontend/src/features/relay/modelGroups";
+import { formatModelPrice, selectedModelVariant } from "./model";
+import type { CustomerModel } from "./model";
+import { ModelPricePublication, publicationDateTime } from "./publicationTime";
+import { groupModels } from "../../../../../shared/frontend/modelCatalog";
 import "./models.css";
 
 export type { CustomerModel } from "./model";
@@ -14,33 +15,31 @@ const components = [
   ["input", "modelCatalog.input"], ["output", "modelCatalog.output"],
   ["cacheRead", "modelCatalog.cacheRead"], ["cacheWrite", "modelCatalog.cacheWrite"],
 ] as const;
+const upcoming = { input: "input", output: "output", cacheRead: "cached", cacheWrite: null } as const;
 
 function ModelRow({ model }: { model: CustomerModel }) {
   const { t, locale } = useLocale();
   const [selectedId, setSelectedId] = useState<string>();
   const selected = selectedModelVariant(model, selectedId);
-  const variants = model.pricingVariants ?? [];
-  const ranges = selected ? modelContextRanges(model, selected.tier) : [];
-  const contexts = ranges.map(range => variants.find(variant => variant.tier === selected?.tier && variant.contextBand === range.band)!);
-  const compact = (value: number | null | undefined) => typeof value === "number" && Number.isSafeInteger(value) && value > 0
-    ? new Intl.NumberFormat(locale, { notation: "compact", maximumFractionDigits: 1 }).format(value) : "—";
-  const contextText = (variant: ModelPricingVariant, short = false) => {
-    const range = ranges.find(range => range.band === variant.contextBand)!;
-    if (range.min == null && range.max == null) return null;
-    if (range.min != null && range.max != null) return `> ${compact(range.min)} · ≤ ${compact(range.max)}`;
-    if (short) return range.min == null ? `≤ ${compact(range.max)}` : `> ${compact(range.min)}`;
-    return t(range.min == null ? "modelCatalog.shortContext" : "modelCatalog.longContext", { tokens: compact(range.min ?? range.max) });
-  };
+  const change = model.scheduledChange;
+  const priceDate = change?.action === "price" ? change.effective_at_s : undefined;
   return <tr className="catalog-row" data-model-id={model.id} data-variant-id={selected?.id}>
     <th scope="row"><div className="catalog-model-heading"><strong className="catalog-model-name">{model.name}</strong></div>
       {model.name !== model.id && <code className="catalog-model-id">{model.id}</code>}
+      <ModelPricePublication model={model} />
     </th>
     <td className="catalog-protocol-cell"><span className="catalog-cell-label">{t("modelCatalog.protocol")}</span><span className="catalog-protocols">{model.protocols.length ? model.protocols.join(" · ") : "—"}</span></td>
-    {components.map(([component, label]) => <td className="catalog-rate-cell" key={component}><span className="catalog-cell-label">{t(label)}</span>{component === "cacheWrite" ? <ModelCacheWritePrice model={selected ?? model} /> : <ModelPrice model={selected ?? model} component={component} />}</td>)}
+    {components.map(([component, label]) => {
+      const rate = upcoming[component];
+      const next = change?.action === "price" && rate && change.rates[rate] !== model.rates[component] ? change.rates[rate] : undefined;
+      return <td className="catalog-rate-cell" key={component}><span className="catalog-cell-label">{t(label)}</span>
+        {component === "cacheWrite" ? <ModelCacheWritePrice model={selected ?? model} /> : <ModelPrice model={selected ?? model} component={component} />}
+        {next !== undefined && priceDate !== undefined && <small className="catalog-price-schedule"
+          data-relay-tooltip={publicationDateTime(priceDate, locale)}>{t("modelCatalog.nextPrice", { price: formatModelPrice(next, locale) })}</small>}
+      </td>;
+    })}
     <td className="catalog-context"><span className="catalog-cell-label">{t("modelCatalog.context")}</span><div className="catalog-context-value">
-      {selected && contextText(selected)
-        ? <CatalogChoice label={t("modelCatalog.contextFor", { name: model.name })} description={t("modelCatalog.maxContext", { tokens: compact(model.contextTokens) })} value={selected.id} options={contexts.map(variant => ({ value: variant.id, label: contextText(variant)!, shortLabel: contextText(variant, true)! }))} onChange={setSelectedId} />
-        : <span>{compact(model.contextTokens)}</span>}
+      <ModelContext model={model} selected={selected} onChange={setSelectedId} />
     </div></td>
     <td className="catalog-actions"><CopyButton text={model.id} label={t("modelCatalog.copyId", { name: model.name })} compact /></td>
   </tr>;

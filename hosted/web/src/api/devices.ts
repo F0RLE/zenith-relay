@@ -1,4 +1,4 @@
-import { control, record, uuidText } from "./control";
+import { control, isUnixSeconds as stamp, record, uuidText } from "./control";
 import { confirmDesktopAction } from "./ownerSession";
 
 export const desktopReadScopes = ["overview.read", "usage.read"] as const;
@@ -13,7 +13,6 @@ export interface PairedDevice {
 export interface DeviceList { installation_id: string; items: PairedDevice[] }
 const fail = (): never => { throw new Error("Invalid device response"); };
 const id = (s: unknown): s is string => typeof s === "string" && s.length === 36 && uuidText.test(s) && s !== "00000000-0000-0000-0000-000000000000";
-const stamp = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0 && n <= 253402300799;
 export const validDeviceLabel = (s: string) =>
   !!s && s === s.trim() && new TextEncoder().encode(s).length <= 64 && !/\p{Cc}/u.test(s);
 export const validDeviceApproval = (device: string, s: string) =>

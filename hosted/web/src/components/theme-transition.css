@@ -3,13 +3,11 @@ html[data-theme-transition] .relay-app,
 html[data-theme-transition] .relay-app *,
 html[data-theme-transition] .relay-app *::before,
 html[data-theme-transition] .relay-app *::after { transition: none !important; }
+html[data-theme-transition="reveal"] { view-transition-name: none; }
 html[data-theme-transition]::view-transition { pointer-events: none; }
-html[data-theme-transition]::view-transition-group(root) { animation: none; }
-html[data-theme-transition]::view-transition-image-pair(root) { isolation: isolate; }
+html[data-theme-transition]::view-transition-group(root),
 html[data-theme-transition]::view-transition-old(root),
-html[data-theme-transition]::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
-html[data-theme-transition]::view-transition-old(root) { z-index: 1; }
-html[data-theme-transition]::view-transition-new(root) { z-index: 2; }
+html[data-theme-transition]::view-transition-new(root) { animation: none; }
 
 /* Older engines keep a short, consistent color fade without a spatial effect. */
 html[data-theme-fade] .relay-app,
