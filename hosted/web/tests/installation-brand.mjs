@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const meta = { api_version: "1", request_id: "aec1d95e-748c-4c09-9d76-844e521adb0d" };
 const types = { js: "text/javascript", css: "text/css", svg: "image/svg+xml", ttf: "font/ttf", woff2: "font/woff2", yaml: "application/yaml" };
-const dist = process.env.RELAY_HOSTED_TEST_WEB ?? fileURLToPath(new URL("../dist", import.meta.url));
+const dist = fileURLToPath(new URL("../dist", import.meta.url));
 const logoPath = "/api/hosted/v1/public/logo?v=71e234ff747da31a33029708aa3ddbadc4c6eef4c530e94be0a59f87b3ce03b1";
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAADAAAAAgCAYAAABU1PscAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAADJSURBVFhH1c4xDsJADAVRjp4LciGaIIptZhKwjRPJxWtGWu9/PLZtH01hGoVpFKZRmEZhGoVpFIr21/NvvBmiUMQxFbwZolDAIRW8GaZQwDFZvJeikMQxWbyXppDAMRW8maaQwDFZvFeiEMQxWbxXphDEQVfgn4cUAvjRFfjnKYVGHBXBGz8pNOK4b/g2TKERR57huxSFJhx5hG9KFJpwbPvwRaEJR7cPXxQacPhl4z8UGtwyfFFocMvwRWEahWkUplGYRmEahWHebbGvCAQBfNwAAAAASUVORK5CYII=", "base64");
 const inferenceContract = await readFile(new URL("../../server/inference.openapi.yaml", import.meta.url), "utf8");
