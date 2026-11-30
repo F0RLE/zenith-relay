@@ -7,6 +7,7 @@ const targets = [
   ["zenith-relay::files::test_support::temp_root", "ReturnValue"],
   ["zenith-relay::local_pool::profiles::codex::tests::binding_safety::direct_reads::fifo_child_root", "ReturnValue"],
   ["zenith-relay::local_pool::profiles::codex::tests::binding_safety::direct_reads::fifo_child_root", "ReturnValue.Field[core::option::Option::Some(0)]"],
+  ["zenith_relay_core::model_metadata::loader::tests::public_catalog_directory", "ReturnValue"],
   ["zenith_relay_core::model_metadata::memory::benchmark_tests::reference_catalog_path", "ReturnValue"],
   ["zenith_relay_core::pricing::memory::benchmark_tests::reference_catalog_directory", "ReturnValue"],
 ];
@@ -28,6 +29,11 @@ test("CodeQL models only exact test-only trusted-path return values", () => {
 });
 
 test("operator-path models remain limited to ignored read-only public-catalog probes", () => {
+  const loader = readFileSync(new URL("../../crates/relay-core/src/model_metadata/loader.rs", import.meta.url), "utf8");
+  expect(loader).toMatch(/#\[cfg\(test\)\]\s*mod tests;/);
+  const probe = readFileSync(new URL("../../crates/relay-core/src/model_metadata/loader/tests.rs", import.meta.url), "utf8");
+  expect(probe).toContain("fn public_catalog_directory() -> PathBuf");
+  expect(probe).toMatch(/#\[ignore = "read-only local public catalog probe[^\]]*\]\s*fn \w+\(\) \{\s*use std::time::Instant;\s*let root = public_catalog_directory\(\)/);
   for (const module of ["model_metadata", "pricing"]) {
     const memory = readFileSync(new URL(`../../crates/relay-core/src/${module}/memory.rs`, import.meta.url), "utf8");
     expect(memory).toMatch(/#\[cfg\(test\)\]\s*mod benchmark_tests;/);
@@ -57,4 +63,24 @@ test("modeled fixture wrappers remain test-only and reserve through the shared h
   expect(core).toContain("fixture_root::create(label, &hex::encode(random))");
   expect(source("desktop/src-tauri/src/files/test_support.rs"))
     .toContain("fixture_root::create(label, &uuid::Uuid::new_v4().simple().to_string())");
+});
+
+test("operator tool models cover only the fixed selectors in Hosted test builds", () => {
+  const model = JSON.parse(readFileSync(new URL("models/operator-tools.json", modelsRoot), "utf8"));
+  const roots = [
+    "backup_recovery::support", "installer_owner::support", "request_selection::support",
+    "schema_baseline", "zenith_relay_hosted",
+  ];
+  expect(model).toEqual({ extensions: [{
+    addsTo: { pack: "codeql/rust-all", extensible: "barrierModel" },
+    data: roots.flatMap(root => ["path-injection", "command-injection"].map(kind =>
+      [`${root}::fixture_files::operator_path`, "ReturnValue.Field[core::option::Option::Some(0)]", kind, "manual"])),
+  }] });
+  const server = new URL("../../hosted/server/", import.meta.url);
+  const lib = readFileSync(new URL("src/lib.rs", server), "utf8");
+  expect(lib).toMatch(/#\[cfg\(test\)\]\s*#\[path = "\.\.\/tests\/fixture_files\.rs"\]\s*mod fixture_files;/);
+  const fixture = readFileSync(new URL("tests/fixture_files.rs", server), "utf8");
+  expect(fixture).toContain("pub fn operator_path(selection: FixturePath) -> Option<PathBuf>");
+  expect(fixture).toContain("path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)");
+  expect(fixture).toContain("std::env::var_os(variable)");
 });

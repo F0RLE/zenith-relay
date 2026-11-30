@@ -57,7 +57,8 @@ fn account_reattach_reads_undo_once_and_only_forks_for_a_change() {
     assert!(secrets.memory.load(&original_ref).unwrap().is_none());
     restore_account_with(&home, &backups, &secrets).unwrap();
     assert_eq!(fs::read_to_string(&config_path).unwrap(), original_config);
-    let auth: Value = serde_json::from_slice(&fs::read(&auth_path).unwrap()).unwrap();
+    let auth: Value =
+        zenith_relay_core::bounded_json::from_slice(&fs::read(&auth_path).unwrap()).unwrap();
     assert_eq!(auth["tokens"]["access_token"], "original");
     fs::remove_dir_all(root).unwrap();
 }

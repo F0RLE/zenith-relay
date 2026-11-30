@@ -81,6 +81,7 @@ async fn exporting_linked_route_keeps_shared_notes_and_only_its_own_tokens() {
     let suffix = Uuid::new_v4().simple().to_string();
     let owner_id = format!("account_notes_{suffix}");
     let route_id = format!("account_route_{suffix}");
+    let password = format!("notes-fixture-{suffix}");
     let grant = |id: &str, access: &str, refresh: &str, kind| {
         StoredCodexCredentials::new(
             id,
@@ -109,7 +110,7 @@ async fn exporting_linked_route_keeps_shared_notes_and_only_its_own_tokens() {
     .replace_login_notes(
         "notes@example.test".into(),
         "+15550000123".into(),
-        "synthetic-notes-password".into(),
+        password.clone(),
         "GEZDGNBVGY3TQOJQ".into(),
     )
     .unwrap();
@@ -177,7 +178,7 @@ async fn exporting_linked_route_keeps_shared_notes_and_only_its_own_tokens() {
         let item = round_trip(format);
         assert_eq!(item.email(), Some("notes@example.test"));
         assert_eq!(item.phone(), Some("+15550000123"));
-        assert_eq!(item.password(), Some("synthetic-notes-password"));
+        assert_eq!(item.password(), Some(password.as_str()));
         assert_eq!(item.totp_secret(), Some("GEZDGNBVGY3TQOJQ"));
     }
 

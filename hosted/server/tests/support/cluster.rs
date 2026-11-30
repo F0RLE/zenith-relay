@@ -1,3 +1,4 @@
+use super::fixture_files::{FixturePath, operator_path};
 use std::{
     fs,
     net::TcpListener,
@@ -24,8 +25,8 @@ pub struct Cluster {
 
 impl Cluster {
     pub fn new() -> Self {
-        let bin = std::env::var_os("RELAY_TEST_PG_BIN").expect("set RELAY_TEST_PG_BIN");
-        let c = Self::isolated(bin.into(), Uuid::new_v4().simple().to_string());
+        let bin = operator_path(FixturePath::PostgresBin).unwrap();
+        let c = Self::isolated(bin, Uuid::new_v4().simple().to_string());
         let pass = c.temp.path().join("init-secret");
         fs::write(&pass, &c.password).unwrap();
         let init = Command::new(c.bin.join("initdb"))
@@ -161,6 +162,11 @@ impl Cluster {
 
     pub fn data(&self) -> PathBuf {
         self.temp.path().join("pgdata")
+    }
+
+    #[allow(dead_code)] // Schema comparison uses the clients from the same installation.
+    pub fn binary(&self, file: &'static str) -> PathBuf {
+        self.bin.join(file)
     }
 
     fn control(&self) -> Command {

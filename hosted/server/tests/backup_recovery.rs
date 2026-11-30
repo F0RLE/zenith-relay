@@ -376,8 +376,9 @@ async fn recover(#[allow(unused_mut)] mut archive: Archive) {
     let saved: Vec<_> = fs::read_dir(&staged)
         .unwrap()
         .map(|entry| {
-            let entry = entry.unwrap();
-            (entry.file_name(), fs::read(entry.path()).unwrap())
+            let name = entry.unwrap().file_name();
+            let path = fixture_files::child(&staged, &name);
+            (name, fs::read(path).unwrap())
         })
         .collect();
     assert_eq!(saved.len(), 4); // marker, two providers and one shared proxy
@@ -500,7 +501,7 @@ async fn recover(#[allow(unused_mut)] mut archive: Archive) {
         .await
         .unwrap_or_else(|error| {
             let log = fs::read_to_string(restored.temp.path().join("pg.log")).unwrap_or_default();
-            panic!("isolated recovery connection failed: {error}\n{log}");
+            panic!("isolated recovery connection failed: {error}; PostgreSQL log: {log:?}");
         });
     assert!(
         sqlx::query_scalar::<_, bool>(

@@ -1,17 +1,11 @@
 use super::*;
 
 async fn run_sdk(f: &Fixture, edge: &Edge, mode: &str) -> Uuid {
-    python_sdk::run(
-        "RELAY_TEST_OPENAI_PYTHON",
-        "responses_sdk_smoke.py",
-        edge,
-        &f.bearer,
-        &[mode],
-    )
-    .await
-    .trim()
-    .parse()
-    .unwrap()
+    python_sdk::run(python_sdk::Sdk::Responses, edge, &f.bearer, &[mode])
+        .await
+        .trim()
+        .parse()
+        .unwrap()
 }
 
 #[tokio::test]

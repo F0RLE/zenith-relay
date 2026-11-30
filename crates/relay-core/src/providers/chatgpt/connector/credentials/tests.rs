@@ -387,9 +387,9 @@ fn snapshot_and_rotation_grant_match_different_state() {
         .unwrap()
         .replace_login_notes(
             "new-note@example.test".into(),
-            "".into(),
-            "".into(),
-            "".into(),
+            String::new(),
+            String::new(),
+            String::new(),
         )
         .unwrap();
     assert!(before.matches_refresh_grant(&settings));
@@ -535,8 +535,16 @@ async fn durable_and_runtime_rotation_retain_the_same_grants() {
         }
     }
 
+    let nonce = ring::rand::generate::<[u8; 16]>(&ring::rand::SystemRandom::new())
+        .unwrap()
+        .expose();
     let before = fixture()
-        .replace_login_notes(EMAIL.into(), "".into(), "synthetic-note".into(), "".into())
+        .replace_login_notes(
+            EMAIL.into(),
+            String::new(),
+            hex::encode(nonce),
+            String::new(),
+        )
         .unwrap()
         .with_refresh_failure(1_000);
     let now_ms = 2_000;

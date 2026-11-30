@@ -160,8 +160,11 @@ async fn local_recovery_replaces_authority_once_without_changing_customer_money(
     let before = owner_state(&admin).await;
     assert_eq!((before.2, before.3, before.4), (1, 1, 0));
     // The recovery role need not have the authenticator storage key to reset it.
+    let wrapping_key = ring::rand::generate::<[u8; 32]>(&ring::rand::SystemRandom::new())
+        .unwrap()
+        .expose();
     let fixture_envelope = zenith_relay_vault_envelope::Envelope::Hosted(b"recovery-fixture")
-        .seal(&[17; 32], &[9; 20])
+        .seal(&wrapping_key, &[9; 20])
         .unwrap();
     sqlx::query(
         "INSERT INTO relay_hosted.owner_totp_factors VALUES ($1,gen_random_uuid(),$2,1,clock_timestamp(),0)",

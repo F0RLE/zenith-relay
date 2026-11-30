@@ -300,7 +300,9 @@ mod tests {
 
     #[test]
     fn buffered_fingerprints_match_original_json_bytes_and_boundaries() {
-        let salt = [7; 32];
+        let salt = ring::rand::generate::<[u8; 32]>(&ring::rand::SystemRandom::new())
+            .unwrap()
+            .expose();
         let mut fingerprints = JsonFingerprinter::new(&salt, MAX_FINGERPRINT_BYTES);
         for value in [
             Value::Null,
@@ -324,7 +326,9 @@ mod tests {
 
     #[test]
     fn buffering_does_not_bypass_aggregate_byte_limits_or_serialization_errors() {
-        let salt = [7; 32];
+        let salt = ring::rand::generate::<[u8; 32]>(&ring::rand::SystemRandom::new())
+            .unwrap()
+            .expose();
         let mut fingerprints = JsonFingerprinter::new(&salt, 8);
         assert!(fingerprints.fingerprint(&Value::Null).is_some());
         assert!(fingerprints.fingerprint(&Value::Null).is_some());

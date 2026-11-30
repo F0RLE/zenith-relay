@@ -109,8 +109,9 @@ fn rollback_validates_every_entry_before_replacing_any_file() {
     let repaired_rollout = fs::read(&rollout).unwrap();
     let repaired_database = fs::read(&database).unwrap();
     let manifest_path = backups.join(&applied.backup_id).join("manifest.json");
-    let mut manifest: RepairManifest =
-        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let bytes =
+        crate::files::read_regular_file_bounded(&manifest_path, MAX_REPAIR_MANIFEST_BYTES).unwrap();
+    let mut manifest: RepairManifest = zenith_relay_core::bounded_json::from_slice(&bytes).unwrap();
     manifest.entries[1].backup_path = "../outside.sqlite".to_string();
     fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
 

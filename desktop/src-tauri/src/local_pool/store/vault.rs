@@ -311,7 +311,7 @@ mod tests {
     #[test]
     fn blocked_backup_preserves_vault_and_discards_staged_bytes() {
         let root = crate::files::test_temp_root("vault-backup-blocked");
-        let vault = Vault::open(&root, [3; 32]).unwrap();
+        let vault = Vault::open(&root, rand::random::<[u8; 32]>()).unwrap();
         vault.save("source:example", "original").unwrap();
         let before = fs::read(&vault.path).unwrap();
         fs::create_dir(&vault.backup_path).unwrap();

@@ -234,8 +234,11 @@ pub async fn check(db: &PgPool, origin: &str, offer: Uuid, late: (Uuid, Uuid)) {
 async fn check_scope(db: &PgPool, origin: &str, source: Uuid, template: Uuid) {
     let mut tx = db.begin().await.unwrap();
     let other = Uuid::new_v4();
+    let wrapping_key = ring::rand::generate::<[u8; 32]>(&ring::rand::SystemRandom::new())
+        .unwrap()
+        .expose();
     let frame = zenith_relay_vault_envelope::Envelope::Hosted(b"purchase budget fixture")
-        .seal(&[25; 32], b"fixture")
+        .seal(&wrapping_key, b"fixture")
         .unwrap();
     sqlx::query(
         "WITH sealed AS (

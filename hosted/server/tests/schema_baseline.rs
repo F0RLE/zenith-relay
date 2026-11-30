@@ -12,7 +12,6 @@ use sqlx::{PgPool, migrate::Migrator};
 use std::{
     collections::BTreeMap,
     io::Write,
-    path::Path,
     process::{Command, Stdio},
 };
 use uuid::Uuid;
@@ -20,9 +19,8 @@ use uuid::Uuid;
 const ORIGIN: &str = "https://relay-baseline.invalid";
 const MIGRATOR: &str = "fixture_migrator";
 
-fn postgres_command(cluster: &Cluster, program: &str, database: &str) -> Command {
-    let bin = std::env::var_os("RELAY_TEST_PG_BIN").unwrap();
-    let mut command = Command::new(Path::new(&bin).join(program));
+fn postgres_command(cluster: &Cluster, program: &'static str, database: &str) -> Command {
+    let mut command = Command::new(cluster.binary(program));
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().to_ascii_uppercase().starts_with("PG") {
             command.env_remove(key);

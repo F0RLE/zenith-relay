@@ -3,6 +3,61 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[allow(dead_code)] // Each test binary uses a subset of the local tools.
+pub enum FixturePath {
+    Bundle,
+    Caddy,
+    Codex,
+    Minio,
+    MinioClient,
+    NativePython,
+    OpenAiPython,
+    PgBackrest,
+    PostgresBin,
+    WebDist,
+}
+
+// These paths are chosen by the operator running an ignored integration test.
+// Requests, config files and provider responses cannot select a tool.
+#[allow(dead_code)]
+pub fn operator_path(selection: FixturePath) -> Option<PathBuf> {
+    let variable = match selection {
+        FixturePath::Bundle => "RELAY_HOSTED_TEST_BUNDLE",
+        FixturePath::Caddy => "RELAY_TEST_CADDY",
+        FixturePath::Codex => "ZENITH_CODEX_BIN",
+        FixturePath::Minio => "RELAY_TEST_MINIO",
+        FixturePath::MinioClient => "RELAY_TEST_MINIO_CLIENT",
+        FixturePath::NativePython => "RELAY_TEST_NATIVE_PYTHON",
+        FixturePath::OpenAiPython => "RELAY_TEST_OPENAI_PYTHON",
+        FixturePath::PgBackrest => "RELAY_TEST_PGBACKREST",
+        FixturePath::PostgresBin => "RELAY_TEST_PG_BIN",
+        FixturePath::WebDist => "RELAY_HOSTED_TEST_WEB",
+    };
+    let path = match std::env::var_os(variable) {
+        Some(value) if matches!(selection, FixturePath::WebDist) && value == "1" => {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/dist")
+        }
+        Some(value) => {
+            let path = PathBuf::from(value);
+            assert!(
+                path.is_absolute() && !path.components().any(|part| part == Component::ParentDir),
+                "{variable} needs an absolute path without parent components"
+            );
+            path
+        }
+        None if matches!(selection, FixturePath::Bundle) => return None,
+        None => panic!("set {variable}"),
+    };
+    Some(path)
+}
+
+#[allow(dead_code)]
+pub fn executable(selection: FixturePath) -> PathBuf {
+    let path = operator_path(selection).expect("select a fixture executable");
+    assert!(path.is_file(), "fixture executable is missing");
+    path
+}
+
 pub fn private_root() -> tempfile::TempDir {
     let mut builder = tempfile::Builder::new();
     builder.prefix("relay-hosted-");

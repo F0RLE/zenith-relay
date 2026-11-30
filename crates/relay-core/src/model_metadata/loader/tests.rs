@@ -16,14 +16,20 @@ mod capacity;
 #[path = "tests/catalog_validation.rs"]
 mod catalog_validation;
 
-#[test]
-#[ignore = "read-only local public catalog probe; requires RELAY_MEMORY_CATALOG_DIR"]
-fn profile_cached_metadata_stages() {
-    use std::time::Instant;
-
+fn public_catalog_directory() -> PathBuf {
     let root = PathBuf::from(
         std::env::var_os("RELAY_MEMORY_CATALOG_DIR").expect("explicit public catalog directory"),
     );
+    assert!(root.is_absolute() && root.is_dir());
+    root
+}
+
+#[test]
+#[ignore = "read-only local public catalog probe; requires an absolute RELAY_MEMORY_CATALOG_DIR"]
+fn profile_cached_metadata_stages() {
+    use std::time::Instant;
+
+    let root = public_catalog_directory();
     // Force the same freshness partition in every run, even across an expiry.
     let now = u64::MAX;
     let age = REFRESH_INTERVAL_MS;

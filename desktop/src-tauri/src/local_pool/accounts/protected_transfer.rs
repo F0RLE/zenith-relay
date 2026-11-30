@@ -55,16 +55,18 @@ mod tests {
 
     #[test]
     fn protected_export_authenticates_before_import() {
-        let password = || export_password("synthetic file password".into()).unwrap();
+        let nonce = uuid::Uuid::new_v4();
+        let password =
+            |label| export_password(format!("transfer-fixture-{label}-{nonce}")).unwrap();
         let json = br#"{"format":"zenith","version":1,"accounts":[]}"#;
-        let encrypted = encrypt(json, password()).unwrap();
+        let encrypted = encrypt(json, password("valid")).unwrap();
         assert!(encrypted.starts_with(b"age-encryption.org/v1\n"));
         assert!(!encrypted.windows(8).any(|w| w == b"accounts"));
-        assert_eq!(decrypt(&encrypted, password()).unwrap(), json);
-        assert!(decrypt(&encrypted, SecretString::from("different password")).is_err());
+        assert_eq!(decrypt(&encrypted, password("valid")).unwrap(), json);
+        assert!(decrypt(&encrypted, password("wrong")).is_err());
         let mut modified = encrypted;
         *modified.last_mut().unwrap() ^= 1;
-        assert!(decrypt(&modified, password()).is_err());
+        assert!(decrypt(&modified, password("valid")).is_err());
         assert!(export_password("short".into()).is_err());
     }
 }

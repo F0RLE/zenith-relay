@@ -148,6 +148,17 @@ function configurePortableWindowsToolchain(env, developmentHome) {
   return true;
 }
 
+function installedVswhere() {
+  const registry = spawnSync("reg.exe", [
+    "query", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion",
+    "/v", "ProgramFilesDir (x86)", "/reg:64",
+  ], { encoding: "utf8", windowsHide: true });
+  const directory = registry.status === 0
+    ? /^\s+ProgramFilesDir \(x86\)\s+REG_SZ\s+([A-Z]:\\[^\r\n]+)$/im.exec(registry.stdout)?.[1]?.trimEnd()
+    : undefined;
+  return directory ? join(directory, "Microsoft Visual Studio", "Installer", "vswhere.exe") : "";
+}
+
 export function withZenithRustEnv(env = process.env) {
   const nextEnvironment = { ...env };
   const nodeBin = dirname(process.execPath);
@@ -155,12 +166,11 @@ export function withZenithRustEnv(env = process.env) {
   prependPath(nextEnvironment, [nodeBin]);
 
   if (process.platform === "win32") {
-    const probe = spawnSync("rustc", ["--print", "sysroot"], {
+    const probe = spawnSync("rustc.exe", ["--print", "sysroot"], {
       // rustup resolves rust-toolchain.toml from cwd, not from this module.
       cwd: repoRoot(),
       env: nextEnvironment,
       encoding: "utf8",
-      shell: true,
       windowsHide: true,
     });
     const sysroot = probe.status === 0 ? probe.stdout.trim() : "";
@@ -182,11 +192,8 @@ export function withZenithRustEnv(env = process.env) {
       developmentHome,
     );
 
-    const programFilesX86 = nextEnvironment["ProgramFiles(x86)"];
-    const vswhere = programFilesX86
-      ? join(programFilesX86, "Microsoft Visual Studio", "Installer", "vswhere.exe")
-      : "";
-    if (!portableToolchainConfigured && existsSync(vswhere)) {
+    const vswhere = portableToolchainConfigured ? "" : installedVswhere();
+    if (vswhere && existsSync(vswhere)) {
       const located = spawnSync(
         vswhere,
         [
@@ -203,12 +210,16 @@ export function withZenithRustEnv(env = process.env) {
       const install = located.status === 0 ? located.stdout.trim() : "";
       const vcvars = join(install, "VC", "Auxiliary", "Build", "vcvars64.bat");
       if (install && existsSync(vcvars)) {
-        const initialized = spawnSync(`chcp 65001 >nul && call "${vcvars}" >nul && set`, {
-          env: nextEnvironment,
-          encoding: "utf8",
-          shell: true,
-          windowsHide: true,
-        });
+        const initialized = spawnSync(
+          "cmd.exe", ["/d", "/v:off", "/c", "chcp 65001 >nul && call .\\vcvars64.bat >nul && set"],
+          {
+            cwd: dirname(vcvars),
+            env: nextEnvironment,
+            encoding: "utf8",
+            windowsVerbatimArguments: true,
+            windowsHide: true,
+          },
+        );
         if (initialized.status === 0) {
           for (const line of initialized.stdout.split(/\r?\n/)) {
             const separator = line.indexOf("=");

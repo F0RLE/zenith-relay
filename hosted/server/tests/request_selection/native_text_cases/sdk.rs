@@ -30,8 +30,7 @@ async fn sdk_case(wire: WireApi, model: &str, protocol: &str, charge: i64) {
     arm(&frames);
     let run = async |mode| {
         python_sdk::run(
-            "RELAY_TEST_NATIVE_PYTHON",
-            "native_sdk_smoke.py",
+            python_sdk::Sdk::Native,
             &edge,
             &f.bearer,
             &[protocol, model, mode],

@@ -373,7 +373,9 @@ mod tests {
 
     #[test]
     fn ciphertext_is_bound_to_the_owner_factor_and_origin() {
-        let key = [17; 32];
+        let key = ring::rand::generate::<[u8; 32]>(&ring::rand::SystemRandom::new())
+            .unwrap()
+            .expose();
         let owner = Uuid::new_v4();
         let factor = Uuid::new_v4();
         let origin = "https://relay.example";

@@ -1,4 +1,5 @@
 use super::{Process, bundle, fixture_files};
+use fixture_files::{FixturePath, executable};
 use reqwest::{Certificate, Client};
 use std::{
     fs,
@@ -58,9 +59,7 @@ impl Edge {
     ) -> Self {
         let origin = origin(&port);
         let addr = port.local_addr().unwrap();
-        let binary =
-            PathBuf::from(std::env::var_os("RELAY_TEST_CADDY").expect("set RELAY_TEST_CADDY"));
-        assert!(binary.is_absolute() && binary.is_file());
+        let binary = executable(FixturePath::Caddy);
         let config = bundle().map_or_else(
             || Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/Caddyfile"),
             |dir| dir.join("deploy/Caddyfile"),

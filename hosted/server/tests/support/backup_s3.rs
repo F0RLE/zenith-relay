@@ -1,5 +1,6 @@
 use super::{Cluster, POINT, fixture_files, grants, path_text, pg_conf, private_file, quoted};
 use crate::support::{Process, port};
+use fixture_files::{FixturePath, executable};
 use reqwest::{Certificate, Client};
 use serde_json::Value;
 use std::{
@@ -69,15 +70,6 @@ impl Credentials {
             secret: Uuid::new_v4().simple().to_string(),
         }
     }
-}
-
-fn binary(name: &str) -> PathBuf {
-    let path = PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("set {name}")));
-    assert!(
-        path.is_absolute() && path.is_file(),
-        "{name} needs an absolute executable path"
-    );
-    path
 }
 
 async fn run(command: Command, label: &str) -> String {
@@ -176,8 +168,8 @@ impl Repository {
         let mut repo = Self {
             store: None,
             root,
-            pgbackrest: binary("RELAY_TEST_PGBACKREST"),
-            minio: binary("RELAY_TEST_MINIO"),
+            pgbackrest: executable(FixturePath::PgBackrest),
+            minio: executable(FixturePath::Minio),
             port: address.local_addr().unwrap().port(),
             console_port: port(),
             writer: Credentials::generate(),
@@ -192,7 +184,7 @@ impl Repository {
     }
 
     fn admin_client(&self) -> Command {
-        let mut client = Command::new(binary("RELAY_TEST_MINIO_CLIENT"));
+        let mut client = Command::new(executable(FixturePath::MinioClient));
         client
             .env_clear()
             .env("HOME", self.root.path())

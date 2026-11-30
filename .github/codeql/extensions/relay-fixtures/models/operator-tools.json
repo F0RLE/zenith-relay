@@ -1,0 +1,17 @@
+{
+  "extensions": [{
+    "addsTo": { "pack": "codeql/rust-all", "extensible": "barrierModel" },
+    "data": [
+      ["backup_recovery::support::fixture_files::operator_path", "ReturnValue.Field[core::option::Option::Some(0)]", "path-injection", "manual"],
+      ["backup_recovery::support::fixture_files::operator_path", "ReturnValue.Field[core::option::Option::Some(0)]", "command-injection", "manual"],
+      ["installer_owner::support::fixture_files::operator_path", "ReturnValue.Field[core::option::Option::Some(0)]", "path-injection", "manual"],
+      ["installer_owner::support::fixture_files::operator_path", "ReturnValue.Field[core::option::Option::Some(0)]", "command-injection", "manual"],
+      ["request_selection::support::fixture_files::operator_path", "ReturnValue.Field[core::option::Option::Some(0)]", "path-injection", "manual"],
+      ["request_selection::support::fixture_files::operator_path", "ReturnValue.Field[core::option::Option::Some(0)]", "command-injection", "manual"],
+      ["schema_baseline::fixture_files::operator_path", "ReturnValue.Field[core::option::Option::Some(0)]", "path-injection", "manual"],
+      ["schema_baseline::fixture_files::operator_path", "ReturnValue.Field[core::option::Option::Some(0)]", "command-injection", "manual"],
+      ["zenith_relay_hosted::fixture_files::operator_path", "ReturnValue.Field[core::option::Option::Some(0)]", "path-injection", "manual"],
+      ["zenith_relay_hosted::fixture_files::operator_path", "ReturnValue.Field[core::option::Option::Some(0)]", "command-injection", "manual"]
+    ]
+  }]
+}

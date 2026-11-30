@@ -53,6 +53,8 @@ async fn zenith_bundle_preserves_shared_notes_and_each_grant_on_retry() {
     let suffix = uuid::Uuid::new_v4().simple();
     let excel_id = format!("account_excel_{suffix}");
     let siwc_id = format!("account_siwc_{suffix}");
+    let shared_password = format!("shared-fixture-{suffix}");
+    let local_password = format!("local-fixture-{suffix}");
     let excel_headers = BasisPointsCapturedHeaders::from_json_values(
         Some(&serde_json::json!({"user-agent": "Synthetic Excel/BPS"})),
         None,
@@ -80,7 +82,7 @@ async fn zenith_bundle_preserves_shared_notes_and_each_grant_on_retry() {
     .replace_login_notes(
         "shared@example.test".into(),
         "+15550000123".into(),
-        "synthetic-shared-password".into(),
+        shared_password.clone(),
         "GEZDGNBVGY3TQOJQ".into(),
     )
     .unwrap();
@@ -150,7 +152,7 @@ async fn zenith_bundle_preserves_shared_notes_and_each_grant_on_retry() {
     for secret in [
         "shared@example.test",
         "+15550000123",
-        "synthetic-shared-password",
+        &shared_password,
         "GEZDGNBVGY3TQOJQ",
         "synthetic-excel-access",
         "synthetic-siwc-id-token",
@@ -206,7 +208,7 @@ async fn zenith_bundle_preserves_shared_notes_and_each_grant_on_retry() {
     for stored in [&excel, &siwc] {
         assert_eq!(stored.email(), Some("shared@example.test"));
         assert_eq!(stored.phone(), Some("+15550000123"));
-        assert_eq!(stored.password(), Some("synthetic-shared-password"));
+        assert_eq!(stored.password(), Some(shared_password.as_str()));
         assert_eq!(stored.totp_secret(), Some("GEZDGNBVGY3TQOJQ"));
     }
 
@@ -215,7 +217,7 @@ async fn zenith_bundle_preserves_shared_notes_and_each_grant_on_retry() {
         .replace_login_notes(
             String::new(),
             String::new(),
-            "keep-local-password".into(),
+            local_password.clone(),
             String::new(),
         )
         .unwrap();
@@ -242,7 +244,7 @@ async fn zenith_bundle_preserves_shared_notes_and_each_grant_on_retry() {
         .replace_login_notes(
             "shared@example.test".into(),
             "+15550000123".into(),
-            "keep-local-password".into(),
+            local_password,
             "GEZDGNBVGY3TQOJQ".into(),
         )
         .unwrap();

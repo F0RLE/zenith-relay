@@ -54,10 +54,12 @@ async fn unseeded_vault_requires_an_atomic_idempotent_recovery_seed() {
     let cfg = root.path().join("relay.toml");
     let key = root.path().join("vault-key");
     let wrong_key = root.path().join("wrong-key");
-    let wrapping_key = [47; 32];
+    let rng = ring::rand::SystemRandom::new();
+    let wrapping_key = ring::rand::generate::<[u8; 32]>(&rng).unwrap().expose();
+    let other_key = ring::rand::generate::<[u8; 32]>(&rng).unwrap().expose();
     private_file(&cfg, CONFIG.as_bytes());
     private_file(&key, &wrapping_key);
-    private_file(&wrong_key, &[48; 32]);
+    private_file(&wrong_key, &other_key);
     let config = Config::parse(CONFIG).unwrap();
     let origin = &config.server.public_origin;
     let admin = PgPool::connect(&cluster.dsn("fixture_boot")).await.unwrap();

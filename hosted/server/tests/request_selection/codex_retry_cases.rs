@@ -14,11 +14,12 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
+use fixture_files::{FixturePath, executable};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    path::{Path, PathBuf},
+    path::Path,
     process::Stdio,
     sync::{
         Arc, Mutex,
@@ -386,11 +387,7 @@ async fn codex(
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL and an installed ZENITH_CODEX_BIN"]
 async fn installed_codex_hosted_retry_accounting() {
-    let bin = PathBuf::from(env::var_os("ZENITH_CODEX_BIN").expect("set ZENITH_CODEX_BIN"));
-    assert!(
-        bin.is_absolute() && bin.is_file(),
-        "select an installed Codex executable"
-    );
+    let bin = executable(FixturePath::Codex);
     for case in [
         Case::RawHttp,
         Case::CompleteWs,

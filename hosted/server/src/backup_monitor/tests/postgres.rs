@@ -54,7 +54,7 @@ async fn named_segment(pool: &PgPool) -> String {
 fn repo_fixture(root: &Path) -> (PathBuf, PathBuf) {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/backup_repo_fixture.rs");
     let program = root.join(format!("fixture{}", std::env::consts::EXE_SUFFIX));
-    let status = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+    let status = Command::new("rustc")
         .args(["--edition=2024", "--crate-name", "backup_repo_fixture"])
         .arg(source)
         .arg("-o")

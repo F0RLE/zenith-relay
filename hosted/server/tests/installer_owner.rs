@@ -1,5 +1,6 @@
 mod support;
 
+use fixture_files::{FixturePath, executable, operator_path};
 use reqwest::{Certificate, Client, StatusCode};
 use sqlx::PgPool;
 use std::{fs, net::TcpListener, path::Path, process::Command, time::Duration};
@@ -18,13 +19,9 @@ async fn install_owner_enters_admin_without_a_second_sign_in() {
     let cluster = Cluster::new();
     let root = cluster.temp.path();
     let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let dist = match std::env::var_os("RELAY_HOSTED_TEST_WEB").expect("set RELAY_HOSTED_TEST_WEB") {
-        value if value == "1" => web.join("dist"),
-        value => value.into(),
-    };
-    let caddy = std::path::PathBuf::from(std::env::var_os("RELAY_TEST_CADDY").unwrap());
-    assert!(caddy.is_absolute() && caddy.is_file());
-    assert!(dist.is_absolute() && dist.join("index.html").is_file());
+    let dist = operator_path(FixturePath::WebDist).unwrap();
+    let caddy = executable(FixturePath::Caddy);
+    assert!(dist.join("index.html").is_file());
     let boot = PgPool::connect(&cluster.dsn("fixture_boot")).await.unwrap();
     cluster
         .create_logins(
@@ -182,7 +179,7 @@ async fn install_owner_enters_admin_without_a_second_sign_in() {
         loop {
             assert!(
                 edge.0.try_wait().unwrap().is_none(),
-                "edge startup failed: {}",
+                "edge startup failed: {:?}",
                 fs::read_to_string(&caddy_log).unwrap_or_default()
             );
             if let Ok(pem) = fs::read(&ca_path)

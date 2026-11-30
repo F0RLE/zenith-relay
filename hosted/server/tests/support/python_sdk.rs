@@ -1,18 +1,23 @@
 use super::caddy::Edge;
+use super::fixture_files::{FixturePath, executable};
 use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::{process::Command, time::timeout};
 
-pub(super) async fn run(
-    executable_var: &str,
-    script: &str,
-    edge: &Edge,
-    key: &str,
-    args: &[&str],
-) -> String {
-    let python = PathBuf::from(
-        std::env::var_os(executable_var).unwrap_or_else(|| panic!("set {executable_var}")),
-    );
-    assert!(python.is_absolute() && python.is_file());
+pub(super) enum Sdk {
+    #[cfg(feature = "openai-sdk-tests")]
+    Responses,
+    #[cfg(feature = "native-sdk-tests")]
+    Native,
+}
+
+pub(super) async fn run(sdk: Sdk, edge: &Edge, key: &str, args: &[&str]) -> String {
+    let (tool, script) = match sdk {
+        #[cfg(feature = "openai-sdk-tests")]
+        Sdk::Responses => (FixturePath::OpenAiPython, "responses_sdk_smoke.py"),
+        #[cfg(feature = "native-sdk-tests")]
+        Sdk::Native => (FixturePath::NativePython, "native_sdk_smoke.py"),
+    };
+    let python = executable(tool);
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/support")
         .join(script);
