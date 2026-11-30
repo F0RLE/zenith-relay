@@ -64,6 +64,15 @@ test("Hosted recovery checks provision a disposable S3 toolchain before running 
   expect(server["continue-on-error"]).toBeUndefined();
 });
 
+test("Hosted HTTPS checks verify the documented Caddy archive before running it", () => {
+  const server = workflow("build.yml").jobs["check-web"].steps.find(step => step.env?.RELAY_HOSTED_TEST_WEB);
+  const readme = readFileSync(new URL("../../hosted/server/README.md", import.meta.url), "utf8");
+  const version = /with Caddy (\d+\.\d+\.\d+) and a disposable/.exec(readme)?.[1];
+  expect(version).toBeDefined();
+  expect(server.run).toContain(`/releases/download/v${version}/caddy_${version}_linux_amd64.tar.gz`);
+  expect(server.run).toMatch(/[a-f0-9]{64} \| sha256sum --check\n\s+tar -xzf caddy\.tar\.gz caddy/);
+});
+
 test("Hosted CI builds both installer formats without publishing", () => {
   const hosted = workflow("hosted-installer.yml");
   expect(hosted.permissions).toEqual({ contents: "read" });

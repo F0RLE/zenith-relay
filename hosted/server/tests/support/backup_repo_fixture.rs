@@ -27,7 +27,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let file = match tail {
-        ["--detail-level=full", "info"] => "info.json",
+        ["info"] => "info.json",
         ["repo-ls", "backup/fixture/20261122-110000F/backup.manifest"] => "manifest.json",
         [filter, "repo-ls", path]
             if fs::read_to_string(root.join("wal-args")).ok().as_deref()

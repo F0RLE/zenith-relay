@@ -101,10 +101,13 @@ impl Edge {
         let mut child = Process(cmd.spawn().expect("start the local Caddy edge"));
         let (http1, http2) = timeout(Duration::from_secs(12), async {
             loop {
-                assert!(
-                    child.0.try_wait().unwrap().is_none(),
-                    "Caddy exited during startup"
-                );
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    let detail = fs::read_to_string(&log).unwrap_or_default();
+                    panic!(
+                        "Caddy exited during startup ({status}): {:?}",
+                        detail.lines().take(12).collect::<Vec<_>>()
+                    );
+                }
                 if let Ok(bytes) = fs::read(&ca)
                     && let Ok(root_pem) = Certificate::from_pem(&bytes)
                 {
