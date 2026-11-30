@@ -72,14 +72,6 @@ fn generate(
         .json(&body)
 }
 
-async fn success(r: reqwest::Response) -> reqwest::Response {
-    let status = r.status();
-    if !status.is_success() {
-        panic!("unexpected {status}: {}", r.text().await.unwrap());
-    }
-    r
-}
-
 async fn status(call: reqwest::RequestBuilder, expected: u16) -> reqwest::Response {
     let response = call.send().await.unwrap();
     let actual = response.status();
@@ -222,18 +214,19 @@ async fn lifecycle_is_key_bound_pin_and_paid_independently_from_json_and_sse_rea
     sale(&f, &a, 36).await;
     purchase(&f, &a, true, 1, 18).await;
 
-    let models: Value = success(
-        f.http
-            .get(format!("{}/v1/models", f.server.url))
-            .bearer_auth(&f.bearer)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await
-    .json()
-    .await
-    .unwrap();
+    let models = f
+        .http
+        .get(format!("{}/v1/models", f.server.url))
+        .bearer_auth(&f.bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        models.status(),
+        200,
+        "read the model catalog with cache terms"
+    );
+    let models: Value = models.json().await.unwrap();
     let model = models["data"]
         .as_array()
         .unwrap()
@@ -251,7 +244,8 @@ async fn lifecycle_is_key_bound_pin_and_paid_independently_from_json_and_sse_rea
     assert_eq!(model["cached_contents"]["max_ttl_seconds"], 3600);
     assert_eq!(model["cached_contents"]["sse"], true);
 
-    let response = success(start(&f, "create-1").send().await.unwrap()).await;
+    let response = start(&f, "create-1").send().await.unwrap();
+    assert_eq!(response.status(), 200, "create the qualified cache");
     let created_id = request_id(&response);
     let meta: Value = response.json().await.unwrap();
     let name = format!("cachedContents/{created_id}");
