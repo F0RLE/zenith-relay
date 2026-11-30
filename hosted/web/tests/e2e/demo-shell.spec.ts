@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import type { Page } from "@playwright/test";
+import { phoneFilters, showExtraFilters } from "./usage-filters";
 
 async function navigate(page: Page, name: string) {
   const navigation = page.locator(".relay-sidebar");
@@ -42,7 +43,8 @@ test("Overview keeps its filters when navigating away without changing the walle
   await page.getByRole("option", { name: "GPT", exact: true }).click();
   await page.getByRole("group", { name: "Период статистики" }).getByRole("button", { name: "7 дней", exact: true }).click();
   await navigate(page, "Использование");
-  await expect(page.getByRole("combobox", { name: "Модель", exact: true })).toHaveText("Все модели");
+  if (phoneFilters(page)) await showExtraFilters(page);
+  await expect(page.getByRole("combobox", { name: "Модель", exact: true })).toHaveText(phoneFilters(page) ? "Все" : "Все модели");
   await expect(page.getByRole("combobox", { name: "Период, UTC", exact: true })).toHaveText("Сегодня");
   await expect(page.getByRole("button", { name: "Баланс: 42,80 USD", exact: true })).toBeVisible();
   await page.goBack();

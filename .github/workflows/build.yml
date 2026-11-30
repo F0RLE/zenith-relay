@@ -151,11 +151,11 @@ jobs:
 
   check:
     name: Check
-    needs: [check-plan, check-runtime, check-ui, check-windows, check-web]
+    needs: [check-plan, check-runtime, check-ui, check-windows, check-web, check-hosted-ui]
     if: always() && needs.check-plan.outputs.run-checks != 'false'
     runs-on: ubuntu-latest
     steps:
-      - name: Require runtime, every browser shard, Windows and web
+      - name: Require runtime, Desktop and Hosted browser shards, Windows and Hosted server
         shell: pwsh
         env:
           PLAN_RESULT: ${{ needs.check-plan.result }}
@@ -163,9 +163,10 @@ jobs:
           UI_RESULT: ${{ needs.check-ui.result }}
           WINDOWS_RESULT: ${{ needs.check-windows.result }}
           WEB_RESULT: ${{ needs.check-web.result }}
+          HOSTED_UI_RESULT: ${{ needs.check-hosted-ui.result }}
         run: |
           if ($env:PLAN_RESULT -notin @('success', 'skipped')) { exit 1 }
-          $results = @($env:RUNTIME_RESULT, $env:UI_RESULT, $env:WINDOWS_RESULT, $env:WEB_RESULT)
+          $results = @($env:RUNTIME_RESULT, $env:UI_RESULT, $env:WINDOWS_RESULT, $env:WEB_RESULT, $env:HOSTED_UI_RESULT)
           if (@($results | Where-Object { $_ -ne 'success' }).Count -gt 0) {
             exit 1
           }
@@ -191,6 +192,47 @@ jobs:
           cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked key_storage::native::tests::synthetic_secret_survives_entry_recreation -- --ignored --exact --test-threads=1
+
+  check-hosted-ui:
+    name: Check Hosted UI (${{ matrix.shard }}/4)
+    needs: check-plan
+    if: ${{ !cancelled() && (needs.check-plan.result == 'skipped' || needs.check-plan.result == 'success') && needs.check-plan.outputs.run-checks != 'false' }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    defaults:
+      run:
+        working-directory: hosted/web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: |
+            hosted
+            shared/frontend
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      - name: Use canonical Ubuntu archive
+        run: sudo sed -i -E 's|https?://azure[.]archive[.]ubuntu[.]com/ubuntu/?|https://archive.ubuntu.com/ubuntu/|g; s|mirror[+]file:/etc/apt/apt-mirrors[.]txt|https://archive.ubuntu.com/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
+      - name: Install test browser
+        run: bunx --no-install playwright install --with-deps chromium
+        timeout-minutes: 10
+      - name: Run Hosted browser tests
+        run: bun run test:e2e --shard="$SHARD/$SHARDS"
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
+      - name: Retain failed browser traces
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hosted-playwright-failure-${{ matrix.shard }}
+          path: hosted/web/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
 
   check-web:
     name: Check Hosted web and server
@@ -220,10 +262,9 @@ jobs:
       - run: bun run build
       - name: Use canonical Ubuntu archive
         run: sudo sed -i -E 's|https?://azure[.]archive[.]ubuntu[.]com/ubuntu/?|https://archive.ubuntu.com/ubuntu/|g; s|mirror[+]file:/etc/apt/apt-mirrors[.]txt|https://archive.ubuntu.com/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
-      - name: Install preview test browser
+      - name: Install test browser
         run: bunx --no-install playwright install --with-deps chromium
         timeout-minutes: 10
-      - run: bun run test:e2e
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
           components: rustfmt, clippy

@@ -447,9 +447,10 @@ A release push with an open PR and a separate, non-cancelled Build run for that
 exact commit delegates checks to the PR run. All other cases, including API
 lookup failures, run the complete suite. Windows CI reports test compilation
 (`--no-run --timings`) separately from execution.
-`Check` requires successful runtime checks, every Desktop browser shard, Windows
-Rust tests and web-preview checks. Failed, skipped or cancelled dependencies fail
-the gate. Configure the `main` ruleset to require `Check` and `Release context`
+`Check` requires successful runtime checks, every Desktop and Hosted browser
+shard, Windows Rust tests and the Hosted web build and server tests. Failed,
+skipped or cancelled dependencies fail the gate. Configure the `main` ruleset
+to require `Check` and `Release context`
 on an up-to-date branch. CODEOWNERS identifies reviewers; GitHub rulesets control
 review requirements and merge bypasses. Local files do not prove those settings
 are enabled; verify them in the repository settings before a release.

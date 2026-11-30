@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { phoneFilters } from "./usage-filters";
 
 test.beforeEach(async ({ page }) => {
   await page.goto("/app/overview");
@@ -171,7 +172,7 @@ test("usage tabs and filter actions stay clear of shell tools", async ({ page },
     });
     expect(layout.tabs.bottom).toBeLessThanOrEqual(layout.header.bottom + 1);
     expect(layout.filters.top).toBeGreaterThanOrEqual(layout.header.bottom - 1);
-    expect(layout.controls).toHaveLength(6);
+    expect(layout.controls).toHaveLength(phoneFilters(page) ? 3 : 6);
     expect(layout.controls.every(control => control.left >= layout.filters.left && control.right <= layout.filters.right + 1)).toBe(true);
     expect([layout.tabs, ...layout.controls].every(control =>
       control.top >= layout.tools.bottom || control.right <= layout.tools.left)).toBe(true);
@@ -184,7 +185,8 @@ test("usage tabs and filter actions stay clear of shell tools", async ({ page },
     await checkHeader();
   }
   await more.click();
-  await expect(page.getByRole("group", { name: "Дополнительные фильтры", exact: true })).toBeVisible();
+  const filters = page.getByRole("group", { name: "Дополнительные фильтры", exact: true });
+  await expect(filters.getByRole("combobox")).toHaveCount(phoneFilters(page) ? 6 : 3);
   await page.keyboard.press("Escape");
   await expect(more).toHaveAttribute("aria-expanded", "false");
   await page.screenshot({ path: testInfo.outputPath("usage-header.png") });

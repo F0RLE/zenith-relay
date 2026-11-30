@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import type { Page } from "@playwright/test";
 import { chooseKeyAction, keyGroup } from "./key-actions";
+import { phoneFilters, showExtraFilters } from "./usage-filters";
 import { readFileSync } from "node:fs";
 import { formatMessage, locales, localeStorageKey } from "../../src/i18n/catalog";
 import type { Locale } from "../../src/i18n/catalog";
@@ -120,9 +121,11 @@ test("switching locale preserves typed key policy, dates, confirmations and filt
   await expect(row).toContainText("02/29/2028");
   await keyGroup(row).getByRole("button", { name: "Cancel", exact: true }).click();
   await page.goto("/app/usage");
+  if (phoneFilters(page)) await showExtraFilters(page);
   await page.getByRole("combobox", { name: "Model", exact: true }).click();
   await page.getByRole("option", { name: "demo-gpt", exact: true }).click();
   await choose(page, "ru");
+  if (phoneFilters(page)) await showExtraFilters(page);
   await expect(page.getByRole("combobox", { name: "Модель", exact: true })).toHaveText("demo-gpt");
 });
 

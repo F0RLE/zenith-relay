@@ -156,7 +156,7 @@ describe("desktop CI", () => {
     expect(needs(build.jobs["publish-release"])).toEqual(["check", "check-windows", "check-web", "build"]);
   });
 
-  test("web preview is checked independently and must pass before publication", () => {
+  test("Hosted server and web build checks run independently and gate publication", () => {
     const web = build.jobs["check-web"];
     expect(web).toBeDefined();
     expect(web.defaults.run["working-directory"]).toBe("hosted/web");
@@ -166,7 +166,6 @@ describe("desktop CI", () => {
       "bun run test",
       "bun audit",
       "bun run build",
-      "bun run test:e2e",
     ]) {
       const step = web.steps.find((step) => step.run === command);
       expect(step, command).toBeDefined();
@@ -181,7 +180,7 @@ describe("desktop CI", () => {
     expect(bootstrap?.run).toContain("--include-ignored");
   });
 
-  test("browser shards run independently without cancelling the remaining coverage", () => {
+  test("Desktop browser shards run independently without cancelling the remaining coverage", () => {
     const ui = build.jobs["check-ui"];
     expect(needs(ui)).toEqual(["check-plan"]);
     expect(ui["continue-on-error"]).toBeUndefined();
@@ -195,10 +194,34 @@ describe("desktop CI", () => {
     expect(build.jobs["check-runtime"].steps.some((step) => step.run === "bun run test:e2e")).toBe(false);
   });
 
+  test("Hosted browser shards are required independently of the server checks", () => {
+    const ui = build.jobs["check-hosted-ui"];
+    const server = build.jobs["check-web"];
+    expect(needs(ui)).toEqual(["check-plan"]);
+    expect(needs(server)).toEqual(["check-plan"]);
+    expect(ui.if).toBe(server.if);
+    expect(ui["continue-on-error"]).toBeUndefined();
+    expect(ui.strategy["fail-fast"]).toBe(false);
+    expect(ui.strategy.matrix.shard).toEqual([1, 2, 3, 4]);
+    expect(ui.defaults.run["working-directory"]).toBe("hosted/web");
+    expect(ui.steps.some((step) => step.run === "bun install --frozen-lockfile")).toBe(true);
+    expect(ui.steps.some((step) => step.run?.startsWith("bunx --no-install playwright install")
+      && step.run.includes("chromium"))).toBe(true);
+    const run = ui.steps.find((step) => step.name === "Run Hosted browser tests");
+    expect(run.run).toBe('bun run test:e2e --shard="$SHARD/$SHARDS"');
+    expect(run.env).toEqual({
+      SHARD: "${{ matrix.shard }}",
+      SHARDS: "${{ strategy.job-total }}",
+    });
+    expect(run.if).toBeUndefined();
+    expect(run["continue-on-error"]).toBeUndefined();
+    expect(server.steps.some((step) => step.run?.includes("bun run test:e2e"))).toBe(false);
+  });
+
   test("the existing Check status fails closed on failed, skipped or cancelled dependencies", () => {
     const gate = build.jobs.check;
     expect(gate.name).toBe("Check");
-    expect(needs(gate)).toEqual(["check-plan", "check-runtime", "check-ui", "check-windows", "check-web"]);
+    expect(needs(gate)).toEqual(["check-plan", "check-runtime", "check-ui", "check-windows", "check-web", "check-hosted-ui"]);
     expect(gate.if).toBe("always() && needs.check-plan.outputs.run-checks != 'false'");
     expect(gate["continue-on-error"]).toBeUndefined();
     expect(gate.steps).toHaveLength(1);
@@ -210,10 +233,11 @@ describe("desktop CI", () => {
       UI_RESULT: "${{ needs.check-ui.result }}",
       WINDOWS_RESULT: "${{ needs.check-windows.result }}",
       WEB_RESULT: "${{ needs.check-web.result }}",
+      HOSTED_UI_RESULT: "${{ needs.check-hosted-ui.result }}",
     });
     expect(step.run.trim()).toBe([
       "if ($env:PLAN_RESULT -notin @('success', 'skipped')) { exit 1 }",
-      "$results = @($env:RUNTIME_RESULT, $env:UI_RESULT, $env:WINDOWS_RESULT, $env:WEB_RESULT)",
+      "$results = @($env:RUNTIME_RESULT, $env:UI_RESULT, $env:WINDOWS_RESULT, $env:WEB_RESULT, $env:HOSTED_UI_RESULT)",
       "if (@($results | Where-Object { $_ -ne 'success' }).Count -gt 0) {",
       "  exit 1",
       "}",

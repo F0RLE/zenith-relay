@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import type { Page } from "@playwright/test";
+import { phoneFilters, showExtraFilters } from "./usage-filters";
 
 // Isolated dev fixtures, never a customer account or a server payment.
 async function seedHistory(page: Page, mode: "large" | "eight-payments" | "periods" | "unknown" | "empty" = "large") {
@@ -157,9 +158,11 @@ test("5000 requests and 100 key groups paginate without changing totals", async 
   await pager.getByRole("button", { name: "Следующая страница", exact: true }).click();
   await expect(pager.getByRole("status")).toHaveText(/^9–16 из 100 · Запросы: 5\s000$/);
   await groups.first().getByRole("button", { name: "Ключ 8", exact: true }).click();
+  if (phoneFilters(page)) await showExtraFilters(page);
   await expect(page.getByRole("combobox", { name: "API-ключ", exact: true })).toHaveText("Ключ 8");
   await expect(pager.getByRole("status")).toHaveText("1–8 из 50");
   await choose(page, "API-ключ", "Все ключи");
+  if (phoneFilters(page)) await page.keyboard.press("Escape");
   await page.getByRole("group", { name: "Представление использования", exact: true }).getByRole("button", { name: "Модели", exact: true }).click();
   await expect(groups).toHaveCount(8);
   await expect(pager.getByRole("status")).toHaveText(/^1–8 из 50 · Запросы: 5\s000$/);

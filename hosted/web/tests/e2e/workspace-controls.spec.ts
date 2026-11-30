@@ -1,9 +1,10 @@
 import { expect, test } from "@playwright/test";
 import type { Locator } from "@playwright/test";
 import { chooseKeyAction, keyGroup, keyMenu } from "./key-actions";
+import { phoneFilters, showExtraFilters } from "./usage-filters";
 
-test("trailing chevrons share a twelve-pixel inset across selectors and disclosures", async ({ page }, testInfo) => {
-  async function checkInset(control: Locator) {
+test("trailing chevrons keep the shared inset except in compact usage controls", async ({ page }, testInfo) => {
+  async function checkInset(control: Locator, inset = 12) {
     await control.scrollIntoViewIfNeeded();
     const icon = control.locator(":scope > .relay-icon").last();
     await expect(icon).toHaveCSS("width", "14px");
@@ -11,7 +12,7 @@ test("trailing chevrons share a twelve-pixel inset across selectors and disclosu
     await expect.poll(() => control.evaluate(element => {
       const arrow = element.querySelector(":scope > .relay-icon:last-child")!.getBoundingClientRect();
       return element.getBoundingClientRect().right - parseFloat(getComputedStyle(element).borderRightWidth) - arrow.right;
-    })).toBeCloseTo(12, 1);
+    })).toBeCloseTo(inset, 1);
     expect(await control.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
   }
 
@@ -19,8 +20,14 @@ test("trailing chevrons share a twelve-pixel inset across selectors and disclosu
     await page.goto(path);
     const controls = page.locator(".option-trigger:not(.language-trigger):visible");
     await expect(controls.first()).toBeVisible();
-    for (const control of await controls.all()) await checkInset(control);
+    for (const control of await controls.all()) {
+      const compact = phoneFilters(page) && await control.evaluate(element => Boolean(element.closest(".usage-filters > .option-menu")));
+      await checkInset(control, compact ? 8 : 12);
+    }
   }
+  await showExtraFilters(page);
+  for (const control of await page.locator(".usage-extra-filters .option-trigger").all()) await checkInset(control);
+  await page.keyboard.press("Escape");
   const pageSize = page.locator(".pagination .option-trigger").first();
   await checkInset(pageSize);
   await pageSize.click();
@@ -43,8 +50,8 @@ test("customer and owner actions share flat controls and reachable sizes", async
   await page.goto("/admin/connections");
   const primary = page.getByRole("button", { name: "Войти", exact: true });
   const open = page.getByRole("button", { name: /^Действия:/ }).first();
-  for (const control of [primary, open]) {
-    await expect(control).toHaveCSS("height", height);
+  for (const [control, controlHeight] of [[primary, "44px"], [open, height]] as const) {
+    await expect(control).toHaveCSS("height", controlHeight);
     await expect(control).toHaveCSS("line-height", "20px");
     await expect(control).toHaveCSS("border-radius", "8px");
     await expect(control).toHaveCSS("box-shadow", "none");

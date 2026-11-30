@@ -55,12 +55,14 @@ test("owner heading and utilities keep their position across sections and tabs",
       await expect(action.getByRole("button")).toBeVisible();
       const tabsBox = (await header.locator(".relay-page-navigation").boundingBox())!;
       const actionBox = (await action.boundingBox())!;
-      if (page.viewportSize()!.width >= 640) {
-        expect(Math.abs(actionBox.y + actionBox.height / 2 - (initial.y + initial.height / 2))).toBeLessThan(2);
-        expect(actionBox.y + actionBox.height).toBeLessThanOrEqual(tabsBox.y);
+      if (actionBox.y < tabsBox.y + tabsBox.height) {
+        expect(actionBox.x).toBeGreaterThanOrEqual(tabsBox.x + tabsBox.width);
+        expect(Math.abs(actionBox.y + actionBox.height / 2 - tabsBox.y - tabsBox.height / 2)).toBeLessThan(2);
       } else {
         expect(actionBox.y).toBeGreaterThanOrEqual(tabsBox.y + tabsBox.height);
       }
+      const { tools } = initial;
+      expect(actionBox.y >= tools.y + tools.height || actionBox.x + actionBox.width <= tools.x).toBe(true);
       expect(await position()).toEqual(initial);
     } else if (name === "Пул") {
       await header.getByRole("button", { name: "Модели", exact: true }).click();
@@ -257,6 +259,13 @@ test("inventory search, selection, pause, trash and explicit pool membership sta
   await page.locator(".owner-resource-bulk:visible").getByRole("button", { name: "Убрать из пула", exact: true }).click();
   await expect(code).toContainText("Вне пула");
   await page.getByRole("searchbox", { name: "Поиск подключений" }).fill("");
+  const membership = page.getByRole("combobox", { name: "Пул", exact: true });
+  await membership.click();
+  await page.getByRole("option", { name: "Вне пула", exact: true }).click();
+  await expect(cards).toHaveCount(1);
+  await expect(code).toBeVisible();
+  await membership.click();
+  await page.getByRole("option", { name: "Все", exact: true }).click();
   await expect(cards).toHaveCount(2);
   await page.getByRole("checkbox", { name: "Выбрать все показанные подключения" }).check();
   await page.locator(".owner-resource-bulk:visible").getByRole("button", { name: "Добавить в пул", exact: true }).click();
@@ -264,11 +273,10 @@ test("inventory search, selection, pause, trash and explicit pool membership sta
   const actions = code.getByRole("button", { name: "Действия: Code account", exact: true });
   await actions.click();
   await expect(page.getByRole("menu", { name: "Действия: Code account", exact: true }).getByRole("menuitem"))
-    .toHaveText(["Приостановить", "В корзину"]);
+    .toHaveText(["Заметки", "Войти заново", "Приостановить", "В корзину"]);
   await page.getByRole("menuitem", { name: "Приостановить", exact: true }).click();
   await expect(code).toContainText("Приостановлен");
-  await page.getByRole("combobox", { name: "Состояние подключений" }).click();
-  await page.getByRole("option", { name: "Отключено", exact: true }).click();
+  await page.getByRole("searchbox", { name: "Поиск подключений" }).fill("Code");
   await expect(cards).toHaveCount(1);
   await code.getByRole("button", { name: "Действия: Code account", exact: true }).click();
   await page.getByRole("menuitem", { name: "В корзину", exact: true }).click();

@@ -1,9 +1,8 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 import { readFile } from "node:fs/promises";
+import { phoneFilters, showExtraFilters } from "./usage-filters";
 
 test.beforeEach(async ({ page }) => { await page.goto("/preview.html?page=usage"); });
-
-const phoneFilters = (page: Page) => page.viewportSize()!.width < 640;
 
 test("request history keeps reasoning next to the model and uses readable values and status icons", async ({ page }, testInfo) => {
   const table = page.locator(".request-table");
@@ -78,8 +77,9 @@ test("compact desktop keeps dates, status labels and API key names intact", asyn
       const range = document.createRange();
       range.selectNodeContents(element);
       const text = range.getBoundingClientRect(), box = element.getBoundingClientRect();
-      return range.getClientRects().length === 1 && text.left >= box.left && text.right <= box.right;
-    })).toBe(true);
+      const lines = new Set(Array.from(range.getClientRects(), rect => Math.round(rect.top)));
+      return { lines: lines.size, clipped: text.left < box.left - 0.5 || text.right > box.right + 0.5 };
+    }), `${width}px: ${await cell.innerText()}`).toEqual({ lines: 1, clipped: false });
   }
 });
 
@@ -196,13 +196,6 @@ test("usage summary centers every label and value without overflow", async ({ pa
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await summary.screenshot({ path: testInfo.outputPath("usage-summary-centered.png") });
 });
-
-async function showExtraFilters(page: Page) {
-  const more = page.getByRole("button", { name: "Дополнительные фильтры", exact: true });
-  await expect(more).toBeVisible();
-  if (await more.getAttribute("aria-expanded") !== "true") await more.click();
-  await expect(page.getByRole("group", { name: "Дополнительные фильтры", exact: true })).toBeVisible();
-}
 
 test("hosted request window uses a compact charge-first layout with customer-only network details", async ({ page }, testInfo) => {
   const errors: string[] = [];

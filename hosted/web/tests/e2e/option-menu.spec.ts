@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { phoneFilters, showExtraFilters } from "./usage-filters";
 
 test("model menu uses launcher pine and cream, no native popup or mouse focus ring, and fits the viewport", async ({ page }, testInfo) => {
   await page.goto("/preview.html?page=overview");
@@ -128,33 +129,38 @@ test("Usage menus keep filters, disabled error status and pagination working", a
   await page.getByRole("option", { name: "16", exact: true }).click();
   await expect(page.getByRole("navigation", { name: "Страницы использования", exact: true })).toContainText("1–16 из 28");
   await expect(page.locator(".request-table tbody tr")).toHaveCount(16);
-  const more = page.getByRole("button", { name: "Дополнительные фильтры", exact: true });
-  if (await more.isVisible()) await more.click();
+  await showExtraFilters(page);
   for (const [label, option] of [["Протокол", "Responses"], ["Транспорт", "WebSocket"], ["Расчёт", "Все состояния"]]) {
     await page.getByRole("combobox", { name: label, exact: true }).click();
     await page.getByRole("option", { name: option, exact: true }).click();
   }
   await expect(page.locator('.request-table tbody td[data-column="protocol"]')).toHaveText(Array(10).fill("Responses"));
   await page.getByRole("button", { name: "Сбросить фильтры", exact: true }).click();
+  if (phoneFilters(page)) await showExtraFilters(page);
   await page.getByRole("combobox", { name: "Выполнение", exact: true }).click();
   await page.getByRole("option", { name: "Завершён", exact: true }).click();
+  if (phoneFilters(page)) await page.keyboard.press("Escape");
   await page.getByRole("group", { name: "Представление использования" }).getByRole("button", { name: "Ошибки", exact: true }).click();
+  if (phoneFilters(page)) await showExtraFilters(page);
   await expect(page.getByRole("combobox", { name: "Выполнение", exact: true })).toBeDisabled();
   await expect(page.getByRole("combobox", { name: "Выполнение", exact: true })).toHaveText("Ошибка");
+  if (phoneFilters(page)) await page.keyboard.press("Escape");
   await page.getByRole("group", { name: "Представление использования" }).getByRole("button", { name: "Запросы", exact: true }).click();
+  if (phoneFilters(page)) await showExtraFilters(page);
   await expect(page.getByRole("combobox", { name: "Выполнение", exact: true })).toBeEnabled();
   await expect(page.getByRole("combobox", { name: "Выполнение", exact: true })).toHaveText("Завершён");
 });
 
 test("usage menu switching works with desktop pointer and mobile keyboard", async ({ page }) => {
   await page.goto("/preview.html?page=usage");
+  if (phoneFilters(page)) await showExtraFilters(page);
   const model = page.getByRole("combobox", { name: "Модель", exact: true });
   const key = page.getByRole("combobox", { name: "API-ключ", exact: true });
   await expect(model).toHaveJSProperty("tagName", "BUTTON");
   await expect(key).toHaveJSProperty("tagName", "BUTTON");
   await model.click();
   await expect(page.getByRole("listbox", { name: "Модель", exact: true })).toBeVisible();
-  if (page.viewportSize()!.width < 640) {
+  if (phoneFilters(page)) {
     // The mobile fields stack: the open model list covers the key trigger.
     // Tab switches controls through the public keyboard path, without forced clicks.
     await page.keyboard.press("Tab");
