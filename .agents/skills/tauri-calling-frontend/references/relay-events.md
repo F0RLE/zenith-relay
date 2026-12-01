@@ -6,52 +6,43 @@ own source:
 
 - [Typed subscriptions](../../../../desktop/frontend/src/features/relay/api/commands.ts):
   `onStateChanged`, `onRuntimeActivity`, and `onUsageRecorded`.
+- [Effect subscription](../../../../desktop/frontend/src/features/relay/api/eventSubscription.ts):
+  guarded delivery and cleanup even if registration is still pending.
 - [Runtime event hook](../../../../desktop/frontend/src/features/relay/state/useRuntimeEvents.ts):
   active-state guards, delayed refresh, subscription completion and cleanup.
 - [Native state notifications](../../../../desktop/src-tauri/src/local_pool/state/adapters.rs)
   and [background loops](../../../../desktop/src-tauri/src/local_pool/background/loops.rs).
 
-`zenith-state-changed` requests a state reread; `zenith-runtime-activity` carries
-a typed activity payload. Preserve that distinction and inspect the emitting
-owner before changing either contract.
+`zenith-state-changed` invalidates state; `zenith-usage-recorded` invalidates
+usage and schedules the report refresh. `zenith-runtime-activity` carries a
+typed activity overlay. Keep those roles distinct.
+
+For operation progress, follow the
+[import progress emitter](../../../../desktop/src-tauri/src/local_pool/accounts/import_orchestrator/confirmation.rs)
+and [import dialog](../../../../desktop/frontend/src/features/relay/pages/connections/ImportDialog.tsx):
+`onImportProgress` updates only the active `sessionId`. The command result, not
+the progress event, is authoritative for committed items.
 
 ## Cleanup when registration finishes after unmount
 
-This minimal form illustrates the existing hook's `active`/`unlisten` pattern.
-Integrate the pattern into the component's existing subscription, refresh and
-feedback owners.
+Call `subscribeToEvent` inside the existing effect and return or invoke its
+cleanup function. Keep refresh and feedback in their current owners.
 The relative import below assumes a hook under the feature's `state/` directory.
 
 ```ts
 import { relayCommands } from "../api/commands";
+import { subscribeToEvent } from "../api/eventSubscription";
 
-function watchStateChanges(
-  refresh: () => void,
-  reportError: (error: unknown) => void,
-): () => void {
-  let active = true;
-  let stop: (() => void) | undefined;
-
-  void relayCommands.onStateChanged(() => {
-    if (active) refresh();
-  }).then((unlisten) => {
-    if (active) stop = unlisten;
-    else unlisten();
-  }).catch((error: unknown) => {
-    if (active) reportError(error);
-  });
-
-  return () => {
-    active = false;
-    stop?.();
-  };
+function watchStateChanges(refresh: () => void): () => void {
+  return subscribeToEvent(relayCommands.onStateChanged, refresh);
 }
 ```
 
-The containing React effect returns the cleanup function. If the component
-unmounts before `listen` resolves, the late `unlisten` is still called. Preserve
-the actual hook's batching, revisions and generation checks with their owner.
+The cleanup rejects further delivery immediately and still releases a late
+listener. Use this helper for best-effort notifications with a refresh fallback.
+Operations that depend on registration must await the typed listener directly.
 
-Check remount, late registration, late payload, and registration failure when
-those branches change. Qualify native event delivery and live providers separately.
-Use the existing subscription and Tauri capabilities for ordinary listener work.
+Start with [subscription tests](../../../../desktop/frontend/tests/eventSubscription.test.ts)
+for cleanup, late registration and failure. When changing an effect, check
+remounts; for progress, check that closing or replacing a session ignores late
+events.

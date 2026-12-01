@@ -5,9 +5,10 @@ description: Review or repair Relay native forwarding, API conversion, or conver
 
 # Relay protocol adapters
 
-Preserve the conversation contract across a client API and an upstream API.
-Qualify the complete cycle: text, tool call, tool result, then the next
-assistant response.
+Preserve the client contract at the selected upstream. For changes to
+conversation conversion, qualify text, tool call, tool result, and the next
+assistant response. For a native read, image or stream change, test the
+affected operation and transport instead.
 
 Follow the official provider contract workflow in
 [CONTRIBUTING.md](../../../docs/CONTRIBUTING.md#api-and-protocol-references).
@@ -17,21 +18,22 @@ unfinished capability or acceptance, not as a prerequisite for every fix.
 
 ## Trace the failing contract
 
-- Identify the client API, selected upstream endpoint, requested features,
-  continuation mode, and whether the failure occurs in JSON or streaming.
-  Endpoint support requires route evidence; model groups supply preferences.
+- Identify the ingress (Desktop or Hosted), operation, selected upstream,
+  requested features, and JSON, SSE or WebSocket behavior. Endpoint support
+  requires route evidence; model groups supply preferences.
 - Follow source resolution, request preparation, response conversion, and the
-  next request containing tool results. Inspect both `contracts/source.rs`
-  dispatch and the owning converter under `crates/relay-core/src/protocol/adapter`.
-  Determine native versus converted support from current dispatch and tests,
-  not a fixed protocol count. Preserve native wire extensions on native routes;
-  reuse the shared typed translation pipeline where conversion is supported.
-  Portable types live in `translation/model.rs`; `AdapterContinuationState`
-  and `AdapterContinuationStore` are shared state owners, not Messages-only
-  implementations. Do not restore protocol-named compatibility aliases.
-- For continuation, trace `contracts/bridge.rs`, `store.rs`, and
-  `translation/continuation.rs` with their callers. Distinguish restored native
-  state from client-supplied history and foreign opaque payloads.
+  next request containing tool results. For Desktop API sources, start with
+  [wire capabilities](../../../crates/relay-core/src/sources/wire.rs) and
+  [dispatch](../../../crates/relay-core/src/protocol/adapter/contracts/source.rs).
+  Preserve native extensions on native routes; use the shared
+  [portable model](../../../crates/relay-core/src/protocol/adapter/translation/model.rs)
+  on converted routes. Derive coverage from dispatch and tests, not a fixed count.
+- For Hosted, compare the
+  [inference OpenAPI](../../../hosted/server/inference.openapi.yaml) with
+  [native preparation and stream readers](../../../crates/relay-core/src/gateway/hosted/)
+  and the [server inference handlers](../../../hosted/server/src/inference/).
+  Check each operation's admission, public errors and terminal capture before
+  borrowing defaults from Desktop or another endpoint.
 - Read the exact endpoint's [official contract](references/contracts.md) first.
   For undocumented account transports, mark observed behavior explicitly.
   OpenAI model upgrades also use the maintained
@@ -62,11 +64,20 @@ Keep these distinctions explicit:
   Relay-owned carrier, if one is used, and unwrap it before native forwarding.
   Decoding a carrier is not decrypting OpenAI reasoning. Never translate a
   foreign blob into an Anthropic or Gemini signature.
-- Replay the original native blocks in order. Bind saved state to the
-  conversation and originating route/credential identity; bound its lifetime,
-  count, and bytes. Inspect existing isolation before adding another cache.
-  Keep sensitive state in Relay's existing volatile store unless persistence is
-  explicitly part of the requested change.
+- Replay native blocks in order with the original route and credential identity.
+  For shared conversion, trace
+  [bridge](../../../crates/relay-core/src/protocol/adapter/contracts/bridge.rs),
+  [volatile store](../../../crates/relay-core/src/protocol/adapter/store.rs), and
+  [continuation](../../../crates/relay-core/src/protocol/adapter/translation/continuation.rs).
+  Distinguish saved native state from supplied history and foreign opaque data.
+  Keep the shared `AdapterContinuationState` and `AdapterContinuationStore`;
+  do not reintroduce protocol-specific aliases or stores for the same state.
+- Hosted [Gemini continuation](../../../hosted/server/README.md#gemini-text-continuation)
+  persists a bounded, keyed binding in PostgreSQL, not the token or request body.
+  Resume only on its eligible original route; this is not WebSocket recovery.
+  [Responses cache affinity](../../../hosted/server/src/inference/cache_affinity.rs)
+  is only a worker-local preference among eligible routes, not continuation
+  ownership. Do not use it to repair a missing owner.
 - Use documented synthetic-history sentinels only for synthetic history. Real
   response roundtrips require their original native state.
 - Distinguish completed, incomplete, and invalid streams. Preserve known usage

@@ -21,10 +21,11 @@ Load guidance for the affected task only:
   [BPS development](.agents/skills/relay-bps-development/SKILL.md).
 - SIWC dynamic-client authentication, public Responses, or usage research:
   [SIWC development](.agents/skills/relay-siwc-development/SKILL.md).
-- Sign-in/import/reauthentication: [connectors](.agents/skills/relay-account-connectors/SKILL.md).
+- Provider sign-in, reauthentication and account bundles: [connectors](.agents/skills/relay-account-connectors/SKILL.md).
 - Pool admission/renewal/quota/removal: [lifecycle](.agents/skills/relay-account-pool-lifecycle/SKILL.md).
-- Relay interface design, layout, accessibility, or UX writing: use the project
-  [Impeccable skill](.agents/skills/impeccable/SKILL.md). Skip it for literal text replacements and backend-only work.
+- Relay interface design, layout, accessibility, or UX writing: follow
+  [UI development guidance](docs/CONTRIBUTING.md#ui-development). Skip design
+  skills for literal text replacements and backend-only work.
 - Frontend-to-Rust commands: [Tauri commands](.agents/skills/tauri-calling-rust/SKILL.md).
 - Rust-to-frontend events/progress: [Tauri events](.agents/skills/tauri-calling-frontend/SKILL.md).
 - Agent instructions and skills: [agent guidance](docs/CONTRIBUTING.md#agent-guidance).

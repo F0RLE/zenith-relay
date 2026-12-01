@@ -82,15 +82,25 @@ planned scope or acceptance gates; routine edits do not need both documents.
 
 ## Agent guidance
 
-Keep shared rules in [AGENTS.md](../AGENTS.md), specialized workflows in
+Keep shared rules in [AGENTS.md](../AGENTS.md), Relay-specific workflows in
 `.agents/skills`, and product contracts in their owning documents. Skills should
 name the operations they cover and load supporting references only as needed;
 do not copy contributor guidance into relayed user requests.
+Install general-purpose public skills in the contributor's agent environment
+instead of committing copies to Relay.
 
 In a workspace checkout, the parent `CONTRIBUTING.md#agent-guidance` and
 `.agents/skill-selection.cases.json` cover authoring and selection checks.
 These checks are optional in a standalone checkout. Evaluate model-selection
 quality separately; live probes, releases and subagents require explicit authorization.
+
+### UI development
+
+Follow the existing design of the affected surface and the
+[Hosted design system](../hosted/web/DESIGN.md) for Hosted web. Use
+[Impeccable](https://impeccable.style/docs/) from the contributor's user-scoped
+installation when available. Without it, use the same project design guidance
+and check the rendered result. Build and tests do not require the skill.
 
 ### Design and independent review
 

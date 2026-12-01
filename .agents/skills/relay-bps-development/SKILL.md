@@ -14,6 +14,16 @@ ChatGPT Office add-ins, not a model name or a synonym for the public Responses A
 
 - [BASIS_POINTS.md](../../../docs/project/BASIS_POINTS.md) owns Relay's executor
   contract. Read the affected section rather than copying it into this skill.
+- Follow the [executor](../../../crates/relay-core/src/gateway/execution/basis_points/)
+  for catalog, history, dispatch and native envelope replay, and the
+  [stream reader](../../../crates/relay-core/src/gateway/streaming/basis_points.rs)
+  for terminal events and tool release. Start with the affected
+  [synthetic runtime case](../../../crates/relay-core/src/runtime/tests/basis_points/).
+- Keep Responses image tools separate from the
+  [standalone BPS image executor](../../../crates/relay-core/src/gateway/images/basis_points.rs).
+  The latter is feature-gated; client assets or an image ID in a saved catalog
+  do not qualify an image route. Use the
+  [image and attachment contract](../../../docs/project/BASIS_POINTS.md#attachments-capability-limits-and-authorization-failures).
 - Use the [protocol skill](../relay-protocol-adapters/SKILL.md) when changing
   request/response conversion, streaming, or tool-result continuation. This
   skill adds BPS source discovery, not a second conversion methodology.
@@ -49,7 +59,8 @@ current behavior; do not re-fetch every reference for every task.
   original client call/result association; follow the existing executor contract.
 - Historical tool declarations explain past calls; they do not authorize tools
   absent from the current request. Catalog reduction must preserve executable
-  schemas and identity rather than just shorten their text.
+  schemas and identity. Catalog preload hints are not replay state and cannot
+  replace missing original tool history.
 - Separate HTTP request compression, response decompression, WebSocket
   compression, telemetry compression, catalog token reduction, prompt caching,
   and context compaction. Evidence for one does not establish another.

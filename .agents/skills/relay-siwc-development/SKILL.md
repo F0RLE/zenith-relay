@@ -17,15 +17,16 @@ owns Relay's maintained integration contract; [ROADMAP.md](../../../docs/project
 separates unfinished acceptance from implemented behavior.
 
 - For registration, callback, import, or reauthentication, combine this skill
-  with [account connectors](../relay-account-connectors/SKILL.md). Start under
-  `crates/relay-core/src/providers/chatgpt/connector/oauth/` and
-  `desktop/src-tauri/src/local_pool/commands/oauth/`.
+  with [account connectors](../relay-account-connectors/SKILL.md). Start with the
+  [SIWC OAuth flow](../../../crates/relay-core/src/providers/chatgpt/connector/oauth/siwc.rs)
+  and the [Desktop OAuth commands](../../../desktop/src-tauri/src/local_pool/commands/oauth/).
 - For renewal, admission, quota, or removal, use
-  [pool lifecycle](../relay-account-pool-lifecycle/SKILL.md) and the existing
-  credential authority, rotation checkpoints, and account fences.
+  [pool lifecycle](../relay-account-pool-lifecycle/SKILL.md). Trace SIWC rotation
+  through the [authority checkpoint](../../../crates/relay-core/src/providers/chatgpt/connector/authority/refresh/siwc.rs).
 - For request conversion, streaming, tools, or continuation, use
-  [protocol adapters](../relay-protocol-adapters/SKILL.md). The SIWC request
-  policy starts at `crates/relay-core/src/providers/chatgpt/siwc.rs`.
+  [protocol adapters](../relay-protocol-adapters/SKILL.md), the
+  [SIWC request policy](../../../crates/relay-core/src/providers/chatgpt/siwc.rs)
+  and the [socket planner](../../../crates/relay-core/src/runtime/siwc_socket/planner.rs).
 - For source research alone, use the relevant entries in
   [sources.md](references/sources.md); do not load every lifecycle or protocol
   reference, change code, or probe stored accounts merely to compare projects.
@@ -51,6 +52,9 @@ permission grant. Keep findings in chat unless an existing contract needs updati
   and verified identity. Reuse the selected registration on reauthorization;
   email equality does not merge registrations or establish workspace identity.
   Use the bootstrap client only for initial registration, never token exchange.
+  For an imported registration, follow Relay's
+  [fresh sign-in rule](../../../docs/project/PLANNING.md#account-bundles-and-linked-authorizations)
+  before any use of the plan.
 - Preserve an issued registration across a failed code exchange without making
   an unverified account active. Bind callbacks and any login hints to the selected
   attempt; retain the exact loopback redirect and validate state, PKCE, and nonce.
@@ -82,14 +86,17 @@ permission grant. Keep findings in chat unless an existing contract needs updati
   Preserve supported semantics or return a precise incompatibility; do not silently
   remove reasoning, history, tool restrictions, or client cache policy.
 - Keep stateless HTTP history distinct from same-authenticated-connection
-  WebSocket continuation. Preserve the originating account and validated replay
-  ownership. Treat completed, incomplete, failed, and interrupted streams separately;
-  a stream opening or a text delta is not successful completion or safe retry evidence.
+  WebSocket continuation. The socket planner may send a suffix only after
+  proving the completed checkpoint, replayed prefix and owner match. A fresh
+  send without that proof needs full history, not a borrowed response ID. Check
+  [replay tests](../../../crates/relay-core/src/runtime/siwc_socket/tests/replay.rs)
+  for tool calls/results, connection changes and stale state. An opening or
+  text delta is not terminal success or safe retry evidence.
 - Keep app limits, shared subscription limits, credits, local usage, cost estimates,
   and remaining quota distinct. Qualify a telemetry endpoint for this exact grant
-  before polling it; a missing observation stays unknown. Classify structured
-  provider errors separately from HTML challenges and unstructured admission failures.
-  Neither a 403 nor temporary infrastructure failure alone proves token revocation.
+  before polling it; linked Codex/BPS quota is not direct SIWC evidence.
+  Classify structured provider errors separately from HTML challenges or other
+  unstructured failures. A 403 or an outage alone does not prove token revocation.
 
 ## Establish the result
 

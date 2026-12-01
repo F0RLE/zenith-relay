@@ -1,9 +1,9 @@
 # Protocol acceptance
 
-Apply these cases to the affected client/upstream pair. Distinguish native
-forwarding from conversion, and JSON from SSE. The client formats are Responses,
-Chat Completions, Anthropic Messages, Gemini Generate Content, and Gemini
-Interactions. Qualify the complete conversation cycle for each advertised route.
+Apply these cases to the affected ingress, operation and client/upstream pair.
+Distinguish native forwarding from conversion, and JSON, SSE and WebSocket
+where applicable. Desktop and Hosted advertise different operations; use the
+actual route matrix, not a list of protocol names.
 
 ## Minimum conversation cycle
 
@@ -60,7 +60,7 @@ or duplicate historical calls.
   Check JSON and SSE, retaining the native routes' original wire contract.
 - Required/named tool choices reject a normal text-only completion, not a valid
   refusal or output limit. Cover positive calls and negative JSON/SSE responses
-  across all twenty conversions; never regenerate the response automatically.
+  for the affected conversion directions; never regenerate automatically.
 - Removing a deferred tool from client-search results prevents another call,
   including after historical use. Keep the old call/result replayable; only
   current discovery or explicit tool choice can expose it again.
@@ -74,9 +74,10 @@ or duplicate historical calls.
   Ambiguous session/state singleton headers must not reach the upstream.
   For successful SSE/WebSocket forwarding, compare original payload bytes,
   including CRLF, comments, event/id/retry fields, text/binary frames, unknown
-  valid events, exact numbers, and split UTF-8/chunk boundaries. SSE terminates
-  at the first complete protocol terminal event; it does not wait for a trailing
-  [DONE], transport EOF, or an optional LF after the terminal CR blank line.
+  valid events, exact numbers, and split UTF-8/chunk boundaries. Where a complete
+  event is terminal, do not wait for a trailing [DONE], transport EOF, or an
+  optional LF after the terminal CR blank line. Keep Gemini's late-usage and
+  continuation handling distinct from those termination rules.
 - Root-session hints can share soft account affinity across child threads;
   thread contexts remain distinct. Malformed/oversized metadata must not
   override a valid fallback. Explicit cache keys remain stronger, scoped by
@@ -106,11 +107,18 @@ or duplicate historical calls.
   function call/result, then final answer in JSON/SSE. Cover namespaces, deferred
   schemas, forced choice, both continuation modes, wrong result kinds and no
   duplicate schema text in the foreign model's conversation.
-- Native Gemini continuation: JSON/SSE preserve all candidate tokens and late
-  usage without fabricating success, repeating a hop or warming health. Resume
-  only with the recorded owner/local key/model and identical original contents;
-  reject unknown, changed and expired bindings. Cache references and hosted
-  service tools retain their native request fields.
+- Native Gemini continuation: JSON/SSE preserve supported candidate tokens
+  (multiple on Desktop, one candidate on Hosted text) and late usage without
+  fabricating success, repeating a hop or warming health. Resume only with the
+  recorded owner/local key/model and identical original contents; reject unknown,
+  changed and expired bindings. Cache references and hosted service tools retain
+  their native request fields. Hosted
+  [cross-worker tests](../../../../hosted/server/tests/request_selection/native_text_cases/gemini_continuations.rs)
+  cover the next hop on a second worker, the same supplier, and no extra dispatch.
+- Hosted HTTP Responses cache affinity: use the
+  [selection tests](../../../../hosted/server/tests/request_selection/responses_cache_affinity.rs)
+  to distinguish successful, scoped hints from hard continuation ownership.
+  A cache hint cannot bypass key scope, price, model, or capacity checks.
 - Interactions: cover `steps` and legacy `outputs`, fragmented calls, summary
   items, late usage, incomplete streams and conflicting terminal snapshots.
   Check text, typed parts and object function results; `store: false` must not

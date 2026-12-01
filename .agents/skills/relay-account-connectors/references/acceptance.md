@@ -30,18 +30,22 @@ the affected acceptance checks within task and harness permissions.
 | Case | Required observation |
 | --- | --- |
 | Same principal/client, changed email | Update the same connection using stable identity; retain notes, proxy, settings, and membership. |
-| Same principal, different issuing client | Separate connection and refresh flow; never relabel one token set as the other. |
+| Same principal, different issuing client | Separate connection and refresh flow, even if explicitly linked to the same card; never relabel one token set as the other. |
 | Targeted reauthentication with another principal/client | Clear conflict; the selected account and its credentials stay intact. |
 | Remote-owned or trashed target | Respect the owning management/trash flow; do not recreate a local active registration. |
 | Unsupported provider/format or malformed credential | Specific redacted rejection before credential mutation. |
 | Import missing refresh token or expiry | Retain an existing value only under the same credential identity and provider contract; otherwise expose access-only/unknown state. |
+| Bundle round trip and retry | Each selected grant keeps its own credentials; shared notes can fill empty notes for the matching saved grant. A file-local selection cannot link grants or change a saved route. |
+| Protected file or bundled proxy | Wrong password fails before import; preview redacts proxy credentials, and confirmation requires an explicit route choice for a bound row before network checks. |
+| Imported SIWC registration | No refresh, discovery or pool admission before a fresh sign-in; no overwrite of a saved SIWC grant. |
 | Partial import followed by cancellation | Report committed versus skipped/failed items accurately; do not silently roll back a newer login. |
 | Secret write, metadata commit, or runtime activation failure | Existing checkpoint/conditional rollback preserves prior state; no false success and no overwrite of newer work. |
 | Login succeeds but discovery/quota times out | Preserve the validated login; represent monitoring failure separately without inventing model access or quota. |
 
-Inspect shared `providers/chatgpt/connector/oauth/tests.rs` and
-`tests/host_management.rs`, Desktop `accounts/oauth_flow/tests.rs` and
-`commands/oauth/tests.rs`, import reconciliation, and persistence coverage.
+Start with [shared host tests](../../../../crates/relay-core/tests/host_management.rs),
+Desktop [OAuth tests](../../../../desktop/src-tauri/src/local_pool/commands/oauth/tests.rs),
+[bundle round trips](../../../../desktop/src-tauri/src/local_pool/accounts/import_orchestrator/preview/tests/bundle_transfer.rs),
+or [proxy confirmation](../../../../desktop/src-tauri/src/local_pool/accounts/import_orchestrator/preview/tests/proxy_transfer.rs)
+for the affected boundary.
 Document any changed auth grant, storage format, or user step in its existing
-owner. Leave an unimplemented connector or unperformed live acceptance in
-ROADMAP rather than describing it as shipped.
+owner. Report unperformed live acceptance separately from fixture coverage.

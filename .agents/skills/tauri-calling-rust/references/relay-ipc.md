@@ -34,16 +34,21 @@ The `expectedEnabled` key crosses IPC in camelCase; Rust owns the matching
 command parameter and conflict check. Keep that expected-state argument when
 changing the UI; dropping it is not a harmless wrapper simplification.
 
-The local `invoke` wrapper also records sanitized diagnostics and rethrows the
-original rejection. New Relay commands should use it rather than bypassing it
-with scattered direct imports of Tauri's raw `invoke`.
+For a structured payload, compare `setAccountQuotaLimit(input)` in the same
+wrapper with the [quota mutation](../../../../desktop/src-tauri/src/local_pool/accounts/mutations/quota_limits.rs).
+It sends `{ input }`, including `expectedBasisPoints`. Rust checks both the
+selected connection and the expected value before applying the mutation.
+
+Use the local `invoke` wrapper for timing and sanitized diagnostics; it
+rethrows the original rejection. Keep Hosted HTTP calls out of these wrappers.
 
 ## Bound the verification
 
 For a changed command, check registration, serialized arguments/results,
-Rust-side validation, and the affected error/conflict branch. Use the existing
-mock or real IPC boundary appropriate to the claim. A mocked call cannot prove
-native credential-store or profile behavior.
+Rust-side validation, and the affected error/conflict branch. Start with
+[IPC wrapper tests](../../../../desktop/frontend/tests/ipcCommands.test.ts) for
+registration and browser mocks; check the specific command's argument shape
+separately. A mock cannot prove native credential-store or profile behavior.
 
 These source pointers are examples, not commands to run against the user's
 settings. Do not toggle network access, restart the API, or change permissions
