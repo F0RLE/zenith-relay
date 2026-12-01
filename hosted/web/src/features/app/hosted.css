@@ -6,17 +6,9 @@
 .button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
 .hosted-empty { display: grid; justify-items: start; gap: 16px; padding: 32px 0; }
 .hosted-empty p { color: var(--muted); max-width: 55ch; }
-.sidebar .brand a { color: inherit; text-decoration: none; }
-.sidebar nav button { width: 100%; }
-.connection-list { display: grid; gap: 12px; margin-bottom: 24px; }
-.pool-order { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 18px; }
 .pool-controls { display: flex; gap: 6px; }
 .hosted-app main { scroll-margin-top: 12px; }
 @media (max-width: 639px) {
-  .hosted-app .sidebar { display: none; }
-  .hosted-app .sidebar[data-open="true"] { display: flex; position: fixed; inset: 0 auto 0 0; width: min(300px, calc(100vw - 40px)); height: 100dvh; z-index: 90; overflow-y: auto; }
-  .hosted-app .sidebar nav { grid-template-columns: minmax(0, 1fr); }
   .drawer-backdrop { position: fixed; inset: 0; z-index: 80; background: #0006; }
   .drawer-close { position: absolute; top: 12px; right: 12px; }
-  .hosted-app .brand { padding-right: 64px; }
 }

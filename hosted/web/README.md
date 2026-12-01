@@ -101,6 +101,8 @@ can be edited in the preview; they do not start a countdown or reset a quota.
 Connections, pool membership and account economics use synthetic data. Adding a connection
 does not admit it to the pool; admission requires confirmation. Restoring a
 trashed connection does not rejoin the pool or resume a paused connection.
+On cards with direct 5-hour or weekly quota data, drag the quota bar to set
+the corresponding usage cap. Drag it back to 100% to remove the cap.
 Reloading resets window-local changes. Catalog edits can also reach other open
 preview tabs, as described below.
 

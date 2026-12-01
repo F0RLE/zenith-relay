@@ -1,5 +1,5 @@
 use super::*;
-use confirmation::{Execution, Submission};
+use confirmation::{Execution, MutationRejection, Submission};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use uuid::Uuid;
@@ -171,23 +171,22 @@ pub(super) async fn submit(s: App, req: Request, submission: Submission) -> http
 }
 
 fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
-    match result.as_deref() {
-        Ok("conflict") => http::error(
-            StatusCode::CONFLICT,
-            "revision_conflict",
-            "The checkout configuration changed.",
-        ),
-        Ok("check_required") => http::error(
-            StatusCode::CONFLICT,
-            "checkout_check_required",
-            "Check the saved draft again.",
-        ),
-        Ok("unavailable") => http::error(
-            StatusCode::FORBIDDEN,
-            "checkout_closed",
-            "Checkout configuration is limited to local qualification.",
-        ),
-        Ok(code) => confirmation::mutation_response(code, operation_id, invalid),
-        Err(_) => unavailable(),
-    }
+    confirmation::mutation_response(result, operation_id, invalid, |code| {
+        Some(match code {
+            "conflict" => MutationRejection::conflict(
+                "revision_conflict",
+                "The checkout configuration changed.",
+            ),
+            "check_required" => MutationRejection::conflict(
+                "checkout_check_required",
+                "Check the saved draft again.",
+            ),
+            "unavailable" => MutationRejection::Error(
+                StatusCode::FORBIDDEN,
+                "checkout_closed",
+                "Checkout configuration is limited to local qualification.",
+            ),
+            _ => return None,
+        })
+    })
 }

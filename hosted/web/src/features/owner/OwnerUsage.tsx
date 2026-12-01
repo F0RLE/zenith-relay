@@ -1,11 +1,12 @@
 import { useCallback, useId, useState, type FormEvent } from "react";
 import { uuidText } from "../../api/control";
 import { customerCasePath } from "../../api/customerAccess";
-import { accountings, defaultOwnerUsage, hasDiagnosticSelection, ownerLoginHref, ownerUsageBatchSize, ownerUsageHref, parseOwnerUsageView, type OwnerUsageView } from "../../api/ownerUsage";
+import { accountings, defaultOwnerUsage, ownerLoginHref, ownerUsageBatchSize, ownerUsageHref, parseOwnerUsageView, type OwnerUsageView } from "../../api/ownerUsage";
 import { diagnosticChoices } from "../../api/requestDiagnostics";
 import { executions, reportKeyPrefix } from "../../api/usageReport";
-import { ChevronRight, Search, SlidersHorizontal } from "../../components/Icons";
+import { Activity, ChevronRight, CircleCheck, Search, SlidersHorizontal } from "../../components/Icons";
 import { Pagination } from "../../components/Pagination";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { ReportPeriods, ReportRefreshButton, ReportStatus, useReportRead } from "../usage/ReportTools";
 import { RequestTable } from "../usage/RequestTable";
@@ -59,16 +60,10 @@ function UsageFeed({ view, load, go, customerCases, openRequest }: UsageProps & 
       stack: [...pages.stack, data.next], window: { from: data.from, to: data.to }, offset: 0,
     });
   }
-  const filterCount = [view.model, view.workspace, view.key, view.source, view.execution, view.accounting,
+  const filterCount = [view.model, view.workspace, view.key, view.source, view.execution, view.accounting, view.errors,
     view.stage, view.origin, view.category, view.severity, view.code].filter(Boolean).length;
   return <section className="owner-usage usage-page" aria-label={t("nav.usage")}>
-    <header className="relay-page-header relay-workspace-header">
-      <h1>{t("nav.usage")}</h1>
-      <nav className="relay-page-navigation" aria-label={t("usage.usageView")}><div className="relay-tabs owner-usage-tabs">
-        {[false, true].map(errors => <a key={String(errors)} href={ownerUsageHref({ ...view, errors })}
-          aria-current={view.errors === errors ? "page" : undefined}>{t(errors ? "common.errors" : "common.requests")}</a>)}
-      </div></nav>
-    </header>
+    <header className="relay-page-header relay-workspace-header"><h1>{t("nav.usage")}</h1></header>
     <div className="owner-usage-controls">
         <ReportPeriods hours={"hours" in view.window ? view.window.hours : undefined} compact onChange={hours => choose({ ...view, window: { hours } })} />
         <RequestLookup view={scope} go={openRequest} />
@@ -104,7 +99,8 @@ function UsageFeed({ view, load, go, customerCases, openRequest }: UsageProps & 
           };
         })} />
       </div></div>
-      : <div className="owner-usage-empty"><p>{t(view.errors ? "ownerUsage.noErrors" : "usage.noRequestsFound")}</p></div>
+      : <WorkspaceEmpty icon={view.errors ? CircleCheck : filterCount ? Search : Activity}
+        title={t(view.errors ? "ownerUsage.noErrors" : "usage.noRequestsFound")} />
       : error === "invalid_filter" ? <div className="owner-usage-empty" role="alert"><p>{t("ownerUsage.invalid")}</p>
         <a className="button" href="/admin/usage">{t("usage.resetFilters")}</a></div>
       : error === "cursor_unavailable" ? <div className="owner-usage-empty" role="alert"><p>{t("ownerUsage.cursorUnavailable")}</p>
@@ -145,9 +141,10 @@ function UsageFilters({ view, count, choose }: { view: OwnerUsageView; count: nu
   const [invalid, setInvalid] = useState(false);
   const inputs = [["model", "common.model", view.model, 128], ["workspace_id", "ownerUsage.workspaceId", view.workspace, 48],
     ["key_id", "ownerUsage.keyId", view.key, 48], ["source_id", "ownerUsage.sourceId", view.source, 48]] as const;
+  const resetHref = ownerUsageHref({ ...defaultOwnerUsage, window: view.window });
   function apply(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    const params = new URL(ownerUsageHref({ ...defaultOwnerUsage, window: view.window, errors: view.errors }), location.origin).searchParams;
+    const params = new URL(resetHref, location.origin).searchParams;
     for (const [field, entry] of new FormData(e.currentTarget)) {
       const value = String(entry).trim();
       if (value) params.set(field, field.endsWith("_id") ? value.toLowerCase() : value);
@@ -164,8 +161,12 @@ function UsageFilters({ view, count, choose }: { view: OwnerUsageView; count: nu
           {executions.map(v => <option value={v} key={v}>{t(executionLabel[v])}</option>)}</select></label>
         <label>{t("usage.accounting")}<select name="accounting" defaultValue={view.accounting ?? ""}><option value="">{t("usage.any")}</option>
           {accountings.map(v => <option value={v} key={v}>{t(accountingLabel[v])}</option>)}</select></label>
+        <label>{t("ownerUsage.issues")}<select name="tab" defaultValue={view.errors ? "errors" : ""}>
+          <option value="">{t("ownerUsage.allRequests")}</option>
+          <option value="errors">{t("ownerUsage.onlyIssues")}</option>
+        </select></label>
       </div>
-      {(view.errors || hasDiagnosticSelection(view)) && <fieldset className="owner-diagnostic-filters">
+      <fieldset className="owner-diagnostic-filters">
         <legend>{t("diagnostics.title")}</legend>
         <div className="owner-filter-grid">
           {Object.entries(diagnosticChoices).map(([field, options]) => {
@@ -179,10 +180,10 @@ function UsageFilters({ view, count, choose }: { view: OwnerUsageView; count: nu
           })}
           <label>{t("common.errorCode")}<input name="code" defaultValue={view.code} maxLength={64} autoComplete="off" spellCheck={false} /></label>
         </div>
-      </fieldset>}
+      </fieldset>
       {invalid && <small role="alert">{t("ownerUsage.invalid")}</small>}
       <div className="owner-filter-actions"><button type="submit" className="key-button key-secondary">{t("ownerUsage.applyFilters")}</button>
-        {count > 0 && <a className="button" href={ownerUsageHref({ ...defaultOwnerUsage, window: view.window, errors: view.errors })}>{t("usage.resetFilters")}</a>}</div>
+        {count > 0 && <a className="button" href={resetHref}>{t("usage.resetFilters")}</a>}</div>
     </form>;
 }
 

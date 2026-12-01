@@ -3,7 +3,8 @@ import { executions, isExecution, readUsageOverview, readUsagePage, reportKeyPre
   type Hours, type UsageSelection } from "../../api/usageReport";
 import type { CustomerDiagnostic } from "../../api/requestDiagnostics";
 import { CopyButton } from "../../components/CopyButton";
-import { ChevronDown, RefreshCw } from "../../components/Icons";
+import { Activity, ChevronDown, RefreshCw, Search } from "../../components/Icons";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useFormatters } from "../../i18n/format";
 import type { MessageKey } from "../../i18n/types";
@@ -154,7 +155,8 @@ function ReceiptPages({ report, selection, keys, id, hours, support, refresh }: 
           count: window.totals.requests.toLocaleString(locale), partial: window.totals.partial.toLocaleString(locale) })}</small>}
       {window.totals.unsettled > 0 && <small>{t("usage.unsettledCount", { count: window.totals.unsettled.toLocaleString(locale) })}</small>}
     </div>}
-    {!data.items.length ? <p role="status">{t(id ? "diagnostics.receiptNotFound" : "usage.noRequestsFound")}</p>
+    {!data.items.length ? <WorkspaceEmpty icon={id ? Search : Activity}
+      title={t(id ? "diagnostics.receiptNotFound" : "usage.noRequestsFound")} />
       : <div className="report-requests">
         {!id && <div className="report-request-head" aria-hidden="true">
           <span>{t("common.time")}</span><span>{t("common.status")}</span><span>{t("common.model")}</span>

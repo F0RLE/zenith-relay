@@ -5,6 +5,7 @@ import { weeklyResetThresholdBasisPoints } from "../../../../../shared/frontend/
 import { Dialog } from "../../components/Dialog";
 import { Pencil, Timer, Trash } from "../../components/Icons";
 import { OptionMenu } from "../../components/OptionMenu";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { ResourceMenu } from "../../components/ResourceMenu";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { OwnerConnection } from "./model";
@@ -109,11 +110,8 @@ export function PreviewAutomations({ connections, active, adding, onCloseAdd }: 
     setEditing(undefined); onCloseAdd();
   };
   return <div hidden={!active} className="owner-automations">
-    {rules.length === 0 ? <div className="relay-empty">
-      <Timer aria-hidden="true" />
-      <h2>{t("automations.empty")}</h2>
-      <p>{t("automations.emptyHint")}</p>
-    </div> : <>
+    {rules.length === 0 ? <WorkspaceEmpty heading icon={Timer} title={t("automations.empty")}
+      description={t("automations.emptyHint")} /> : <>
       <p className="form-note">{t("automations.previewNote")}</p>
       <div className="owner-automation-list">{rules.map(rule => {
         const name = displayName(rule);

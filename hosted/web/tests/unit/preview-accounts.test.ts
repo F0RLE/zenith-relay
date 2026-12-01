@@ -4,6 +4,7 @@ import {
   makePreviewAccount, parsePreviewAccounts, previewAccountExample, previewAccountImportLimit, previewAccountImportMaxItems,
   previewImportRows,
 } from "../../src/features/owner/previewAccounts";
+import { updateConnections } from "../../src/features/owner/model";
 
 const fixture = (accounts: unknown[]) => JSON.stringify({ format: "relay-preview-accounts", accounts });
 
@@ -43,8 +44,10 @@ test("Zenith v1 and v2 project only safe display data and an opaque identity hin
     const parsed = await parsePreviewAccounts(JSON.stringify(document));
     expect(parsed).toEqual({ desktop: true, accounts: [
       { name: "Example", method: "codex", desktopIdentity: null },
-      { name: "Example", method: "siwc", desktopIdentity: expect.stringMatching(/^[a-f0-9]{64}$/) },
-      { name: "Example", method: "excel_bps", desktopIdentity: null },
+      { name: "Example", method: "siwc", desktopIdentity: expect.stringMatching(/^[a-f0-9]{64}$/), linkedMethods: [
+        { method: "siwc", desktopIdentity: expect.stringMatching(/^[a-f0-9]{64}$/) },
+        { method: "excel_bps", desktopIdentity: null },
+      ] },
     ] });
     expect(JSON.stringify(parsed)).not.toMatch(/fixture|synthetic|example\.test/);
   }
@@ -93,7 +96,7 @@ test("preview import bounds JSON bytes, rows and depth", async () => {
 test("Desktop and Hosted use the same Zenith transfer contract fixtures", async () => {
   const parse = (v: unknown) => parsePreviewAccounts(JSON.stringify(v));
   expect(await parse(transfer.legacy)).toHaveProperty("accounts.0.method", "codex");
-  expect(await parse(transfer.group)).toHaveProperty("accounts.1.method", "siwc");
+  expect(await parse(transfer.group)).toHaveProperty("accounts.0.linkedMethods.1.method", "siwc");
   for (const url of transfer.proxySpellings) expect(await parse({ ...transfer.group, proxies: [url] })).toHaveProperty("accounts");
   for (const patch of transfer.invalidSiwcRows) expect(await parse({
     ...transfer.group, accounts: [transfer.group.accounts[0], { ...transfer.group.accounts[1], ...patch }],
@@ -120,7 +123,8 @@ test("SIWC identity is the registered client and subject, not the masked label",
 test("account names cannot echo a credential or a proxy password into the review", async () => {
   for (const text of ["synthetic-excel-access", "synthetic-note", "synthetic-proxy"]) {
     const parsed = await parsePreviewAccounts(JSON.stringify({
-      ...transfer.group, accounts: [{ ...transfer.group.accounts[0], name: `Work: ${text}` }, transfer.group.accounts[1]],
+      ...transfer.group, routes: [{ members: [0, 1], selected: 0 }],
+      accounts: [{ ...transfer.group.accounts[0], name: `Work: ${text}` }, transfer.group.accounts[1]],
     }));
     expect(parsed).toHaveProperty("accounts.0.name", "•••");
     expect(JSON.stringify(parsed)).not.toContain(text);
@@ -158,4 +162,24 @@ test("preview review detects duplicates per method even when the account is in t
   ], [saved]);
   expect(rows.map(row => row.duplicate)).toEqual([true, false, true]);
   expect(makePreviewAccount({ name: "Fixture", method: "siwc" }, []).inPool).toBe(false);
+});
+
+test("25 Desktop route groups stay distinct and keep all identities after a switch", async () => {
+  const accounts = Array.from({ length: 25 }, (_, index) => [
+    { ...desktopRow(`Account ${index}`, "excel_bps"), identity: { userId: `user-${index}`, accountId: `workspace-${index}` } },
+    { ...desktopRow(`Account ${index}`, "siwc"), siwc: { ...transfer.group.accounts[1]!.siwc, subject: `user-${index}` } },
+  ]).flat();
+  const routes = Array.from({ length: 25 }, (_, index) => ({ members: [2 * index + 1, 2 * index], selected: 2 * index }));
+  const parsed = await parsePreviewAccounts(JSON.stringify({ format: "zenith", version: 1, routes, accounts }));
+  if ("error" in parsed) throw new Error(parsed.error);
+  expect(parsed.accounts).toHaveLength(25);
+  expect(previewImportRows(parsed.accounts, []).every(row => !row.duplicate)).toBe(true);
+  const first = makePreviewAccount(parsed.accounts[0]!, []);
+  expect(first.inPool).toBe(false);
+  expect(first.account?.route).toBe("Excel / BPS");
+  const pool = updateConnections([first], { type: "pool", id: first.id });
+  const switched = updateConnections(pool, { type: "selectPreviewMethod", id: first.id, method: "siwc" });
+  expect(switched[0]).toMatchObject({ id: first.id, inPool: true, account: { route: "SIWC" } });
+  expect(updateConnections(switched, { type: "selectPreviewMethod", id: first.id, method: "codex" })).toBe(switched);
+  expect(previewImportRows(parsed.accounts, switched).filter(row => row.duplicate)).toHaveLength(1);
 });

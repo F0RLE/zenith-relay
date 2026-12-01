@@ -2,9 +2,6 @@
 .hosted-app .relay-page { padding-bottom: 48px; }
 .hosted-app .page-heading, .hosted-app .relay-page-header { margin-bottom: 20px; }
 .hosted-app .form-note { font-size: 12px; line-height: 1.7; }
-.hosted-app .detail-list > div { padding-block: 14px; }
-.hosted-app .detail-list dt { font-size: 12px; color: var(--muted); }
-.hosted-app .detail-list dd { font-size: 13px; font-variant-numeric: tabular-nums; }
 
 /* Usage: one data workbench, not a miniature Desktop window. */
 .hosted-app .usage-overview { border: 1px solid var(--border); border-radius: 16px; background: var(--surface); overflow: hidden; margin-block: 20px; }
@@ -113,7 +110,6 @@
 .hosted-app .settings-control-row small { margin-top: 8px; line-height: 1.6; }
 
 /* Connections and pool entries are full-width resource rows. */
-.hosted-app .connection-list.account-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: 24px; }
 .hosted-app .account-card-main { display: flex; align-items: center; gap: 16px; border: 0; min-height: 0; }
 .hosted-app .account-kind-icon { width: 24px; min-width: 24px; min-height: 24px; height: 24px; border: 0; border-radius: 0; background: transparent; color: var(--accent); }
 .hosted-app .account-identity { padding: 0; min-height: 0; }
@@ -125,7 +121,6 @@
 /* All overlay bodies, including details and destructive/empty states. */
 .hosted-app .request-dialog .dialog-header { border-bottom: 1px solid var(--border); }
 .hosted-app .request-dialog .dialog-body { gap: 24px; }
-.hosted-app .request-dialog .detail-list { margin: 0; }
 .hosted-app .demo-form { gap: 22px; }
 .hosted-app .demo-form > label { gap: 9px; font-size: 12px; }
 .hosted-app .demo-form > label > input { min-height: 44px; padding: 10px 12px; }
@@ -134,7 +129,6 @@
 .hosted-app .hosted-fieldset .checkbox-row { min-height: 40px; }
 .hosted-app .hosted-empty { min-height: 340px; max-width: 640px; align-content: center; justify-items: start; text-align: left; padding: 48px 0; }
 .hosted-app .hosted-empty h2 { font-size: 32px; line-height: 1.2; font-weight: 500; }
-.hosted-app .empty-state { padding: 48px 24px; color: var(--secondary); text-align: center; line-height: 1.7; }
 .hosted-app .hosted-state { min-height: 100dvh; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 24px; width: min(720px, 100%); margin: auto; padding: 40px; text-align: left; }
 .hosted-app .hosted-state-brand { display: inline-flex; max-width: 100%; gap: 12px; align-items: center; font-size: 26px; color: var(--accent); text-decoration: none; margin-bottom: 24px; }
 .hosted-state-brand strong { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

@@ -6,7 +6,6 @@
 .hosted-app .saved-connections .source-serving { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
 .source-serving > strong { overflow-wrap: anywhere; }
 .saved-connections-pager { margin-block-start: 16px; }
-.hosted-app .saved-connections .owner-resource-empty { max-width: none; font-size: 14px; }
 .hosted-app .saved-connections .owner-source-dialog .dialog-body { gap: 16px; }
 .hosted-app .saved-connections .owner-source-dialog p { font-size: 14px; max-width: none; }
 .hosted-app .source-markup-editor .catalog-actions { align-items: end; }

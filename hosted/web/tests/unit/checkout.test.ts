@@ -1,13 +1,7 @@
 import { expect, test } from "bun:test";
-import { parseCreditInput, parseResumedTopUp } from "../../src/api/checkout";
+import { parseResumedTopUp } from "../../src/api/checkout";
 import type { TopUp } from "../../src/api/checkout";
 import { refundAmount } from "../../src/api/refunds";
-
-test("wallet credit input converts exact cents without floating-point amounts", () => {
-  for (const [input, expected] of [["10", 10_000_000n], ["10.5", 10_500_000n], [" 10,05 ", 10_050_000n],
-    ["0.01", 10_000n], ["10000.00", 10_000_000_000n]] as const) expect(parseCreditInput(input)).toBe(expected);
-  for (const input of ["", "-5", "1.005", "1e3", "$10", "1,000", "1.2.3", "Infinity"]) expect(parseCreditInput(input)).toBeNull();
-});
 
 test("refund projections allow zero but require bounded whole cents", () => {
   expect(refundAmount("0")).toBe(0n);

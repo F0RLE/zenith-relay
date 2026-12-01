@@ -135,26 +135,16 @@ fn respond(result: sqlx::Result<String>) -> Response {
     }
 }
 
-async fn read(State(s): State<App>, headers: HeaderMap) -> Response {
-    let auth = match credential(&s, &headers, false) {
-        Ok(auth) => auth,
-        Err(error) => return error.response(),
-    };
-    let Some(customer) = &s.customer else {
-        return denied();
-    };
-    match auth
-        .query_scalar::<Option<Value>>(
-            "SELECT relay_hosted.read_customer_referrals($1,$2,$3,$4,$5)",
-        )
-        .bind(customer.referral_bps)
-        .fetch_one(&s.pool)
-        .await
-    {
-        Ok(Some(value)) => http::success(value),
-        Ok(None) => denied(),
-        Err(_) => unavailable(),
-    }
+async fn read(State(s): State<App>, headers: HeaderMap) -> http::ResponseResult {
+    let auth = credential(&s, &headers, false)?;
+    let customer = s.customer.as_ref().ok_or_else(denied)?;
+    let value: Value = fetch_payload(
+        &s.pool,
+        auth.query_scalar("SELECT relay_hosted.read_customer_referrals($1,$2,$3,$4,$5)")
+            .bind(customer.referral_bps),
+    )
+    .await?;
+    Ok(http::success(value))
 }
 
 #[cfg(test)]

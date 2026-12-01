@@ -1,7 +1,7 @@
 import { expect } from "@playwright/test";
 import { join } from "node:path";
 import { signInOwner } from "./owner-session.mjs";
-import { fresh } from "./owner-totp-flow.mjs";
+import { fresh, incorrect } from "./owner-totp-flow.mjs";
 
 const methods = {
   Google: ["google", "https://accounts.google.com/o/oauth2/v2/auth"],
@@ -13,11 +13,15 @@ export async function checkOwnerFederation({ browser, origin, page }) {
   const login = origin + "/admin/login";
   const overview = origin + "/admin/overview";
   const finish = api + "auth/admin/identity/finish";
+  const verify = api + "auth/admin/second-factor/verify";
   const request = page.context().request;
   const shots = process.env.RELAY_TEST_OWNER_SCREENSHOT_DIR;
   const callbackFor = name => api + `auth/admin/${methods[name][0]}/callback`;
   const signedIn = async ctx => (await ctx.request.get(api + "admin/overview")).status() === 200;
   const selector = (p, name) => p.getByRole("button", { name: `Continue with ${name}` });
+  const codeField = p => p.getByLabel("Authenticator code", { exact: true });
+  const verifyCode = (ctx, code) => ctx.request.post(verify, { headers: { Origin: origin }, data: { code } });
+  const listMethods = async () => (await (await request.get(api + "auth/admin/methods")).json()).data.methods;
 
   async function fixtureRedirect(p, name, button, scenario = "ok") {
     const [, authorize] = methods[name];
@@ -53,7 +57,7 @@ export async function checkOwnerFederation({ browser, origin, page }) {
   }
 
   await page.goto(login);
-  expect((await (await request.get(api + "auth/admin/methods")).json()).data.methods).toEqual([]);
+  expect(await listMethods()).toEqual([]);
   await expect(selector(page, "Google")).toHaveCount(0);
   expect((await request.post(api + "auth/admin/google/begin", { headers: { Origin: origin } })).status()).toBe(401);
   expect((await request.post(api + "auth/admin/google/begin", { headers: { Origin: "https://other.example" } })).status()).toBe(403);
@@ -70,8 +74,26 @@ export async function checkOwnerFederation({ browser, origin, page }) {
     await fixtureRedirect(page, name, settings.getByRole("button", { name: `Link ${name}` }));
     await expect(page).toHaveURL(login + "?security=changed");
     expect(await signedIn(page.context())).toBe(false);
-    await expect(selector(page, name)).toBeVisible();
+    expect(await listMethods()).toEqual([]);
+    await expect(selector(page, name)).toHaveCount(0);
+    const disabled = await request.post(api + `auth/admin/${methods[name][0]}/begin`, { headers: { Origin: origin } });
+    expect(disabled.status()).toBe(401);
   }
+
+  // Linking is allowed, but a linked provider cannot start sign-in until 2FA is on.
+  await signInOwner(page, origin);
+  const settings = (await security()).getByRole("region", { name: "Linked sign-in methods" });
+  await expect(settings.getByText("Enable 2FA to sign in", { exact: true })).toHaveCount(2);
+  const totp = page.getByRole("region", { name: "Authenticator app" });
+  await totp.getByRole("button", { name: "Set up 2FA" }).click();
+  const secretText = totp.locator("code");
+  await expect(secretText).toBeVisible();
+  const secret = await secretText.textContent();
+  const initial = await fresh(secret);
+  await codeField(totp).fill(initial.code);
+  await totp.getByRole("button", { name: "Enable 2FA" }).click();
+  await expect(page).toHaveURL(login + "?security=changed");
+  expect(await listMethods()).toEqual(["google", "telegram"]);
 
   await page.setViewportSize({ width: 320, height: 740 });
   await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
@@ -103,6 +125,13 @@ export async function checkOwnerFederation({ browser, origin, page }) {
     const target = "/admin/usage?hours=24&tab=errors";
     await page.goto(origin + target);
     const href = await fixtureRedirect(page, "Google", selector(page, "Google"));
+    await expect(codeField(page)).toBeFocused();
+    expect(await signedIn(page.context())).toBe(false);
+    expect((await verifyCode(page.context(), incorrect(secret))).status()).toBe(400);
+    expect(await signedIn(page.context())).toBe(false);
+    const second = await fresh(secret, initial.step);
+    await codeField(page).fill(second.code);
+    await page.getByRole("button", { name: "Verify and sign in" }).click();
     await expect(page).toHaveURL(origin + target);
     expect((await request.get(api + "admin/usage/requests")).status()).toBe(200);
     expect((await request.get(api + "admin/pools/model-rules")).status()).toBe(200);
@@ -127,42 +156,16 @@ export async function checkOwnerFederation({ browser, origin, page }) {
     expect((await builder.json()).data?.editable).toBe(true);
     await page.getByRole("button", { name: "Check draft" }).click();
     await expect(page.getByText("Check complete.", { exact: false })).toBeVisible();
-    await page.getByRole("button", { name: "Publish", exact: true }).click();
-    await page.getByRole("button", { name: "Confirm publication" }).click();
-    const reauth = page.getByRole("dialog", { name: "Sign in again" });
-    await expect(reauth).toBeVisible();
-    await reauth.getByRole("button", { name: "Cancel" }).click();
-    await expect(reauth).toHaveCount(0);
-
-    const totp = (await security()).getByRole("region", { name: "Authenticator app" });
-    await totp.getByRole("button", { name: "Set up 2FA" }).click();
-    await reauth.getByRole("link", { name: "Sign in again" }).click();
-    await signInOwner(page, origin, 200, "/admin/profile");
-    await totp.getByRole("button", { name: "Set up 2FA" }).click();
-    const secretText = totp.locator("code");
-    await expect(secretText).toBeVisible();
-    const secret = await secretText.textContent();
-    const initial = await fresh(secret);
-    await totp.getByLabel("Authenticator code", { exact: true }).fill(initial.code);
-    await totp.getByRole("button", { name: "Enable 2FA" }).click();
-    await expect(page).toHaveURL(login + "?security=changed");
-    await fixtureRedirect(page, "Google", selector(page, "Google"));
-    const field = page.getByLabel("Authenticator code", { exact: true });
-    await expect(field).toBeFocused();
-    expect(await signedIn(page.context())).toBe(false);
-    const second = await fresh(secret, initial.step);
-    await field.fill(second.code);
-    await page.getByRole("button", { name: "Verify and sign in" }).click();
-    await expect(page).toHaveURL(overview);
 
     const telegram = await browser.newContext();
     try {
       const p = await telegram.newPage();
       await p.goto(login);
       await fixtureRedirect(p, "Telegram", selector(p, "Telegram"));
-      const telegramCode = p.getByLabel("Authenticator code", { exact: true });
+      const telegramCode = codeField(p);
       await expect(telegramCode).toBeFocused();
       expect(await signedIn(telegram)).toBe(false);
+      expect((await verifyCode(telegram, second.code)).status()).toBe(400);
       const third = await fresh(secret, second.step);
       await telegramCode.fill(third.code);
       await p.getByRole("button", { name: "Verify and sign in" }).click();
@@ -172,21 +175,18 @@ export async function checkOwnerFederation({ browser, origin, page }) {
       // Start another browser's 2FA, then revoke both a live session and that attempt.
       await foreign.clearCookies({ name: "__Host-relay_owner_oidc" });
       await fixtureRedirect(other, "Telegram", selector(other, "Telegram"));
-    await expect(other.getByLabel("Authenticator code", { exact: true })).toBeFocused();
-    expect(await signedIn(foreign)).toBe(false);
-    const settings = (await security()).getByRole("region", { name: "Linked sign-in methods" });
-    await settings.getByRole("button", { name: "Unlink Telegram", exact: true }).click();
-    await settings.locator("form").getByRole("button", { name: "Unlink Telegram", exact: true }).click();
-    await expect(page).toHaveURL(login + "?security=changed");
-    await expect(selector(page, "Google")).toBeVisible();
-    await expect(selector(page, "Telegram")).toHaveCount(0);
-    expect(await signedIn(page.context())).toBe(false);
-    expect(await signedIn(telegram)).toBe(false);
-    const reply = await foreign.request.post(api + "auth/admin/second-factor/verify", {
-      headers: { Origin: origin }, data: { code: third.code },
-    });
-    expect(reply.status()).toBe(409);
-    expect(await signedIn(foreign)).toBe(false);
+      await expect(codeField(other)).toBeFocused();
+      expect(await signedIn(foreign)).toBe(false);
+      await security();
+      await settings.getByRole("button", { name: "Unlink Telegram", exact: true }).click();
+      await settings.locator("form").getByRole("button", { name: "Unlink Telegram", exact: true }).click();
+      await expect(page).toHaveURL(login + "?security=changed");
+      await expect(selector(page, "Google")).toBeVisible();
+      await expect(selector(page, "Telegram")).toHaveCount(0);
+      expect(await signedIn(page.context())).toBe(false);
+      expect(await signedIn(telegram)).toBe(false);
+      expect((await verifyCode(foreign, third.code)).status()).toBe(409);
+      expect(await signedIn(foreign)).toBe(false);
     } finally { await telegram.close(); }
   } finally { await foreign.close(); }
 }

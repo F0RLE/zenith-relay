@@ -1,14 +1,15 @@
+use crate::file_mode;
 use atomicwrites::{AtomicFile, DisallowOverwrite};
 use ring::digest::{SHA256, digest};
 use ring::{hkdf, hmac};
 use std::{
-    fs::{self, File, Metadata, OpenOptions},
+    fs::{self, Metadata, OpenOptions},
     io::Write,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
 use uuid::Uuid;
-use zenith_relay_core::bounded_read;
+use zenith_relay_core::{bounded_read, regular_file};
 use zenith_relay_vault_envelope::{Envelope, OVERHEAD};
 use zeroize::Zeroizing;
 
@@ -19,17 +20,7 @@ const MARKER: &[u8] = b"Relay Hosted vault v1";
 const MARKER_FILE: &str = "installation.zhv";
 
 fn private(meta: &Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        !meta.file_type().is_symlink() && meta.permissions().mode() & 0o077 == 0
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const REPARSE_POINT: u32 = 0x400;
-        meta.file_attributes() & REPARSE_POINT == 0
-    }
+    !regular_file::is_link_or_reparse_point(meta) && file_mode::owner_only(meta)
 }
 
 fn safe_path(path: &Path) -> Result<PathBuf> {
@@ -41,12 +32,8 @@ fn safe_path(path: &Path) -> Result<PathBuf> {
         if matches!(parent.components().next_back(), Some(Component::Prefix(_))) {
             continue;
         }
-        let m = parent.symlink_metadata().map_err(|_| Error::Storage)?;
-        if m.file_type().is_symlink() {
-            return Err(Error::Storage);
-        }
-        #[cfg(windows)]
-        if !private(&m) {
+        let metadata = parent.symlink_metadata().map_err(|_| Error::Storage)?;
+        if regular_file::is_link_or_reparse_point(&metadata) {
             return Err(Error::Storage);
         }
     }
@@ -54,13 +41,13 @@ fn safe_path(path: &Path) -> Result<PathBuf> {
 }
 
 fn read_private(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
-    let m = path.symlink_metadata().map_err(|_| Error::Storage)?;
-    if !m.is_file() || !private(&m) || m.len() > max as u64 {
+    let limit = max as u64;
+    let (file, metadata) = regular_file::open(path, limit).map_err(|_| Error::Storage)?;
+    if !file_mode::owner_only(&metadata) {
         return Err(Error::Storage);
     }
     let mut bytes = Zeroizing::new(Vec::new());
-    let file = File::open(path).map_err(|_| Error::Storage)?;
-    bounded_read::read_to_end(file, max as u64, &mut bytes).map_err(|_| Error::Storage)?;
+    bounded_read::read_to_end(file, limit, &mut bytes).map_err(|_| Error::Storage)?;
     Ok(bytes)
 }
 
@@ -404,5 +391,21 @@ mod tests {
 
         assert_eq!(read_private(&path, 4).unwrap().as_slice(), b"test");
         assert_eq!(read_private(&path, 3).err(), Some(Error::Storage));
+        assert_eq!(read_private(root.path(), 4).err(), Some(Error::Storage));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_reads_refuse_links_and_group_readable_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("synthetic-secret");
+        let alias = root.path().join("alias");
+        write_sealed(&path, b"test").unwrap();
+        symlink(&path, &alias).unwrap();
+        assert_eq!(read_private(&alias, 4).err(), Some(Error::Storage));
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(read_private(&path, 4).err(), Some(Error::Storage));
     }
 }

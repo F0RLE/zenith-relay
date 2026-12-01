@@ -73,8 +73,9 @@ export async function checkWebSourceIntake(page, origin, exchange) {
     expect(writes).toEqual([]);
     await page.getByRole("button", { name: "API sources", exact: true }).click();
 
-    await expect(header.getByRole("button", { name: "Add source", exact: true })).toHaveCount(0);
-    const add = page.locator(".owner-connection-toolbar").getByRole("button", { name: "Add source", exact: true });
+    const addLabel = { name: "Add source", exact: true };
+    await expect(page.locator(".owner-connection-toolbar").getByRole("button", addLabel)).toHaveCount(0);
+    const add = header.locator(".owner-section-title-actions").getByRole("button", addLabel);
     const form = page.getByRole("dialog", { name: "Add API connection" });
     for (const [width, theme] of [[1024, "light"], [320, "dark"]]) {
       await page.setViewportSize({ width, height: width === 320 ? 640 : 760 });

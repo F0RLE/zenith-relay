@@ -88,18 +88,17 @@ pub(in crate::auth) async fn change(
 }
 
 fn respond(result: sqlx::Result<String>, operation: Uuid) -> Response {
-    match result.as_deref() {
-        Ok("subscription_unqualified") => http::error(
-            StatusCode::CONFLICT,
-            "subscription_unqualified",
-            "No qualified subscription for this offer.",
-        ),
-        Ok("conflict" | "backup_unavailable") => http::error(
-            StatusCode::CONFLICT,
-            "model_supply_changed",
-            "Reload the model supply and approved sources.",
-        ),
-        Ok(code) => confirmation::mutation_response(code, operation, invalid),
-        Err(_) => unavailable(),
-    }
+    confirmation::mutation_response(result, operation, invalid, |code| {
+        Some(match code {
+            "subscription_unqualified" => MutationRejection::conflict(
+                "subscription_unqualified",
+                "No qualified subscription for this offer.",
+            ),
+            "conflict" | "backup_unavailable" => MutationRejection::conflict(
+                "model_supply_changed",
+                "Reload the model supply and approved sources.",
+            ),
+            _ => return None,
+        })
+    })
 }

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { defaultLocale, formatMessage, isLocaleLoaded, isMessageKey, loadLocale, locales, resolveLocale, translate } from "../../src/i18n/catalog";
 import english from "../../src/i18n/messages/en.json" with { type: "json" };
 import type { MessageKey } from "../../src/i18n/types";
-import { formatDuration, formatMoney, formatSpeed, formatUsd } from "../../src/i18n/values";
+import { formatDuration, formatMoney, formatSpeed, formatUsd, formatUtcMinute } from "../../src/i18n/values";
 import { calendarDays, displayCalendarDate, parseCalendarInput } from "../../src/components/calendar-date";
 import { supportSummary, usageTotals } from "../../src/features/usage/model";
 import { overviewTimeline } from "../../src/features/overview/timeline";
@@ -86,6 +86,15 @@ describe("English-first Hosted localization", () => {
     }
     expect(parseCalendarInput("03/04/2028", "en")).toBe("2028-03-04");
     expect(parseCalendarInput("03.04.2028", "ru")).toBe("2028-04-03");
+  });
+
+  test("history timestamps keep the locale and UTC minute from epoch seconds", () => {
+    const instant = Date.parse("2028-03-01T00:05:42Z");
+    for (const { code } of locales) {
+      const formatter = new Intl.DateTimeFormat(code, { timeZone: "UTC", dateStyle: "medium", timeStyle: "short" });
+      expect(formatUtcMinute(instant / 1000, code)).toBe(`${formatter.format(instant)} UTC`);
+      expect(formatUtcMinute((instant + 60_000) / 1000, code)).toBe(`${formatter.format(instant + 60_000)} UTC`);
+    }
   });
 
   test("money remains exact, unknown is not zero, and formatting never changes statistics", async () => {

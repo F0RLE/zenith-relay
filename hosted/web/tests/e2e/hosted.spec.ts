@@ -112,14 +112,14 @@ test("connection inventory and pool share only the in-memory demo state", async 
   await expect(dialog.getByRole("button", { name: "Модели", exact: true })).toHaveCount(0);
   await dialog.getByRole("button", { name: "Добавить", exact: true }).click();
   const card = page.getByRole("article", { name: "Учебный резерв", exact: true });
-  await expect(card).toHaveAttribute("data-status", "idle");
+  await expect(card).toHaveAttribute("data-in-pool", "false");
   await card.getByRole("button", { name: "Добавить в пул", exact: true }).click();
   await navigate(page, "Пул"); await expect(card).toBeVisible();
   await card.getByRole("button", { name: "Убрать из пула", exact: true }).click();
   await expect(card).not.toBeVisible();
   await navigate(page, "Подключения");
   await page.getByRole("button", { name: "Источники API", exact: true }).click();
-  await expect(card).toHaveAttribute("data-status", "idle");
+  await expect(card).toHaveAttribute("data-in-pool", "false");
   await page.reload();
   await page.getByRole("button", { name: "Источники API", exact: true }).click();
   await expect(card).toHaveCount(0);

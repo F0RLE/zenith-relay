@@ -45,13 +45,16 @@ async fn customer_history_preserves_periods_session_and_installation_checks() {
         let summary = format!("usage/reports/{report_id}");
         let requests = format!("usage/requests?report={report_id}");
         let export = format!("{summary}/csv");
-        let get = |path, session: &str| site.get(path).header(header::COOKIE, session);
+        let get = |path: &str, session: &str| site.get(path).header(header::COOKIE, session);
         let reads = [
             ("models", "items"),
             ("wallet/entries", "items"),
             ("wallet/entries?hours=720", "items"),
             ("models/status", "items"),
             ("account/sessions", "sessions"),
+            ("keys", "keys"),
+            ("notifications", "items"),
+            ("payments", "items"),
             ("payments/methods", "items"),
             (&summary, "buckets"),
             (&requests, "items"),
@@ -77,6 +80,20 @@ async fn customer_history_preserves_periods_session_and_installation_checks() {
         assert_eq!(download.status(), StatusCode::OK);
         assert_eq!(download.headers()[header::CONTENT_TYPE], "text/csv; charset=utf-8");
         assert!(download.text().await.unwrap().starts_with("request_id,"));
+        for (path, code) in [
+            (format!("usage/reports/{}", Uuid::new_v4()), "report_not_found"),
+            (format!("payments/{}", Uuid::new_v4()), "not_found"),
+        ] {
+            expect_error(get(&path, &session), StatusCode::NOT_FOUND, code).await;
+        }
+        let referrals = "account/referrals";
+        assert!(data(get(referrals, &session)).await.is_object());
+        expect_error(
+            get(referrals, &unknown_session),
+            StatusCode::UNAUTHORIZED,
+            "customer_unauthorized",
+        )
+        .await;
 
         let invalid_reads = [
             "wallet/entries?hours=0",

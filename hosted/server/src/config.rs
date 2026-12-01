@@ -9,14 +9,13 @@ pub use diagnostics::CaptureLimits;
 pub use public_pricing::PublicPricing;
 use serde::{Deserialize, Serialize};
 use std::{
-    env,
-    fs::{self, File},
+    env, fs,
     net::SocketAddr,
     path::{Component, Path},
 };
 use url::{Host, Url};
 use uuid::Uuid;
-use zenith_relay_core::bounded_read;
+use zenith_relay_core::{bounded_read, regular_file};
 use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
@@ -166,7 +165,7 @@ pub struct Database {
     pub statement_timeout_ms: u64,
 }
 
-fn read_limited(path: &Path, limit: u64, _private: bool) -> Option<Zeroizing<String>> {
+fn read_limited(path: &Path, limit: u64, private: bool) -> Option<Zeroizing<String>> {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return None;
     }
@@ -175,28 +174,9 @@ fn read_limited(path: &Path, limit: u64, _private: bool) -> Option<Zeroizing<Str
     if !path.starts_with(&directory) {
         return None;
     }
-    let before = path.symlink_metadata().ok()?;
-    if !before.is_file() || before.file_type().is_symlink() || before.len() > limit {
+    let (file, metadata) = regular_file::open(&path, limit).ok()?;
+    if private && !crate::file_mode::owner_only(&metadata) {
         return None;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if before.file_attributes() & 0x400 != 0 {
-            return None;
-        }
-    }
-    let file = File::open(&path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if _private && metadata.permissions().mode() & 0o077 != 0 {
-            return None;
-        }
     }
     let mut text = Zeroizing::new(String::new());
     bounded_read::read_to_string(file, limit, &mut text).ok()?;

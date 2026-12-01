@@ -1,13 +1,11 @@
 #[allow(dead_code, unused_imports)]
 mod support;
 
-#[path = "support/prerelease_migrations.rs"]
-mod prerelease;
 #[cfg(unix)]
 #[path = "support/backup_s3.rs"]
 mod s3;
-#[path = "support/vault_archive_upgrade.rs"]
-mod upgrade;
+#[path = "support/vault_seed.rs"]
+mod vault_seed;
 
 use sqlx::PgPool;
 use std::{

@@ -2,13 +2,17 @@ use super::{Customer, SESSION, denied, forbidden, unavailable};
 use crate::{auth::browser, db, http};
 use axum::{http::HeaderMap, response::Response};
 use ring::hmac;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sqlx::{
-    FromRow, Postgres,
+    FromRow, PgPool, Postgres,
     postgres::{PgArguments, PgRow},
     query::{QueryAs, QueryScalar},
+    types::Json,
 };
 use uuid::Uuid;
+
+type JsonQuery<'q, T> = QueryScalar<'q, Postgres, Option<Json<T>>, PgArguments>;
 
 pub(crate) struct CustomerCredential<'a> {
     origin: &'a str,
@@ -63,11 +67,14 @@ impl<'a> CustomerCredential<'a> {
 
     /// Uses `current_installation_query!(closed ...)` and `fetch_one`: no row
     /// means the installation is unavailable, while SQL NULL denies the session.
-    pub(crate) fn closed_read<'q>(
+    pub(crate) async fn closed_read<'q, T: DeserializeOwned + Send + Unpin + 'static>(
         &'q self,
+        pool: &PgPool,
         statement: &'static str,
-    ) -> QueryScalar<'q, Postgres, Option<Value>, PgArguments> {
-        bind_customer_session!(self, db::installation_scalar(self.origin, statement))
+        bind: impl FnOnce(JsonQuery<'q, T>) -> JsonQuery<'q, T>,
+    ) -> http::ResponseResult<T> {
+        let query = bind_customer_session!(self, db::installation_scalar(self.origin, statement));
+        fetch_payload(pool, bind(query)).await
     }
 }
 
@@ -84,6 +91,12 @@ impl CustomerAccessError {
             Self::Forbidden => forbidden(),
             Self::Unavailable => unavailable(),
         }
+    }
+}
+
+impl From<CustomerAccessError> for http::Rejection {
+    fn from(error: CustomerAccessError) -> Self {
+        error.response().into()
     }
 }
 
@@ -117,14 +130,22 @@ pub(crate) async fn read_collection(
     headers: &HeaderMap,
     statement: &'static str,
     key: &'static str,
-) -> Response {
-    let auth = match credential(s, headers, false) {
-        Ok(auth) => auth,
-        Err(error) => return error.response(),
-    };
-    match auth.closed_read(statement).fetch_one(&s.pool).await {
-        Ok(Some(rows)) => http::success(json!({key: rows})),
-        Ok(None) => denied(),
-        Err(_) => unavailable(),
-    }
+) -> http::ResponseResult {
+    let auth = credential(s, headers, false)?;
+    let rows: Value = auth
+        .closed_read(&s.pool, statement, std::convert::identity)
+        .await?;
+    Ok(http::success(json!({key: rows})))
+}
+
+pub(crate) async fn fetch_payload<T: DeserializeOwned + Send + Unpin + 'static>(
+    pool: &PgPool,
+    query: JsonQuery<'_, T>,
+) -> http::ResponseResult<T> {
+    query
+        .fetch_one(pool)
+        .await
+        .map_err(|_| CustomerAccessError::Unavailable)?
+        .map(|Json(data)| data)
+        .ok_or_else(|| CustomerAccessError::SignedOut.into())
 }

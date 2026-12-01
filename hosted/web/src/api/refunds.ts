@@ -1,11 +1,12 @@
 import { control, isUnixSeconds, isUuid as uuid, record } from "./control";
 import { parseIdCursorPage } from "./cursorPage";
+import { microUsdPerCent } from "./moneyInput";
 import { confirmPaymentAction } from "./ownerSession";
 import { parseUnsignedDecimal } from "./wireDecimal";
 
 export function refundAmount(v: unknown) {
   const n = parseUnsignedDecimal(v, 11, 10_000_000_000n);
-  if (n === null || n % 10_000n !== 0n) throw new Error("Invalid refund amount");
+  if (n === null || n % microUsdPerCent !== 0n) throw new Error("Invalid refund amount");
   return n;
 }
 

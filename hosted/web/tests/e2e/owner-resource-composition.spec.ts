@@ -1,42 +1,35 @@
 import { expect, test } from "@playwright/test";
 
-test("Connection actions stay in their own section and source intake stays beside search", async ({ page }, testInfo) => {
+test("source intake uses the account actions' header slot, not the search toolbar", async ({ page }, testInfo) => {
   await page.goto("/admin/connections");
   const toolbar = page.locator(".owner-connection-toolbar:visible");
   const header = page.locator("header.owner-section-header:visible");
-  const search = toolbar.getByRole("searchbox");
-  async function actionBesideSearch(label: string) {
-    const options = { name: label, exact: true };
-    const action = toolbar.getByRole("button", options);
-    await expect(page.getByRole("button", options)).toHaveCount(1);
-    await expect(header.getByRole("button", options)).toHaveCount(0);
-    await expect(action).toBeVisible();
-    await expect(action).toHaveClass(/\bprimary\b/);
-    await expect(action).toHaveAttribute("aria-haspopup", "dialog");
-    const [actionBox, searchBox] = await Promise.all([action.boundingBox(), search.boundingBox()]);
-    expect(actionBox!.x).toBeGreaterThanOrEqual(searchBox!.x + searchBox!.width);
-    expect(actionBox!.y).toBeCloseTo(searchBox!.y);
-    expect(actionBox!.height).toBeCloseTo(searchBox!.height);
-    expect(searchBox!.width).toBeGreaterThanOrEqual(120);
-    const width = page.viewportSize()!.width;
-    if (width <= 639) expect(actionBox!.height).toBe(44);
-    if (width <= 540) {
-      expect(actionBox!.width).toBe(44);
-      await expect(action.getByText(label)).toBeHidden();
-    } else if (width === 1440) {
-      await expect(action.getByText(label)).toBeVisible();
-    }
-    expect(await page.locator(".relay-content").evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
-    expect(await toolbar.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
-    return action;
-  }
-
-  const signIn = header.getByRole("button", { name: "Войти", exact: true });
+  const actions = header.locator(".owner-section-title-actions");
+  const signIn = actions.getByRole("button", { name: "Войти", exact: true });
+  const label = "Добавить источник";
+  const add = actions.getByRole("button", { name: label, exact: true });
   await expect(signIn).toBeVisible();
+  await expect(add).toHaveCount(0);
   await expect(toolbar.getByRole("button", { name: "Войти", exact: true })).toHaveCount(0);
+  await page.evaluate(() => document.fonts.ready.then(() => undefined));
+  const signInBox = (await signIn.boundingBox())!;
   await header.getByRole("button", { name: "Источники API", exact: true }).click();
   await expect(signIn).toHaveCount(0);
-  const add = await actionBesideSearch("Добавить источник");
+  await expect(header.getByRole("button", { name: "Импорт", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: label, exact: true })).toHaveCount(1);
+  await expect(add.getByText(label, { exact: true })).toBeVisible();
+  await expect(add).toHaveClass(/\bprimary\b/);
+  await expect(add).toHaveAttribute("aria-haspopup", "dialog");
+  const tabs = header.getByRole("group", { name: "Разделы подключений" });
+  const [addBox, tabsBox, searchBox] = await Promise.all([
+    add.boundingBox(), tabs.boundingBox(), toolbar.getByRole("searchbox").boundingBox(),
+  ]);
+  expect(addBox!.height).toBeGreaterThanOrEqual(44);
+  expect(addBox!.x + addBox!.width).toBeCloseTo(signInBox.x + signInBox.width);
+  expect(addBox!.y + addBox!.height).toBeLessThanOrEqual(tabsBox!.y);
+  expect(searchBox!.width).toBeGreaterThanOrEqual(120);
+  expect(await page.locator(".relay-content").evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  expect(await toolbar.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
   const filter = toolbar.getByRole("combobox");
   const filterText = filter.getByText("Все состояния", { exact: true });
   expect(await filterText.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
@@ -118,7 +111,7 @@ test("Connection trash uses Desktop toolbar and cards", async ({ page }, testInf
   await expect(empty).toBeVisible();
   await expect(search).toBeFocused();
   await accountsTab.click();
-  await expect(code).toHaveAttribute("data-status", "idle");
+  await expect(code).toHaveAttribute("data-in-pool", "false");
   await expect(text).toHaveCount(0);
 });
 

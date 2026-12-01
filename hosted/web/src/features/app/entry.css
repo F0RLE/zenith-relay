@@ -11,7 +11,6 @@ html:has(.hosted-entry[data-theme="dark"]) { color-scheme: dark; }
 .owner-setup-form, .owner-setup-form label { display: grid; gap: 8px; }
 .owner-setup-form { width: min(100%, 360px); gap: 20px; justify-items: start; }
 .owner-setup-form label { width: 100%; font-weight: 550; }
-.entry-scope { padding-block: 12px; }
 .entry-review-id { max-width: 100%; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; user-select: all; }
 .entry-wallet { display: grid; gap: 8px; margin: 0; }
 .entry-wallet dt { color: var(--secondary); }
@@ -55,7 +54,6 @@ html:has(.hosted-entry[data-theme="dark"]) { color-scheme: dark; }
 .catalog-list > li { min-width:0; padding-block:18px; border-block-end:1px solid var(--border); }
 .catalog-identity { display:grid; min-width:0; gap:4px; overflow-wrap:anywhere; }
 .catalog-identity small, .catalog-unit, .catalog-prices dt, .catalog-effective > span { color:var(--secondary); font-size:13px; }
-.catalog-member { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:12px 24px; align-items:center; }
 .catalog-editor, .catalog-effective { display:grid; gap:12px; }
 .catalog-effective { gap:4px; }
 .catalog-fields, .catalog-prices { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px 12px; width:100%; }
@@ -89,7 +87,6 @@ div.catalog-actions:empty { display:none; }
 .catalog-suspension-buttons .key-button { min-width:0; white-space:normal; overflow-wrap:anywhere; }
 .catalog-actions .catalog-confirm-suspension:not(:disabled) { color:var(--error); background:var(--error-soft); }
 @media(max-width:540px) {
-  .catalog-member { grid-template-columns:minmax(0,1fr); justify-items:start; }
   .catalog-actions .key-button { white-space:normal; min-height:44px; }
 }
 .history-period { gap:4px; }
@@ -98,7 +95,6 @@ div.catalog-actions:empty { display:none; }
 .hosted-entry.hosted-report-entry :is(.hosted-entry-header,.hosted-entry-content) { width:min(100%,1120px); margin-inline:auto; padding-inline:24px; }
 .hosted-entry.hosted-report-entry .hosted-entry-content { align-content:start; padding-block-start:32px; }
 .report-pager, .report-state { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; }
-.report-model { width:min(100%,12rem); }
 .report-usage-controls .button, .report-pager .button, .report-state .button { min-height:44px; }
 .report-refresh { min-height:44px; width:44px; }
 .report-usage-controls { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; }
@@ -216,7 +212,7 @@ div.catalog-actions:empty { display:none; }
 .hosted-app .hosted-owner-page .relay-page-actions {
   min-block-size: var(--owner-heading-row); width: auto; margin-inline-start: auto; align-self: auto;
 }
-.hosted-app .hosted-owner-page :is(.relay-workspace-header .relay-tabs button, .owner-usage-tabs > a, .page-heading > .relay-button) {
+.hosted-app .hosted-owner-page :is(.relay-workspace-header .relay-tabs button, .page-heading > .relay-button) {
   block-size: auto; min-block-size: var(--owner-heading-row);
 }
 @media (min-width: 640px) {

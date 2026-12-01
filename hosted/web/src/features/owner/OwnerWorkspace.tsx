@@ -26,9 +26,9 @@ export function OwnerWorkspace({ page, poolTab, onPoolTabChange, snapshot, catal
   function change(action: ConnectionAction) {
     if (!snapshot) return;
     setResources(current => {
-      const next = updateConnections(current.connections, action);
+      const next = updateConnections(current.connections, action, Date.parse(snapshot.asOf));
       if (next === current.connections) return current;
-      const names: Record<ConnectionAction["type"], string> = { add: "Connection added", addMembers: "Pool members added", saveSource: "API source configured", saveSourceModels: "API source models updated", saveMember: "Pool member configured", pool: "Pool membership changed", pause: "Availability changed", trash: "Moved to trash", restore: "Restored outside pool", purge: "Connections deleted", move: "Order changed" };
+      const names: Record<ConnectionAction["type"], string> = { add: "Connection added", selectPreviewMethod: "Sign-in method changed", savePreviewQuotaLimit: "Quota limit updated", addMembers: "Pool members added", saveSource: "API source configured", saveSourceModels: "API source models updated", saveMember: "Pool member configured", pool: "Pool membership changed", pause: "Availability changed", trash: "Moved to trash", restore: "Restored outside pool", purge: "Connections deleted", move: "Order changed" };
       const target = action.type === "add" ? action.connection.name : action.type === "saveSource" ? action.configuration.name
         : "ids" in action ? current.connections.filter(item => action.ids.includes(item.id)
           && (action.type === "purge" ? item.trashed : !item.inPool && !item.trashed)).map(item => item.name).join(", ")

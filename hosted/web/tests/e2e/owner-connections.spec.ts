@@ -26,8 +26,86 @@ test("account actions stay together in the header and wrap clear of the workspac
     expect(signIn!.x + signIn!.width).toBeLessThanOrEqual(tools!.x);
   }
   expect(await header.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
-  await header.getByRole("button", { name: "Источники API", exact: true }).click();
-  await expect(actions).toHaveCount(0);
+});
+
+test("the demo account can switch between all three sign-in methods without leaving the pool", async ({ page }) => {
+  await page.goto("/admin/connections");
+  const card = page.getByRole("article", { name: "Code account", exact: true });
+  const method = card.getByRole("combobox", { name: "Авторизация" });
+  const single = page.getByRole("article", { name: "Text account", exact: true });
+  const singleMethod = single.getByText("SIWC", { exact: true });
+  const plan = card.getByText("Plus", { exact: true });
+  const list = page.getByRole("listbox", { name: "Авторизация", exact: true });
+  await expect(method).toHaveText("Excel / BPS");
+  await expect(method).toHaveCSS("border-top-width", "0px");
+  await expect(method).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(singleMethod).toBeVisible();
+  await expect(single.getByRole("combobox")).toHaveCount(0);
+  const [switchStyle, labelStyle] = await Promise.all([method, singleMethod].map(locator => locator.evaluate(element => {
+    const style = getComputedStyle(element);
+    return [style.height, style.padding, style.borderRadius, style.backgroundColor, style.color, style.fontSize, style.fontWeight, style.lineHeight];
+  })));
+  expect(labelStyle).toEqual(switchStyle);
+  const [planBox, methodBox, actionsBox, titleBox, headingBox, singleMethodHeading] = await Promise.all([
+    plan.boundingBox(), method.boundingBox(), card.locator(".owner-resource-header-actions").boundingBox(),
+    card.getByRole("heading").boundingBox(), card.locator("header").boundingBox(),
+    single.locator("header").boundingBox(),
+  ]);
+  expect(methodBox!.height).toBeLessThan(30);
+  expect(methodBox!.y - (titleBox!.y + titleBox!.height)).toBeGreaterThanOrEqual(0);
+  expect(methodBox!.y - (titleBox!.y + titleBox!.height)).toBeLessThanOrEqual(4);
+  expect(headingBox!.height).toBeCloseTo(singleMethodHeading!.height);
+  expect(planBox!.y + planBox!.height / 2).toBeCloseTo(methodBox!.y + methodBox!.height / 2);
+  expect(methodBox!.x).toBeGreaterThanOrEqual(planBox!.x + planBox!.width);
+  expect(methodBox!.x + methodBox!.width).toBeLessThanOrEqual(actionsBox!.x);
+
+  await method.press("Enter");
+  await expect(list).toBeVisible();
+  await expect(method).toHaveCSS("text-decoration-line", "underline");
+  await page.keyboard.press("Escape");
+  await expect(list).toBeHidden();
+  await expect(method).toBeFocused();
+  await method.click();
+  await plan.click();
+  await expect(list).toBeHidden();
+  await expect(method).toHaveText("Excel / BPS");
+
+  for (const next of ["SIWC", "Codex", "Excel / BPS"]) {
+    await method.click();
+    await expect(list.getByRole("option")).toHaveText(["Excel / BPS", "SIWC", "Codex"]);
+    await list.getByRole("option", { name: next, exact: true }).click();
+    await expect(method).toHaveText(next);
+    await expect(card.getByRole("button", { name: "Убрать из пула", exact: true })).toHaveAttribute("aria-pressed", "true");
+  }
+});
+
+test.describe("touch sign-in switch", () => {
+  test.use({ hasTouch: true });
+  test("the compact switch is tappable outside the label without covering other controls", async ({ page }) => {
+    await page.goto("/admin/connections");
+    const card = page.getByRole("article", { name: "Code account", exact: true });
+    const method = card.getByRole("combobox", { name: "Авторизация" });
+    const title = card.getByRole("heading");
+    const slider = card.getByRole("slider", { name: /Лимит расхода: 5 часов/ });
+    await method.scrollIntoViewIfNeeded();
+    const [triggerBox, titleBox, sliderBox, actionsBox] = await Promise.all([
+      method.boundingBox(), title.boundingBox(), slider.boundingBox(), card.locator(".owner-resource-header-actions").boundingBox(),
+    ]);
+    const x = triggerBox!.x + triggerBox!.width / 2;
+    const start = titleBox!.y + titleBox!.height;
+    const y = start + 43.5;
+    expect(triggerBox!.width).toBeGreaterThanOrEqual(44);
+    expect(y).toBeGreaterThan(triggerBox!.y + triggerBox!.height);
+    expect(y).toBeLessThan(sliderBox!.y);
+    expect(triggerBox!.x + triggerBox!.width).toBeLessThanOrEqual(actionsBox!.x);
+    const hit = await method.evaluate((trigger, { x, start }) => ({
+      clearTitle: !trigger.contains(document.elementFromPoint(x, start - 1)),
+      touchZone: Array.from({ length: 44 }, (_, i) => trigger.contains(document.elementFromPoint(x, start + i + 0.5))).every(Boolean),
+    }), { x, start });
+    expect(hit).toEqual({ clearTitle: true, touchZone: true });
+    await page.touchscreen.tap(x, y);
+    await expect(page.getByRole("listbox", { name: "Авторизация", exact: true })).toBeVisible();
+  });
 });
 
 test("preview account import reviews paste and files before adding only checked accounts", async ({ page }, testInfo) => {
@@ -92,7 +170,7 @@ test("preview account import reviews paste and files before adding only checked 
   await expect(start).toBeFocused();
   await expect(cards).toHaveCount(3);
   const added = cards.filter({ has: page.getByRole("heading", { name: "File fixture", exact: true }) });
-  await expect(added).toContainText("Вне пула");
+  await expect(added).toHaveAttribute("data-in-pool", "false");
   await expect(added).toContainText("Excel / BPS");
   await expect(cards.filter({ hasText: "Skipped fixture" })).toHaveCount(0);
   expect(apiCalls).toEqual([]);
@@ -147,7 +225,8 @@ test("Desktop Zenith exports drop into the account page and the open import dial
   await expect(overlay).toHaveCount(0);
   await expect(dialog.getByRole("heading", { name: "Выберите учётные записи" })).toBeFocused();
   await expect(dialog.getByText("Только предпросмотр. Сессии и заметки не переносятся.")).toBeVisible();
-  await expect(dialog.locator(".owner-account-import-identity small")).toHaveText(["Codex", "SIWC", "Excel / BPS"]);
+  await expect(dialog.locator(".owner-account-import-list > li")).toHaveCount(2);
+  await expect(dialog.locator(".owner-account-import-methods [data-current]")).toHaveText(/Excel \/ BPS.*Выбран в Desktop/);
   await expect(dialog).not.toContainText(/synthetic-private|legacy-private@example\.test/);
   await expect(cards).toHaveCount(2);
 
@@ -157,14 +236,23 @@ test("Desktop Zenith exports drop into the account page and the open import dial
   await expect(choose).toHaveAttribute("data-drag-over", "true");
   await page.screenshot({ path: testInfo.outputPath("account-dialog-drop.png"), animations: "disabled" });
   await choose.dispatchEvent("drop", drag);
-  await expect(dialog.getByRole("checkbox", { name: "Выбрать: Export SIWC", exact: true })).toBeChecked();
-  await expect(dialog.getByRole("button", { name: "Импортировать: 3", exact: true })).toBeEnabled();
+  await expect(dialog.getByRole("checkbox", { name: "Выбрать: Export Excel", exact: true })).toBeChecked();
+  await expect(dialog.getByRole("button", { name: "Импортировать: 2", exact: true })).toBeEnabled();
   await page.screenshot({ path: testInfo.outputPath("account-desktop-review.png"), animations: "disabled" });
   await dialog.getByRole("checkbox", { name: "Выбрать: l***@e***.test", exact: true }).uncheck();
-  await dialog.getByRole("button", { name: "Импортировать: 2", exact: true }).click();
+  await dialog.getByRole("button", { name: "Импортировать: 1", exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  await expect(cards).toHaveCount(4);
-  await expect(cards.filter({ has: page.getByRole("heading", { name: "Export Excel", exact: true }) })).toContainText("Вне пула");
+  await expect(cards).toHaveCount(3);
+  const card = page.getByRole("article", { name: "Export Excel", exact: true });
+  await expect(card).toHaveAttribute("data-in-pool", "false");
+  const method = card.getByRole("combobox", { name: "Авторизация" });
+  await expect(method).toContainText("Excel / BPS");
+  await method.click();
+  await page.getByRole("option", { name: "SIWC", exact: true }).click();
+  await expect(method).toContainText("SIWC");
+  await card.locator(".owner-membership-action").click();
+  await expect(card.locator(".owner-membership-action")).toHaveAttribute("aria-pressed", "true");
+  await card.screenshot({ path: testInfo.outputPath("account-desktop-linked-card.png"), animations: "disabled" });
   await expect(cards.filter({ hasText: "l***@e***.test" })).toHaveCount(0);
   expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).not.toMatch(/Export Excel|synthetic-private/);
   expect(apiCalls).toEqual([]);
@@ -191,6 +279,27 @@ test("Desktop preview keeps different people with the same masked label and reco
   await choose([row("Renamed", "first"), row("anna@example.test"), row("alex@example.test")]);
   await expect(dialog.getByRole("checkbox", { name: "Выбрать: Renamed" })).toBeDisabled();
   await expect(dialog.getByRole("button", { name: "Импортировать: 2", exact: true })).toBeEnabled();
+});
+
+test("a 25-account batch keeps the confirmation visible while the list scrolls", async ({ page }, testInfo) => {
+  await page.goto("/admin/connections");
+  await page.getByRole("button", { name: "Импорт", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Импорт учётных записей" });
+  const accounts = Array.from({ length: 25 }, (_, index) => ({
+    name: `Batch account ${index + 1}`, provider: "openai", oauth_client_kind: "excel_bps",
+    auth: { type: "oauth", accessToken: "synthetic-access" },
+  }));
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "zenith.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify({ format: "zenith", version: 1, accounts })),
+  });
+  const list = dialog.getByRole("list", { name: "Выберите учётные записи" });
+  const confirm = dialog.getByRole("button", { name: "Импортировать: 25", exact: true });
+  await expect(list.getByRole("listitem")).toHaveCount(25);
+  await expect(confirm).toBeInViewport({ ratio: 1 });
+  await expect(list.getByText("Batch account 25", { exact: true })).not.toBeInViewport();
+  await page.screenshot({ path: testInfo.outputPath("account-import-batch.png"), animations: "disabled" });
+  await dialog.getByRole("checkbox", { name: "Выбрать: Batch account 25", exact: true }).uncheck();
+  await expect(dialog.getByRole("button", { name: "Импортировать: 24", exact: true })).toBeInViewport({ ratio: 1 });
 });
 
 test("a file drop cannot replace another account dialog", async ({ page }) => {
@@ -267,11 +376,14 @@ test("account toolbar matches Desktop and selection follows the combined filters
   const search = toolbar.getByRole("searchbox", { name: "Поиск подключений" });
   const all = toolbar.getByRole("checkbox", { name: "Выбрать все показанные подключения" });
   const pool = toolbar.getByRole("combobox", { name: "Пул", exact: true });
+  const subscription = toolbar.getByRole("combobox", { name: "Подписка", exact: true });
   const auth = toolbar.getByRole("combobox", { name: "Авторизация", exact: true });
+  const tools = toolbar.locator(".owner-resource-tools").getByRole("button");
   const cards = page.locator(".owner-resource-grid:visible article");
   await expect(toolbar.getByRole("combobox")).toHaveText(["Пул: Все", "Подписка: Все", "Авторизация: Все"]);
   await expect(search).toHaveAttribute("placeholder", "Поиск");
   await expect(controls.locator(".owner-resource-economics")).toHaveCount(0);
+  await page.evaluate(() => document.fonts.ready.then(() => undefined));
   expect(await toolbar.evaluate(row => {
     const outer = row.getBoundingClientRect();
     const fields = [...row.querySelectorAll('input[type="search"], .option-trigger')];
@@ -284,8 +396,38 @@ test("account toolbar matches Desktop and selection follows the combined filters
     const sameLine = outer.width <= 800 || boxes.every(box => Math.abs(box.top - boxes[0]!.top) < 1);
     return fit && sameLine && new Set(fields.map(appearance)).size === 1;
   })).toBe(true);
+
+  async function expectCompactToolbar() {
+    if (page.viewportSize()!.width > 390) return;
+    const [check, query, poolFilter, planFilter, authFilter, ...commands] = await Promise.all(
+      [all, search, pool, subscription, auth, ...await tools.all()].map(control => control.boundingBox()),
+    );
+    expect(check!.y).toBeCloseTo(query!.y);
+    expect(check!.x + check!.width).toBeLessThanOrEqual(query!.x);
+    expect(poolFilter!.y).toBeGreaterThan(query!.y + query!.height);
+    expect(poolFilter!.y).toBeCloseTo(planFilter!.y);
+    expect(poolFilter!.x + poolFilter!.width).toBeLessThan(planFilter!.x);
+    expect(authFilter!.y).toBeGreaterThan(poolFilter!.y + poolFilter!.height);
+    expect(commands).toHaveLength(3);
+    for (const command of commands) {
+      expect(command!.y).toBeCloseTo(authFilter!.y);
+      expect(command!.x).toBeGreaterThanOrEqual(authFilter!.x + authFilter!.width);
+      expect(command!.width).toBeGreaterThanOrEqual(44);
+      expect(command!.height).toBeGreaterThanOrEqual(44);
+    }
+    expect(await toolbar.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    expect(await toolbar.locator(".option-trigger > .option-value").evaluateAll(labels => labels.every(label =>
+      label.scrollWidth <= label.clientWidth && label.scrollHeight <= label.clientHeight,
+    ))).toBe(true);
+  }
+  await expectCompactToolbar();
   await page.screenshot({ path: testInfo.outputPath("connections-toolbar.png"), animations: "disabled" });
 
+  await auth.click();
+  await page.getByRole("option", { name: "Excel / BPS", exact: true }).click();
+  await expect(auth).toHaveText("Авторизация: Excel / BPS");
+  await expect(cards.first()).toHaveAccessibleName("Code account");
+  await expectCompactToolbar();
   await auth.press("Enter");
   await page.getByRole("option", { name: "SIWC", exact: true }).click();
   await expect(auth).toHaveText("Авторизация: SIWC");
@@ -300,6 +442,7 @@ test("account toolbar matches Desktop and selection follows the combined filters
   await all.check();
   await expect(toolbar.getByRole("status")).toHaveText("Выбрано: 1");
   await expect(toolbar.getByRole("searchbox")).toHaveCount(0);
+  expect(await toolbar.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   await toolbar.getByRole("button", { name: "Снять выделение", exact: true }).click();
   await expect(search).toBeFocused();
   await expect(auth).toHaveText("Авторизация: SIWC");
@@ -387,7 +530,7 @@ test("preview sign-in opens beside notes and adds the account outside the pool",
   await add.click();
   await expect(dialog).toBeHidden();
   const account = page.getByRole("article", { name: "Test account", exact: true });
-  await expect(account).toContainText("Вне пула");
+  await expect(account).toHaveAttribute("data-in-pool", "false");
   await expect(account).toContainText("Excel / BPS");
   const actions = account.getByRole("button", { name: "Действия: Test account", exact: true });
   const readNotes = () => page.getByRole("dialog", { name: "Заметки", exact: true });

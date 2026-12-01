@@ -8,7 +8,8 @@ import { HostedShell } from "../app/HostedShell";
 import type { HostedNavItem } from "../app/HostedShell";
 import { legacyOwnerModelsPath, ownerAccountPages, ownerCustomerCabinetLink, ownerMainPages, ownerPoolModelsPath,
   ownerProfilePath, ownerReportPageAt, readinessPage } from "../app/routes";
-import { EntryFrame } from "../public/EntryFrame";
+import { useReloadOnPageRestore } from "../app/useReloadOnPageRestore";
+import { PendingSessionEntry } from "../public/EntryFrame";
 import { OwnerReports, ownerReportTitles } from "./OwnerReports";
 import { OwnerProfile } from "./OwnerProfile";
 import { OwnerSignIn } from "./OwnerSignIn";
@@ -49,11 +50,7 @@ export function OwnerEntry({ page }: { page: NonNullable<ReturnType<typeof owner
   const [session, setSession] = useState<Awaited<ReturnType<typeof readOwnerOverview>>>();
   const [unavailable, setUnavailable] = useState(false);
   const [reload, setReload] = useState(0);
-  useEffect(() => {
-    const restore = (e: PageTransitionEvent) => { if (e.persisted) location.reload(); };
-    window.addEventListener("pageshow", restore);
-    return () => window.removeEventListener("pageshow", restore);
-  }, []);
+  useReloadOnPageRestore();
   useEffect(() => {
     if (login) return;
     if (location.pathname === legacyOwnerModelsPath) history.replaceState(history.state, "", ownerPoolModelsPath);
@@ -75,14 +72,9 @@ export function OwnerEntry({ page }: { page: NonNullable<ReturnType<typeof owner
   const title = t(report ? ownerReportTitles[report] : page === "payments" ? "refund.title" : page === "referrals" ? "referral.ownerTitle"
     : page === "customer" ? "access.case" : page === "readiness" ? "readiness.title" : page === "operations" ? "operations.title"
       : page === "profile" ? "nav.profile" : (destinations.find(item => item.id === page)?.name ?? "nav.overview"));
-  if (!session) return <EntryFrame title={title} workspace={usage || operations || page === "overview" || page === "pools" || page === "notifications" || page === "payment-methods" || page === "profile"}>
-    <h1>{title}</h1>
-    {unavailable ? <>
-      <p role="alert">{t("unavailable.server")}</p>
-      <button type="button" className="key-button key-secondary"
-        onClick={() => { setUnavailable(false); setReload(n => n + 1); }}>{t("common.retry")}</button>
-    </> : <p role="status">{t("unavailable.connecting")}</p>}
-  </EntryFrame>;
+  if (!session) return <PendingSessionEntry title={title}
+    workspace={usage || operations || page === "overview" || page === "pools" || page === "notifications" || page === "payment-methods" || page === "profile"}
+    failed={unavailable} retry={() => { setUnavailable(false); setReload(n => n + 1); }} />;
   const navigation = destinations.map(({ id, name }): HostedNavItem => ({ id, name, href: `/admin/${id}`,
     current: id === page ? "page" : (id === "usage" && usage)
       || (id === "overview" && (operations || page === "payments" || page === "referrals")) ? "location" : undefined }));

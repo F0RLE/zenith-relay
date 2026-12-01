@@ -1,4 +1,5 @@
 //! Private merchant calls. Claim once before I/O; recover only by lookup.
+use super::{claim_merchant_operation, merchant_observation};
 use sqlx::PgPool;
 use std::{future::ready, time::Duration};
 use url::Url;
@@ -58,7 +59,6 @@ pub enum CheckoutError {
     Mismatch,
 }
 
-const MERCHANT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESUME_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(sqlx::FromRow)]
@@ -143,19 +143,17 @@ pub async fn create_next<A: CheckoutAdapter>(
     adapter: &A,
 ) -> Result<Option<Uuid>, CheckoutError> {
     let binding = adapter.binding();
-    let mut tx = worker.begin().await.map_err(|_| CheckoutError::Storage)?;
-    let accepted = sqlx::query_as("SELECT * FROM relay_hosted.claim_checkout_invoice($1)")
-        .bind(binding)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|_| CheckoutError::Storage)?;
-    tx.commit().await.map_err(|_| CheckoutError::Storage)?;
-    let Some(accepted): Option<AcceptedCheckout> = accepted else {
+    let Some(accepted): Option<AcceptedCheckout> = claim_merchant_operation(
+        worker,
+        "SELECT * FROM relay_hosted.claim_checkout_invoice($1)",
+        binding,
+    )
+    .await
+    .map_err(|_| CheckoutError::Storage)?
+    else {
         return Ok(None);
     };
-    let observation = tokio::time::timeout(MERCHANT_TIMEOUT, adapter.create(&accepted))
-        .await
-        .unwrap_or(Observation::Uncertain);
+    let observation = merchant_observation(adapter.create(&accepted), Observation::Uncertain).await;
     record(
         worker,
         binding,
@@ -180,9 +178,7 @@ pub async fn reconcile_invoice<A: CheckoutAdapter>(
         .await
         .map_err(|_| CheckoutError::Storage)?
         .ok_or(CheckoutError::Mismatch)?;
-    let observation = tokio::time::timeout(MERCHANT_TIMEOUT, adapter.lookup(&accepted))
-        .await
-        .unwrap_or(Observation::Uncertain);
+    let observation = merchant_observation(adapter.lookup(&accepted), Observation::Uncertain).await;
     record(
         worker,
         binding,

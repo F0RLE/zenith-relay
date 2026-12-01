@@ -6,6 +6,7 @@ import { changePurchaseLimit, purchaseLimitInput, purchaseLimitMicros, readPurch
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
 import { formatMoney } from "../../i18n/values";
+import { useControlEdits } from "./useControlEdits";
 
 type Session = Awaited<ReturnType<typeof readOwnerOverview>>;
 type Draft = { capped: boolean; dollars: string; revision: string };
@@ -17,34 +18,21 @@ export function SourcePurchaseLimit({ source, session, onBusyChange }: {
   const name = useId(), hintId = `${name}-hint`;
   const [view, setView] = useState<Awaited<ReturnType<typeof readPurchaseLimit>>>();
   const [draft, setDraft] = useState<Draft>();
-  const [reload, setReload] = useState(0);
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<MessageKey>();
-  const flight = useRef(false), version = useRef(0);
+  const { gate, reload, busy, refresh, startWrite, finishWrite } = useControlEdits();
   const pending = useRef<PurchaseLimitChange | undefined>(undefined);
   const readOnly = source.credential_state === "revoked" || source.serving?.state === "trashed";
 
-  useEffect(() => {
-    return observeControl(async () => {
-      const current = version.current;
-      try {
-        if (!flight.current) return { current, view: await readPurchaseLimit(source.id) };
-      } catch (error) {
-        return { current, error };
-      }
-    }, result => {
-      if (!result || flight.current || result.current !== version.current) return;
-      if (result.view) {
-        setView(result.view);
-        setError(e => e === "purchaseLimit.readFailed" ? undefined : e);
-      } else if (result.error instanceof ControlError && result.error.status === 401) {
-        location.replace("/admin/login");
-      } else {
-        setView(undefined);
-        setError("purchaseLimit.readFailed");
-      }
-    }, () => {});
-  }, [source.id, reload]);
+  useEffect(() => observeControl(() => readPurchaseLimit(source.id), result => {
+    setView(result);
+    setError(e => e === "purchaseLimit.readFailed" ? undefined : e);
+  }, error => {
+    if (error instanceof ControlError && error.status === 401) location.replace("/admin/login");
+    else {
+      setView(undefined);
+      setError("purchaseLimit.readFailed");
+    }
+  }, { gate }), [source.id, gate, reload]);
 
   const fields = draft ?? (view && { capped: view.limit_micro_usd !== null, dollars: purchaseLimitInput(view.limit_micro_usd), revision: view.revision });
   const limit = fields?.capped ? purchaseLimitMicros(fields.dollars) : null;
@@ -52,14 +40,13 @@ export function SourcePurchaseLimit({ source, session, onBusyChange }: {
   const invalid = !!fields?.capped && fields.dollars !== "" && limit === undefined;
 
   async function save() {
-    if (flight.current || !view || !fields || !changed || limit === undefined || readOnly) return;
-    flight.current = true; version.current++; setBusy(true); onBusyChange?.(true); setError(undefined);
-    const revision = fields.revision;
-    if (!pending.current || pending.current.expected_revision !== revision || pending.current.limit_micro_usd !== limit)
-      pending.current = { operation_id: crypto.randomUUID(), expected_revision: revision, limit_micro_usd: limit };
-    const command = pending.current;
+    if (!view || !fields || !changed || limit === undefined || readOnly || !startWrite()) return;
     try {
-      await changePurchaseLimit(source.id, session.csrf, command);
+      onBusyChange?.(true); setError(undefined);
+      const revision = fields.revision;
+      if (!pending.current || pending.current.expected_revision !== revision || pending.current.limit_micro_usd !== limit)
+        pending.current = { operation_id: crypto.randomUUID(), expected_revision: revision, limit_micro_usd: limit };
+      await changePurchaseLimit(source.id, session.csrf, pending.current);
       const next = await readPurchaseLimit(source.id);
       pending.current = undefined;
       setView(next); setDraft(undefined);
@@ -67,9 +54,9 @@ export function SourcePurchaseLimit({ source, session, onBusyChange }: {
       if (e instanceof ControlError && e.status === 401) location.replace("/admin/login");
       else if (e instanceof ControlError && e.code === "purchase_limit_changed") {
         pending.current = undefined;
-        setView(undefined); setDraft(undefined); setError("purchaseLimit.changed"); setReload(n => n + 1);
+        setView(undefined); setDraft(undefined); setError("purchaseLimit.changed"); refresh();
       } else setError("catalog.retry");
-    } finally { flight.current = false; setBusy(false); onBusyChange?.(false); }
+    } finally { finishWrite(); onBusyChange?.(false); }
   }
 
   function money(n: bigint) {
@@ -80,7 +67,7 @@ export function SourcePurchaseLimit({ source, session, onBusyChange }: {
   return <div className="source-purchase">
       {error && <small role="alert">{t(error)}</small>}
       {!view || !fields ? error === "purchaseLimit.readFailed"
-        ? <button type="button" className="key-button key-secondary" onClick={() => { setError(undefined); setReload(n => n + 1); }}>{t("common.retry")}</button>
+        ? <button type="button" className="key-button key-secondary" onClick={() => { setError(undefined); refresh(); }}>{t("common.retry")}</button>
         : <small role="status">{t("unavailable.connecting")}</small>
         : <>
           <time dateTime={view.month_utc.slice(0, 7)}>{new Intl.DateTimeFormat(locale, { month: "long", year: "numeric", timeZone: "UTC" })

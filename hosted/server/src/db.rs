@@ -260,8 +260,6 @@ pub async fn check_runtime(pool: &PgPool, origin: &str) -> Result<(), &'static s
                     'usage_report_utc','usage_report_payload','customer_catalog_listings','model_status_snapshot','own_active_customer_sessions',
                     'model_monitor_targets','attest_model_status',
                     'model_display_rows','model_display_view','current_text_pool_rotation','text_pool_rotation_view','pin_text_pool_rotation',
-                    'trim_model_notices','publish_plan_notice','fence_open_text_publication_plan','lock_model_publication_plan',
-                    'model_publication_due','model_notice_fields',
                     'customer_access_state','apply_customer_access_change','lock_text_customer','replay_customer_access',
                     'customer_access_scope','customer_effects_open',
                     'attribute_customer_referral','referral_share','lock_referral_account','referral_posted_payments',
@@ -326,41 +324,6 @@ pub async fn check_runtime(pool: &PgPool, origin: &str) -> Result<(), &'static s
         return Err("serve requires the scoped runtime database grants");
     }
     closed_setup(pool, origin).await
-}
-
-pub async fn prune_usage_reports(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT relay_hosted.prune_usage_reports()")
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-pub async fn prune_service_notices(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT relay_hosted.prune_service_notices()")
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-pub async fn prune_request_diagnostics(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT relay_hosted.prune_request_diagnostics()")
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-pub async fn prune_checkout_quotes(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT relay_hosted.prune_checkout_quotes()")
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-pub async fn prune_checkout_resume_checks(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT relay_hosted.prune_checkout_resume_checks()")
-        .execute(pool)
-        .await?;
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

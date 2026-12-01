@@ -6,11 +6,9 @@ use axum::{
     Router,
     extract::{RawQuery, State},
     http::{HeaderMap, StatusCode},
-    response::Response,
     routing::get,
 };
 use serde::Deserialize;
-use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -22,7 +20,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/hosted/v1/models/status", get(status::read))
         .route("/api/hosted/v1/wallet/entries", get(page))
 }
-async fn models(State(s): State<App>, h: HeaderMap) -> Response {
+async fn models(State(s): State<App>, h: HeaderMap) -> http::ResponseResult {
     identity::read_collection(
         &s,
         &h,
@@ -67,11 +65,8 @@ struct Filter {
     before: Option<Uuid>,
     id: Option<Uuid>,
 }
-async fn page(State(s): State<App>, h: HeaderMap, RawQuery(raw): RawQuery) -> Response {
-    let a = match identity::credential(&s, &h, false) {
-        Ok(a) => a,
-        Err(e) => return e.response(),
-    };
+async fn page(State(s): State<App>, h: HeaderMap, RawQuery(raw): RawQuery) -> http::ResponseResult {
+    let auth = identity::credential(&s, &h, false)?;
     let bad = || {
         http::error(
             StatusCode::BAD_REQUEST,
@@ -80,23 +75,19 @@ async fn page(State(s): State<App>, h: HeaderMap, RawQuery(raw): RawQuery) -> Re
         )
     };
     let Ok(f) = http::parse_bounded_query::<Filter>(raw.as_deref(), 160) else {
-        return bad();
+        return Err(bad().into());
     };
     if f.before.is_some() && f.id.is_some() {
-        return bad();
+        return Err(bad().into());
     }
-    match a
-        .closed_read(db::current_installation_query!(closed
-            "relay_hosted.customer_history($1,$4,$5,$6,'wallet',$7,$8,$9)"
-        ))
-        .bind(f.hours.hours())
-        .bind(f.before)
-        .bind(f.id)
-        .fetch_one(&s.pool)
-        .await
-    {
-        Ok(Some(Value::Array(rows))) => http::cursor_page("items", rows),
-        Ok(None) => identity::denied(),
-        _ => identity::unavailable(),
-    }
+    let rows = auth
+        .closed_read(
+            &s.pool,
+            db::current_installation_query!(closed
+                "relay_hosted.customer_history($1,$4,$5,$6,'wallet',$7,$8,$9)"
+            ),
+            |q| q.bind(f.hours.hours()).bind(f.before).bind(f.id),
+        )
+        .await?;
+    Ok(http::cursor_page("items", rows))
 }

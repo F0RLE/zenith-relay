@@ -20,9 +20,6 @@
 .hosted-app .owner-proxy-account-count { display: inline-flex; align-items: center; gap: 5px; }
 .hosted-app .owner-proxy-account-count svg { width: 16px; height: 16px; }
 .hosted-app .owner-proxy-card .owner-resource-footer .relay-icon-button { height: 52px; }
-.hosted-app .owner-proxy-empty { display: grid; justify-items: center; gap: 16px; padding: 64px 20px; border: 1px dashed var(--border); border-radius: 12px; text-align: center; }
-.hosted-app .owner-proxy-empty > svg { width: 28px; height: 28px; color: var(--secondary); }
-.hosted-app .owner-proxy-empty h2 { margin: 0; color: var(--text); font-size: 16px; font-weight: 500; }
 .hosted-app .owner-proxy-dialog { width: min(620px, calc(100vw - 24px)); }
 .hosted-app .owner-proxy-dialog .dialog-body { padding: 24px; }
 .hosted-app .owner-proxy-export { width: min(420px, calc(100vw - 24px)); }

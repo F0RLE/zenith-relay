@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::Value;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -7,34 +8,32 @@ struct Window {
     hours: Period,
 }
 
-pub(super) async fn read(State(s): State<App>, h: HeaderMap, RawQuery(raw): RawQuery) -> Response {
-    let a = match identity::credential(&s, &h, false) {
-        Ok(a) => a,
-        Err(e) => return e.response(),
-    };
-    let bad = || {
-        http::error(
-            StatusCode::BAD_REQUEST,
-            "invalid_filter",
-            "Invalid status period.",
-        )
-    };
+pub(super) async fn read(
+    State(s): State<App>,
+    h: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> http::ResponseResult {
+    let auth = identity::credential(&s, &h, false)?;
     let Ok(Window {
         hours: period @ (Period::Day | Period::Week),
     }) = http::parse_bounded_query(raw.as_deref(), 32)
     else {
-        return bad();
+        return Err(http::error(
+            StatusCode::BAD_REQUEST,
+            "invalid_filter",
+            "Invalid status period.",
+        )
+        .into());
     };
-    match a
-        .closed_read(db::current_installation_query!(closed
-            "relay_hosted.customer_model_status($1,$4,$5,$6,$7)"
-        ))
-        .bind(period.hours())
-        .fetch_one(&s.pool)
-        .await
-    {
-        Ok(Some(data)) if data.get("items").is_some() => http::success(data),
-        Ok(None) => identity::denied(),
-        _ => identity::unavailable(),
+    let data: Value = auth
+        .closed_read(
+            &s.pool,
+            db::current_installation_query!(closed "relay_hosted.customer_model_status($1,$4,$5,$6,$7)"),
+            |q| q.bind(period.hours()),
+        )
+        .await?;
+    if data.get("items").is_none() {
+        return Err(identity::unavailable().into());
     }
+    Ok(http::success(data))
 }

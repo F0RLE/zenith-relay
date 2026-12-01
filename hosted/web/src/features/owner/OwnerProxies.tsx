@@ -1,8 +1,9 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { CircleCheck, Download, Gauge, Globe, Network, Plus, RefreshCw, Trash, Users, X } from "../../components/Icons";
+import { CircleCheck, Download, Gauge, Globe, Network, RefreshCw, Search, Trash, Users, X } from "../../components/Icons";
 import { CopyButton } from "../../components/CopyButton";
 import { Dialog } from "../../components/Dialog";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { OwnerConnection } from "./model";
 import { ResourceMenu } from "../../components/ResourceMenu";
@@ -14,9 +15,9 @@ import "./owner-proxies.css";
 
 type ProxyExport = ReturnType<typeof exportProxyAddresses>;
 
-export function OwnerProxies({ entries, accounts, onChange, active, importOpen, onImportClose, onImport }: {
+export function OwnerProxies({ entries, accounts, onChange, active, importOpen, onImportClose }: {
   entries: OwnerProxy[]; accounts: OwnerConnection[]; onChange: ((entries: OwnerProxy[]) => void) | undefined;
-  active: boolean; importOpen: boolean; onImportClose: () => void; onImport: () => void;
+  active: boolean; importOpen: boolean; onImportClose: () => void;
 }) {
   const { t, locale } = useLocale();
   const searchRef = useRef<HTMLInputElement>(null);
@@ -90,8 +91,8 @@ export function OwnerProxies({ entries, accounts, onChange, active, importOpen, 
         </> : <UnavailableProxyCheck label={t("connections.refreshConnections")}><RefreshCw aria-hidden="true" /></UnavailableProxyCheck>}
       </div>
     </div>}
-    {!entries.length ? <div className="owner-proxy-empty"><Network aria-hidden="true" /><h2>{t("ownerProxies.empty")}</h2><button type="button" className="relay-button primary" disabled={!onChange} onClick={onImport}><Plus aria-hidden="true" />{t("ownerProxies.import")}</button></div>
-      : !visible.length ? <p className="owner-resource-empty" role="status">{t("ownerProxies.noResults")}</p>
+    {!entries.length ? <WorkspaceEmpty heading icon={Network} title={t("ownerProxies.empty")} />
+      : !visible.length ? <WorkspaceEmpty icon={Search} title={t("ownerProxies.noResults")} />
       : <div className="owner-resource-grid">
       {visible.map(entry => <ProxyCard key={entry.id} entry={entry} active={active} editable={Boolean(onChange)}
         selected={selectedIds.has(entry.id)}
@@ -227,7 +228,7 @@ function ProxyAccounts({ proxy, entries, accounts, onChange, onClose }: { proxy:
     <div className="owner-proxy-context"><Network aria-hidden="true" /><strong>{proxy.label || safeProxyEndpoint(proxy.endpoint)}</strong></div>
     <div className="owner-proxy-account-toolbar"><label className="owner-proxy-reveal"><input type="checkbox" checked={allVisible} disabled={!visible.length} onChange={() => setSelected(current => allVisible ? current.filter(id => !visible.some(account => account.id === id)) : [...new Set([...current, ...visible.map(account => account.id)])])} />{t("ownerProxies.selectAll")}</label><input type="search" aria-label={t("ownerProxies.searchAccounts")} placeholder={t("ownerProxies.searchAccounts")} data-initial-focus value={query} onChange={event => setQuery(event.target.value)} /></div>
     <div className="owner-proxy-account-grid">{visible.map(account => <label key={account.id}><input type="checkbox" checked={selected.includes(account.id)} onChange={() => setSelected(current => current.includes(account.id) ? current.filter(id => id !== account.id) : [...current, account.id])} /><strong>{account.name}</strong></label>)}</div>
-    {!visible.length && <p className="owner-resource-empty">{t("ownerProxies.noResults")}</p>}
+    {!visible.length && <WorkspaceEmpty compact icon={Search} title={t("ownerProxies.noResults")} />}
     <p className="form-note">{t("ownerProxies.previewOnly")}</p>
     <div className="owner-proxy-assignment-footer"><span>{t("ownerProxies.selectedCount", { count: selected.length.toLocaleString(locale) })}</span><div className="button-row"><button type="button" className="button" onClick={onClose}>{t("common.cancel")}</button><button type="submit" className="button primary-button">{t("common.save")}</button></div></div>
   </form></Dialog>;

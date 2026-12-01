@@ -114,7 +114,7 @@ test("usage period never gains a ring when switching from keyboard to pointer", 
   await expect(trigger).toHaveCSS("border-top-color", border);
 });
 
-test("Usage menus keep filters, disabled error status and pagination working", async ({ page }) => {
+test("Usage filters and pagination work in the same request list", async ({ page }) => {
   await page.goto("/preview.html?page=usage");
   await expect(page.locator("select")).toHaveCount(0);
   await page.getByRole("button", { name: "Следующая страница", exact: true }).click();
@@ -137,18 +137,14 @@ test("Usage menus keep filters, disabled error status and pagination working", a
   await expect(page.locator('.request-table tbody td[data-column="protocol"]')).toHaveText(Array(10).fill("Responses"));
   await page.getByRole("button", { name: "Сбросить фильтры", exact: true }).click();
   if (phoneFilters(page)) await showExtraFilters(page);
-  await page.getByRole("combobox", { name: "Выполнение", exact: true }).click();
+  const execution = page.getByRole("combobox", { name: "Выполнение", exact: true });
+  await execution.click();
   await page.getByRole("option", { name: "Завершён", exact: true }).click();
-  if (phoneFilters(page)) await page.keyboard.press("Escape");
-  await page.getByRole("group", { name: "Представление использования" }).getByRole("button", { name: "Ошибки", exact: true }).click();
-  if (phoneFilters(page)) await showExtraFilters(page);
-  await expect(page.getByRole("combobox", { name: "Выполнение", exact: true })).toBeDisabled();
-  await expect(page.getByRole("combobox", { name: "Выполнение", exact: true })).toHaveText("Ошибка");
-  if (phoneFilters(page)) await page.keyboard.press("Escape");
-  await page.getByRole("group", { name: "Представление использования" }).getByRole("button", { name: "Запросы", exact: true }).click();
-  if (phoneFilters(page)) await showExtraFilters(page);
-  await expect(page.getByRole("combobox", { name: "Выполнение", exact: true })).toBeEnabled();
-  await expect(page.getByRole("combobox", { name: "Выполнение", exact: true })).toHaveText("Завершён");
+  await expect(execution).toHaveText("Завершён");
+  await execution.click();
+  await page.getByRole("option", { name: "Ошибка", exact: true }).click();
+  await expect(execution).toHaveText("Ошибка");
+  await expect(page.locator(".request-table tbody tr")).toHaveCount(2);
 });
 
 test("usage menu switching works with desktop pointer and mobile keyboard", async ({ page }) => {

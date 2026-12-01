@@ -127,12 +127,11 @@ test("50 payments stay in eight-row pages, sorted and filterable", async ({ page
   await page.screenshot({ path: testInfo.outputPath("payment-history.png"), fullPage: true });
 });
 
-test("5000 requests and 100 key groups paginate without changing totals", async ({ page }, testInfo) => {
+test("5000 requests paginate with stable totals and exact key and model filters", async ({ page }, testInfo) => {
   await seedHistory(page);
   await page.goto("/app/usage");
   const pager = page.getByRole("navigation", { name: "Страницы использования", exact: true });
   const requests = page.locator(".request-table tbody tr");
-  const groups = page.locator(".aggregate-table tbody tr");
   const totals = page.locator(".usage-metrics");
   await expect(requests).toHaveCount(8);
   await expect(pager.getByRole("status")).toHaveText(/^1–8 из 5\s000$/);
@@ -148,31 +147,25 @@ test("5000 requests and 100 key groups paginate without changing totals", async 
   await pager.getByRole("button", { name: "Следующая страница", exact: true }).click();
   await expect(pager.getByRole("status")).toHaveText(/^9–16 из 5\s000$/);
   expect(await totals.innerText()).toBe(before);
-  await page.getByRole("group", { name: "Представление использования", exact: true }).getByRole("button", { name: "API-ключи", exact: true }).click();
-  await expect(groups).toHaveCount(8);
-  await expect(pager.getByRole("status")).toHaveText(/^1–8 из 100 · Запросы: 5\s000$/);
-  if (testInfo.project.name.startsWith("mobile")) {
-    expect((await groups.first().boundingBox())!.height).toBeLessThan(140);
-    expect(await groups.first().locator(".group-charge").evaluate(element => element.getClientRects().length)).toBe(1);
-  }
-  await pager.getByRole("button", { name: "Следующая страница", exact: true }).click();
-  await expect(pager.getByRole("status")).toHaveText(/^9–16 из 100 · Запросы: 5\s000$/);
-  await groups.first().getByRole("button", { name: "Ключ 8", exact: true }).click();
   if (phoneFilters(page)) await showExtraFilters(page);
+  await choose(page, "API-ключ", "Ключ 8");
   await expect(page.getByRole("combobox", { name: "API-ключ", exact: true })).toHaveText("Ключ 8");
   await expect(pager.getByRole("status")).toHaveText("1–8 из 50");
-  await choose(page, "API-ключ", "Все ключи");
   if (phoneFilters(page)) await page.keyboard.press("Escape");
-  await page.getByRole("group", { name: "Представление использования", exact: true }).getByRole("button", { name: "Модели", exact: true }).click();
-  await expect(groups).toHaveCount(8);
-  await expect(pager.getByRole("status")).toHaveText(/^1–8 из 50 · Запросы: 5\s000$/);
   await choose(page, "Строк", "32");
-  await expect(groups).toHaveCount(32);
+  await expect(requests).toHaveCount(32);
   await pager.getByRole("button", { name: "Следующая страница", exact: true }).click();
-  await expect(groups).toHaveCount(18);
-  await expect(pager.getByRole("status")).toHaveText(/^33–50 из 50 · Запросы: 5\s000$/);
+  await expect(requests).toHaveCount(18);
+  await expect(pager.getByRole("status")).toHaveText("33–50 из 50");
+  await showExtraFilters(page);
+  await page.getByRole("button", { name: "Сбросить фильтры", exact: true }).click();
+  if (phoneFilters(page)) await showExtraFilters(page);
+  await choose(page, "Модель", "history_model_8");
+  if (phoneFilters(page)) await page.keyboard.press("Escape");
+  await expect(pager.getByRole("status")).toHaveText("1–32 из 100");
+  await expect(requests.locator('[data-column="model"]')).toHaveText(Array(32).fill("history_model_8"));
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  await page.screenshot({ path: testInfo.outputPath("grouped-history.png"), fullPage: true });
+  await page.screenshot({ path: testInfo.outputPath("filtered-history.png"), fullPage: true });
 });
 
 test("Balance has no spending block while Usage retains rolling periods", async ({ page }) => {

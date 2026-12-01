@@ -62,30 +62,14 @@
 .hosted-app .usage-secondary-metrics .usage-metric-copy > span { font-size: 11px; }
 .hosted-app .table-shell { border-radius: 12px; }
 .hosted-app .request-table :is(th, td) { padding-block: 12px; }
-.hosted-app .connection-list.account-list { margin: 16px 0 24px; gap: 10px; }
 .hosted-app .account-identity h2 { font-size: 13px; line-height: 18px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hosted-app .account-card-footer .relay-button { flex: 1; border: 0; background: transparent; border-radius: 0 0 7px 7px; font-size: 12px; }
-.hosted-app .account-list .empty-state { grid-column: 1 / -1; }
 .hosted-app .settings-group > header h2 { font-size: 13px; font-weight: 650; }
 .hosted-app .segmented { display: inline-flex; gap: 2px; padding: 4px; border-radius: 7px; background: var(--subtle); }
 .hosted-app .segmented button { height: 28px; border: 0; border-radius: 4px; padding: 0 12px; background: transparent; color: var(--secondary); font-size: 13px; }
 .hosted-app .segmented button.active { background: var(--surface); color: var(--text); }
-/* Usage has no page actions; when stacked, its tabs get the whole second row. */
 .hosted-app .usage-page .relay-page-header.relay-workspace-header {
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: var(--space-3) var(--space-4);
-  padding-inline-end: var(--hosted-tools-space);
-}
-.hosted-app .usage-page .relay-workspace-header > h1 { grid-area: 1 / 1; padding-inline-end: 0; }
-.hosted-app .usage-page .relay-workspace-header > .relay-page-navigation { grid-area: 1 / 2; }
-@container usage (width < 872px) {
-  .hosted-app .usage-page .relay-page-header.relay-workspace-header {
-    grid-template-columns: minmax(0, 1fr);
-    padding-inline-end: 0;
-  }
-  .hosted-app .usage-page .relay-workspace-header > h1 { padding-inline-end: var(--hosted-tools-space); }
-  .hosted-app .usage-page .relay-workspace-header > .relay-page-navigation { grid-area: 2 / 1; }
-  .hosted-app .usage-page .relay-page-navigation .relay-tabs > button { flex: 1; }
+  grid-template-columns: minmax(0, 1fr);
 }
 @media (max-width: 639px) {
   .hosted-app .relay-shell { grid-template-columns: minmax(0, 1fr); }
@@ -95,7 +79,6 @@
   .hosted-app .relay-page { padding-inline: 16px; }
   .hosted-tools { right: 16px; gap: 8px; }
   .hosted-app .relay-workspace-header { padding-right: 0; padding-top: 68px; }
-  .hosted-app .usage-page .relay-workspace-header h1 { padding-right: 0; }
   .hosted-app .settings-control-row { padding: 12px; gap: 12px; }
   .hosted-app .usage-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .hosted-app .usage-overview-details { grid-template-columns: minmax(0, 1fr); gap: 12px; padding-inline: 12px; }

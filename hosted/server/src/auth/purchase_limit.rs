@@ -1,5 +1,6 @@
 use super::*;
 use axum::extract::Path;
+use confirmation::MutationRejection;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -53,7 +54,16 @@ impl Change {
                 .bind(self.limit)
                 .fetch_one(&s.pool)
                 .await;
-        respond(result, self.operation_id).await
+        confirmation::mutation_response(result, self.operation_id, invalid, |code| {
+            Some(match code {
+                "missing" => MutationRejection::Missing,
+                "conflict" => MutationRejection::conflict(
+                    "purchase_limit_changed",
+                    "Review the current purchase limit.",
+                ),
+                _ => return None,
+            })
+        })
     }
 }
 
@@ -86,19 +96,6 @@ pub(super) async fn change(State(s): State<App>, Path(id): Path<String>, req: Re
     match confirmation::prepare_path_change(&s, &id, req, Change::prepare, invalid).await {
         Ok((tag, change)) => change.apply(&s, &tag).await,
         Err(response) => response.into_response(),
-    }
-}
-
-async fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
-    match result.as_deref() {
-        Ok("missing") => http::not_found().await,
-        Ok("conflict") => http::error(
-            StatusCode::CONFLICT,
-            "purchase_limit_changed",
-            "Review the current purchase limit.",
-        ),
-        Ok(code) => confirmation::mutation_response(code, operation_id, invalid),
-        Err(_) => unavailable(),
     }
 }
 

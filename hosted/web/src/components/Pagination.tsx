@@ -3,10 +3,9 @@ import { OptionMenu } from "./OptionMenu";
 import { useLocale } from "../i18n/LocaleProvider";
 import "./pagination.css";
 
-export function Pagination({ label, count, page, size, onPage, sizePicker, suffix = "", cursor }: {
+export function Pagination({ label, count, page, size, onPage, sizePicker, cursor }: {
   label: string; count: number; page: number; size: number; onPage: (page: number) => void;
   sizePicker?: { sizes: readonly number[]; onChange: (size: number) => void };
-  suffix?: string;
   cursor?: { more: boolean; blocked: boolean };
 }) {
   const { t, locale } = useLocale();
@@ -22,7 +21,7 @@ export function Pagination({ label, count, page, size, onPage, sizePicker, suffi
     return { ...(cursor ? { "aria-disabled": blocked } : { disabled: blocked }), onClick: () => { if (!blocked) onPage(next); } };
   }
   return <nav className="pagination" aria-label={label} data-size-picker={sizePicker ? "" : undefined}>
-    <span role="status">{range}{suffix}</span>
+    <span role="status">{range}</span>
     {showControls && <div>
       {sizePicker && <label><span>{t("pagination.rows")}</span><OptionMenu label={t("pagination.rows")} value={String(size)} onChange={value => sizePicker.onChange(Number(value))} options={sizePicker.sizes.map(value => ({ value: String(value), label: value.toLocaleString(locale) }))} /></label>}
       <button type="button" className="icon-button" aria-label={t("pagination.previousPage")} {...step(current - 1)}><ChevronLeft aria-hidden="true" /></button>

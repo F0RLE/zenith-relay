@@ -9,24 +9,20 @@ enum Layer {
     Variant,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct PartialPrices {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    input: Option<Rate>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cached: Option<Rate>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    output: Option<Rate>,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Change {
     layer: Layer,
     target: String,
     expected_revision: String,
-    rates: PartialPrices,
+    rates: Prices<Option<Rate>>,
+}
+
+impl Change {
+    fn validated(self) -> Option<(i64, Self)> {
+        let revision = parse_revision(&self.expected_revision)?;
+        (self.target.len() <= 160 && self.rates.valid()).then_some((revision, self))
+    }
 }
 
 pub(in crate::auth) async fn read(
@@ -49,23 +45,7 @@ pub(in crate::auth) async fn change(
     req: Request,
 ) -> http::ResponseResult {
     let (tag, (revision, change)) =
-        confirmation::prepare_closed_change(&s, req, |req| async move {
-            let change = crate::setup::credential::<Change>(req)
-                .await
-                .ok_or_else(invalid)?;
-            let revision = parse_revision(&change.expected_revision).ok_or_else(invalid)?;
-            let rates = &change.rates;
-            if change.target.len() > 160
-                || [rates.input, rates.cached, rates.output]
-                    .into_iter()
-                    .flatten()
-                    .any(|r| !r.fits_text_catalog())
-            {
-                return Err(invalid());
-            }
-            Ok((revision, change))
-        })
-        .await?;
+        session_policy(&s, None, req, invalid, Change::validated).await?;
     let layer = json!(change.layer);
     let result = sqlx::query_scalar::<_, String>(
         "SELECT relay_hosted.change_text_tariff_template($1,$2,$3,$4,$5,$6,$7)",

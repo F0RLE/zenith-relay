@@ -1,4 +1,4 @@
--- Relay Hosted's first release schema, derived from pre-release migrations 0001–0156.
+-- Relay Hosted's first release schema.
 -- SQLx creates the schema and supplies the installation origin.
 SET LOCAL search_path = pg_catalog;
 SET LOCAL check_function_bodies = false;
@@ -3055,29 +3055,25 @@ END $$;
 
 
 --
--- Name: complete_owner_identity_login(text, uuid, uuid, bytea, bytea, bigint, bigint, bigint, bigint, bytea); Type: FUNCTION; Schema: relay_hosted; Owner: -
+-- Name: complete_owner_identity_login(text, uuid, uuid, bytea, bytea, bigint, bigint, bigint, bigint); Type: FUNCTION; Schema: relay_hosted; Owner: -
 --
 
-CREATE FUNCTION relay_hosted.complete_owner_identity_login(p_origin text, p_owner uuid, p_link uuid, p_binding bytea, p_subject_tag bytea, p_installation_epoch bigint, p_owner_epoch bigint, p_login_revision bigint, p_deadline_ms bigint, p_session bytea) RETURNS TABLE(factor_id uuid, deadline_ms bigint)
+CREATE FUNCTION relay_hosted.complete_owner_identity_login(p_origin text, p_owner uuid, p_link uuid, p_binding bytea, p_subject_tag bytea, p_installation_epoch bigint, p_owner_epoch bigint, p_login_revision bigint, p_deadline_ms bigint) RETURNS TABLE(factor_id uuid, deadline_ms bigint)
     LANGUAGE plpgsql STRICT SECURITY DEFINER
     SET search_path TO 'pg_catalog'
     AS $$
-DECLARE stamp timestamptz; stamp_ms bigint;
+DECLARE stamp_ms bigint;
 BEGIN
     IF relay_hosted.lock_owner_authentication(p_origin) IS DISTINCT FROM p_owner THEN RETURN; END IF;
-    stamp:=clock_timestamp(); stamp_ms:=floor(extract(epoch FROM stamp)*1000)::bigint;
-    IF p_deadline_ms<=stamp_ms OR p_deadline_ms>stamp_ms+180000 OR NOT EXISTS (
-        SELECT FROM relay_hosted.active_owner_authority a JOIN relay_hosted.owner_identity_links l ON l.owner_id=a.user_id
+    stamp_ms:=floor(extract(epoch FROM clock_timestamp())*1000)::bigint;
+    IF p_deadline_ms<=stamp_ms OR p_deadline_ms>stamp_ms+180000 THEN RETURN; END IF;
+    RETURN QUERY SELECT f.id,stamp_ms+120000
+        FROM relay_hosted.active_owner_authority a
+        JOIN relay_hosted.owner_identity_links l ON l.owner_id=a.user_id
+        JOIN relay_hosted.owner_totp_factors f ON f.owner_id=a.user_id
         WHERE a.user_id=p_owner AND a.public_origin=p_origin AND a.installation_epoch=p_installation_epoch
             AND a.user_epoch=p_owner_epoch AND a.login_revision=p_login_revision
-            AND l.id=p_link AND l.binding=p_binding AND l.subject_tag=p_subject_tag
-    ) THEN RETURN; END IF;
-    SELECT f.id INTO factor_id FROM relay_hosted.owner_totp_factors f WHERE f.owner_id=p_owner;
-    IF factor_id IS NULL THEN
-        PERFORM relay_hosted.insert_owner_browser_session(p_owner,NULL,p_link,p_installation_epoch,p_owner_epoch,p_session,stamp);
-    END IF;
-    deadline_ms:=stamp_ms+120000;
-    RETURN NEXT;
+            AND l.id=p_link AND l.binding=p_binding AND l.subject_tag=p_subject_tag;
 END $$;
 
 
@@ -3305,6 +3301,11 @@ CREATE FUNCTION relay_hosted.connection_page(iid uuid, after_id uuid, inventory_
                 SELECT FROM relay_hosted.source_serving v
                 WHERE (v.installation_id,v.source_id)=(iid,s.connection_id) AND v.action='trash'
             )))
+          AND (inventory_view<>'proxies' OR s.generation IS NOT NULL AND EXISTS (
+            SELECT FROM relay_hosted.connection_secret_slots p
+            WHERE (p.installation_id,p.connection_id,p.purpose)=(iid,s.connection_id,'proxy')
+              AND p.generation IS NOT NULL
+          ))
         ORDER BY s.connection_id LIMIT 33
     ), visible AS (SELECT * FROM page ORDER BY connection_id LIMIT 32)
     SELECT jsonb_build_object('items',coalesce(jsonb_agg(jsonb_build_object(
@@ -5297,7 +5298,7 @@ CREATE TABLE relay_hosted.gemini_cache_checks (
 --
 
 CREATE FUNCTION relay_hosted.fresh_gemini_cache_check(item uuid, rev bigint, space uuid, stamp timestamp with time zone) RETURNS SETOF relay_hosted.gemini_cache_checks
-    LANGUAGE sql STABLE STRICT
+    LANGUAGE sql STABLE STRICT ROWS 1
     SET search_path TO 'pg_catalog'
     AS $_$
     SELECT c.* FROM (
@@ -6916,6 +6917,7 @@ $$;
 -- Name: owner_checkout_builder(text, bytea); Type: FUNCTION; Schema: relay_hosted; Owner: -
 --
 
+-- Join on the singleton keys to avoid a large Cartesian estimate before ANALYZE.
 CREATE FUNCTION relay_hosted.owner_checkout_builder(origin text, tag bytea) RETURNS jsonb
     LANGUAGE plpgsql STRICT SECURITY DEFINER
     SET search_path TO 'pg_catalog'
@@ -6935,7 +6937,7 @@ BEGIN
             'id',m.id,'label',m.label,'fee_payer',m.fee_payer,'processing_fee_minor',m.fee_minor+m.merchant_fee_minor)
             ORDER BY m.position,m.id) FROM relay_hosted.checkout_methods m WHERE m.disabled_at IS NULL
             AND relay_hosted.local_checkout(origin)),'[]'))
-        FROM relay_hosted.checkout_builder b CROSS JOIN relay_hosted.checkout_policy p
+        FROM relay_hosted.checkout_builder b JOIN relay_hosted.checkout_policy p USING (singleton)
         CROSS JOIN LATERAL (
             SELECT count(*) FILTER (WHERE m.eligible) eligible,
                 coalesce(jsonb_agg(jsonb_build_object('binding_id',m.binding_id,'code',m.method_code)
@@ -6967,7 +6969,7 @@ CREATE FUNCTION relay_hosted.owner_connections(origin text, tag bytea, after_id 
     AS $$
 DECLARE iid uuid;
 BEGIN
-    IF inventory_view IS NULL OR inventory_view NOT IN ('all','api','trash')
+    IF inventory_view IS NULL OR inventory_view NOT IN ('all','api','proxies','trash')
         OR relay_hosted.owner_usage_session(origin,tag) IS NOT TRUE THEN RETURN NULL; END IF;
     SELECT id INTO STRICT iid FROM relay_hosted.installations WHERE public_origin=origin;
     RETURN (SELECT jsonb_set(page,'{items}',(SELECT coalesce(jsonb_agg(item||jsonb_build_object('serving',serving)
@@ -7131,7 +7133,9 @@ CREATE FUNCTION relay_hosted.owner_identity_login_context(p_origin text, p_provi
     AS $$
     SELECT a.user_id,l.id,a.installation_epoch,a.user_epoch,a.login_revision,
         floor(extract(epoch FROM clock_timestamp())*1000)::bigint+180000
-    FROM relay_hosted.active_owner_authority a JOIN relay_hosted.owner_identity_links l ON l.owner_id=a.user_id
+    FROM relay_hosted.active_owner_authority a
+    JOIN relay_hosted.owner_identity_links l ON l.owner_id=a.user_id
+    JOIN relay_hosted.owner_totp_factors f ON f.owner_id=a.user_id
     WHERE a.public_origin=p_origin AND l.provider=p_provider AND l.binding=p_binding
 $$;
 
@@ -8989,11 +8993,14 @@ $$;
 -- Name: qualified_key_workspace(text, uuid, bytea); Type: FUNCTION; Schema: relay_hosted; Owner: -
 --
 
+-- Reuse the authorization plan on PostgreSQL 16, not the authorization result.
 CREATE FUNCTION relay_hosted.qualified_key_workspace(origin text, key_id uuid, proof bytea) RETURNS uuid
-    LANGUAGE sql STABLE STRICT SECURITY DEFINER
+    LANGUAGE plpgsql STABLE STRICT SECURITY DEFINER
     SET search_path TO 'pg_catalog'
     AS $$
-    SELECT k.workspace_id FROM relay_hosted.customer_keys k
+DECLARE space uuid;
+BEGIN
+    SELECT k.workspace_id INTO space FROM relay_hosted.customer_keys k
         JOIN relay_hosted.configuration_revisions r ON r.id=k.scope_id
         JOIN relay_hosted.service_control s ON s.qualification_scope_ref=r.id
         JOIN relay_hosted.installations i ON i.id=s.installation_id
@@ -9004,8 +9011,9 @@ CREATE FUNCTION relay_hosted.qualified_key_workspace(origin text, key_id uuid, p
     WHERE i.public_origin=origin AND s.mode='qualification' AND k.id=key_id AND k.verifier=proof
         AND k.installation_epoch=i.authorization_epoch AND k.user_epoch=u.authorization_epoch
         AND k.revoked_at IS NULL AND k.paused_at IS NULL AND e.revoked_at IS NULL AND u.disabled_at IS NULL
-        AND k.expires_at>statement_timestamp() AND r.expires_at>statement_timestamp()
-$$;
+        AND k.expires_at>statement_timestamp() AND r.expires_at>statement_timestamp();
+    RETURN space;
+END $$;
 
 
 --
@@ -20253,10 +20261,10 @@ REVOKE ALL ON FUNCTION relay_hosted.complete_first_owner_login(p_origin text, p_
 
 
 --
--- Name: FUNCTION complete_owner_identity_login(p_origin text, p_owner uuid, p_link uuid, p_binding bytea, p_subject_tag bytea, p_installation_epoch bigint, p_owner_epoch bigint, p_login_revision bigint, p_deadline_ms bigint, p_session bytea); Type: ACL; Schema: relay_hosted; Owner: -
+-- Name: FUNCTION complete_owner_identity_login(p_origin text, p_owner uuid, p_link uuid, p_binding bytea, p_subject_tag bytea, p_installation_epoch bigint, p_owner_epoch bigint, p_login_revision bigint, p_deadline_ms bigint); Type: ACL; Schema: relay_hosted; Owner: -
 --
 
-REVOKE ALL ON FUNCTION relay_hosted.complete_owner_identity_login(p_origin text, p_owner uuid, p_link uuid, p_binding bytea, p_subject_tag bytea, p_installation_epoch bigint, p_owner_epoch bigint, p_login_revision bigint, p_deadline_ms bigint, p_session bytea) FROM PUBLIC;
+REVOKE ALL ON FUNCTION relay_hosted.complete_owner_identity_login(p_origin text, p_owner uuid, p_link uuid, p_binding bytea, p_subject_tag bytea, p_installation_epoch bigint, p_owner_epoch bigint, p_login_revision bigint, p_deadline_ms bigint) FROM PUBLIC;
 
 
 --

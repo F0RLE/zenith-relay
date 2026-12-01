@@ -19,20 +19,14 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/hosted/v1/notifications/read", post(mark))
 }
 
-async fn list(State(s): State<App>, headers: HeaderMap) -> Response {
-    let a = match identity::credential_in_closed_setup(&s, &headers, false).await {
-        Ok(a) => a,
-        Err(e) => return e.response(),
-    };
-    match a
-        .query_scalar::<Option<Value>>("SELECT relay_hosted.customer_service_notices($1,$2,$3,$4)")
-        .fetch_one(&s.pool)
-        .await
-    {
-        Ok(Some(items)) => http::success(items),
-        Ok(None) => identity::denied(),
-        Err(_) => identity::unavailable(),
-    }
+async fn list(State(s): State<App>, headers: HeaderMap) -> http::ResponseResult {
+    let auth = identity::credential_in_closed_setup(&s, &headers, false).await?;
+    let items: Value = identity::fetch_payload(
+        &s.pool,
+        auth.query_scalar("SELECT relay_hosted.customer_service_notices($1,$2,$3,$4)"),
+    )
+    .await?;
+    Ok(http::success(items))
 }
 
 #[derive(Deserialize)]

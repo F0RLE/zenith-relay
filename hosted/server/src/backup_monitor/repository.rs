@@ -107,17 +107,8 @@ impl Repository {
 }
 
 fn private_file(path: &Path) -> bool {
-    let Ok(metadata) = path.metadata() else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return false;
-        }
-    }
-    metadata.is_file()
+    path.metadata()
+        .is_ok_and(|metadata| metadata.is_file() && crate::file_mode::owner_only(&metadata))
 }
 
 async fn command_json<T: DeserializeOwned>(cmd: &mut Command, limit: u64) -> Option<T> {

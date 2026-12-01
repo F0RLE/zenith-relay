@@ -299,14 +299,8 @@ where
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if fs::metadata(&dir)
-            .map_err(|_| "private setup directory missing")?
-            .permissions()
-            .mode()
-            & 0o077
-            != 0
-        {
+        let metadata = fs::metadata(&dir).map_err(|_| "private setup directory missing")?;
+        if !crate::file_mode::owner_only(&metadata) {
             return Err("setup directory must be accessible only to its owner");
         }
     }

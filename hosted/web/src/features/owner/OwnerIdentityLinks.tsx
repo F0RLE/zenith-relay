@@ -4,7 +4,10 @@ import { OwnerApiError, OwnerConfirmationCancelled, ownerConfirmationMessage } f
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
 
-const statuses = { linked: "ownerIdentity.linked", unlinked: "ownerIdentity.unlinked", unavailable: "ownerIdentity.unavailable" } as const;
+const statuses = {
+  linked: "ownerIdentity.linked", unlinked: "ownerIdentity.unlinked",
+  unavailable: "ownerIdentity.unavailable", totp_required: "ownerIdentity.totpRequired",
+} as const;
 
 export function OwnerIdentityLinks({ csrf }: { csrf: string }) {
   const { t } = useLocale();

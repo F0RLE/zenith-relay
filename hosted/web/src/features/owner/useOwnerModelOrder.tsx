@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { groupModels } from "../../../../../shared/frontend/modelCatalog";
 import { readModelDisplayOrder, saveModelDisplayOrder, type ModelDisplayOrder, type Rule } from "../../api/catalog";
 import { ControlError, observeControl } from "../../api/control";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { moveCatalogBlock, type CatalogMove } from "../models/catalogOrder";
+import { useControlEdits } from "./useControlEdits";
+
 type OrderIntent = { type: "move"; move: CatalogMove; after: boolean } | { type: "reset" };
 
 export function useOwnerModelOrder({ rows, csrf, blocked, editable, active }: {
@@ -12,25 +14,16 @@ export function useOwnerModelOrder({ rows, csrf, blocked, editable, active }: {
   const { t } = useLocale();
   const [layout, setLayout] = useState<ModelDisplayOrder>();
   const [failed, setFailed] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [reload, setReload] = useState(0);
   const [intent, setIntent] = useState<OrderIntent>();
   const [announcement, setAnnouncement] = useState("");
-  const writing = useRef(false), epoch = useRef(0);
-  const refresh = () => { epoch.current++; setReload(current => current + 1); };
-  useEffect(() => active ? observeControl(async () => {
-    const version = epoch.current;
-    if (writing.current) return;
-    try { return { version, value: await readModelDisplayOrder() }; }
-    catch (error) { return { version, error }; }
-  }, result => {
-    if (!result || result.version !== epoch.current || writing.current) return;
-    if ("value" in result) {
-      setLayout(result.value);
-      setFailed(false);
-    } else if (result.error instanceof ControlError && result.error.status === 401) location.replace("/admin/login");
+  const { gate, reload, busy, refresh, startWrite, finishWrite } = useControlEdits();
+  useEffect(() => active ? observeControl(readModelDisplayOrder, result => {
+    setLayout(result);
+    setFailed(false);
+  }, error => {
+    if (error instanceof ControlError && error.status === 401) location.replace("/admin/login");
     else setFailed(true);
-  }, () => setFailed(true)) : undefined, [active, rows, reload]);
+  }, { gate }) : undefined, [active, rows, gate, reload]);
 
   const inventory = useMemo(() => groupModels(
     layout?.items.map(item => ({ id: item.model, publisher: item.publisher })) ?? [],
@@ -48,9 +41,9 @@ export function useOwnerModelOrder({ rows, csrf, blocked, editable, active }: {
   const needsReview = intent?.type === "reset" ? layout?.has_custom_order : intent && retryMove?.after !== intent.after;
 
   async function save(next: string[], pending: OrderIntent) {
-    if (!layout || !available || blocked || writing.current) return;
+    if (!layout || !available || blocked || !startWrite()) return;
     const focused = document.activeElement;
-    writing.current = true; epoch.current++; setBusy(true); setIntent(undefined);
+    setIntent(undefined);
     try {
       setLayout(await saveModelDisplayOrder(csrf, layout.revision, next));
       setAnnouncement(t(pending.type === "reset" ? "modelRules.orderReset" : "modelRules.orderSaved"));
@@ -62,7 +55,7 @@ export function useOwnerModelOrder({ rows, csrf, blocked, editable, active }: {
     } catch (error) {
       if (error instanceof ControlError && error.status === 401) location.replace("/admin/login");
       else { setIntent(pending); setFailed(true); refresh(); }
-    } finally { writing.current = false; setBusy(false); }
+    } finally { finishWrite(); }
   }
   function move(item: CatalogMove) {
     const next = moveCatalogBlock(inventory, item);

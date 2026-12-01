@@ -90,7 +90,7 @@ fn new_key(site: &Site) -> reqwest::RequestBuilder {
         .json(&json!({"name":"Fixture","operation_id":Uuid::new_v4()}))
 }
 
-async fn owner_login(site: &Site) -> String {
+async fn owner_login(site: &Site, totp: &totp_rs::Totp) -> String {
     let begin = site.post("auth/admin/google/begin").send().await.unwrap();
     assert_eq!(begin.status(), StatusCode::OK);
     let attempt = cookie(&begin, "__Host-relay_owner_oidc");
@@ -117,11 +117,30 @@ async fn owner_login(site: &Site) -> String {
         .await
         .unwrap();
     assert_eq!(finish.status(), StatusCode::OK);
-    cookie(&finish, "__Host-relay_admin")
+    let attempt = cookie(&finish, "__Host-relay_admin_attempt");
+    assert_eq!(
+        finish.json::<Value>().await.unwrap()["data"]["second_factor_required"],
+        true
+    );
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let verified = site
+        .post("auth/admin/second-factor/verify")
+        .header(header::COOKIE, attempt)
+        .json(&json!({"code":totp.generate(timestamp.as_secs()).to_string()}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(verified.status(), StatusCode::OK);
+    cookie(&verified, "__Host-relay_admin")
 }
 
-async fn owner_cabinet(site: &Site, mut personal: Cabinet, customer: &Cabinet) -> (Cabinet, Key) {
-    let owner = owner_login(site).await;
+async fn owner_cabinet(
+    site: &Site,
+    mut personal: Cabinet,
+    customer: &Cabinet,
+    totp: &totp_rs::Totp,
+) -> (Cabinet, Key) {
+    let owner = owner_login(site, totp).await;
     expect(site.get("account").header(header::COOKIE, &owner), 401).await;
     expect(customer.read(site, "admin/overview"), 401).await;
     personal.session = format!("{}; {owner}", personal.session);
@@ -196,7 +215,8 @@ async fn https_edge_keeps_cabinets_keys_receipts_and_dispatch_separate() {
         &include_str!("../../../config.example.toml").replace("http://localhost:1443", &origin),
     )
     .unwrap();
-    let (admin, owner_idp, owner_tokens) = auth::linked_owner_fixture(&config, &boot, owner).await;
+    let (admin, owner_idp, owner_tokens, owner_totp) =
+        auth::linked_owner_fixture(&config, &boot, owner).await;
     state.auth = Some(admin);
     let control = http::router(state, None).unwrap();
     let control_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -245,7 +265,7 @@ async fn https_edge_keeps_cabinets_keys_receipts_and_dispatch_separate() {
             let b = Cabinet::login(&site, people[1].0, people[1].1).await;
             let personal = Cabinet::login(&site, people[2].0, people[2].1).await;
             assert!(a.space != b.space && a.space != personal.space && b.space != personal.space);
-            let (personal, owner_key) = owner_cabinet(&site, personal, &a).await;
+            let (personal, owner_key) = owner_cabinet(&site, personal, &a, &owner_totp).await;
             traffic::publish(&boot, scope, &vault, &supplier_url).await;
             traffic::fund(&boot, &pay, a.space, b.space).await;
             traffic::check(&site, &boot, &supplier_state, &a, &b, &personal, &owner_key).await;

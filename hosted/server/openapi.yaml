@@ -157,7 +157,7 @@ paths:
       operationId: listOwnerSignInMethods
       responses:
         "200":
-          description: Configured and linked external methods only; passkey is the default. No identity or factor details.
+          description: Configured and linked external methods available with active authenticator 2FA. Passkey is the default and is not listed.
           content:
             application/json:
               schema:
@@ -174,7 +174,7 @@ paths:
   /auth/admin/{provider}/begin:
     post:
       operationId: beginOwnerIdentitySignIn
-      description: Starts an attempt only for a configured, linked method. Any invalid return target resolves to /admin/overview.
+      description: Starts an attempt only for a configured, linked method with active authenticator 2FA. Any invalid return target resolves to /admin/overview.
       parameters:
         - {$ref: "#/components/parameters/Origin"}
         - {name: provider, in: path, required: true, schema: {$ref: "#/components/schemas/OwnerIdentityProvider"}}
@@ -214,14 +214,14 @@ paths:
   /auth/admin/identity/finish:
     post:
       operationId: finishOwnerIdentity
-      description: Consumes the one-use callback proof. Linking also requires the same owner session and its X-Relay-CSRF header; sign-in requires the current owner link and applies the enrolled second factor.
+      description: Consumes the one-use callback proof. Linking requires the same owner session and its X-Relay-CSRF header. Sign-in rechecks the link and active 2FA and proceeds to the authenticator step; no session is issued here.
       security: [{ownerOidcFinish: []}, {ownerOidcFinish: [], adminSession: []}]
       parameters:
         - {$ref: "#/components/parameters/Origin"}
         - {name: X-Relay-CSRF, in: header, schema: {$ref: "#/components/schemas/Csrf"}, description: Required for link completion.}
       responses:
         "200":
-          description: Signed in, waiting for the second factor (no owner session yet), or link applied (sign in again).
+          description: Waiting for the authenticator code, or link applied (sign in again).
           content:
             application/json:
               schema:
@@ -230,7 +230,6 @@ paths:
                   - properties:
                       data:
                         oneOf:
-                          - $ref: "#/components/schemas/OwnerSignedIn"
                           - type: object
                             additionalProperties: false
                             required: [second_factor_required, destination]
@@ -448,7 +447,9 @@ paths:
                               required: [provider, status]
                               properties:
                                 provider: {$ref: "#/components/schemas/OwnerIdentityProvider"}
-                                status: {enum: [linked, unlinked, unavailable]}
+                                status:
+                                  enum: [linked, unlinked, unavailable, totp_required]
+                                  description: "`totp_required` means the account stays linked but cannot be used to sign in until authenticator 2FA is enabled."
         "401": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
   /admin/identity-links/options:
@@ -4674,7 +4675,6 @@ components:
       description: >
         Single-use confirmation for the stored command in its originating owner session; expires within three minutes.
         A passkey sign-in (without 2FA) or a verified local 2FA code is recent for five minutes in that session.
-        A provider sign-in without 2FA does not establish recent verification.
         If verification is not recent and 2FA is off, preparation returns 403 owner_recent_sign_in_required.
       required: [confirmation_id, method]
       properties:
@@ -4834,7 +4834,6 @@ components:
       required: [signed_in]
       properties:
         signed_in: {const: true}
-        destination: {type: string, description: Present on external sign-in completion; allowlisted same-site admin path.}
     OwnerIdentityProvider:
       type: string
       enum: [google, telegram]

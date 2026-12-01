@@ -56,11 +56,6 @@ export function selectedModelVariant(model: CustomerModel, selectedId?: string) 
     ?? variants.find(variant => variant.id === model.defaultPricingVariantId) ?? variants[0];
 }
 
-export function modelTierVariant(model: CustomerModel, current: ModelPricingVariant, tierId: string) {
-  const variants = (model.pricingVariants ?? []).filter(variant => variant.tier === tierId);
-  return variants.find(variant => variant.contextBand === current.contextBand) ?? variants[0];
-}
-
 /** Price bands describe input-token rates, not the model's maximum context. */
 export function modelContextRanges(model: CustomerModel, tier: PriceSchedule) {
   const bands = [...new Set((model.pricingVariants ?? []).filter(variant => variant.tier === tier).map(variant => variant.contextBand))];

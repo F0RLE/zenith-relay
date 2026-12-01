@@ -1,8 +1,10 @@
 import { useState } from "react";
 import { groupModels } from "../../../../../shared/frontend/modelCatalog";
 import { CopyValueButton } from "../../components/CopyButton";
+import { Models } from "../../components/Icons";
 import { OptionMenu } from "../../components/OptionMenu";
 import { useSiteBrand } from "../../components/SiteBrand";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { CustomerModelsFrame } from "./CustomerModelsFrame";
 import { ModelContext } from "./ModelContext";
@@ -82,10 +84,10 @@ export function CustomerModelsPage({ models = [], state }: {
     <PriceTable rows={rows} heading={heading} description={t("landing.priceUnit")} name={displayName} />
     {pages > 1 && <PricePager kind="models" value={`${index + 1} / ${pages}`} atStart={index === 0}
       atEnd={index === pages - 1} move={step => setPage({ group: group.id, index: index + step })} />}
-  </> : <div className="customer-price-state">
-    {state?.kind === "unavailable" ? <>
+  </> : state ? <div className="customer-price-state">
+    {state.kind === "unavailable" ? <>
       <p role="alert">{t("unavailable.server")}</p>
       <button type="button" className="button" onClick={state.retry}>{t("common.retry")}</button>
-    </> : <p role="status">{t(state?.kind === "loading" ? "unavailable.connecting" : "modelCatalog.noModels")}</p>}
-  </div>}</CustomerModelsFrame>;
+    </> : <p role="status">{t("unavailable.connecting")}</p>}
+  </div> : <WorkspaceEmpty icon={Models} title={t("modelCatalog.noModels")} />}</CustomerModelsFrame>;
 }

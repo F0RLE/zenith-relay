@@ -9,12 +9,15 @@ export interface PoolMember {
   serving: Serving;
   proxy: boolean;
   models: string[];
+  hasVerifiedModels: boolean;
 }
 
 export function inventoryForPool(rows: readonly Rule[] | undefined) {
-  const members = new Map<string, PoolMember>();
+  const members = new Map<string, Omit<PoolMember, "hasVerifiedModels">>();
+  const verified = new Set<string>();
   const candidates: Rule[] = [];
   for (const row of rows ?? []) {
+    if (row.ready) verified.add(row.source_id);
     if (!row.admitted && !row.enabled && row.ready && row.serving?.state === "enabled") candidates.push(row);
     if (!row.admitted || !row.serving?.in_pool) continue;
     let member = members.get(row.source_id);
@@ -24,7 +27,7 @@ export function inventoryForPool(rows: readonly Rule[] | undefined) {
     }
     if (!member.models.includes(row.model)) member.models.push(row.model);
   }
-  return { members: [...members.values()], candidates };
+  return { members: Array.from(members.values(), member => ({ ...member, hasVerifiedModels: verified.has(member.id) })), candidates };
 }
 
 export function livePoolActivity(view: PoolActivity | undefined, members: readonly PoolMember[]) {

@@ -94,29 +94,6 @@
   font-variant-numeric: tabular-nums;
 }
 .landing-setup-steps li > span::after { content: "."; }
-.landing-format-tabs {
-  display: flex;
-  flex-wrap: wrap;
-  column-gap: var(--space-2);
-  border-block-end: 1px solid var(--border);
-}
-.landing-home .landing-format-tabs button {
-  min-height: 44px;
-  padding-inline: var(--space-2);
-  border: 0;
-  border-block-end: 2px solid transparent;
-  background: transparent;
-  color: var(--secondary);
-  font-size: 14px;
-  font-weight: 550;
-  overflow-wrap: anywhere;
-  max-inline-size: 100%;
-}
-.landing-home .landing-format-tabs button:hover { color: var(--text); }
-.landing-home .landing-format-tabs button[aria-selected="true"] {
-  color: var(--accent);
-  border-block-end-color: currentColor;
-}
 .landing-guide-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-4); margin-block-end: var(--space-4); border-block-end: 1px solid var(--border); }
 .landing-home .landing-guide-tabs button {
   min-height: 44px; max-inline-size: 100%; padding: var(--space-2) 0;
@@ -184,7 +161,6 @@
 .landing-code-key { color: var(--secondary); }
 .landing-code-string { color: color-mix(in srgb, var(--accent) 70%, var(--text)); }
 @media (max-width: 640px) {
-  .landing-home .landing-format-tabs button { padding-inline: var(--space-1); }
   .landing-guide-tabs { column-gap: var(--space-3); }
   .landing-format-panel { padding: var(--space-2); }
   .landing-code-line { grid-template-columns: 2ch minmax(0, 1fr); gap: var(--space-2); }

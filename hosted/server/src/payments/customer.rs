@@ -24,7 +24,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/hosted/v1/payments/{id}/refund-requests", post(refund))
 }
 
-async fn methods(State(s): State<App>, headers: HeaderMap) -> Response {
+async fn methods(State(s): State<App>, headers: HeaderMap) -> http::ResponseResult {
     identity::read_collection(
         &s,
         &headers,
@@ -147,19 +147,27 @@ struct Filter {
     before: Option<Uuid>,
 }
 
-async fn history(State(s): State<App>, headers: HeaderMap, RawQuery(raw): RawQuery) -> Response {
+async fn history(
+    State(s): State<App>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> http::ResponseResult {
     let Ok(f) = http::parse_bounded_query::<Filter>(raw.as_deref(), 128) else {
-        return invalid();
+        return Err(invalid().into());
     };
     if f.before.is_some() && f.operation_id.is_some() {
-        return invalid();
+        return Err(invalid().into());
     }
     read(&s, &headers, None, f).await
 }
 
-async fn detail(State(s): State<App>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+async fn detail(
+    State(s): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> http::ResponseResult {
     let Ok(id) = id.parse::<Uuid>() else {
-        return http::not_found().await;
+        return Err(http::not_found_response().into());
     };
     read(&s, &headers, Some(id), Filter::default()).await
 }
@@ -275,31 +283,24 @@ async fn resume(State(s): State<App>, headers: HeaderMap, Path(id): Path<String>
     }
 }
 
-async fn read(s: &App, headers: &HeaderMap, target: Option<Uuid>, f: Filter) -> Response {
-    let a = match identity::credential_in_closed_setup(s, headers, false).await {
-        Ok(a) => a,
-        Err(e) => return e.response(),
-    };
-    match a
-        .query_scalar::<Option<Value>>(
-            "SELECT relay_hosted.customer_checkout_history($1,$2,$3,$4,$5,$6,$7)",
-        )
-        .bind(target)
-        .bind(f.operation_id)
-        .bind(f.before)
-        .fetch_one(&s.pool)
-        .await
-    {
-        Ok(Some(Value::Array(mut rows))) => {
-            if target.is_some() {
-                return match rows.pop() {
-                    Some(row) => http::success(json!({"payment":row})),
-                    None => http::not_found().await,
-                };
-            }
-            http::cursor_page("items", rows)
-        }
-        Ok(None) => identity::denied(),
-        _ => identity::unavailable(),
+async fn read(
+    s: &App,
+    headers: &HeaderMap,
+    target: Option<Uuid>,
+    f: Filter,
+) -> http::ResponseResult {
+    let auth = identity::credential_in_closed_setup(s, headers, false).await?;
+    let mut rows: Vec<Value> = identity::fetch_payload(
+        &s.pool,
+        auth.query_scalar("SELECT relay_hosted.customer_checkout_history($1,$2,$3,$4,$5,$6,$7)")
+            .bind(target)
+            .bind(f.operation_id)
+            .bind(f.before),
+    )
+    .await?;
+    if target.is_some() {
+        let row = rows.pop().ok_or_else(http::not_found_response)?;
+        return Ok(http::success(json!({"payment":row})));
     }
+    Ok(http::cursor_page("items", rows))
 }

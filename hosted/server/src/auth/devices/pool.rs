@@ -100,14 +100,11 @@ impl Mutation for Approval {
     }
 
     async fn respond(&self, result: sqlx::Result<String>) -> Response {
-        match result.as_deref() {
-            Ok("applied") => confirmation::receipt(self.0),
-            Ok("denied") => denied(),
-            Ok("conflict") => conflict(),
-            Ok("missing") => http::not_found().await,
-            Ok(other) => confirmation::error(other).unwrap_or_else(unavailable),
-            Err(_) => unavailable(),
-        }
+        confirmation::mutation_response(result, self.0, unavailable, |code| match code {
+            "conflict" => Some(CONFLICT),
+            "missing" => Some(MutationRejection::Missing),
+            _ => None,
+        })
     }
 }
 
@@ -119,19 +116,14 @@ fn invalid_change() -> Response {
     )
 }
 
-fn conflict() -> Response {
-    http::error(
-        StatusCode::CONFLICT,
-        "desktop_pool_changed",
-        "The device or pool review changed.",
-    )
-}
+const CONFLICT: MutationRejection =
+    MutationRejection::conflict("desktop_pool_changed", "The device or pool review changed.");
 
 async fn review_response(v: Value) -> Response {
     match v.get("error").and_then(Value::as_str) {
         None => http::success(v),
         Some("invalid") => invalid_change(),
-        Some("conflict") => conflict(),
+        Some("conflict") => CONFLICT.response(),
         Some("missing") => http::not_found().await,
         _ => unavailable(),
     }

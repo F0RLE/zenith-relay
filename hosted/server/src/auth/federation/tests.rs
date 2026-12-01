@@ -16,6 +16,8 @@ use std::{
 use tokio::net::TcpListener;
 use zeroize::Zeroizing;
 
+mod policy;
+
 const SECRET: &str = "disposable-fixture-secret";
 const GOOGLE: &str = "fixture.apps.googleusercontent.com";
 const TELEGRAM: &str = "123456";
@@ -375,11 +377,40 @@ pub(crate) async fn linked_owner_fixture(
     config: &Config,
     db: &sqlx::PgPool,
     owner: Uuid,
-) -> (Admin, TcpListener, Router) {
-    let (auth, listener, issuer) = fixture_providers(config, &config.server.public_origin).await;
+) -> (Admin, TcpListener, Router, totp_rs::Totp) {
+    let origin = &config.server.public_origin;
+    let (auth, listener, issuer) = fixture_providers(config, origin).await;
     let provider = auth.federation.provider(Method::Google).unwrap();
     sqlx::query("INSERT INTO relay_hosted.owner_identity_links(owner_id,provider,binding,subject_tag) VALUES($1,'google',$2,$3)")
         .bind(owner).bind(provider.binding.as_slice()).bind(provider.subject_tag("same-display-name").as_slice())
         .execute(db).await.unwrap();
-    (auth, listener, issuer)
+    let totp = fixture_factor(db, &auth, origin, owner).await;
+    (auth, listener, issuer, totp)
+}
+
+async fn fixture_factor(
+    db: &sqlx::PgPool,
+    auth: &Admin,
+    origin: &str,
+    owner: Uuid,
+) -> totp_rs::Totp {
+    let seed = b"federation-test-seed";
+    let factor = Uuid::new_v4();
+    let sealed = auth
+        .totp
+        .as_ref()
+        .unwrap()
+        .seal(origin, owner, factor, seed)
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO relay_hosted.owner_totp_factors(owner_id,id,sealed_seed,last_step,window_started_at,window_attempts)
+         VALUES($1,$2,$3,0,clock_timestamp(),0)",
+    )
+    .bind(owner)
+    .bind(factor)
+    .bind(sealed)
+    .execute(db)
+    .await
+    .unwrap();
+    crate::authenticator::verifier(seed).unwrap()
 }

@@ -1,25 +1,46 @@
 use crate::{db, inference};
 use sqlx::{PgPool, Postgres, postgres::PgArguments, query::Query};
-use std::time::Duration;
+use std::{fmt, future::Future, time::Duration};
 use uuid::Uuid;
 
 #[derive(Default)]
-struct Sink {
-    missed: bool,
+struct FailureStreak {
+    active: bool,
 }
+
+impl FailureStreak {
+    fn record(&mut self, failed: bool, message: fmt::Arguments<'_>) {
+        if failed && !self.active {
+            eprintln!("relay-hosted: {message}");
+        }
+        self.active = failed;
+    }
+
+    async fn cleanup<T>(
+        &mut self,
+        name: &str,
+        work: impl Future<Output = sqlx::Result<T>>,
+    ) -> bool {
+        let success = work.await.is_ok();
+        self.record(!success, format_args!("{name} cleanup unavailable"));
+        success
+    }
+}
+
+#[derive(Default)]
+struct Sink(FailureStreak);
 
 impl Sink {
     async fn record(&mut self, pool: &PgPool, query: Query<'_, Postgres, PgArguments>) {
         let result = tokio::time::timeout(
             Duration::from_millis(250),
-            query.bind(self.missed).execute(pool),
+            query.bind(self.0.active).execute(pool),
         )
         .await;
-        let missed = !matches!(result, Ok(Ok(_)));
-        if missed && !self.missed {
-            eprintln!("relay-hosted: background job observations unavailable");
-        }
-        self.missed = missed;
+        self.0.record(
+            !matches!(result, Ok(Ok(_))),
+            format_args!("background job observations unavailable"),
+        );
     }
 }
 
@@ -36,8 +57,57 @@ impl Reconciliation {
     }
 }
 
+pub async fn reconcile_continuously(pool: &PgPool, origin: &str) -> Result<(), &'static str> {
+    let mut reconciliation = Reconciliation::default();
+    let mut failures = FailureStreak::default();
+    loop {
+        let missed = match db::check_installation(pool, origin).await {
+            Ok(()) => reconciliation.run(pool).await.is_err(),
+            Err(db::InstallationError::Unavailable) => true,
+            Err(error) => return Err(error.message()),
+        };
+        failures.record(
+            missed,
+            format_args!("request reconciliation unavailable; will retry"),
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+pub async fn run_slot_jobs(pool: &PgPool, origin: &str) -> ! {
+    let mut failures = FailureStreak::default();
+    loop {
+        match db::ControlLease::try_acquire(pool).await {
+            Ok(lease) => {
+                failures.active = false;
+                if let Some(mut lease) = lease {
+                    eprintln!("relay-hosted: control jobs lease acquired");
+                    eprintln!(
+                        "relay-hosted: {}",
+                        run_control_jobs(pool, origin, &mut lease).await
+                    );
+                }
+            }
+            Err(reason) => failures.record(true, format_args!("{reason}; will retry")),
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+pub async fn run_control_jobs(
+    pool: &PgPool,
+    origin: &str,
+    lease: &mut db::ControlLease,
+) -> &'static str {
+    tokio::select! {
+        reason = lease.wait_lost() => reason,
+        never = prune_projections(pool) => match never {},
+        never = activate_publications(pool, origin) => match never {},
+    }
+}
+
 pub async fn activate_publications(pool: &PgPool, origin: &str) -> ! {
-    let mut failed = false;
+    let mut failures = FailureStreak::default();
     loop {
         let next =
             match sqlx::query_scalar::<_, Uuid>("SELECT relay_hosted.due_model_publications($1)")
@@ -64,62 +134,83 @@ pub async fn activate_publications(pool: &PgPool, origin: &str) -> ! {
                 }
                 Err(_) => true,
             };
-        if next && !failed {
-            eprintln!("relay-hosted: scheduled model publication unavailable");
-        }
-        failed = next;
+        failures.record(
+            next,
+            format_args!("scheduled model publication unavailable"),
+        );
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
-pub async fn prune_projections(pool: &PgPool) -> ! {
-    let mut failed = [false; 8];
-    let mut sink = Sink::default();
-    loop {
-        tokio::time::sleep(Duration::from_secs(15)).await;
-        let (reports, notices, quotes, resumes, diagnostics, completions, observations, intakes) = tokio::join!(
-            db::prune_usage_reports(pool),
-            db::prune_service_notices(pool),
-            db::prune_checkout_quotes(pool),
-            db::prune_checkout_resume_checks(pool),
-            prune_diagnostics(pool),
-            sqlx::query("SELECT relay_hosted.prune_model_status_completions()").execute(pool),
-            sqlx::query("SELECT relay_hosted.prune_model_status_observations()").execute(pool),
-            sqlx::query("SELECT relay_hosted.prune_web_source_intakes()").execute(pool),
+#[derive(Default)]
+pub struct ProjectionCleanup {
+    sink: Sink,
+    reports: FailureStreak,
+    notices: FailureStreak,
+    quotes: FailureStreak,
+    resumes: FailureStreak,
+    diagnostics: FailureStreak,
+    completions: FailureStreak,
+    observations: FailureStreak,
+    intakes: FailureStreak,
+}
+
+impl ProjectionCleanup {
+    pub async fn run(&mut self, pool: &PgPool) {
+        let (reports, notices, quotes, resumes, diagnostics, ..) = tokio::join!(
+            self.reports.cleanup(
+                "usage report",
+                sqlx::query("SELECT relay_hosted.prune_usage_reports()").execute(pool),
+            ),
+            self.notices.cleanup(
+                "notification",
+                sqlx::query("SELECT relay_hosted.prune_service_notices()").execute(pool),
+            ),
+            self.quotes.cleanup(
+                "checkout quote",
+                sqlx::query("SELECT relay_hosted.prune_checkout_quotes()").execute(pool),
+            ),
+            self.resumes.cleanup(
+                "checkout resume",
+                sqlx::query("SELECT relay_hosted.prune_checkout_resume_checks()").execute(pool),
+            ),
+            self.diagnostics
+                .cleanup("request diagnostics", prune_diagnostics(pool)),
+            self.completions.cleanup(
+                "model status timing",
+                sqlx::query("SELECT relay_hosted.prune_model_status_completions()").execute(pool),
+            ),
+            self.observations.cleanup(
+                "model availability",
+                sqlx::query("SELECT relay_hosted.prune_model_status_observations()").execute(pool),
+            ),
+            self.intakes.cleanup(
+                "source intake",
+                sqlx::query("SELECT relay_hosted.prune_web_source_intakes()").execute(pool),
+            ),
         );
-        for ((name, result), was_failed) in [
-            ("usage report", reports),
-            ("notification", notices),
-            ("checkout quote", quotes),
-            ("checkout resume", resumes),
-            ("request diagnostics", diagnostics),
-            ("model status timing", completions.map(|_| ())),
-            ("model availability", observations.map(|_| ())),
-            ("source intake", intakes.map(|_| ())),
-        ]
-        .into_iter()
-        .zip(&mut failed)
-        {
-            let next = result.is_err();
-            if next && !*was_failed {
-                eprintln!("relay-hosted: {name} cleanup unavailable");
-            }
-            *was_failed = next;
-        }
         let observation =
             sqlx::query("SELECT relay_hosted.observe_projection_cleanup($1,$2,$3,$4,$5,$6)")
-                .bind(!failed[0])
-                .bind(!failed[1])
-                .bind(!failed[2])
-                .bind(!failed[3])
-                .bind(!failed[4]);
-        sink.record(pool, observation).await;
+                .bind(reports)
+                .bind(notices)
+                .bind(quotes)
+                .bind(resumes)
+                .bind(diagnostics);
+        self.sink.record(pool, observation).await;
+    }
+}
+
+async fn prune_projections(pool: &PgPool) -> ! {
+    let mut cleanup = ProjectionCleanup::default();
+    loop {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        cleanup.run(pool).await;
     }
 }
 
 async fn prune_diagnostics(pool: &PgPool) -> Result<(), sqlx::Error> {
     let (normal, sweep, events) = tokio::join!(
-        db::prune_request_diagnostics(pool),
+        sqlx::query("SELECT relay_hosted.prune_request_diagnostics()").execute(pool),
         sqlx::query("SELECT relay_hosted.sweep_diagnostic_capture()").execute(pool),
         sqlx::query("SELECT relay_hosted.prune_capture_events()").execute(pool),
     );

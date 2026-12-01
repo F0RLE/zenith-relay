@@ -4,6 +4,8 @@ import { ControlError } from "../../api/control";
 import { canPublishPrice, type PriceDraftActions } from "../../api/priceDrafts";
 import type { SupplyPlan } from "../../api/modelSupply";
 import type { TariffTemplate, TemplateLayer } from "../../api/tariffTemplates";
+import { Cloud } from "../../components/Icons";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { catalogGroups, moveCatalogItem, type CatalogMove } from "../models/catalogOrder";
 import { selectedModelVariant, type CustomerModel, type ModelRates } from "../models/model";
@@ -154,7 +156,7 @@ export function PreviewModelCatalog({ models, connections, settings, update, act
       const { model, group, current, enabled, members } = entries.get(row.id)!;
       if (!members.length) return { tariff: <>
         {row.current && <CurrentCatalogRates prices={row.current} />}
-        <div className="owner-catalog-empty"><p role="status">{t("ownerCatalog.noSources")}</p></div>
+        <WorkspaceEmpty compact icon={Cloud} title={t("ownerCatalog.noSources")} />
       </> };
       const variant = selectedModelVariant(current, variants[row.id]);
       const rates = variant?.rates ?? current.rates;

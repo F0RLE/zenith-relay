@@ -99,11 +99,18 @@ pub(in crate::auth) async fn change(
 ) -> http::ResponseResult {
     let (tag, cmd) =
         session_policy(&s, query, req, invalid, |cmd| Change::prepare(source, cmd)).await?;
-    Ok(respond(
-        cmd.query(&s, &tag).fetch_one(&s.pool).await,
-        cmd.operation_id,
-    )
-    .await)
+    let result = cmd.query(&s, &tag).fetch_one(&s.pool).await;
+    let response = confirmation::mutation_response(result, cmd.operation_id, invalid, |code| {
+        Some(match code {
+            "missing" => MutationRejection::Missing,
+            "conflict" => MutationRejection::conflict(
+                "member_models_changed",
+                "Reload the current member model policy.",
+            ),
+            _ => return None,
+        })
+    });
+    Ok(response)
 }
 
 fn invalid() -> Response {
@@ -112,17 +119,4 @@ fn invalid() -> Response {
         "invalid_member_models",
         "Invalid member model policy.",
     )
-}
-
-async fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
-    match result.as_deref() {
-        Ok("missing") => http::not_found().await,
-        Ok("conflict") => http::error(
-            StatusCode::CONFLICT,
-            "member_models_changed",
-            "Reload the current member model policy.",
-        ),
-        Ok(code) => confirmation::mutation_response(code, operation_id, invalid),
-        Err(_) => unavailable(),
-    }
 }

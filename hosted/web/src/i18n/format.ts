@@ -12,6 +12,7 @@ export function useFormatters() {
     formatMoney: (value: bigint | null, digits = 6) => display.formatMoney(value, digits, locale),
     formatUsd: (value: bigint | null) => display.formatUsd(value, locale),
     formatTime: (iso: string) => display.formatTime(iso, locale),
+    formatUtcMinute: (seconds: number) => display.formatUtcMinute(seconds, locale),
     formatDuration: (ms: number | null, digits = 0) => display.formatDuration(ms, locale, digits),
     formatSpeed: (value: number | null) => display.formatSpeed(value, locale),
   }), [locale]);

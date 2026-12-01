@@ -1,4 +1,5 @@
 import { accountPaybackRatio, buildAccountValueProjection, createRemainingValueTotals, estimateRemainingApiEquivalent, formatAccountPayback, formatAccountValueMicroUsd, formatRemainingApiEquivalent } from "../../../../../shared/frontend/accountEconomics";
+import type { AccountQuotaStatus } from "../../../../../shared/frontend/connectionStatus";
 import { formatDetailedRemainingTime, formatWindowDuration, isFastSupplementalQuota } from "../../../../../shared/frontend/quotaFormatting";
 import type { ApiEquivalentSummary } from "../../../../../shared/frontend/pricing";
 import type { QuotaSnapshot, QuotaWindow, QuotaWindowUsage } from "../../../../../shared/frontend/quota";
@@ -11,7 +12,7 @@ export interface OwnerAccountPresentation {
   plan: string | null;
   route: string | null;
   quota: Pick<QuotaSnapshot, "primary" | "secondary" | "supplemental" | "directBalanceMicroUsd" | "availableCreditsMicroUnits" | "providerCreditsUnlimited">;
-  quotaStatus: "pending" | "updated" | "refreshing" | "failed" | "requires_reauth" | "not_available";
+  quotaStatus: AccountQuotaStatus;
   // Absent diagnostics omit the row; known diagnostics with no expiry show a dash.
   tokenExpiresAtMs?: number | null;
   subscriptionUntilMs: number | null;

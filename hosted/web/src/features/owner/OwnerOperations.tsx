@@ -1,6 +1,8 @@
 import { useCallback, useState } from "react";
 import { readOperationsEvents, readOperationsStatus } from "../../api/ownerOperations";
 import type { readOwnerOverview } from "../../api/ownerSession";
+import { Activity } from "../../components/Icons";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { readinessPage } from "../app/routes";
 import { ReportRefreshButton, ReportStatus, useReportRead } from "../usage/ReportTools";
@@ -69,7 +71,7 @@ export function OwnerOperations({ session }: { session: Session }) {
                 {item.count > 1 && <span>{t("operations.recordedFailures", { count: item.count.toLocaleString(locale) })}</span>}
               </div>
             </li>)}
-          </ul> : <div className="operations-empty"><p>{t("operations.empty")}</p></div>}
+          </ul> : <WorkspaceEmpty compact icon={Activity} title={t("operations.empty")} />}
         </> : <div className="operations-empty">{events.error === "cursor_unavailable"
           ? <p role="alert">{t("operations.cursorUnavailable")}</p> : <ReportStatus error={events.error} />}</div>}
         {(before || events.lastData?.next) && <nav className="report-pager operations-pager" aria-label={t("operations.history")}>

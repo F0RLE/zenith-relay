@@ -63,7 +63,7 @@ struct SecondFactor {
     epochs: Epochs,
     factor: Uuid,
     deadline_ms: i64,
-    checks_left: u8,
+    checks: totp::CodeChecks,
 }
 
 impl Attempts {
@@ -112,12 +112,28 @@ fn busy() -> Response {
     )
 }
 
-pub(super) async fn options(State(s): State<App>, headers: HeaderMap) -> Response {
-    if !browser::same_origin(&headers, &s.origin) {
-        return forbidden();
+fn sign_in_admin<'a>(s: &'a App, headers: &HeaderMap) -> http::ResponseResult<&'a Admin> {
+    if !browser::same_origin(headers, &s.origin) {
+        return Err(forbidden().into());
     }
-    let Some(admin) = &s.auth else {
-        return unavailable();
+    s.auth.as_ref().ok_or_else(|| unavailable().into())
+}
+
+fn take_attempt<'a>(
+    s: &'a App,
+    headers: &HeaderMap,
+    unusable: fn() -> Response,
+) -> http::ResponseResult<(&'a Admin, Token, Pending)> {
+    let admin = sign_in_admin(s, headers)?;
+    let token = browser::cookie(headers, ATTEMPT).ok_or_else(unusable)?;
+    let pending = admin.attempts.book.lock().unwrap().take(&token);
+    Ok((admin, token, pending.ok_or_else(unusable)?))
+}
+
+pub(super) async fn options(State(s): State<App>, headers: HeaderMap) -> Response {
+    let admin = match sign_in_admin(&s, &headers) {
+        Ok(admin) => admin,
+        Err(error) => return error.into_response(),
     };
     let Ok(_preparing) = admin.attempts.preparing.try_acquire() else {
         return http::retry_soon(busy());
@@ -163,20 +179,14 @@ pub(super) async fn options(State(s): State<App>, headers: HeaderMap) -> Respons
 }
 
 pub(super) async fn verify(State(s): State<App>, req: Request) -> Response {
-    if !browser::same_origin(req.headers(), &s.origin) {
-        return forbidden();
-    }
-    let Some(admin) = &s.auth else {
-        return unavailable();
+    let (admin, _, pending) = match take_attempt(&s, req.headers(), denied) {
+        Ok(attempt) => attempt,
+        Err(error) => return error.into_response(),
     };
-    let Some(token) = browser::cookie(req.headers(), ATTEMPT) else {
-        return denied();
-    };
-    let pending = admin.attempts.book.lock().unwrap().take(&token);
-    let Some(Pending {
+    let Pending {
         phase: Phase::Passkey(authentication, epochs),
         until,
-    }) = pending
+    } = pending
     else {
         return denied();
     };
@@ -251,15 +261,20 @@ pub(super) async fn verify(State(s): State<App>, req: Request) -> Response {
     {
         return unavailable();
     }
-    first_proof(
-        admin,
-        user,
-        Source::Passkey(id.to_vec()),
-        epochs,
-        &session,
-        issued,
-        None,
-    )
+    match issued {
+        Ok(Some((None, _))) => signed_in(&session),
+        Ok(Some((Some(factor), deadline_ms))) => require_second_factor(
+            admin,
+            user,
+            Source::Passkey(id.to_vec()),
+            epochs,
+            factor,
+            deadline_ms,
+            None,
+        ),
+        Ok(None) => denied(),
+        Err(_) => unavailable(),
+    }
 }
 
 async fn commit_sign_in(
@@ -277,52 +292,45 @@ async fn commit_sign_in(
     tx.commit().await
 }
 
-pub(super) fn first_proof(
+pub(super) fn require_second_factor(
     admin: &Admin,
     owner: Uuid,
     source: Source,
     epochs: Epochs,
-    session: &Token,
-    issued: Result<Option<(Option<Uuid>, i64)>, sqlx::Error>,
+    factor: Uuid,
+    deadline_ms: i64,
     destination: Option<&str>,
 ) -> Response {
-    match issued {
-        Ok(Some((None, _))) => signed_in(session, destination),
-        Ok(Some((Some(factor), deadline_ms))) => {
-            if admin.totp.is_none() {
-                return unavailable();
-            }
-            let Some(next) = browser::random() else {
-                return unavailable();
-            };
-            let phase = Phase::Totp(SecondFactor {
-                owner,
-                source,
-                epochs,
-                factor,
-                deadline_ms,
-                checks_left: totp::CHECKS_PER_ATTEMPT,
-            });
-            if !admin.attempts.book.lock().unwrap().insert(
-                &next,
-                Pending {
-                    phase,
-                    until: Instant::now() + LIFE,
-                },
-            ) {
-                return busy();
-            }
-            let mut data = serde_json::json!({"second_factor_required": true});
-            if let Some(destination) = destination {
-                data["destination"] = destination.into();
-            }
-            let mut r = http::success(data);
-            browser::set(&mut r, ATTEMPT, Some(&next), LIFE.as_secs() as u32);
-            r
-        }
-        Ok(None) => denied(),
-        Err(_) => unavailable(),
+    if admin.totp.is_none() {
+        return unavailable();
     }
+    let Some(next) = browser::random() else {
+        return unavailable();
+    };
+    let phase = Phase::Totp(SecondFactor {
+        owner,
+        source,
+        epochs,
+        factor,
+        deadline_ms,
+        checks: totp::CodeChecks::default(),
+    });
+    if !admin.attempts.book.lock().unwrap().insert(
+        &next,
+        Pending {
+            phase,
+            until: Instant::now() + LIFE,
+        },
+    ) {
+        return busy();
+    }
+    let mut data = serde_json::json!({"second_factor_required": true});
+    if let Some(destination) = destination {
+        data["destination"] = destination.into();
+    }
+    let mut r = http::success(data);
+    browser::set(&mut r, ATTEMPT, Some(&next), LIFE.as_secs() as u32);
+    r
 }
 
 pub(super) async fn first_owner(State(s): State<App>, headers: HeaderMap) -> Response {
@@ -355,7 +363,7 @@ pub(super) async fn first_owner(State(s): State<App>, headers: HeaderMap) -> Res
         return unavailable();
     }
     let mut response = if issued {
-        signed_in(&session, None)
+        signed_in(&session)
     } else {
         denied()
     };
@@ -363,32 +371,22 @@ pub(super) async fn first_owner(State(s): State<App>, headers: HeaderMap) -> Res
     response
 }
 
-fn signed_in(session: &Token, destination: Option<&str>) -> Response {
-    let mut data = serde_json::json!({"signed_in": true});
-    if let Some(destination) = destination {
-        data["destination"] = destination.into();
-    }
-    let mut r = http::success(data);
+fn signed_in(session: &Token) -> Response {
+    let mut r = http::success(serde_json::json!({"signed_in": true}));
     browser::set(&mut r, ATTEMPT, None, 0);
     browser::set(&mut r, SESSION, Some(session), 8 * 3600);
     r
 }
 
 pub(super) async fn second_factor(State(s): State<App>, req: Request) -> Response {
-    if !browser::same_origin(req.headers(), &s.origin) {
-        return forbidden();
-    }
-    let Some(admin) = &s.auth else {
-        return unavailable();
+    let (admin, token, pending) = match take_attempt(&s, req.headers(), totp::expired) {
+        Ok(attempt) => attempt,
+        Err(error) => return error.into_response(),
     };
-    let Some(token) = browser::cookie(req.headers(), ATTEMPT) else {
-        return totp::expired();
-    };
-    let pending = admin.attempts.book.lock().unwrap().take(&token);
-    let Some(Pending {
+    let Pending {
         phase: Phase::Totp(first),
         until,
-    }) = pending
+    } = pending
     else {
         return totp::expired();
     };
@@ -396,8 +394,7 @@ pub(super) async fn second_factor(State(s): State<App>, req: Request) -> Respons
         return unavailable();
     };
     let retry = |mut first: SecondFactor| {
-        first.checks_left -= 1;
-        if first.checks_left == 0 {
+        if !first.checks.retry_after_failure() {
             return totp::limited();
         }
         let kept = admin.attempts.book.lock().unwrap().insert(
@@ -464,7 +461,7 @@ pub(super) async fn second_factor(State(s): State<App>, req: Request) -> Respons
         return unavailable();
     }
     match outcome.as_deref() {
-        Ok("signed_in") => signed_in(&session, None),
+        Ok("signed_in") => signed_in(&session),
         Ok("invalid") => retry(first),
         Ok("expired") => totp::expired(),
         _ => unavailable(),

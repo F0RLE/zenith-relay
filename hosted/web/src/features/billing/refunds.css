@@ -21,7 +21,6 @@
 .owner-refunds .refund-id { overflow-wrap: anywhere; font-size: 12px; }
 .owner-refunds .refund-refresh { width: 44px; min-height: 44px; padding: 0; }
 .refund-refresh svg { width: 16px; height: 16px; }
-.entry-refunds-link { display: inline-flex; align-items: center; min-height: 44px; }
 .wallet-reserve-breakdown { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); gap: 4px 12px;
   margin: -12px 0 0; color: var(--secondary); text-align: start; font-size: 13px; }
 .wallet-reserve-breakdown dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }

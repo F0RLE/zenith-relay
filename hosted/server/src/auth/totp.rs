@@ -16,7 +16,23 @@ use uuid::Uuid;
 use zenith_relay_vault_envelope::Envelope;
 use zeroize::{Zeroize, Zeroizing};
 
-pub(super) const CHECKS_PER_ATTEMPT: u8 = 5;
+const CHECKS_PER_ATTEMPT: u8 = 5;
+
+pub(super) struct CodeChecks(u8);
+
+impl Default for CodeChecks {
+    fn default() -> Self {
+        Self(CHECKS_PER_ATTEMPT)
+    }
+}
+
+impl CodeChecks {
+    /// The final failed check consumes the attempt instead of restoring it.
+    pub(super) fn retry_after_failure(&mut self) -> bool {
+        self.0 = self.0.saturating_sub(1);
+        self.0 > 0
+    }
+}
 
 pub(super) struct Key(Zeroizing<[u8; 32]>);
 
@@ -34,6 +50,18 @@ impl Key {
                     .map_err(|_| "owner TOTP key file is not a protected 32-byte key")
             })
             .transpose()
+    }
+
+    pub(super) fn seal(
+        &self,
+        origin: &str,
+        owner: Uuid,
+        factor: Uuid,
+        seed: &[u8; SEED_BYTES],
+    ) -> Option<Vec<u8>> {
+        Envelope::Hosted(&context(origin, owner, factor))
+            .seal(&self.0, seed)
+            .ok()
     }
 
     fn open(&self, s: &App, owner: Uuid, factor: Uuid, seed: &[u8]) -> Option<Totp> {
@@ -136,7 +164,7 @@ enum Intent {
 pub(super) struct Enrollment {
     previous: Option<Uuid>,
     replacement: Option<Replacement>,
-    checks_left: u8,
+    checks: CodeChecks,
 }
 
 struct Replacement {
@@ -211,8 +239,7 @@ pub(super) async fn options(State(s): State<App>, req: Request) -> Response {
             return unavailable();
         }
         let factor = Uuid::new_v4();
-        let aad = context(&s.origin, ctx.owner, factor);
-        let Ok(sealed) = Envelope::Hosted(&aad).seal(&key.0, secret.as_ref()) else {
+        let Some(sealed) = key.seal(&s.origin, ctx.owner, factor, &secret) else {
             return unavailable();
         };
         let Some(auth) = authenticator::enrollment(&s.origin, &secret, &s.display_name, true)
@@ -235,7 +262,7 @@ pub(super) async fn options(State(s): State<App>, req: Request) -> Response {
         Enrollment {
             previous,
             replacement,
-            checks_left: CHECKS_PER_ATTEMPT,
+            checks: CodeChecks::default(),
         },
     );
     http::success(json!({
@@ -258,8 +285,7 @@ pub(super) async fn apply(State(s): State<App>, Path(id): Path<String>, req: Req
         return expired();
     };
     let retry = |ctx: Context, mut flow: Enrollment| {
-        flow.checks_left -= 1;
-        if flow.checks_left == 0 {
+        if !flow.checks.retry_after_failure() {
             return limited();
         }
         admin.totp_enrollments.retain(id, ctx, flow);
@@ -370,6 +396,14 @@ fn changed() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_code_checks_exhaust_an_attempt_after_five_tries() {
+        let mut checks = CodeChecks::default();
+        for retry in [true, true, true, true, false, false] {
+            assert_eq!(checks.retry_after_failure(), retry);
+        }
+    }
 
     #[test]
     fn ciphertext_is_bound_to_the_owner_factor_and_origin() {

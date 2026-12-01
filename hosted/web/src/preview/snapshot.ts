@@ -19,7 +19,9 @@ export const previewSnapshot: HostedSnapshot = {
     // Synthetic active-request evidence, not a live request or a routing simulation.
     poolActivity: { members: [{ id: "demo_account_1", kind: "account", activeRequests: 1, models: [{ id: "demo-gpt", requests: 1 }] }], next: { id: "demo_account_2", kind: "account" } },
     connections: [
-      { id: "demo_account_1", name: "Code account", family: "common.account", kind: "account", models: ["demo-gpt"], inPool: true, paused: false, trashed: false, account: previewOwnerAccount(Date.parse("2026-10-20T14:32:00Z"), "normal") },
+      { id: "demo_account_1", name: "Code account", family: "common.account", kind: "account", models: ["demo-gpt"], inPool: true, paused: false, trashed: false,
+        previewMethods: [{ method: "excel_bps" }, { method: "siwc" }, { method: "codex" }],
+        previewQuotaMethod: "excel_bps", account: previewOwnerAccount(Date.parse("2026-10-20T14:32:00Z"), "normal") },
       { id: "demo_account_2", name: "Text account", family: "common.account", kind: "account", models: ["demo-gpt"], inPool: true, paused: false, trashed: false, account: previewOwnerAccount(Date.parse("2026-10-20T14:32:00Z"), "low") },
       { id: "demo_provider_1", name: "Primary API", family: "connections.apiProvider", kind: "api", models: ["demo-gpt", "demo-claude", "demo-gemini"], inPool: true, paused: false, trashed: false, source: {
         baseUrl: "https://api.example.com/v1", wireApi: "responses",

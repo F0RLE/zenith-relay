@@ -272,7 +272,7 @@
     .relay-shell[data-page="usage"] .relay-page > .customer-page-heading
   ) > h1 { inline-size: 100%; text-align: center; }
   .hosted-app .api-keys-page > .page-heading > h1 { margin-block-end: var(--space-2); }
-  .hosted-app .relay-workspace-header h1, .hosted-app .usage-page .relay-workspace-header h1 { padding-right: 0; }
+  .hosted-app .relay-workspace-header h1 { padding-right: 0; }
   .hosted-app :is(.button, .icon-button, .relay-button, .relay-icon-button, .hosted-balance, .option-trigger), .hosted-app .usage-filters .option-trigger, .hosted-app .page-heading > .button { min-height: 44px; }
   .hosted-app .usage-filters .option-trigger { height: 44px; }
   .hosted-app :is(.icon-button, .relay-icon-button) { width: 44px; height: 44px; flex-basis: 44px; }

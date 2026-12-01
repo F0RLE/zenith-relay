@@ -1,8 +1,9 @@
 import { useId, useRef, useState } from "react";
 import type { KeyboardEvent, PointerEvent } from "react";
 import { isPoolMode } from "../../api/poolRotation";
-import { ArrowDown, ArrowUp, CalendarClock, Cloud, GripVertical, ListOrdered, ShieldCheck, Sparkles, UserRound } from "../../components/Icons";
+import { ArrowDown, ArrowUp, CalendarClock, Cloud, GripVertical, Layers2, ListOrdered, ShieldCheck, Sparkles, UserRound } from "../../components/Icons";
 import type { IconComponent } from "../../components/Icons";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { OwnerConnection } from "./model";
 import { movePoolRotationMember, poolRotationKey, rotationModeName, rotationStrategies, updatePoolRotationMember, usesManualOrder, usesRequestShares } from "./poolRotation";
@@ -174,7 +175,7 @@ export function OwnerPoolRotation({ policy, connections, onChange, restricted = 
               </div>;
             })}
           </div>
-          {!rows.length && <p className="owner-rotation-empty" role="status">{t("pool.empty")}</p>}
+          {!rows.length && <WorkspaceEmpty compact icon={Layers2} title={t("pool.empty")} />}
         </section>
       </div>
     </div>

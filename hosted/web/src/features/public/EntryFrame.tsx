@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { LanguageSwitcher } from "../../components/LanguageSwitcher";
 import { SiteHomeLink, SiteMark, SiteWordmark, useSiteTitle } from "../../components/SiteBrand";
 import { useTheme } from "../../components/useTheme";
+import { useLocale } from "../../i18n/LocaleProvider";
 
 export function EntryFrame({ title, children, workspace, standalone }: {
   title?: string; children: ReactNode; workspace?: boolean; standalone?: boolean;
@@ -18,4 +19,17 @@ export function EntryFrame({ title, children, workspace, standalone }: {
     </header>
     <main className="integration-unavailable hosted-entry-content" tabIndex={-1}>{children}</main>
   </div>;
+}
+
+export function PendingSessionEntry({ title, workspace = false, failed, retry }: {
+  title: string; workspace?: boolean; failed: boolean; retry: () => void;
+}) {
+  const { t } = useLocale();
+  return <EntryFrame title={title} workspace={workspace}>
+    <h1>{title}</h1>
+    {failed ? <>
+      <p role="alert">{t("unavailable.server")}</p>
+      <button type="button" className="key-button key-secondary" onClick={retry}>{t("common.retry")}</button>
+    </> : <p role="status">{t("unavailable.connecting")}</p>}
+  </EntryFrame>;
 }

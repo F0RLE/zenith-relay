@@ -3,7 +3,6 @@ use crate::support::Process;
 use sqlx::PgPool;
 use std::{fs, path::Path};
 use uuid::Uuid;
-use zenith_relay_hosted::db;
 
 pub(super) async fn interrupt_publication(
     admin: &PgPool,
@@ -95,7 +94,10 @@ pub(super) async fn expire_private_notice(
     .unwrap();
     fs::write(exchange.join("notice-expired"), []).unwrap();
     checkpoint(browser, &exchange.join("notice-expiry-seen")).await;
-    db::prune_service_notices(runtime).await.unwrap();
+    sqlx::query("SELECT relay_hosted.prune_service_notices()")
+        .execute(runtime)
+        .await
+        .unwrap();
     let scoped_counts: (i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM relay_hosted.service_notices WHERE id=$1),
             (SELECT count(*) FROM relay_hosted.service_notice_inbox WHERE notice_id=$1),

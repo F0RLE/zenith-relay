@@ -1,5 +1,7 @@
 import { useRef, type ComponentProps, type ReactNode } from "react";
+import { Activity, Search } from "../../components/Icons";
 import { OptionMenu } from "../../components/OptionMenu";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { ReportPeriods, ReportRefreshButton, ReportStatus } from "../usage/ReportTools";
 import { UsageCharts, type UsageChartData } from "./UsageCharts";
@@ -34,13 +36,14 @@ export function OverviewScreen({
       </div>
     </header>
     {beforeCharts}
-    {data?.totals.requests ? <UsageCharts data={data} intervalLink={intervalLink} /> : <div className="overview-state">
-      {data ? <><p role="status">{t("usage.noRequestsFound")}</p>
-        {model && <button type="button" className="button" onClick={() => {
+    {data ? data.totals.requests ? <UsageCharts data={data} intervalLink={intervalLink} />
+      : <WorkspaceEmpty icon={model ? Search : Activity} title={t("usage.noRequestsFound")}
+        action={model && <button type="button" className="button" onClick={() => {
           onModelChange("");
           heading.current?.focus({ preventScroll: true });
-        }}>{t("usage.resetFilters")}</button>}</>
-        : error ? <ReportStatus error={error} {...(retry && { retry })} /> : <p role="status">{t("report.loadingUsage")}</p>}
+        }}>{t("usage.resetFilters")}</button>} />
+      : <div className="overview-state">
+        {error ? <ReportStatus error={error} {...(retry && { retry })} /> : <p role="status">{t("report.loadingUsage")}</p>}
     </div>}
     {children}
   </section>;

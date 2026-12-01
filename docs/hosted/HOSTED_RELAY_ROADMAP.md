@@ -1033,9 +1033,8 @@ web distribution guide and operations acceptance fixtures.
 - **H16.06 — Upgrade:** preflight, stop/drain, single migrator, readiness/smoke checks and schema-compatible rollback or roll-forward.
   The [upgrade procedure](../../hosted/server/README.md#check-an-upgrade)
   checks the installed migration history before downtime and requires an exact
-  schema match for binary rollback. The [first-release baseline](../../hosted/server/README.md#database-baseline)
-  is verified against the archived schema and seed data. Separate fixtures verify
-  rejection of pre-release history and atomic, repeatable vault seeding.
+  schema match for binary rollback. Fixtures verify the [first-release baseline](../../hosted/server/README.md#database-baseline)
+  on empty PostgreSQL, rejection of incompatible history, and atomic vault seeding.
   A deployed release-pair drain and smoke rehearsal remain open.
 - **H16.07 — Runbooks:** key/identity/provider/storage/payment/migration failures with safe commands, stop conditions and recovery evidence.
 - **H16.08 — Diagnostics:** owner-only fresh-proof/CSRF API, one bounded fenced capture, fixed expiry and persistent counters.

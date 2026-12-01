@@ -1,6 +1,6 @@
 use super::*;
 use axum::extract::Path;
-use confirmation::{Execution, Mutation, Outcome, Submission};
+use confirmation::{Execution, Mutation, MutationRejection, Outcome, Submission};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -99,26 +99,24 @@ impl Mutation for Change {
     }
 
     async fn respond(&self, result: sqlx::Result<String>) -> Response {
-        match result.as_deref() {
-            Ok("missing") => http::not_found().await,
-            Ok("conflict") => http::error(
-                StatusCode::CONFLICT,
-                "source_serving_changed",
-                "Source serving state changed.",
-            ),
-            Ok("draining") => http::error(
-                StatusCode::CONFLICT,
-                "source_draining",
-                "Source still has work in flight.",
-            ),
-            Ok("not_applied") => http::error(
-                StatusCode::CONFLICT,
-                "source_serving_not_applied",
-                "No result for that operation.",
-            ),
-            Ok(code) => confirmation::mutation_response(code, self.operation_id, invalid),
-            Err(_) => unavailable(),
-        }
+        confirmation::mutation_response(result, self.operation_id, invalid, |code| {
+            Some(match code {
+                "missing" => MutationRejection::Missing,
+                "conflict" => MutationRejection::conflict(
+                    "source_serving_changed",
+                    "Source serving state changed.",
+                ),
+                "draining" => MutationRejection::conflict(
+                    "source_draining",
+                    "Source still has work in flight.",
+                ),
+                "not_applied" => MutationRejection::conflict(
+                    "source_serving_not_applied",
+                    "No result for that operation.",
+                ),
+                _ => return None,
+            })
+        })
     }
 }
 

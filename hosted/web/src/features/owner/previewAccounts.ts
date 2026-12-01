@@ -9,7 +9,8 @@ export const previewSignInMethods = {
 } as const;
 
 export type PreviewSignInMethod = keyof typeof previewSignInMethods;
-export type PreviewAccount = { name: string; method: PreviewSignInMethod; desktopIdentity?: string | null };
+export type PreviewAccountMethod = { method: PreviewSignInMethod; desktopIdentity?: string | null };
+export type PreviewAccount = PreviewAccountMethod & { name: string; linkedMethods?: PreviewAccountMethod[] };
 export const previewSignInMethodIds = Object.keys(previewSignInMethods) as PreviewSignInMethod[];
 
 export function isPreviewSignInMethod(value: unknown): value is PreviewSignInMethod {
@@ -20,10 +21,11 @@ export function previewMethodForRoute(route: string | null | undefined) {
   return previewSignInMethodIds.find(method => previewSignInMethods[method].route === route);
 }
 
-export function makePreviewAccount({ name, method, desktopIdentity }: PreviewAccount, models: string[]): OwnerConnection {
+export function makePreviewAccount({ name, method, desktopIdentity, linkedMethods }: PreviewAccount, models: string[]): OwnerConnection {
   return {
     id: crypto.randomUUID(), name, models, kind: "account", family: "common.account",
     ...(desktopIdentity !== undefined && { desktopIdentity }),
+    ...(linkedMethods && { previewMethods: linkedMethods }),
     inPool: false, paused: false, trashed: false,
     account: {
       route: previewSignInMethods[method].route, plan: null, quota: { primary: null, secondary: null },
@@ -112,7 +114,23 @@ export async function parsePreviewAccounts(content: string):
     const proxies = desktopVersion === 2 && Array.isArray(value.proxies) ? value.proxies : [];
     const accounts = await Promise.all(value.accounts.map(row => previewAccountRow(row, desktopVersion, proxies)));
     if (!accounts.every((account): account is PreviewAccount => !!account)) return { error: "invalid" };
-    return desktop ? { accounts, desktop: true } : { accounts };
+    if (!desktop) return { accounts };
+    const grouped = new Map<number, PreviewAccount>();
+    const linked = new Set<number>();
+    // bundleError checked the indices. Only explicit file links group rows, never a display name.
+    for (const route of (value.routes ?? []) as { members: number[]; selected: number }[]) {
+      const methods = route.members.map(index => {
+        const { method, desktopIdentity } = accounts[index]!;
+        return { method, desktopIdentity: desktopIdentity ?? null };
+      });
+      if (new Set(methods.map(({ method }) => method)).size !== methods.length) return { error: "routes" };
+      grouped.set(Math.min(...route.members), { ...accounts[route.selected]!, linkedMethods: methods });
+      for (const index of route.members) linked.add(index);
+    }
+    return { desktop: true, accounts: accounts.flatMap((account, index) => {
+      const group = grouped.get(index);
+      return group ? [group] : linked.has(index) ? [] : [account];
+    }) };
   } catch {
     return { error: "invalid" };
   }
@@ -124,11 +142,15 @@ function accountKey(row: { name: string; desktopIdentity?: string | null }, rout
 
 export function previewImportRows(accounts: readonly PreviewAccount[], existing: readonly OwnerConnection[]) {
   const known = new Set(existing.flatMap(item =>
-    item.kind === "account" && item.account?.route ? [accountKey(item, item.account.route)] : []));
+    item.kind === "account" && item.account?.route
+      ? item.previewMethods?.map(method => accountKey({ ...method, name: item.name }, previewSignInMethods[method.method].route))
+        ?? [accountKey(item, item.account.route)]
+      : []));
   return accounts.map(account => {
-    const key = accountKey(account, previewSignInMethods[account.method].route);
-    const duplicate = key !== null && known.has(key);
-    known.add(key);
+    const keys = (account.linkedMethods ?? [account])
+      .map(method => accountKey({ ...method, name: account.name }, previewSignInMethods[method.method].route));
+    const duplicate = keys.some(key => key !== null && known.has(key));
+    if (!duplicate) for (const key of keys) known.add(key);
     return { account, duplicate };
   });
 }

@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { statusStates, type ModelStatusSnapshot, type StatusState } from "../../api/modelStatus";
-import { RefreshCw, Search } from "../../components/Icons";
+import { Models, RefreshCw, Search } from "../../components/Icons";
 import { OptionMenu } from "../../components/OptionMenu";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { StatusHistory } from "./StatusHistory";
 import { StatusValue } from "./StatusValue";
@@ -98,19 +99,21 @@ export function StatusPage({ models = [], asOf, live = false, preview }: {
         </ul>
         <label className="model-status-search"><Search aria-hidden="true" /><span className="sr-only">{t("modelStatus.search")}</span><input type="search" value={query} placeholder={t("modelStatus.search")} onChange={event => setQuery(event.currentTarget.value)} /></label>
       </div>
-      <div className="table-shell model-status-frame">
+      {!rows.length ? <WorkspaceEmpty icon={all.length ? Search : Models}
+        title={t(all.length ? "modelStatus.noMatches" : "modelStatus.noModels")} />
+      : <div className="table-shell model-status-frame">
         <table className="model-status-table">
           <caption className="sr-only">{t("modelStatus.table")}</caption>
           <colgroup><col className="model-status-name-col" /><col className="model-status-history-col" />{columns.map(metric => <col key={metric.id} data-metric={metric.id} />)}</colgroup>
           <thead><tr><th scope="col">{t("common.model")}</th><th scope="col"><div className="model-status-axis"><span>{t(period === "day" ? "modelStatus.dayAgo" : "modelStatus.weekAgo")}</span><span>{t("modelStatus.now")}</span></div></th>{columns.map(metric => <th key={metric.id} scope="col"
             data-relay-tooltip={metric.id === "latency" ? latencyHint : undefined}>{t(metric.column)}</th>)}</tr></thead>
-          <tbody>{rows.length ? rows.map(model => <tr key={model.id} className="model-status-row" data-state={model.metrics?.state ?? "unknown"}>
+          <tbody>{rows.map(model => <tr key={model.id} className="model-status-row" data-state={model.metrics?.state ?? "unknown"}>
             <th scope="row"><strong className="model-status-name">{model.name}</strong></th>
             <td className="model-status-history-cell"><div className="model-status-axis model-status-mobile-axis" aria-hidden="true"><span>{t(period === "day" ? "modelStatus.dayAgo" : "modelStatus.weekAgo")}</span><span>{t("modelStatus.now")}</span></div><StatusHistory key={period} modelName={model.name} intervals={model.intervals} period={period} /></td>
             {columns.map(metric => <td className="model-status-value" key={metric.id} data-metric={metric.id}><span className="model-status-cell-label" aria-hidden="true">{t(metric.column)}</span><StatusValue metric={metric.id} values={model.metrics} /></td>)}
-          </tr>) : <tr className="model-status-empty"><td colSpan={6}><span role="status">{t(all.length ? "modelStatus.noMatches" : "modelStatus.noModels")}</span></td></tr>}</tbody>
+          </tr>)}</tbody>
         </table>
-      </div>
+      </div>}
     </section></>}
   </section>;
 }

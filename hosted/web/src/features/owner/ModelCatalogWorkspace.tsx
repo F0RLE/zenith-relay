@@ -2,7 +2,8 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { ModelGroup } from "../../../../../shared/frontend/modelCatalog";
 import { components, type Prices } from "../../api/catalog";
 import type { PriceDraftActions } from "../../api/priceDrafts";
-import { Check, ChevronLeft, ChevronRight, Search } from "../../components/Icons";
+import { Check, ChevronLeft, ChevronRight, Models, Search } from "../../components/Icons";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
 import { formatModelPrice } from "../models/model";
@@ -181,8 +182,8 @@ export function ModelCatalogWorkspace({ groups, active, order, canReorder = true
               </tr>)}
             </tbody>;
           })}
-      </table> : <div className="owner-catalog-empty" role="status"><p>{t("ownerCatalog.noMatches")}</p></div>}
-    </div> : <div className="owner-catalog-empty"><p role="status">{t("modelRules.empty")}</p></div>}
+      </table> : <WorkspaceEmpty icon={Search} title={t("ownerCatalog.noMatches")} />}
+    </div> : <WorkspaceEmpty icon={Models} title={t("modelRules.empty")} />}
     {row && <CatalogDetail key={row.id} row={row} editor={children(row)} visible={active} back={() => {
       setSelected(undefined);
       requestAnimationFrame(() => {

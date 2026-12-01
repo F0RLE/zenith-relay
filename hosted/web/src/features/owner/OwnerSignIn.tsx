@@ -45,7 +45,6 @@ export function OwnerSignIn() {
         const result = await finishOwnerIdentity(csrf);
         if (!active) return;
         if (result.step === "linked") { location.replace("/admin/login?security=changed"); return; }
-        if (result.step === "signed-in") { location.replace(result.target); return; }
         destination.current = result.target;
         setStage("code");
       } catch {

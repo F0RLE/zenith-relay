@@ -21,8 +21,8 @@ text_drain_seconds = 180
 [auth]
 admin_rp_id = "localhost"
 
-# Optional owner sign-in; requires an HTTPS public_origin and separate clients
-# from customer sign-in. See README.md for callback URLs and private key files.
+# Optional owner sign-in; requires authenticator 2FA, an HTTPS public_origin
+# and separate clients from customer sign-in. See README.md for setup.
 # [owner_oidc.google]
 # client_id = "relay-owner.apps.googleusercontent.com"
 # [owner_oidc.telegram]

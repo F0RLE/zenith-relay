@@ -1,6 +1,8 @@
 import { useId } from "react";
-import { Pause, Pencil, Play, SlidersHorizontal, Users } from "../../components/Icons";
+import { Layers2, Pause, Pencil, Play, SlidersHorizontal, Users } from "../../components/Icons";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { poolSourceHealth } from "./connectionHealth";
 import { liveMemberOrder, livePoolActivity, type PoolMember } from "./livePool";
 import { OwnerPoolRuntime } from "./OwnerPoolRuntime";
 import { ResourceCardHeading } from "./OwnerResourceCard";
@@ -14,12 +16,13 @@ function MemberCard({ member, requests, onEdit }: {
   const { t, locale } = useLocale();
   const activityId = useId();
   const { serving, label, proxy, models } = member;
+  const health = poolSourceHealth(serving, member.hasVerifiedModels);
   return <article className="owner-resource-card saved-source-card live-pool-card" aria-label={label}
     aria-describedby={requests ? activityId : undefined} data-source-id={member.id} data-kind="api"
-    data-status={serving.state === "enabled" ? "pool" : "disabled"}
+    data-status={health.tone} data-in-pool={serving.in_pool}
     data-active-requests={requests} data-current={requests === undefined ? undefined : requests > 0}>
     {requests ? <span id={activityId} className="sr-only">{t("pool.activity.requestsUnknown", { count: requests })}</span> : null}
-    <ResourceCardHeading name={label} api actions={null} status={t("connections.apiProvider")}
+    <ResourceCardHeading name={label} api actions={null} status={t(health.label)}
       meta={<span>{t(proxy ? "connections.proxyAssigned" : "connections.noProxyAssigned")}</span>} />
     <div className="owner-source-body">
       <div className="saved-source-state"><SourceServingStatus view={serving} /></div>
@@ -60,6 +63,6 @@ export function PoolMembers({ members, onEdit, onRotate, rotationRevision }: {
     {members.length ? <div className="owner-resource-grid owner-pool-grid">{ordered.map(member =>
       <MemberCard key={member.id} member={member} requests={view ? activity.requests.get(member.id) ?? 0 : undefined}
         onEdit={() => onEdit(member.id)} />)}</div>
-      : <p className="owner-resource-empty" role="status">{t("pool.noAdmittedMembers")}</p>}
+      : <WorkspaceEmpty icon={Layers2} title={t("pool.noAdmittedMembers")} />}
   </>;
 }

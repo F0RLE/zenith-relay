@@ -5,6 +5,7 @@ mod authenticator;
 pub mod backup_monitor;
 pub mod config;
 pub mod db;
+mod file_mode;
 #[cfg(test)]
 #[path = "../tests/fixture_files.rs"]
 mod fixture_files;

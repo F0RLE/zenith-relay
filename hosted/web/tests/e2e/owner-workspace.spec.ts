@@ -69,8 +69,9 @@ test("owner heading and utilities keep their position across sections and tabs",
       await expect(page).toHaveURL(/\/admin\/pools\?tab=models$/);
       expect(await position()).toEqual(initial);
     } else if (name === "Использование") {
-      await header.getByRole("link", { name: "Ошибки", exact: true }).click();
-      await expect(header.getByRole("link", { name: "Ошибки", exact: true })).toHaveAttribute("aria-current", "page");
+      await expect(header.locator(".relay-page-navigation")).toHaveCount(0);
+      await page.locator(".owner-usage-filter-trigger").click();
+      await expect(page.getByRole("combobox", { name: "Проблемы", exact: true })).toBeVisible();
       expect(await position()).toEqual(initial);
     }
   }
@@ -153,16 +154,18 @@ test("owner overview opens the matching history and a direct request without los
   await plot.press("Enter");
   await expect(page).toHaveURL(new URL(`/admin/usage?${window}`, baseURL).href);
   await expect(page.getByRole("heading", { name: "Использование", exact: true })).toBeVisible();
-  window.set("tab", "errors");
-  const errors = page.getByRole("link", { name: "Ошибки", exact: true });
-  await expect(errors).toHaveAttribute("href", `/admin/usage?${window}`);
-  await errors.click();
-  await expect(errors).toHaveAttribute("aria-current", "page");
   const toggle = page.locator(".owner-usage-filter-trigger");
   await expect(toggle).toHaveText(/1/);
   await toggle.press("Enter");
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
   await expect(page.getByRole("textbox", { name: "Модель", exact: true })).toHaveValue("demo-claude");
+  await page.getByRole("combobox", { name: "Проблемы", exact: true }).selectOption("errors");
+  await page.getByRole("button", { name: "Применить фильтры", exact: true }).click();
+  window.set("tab", "errors");
+  await expect(page).toHaveURL(new URL(`/admin/usage?${window}`, baseURL).href);
+  await expect(toggle).toHaveText(/2/);
+  await toggle.press("Enter");
+  await expect(page.getByRole("combobox", { name: "Проблемы", exact: true })).toHaveValue("errors");
   await toggle.press("Enter");
   await expect(page.locator(".owner-usage-filters")).toHaveCount(0);
 
@@ -200,7 +203,47 @@ test("owner overview opens the matching history and a direct request without los
   await expect(page).toHaveURL(new URL(`/admin/usage?${window}`, baseURL).href);
   await expect(failed).toBeVisible();
   expect(await page.locator(".relay-content").evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await toggle.click();
+  await page.getByRole("link", { name: "Сбросить фильтры", exact: true }).click();
+  window.delete("tab");
+  window.delete("model");
+  await expect(page).toHaveURL(new URL(`/admin/usage?${window}`, baseURL).href);
+  await expect(toggle).not.toHaveAttribute("data-active");
   expect(controlCalls).toEqual([]);
+});
+
+test("a saved issues URL includes accounting issues without marking completed requests failed", async ({ page }) => {
+  await page.goto("/admin/usage?hours=168&tab=errors");
+  const list = page.locator(".request-table tbody");
+  await expect(list.locator("tr")).toHaveCount(3);
+  await expect(list.getByRole("img", { name: "Ошибка", exact: true })).toHaveCount(2);
+  await expect(list.getByRole("img", { name: "Завершён", exact: true })).toHaveCount(1);
+  await expect(list).toContainText("Ожидает данных");
+});
+
+test("owner request lookup stays joined and opens a request by ID", async ({ page }) => {
+  await page.goto("/admin/usage?hours=720");
+  const field = page.getByRole("searchbox", { name: "ID запроса", exact: true });
+  const submit = page.getByRole("button", { name: "Найти запрос", exact: true });
+  await expect(field).toHaveCSS("border-start-end-radius", "0px");
+  await expect(field).toHaveCSS("border-end-end-radius", "0px");
+  await expect(submit).toHaveCSS("border-inline-start-width", "0px");
+  const fieldBox = (await field.boundingBox())!;
+  const buttonBox = (await submit.boundingBox())!;
+  expect(buttonBox.x).toBeCloseTo(fieldBox.x + fieldBox.width);
+  expect(buttonBox.y).toBeCloseTo(fieldBox.y);
+  expect(buttonBox.height).toBe(fieldBox.height);
+  expect(buttonBox.width).toBeGreaterThanOrEqual(44);
+
+  await submit.click();
+  await expect(page.getByText("Введите полный ID запроса.", { exact: true })).toBeVisible();
+  await expect(field).toBeFocused();
+  const link = page.locator(".request-details-trigger").first();
+  const request = new URL((await link.getAttribute("href"))!, page.url());
+  await field.fill(request.pathname.split("/").at(-1)!);
+  await field.press("Enter");
+  const dialog = page.getByRole("dialog", { name: "Сведения о запросе", exact: true });
+  await expect(dialog.getByText("Запрос выполняется", { exact: true })).toBeVisible();
 });
 
 test("owner usage uses the cabinet receipt and preserves cursor position on close", async ({ page }) => {
@@ -255,9 +298,15 @@ test("inventory search, selection, pause, trash and explicit pool membership sta
   const code = page.getByRole("article", { name: "Code account", exact: true });
   await page.getByRole("searchbox", { name: "Поиск подключений" }).fill("Code");
   await expect(cards).toHaveCount(1);
+  const indicator = code.getByRole("img", { name: "Аккаунт проверен", exact: true });
+  await indicator.hover();
+  await expect(page.getByRole("tooltip")).toHaveText("Аккаунт проверен");
+  const color = await indicator.evaluate(element => getComputedStyle(element).color);
   await page.getByRole("checkbox", { name: "Выбрать все показанные подключения" }).check();
   await page.locator(".owner-resource-bulk:visible").getByRole("button", { name: "Убрать из пула", exact: true }).click();
-  await expect(code).toContainText("Вне пула");
+  await expect(code).toHaveAttribute("data-in-pool", "false");
+  await expect(code).toHaveAttribute("data-status", "ready");
+  await expect(indicator).toHaveCSS("color", color);
   await page.getByRole("searchbox", { name: "Поиск подключений" }).fill("");
   const membership = page.getByRole("combobox", { name: "Пул", exact: true });
   await membership.click();
@@ -269,13 +318,14 @@ test("inventory search, selection, pause, trash and explicit pool membership sta
   await expect(cards).toHaveCount(2);
   await page.getByRole("checkbox", { name: "Выбрать все показанные подключения" }).check();
   await page.locator(".owner-resource-bulk:visible").getByRole("button", { name: "Добавить в пул", exact: true }).click();
-  await expect(page.locator('.owner-resource-card:visible[data-status="pool"]')).toHaveCount(2);
+  await expect(page.locator('.owner-resource-card:visible[data-in-pool="true"]')).toHaveCount(2);
   const actions = code.getByRole("button", { name: "Действия: Code account", exact: true });
   await actions.click();
   await expect(page.getByRole("menu", { name: "Действия: Code account", exact: true }).getByRole("menuitem"))
     .toHaveText(["Заметки", "Войти заново", "Приостановить", "В корзину"]);
   await page.getByRole("menuitem", { name: "Приостановить", exact: true }).click();
-  await expect(code).toContainText("Приостановлен");
+  await expect(code.getByRole("img", { name: "Приостановлен", exact: true })).toBeVisible();
+  await expect(code).toHaveAttribute("data-status", "disabled");
   await page.getByRole("searchbox", { name: "Поиск подключений" }).fill("Code");
   await expect(cards).toHaveCount(1);
   await code.getByRole("button", { name: "Действия: Code account", exact: true }).click();
@@ -319,7 +369,7 @@ test("pool order, filtered selection and card actions are usable at every viewpo
   await expect(page.getByRole("searchbox", { name: "Поиск подключений" })).toBeFocused();
   await page.getByRole("checkbox", { name: "Выбрать все показанные подключения" }).check();
   await page.locator(".owner-resource-bulk:visible").getByRole("button", { name: "Возобновить", exact: true }).click();
-  await expect(page.locator('.owner-resource-card:visible[data-status="pool"]')).toHaveCount(3);
+  await expect(page.locator('.owner-resource-card:visible[data-status="ready"]')).toHaveCount(3);
   await page.getByRole("searchbox", { name: "Поиск подключений" }).fill("несуществующий");
   await expect(page.getByText("Участников не найдено", { exact: true })).toBeVisible();
   await expect(page.getByRole("checkbox", { name: "Выбрать все показанные подключения" })).toBeDisabled();

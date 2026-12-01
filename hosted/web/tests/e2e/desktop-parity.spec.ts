@@ -155,11 +155,11 @@ test("responsive sidebar and focused chart tooltips stay within the browser", as
   await expect(page.locator(".overview-token-trend .overview-chart-x-axis, .hosted-chart-x-axis")).toHaveCount(0);
 });
 
-test("usage tabs and filter actions stay clear of shell tools", async ({ page }, testInfo) => {
+test("usage title and filters stay clear of shell tools", async ({ page }, testInfo) => {
   await page.goto("/app/usage");
   await expect(page.locator(".usage-overview")).toBeVisible();
-  await page.getByRole("group", { name: "Представление использования" }).getByRole("button", { name: "Модели", exact: true }).click();
   const header = page.locator(".usage-page .relay-workspace-header");
+  await expect(header.locator(".relay-page-navigation")).toHaveCount(0);
   const more = page.getByRole("button", { name: "Дополнительные фильтры", exact: true });
   await expect(more).toBeVisible();
   const checkHeader = async () => {
@@ -167,14 +167,13 @@ test("usage tabs and filter actions stay clear of shell tools", async ({ page },
       const bounds = (selector: string) => document.querySelector(selector)!.getBoundingClientRect().toJSON();
       const controls = [...document.querySelectorAll(".usage-filters > :is(.option-menu, input, button)")]
         .map(control => control.getBoundingClientRect().toJSON());
-      return { header: element.getBoundingClientRect().toJSON(), tabs: bounds(".usage-page .relay-page-navigation"),
+      return { header: element.getBoundingClientRect().toJSON(),
         filters: bounds(".usage-filters"), controls, tools: bounds(".hosted-tools") };
     });
-    expect(layout.tabs.bottom).toBeLessThanOrEqual(layout.header.bottom + 1);
     expect(layout.filters.top).toBeGreaterThanOrEqual(layout.header.bottom - 1);
     expect(layout.controls).toHaveLength(phoneFilters(page) ? 3 : 6);
     expect(layout.controls.every(control => control.left >= layout.filters.left && control.right <= layout.filters.right + 1)).toBe(true);
-    expect([layout.tabs, ...layout.controls].every(control =>
+    expect(layout.controls.every(control =>
       control.top >= layout.tools.bottom || control.right <= layout.tools.left)).toBe(true);
     expect(await header.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
     expect(await page.locator(".relay-content").evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);

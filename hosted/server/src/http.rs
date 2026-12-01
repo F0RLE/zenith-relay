@@ -243,6 +243,10 @@ pub(crate) fn setup_branding<S: Clone + Send + Sync + 'static>(
 }
 
 pub(crate) async fn not_found() -> Response {
+    not_found_response()
+}
+
+pub(crate) fn not_found_response() -> Response {
     error(StatusCode::NOT_FOUND, "not_found", "Not found.")
 }
 

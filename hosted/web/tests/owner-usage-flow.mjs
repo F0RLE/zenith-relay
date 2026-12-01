@@ -86,8 +86,12 @@ export async function checkOwnerUsage({ owner, customer, origin, api, requestId 
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await expect(page).toHaveURL(listUrl);
   await expect(requestLink).toBeFocused();
-  await page.getByRole("link", { name: "Errors", exact: true }).click();
-  await expect(page.getByRole("link", { name: "Errors", exact: true })).toHaveAttribute("aria-current", "page");
+  const filterToggle = page.locator(".owner-usage-filter-trigger");
+  await expect(page.locator(".owner-usage .relay-workspace-header .relay-page-navigation")).toHaveCount(0);
+  await filterToggle.click();
+  await page.getByRole("combobox", { name: "Issues", exact: true }).selectOption("errors");
+  await page.getByRole("button", { name: "Apply filters", exact: true }).click();
+  await expect(page).toHaveURL(listUrl + "&tab=errors");
   const errorsUrl = new URL(page.url());
   errorsUrl.searchParams.delete("tab");
   const errors = await read(base + "errors" + errorsUrl.search);
@@ -97,7 +101,6 @@ export async function checkOwnerUsage({ owner, customer, origin, api, requestId 
   expect(errors.items.every(x => x.issues.length > 0)).toBe(true);
   expect(errors.items.length).toBeLessThan(defaultList.items.length);
   await expect(page.locator(".request-table")).not.toContainText("Reading the upstream response was interrupted");
-  const filterToggle = page.locator(".owner-usage-filter-trigger");
   await filterToggle.click();
   await expect(filterToggle).toHaveAttribute("aria-expanded", "true");
   await page.getByRole("textbox", { name: "Model", exact: true }).fill(exact.receipt.model);
@@ -109,7 +112,7 @@ export async function checkOwnerUsage({ owner, customer, origin, api, requestId 
   await expect(page).toHaveURL(/model=fixture-text.*stage=upstream_read.*code=upstream_transport_body.*tab=errors/);
   await expect(page.locator(".request-table tbody tr")).toHaveCount(1);
   await expect(requestLink).toBeVisible();
-  await expect(filterToggle).toContainText("(5)");
+  await expect(filterToggle).toContainText("(6)");
   await expect(filterToggle).toHaveAttribute("aria-expanded", "false");
   await expect(page.getByRole("combobox", { name: "Stage", exact: true })).toBeHidden();
   const filteredUrl = page.url();

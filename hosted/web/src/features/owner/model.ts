@@ -7,6 +7,8 @@ import type { OwnerMemberSettings } from "./poolMemberSettings";
 import { validMemberSettings } from "./poolMemberSettings";
 import type { OwnerPoolActivity } from "./poolActivity";
 import type { OwnerModelRules } from "./modelRules";
+import { previewSignInMethods, type PreviewAccountMethod, type PreviewSignInMethod } from "./previewAccounts";
+import { setPreviewQuotaLimit, type PreviewQuotaLimits, type PreviewQuotaWindow } from "./previewQuotaLimits";
 
 export interface OwnerConnection {
   id: string; name: string; family: string; kind: "account" | "api";
@@ -14,6 +16,10 @@ export interface OwnerConnection {
   trashedAtMs?: number;
   /** Browser preview only: null means the Desktop file did not establish a comparable identity. */
   desktopIdentity?: string | null;
+  previewMethods?: readonly PreviewAccountMethod[];
+  /** Method that produced the direct quota observation in the preview snapshot. */
+  previewQuotaMethod?: PreviewSignInMethod;
+  previewQuotaLimits?: PreviewQuotaLimits;
   account?: OwnerAccountPresentation;
   source?: OwnerSourcePresentation;
   modelPolicy?: { allowedModels: string[]; excludedModels: string[] };
@@ -24,6 +30,8 @@ export interface OwnerSnapshot { connections: OwnerConnection[]; customers: Owne
 
 export type ConnectionAction =
   | { type: "add"; connection: OwnerConnection }
+  | { type: "selectPreviewMethod"; id: string; method: PreviewSignInMethod }
+  | { type: "savePreviewQuotaLimit"; id: string; window: PreviewQuotaWindow; limit: number }
   | { type: "addMembers"; ids: string[] }
   | { type: "saveSource"; id: string; configuration: OwnerSourceConfiguration }
   | { type: "saveSourceModels"; id: string; changes: ModelFlag[] }
@@ -35,7 +43,15 @@ export type ConnectionAction =
 
 // Only the explicitly injected demo store calls this reducer. No admission,
 // authentication or service-state claim is made without a future server adapter.
-export function updateConnections(current: OwnerConnection[], action: ConnectionAction): OwnerConnection[] {
+export function updateConnections(current: OwnerConnection[], action: ConnectionAction, nowMs = Date.now()): OwnerConnection[] {
+  if (action.type === "selectPreviewMethod") {
+    const item = current.find(item => item.id === action.id && item.kind === "account" && !item.trashed);
+    const method = item?.previewMethods?.find(entry => entry.method === action.method);
+    const route = previewSignInMethods[action.method].route;
+    if (!item?.account || !method || item.account.route === route) return current;
+    const next = { ...item, desktopIdentity: method.desktopIdentity ?? null, account: { ...item.account, route } };
+    return current.map(entry => entry === item ? next : entry);
+  }
   if (action.type === "saveSourceModels") {
     const source = current.find(item => item.id === action.id && item.kind === "api" && !item.trashed);
     if (!source || !action.changes.length) return current;
@@ -110,11 +126,12 @@ export function updateConnections(current: OwnerConnection[], action: Connection
   const item = current.find(entry => entry.id === action.id);
   if (!item || item.trashed !== (action.type === "restore")) return current;
   let next: OwnerConnection;
-  if (action.type === "trash") next = { ...item, trashed: true, trashedAtMs: action.atMs, inPool: false };
+  if (action.type === "savePreviewQuotaLimit") next = setPreviewQuotaLimit(item, action.window, action.limit, nowMs);
+  else if (action.type === "trash") next = { ...item, trashed: true, trashedAtMs: action.atMs, inPool: false };
   else if (action.type === "restore") {
     const { trashedAtMs, ...restored } = item;
     next = { ...restored, trashed: false, inPool: false };
   } else if (action.type === "pool") next = { ...item, inPool: !item.inPool };
   else next = { ...item, paused: !item.paused };
-  return current.map(entry => entry === item ? next : entry);
+  return next === item ? current : current.map(entry => entry === item ? next : entry);
 }

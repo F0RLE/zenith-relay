@@ -3,6 +3,8 @@ import { ControlError } from "../../api/control";
 import { OwnerConfirmationCancelled, ownerConfirmationMessage, type readOwnerOverview } from "../../api/ownerSession";
 import { changePaymentBuilder, checkoutSettings, readPaymentBuilder, type BuilderAction,
   type BuilderCommand, type PaymentBuilder } from "../../api/paymentBuilder";
+import { CreditCard } from "../../components/Icons";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
 import { CheckoutDraftFields, toFields, type DraftFields } from "./CheckoutDraftFields";
@@ -110,7 +112,7 @@ export function PaymentMethods({ session }: { session: Session }) {
     <section className="payment-builder-panel" aria-labelledby="published-payment-title">
       <header className="payment-panel-heading"><h2 id="published-payment-title" tabIndex={-1} ref={publishedHeading}>{t("paymentBuilder.published")}</h2>
         {view.published.length > 0 && <span className="payment-caption">{t("paymentBuilder.liveLimit", { count: view.openLimit })}</span>}</header>
-      {view.published.length === 0 ? <p className="payment-caption">{t("paymentBuilder.noPublished")}</p>
+      {view.published.length === 0 ? <WorkspaceEmpty compact icon={CreditCard} title={t("paymentBuilder.noPublished")} />
         : <ol className="payment-list" role="list" aria-labelledby="published-payment-title">
           {view.published.map(m => <li key={m.id}>
             <div className="payment-name"><strong>{m.label}</strong><small>{t(m.payer === "merchant" ? "paymentBuilder.merchant" : "paymentBuilder.customer")}

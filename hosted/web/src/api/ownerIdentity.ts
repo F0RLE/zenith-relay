@@ -3,7 +3,7 @@ import { confirmWithOwner } from "./ownerSession";
 import { ownerSignInDestination } from "./ownerUsage";
 
 export type OwnerMethod = "google" | "telegram";
-type LinkStatus = "linked" | "unlinked" | "unavailable";
+type LinkStatus = "linked" | "unlinked" | "unavailable" | "totp_required";
 
 export function ownerMethodLabel(method: OwnerMethod) {
   return method === "google" ? "Google" : "Telegram";
@@ -24,7 +24,7 @@ export async function readOwnerLinks(signal: AbortSignal) {
   const seen = new Set<OwnerMethod>();
   return methods.map((v: unknown): { provider: OwnerMethod; status: LinkStatus } => {
     if (!record(v) || !isMethod(v.provider) || seen.has(v.provider)
-      || (v.status !== "linked" && v.status !== "unlinked" && v.status !== "unavailable"))
+      || (v.status !== "linked" && v.status !== "unlinked" && v.status !== "unavailable" && v.status !== "totp_required"))
       throw new Error("Invalid owner link");
     seen.add(v.provider);
     return { provider: v.provider, status: v.status };
@@ -61,7 +61,6 @@ export async function finishOwnerIdentity(csrf?: string) {
   if (csrf && data.applied === true) return { step: "linked" } as const;
   if (!csrf && typeof data.destination === "string") {
     const target = ownerSignInDestination("?" + new URLSearchParams({ return: data.destination }));
-    if (data.signed_in === true && data.second_factor_required === undefined) return { step: "signed-in", target } as const;
     if (data.second_factor_required === true && data.signed_in === undefined) return { step: "code", target } as const;
   }
   throw new Error("Owner identity not confirmed");

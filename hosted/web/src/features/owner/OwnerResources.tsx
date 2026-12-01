@@ -3,8 +3,9 @@ import type { ReactNode } from "react";
 import { CircleAlert, CircleCheck, Cloud, Layers2, ListMinus, ListPlus, Pause, Play, Plus, RefreshCw, Search, SlidersHorizontal, Trash, UserRound, Users } from "../../components/Icons";
 import { Dialog } from "../../components/Dialog";
 import { OptionMenu } from "../../components/OptionMenu";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { ownerPoolTabs, type OwnerPoolTab } from "../app/routes";
-import type { CustomerModel } from "../models/ModelsPage";
+import type { CustomerModel } from "../models/model";
 import { AccountLoginNotes, emptyLoginNotes, type LoginNotes } from "./AccountLoginNotes";
 import type { ConnectionAction, OwnerConnection } from "./model";
 import { OwnerResourceCard } from "./OwnerResourceCard";
@@ -232,23 +233,23 @@ export function ConnectionsPage({ connections, models, change, active = true, as
         openImport: openAccountImport,
         openSignIn: () => setAccountDialog({ kind: "add" }),
       }}
-      action={tab === "proxies" ? <button className="relay-button primary" type="button" aria-haspopup="dialog" onClick={() => setProxyImportOpen(true)}><Plus aria-hidden="true" />{t("ownerProxies.import")}</button>
+      apiActions={<ResourceAddButton variant="primary" label={t("connections.addSource")} onClick={() => setSourceEditor({})} />}
+      action={tab === "proxies" ? <button className="relay-button primary" type="button" aria-haspopup="dialog" disabled={!onProxiesChange} onClick={() => setProxyImportOpen(true)}><Plus aria-hidden="true" />{t("ownerProxies.import")}</button>
         : tab === "automations" ? <button className="relay-button primary" type="button" aria-haspopup="dialog" onClick={() => setAutomationOpen(true)}><Plus aria-hidden="true" />{t("automations.add")}</button> : null} />
     {tab === "proxies" && <OwnerProxies entries={proxies} accounts={inventory.filter(item => item.kind === "account")} onChange={onProxiesChange}
-      active={active} importOpen={proxyImportOpen} onImportClose={() => setProxyImportOpen(false)} onImport={() => setProxyImportOpen(true)} />}
+      active={active} importOpen={proxyImportOpen} onImportClose={() => setProxyImportOpen(false)} />}
     {tab === "trash" && <PreviewConnectionTrash connections={connections} change={change} active={active} />}
     <PreviewAutomations connections={connections} active={active && tab === "automations"}
       adding={automationOpen} onCloseAdd={() => setAutomationOpen(false)} />
     {(isAccount || tab === "api") && <>
       {isAccount && <p className="sr-only" role="status">{importedCount === undefined ? "" :
         t("connections.importDone", { count: importedCount.toLocaleString(locale) })}</p>}
-      <ConnectionControls stats={[
+      <ConnectionControls layout={isAccount ? "accounts" : undefined} stats={[
         { label: "connections.total", value: items.length, icon: isAccount ? <UserRound /> : <Cloud /> },
         { label: "connections.inPool", value: inPoolCount, icon: <CircleCheck data-tone={inPoolCount ? "ready" : undefined} /> },
         { label: "connections.withErrors", value: errorCount, icon: <CircleAlert data-tone={errorCount ? "error" : undefined} /> },
         { label: "connections.disabled", value: items.filter(item => item.paused).length, icon: <Pause /> },
       ]} query={query} onQuery={changeFilter(setQuery)} filters={filters}
-        addAction={!isAccount && <ResourceAddButton variant="primary" label={t("connections.addSource")} onClick={() => setSourceEditor({})} />}
         tools={<>
           {isAccount && <ConnectionCommandButton label="connections.groupBySubscription" icon={<Layers2 />}
             pressed={groupByPlan} onClick={() => setGroupByPlan(value => !value)} />}
@@ -270,11 +271,12 @@ export function ConnectionsPage({ connections, models, change, active = true, as
             <ConnectionCommandButton label="connections.moveToTrash" icon={<Trash />} danger onClick={() => bulk("trash")} />
           </>,
         }} />
-      <div className="owner-resource-grid">{groups ? groups.filter(group => group.items.length).map(group => <Fragment key={group.value}>
+      {visible.length ? <div className="owner-resource-grid">{groups ? groups.filter(group => group.items.length).map(group => <Fragment key={group.value}>
         <h2 className="owner-connection-plan-heading">{group.label} <span>{group.items.length.toLocaleString(locale)}</span></h2>
         {group.items.map(renderCard)}
       </Fragment>) : visible.map(renderCard)}</div>
-      {!visible.length && <p className="owner-resource-empty" role="status">{t(items.length ? "connections.noConnectionsFound" : "connections.noSavedConnections")}</p>}
+      : <WorkspaceEmpty icon={items.length ? Search : isAccount ? UserRound : Cloud}
+        title={t(items.length ? "connections.noConnectionsFound" : "connections.noSavedConnections")} />}
     </>}
     {active && isAccount && accountDialog?.kind === "add" &&
       <PreviewConnectionSignIn initialMethod={accountDialog.method} initialFormOpen={!!accountDialog.method} onClose={closeAccountDialog}
@@ -359,11 +361,12 @@ export function PoolPage({ connections, models, change, active = true, asOf, poo
         <BulkAction label="connections.resume" icon={<Play aria-hidden="true" />} disabled={selection.selected.every(item => !item.paused)} onClick={() => bulk("pause", false)} />
         <BulkAction label="connections.removeFromPool" icon={<ListMinus aria-hidden="true" />} onClick={() => bulk("pool")} />
       </PoolResourceControls>
-      <div className="owner-resource-grid owner-pool-grid">{visible.map(member => {
+      {visible.length ? <div className="owner-resource-grid owner-pool-grid">{visible.map(member => {
         const index = members.findIndex(item => item.id === member.id);
         return <OwnerResourceCard key={member.id} connection={member} models={models} nowMs={Date.parse(asOf)} active={active} change={changePool} valuesVisible={valuesVisible} position={index} totalMembers={members.length} allowReorder={usesManualOrder(currentRotation.mode)} currentRequests={activity.memberRequests.get(poolActivityKey(member)) ?? 0} selected={selection.selected.some(item => item.id === member.id)} onSelect={() => selection.toggle(member.id)} onEditMember={() => setMemberEditorId(member.id)} onEditSource={() => setSourceEditor({ id: member.id })} />;
       })}</div>
-      {!visible.length && <p className="owner-resource-empty" role="status">{t(query || filter !== "all" ? "pool.noMembersFound" : "pool.empty")}</p>}
+      : <WorkspaceEmpty icon={query || filter !== "all" ? Search : Layers2}
+        title={t(query || filter !== "all" ? "pool.noMembersFound" : "pool.empty")} />}
     </div>
     <div hidden={tab !== "models"}><PreviewModelCatalog models={models} connections={connections}
       settings={catalogSettings} update={onCatalogSettingsChange} active={active && tab === "models"} /></div>

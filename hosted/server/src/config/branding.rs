@@ -2,13 +2,8 @@ use axum::body::Bytes;
 use resvg::{tiny_skia, usvg};
 use ring::digest;
 use serde::Deserialize;
-use std::{
-    env,
-    fs::{self, File},
-    io::Cursor,
-    path::Path,
-};
-use zenith_relay_core::bounded_read;
+use std::{env, fs, io::Cursor, path::Path};
+use zenith_relay_core::regular_file;
 
 const MAX_FILE: u64 = 512 * 1024;
 const MAX_SIDE: u32 = 512;
@@ -99,23 +94,10 @@ fn read_logo(config: &Path, file: &str) -> Option<BrandLogo> {
         .unwrap_or(Path::new("."));
     let dir = fs::canonicalize(parent).ok()?.join("branding");
     let directory = fs::symlink_metadata(&dir).ok()?;
-    if !directory.is_dir() {
+    if !directory.is_dir() || regular_file::is_link_or_reparse_point(&directory) {
         return None;
     }
-    let path = dir.join(file);
-    let metadata = fs::symlink_metadata(&path).ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_FILE {
-        return None;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        // Reject directory junctions as well as file reparse points.
-        if (metadata.file_attributes() | directory.file_attributes()) & 0x400 != 0 {
-            return None;
-        }
-    }
-    let bytes = bounded_read::read_bytes(File::open(path).ok()?, MAX_FILE).ok()?;
+    let bytes = regular_file::read_bytes(&dir.join(file), MAX_FILE).ok()?;
     let png = match format {
         LogoFormat::Png => clean_png(&bytes),
         LogoFormat::Svg => render_svg(&bytes),

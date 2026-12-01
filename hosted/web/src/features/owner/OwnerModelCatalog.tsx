@@ -2,6 +2,8 @@ import { useMemo } from "react";
 import { groupModels } from "../../../../../shared/frontend/modelCatalog";
 import { rulesByModel, type Rule } from "../../api/catalog";
 import type { PriceDraftActions } from "../../api/priceDrafts";
+import { Cloud } from "../../components/Icons";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { CatalogPanelLoading, CurrentCatalogRates, ModelCatalogWorkspace, type CatalogRow } from "./ModelCatalogWorkspace";
 import { ModelPriceEditor } from "./ModelPriceEditor";
@@ -54,7 +56,7 @@ export function OwnerModelCatalog({ rows, publications, apply, applyPublication,
           {item.current && <CurrentCatalogRates prices={item.current} />}
           {publication?.pending && <ModelPublicationControls model={publication} earliest={publications.earliest}
             busy={blocked} apply={applyPublication} />}
-          <div className="owner-catalog-empty"><p role="status">{t("ownerCatalog.noSources")}</p></div>
+          <WorkspaceEmpty compact icon={Cloud} title={t("ownerCatalog.noSources")} />
         </>,
       };
     }}</ModelCatalogWorkspace>;

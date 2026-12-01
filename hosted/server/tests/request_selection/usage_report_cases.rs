@@ -189,7 +189,10 @@ async fn usage_bounds_are_utc_half_open_and_tenant_scoped() {
                 .select(snapshot, Selection::default(), None, "export")
                 .await;
             assert_eq!(expired.unwrap()["error"], "report_not_found");
-            db::prune_usage_reports(&a.pool).await.unwrap();
+            sqlx::query("SELECT relay_hosted.prune_usage_reports()")
+                .execute(&a.pool)
+                .await
+                .unwrap();
             assert!(!sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM relay_hosted.usage_report_receipts WHERE report_id=$1)")
                 .bind(snapshot).fetch_one(&f.admin).await.unwrap());
         }

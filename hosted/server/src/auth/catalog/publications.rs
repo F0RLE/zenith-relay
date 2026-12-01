@@ -161,50 +161,42 @@ fn invalid() -> Response {
     )
 }
 
-pub(super) fn pending() -> Response {
-    http::error(
-        StatusCode::CONFLICT,
-        "model_publication_pending",
-        "Cancel the pending change first.",
-    )
-}
+pub(super) const PENDING: MutationRejection = MutationRejection::conflict(
+    "model_publication_pending",
+    "Cancel the pending change first.",
+);
 
 fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
-    match result.as_deref() {
-        Ok("plan_pending") => pending(),
-        Ok("not_applied") => http::error(
-            StatusCode::CONFLICT,
-            "model_publication_not_applied",
-            "No result for that operation.",
-        ),
-        Ok("due") => http::error(
-            StatusCode::CONFLICT,
-            "model_publication_due",
-            "The effective time has passed.",
-        ),
-        Ok("review_stale") => http::error(
-            StatusCode::CONFLICT,
-            "price_review_stale",
-            "Review the current selling prices again.",
-        ),
-        Ok("notice_period") => http::error(
-            StatusCode::CONFLICT,
-            "model_publication_notice_period",
-            "Allow at least 24 hours' notice.",
-        ),
-        Ok("conflict" | "inactive") => http::error(
-            StatusCode::CONFLICT,
-            "model_publication_changed",
-            "Reload the current model publication.",
-        ),
-        Ok("capacity") => http::error(
-            StatusCode::CONFLICT,
-            "model_publication_capacity",
-            "Too many scheduled changes.",
-        ),
-        Ok(code) => confirmation::mutation_response(code, operation_id, invalid),
-        Err(_) => unavailable(),
-    }
+    confirmation::mutation_response(result, operation_id, invalid, |code| {
+        Some(match code {
+            "plan_pending" => PENDING,
+            "not_applied" => MutationRejection::conflict(
+                "model_publication_not_applied",
+                "No result for that operation.",
+            ),
+            "due" => MutationRejection::conflict(
+                "model_publication_due",
+                "The effective time has passed.",
+            ),
+            "review_stale" => MutationRejection::conflict(
+                "price_review_stale",
+                "Review the current selling prices again.",
+            ),
+            "notice_period" => MutationRejection::conflict(
+                "model_publication_notice_period",
+                "Allow at least 24 hours' notice.",
+            ),
+            "conflict" | "inactive" => MutationRejection::conflict(
+                "model_publication_changed",
+                "Reload the current model publication.",
+            ),
+            "capacity" => MutationRejection::conflict(
+                "model_publication_capacity",
+                "Too many scheduled changes.",
+            ),
+            _ => return None,
+        })
+    })
 }
 
 #[cfg(test)]

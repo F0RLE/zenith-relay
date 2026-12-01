@@ -1,6 +1,6 @@
 import type { PaymentOperation } from "../billing/BillingPage";
 import type { PaymentMethod } from "../billing/model";
-import type { CustomerModel } from "../models/ModelsPage";
+import type { CustomerModel } from "../models/model";
 import type { RequestRecord } from "../usage/model";
 import type { KeyRecord } from "../keys/KeysPage";
 import type { OwnerSnapshot } from "../owner/model";

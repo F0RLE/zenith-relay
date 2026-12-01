@@ -420,9 +420,8 @@ offers Reset, not onboarding. On phones keep the same order, stacking the charts
 
 ### WS-04 — Usage and safe request detail
 
-**Header:** `Usage`; Requests, Models, Keys and Errors are views of the same
-authorized history. Select a group to drill into Requests; Back restores the
-filters. Filter, reset, refresh or export the selection; none sends inference.
+**Header:** `Usage`; one history list with filters for model, API key and outcome.
+Filter, reset, refresh or export the selection; none sends inference.
 Below: query summary/as-of, compact totals, request table and cursor navigation.
 
 **Table order:** started at UTC; public model; masked key label; protocol; execution
@@ -731,7 +730,7 @@ filters never change current activity. Keep separately evidenced provider expens
 in the relevant detail, not a guessed profit curve.
 
 Click model/source opens the corresponding permitted detail; an incident opens
-Operations or the filtered Errors view. A card has no implicit Enable all, probe,
+Operations or filtered Usage. A card has no implicit Enable all, probe,
 reauthenticate or retry action. On mobile show critical incidents before charts;
 do not put essential warnings below a long analytics dashboard. Overview, Usage
 and request details share the same rendering in development and on the server.
@@ -1017,12 +1016,12 @@ amount and target visible above confirmation rather than only in a tooltip.
 
 ### WS-20 — Usage, errors and request timeline
 
-**List:** `/admin/usage` with Requests, model/key groupings and Errors. Seven-day UTC default;
+**List:** `/admin/usage` with one request list. Seven-day UTC default;
 time/model/source/customer/key/origin/category/stage/severity/execution/accounting
 filters as supported; explicit request-ID lookup; visible as-of/coverage. Secondary
 filters collapse into a labelled panel, never silently persist across customer scope.
 
-The Errors tab has one row per logical request needing attention. Completed
+The Issues filter shows logical requests needing attention. Completed
 execution with unresolved accounting remains visible with both states. Recovered
 attempt failures and confirmed cancellation are optional filters, not automatically
 red incidents. Keep logical, attempt, rejection, cancellation and accounting counts

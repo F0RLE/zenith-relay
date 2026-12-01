@@ -3,140 +3,29 @@
 mod cluster;
 #[allow(dead_code)]
 mod fixture_files;
-#[path = "support/prerelease_migrations.rs"]
-mod prerelease;
 
 use cluster::Cluster;
-use serde_json::Value;
-use sqlx::{PgPool, migrate::Migrator};
-use std::{
-    collections::BTreeMap,
-    io::Write,
-    process::{Command, Stdio},
-};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 const ORIGIN: &str = "https://relay-baseline.invalid";
 const MIGRATOR: &str = "fixture_migrator";
 
-fn postgres_command(cluster: &Cluster, program: &'static str, database: &str) -> Command {
-    let mut command = Command::new(cluster.binary(program));
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().to_ascii_uppercase().starts_with("PG") {
-            command.env_remove(key);
-        }
-    }
-    command
-        .args([
-            "-h",
-            "127.0.0.1",
-            "-p",
-            &cluster.pg_port.to_string(),
-            "-U",
-            "fixture_boot",
-            "-d",
-            database,
-            "--no-password",
-        ])
-        .env("PGPASSWORD", &cluster.password)
-        .env("PGSSLMODE", "disable")
-        .env("PGCONNECT_TIMEOUT", "5");
-    command
-}
-
-fn schema_dump(cluster: &Cluster, database: &str) -> String {
-    let dump = postgres_command(cluster, "pg_dump", database)
-        .args([
-            "--schema=relay_hosted",
-            "--exclude-table=relay_hosted._sqlx_migrations",
-            "--schema-only",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        dump.status.success(),
-        "pg_dump failed: {}",
-        String::from_utf8_lossy(&dump.stderr)
-    );
-    String::from_utf8(dump.stdout).unwrap()
-}
-
-fn restore_schema(cluster: &Cluster, database: &str, schema: &str) {
-    let mut restore = postgres_command(cluster, "psql", database)
-        .args(["-X", "-q", "-v", "ON_ERROR_STOP=1"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    restore
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(schema.as_bytes())
-        .unwrap();
-    assert!(
-        restore.wait().unwrap().success(),
-        "restore reference schema"
-    );
-}
-
-fn schema_lines(dump: &str) -> Vec<&str> {
-    dump.lines()
-        .filter(|line| !line.starts_with("\\restrict ") && !line.starts_with("\\unrestrict "))
-        .collect()
-}
-
-async fn seeded_rows(pool: &PgPool) -> BTreeMap<String, Vec<Value>> {
-    let tables: Vec<(String, String)> = sqlx::query_as(
-        "SELECT relname::text, quote_ident(relname) FROM pg_class
-         WHERE relnamespace='relay_hosted'::regnamespace AND relkind='r'
-         AND relname <> '_sqlx_migrations'",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap();
-    let mut data = BTreeMap::new();
-    for (name, quoted) in tables {
-        let mut rows: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT to_jsonb(t) FROM relay_hosted.{quoted} t"
-        )))
-        .fetch_all(pool)
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn version_one_installs_closed_and_seeds_once() {
+    let cluster = Cluster::new();
+    let admin = PgPool::connect(&cluster.dsn("fixture_boot")).await.unwrap();
+    cluster.create_logins(&admin, &[MIGRATOR]).await;
+    sqlx::query("GRANT CREATE ON DATABASE postgres TO fixture_migrator")
+        .execute(&admin)
         .await
         .unwrap();
-        if rows.is_empty() {
-            continue;
-        }
-        let generated = match name.as_str() {
-            "installations" => &["id", "created_at"][..],
-            "service_control" => &["installation_id", "changed_at"],
-            "model_display_layout" => &["installation_id"],
-            "ledger_accounts" => &["id"],
-            "referral_program" => &["starts_at"],
-            _ => &[],
-        };
-        for row in &mut rows {
-            for key in generated {
-                assert!(
-                    row.as_object_mut()
-                        .unwrap()
-                        .remove(*key)
-                        .unwrap()
-                        .is_string()
-                );
-            }
-        }
-        rows.sort_by_cached_key(Value::to_string);
-        data.insert(name, rows);
-    }
-    data
-}
-
-async fn install(pool: &PgPool, migrations: Migrator, version: i64) -> Uuid {
+    let pool = PgPool::connect(&cluster.dsn(MIGRATOR)).await.unwrap();
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.create_schema("relay_hosted");
+    migrator.dangerous_set_table_name("relay_hosted._sqlx_migrations");
     let mut conn = pool.acquire().await.unwrap();
-    let started: String = sqlx::query_scalar("SELECT clock_timestamp()::text")
-        .fetch_one(&mut *conn)
-        .await
-        .unwrap();
     sqlx::query(
         "SELECT set_config('relay_hosted.initial_public_origin',$1,false),
                 set_config('search_path','pg_catalog',false)",
@@ -145,86 +34,71 @@ async fn install(pool: &PgPool, migrations: Migrator, version: i64) -> Uuid {
     .execute(&mut *conn)
     .await
     .unwrap();
-    migrations.run_to(version, &mut *conn).await.unwrap();
-    let (id, seeded): (Uuid, bool) = sqlx::query_as(
-        "SELECT i.id, i.public_origin=$1 AND s.mode='setup' AND i.setup_state='unclaimed'
-          AND i.created_at BETWEEN $2::text::timestamptz AND clock_timestamp()
-          AND s.changed_at BETWEEN i.created_at AND clock_timestamp()
-          AND p.starts_at BETWEEN i.created_at AND clock_timestamp()
-          FROM relay_hosted.installations i
-          JOIN relay_hosted.service_control s ON s.installation_id=i.id
-          JOIN relay_hosted.model_display_layout l ON l.installation_id=i.id
-          CROSS JOIN relay_hosted.referral_program p",
+
+    let mut identity = None;
+    for _ in 0..2 {
+        migrator.run_to(1, &mut *conn).await.unwrap();
+        let history: Vec<(i64, bool, Vec<u8>)> =
+            sqlx::query_as("SELECT version,success,checksum FROM relay_hosted._sqlx_migrations")
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+        let baseline = migrator.iter().find(|entry| entry.version == 1).unwrap();
+        assert_eq!(history, [(1, true, baseline.checksum.to_vec())]);
+
+        let state: Vec<(Uuid, bool)> = sqlx::query_as(
+            "SELECT i.id, i.public_origin=$1 AND i.setup_state='unclaimed'
+                 AND i.owner_user_id IS NULL AND i.authorization_epoch=1
+                 AND s.mode='setup' AND s.revision=1 AND s.admission_epoch=1
+                 AND s.qualification_scope_ref IS NULL AND s.restore_operation IS NULL
+             FROM relay_hosted.installations i
+             JOIN relay_hosted.service_control s ON s.installation_id=i.id
+             JOIN relay_hosted.model_display_layout l ON l.installation_id=i.id",
+        )
+        .bind(ORIGIN)
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+        let [(id, true)] = state.as_slice() else {
+            panic!("expected one closed, unclaimed installation");
+        };
+        assert!(!id.is_nil());
+        assert_eq!(*identity.get_or_insert(*id), *id);
+    }
+
+    let accounts: Vec<String> = sqlx::query_scalar(
+        "SELECT account_kind FROM relay_hosted.ledger_accounts ORDER BY account_kind",
     )
-    .bind(ORIGIN)
-    .bind(started)
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        accounts,
+        ["inference_revenue", "payment_clearing", "referral_expense"]
+    );
+    let seeds: (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM relay_hosted.checkout_policy),
+                (SELECT count(*) FROM relay_hosted.checkout_builder
+                    WHERE draft->'methods'='[]'::jsonb AND checked_until IS NULL),
+                (SELECT count(*) FROM relay_hosted.referral_program),
+                (SELECT count(*) FROM relay_hosted.usage_report_slots),
+                (SELECT count(*) FROM relay_hosted.operation_jobs)",
+    )
     .fetch_one(&mut *conn)
     .await
     .unwrap();
-    assert!(seeded);
-    assert!(!id.is_nil());
-    id
-}
+    assert_eq!(seeds, (1, 1, 1, 96, 6));
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL with pg_dump and psql"]
-async fn first_schema_matches_prerelease_schema_and_seed_data() {
-    let cluster = Cluster::new();
-    let admin = PgPool::connect(&cluster.dsn("fixture_boot")).await.unwrap();
-    cluster.create_logins(&admin, &[MIGRATOR]).await;
-    sqlx::query("GRANT CREATE ON DATABASE postgres TO fixture_migrator")
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query("CREATE DATABASE fixture_prerelease")
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query("CREATE DATABASE fixture_reference")
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query("GRANT CREATE ON DATABASE fixture_prerelease TO fixture_migrator")
-        .execute(&admin)
-        .await
-        .unwrap();
-    let dsn = cluster.dsn(MIGRATOR);
-    let previous = PgPool::connect(&dsn.replace("/postgres?", "/fixture_prerelease?"))
-        .await
-        .unwrap();
-    let baseline = PgPool::connect(&dsn).await.unwrap();
-    let archive = prerelease::migrations();
-    let last = archive.iter().last().unwrap().version;
-    let mut current = sqlx::migrate!("./migrations");
-    current.create_schema("relay_hosted");
-    current.dangerous_set_table_name("relay_hosted._sqlx_migrations");
-    // Compare release baseline only; bootstrap exercises the real runner to current head.
-    assert_ne!(
-        install(&previous, archive, last).await,
-        install(&baseline, current, 1).await
-    );
-    // Restore the archived DDL once too, so both dumps reflect the same parser
-    // normalization (e.g. flattening nested AND expressions).
-    let archived = schema_dump(&cluster, "fixture_prerelease");
-    restore_schema(&cluster, "fixture_reference", &archived);
-    let expected = schema_dump(&cluster, "fixture_reference");
-    let actual = schema_dump(&cluster, "postgres");
-    let (expected, actual) = (schema_lines(&expected), schema_lines(&actual));
-    for (index, (expected, actual)) in expected.iter().zip(&actual).enumerate() {
-        assert_eq!(actual, expected, "schema dump line {}", index + 1);
-    }
-    assert_eq!(expected.len(), actual.len(), "schema dump line count");
-    let expected = seeded_rows(&previous).await;
-    let actual = seeded_rows(&baseline).await;
-    assert!(
-        actual.keys().eq(expected.keys()),
-        "tables with initial rows differ"
-    );
-    for (table, expected) in expected {
-        let actual = &actual[&table];
-        assert_eq!(actual.len(), expected.len(), "{table} seed row count");
-        for (actual, expected) in actual.iter().zip(&expected) {
-            assert_eq!(actual, expected, "{table} seed row");
-        }
-    }
+    let empty: bool = sqlx::query_scalar(
+        "SELECT NOT (EXISTS (SELECT FROM relay_hosted.users)
+                  OR EXISTS (SELECT FROM relay_hosted.wallets)
+                  OR EXISTS (SELECT FROM relay_hosted.customer_keys)
+                  OR EXISTS (SELECT FROM relay_hosted.checkout_methods)
+                  OR EXISTS (SELECT FROM relay_hosted.connection_secret_slots)
+                  OR EXISTS (SELECT FROM relay_hosted.active_text_listings))",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert!(empty);
 }

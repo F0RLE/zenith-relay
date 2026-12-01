@@ -1,6 +1,6 @@
 use super::*;
 use axum::extract::RawQuery;
-use confirmation::{Execution, Mutation, Outcome, Submission};
+use confirmation::{Execution, Mutation, MutationRejection, Outcome, Submission};
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
@@ -126,20 +126,20 @@ impl Mutation for Change {
     }
 
     async fn respond(&self, result: sqlx::Result<String>) -> Response {
-        match result.as_deref() {
-            Ok("conflict") => http::error(
-                StatusCode::CONFLICT,
-                "device_changed",
-                "The device review changed or expired.",
-            ),
-            Ok("limit") => http::error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "device_limit",
-                "Device limit reached.",
-            ),
-            Ok(code) => confirmation::mutation_response(code, self.operation, invalid),
-            Err(_) => unavailable(),
-        }
+        confirmation::mutation_response(result, self.operation, invalid, |code| {
+            Some(match code {
+                "conflict" => MutationRejection::conflict(
+                    "device_changed",
+                    "The device review changed or expired.",
+                ),
+                "limit" => MutationRejection::Error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "device_limit",
+                    "Device limit reached.",
+                ),
+                _ => return None,
+            })
+        })
     }
 }
 

@@ -6,62 +6,64 @@ import {
 import { ControlError, observeControl } from "../../api/control";
 import { OwnerConfirmationCancelled, ownerConfirmationMessage } from "../../api/ownerSession";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { useFormatters } from "../../i18n/format";
 import type { MessageKey } from "../../i18n/types";
+import { useControlEdits } from "./useControlEdits";
 
 type Props = { csrf: string };
 const labels = { pending:"device.pending", active:"status.active", expired:"account.expired", revoked:"status.revoked" } as const;
 const scopes = { "overview.read": "device.scopeOverview", "usage.read": "device.scopeUsage" } as const;
 
 function Manager({csrf}:Props) {
-  const {t,locale} = useLocale();
-  const [list,setList]=useState<DeviceList>(),[retry,setRetry]=useState(0);
-  const [error,setError]=useState<MessageKey>(),[busy,setBusy]=useState(false),[label,setLabel]=useState("");
+  const {t} = useLocale();
+  const { formatUtcMinute } = useFormatters();
+  const [list,setList]=useState<DeviceList>();
+  const [error,setError]=useState<MessageKey>(),[label,setLabel]=useState("");
   const [grants,setGrants]=useState<DesktopReadScope[]>([]);
   const [pool,setPool]=useState(false);
   const [code,setCode]=useState(""),[selected,setSelected]=useState(""),[confirm,setConfirm]=useState("");
-  const flight=useRef(false), epoch=useRef(0), last=useRef<{signature:string;op:string}|undefined>(undefined);
-  useEffect(()=>observeControl(async()=>({n:epoch.current,v:await readDevices()}),({n,v})=>{
-    if (!flight.current && n===epoch.current) {setList(v);setError(e=>e==="unavailable.server"?undefined:e);}
-  },e=>{
-    if(flight.current)return;
-    if(e instanceof ControlError && e.status===401)location.replace("/admin/login");
-    else {setList(undefined);setError("unavailable.server");}
-  }),[retry]);
+  const last=useRef<{signature:string;op:string}|undefined>(undefined);
+  const { gate, reload, busy, refresh, startWrite, finishWrite } = useControlEdits();
+  useEffect(() => observeControl(readDevices, list => {
+    setList(list); setError(e => e === "unavailable.server" ? undefined : e);
+  }, e => {
+    if (e instanceof ControlError && e.status === 401) location.replace("/admin/login");
+    else { setList(undefined); setError("unavailable.server"); }
+  }, { gate }), [gate, reload]);
   useEffect(() => {
     // Refresh once at the next visible deadline, not on a keep-alive interval.
     const now = Date.now();
     const deadlines = list?.items.filter(r => r.state === "pending" || r.state === "active")
       .map(r => (r.expires_at_s + 1) * 1000 - now).filter(ms => ms > 0);
     if (!deadlines?.length) return;
-    const timer = window.setTimeout(() => { if (!document.hidden) setRetry(n => n + 1); }, Math.min(...deadlines, 2_147_483_647));
+    const timer = window.setTimeout(() => { if (!document.hidden) refresh(); }, Math.min(...deadlines, 2_147_483_647));
     return () => window.clearTimeout(timer);
-  }, [list]);
+  }, [list, refresh]);
 
   async function apply(action:ChangeDevice["action"],row?:PairedDevice) {
-    if(flight.current)return;
-    flight.current=true; epoch.current++; setBusy(true);setError(undefined);
-    const scope = action==="invite" ? grants : action==="approve" ? row?.read_scopes : undefined;
-    const managePool = action === "invite" ? pool : action === "approve" && row?.manage_pool === true;
-    const signature=JSON.stringify([action,row?.id,row?.revision,action==="invite"?label:action==="approve"?code:"",scope,managePool]);
-    if(last.current?.signature!==signature)last.current={signature,op:crypto.randomUUID()};
-    const op=last.current.op;
-    const cmd:ChangeDevice={action,operation_id:op,device_id:row?.id??op,expected_revision:row?.revision??"0",
-      ...(action==="invite"?{label:label.trim()}:action==="approve"?{approval_code:code.trim()}:{}),
-      ...(scope?.length ? {read_scopes: scope} : {}), ...(managePool ? {manage_pool: true} : {})};
+    if (!startWrite()) return;
+    setError(undefined);
     try{
+      const scope = action==="invite" ? grants : action==="approve" ? row?.read_scopes : undefined;
+      const managePool = action === "invite" ? pool : action === "approve" && row?.manage_pool === true;
+      const signature=JSON.stringify([action,row?.id,row?.revision,action==="invite"?label:action==="approve"?code:"",scope,managePool]);
+      if(last.current?.signature!==signature)last.current={signature,op:crypto.randomUUID()};
+      const op=last.current.op;
+      const cmd:ChangeDevice={action,operation_id:op,device_id:row?.id??op,expected_revision:row?.revision??"0",
+        ...(action==="invite"?{label:label.trim()}:action==="approve"?{approval_code:code.trim()}:{}),
+        ...(scope?.length ? {read_scopes: scope} : {}), ...(managePool ? {manage_pool: true} : {})};
       await changeDevice(cmd,csrf);
       setList(await readDevices());setSelected(action==="invite"?op:"");setCode("");setLabel("");setGrants([]);setPool(false);setConfirm("");last.current=undefined;
     }catch(e){
       if(e instanceof OwnerConfirmationCancelled)return;
       if(e instanceof ControlError && e.status===401)location.replace("/admin/login");
-      else if(e instanceof ControlError && e.code==="device_changed"){setError("device.changed");setRetry(n=>n+1);}
+      else if(e instanceof ControlError && e.code==="device_changed"){setError("device.changed");refresh();}
       else setError(ownerConfirmationMessage(e) ?? (e instanceof ControlError && e.code==="device_limit"?"device.limit":"device.retry"));
-    }finally{flight.current=false;setBusy(false);}
+    }finally{finishWrite();}
   }
-  const date=(n:number)=>new Intl.DateTimeFormat(locale,{dateStyle:"medium",timeStyle:"short",timeZone:"UTC"}).format(n*1000)+" UTC";
   return <div className="device-manager entry-catalog">
     {error && <p role="alert">{t(error)}</p>}
-    {!list ? (error ? <button className="key-button key-secondary" onClick={()=>{setError(undefined);setRetry(n=>n+1);}}>{t("common.retry")}</button>
+    {!list ? (error ? <button className="key-button key-secondary" onClick={()=>{setError(undefined);refresh();}}>{t("common.retry")}</button>
       : <p role="status">{t("unavailable.connecting")}</p>) : <>
       <form className="owner-setup-form" onSubmit={e=>{e.preventDefault();if(validDeviceLabel(label.trim()))void apply("invite");}}>
         <label>{t("device.label")}<input autoComplete="off" maxLength={64} value={label} disabled={busy} onChange={e=>setLabel(e.target.value)} /></label>
@@ -83,8 +85,8 @@ function Manager({csrf}:Props) {
         <div className="catalog-identity"><strong>{row.label}</strong>
           <small>{[t(labels[row.state]), t(row.read_scopes.length || row.manage_pool ? "device.scopeConnections" : "device.scope"),
             ...row.read_scopes.map(s => t(scopes[s])), ...(row.manage_pool ? [t("device.scopePool")] : [])].join(" · ")}</small>
-          <small>{t("keys.validUntil")}: {date(row.expires_at_s)}</small>
-          {row.last_used_at_s && <small>{t("device.lastUsed")}: {date(row.last_used_at_s)}</small>}</div>
+          <small>{t("keys.validUntil")}: {formatUtcMinute(row.expires_at_s)}</small>
+          {row.last_used_at_s && <small>{t("device.lastUsed")}: {formatUtcMinute(row.last_used_at_s)}</small>}</div>
         {row.state==="pending" && (selected===row.id ? <form className="owner-setup-form"
           onSubmit={e=>{e.preventDefault();if(validDeviceApproval(row.id, code.trim())) void apply("approve",row);}}>
           <label>{t("device.invitation")}<input readOnly value={`${location.origin}/admin/connections#relay-device=${list.installation_id}.${row.id}`} onFocus={e=>e.target.select()} /></label>

@@ -1,7 +1,8 @@
 import { useMemo, useState, useSyncExternalStore, type ComponentProps } from "react";
-import { ChevronRight } from "../../components/Icons";
+import { Activity, ChevronRight, Search } from "../../components/Icons";
 import { OptionMenu } from "../../components/OptionMenu";
 import { Pagination } from "../../components/Pagination";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { inUsagePeriod, usagePeriods } from "./period";
 import type { UsagePeriod } from "./period";
 import { accountingLabels, executionLabels, generationSpeed, tokenTotal, usageTotals } from "./model";
@@ -13,8 +14,6 @@ import { RequestTable } from "./RequestTable";
 import { UsageFilterPopover } from "./UsageFilterPopover";
 import "./usage-filters.css";
 
-type View = "requests" | "models" | "keys" | "errors";
-const viewNames: Record<View, MessageKey> = { requests: "common.requests", models: "nav.models", keys: "nav.keys", errors: "common.errors" };
 const emptyFilters = { range: "today" as UsagePeriod, status: "all", model: "all", key: "all", protocol: "all", transport: "all", accounting: "all", query: "" };
 const compactFilterQuery = "(max-width: 639px)";
 const compactFilters = () => matchMedia(compactFilterQuery).matches;
@@ -38,18 +37,13 @@ function Metric({ label, value, note }: { label: MessageKey; value: string; note
 export function UsagePage({ records, asOf, onSelectRequest }: { records: readonly RequestRecord[]; asOf: string; onSelectRequest: (record: RequestRecord) => void }) {
   const { t, localize } = useLocale();
   const { formatInteger, formatUsd, formatSpeed, formatCompact: compact, formatPercent } = useFormatters();
-  const [view, setView] = useState<View>("requests");
   const [filters, setFilters] = useState(emptyFilters);
   const [page, setPage] = useState(1);
   const [size, setSize] = useState(8);
-  const errorsOnly = view === "errors";
   const compactLayout = useSyncExternalStore(subscribeToFilterLayout, compactFilters, () => false);
   const changedFilters = (Object.keys(emptyFilters) as (keyof typeof emptyFilters)[]).filter(field => filters[field] !== emptyFilters[field]);
-  const extraFilterCount = changedFilters.filter(field => {
-    if (field === "range" || field === "query") return false;
-    if (field === "status") return compactLayout && !errorsOnly;
-    return compactLayout || (field !== "model" && field !== "key");
-  }).length;
+  const extraFilterCount = changedFilters.filter(field => field !== "range" && field !== "query"
+    && (compactLayout || (field !== "status" && field !== "model" && field !== "key"))).length;
   const modelIds = useMemo(() => [...new Set(records.map(row => row.model.id))], [records]);
   const keys = useMemo(() => [...new Map(records.map(row => [row.key.id, row.key])).values()], [records]);
   const selectedKey = keys.find(key => key.id === filters.key);
@@ -58,33 +52,20 @@ export function UsagePage({ records, asOf, onSelectRequest }: { records: readonl
   const allOption = (label: MessageKey) => ({ value: "all", label: t(label), ...(compactLayout && { shortLabel: t("usage.all") }) });
   const rows = useMemo(() => {
     return records.filter(row => inUsagePeriod(row.startedAt, asOf, filters.range)
-      && (errorsOnly ? row.execution === "failed" : filters.status === "all" || row.execution === filters.status)
+      && (filters.status === "all" || row.execution === filters.status)
       && (filters.model === "all" || row.model.id === filters.model) && (filters.key === "all" || row.key.id === filters.key)
       && (filters.protocol === "all" || row.protocol === filters.protocol) && (filters.transport === "all" || row.transport === filters.transport)
       && (filters.accounting === "all" || row.accounting === filters.accounting)
       && `${row.id} ${row.client.label} ${row.client.userAgent}`.toLowerCase().includes(filters.query.trim().toLowerCase()))
       .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
-  }, [records, asOf, filters, errorsOnly]);
+  }, [records, asOf, filters]);
   const summary = useMemo(() => usageTotals(rows), [rows]);
-  const grouped = view === "models" || view === "keys";
-  const groups = useMemo(() => {
-    if (!grouped) return [];
-    const buckets = new Map<string, { id: string; name: string; rows: RequestRecord[] }>();
-    for (const row of rows) {
-      const item = view === "models" ? row.model : row.key;
-      let group = buckets.get(item.id);
-      if (!group) { group = { id: item.id, name: view === "models" ? item.id : item.name, rows: [] }; buckets.set(item.id, group); }
-      group.rows.push(row);
-    }
-    return [...buckets.values()].map(item => ({ id: item.id, name: item.name,
-      keyMask: view === "keys" ? item.rows[0]?.key.mask : undefined, totals: usageTotals(item.rows) }));
-  }, [grouped, rows, view]);
-  const maxPage = Math.max(1, Math.ceil((grouped ? groups.length : rows.length) / size));
+  const maxPage = Math.max(1, Math.ceil(rows.length / size));
   const currentPage = Math.min(page, maxPage);
   const displayed = rows.slice((currentPage - 1) * size, currentPage * size);
 
   const primaryFilters = <>
-    <FilterField caption={compactLayout} label={t("usage.execution")} disabled={errorsOnly} value={errorsOnly ? "failed" : filters.status}
+    <FilterField caption={compactLayout} label={t("usage.execution")} value={filters.status}
       onChange={value => change("status", value)} options={[allOption("billing.allStatuses"), ...Object.entries(executionLabels).map(([value, label]) => ({ value, label: t(label) }))]} />
     <FilterField caption={compactLayout} label={t("common.model")} value={filters.model}
       onChange={value => change("model", value)} options={[allOption("usage.allModels"), ...modelIds.map(id => ({ value: id, label: id }))]} />
@@ -93,8 +74,7 @@ export function UsagePage({ records, asOf, onSelectRequest }: { records: readonl
   </>;
 
   return <section className="usage-page">
-    <header className="relay-page-header relay-workspace-header"><h1>{t("nav.usage")}</h1><div className="relay-page-navigation"><div className="relay-tabs" role="group" aria-label={t("usage.usageView")}>{(Object.keys(viewNames) as View[]).map(id => <button type="button" key={id} className={view === id ? "active" : ""} aria-pressed={view === id} onClick={() => { setView(id); setPage(1); }}>{t(viewNames[id])}</button>)}</div></div>
-    </header>
+    <header className="relay-page-header relay-workspace-header"><h1>{t("nav.usage")}</h1></header>
     <div className="usage-filters">
       <OptionMenu label={t("usage.periodUtc")} value={filters.range} onChange={value => change("range", value)} options={usagePeriods.map(item => ({ ...item, label: t(item.label), ...("shortLabel" in item ? { shortLabel: t(item.shortLabel) } : {}) }))} />
       {!compactLayout && primaryFilters}
@@ -119,14 +99,11 @@ export function UsagePage({ records, asOf, onSelectRequest }: { records: readonl
       const count = summary.tokenCounts[field];
       return <div key={field}><dt>{t(label)}</dt><dd>{count === null ? "—" : compact(count)}</dd></div>;
     })}</dl><div className="usage-secondary-metrics"><Metric label="usage.generationSpeed" value={formatSpeed(summary.generation)} note={t("usage.measuredResponses")} /><Metric label="usage.includingWaitTime" value={formatSpeed(summary.e2e)} note={t("usage.includesTimeBeforeTheResponse")} /></div></div></section>
-    <div className="table-heading sr-only"><h2>{t(grouped ? view === "models" ? "usage.usageByModel" : "usage.usageByApiKey" : viewNames[view])}</h2><small>{filters.key === "all" ? t("usage.allKeys") : selectedKey?.name}</small></div>
-    <div className="table-shell"><div className="table-scroll" role="region" aria-label={t("usage.usageTable")}>
-      {rows.length === 0 ? <div className="empty-state"><strong>{t("usage.noRequestsFound")}</strong><p>{t("usage.changeTheCriteriaOrResetFilters")}</p></div> : grouped ? <table className="aggregate-table"><thead><tr><th>{t(view === "models" ? "common.model" : "common.apiKey")}</th><th>{t("common.requests")}</th><th>{t("common.tokens")}</th><th>{t("common.charged")}</th></tr></thead><tbody>{groups.slice((currentPage - 1) * size, currentPage * size).map(group => <tr key={group.id}>
-        <td><button type="button" className="text-button" data-relay-tooltip={group.keyMask} onClick={() => { change(view === "models" ? "model" : "key", group.id); setView("requests"); }}>{group.name}</button></td>
-        <td data-label={t("common.requests")}>{formatInteger(group.totals.count)}</td><td data-label={t("common.tokens")}>{group.totals.known ? formatInteger(group.totals.tokens) : "—"}</td>
-        <td><span className="group-charge">{formatUsd(group.totals.charge)}</span>{group.totals.pending > 0 && <small>{t("usage.unsettledCount", { count: formatInteger(group.totals.pending) })}</small>}</td>
-      </tr>)}</tbody></table>
-        : <RequestTable extended rows={displayed.map(record => ({
+    <h2 className="sr-only">{t("common.requests")}</h2>
+    {rows.length === 0 ? <WorkspaceEmpty icon={records.length ? Search : Activity}
+      title={t("usage.noRequestsFound")} description={records.length ? t("usage.changeTheCriteriaOrResetFilters") : undefined} />
+      : <div className="table-shell"><div className="table-scroll" role="region" aria-label={t("usage.usageTable")}>
+        <RequestTable extended rows={displayed.map(record => ({
           id: record.id, startedAt: record.startedAt, model: record.model.id, tone: record.execution,
           status: executionLabels[record.execution], reasoning: record.reasoning,
           protocol: record.protocol, tier: localize(record.tier), speed: generationSpeed(record),
@@ -136,8 +113,8 @@ export function UsagePage({ records, asOf, onSelectRequest }: { records: readonl
           action: <button type="button" className="icon-button request-details-trigger" aria-haspopup="dialog"
             aria-label={`${t("usage.moreDetails")}: ${record.id}`}
             onClick={() => onSelectRequest(record)}><ChevronRight aria-hidden="true" /></button>,
-        }))} />}
-    </div></div>
-    <Pagination label={t("usage.usagePages")} count={grouped ? groups.length : rows.length} page={currentPage} size={size} suffix={grouped ? t("usage.requestCountSuffix", { count: formatInteger(rows.length) }) : ""} onPage={setPage} sizePicker={{ sizes: [8, 16, 32], onChange: value => { setSize(value); setPage(1); } }} />
+        }))} />
+      </div></div>}
+    <Pagination label={t("usage.usagePages")} count={rows.length} page={currentPage} size={size} onPage={setPage} sizePicker={{ sizes: [8, 16, 32], onChange: value => { setSize(value); setPage(1); } }} />
   </section>;
 }

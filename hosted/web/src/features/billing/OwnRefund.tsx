@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
-import { parseCreditInput, readTopUp, type TopUp } from "../../api/checkout";
+import { readTopUp, type TopUp } from "../../api/checkout";
 import { ControlError } from "../../api/control";
+import { parseCreditInput } from "../../api/moneyInput";
 import { refundIsOpen, refundLabels, requestRefund } from "../../api/refunds";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";

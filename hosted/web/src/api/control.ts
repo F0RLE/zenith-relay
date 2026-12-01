@@ -17,14 +17,44 @@ export class ControlError extends Error {
   }
 }
 
+export function createControlReadGate(reload: () => void) {
+  let version = 0, writing = false, reloadPending = false;
+  return {
+    get readVersion() { return writing ? undefined : version; },
+    get writing() { return writing; },
+    refresh() {
+      version++;
+      if (writing) reloadPending = true;
+      else reload();
+    },
+    startWrite() {
+      if (writing) return false;
+      writing = true;
+      version++;
+      return true;
+    },
+    finishWrite() {
+      writing = false;
+      if (reloadPending) {
+        reloadPending = false;
+        reload();
+      }
+    },
+  };
+}
+
 // Pass an interval only for reads that do not extend the idle session.
-export function observeControl<T>(read: () => Promise<T>, updated: (v: T) => void, failed: (e: unknown) => void, pollMs?: number) {
+export function observeControl<T>(read: () => Promise<T>, updated: (v: T) => void, failed: (e: unknown) => void,
+  { pollMs, gate }: { pollMs?: number | undefined; gate?: { readonly readVersion: number | undefined } } = {}) {
   let mounted = true, running = false;
   const refresh = async () => {
-    if (running) return;
+    if (!mounted || running) return;
+    const version = gate?.readVersion;
+    if (gate && version === undefined) return;
+    const current = () => mounted && version === gate?.readVersion;
     running = true;
-    try { const v = await read(); if (mounted) updated(v); }
-    catch (e) { if (mounted) failed(e); }
+    try { const v = await read(); if (current()) updated(v); }
+    catch (e) { if (current()) failed(e); }
     finally { running = false; }
   };
   const returned = () => { if (!document.hidden) void refresh(); };

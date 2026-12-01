@@ -49,6 +49,11 @@
   min-block-size: var(--owner-heading-row);
   white-space: normal;
 }
+@container relay-page (max-width: 320px) {
+  .hosted-app .owner-section-title-actions:has(> .relay-button + .owner-resource-add) > .relay-button {
+    padding-inline: var(--space-2);
+  }
+}
 @container relay-page (width <= 900px) {
   .hosted-app .relay-page .relay-page-header.relay-workspace-header.owner-section-wrap {
     padding-inline-end: 0;
@@ -107,18 +112,6 @@
   display: grid;
   gap: var(--space-3);
 }
-.hosted-app :is(.relay-content, .relay-page, .owner-connections-preview):has(.owner-automations:not([hidden]) > .relay-empty) {
-  display: flex;
-  flex-direction: column;
-}
-.hosted-app :is(.relay-page, .owner-connections-preview):has(.owner-automations:not([hidden]) > .relay-empty),
-.hosted-app .owner-automations:not([hidden]):has(> .relay-empty) {
-  flex: 1 0 auto;
-}
-.hosted-app .owner-automations > .relay-empty { padding-inline: var(--space-3); }
-.hosted-app .owner-automations > .relay-empty > svg { width: 32px; height: 32px; }
-.hosted-app .owner-automations > .relay-empty h2 { margin: 0; color: var(--text); }
-.hosted-app .owner-automations > .relay-empty p { margin: 0; font-size: 14px; }
 .hosted-app .owner-automations > .form-note { margin: 0; }
 .hosted-app .owner-automation-card {
   border: 1px solid var(--border);

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Bell, Plus } from "../../components/Icons";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { ControlError } from "../../api/control";
 import { changeNotice, noticeFields, ownerNotices, type NoticeCommand, type OwnerNotice } from "../../api/notices";
 import type { readOwnerOverview } from "../../api/ownerSession";
@@ -103,7 +104,7 @@ export function ServiceNotices({ session }: { session: Session }) {
     {readFailed && <div className="notice-feedback"><p role="alert">{t("unavailable.server")}</p>
       <button type="button" className="key-button key-secondary" onClick={refresh}>{t("common.retry")}</button></div>}
     {!rows && !readFailed && <p className="notice-feedback" role="status">{t("unavailable.connecting")}</p>}
-    {rows?.length === 0 && !intent && <div className="owner-notices-empty"><h2>{t("notifications.empty")}</h2></div>}
+    {rows?.length === 0 && !intent && <WorkspaceEmpty heading icon={Bell} title={t("notifications.empty")} />}
     {rows && rows.length > 0 && <ul className="owner-notice-list" aria-label={t("shell.notifications")} inert={intent?.action === "save" || undefined}>
       {rows.map(n => {
         const { title, message } = noticeCopy(n, t, locale);

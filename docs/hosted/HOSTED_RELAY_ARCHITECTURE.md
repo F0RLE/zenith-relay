@@ -754,11 +754,11 @@ use this table instead of introducing competing route names.
 
 | Destination | Target browser route | Responsibility |
 | --- | --- | --- |
-| Owner sign-in | `/admin/login` | Passkey or an enabled Google/Telegram owner link, with a second step if the owner enabled 2FA; no public admin registration |
+| Owner sign-in | `/admin/login` | Passkey, or a linked Google/Telegram account with an authenticator code; no public admin registration |
 | Overview | `/admin/overview` | Rolling statistics, posted customer charges and a link for an actionable setup, service or money issue |
 | Connections | `/admin/connections` | Accounts, API providers, proxies and trash; save inventory or start an explicit admission |
 | Pool | `/admin/pools`, `/admin/pools?tab=models` | Participants: membership, current work and rotation. Models: catalog order, tariffs, templates, publication and source policy. Legacy `/admin/models` opens the Models tab. |
-| Usage / errors | `/admin/usage`, `/admin/usage/requests/{request_id}` | Logical request list, Errors tab, nested attempts and safe observed timeline |
+| Usage | `/admin/usage`, `/admin/usage/requests/{request_id}` | Filterable request list, nested attempts and safe observed timeline |
 | Notifications | `/admin/notifications` | Owner drafts and confirms in-app service notices; publication is separate from saving or delivery |
 | Profile | `/admin/profile` | Owner passkeys, linked sign-in methods, authenticator and sign-out from the current browser |
 | Access (context) | `/admin/access` | Connections → Paired devices; authorized support case → restrict/revoke its affected key. No global key-issuance console |
@@ -1199,10 +1199,11 @@ authenticated history and recovery remain available where their own checks pass.
 
 ### Administrator sign-in and recovery
 
-Passkey sign-in remains the default. In restricted qualification, an existing
-owner can [require an authenticator app code](../../hosted/server/README.md#require-an-authenticator-code)
-after any first proof. [Linked Google and Telegram accounts](../../hosted/server/README.md#add-google-or-telegram-owner-sign-in)
-are alternative first proofs at `/admin/login`; both use the same second-factor policy.
+Passkey sign-in remains the default. An existing owner can
+[enable authenticator 2FA](../../hosted/server/README.md#require-an-authenticator-code)
+to require a code after a passkey sign-in and allow
+[linked Google and Telegram accounts](../../hosted/server/README.md#add-google-or-telegram-owner-sign-in)
+as alternative first proofs at `/admin/login`. Neither provider can sign in without the code.
 These options do not change customer or Desktop authentication.
 
 **First owner.** Provision the installation owner through an explicit server-local
@@ -1237,7 +1238,8 @@ The callback verifies the code and redirects with an HttpOnly one-use finish
 cookie. A same-origin POST consumes it within 45 seconds (and before the
 attempt expires). The callback itself never issues an owner session. The
 server stores keyed registration and subject tags, not upstream tokens; an
-OIDC session is bound to its active link rather than to a passkey.
+OIDC session is bound to its active link rather than to a passkey. Disabling 2FA
+suspends provider sign-in without removing the links.
 
 **Optional 2FA.** Enabling requires a recent passkey sign-in and a code from the
 new authenticator. Replacement requires both codes; disabling requires a code
@@ -1286,7 +1288,7 @@ Before exposing the panel, acceptance must establish:
   replayed challenges, and foreign/revoked credentials cannot establish a session.
 - Supported synced and device-bound passkeys work, including supported zero-counter
   behavior; key registration/revocation cannot cross users or elevate roles.
-- Both providers open only pre-linked owner accounts. Unlinked subjects, customer
+- Both providers require pre-linked owner accounts and active 2FA. Unlinked subjects, customer
   callbacks, wrong issuer/audience and replay never create an admin session.
 - With 2FA enabled, no method issues a session before the code succeeds. Wrong,
   expired or reused codes, including parallel submissions, cannot bypass it.
@@ -2234,9 +2236,8 @@ structured logs and the documented monitoring stack.
 | Installation owner | `/admin/usage?tab=errors`, detail at `/admin/usage/requests/{request_id}` | Authorized customer/key attribution, model/source, stage, attempt timeline, safe technical evidence and separate accounting state |
 | Installation owner | `/admin/operations` | Background jobs, refresh/payment/settlement/backup/storage incidents, alert state, diagnostics controls and runbooks |
 
-The owner Errors tab remains inside Usage, alongside the existing request/model/
-pool-member views. Do not add an eighth customer navigation section or expose the
-operator table to customers. Background incidents do not become fake inference
+The owner's Issues filter applies to the Usage list. The operator table is not
+exposed to customers. Background incidents do not become fake inference
 requests. Paired Desktop clients may read only safe request/error detail within
 their [Usage scope](#desktop-hosted-scope). Extended capture and its session
 administration remain web-owner-only; starting capture requires
@@ -2288,7 +2289,7 @@ safe reference.
 
 #### Owner errors list and request detail
 
-Default to the same seven-day UTC reporting window as Usage. The Errors tab shows
+Default to a seven-day UTC reporting window. The Issues filter shows
 one row per logical request with a known failed/incomplete outcome, unresolved
 outcome, or an accounting problem requiring attention. A completed request with
 failed settlement remains visible, with its successful execution clearly separate.
@@ -3544,8 +3545,7 @@ device cannot authorize any row.
 A verified local 2FA code or a passkey sign-in without 2FA covers five minutes
 in the same session. Recent verification does not slide on use. After it
 expires, verify a new authenticator code or sign in again with a passkey if
-2FA is off. Reauthentication never resubmits a command. An OIDC sign-in
-without local 2FA starts an owner session but is not recent verification.
+2FA is off. Reauthentication never resubmits a command.
 `/options` returns a stored command's `confirmation_id` and `method` or an
 existing receipt. Within three minutes, `/verify` takes `{}` for
 `recent_verification` or `{"code":"…"}` for `totp`, never a replacement command.

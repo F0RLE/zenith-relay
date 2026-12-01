@@ -1,9 +1,9 @@
 import { control, isUnixSeconds as time, isUuid as uuid, record } from "./control";
 import { readOperationCursorPage, type OperationPageFilter } from "./cursorPage";
+import { microUsdPerCent } from "./moneyInput";
 import { readRefund, refundAmount } from "./refunds";
 import { parseUnsignedDecimal } from "./wireDecimal";
 
-const usdCent = 10_000n;
 const label = (v: unknown): v is string => typeof v === "string" && v.trim() === v && [...v].length > 0 && [...v].length <= 64;
 const units = (v: unknown, max: bigint) => {
   const n = parseUnsignedDecimal(v, 11, max);
@@ -12,15 +12,10 @@ const units = (v: unknown, max: bigint) => {
 };
 const credit = (v: unknown) => {
   const n = units(v, 10_000_000_000n);
-  if (n === 0n || n % usdCent !== 0n) throw new Error("Invalid wallet credit");
+  if (n === 0n || n % microUsdPerCent !== 0n) throw new Error("Invalid wallet credit");
   return n;
 };
-const payable = (v: unknown) => units(v, 2_000_000n) * usdCent;
-
-export function parseCreditInput(text: string) {
-  const match = /^(\d{1,5})(?:[.,](\d{0,2}))?$/.exec(text.trim());
-  return match ? BigInt(match[1]!) * 1_000_000n + BigInt((match[2] ?? "").padEnd(2, "0")) * usdCent : null;
-}
+const payable = (v: unknown) => units(v, 2_000_000n) * microUsdPerCent;
 
 function method(v: unknown) {
   if (!record(v) || !uuid(v.id) || !label(v.label) || !Array.isArray(v.quick_credit_micro_usd) ||

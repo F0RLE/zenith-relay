@@ -56,15 +56,9 @@
   align-items: center;
   flex: 1 1 136px;
   min-width: min(136px, 100%);
-  gap: 6px;
 }
 
 .owner-connection-query .owner-resource-search { flex: 1; }
-.hosted-app .owner-connection-query > .relay-button.primary {
-  flex: none;
-  height: var(--connection-command-size);
-  min-height: var(--connection-command-size);
-}
 
 .hosted-app .owner-connection-toolbar .owner-resource-search > svg {
   left: auto;
@@ -146,23 +140,69 @@
 
 @container connection-controls (max-width: 540px) {
   .owner-connection-query { flex-basis: 100%; }
-  .hosted-app .owner-connection-query > .relay-button.primary {
-    justify-content: center;
-    width: var(--connection-command-size);
-    padding: 0;
-  }
-  .owner-connection-query > .relay-button.primary > span { display: none; }
 }
 
 @container connection-controls (max-width: 440px) {
-  .owner-connection-query:has(> .owner-resource-add) + .owner-connection-facets { flex: 1 1 0; }
-  .hosted-app .owner-connection-query:has(> .owner-resource-add) + .owner-connection-facets .option-trigger {
+  .owner-connection-facets:has(> .option-menu:only-child) { flex: 1 1 0; }
+  .hosted-app .owner-connection-facets:has(> .option-menu:only-child) .option-trigger {
     padding-inline: var(--space-1);
   }
-  .hosted-app .owner-connection-toolbar .owner-connection-query:has(> .owner-resource-add) ~ .owner-resource-tools { gap: 0; }
+  .hosted-app .owner-connection-toolbar .owner-connection-facets:has(> .option-menu:only-child) + .owner-resource-tools { gap: 0; }
   .hosted-app .owner-connection-controls .owner-resource-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .hosted-app .owner-connection-controls .owner-resource-summary > div:nth-child(odd) { border-inline-start: 0; }
   .hosted-app .owner-connection-controls .owner-resource-summary > div:nth-child(n+3) { border-block-start: 1px solid var(--border); }
+}
+
+@container connection-controls (max-width: 600px) {
+  .hosted-app .owner-connection-controls[data-layout="accounts"] .owner-connection-toolbar {
+    --selection-inset: calc(var(--connection-command-size) + 4px);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .owner-connection-controls[data-layout="accounts"] .owner-connection-toolbar > :is(.owner-resource-select, .owner-connection-command) {
+    grid-area: 1 / 1;
+  }
+  .owner-connection-controls[data-layout="accounts"] .owner-connection-toolbar > .owner-resource-select {
+    justify-self: start;
+    z-index: 1;
+  }
+  .hosted-app .owner-connection-controls[data-layout="accounts"] .owner-resource-filters {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(calc(3 * var(--connection-command-size)), 1fr);
+  }
+  .hosted-app .owner-connection-controls[data-layout="accounts"] .owner-resource-filters[inert] { display: none; }
+  .owner-connection-controls[data-layout="accounts"] .owner-connection-query {
+    grid-column: 1 / -1;
+    margin-inline-start: var(--selection-inset);
+  }
+  .owner-connection-controls[data-layout="accounts"] .owner-connection-selected { padding-inline-start: var(--selection-inset); }
+  .owner-connection-controls[data-layout="accounts"] .owner-connection-facets { display: contents; }
+  .hosted-app .owner-connection-controls[data-layout="accounts"] .owner-connection-facets .option-menu {
+    width: 100%;
+    max-width: none;
+  }
+  .hosted-app .owner-connection-controls[data-layout="accounts"] .option-trigger {
+    padding-inline: var(--space-2);
+    gap: var(--space-1);
+    line-height: 16px;
+  }
+  .owner-connection-controls[data-layout="accounts"] .option-trigger > .option-value {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .hosted-app .owner-connection-controls[data-layout="accounts"] .owner-resource-tools {
+    flex-wrap: nowrap;
+    gap: 0;
+  }
+}
+
+@container connection-controls (512px <= width <= 600px) {
+  .hosted-app .owner-connection-controls[data-layout="accounts"] .owner-resource-filters {
+    grid-template-columns: minmax(0, .8fr) minmax(0, 1fr) minmax(0, 1.2fr) auto;
+  }
 }
 
 @media (max-width: 639px), (pointer: coarse) {

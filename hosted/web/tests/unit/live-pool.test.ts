@@ -43,6 +43,14 @@ test("activity keeps observed IDs and includes work draining after a member leav
   expect(livePoolActivity(parsePoolActivity({ strategy: "automatic", member_order: [], items: [] }), members)).toMatchObject({ observed: true, total: 0, current: [] });
 });
 
+test("live pool health uses verified models, not admission or publishing", () => {
+  const { members } = inventoryForPool([
+    binding({ ready: false }), binding({ model: "not-admitted", admitted: false }),
+    binding({ source_id: other, ready: false, enabled: true }),
+  ]);
+  expect(members.map(member => [member.id, member.hasVerifiedModels])).toEqual([[source, true], [other, false]]);
+});
+
 test("invalid or repeated dispatch data fails closed", () => {
   const row = { source_id: source, source: "API source", model: "Fixture-text", requests: 1 };
   for (const view of [

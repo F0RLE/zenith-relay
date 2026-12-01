@@ -201,7 +201,7 @@ html:has(.landing-home[data-aligning-fragment]) { overflow-anchor: none; }
   .landing .key-primary:hover { background: var(--accent-hover); }
   .landing .landing-start:hover { background: #dce8c8; }
   .landing .landing-start:hover > svg { transform: translateX(2px); }
-  .landing-home :is(.landing-jump, .landing-top-link, .landing-footer-links a, .landing-official-price a):hover { text-decoration: underline; text-underline-offset: 5px; }
+  .landing-home :is(.landing-jump, .landing-top-link, .landing-footer-links a):hover { text-decoration: underline; text-underline-offset: 5px; }
 }
 @media (max-width: 1000px) {
   .landing-home { --landing-frame-gutter: 32px; --landing-hero-gutter: 32px; --landing-hero-top: 40px; }

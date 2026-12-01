@@ -268,7 +268,10 @@ async fn diagnostic_capacity_collision_drops_new_data_and_expiry_hides_old_data(
         a.current_receipt(ids.request).await["diagnostic"]["coverage"],
         "unavailable"
     );
-    db::prune_request_diagnostics(&runtime).await.unwrap();
+    sqlx::query("SELECT relay_hosted.prune_request_diagnostics()")
+        .execute(&runtime)
+        .await
+        .unwrap();
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM relay_hosted.request_diagnostics")
             .fetch_one(&f.admin)

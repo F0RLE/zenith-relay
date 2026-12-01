@@ -4,7 +4,8 @@ import { ControlError, observeControl } from "../../api/control";
 import type { readOwnerOverview } from "../../api/ownerSession";
 import { ownerLoginHref } from "../../api/ownerUsage";
 import { Dialog } from "../../components/Dialog";
-import { Cable, CircleAlert, CircleCheck, Cloud, Network, Pause, Pencil, RefreshCw } from "../../components/Icons";
+import { Cable, CircleAlert, CircleCheck, Cloud, Network, Pause, Pencil, RefreshCw, Search, Trash } from "../../components/Icons";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { OwnerConnectionsTab } from "../app/routes";
 import { ApiSourceIntake } from "./ApiSourceIntake";
@@ -65,7 +66,7 @@ export function SavedConnections({ session }: { session: Session }) {
   }, err => {
     if (err instanceof ControlError && err.status === 401) location.replace(ownerLoginHref(location));
     else { setFailed(true); setRefreshing(false); }
-  }, pollMs), [tab, view, after, retry, pollMs]);
+  }, { pollMs }), [tab, view, after, retry, pollMs]);
   const refresh = useCallback(() => { setRefreshing(true); setRetry(n => n + 1); }, []);
   const items = page?.items ?? [];
   const lifecycle = useSourceServing({ sources: items, csrf: session.csrf, stale: failed || refreshing || !page, refresh, focusTab });
@@ -80,6 +81,7 @@ export function SavedConnections({ session }: { session: Session }) {
   const source = overlay && "id" in overlay ? items.find(row => row.id === overlay.id) : undefined;
   const search = query.trim().toLocaleLowerCase(locale);
   const paged = !!(after || page?.next_after);
+  const filtered = Boolean(search) || filter !== "all";
   const canAddApiSource = session.connectionMethods.includes("api_key");
   function onSourceSaved() {
     if (after) go([]);
@@ -96,13 +98,15 @@ export function SavedConnections({ session }: { session: Session }) {
         filter === "outside" && item.serving && !item.serving.in_pool ||
         filter === "paused" && item.serving?.state === "paused" || filter === "revoked" && item.credential_state === "revoked");
   });
+  const desktopAction = <button className={`relay-button${canAddApiSource ? "" : " primary"}`} type="button"
+    aria-haspopup="dialog" onClick={() => setOverlay({ section: "desktop" })}>
+    <Cable aria-hidden="true" />{t("connections.desktop")}
+  </button>;
   return <div ref={root} className="saved-connections">
     <OwnerConnectionsHeader tab={tab} select={selectTab}
       accountActions={{ unavailable: "provider-accounts-unavailable", inspect: () => setOverlay({ section: "account-file" }) }}
-      action={(tab === "api" || proxies) && <button className={`relay-button${canAddApiSource ? "" : " primary"}`} type="button"
-          aria-haspopup="dialog" onClick={() => setOverlay({ section: "desktop" })}>
-          <Cable aria-hidden="true" />{t("connections.desktop")}
-        </button>} />
+      apiActions={<>{desktopAction}{canAddApiSource && <ApiSourceIntake csrf={session.csrf} onSaved={onSourceSaved} />}</>}
+      action={proxies && desktopAction} />
     {tab === "accounts" && <section className="owner-connection-state" aria-labelledby="provider-accounts-unavailable">
       <h2 id="provider-accounts-unavailable">{t("connections.accountOnboardingUnavailable")}</h2>
     </section>}
@@ -122,7 +126,6 @@ export function SavedConnections({ session }: { session: Session }) {
       ] : undefined}
       filters={proxies ? [] : [{ label: "connections.connectionState", value: filter, onChange: setFilter,
         options: filters.map(([value, label]) => ({ value, label: t(label) })) }]}
-      addAction={view === "api" && canAddApiSource && <ApiSourceIntake csrf={session.csrf} onSaved={onSourceSaved} />}
       tools={<>
         <button className="relay-icon-button" type="button" aria-label={t("connections.refreshConnections")}
           data-relay-tooltip={t("connections.refreshConnections")} aria-disabled={refreshing}
@@ -153,10 +156,11 @@ export function SavedConnections({ session }: { session: Session }) {
         refreshOnly={lifecycle.waiting(item) || !!item.serving?.draining}
         refresh={refresh} change={action => lifecycle.select(item, action)}
         edit={() => setOverlay({ section: "models", id: item.id })} purchase={() => setOverlay({ section: "purchase", id: item.id })} />
-    )}</div> : !failed && <p className={tab === "trash" ? "owner-trash-empty" : "owner-resource-empty"} role="status">{t(!page ? "unavailable.connecting" :
-      paged ? "connections.noResultsOnPage" : search || filter !== "all" ? "connections.noConnectionsFound"
-        : tab === "trash" ? "connections.trashIsEmpty" : proxies ? "connections.noProxyBindings" : "connections.noSavedConnections")}</p>)}
-    {proxies && page && !items.length && !search && !failed && <p className="form-note">{t("connections.proxyIntakeRequired")}</p>}
+    )}</div> : !failed && (!page ? <p className="form-note" role="status">{t("unavailable.connecting")}</p>
+      : <WorkspaceEmpty icon={paged || filtered ? Search : tab === "trash" ? Trash : proxies ? Network : Cloud}
+        title={t(paged ? "connections.noResultsOnPage" : filtered ? "connections.noConnectionsFound"
+          : tab === "trash" ? "connections.trashIsEmpty" : proxies ? "connections.noProxyBindings" : "connections.noSavedConnections")}
+        description={proxies && !items.length && !search ? t("connections.proxyIntakeRequired") : undefined} />))}
     {paged && <div className="catalog-actions saved-connections-pager">
       {after && <button className="key-button key-secondary" type="button" onClick={() => paginate(cursors.slice(0, -1))}>{t("pagination.previousPage")}</button>}
       {page?.next_after && <button className="key-button key-secondary" type="button" onClick={() => paginate([...cursors, page.next_after!])}>{t("pagination.nextPage")}</button>}

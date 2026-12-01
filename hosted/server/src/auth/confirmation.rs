@@ -117,7 +117,7 @@ pub(super) struct Pending<T> {
     command: T,
     factor: Option<Uuid>,
     code_required: bool,
-    checks_left: u8,
+    checks: totp::CodeChecks,
 }
 
 pub(super) trait OwnerAction {
@@ -255,7 +255,7 @@ pub(super) async fn start<T: StoredAction>(s: &App, tag: hmac::Tag, command: T) 
             command,
             factor,
             code_required,
-            checks_left: totp::CHECKS_PER_ATTEMPT,
+            checks: totp::CodeChecks::default(),
         },
     );
     let method = if code_required {
@@ -310,8 +310,7 @@ pub(super) async fn verify<T: StoredAction>(
         .take(id, &tag, Instant::now())
         .ok_or(VerifyError::Expired)?;
     let retry = |ctx: Context, mut pending: Pending<T>| {
-        pending.checks_left -= 1;
-        if pending.checks_left == 0 {
+        if !pending.checks.retry_after_failure() {
             return VerifyError::Response(totp::limited().into());
         }
         attempts.retain(id, ctx, pending);
@@ -487,16 +486,39 @@ pub(super) fn receipt(operation_id: Uuid) -> Response {
     http::success(json!({"applied":true,"operation_id":operation_id}))
 }
 
+pub(super) enum MutationRejection {
+    Missing,
+    Error(StatusCode, &'static str, &'static str),
+}
+
+impl MutationRejection {
+    pub(super) const fn conflict(code: &'static str, message: &'static str) -> Self {
+        Self::Error(StatusCode::CONFLICT, code, message)
+    }
+
+    pub(super) fn response(self) -> Response {
+        match self {
+            Self::Missing => http::not_found_response(),
+            Self::Error(status, code, message) => http::error(status, code, message),
+        }
+    }
+}
+
 pub(super) fn mutation_response(
-    code: &str,
+    result: sqlx::Result<String>,
     operation_id: Uuid,
     invalid: fn() -> Response,
+    rejection: impl FnOnce(&str) -> Option<MutationRejection>,
 ) -> Response {
-    match code {
-        "applied" => receipt(operation_id),
-        "denied" => denied(),
-        "invalid" => invalid(),
-        code => error(code).unwrap_or_else(unavailable),
+    match result.as_deref() {
+        Ok("applied") => receipt(operation_id),
+        Ok("denied") => denied(),
+        Ok("invalid") => invalid(),
+        Ok(code) => rejection(code)
+            .map(MutationRejection::response)
+            .or_else(|| error(code))
+            .unwrap_or_else(unavailable),
+        Err(_) => unavailable(),
     }
 }
 
@@ -590,7 +612,9 @@ mod tests {
         }
 
         let operation_id = Uuid::new_v4();
-        let applied = mutation_response("applied", operation_id, invalid);
+        let applied = mutation_response(Ok("applied".into()), operation_id, invalid, |_| {
+            panic!("standard receipt does not consult the endpoint")
+        });
         assert_eq!(applied.status(), StatusCode::OK);
         let body = to_bytes(applied.into_body(), 4096).await.unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
@@ -600,34 +624,50 @@ mod tests {
         );
 
         for (outcome, status, code) in [
-            ("denied", StatusCode::UNAUTHORIZED, "admin_unauthorized"),
-            ("invalid", StatusCode::BAD_REQUEST, "invalid_change"),
+            (Ok("denied"), StatusCode::UNAUTHORIZED, "admin_unauthorized"),
+            (Ok("invalid"), StatusCode::BAD_REQUEST, "invalid_change"),
             (
-                "fresh_required",
+                Ok("fresh_required"),
                 StatusCode::FORBIDDEN,
                 "owner_confirmation_required",
             ),
             (
-                "expired",
+                Ok("expired"),
                 StatusCode::CONFLICT,
                 "owner_confirmation_expired",
             ),
             (
-                "passkey_changed",
+                Ok("passkey_changed"),
                 StatusCode::CONFLICT,
                 "owner_confirmation_expired",
             ),
+            (Ok("missing"), StatusCode::NOT_FOUND, "not_found"),
+            (Ok("conflict"), StatusCode::CONFLICT, "resource_changed"),
             (
-                "unknown",
+                Ok("unknown"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "admin_unavailable",
+            ),
+            (
+                Err(sqlx::Error::RowNotFound),
                 StatusCode::SERVICE_UNAVAILABLE,
                 "admin_unavailable",
             ),
         ] {
-            let response = mutation_response(outcome, operation_id, invalid);
-            assert_eq!(response.status(), status, "{outcome}");
+            let response =
+                mutation_response(outcome.map(str::to_owned), operation_id, invalid, |code| {
+                    Some(match code {
+                        "missing" => MutationRejection::Missing,
+                        "conflict" => {
+                            MutationRejection::conflict("resource_changed", "Review the resource.")
+                        }
+                        _ => return None,
+                    })
+                });
+            assert_eq!(response.status(), status, "{code}");
             let body = to_bytes(response.into_body(), 4096).await.unwrap();
             let body: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body["error"]["code"].as_str(), Some(code), "{outcome}");
+            assert_eq!(body["error"]["code"].as_str(), Some(code));
         }
     }
 

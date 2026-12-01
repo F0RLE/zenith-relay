@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react";
+import { CreditCard, Search } from "../../components/Icons";
 import { OptionMenu } from "../../components/OptionMenu";
 import { Pagination } from "../../components/Pagination";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useFormatters } from "../../i18n/format";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { inUsagePeriod, usagePeriods } from "../usage/period";
@@ -38,7 +40,8 @@ export function BillingHistory({ operations, asOf }: { operations: PaymentOperat
         <tbody>{rows.slice((current - 1) * paymentsPerPage, current * paymentsPerPage).map(operation => <tr key={operation.id}>
           <td>{formatTime(operation.at)}</td><td>{localize(operation.kind)}</td>
           <td>{localize(operation.status)}</td><td>{operation.amount > 0n && "+"}{formatUsd(operation.amount)}</td>
-        </tr>)}</tbody></table> : <div className="payment-empty">{t(operations.length ? "billing.noPaymentsFound" : "billing.noPaymentsYet")}</div>}
+        </tr>)}</tbody></table> : <WorkspaceEmpty compact icon={operations.length ? Search : CreditCard}
+          title={t(operations.length ? "billing.noPaymentsFound" : "billing.noPaymentsYet")} />}
     </div>
     <Pagination label={t("billing.paymentPages")} count={rows.length} page={current} size={paymentsPerPage} onPage={setPage} />
   </section>;

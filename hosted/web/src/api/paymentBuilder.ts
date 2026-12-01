@@ -1,4 +1,4 @@
-import { parseCreditInput } from "./checkout";
+import { microUsdPerCent, parseCreditInput } from "./moneyInput";
 import { confirmPaymentAction } from "./ownerSession";
 import { control, isUnixSeconds, isUuid as uuid, record } from "./control";
 
@@ -25,7 +25,7 @@ function validAmounts(min: number, quick: number[], custom: boolean) {
 }
 
 export function checkoutSettings(minimum: string, presets: string, custom: boolean, limit: string) {
-  const minor = (text: string) => Number((parseCreditInput(text) ?? -10_000n) / 10_000n);
+  const minor = (text: string) => Number((parseCreditInput(text) ?? -microUsdPerCent) / microUsdPerCent);
   const min = minor(minimum), quick = presets.trim().split(/[\s;]+/).filter(Boolean).map(minor);
   return validAmounts(min, quick, custom) && /^(?:[1-9]|10)$/.test(limit)
     ? { minimum_credit_minor: min, quick_amounts: quick, custom_amount: custom, open_limit: Number(limit) }

@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import type { Locator, Page } from "@playwright/test";
 import { previewModels } from "../../src/preview/models";
-import { formatModelPrice, pricePresentation, selectedModelVariant } from "../../src/features/models/model";
+import { formatModelPrice, pricePresentation, selectedModelVariant, type CustomerModel } from "../../src/features/models/model";
 
 const catalog = (page: Page) => page.locator(".customer-models-page:visible");
 const modelRow = (page: Page, id: string) => catalog(page).locator(`.price-row[data-model-id="${id}"]`);
@@ -292,6 +292,37 @@ test("customer catalog preserves the published rates and model information", asy
   await page.mouse.move(0, 0);
   await page.screenshot({ path: testInfo.outputPath("models-customer.png") });
   expect(errors).toEqual([]);
+});
+
+test("customer catalog reflects empty, free and partially priced publications", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== "desktop-light", "Catalog data contract.");
+  const models = catalog(page);
+  let publications: CustomerModel[] = [];
+  await page.route(/\/src\/preview\/snapshot\.ts(?:\?.*)?$/, async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: `${await response.text()}\npreviewSnapshot.models = ${JSON.stringify(publications)};` });
+  });
+  await page.goto(workspacePreview);
+  await expect(models.getByRole("status")).toHaveText("Опубликованных моделей пока нет");
+  await expect(models.getByRole("table")).toHaveCount(0);
+
+  const ungrouped = { description: "", protocols: [], revision: "catalog-test", contextTokens: null };
+  publications = [
+    { ...ungrouped, id: "Z-free", name: "<Free>", rates: { input: "0", output: null } },
+    { ...ungrouped, id: "A-quoted", name: "Quoted", rates: { input: "0.4", output: "1.2" },
+      comparison: { officialRates: { input: "2" }, savingsPercent: { input: 73.125, output: 98 } } },
+    { ...ungrouped, id: "z-reference", name: "Reference", rates: { input: "0.4" },
+      comparison: { officialRates: { input: "2" } } },
+  ];
+  await page.reload();
+  await expect.poll(() => models.locator(".price-row").evaluateAll(rows => rows.map(row => row.getAttribute("data-model-id"))))
+    .toEqual(publications.map(model => model.id));
+  await expect(models.getByRole("combobox")).toHaveCount(0);
+  await expect(modelRow(page, "Z-free").getByText("<Free>", { exact: true })).toBeVisible();
+  await expect(modelRow(page, "Z-free").locator(".price-retail .price-pair")).toHaveText("$0,00 / —");
+  await expect(modelRow(page, "A-quoted").locator(".price-discount")).toHaveText("-73,125 % вход");
+  await expect(modelRow(page, "z-reference").locator('.price-official [data-rate="input"]')).toHaveText("$2,00");
+  await expect(modelRow(page, "z-reference").locator(".price-discount")).toHaveCount(0);
 });
 
 test("model pages keep publisher order and align the price slashes", async ({ page }, testInfo) => {

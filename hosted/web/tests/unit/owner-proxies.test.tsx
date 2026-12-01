@@ -56,7 +56,7 @@ describe("admin proxy preview and safe summaries", () => {
   });
 
   test("an unmeasured proxy is not shown as healthy, located or measured", () => {
-    const html = renderToStaticMarkup(<LocaleProvider><OwnerProxies entries={[{ ...proxy("first"), endpoint: "http://demo-user:demo-pass@proxy.example:8080" }]} accounts={[]} onChange={() => {}} active importOpen={false} onImportClose={() => {}} onImport={() => {}} /></LocaleProvider>);
+    const html = renderToStaticMarkup(<LocaleProvider><OwnerProxies entries={[{ ...proxy("first"), endpoint: "http://demo-user:demo-pass@proxy.example:8080" }]} accounts={[]} onChange={() => {}} active importOpen={false} onImportClose={() => {}} /></LocaleProvider>);
     expect(html).toContain("Not checked");
     expect(html).not.toContain("Connection verified");
     expect(html).not.toContain("demo-user");

@@ -5,8 +5,9 @@ import { finishCustomerTotp, securityError } from "../../api/customerSecurity";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
 import { customerKeysLoginPath, customerKeysPath, customerPages, customerProfileAnchor, type CustomerPage } from "../app/routes";
+import { useReloadOnPageRestore } from "../app/useReloadOnPageRestore";
 import { CustomerSignIn } from "./CustomerSignIn";
-import { EntryFrame } from "./EntryFrame";
+import { EntryFrame, PendingSessionEntry } from "./EntryFrame";
 import { CustomerWorkspace } from "./CustomerWorkspace";
 import { TotpPrompt } from "./TotpPrompt";
 
@@ -33,10 +34,8 @@ export function CustomerEntry({ methods, login, page, support, initialAccount, r
   useEffect(() => {
     if (location.hash && !totp && (login || page !== "profile" || !customerProfileAnchor(new URL(location.href))))
       history.replaceState(null, "", location.pathname + location.search);
-    const restore = (e: PageTransitionEvent) => { if (e.persisted) location.reload(); };
-    window.addEventListener("pageshow", restore);
-    return () => window.removeEventListener("pageshow", restore);
   }, []);
+  useReloadOnPageRestore();
   useEffect(() => {
     if (login || (initialAccount !== undefined && reload === 0)) return;
     const c = new AbortController();
@@ -83,13 +82,6 @@ export function CustomerEntry({ methods, login, page, support, initialAccount, r
       referralsEnabled={referralsEnabled} initialProblem={signInProblem} />
   </EntryFrame>;
 
-  return <EntryFrame title={title}>
-    <h1>{title}</h1>
-    {problem ? <>
-      <p role="alert">{t("unavailable.server")}</p>
-      <button type="button" className="key-button key-secondary" onClick={() => {
-        setProblem(false); setReload(n => n + 1);
-      }}>{t("common.retry")}</button>
-    </> : <p role="status">{t("unavailable.connecting")}</p>}
-  </EntryFrame>;
+  return <PendingSessionEntry title={title} failed={problem}
+    retry={() => { setProblem(false); setReload(n => n + 1); }} />;
 }

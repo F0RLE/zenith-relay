@@ -8,8 +8,8 @@ async function expectConsistentIcons(page: Page) {
     const svg = element as SVGSVGElement, style = getComputedStyle(svg), geometry = svg.getBBox();
     return { name: svg.dataset.icon, width: parseFloat(style.width), height: parseFloat(style.height),
       stroke: style.strokeWidth, fill: style.fill, hidden: svg.getAttribute("aria-hidden"),
-      noticeEmpty: !!svg.closest(".owner-notices-empty"),
-      proxyEmpty: !!svg.closest(".owner-proxy-empty"),
+      empty: svg.matches(".workspace-empty-copy > .relay-icon"),
+      accountRouteChevron: svg.matches(".owner-account-route-trigger > svg[data-icon='chevron-down']"),
       role: svg.getAttribute("role"), label: svg.getAttribute("aria-label"),
       vector: getComputedStyle(svg.firstElementChild!).vectorEffect,
       inside: geometry.width > 0 && geometry.height > 0 && geometry.x >= 0 && geometry.y >= 0 && geometry.x + geometry.width <= 20 && geometry.y + geometry.height <= 20 };
@@ -17,8 +17,8 @@ async function expectConsistentIcons(page: Page) {
   expect(glyphs.length).toBeGreaterThan(0);
   for (const glyph of glyphs) {
     expect(glyph.height, glyph.name).toBe(glyph.width);
-    if (glyph.noticeEmpty) expect(glyph.width, glyph.name).toBe(24);
-    else if (glyph.proxyEmpty) expect(glyph.width, glyph.name).toBe(28);
+    if (glyph.empty) expect(glyph.width, glyph.name).toBe(24);
+    else if (glyph.accountRouteChevron) expect(glyph.width, glyph.name).toBe(12);
     else expect([14, 16, 18, 20], glyph.name).toContain(glyph.width);
     expect(glyph.stroke, glyph.name).toBe("1.5px");
     expect(glyph.fill, glyph.name).toBe("none");

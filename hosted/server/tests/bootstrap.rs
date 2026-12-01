@@ -3,10 +3,6 @@ mod owner;
 #[allow(dead_code)]
 #[path = "support/partial_text.rs"]
 mod partial_text;
-#[path = "support/prerelease_migrations.rs"]
-mod prerelease;
-#[path = "support/purchase_budget_upgrade.rs"]
-mod purchase_budget_upgrade;
 mod support;
 #[path = "support/vault.rs"]
 mod vault;
@@ -91,7 +87,6 @@ async fn empty_install_restart_and_fail_closed() {
             .success()
     );
     let migrate = || c.cli(MIGRATOR, &cfg).arg("migrate").spawn().unwrap();
-    let previous_id = verify_prerelease_history(&c, &bootstrap, &config, &cfg, &origin).await;
     let mut gate = bootstrap.acquire().await.unwrap();
     gate.close_on_drop();
     gate.lock().await.unwrap();
@@ -128,7 +123,6 @@ async fn empty_install_restart_and_fail_closed() {
     };
     let original = identity().await.unwrap();
     assert_eq!(original.len(), 1);
-    assert_ne!(original[0].0, previous_id);
     assert!(Uuid::parse_str(&original[0].0).is_ok());
     assert_eq!((&*original[0].1, original[0].2), ("setup", 1));
     let target = verify_upgrade_plan(&bootstrap, &origin).await;
@@ -681,164 +675,6 @@ async fn verify_control_slots(c: &Cluster, cfg: &Path, origin: &str, http: &Clie
     }
 }
 
-async fn verify_prerelease_history(
-    cluster: &Cluster,
-    bootstrap: &PgPool,
-    config: &Config,
-    cfg: &Path,
-    origin: &str,
-) -> String {
-    sqlx::query("CREATE DATABASE fixture_prerelease OWNER fixture_migrator")
-        .execute(bootstrap)
-        .await
-        .unwrap();
-    let dsn = cluster
-        .dsn(MIGRATOR)
-        .replace("/postgres?", "/fixture_prerelease?");
-    let previous = db::connect(config, &dsn).await.unwrap();
-    let migrations = prerelease::migrations();
-    let mut conn = previous.acquire().await.unwrap();
-    sqlx::query("SELECT set_config('relay_hosted.initial_public_origin', $1, false)")
-        .bind(origin)
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    migrations.run_to(1, &mut *conn).await.unwrap();
-    drop(conn);
-    let identity = || {
-        sqlx::query_scalar::<_, String>("SELECT id::text FROM relay_hosted.installations")
-            .fetch_one(&previous)
-    };
-    let previous_id = identity().await.unwrap();
-    let history = || {
-        sqlx::query_as::<_, (i64, bool, Vec<u8>)>(
-            "SELECT version,success,checksum FROM relay_hosted._sqlx_migrations ORDER BY version",
-        )
-        .fetch_all(&previous)
-    };
-    let original_history = history().await.unwrap();
-    assert_eq!(original_history.len(), 1);
-    assert_eq!(
-        db::upgrade_plan(&previous, origin).await,
-        Err("migration history does not match this binary")
-    );
-    assert_eq!(
-        db::migrate(&previous, origin).await,
-        Err("migration failed")
-    );
-    assert_eq!(history().await.unwrap(), original_history);
-
-    migrations.run_to(19, &previous).await.unwrap();
-    let (item, offer, draft) = legacy_text_listing(&previous).await;
-    purchase_budget_upgrade::seed_legacy(&previous, offer).await;
-    migrations.run_to(20, &previous).await.unwrap();
-    let late_purchase = purchase_budget_upgrade::seed_priced(&previous, item, offer).await;
-    migrations.run_to(23, &previous).await.unwrap();
-    let retained = purchase_budget_upgrade::seed_late_usage(&previous, offer).await;
-    migrations.run_to(33, &previous).await.unwrap();
-    let legacy_method: Uuid = sqlx::query_scalar(
-        "WITH merchant AS (
-            INSERT INTO relay_hosted.merchant_bindings(provider_id,environment,merchant_identity)
-            VALUES ('fixture','sandbox','legacy-checkout') RETURNING id
-         )
-         INSERT INTO relay_hosted.checkout_methods(merchant_binding_id,method_code,label,position,
-            min_credit_minor,max_credit_minor,fee_minor)
-         SELECT id,'card','Legacy card',0,1000,2000,50 FROM merchant RETURNING id",
-    )
-    .fetch_one(&previous)
-    .await
-    .unwrap();
-    migrations.run_to(35, &previous).await.unwrap();
-    let checkpoint = legacy_wallet(&previous, retained.0).await;
-    migrations.run(&previous).await.unwrap();
-    let migrated_history = history().await.unwrap();
-    let profile = cluster.role_file("prerelease_profile");
-    fs::write(&profile, dsn).unwrap();
-    assert_eq!(
-        db::check_installation(&previous, origin).await,
-        Err(db::InstallationError::Incompatible)
-    );
-    let mismatch = db::upgrade_plan(&previous, origin).await.unwrap_err();
-    assert!(matches!(
-        mismatch,
-        "database schema is newer than this binary"
-            | "migration history does not match this binary"
-    ));
-    for (command, reason) in [("upgrade-check", mismatch), ("migrate", "migration failed")] {
-        let refused = cluster
-            .cli(MIGRATOR, cfg)
-            .env("ZENITH_RELAY_HOSTED_DATABASE_URL_FILE", &profile)
-            .arg(command)
-            .output()
-            .unwrap();
-        assert!(
-            !refused.status.success(),
-            "{command} accepted prerelease history"
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&refused.stderr).trim(),
-            format!("relay-hosted: {reason}")
-        );
-    }
-    assert_eq!(history().await.unwrap(), migrated_history);
-    assert_eq!(legacy_wallet(&previous, retained.0).await, checkpoint);
-    let (reserve, ledger): (i64, bool) = sqlx::query_as(
-        "SELECT w.refund_reserved_micro_usd,EXISTS(SELECT FROM relay_hosted.ledger_accounts a
-             WHERE a.workspace_id=w.workspace_id AND a.account_kind='customer_refund_reserved')
-         FROM relay_hosted.wallets w WHERE w.workspace_id=$1",
-    )
-    .bind(retained.0)
-    .fetch_one(&previous)
-    .await
-    .unwrap();
-    assert_eq!((reserve, ledger), (0, true));
-    let legacy_terms: (String, i32, i32, bool) = sqlx::query_as(
-        "SELECT fee_payer,fee_minor,merchant_fee_minor,disabled_at IS NULL
-        FROM relay_hosted.checkout_methods WHERE id=$1",
-    )
-    .bind(legacy_method)
-    .fetch_one(&previous)
-    .await
-    .unwrap();
-    assert_eq!(legacy_terms, ("customer".into(), 50, 0, true));
-    let rule: (bool, bool, i64, Option<i64>, Uuid, Value) = sqlx::query_as(
-        "SELECT admitted,enabled,revision,purchase_revision,last_offer,draft FROM relay_hosted.text_model_rules WHERE id=$1",
-    )
-    .bind(item)
-    .fetch_one(&previous)
-    .await
-    .unwrap();
-    assert_eq!(rule, (true, false, 4, None, offer, draft));
-    let publications: Vec<(String, String, i64, Uuid, bool, Option<Uuid>)> = sqlx::query_as(
-        "SELECT installation_id::text,model,revision,terms_offer_id,enabled,operation_id
-         FROM relay_hosted.text_publication_revisions",
-    )
-    .fetch_all(&previous)
-    .await
-    .unwrap();
-    assert_eq!(
-        publications,
-        vec![(
-            previous_id.clone(),
-            "fixture-legacy".into(),
-            1,
-            offer,
-            false,
-            None
-        )]
-    );
-    let listed: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM relay_hosted.active_text_listings)")
-            .fetch_one(&previous)
-            .await
-            .unwrap();
-    assert!(!listed);
-    assert_eq!(identity().await.unwrap(), previous_id);
-    purchase_budget_upgrade::check(&previous, origin, offer, late_purchase).await;
-    purchase_budget_upgrade::check_late_usage(&previous, retained).await;
-    previous_id
-}
-
 async fn verify_upgrade_plan(db: &PgPool, origin: &str) -> i64 {
     let plan = db::upgrade_plan(db, origin).await.unwrap();
     assert_eq!(plan.installed, plan.target);
@@ -880,13 +716,16 @@ async fn verify_upgrade_plan(db: &PgPool, origin: &str) -> i64 {
         db::check_installation(db, origin).await,
         Err(db::InstallationError::Incompatible)
     );
-    let (description, installed_on, execution_time): (String, String, i64) = sqlx::query_as(
-        "DELETE FROM relay_hosted._sqlx_migrations WHERE version=1
-         RETURNING description,installed_on::text,execution_time",
-    )
-    .fetch_one(db)
-    .await
-    .unwrap();
+    assert_eq!(db::migrate(db, origin).await, Err("migration failed"));
+    let (description, installed_on, execution_time, unchanged): (String, String, i64, bool) =
+        sqlx::query_as(
+            "DELETE FROM relay_hosted._sqlx_migrations WHERE version=1
+             RETURNING description,installed_on::text,execution_time,checksum='\\x01'",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert!(unchanged);
     assert_eq!(
         db::upgrade_plan(db, origin).await,
         Err(if plan.target == 1 {
@@ -908,51 +747,28 @@ async fn verify_upgrade_plan(db: &PgPool, origin: &str) -> i64 {
     .await
     .unwrap();
     assert_eq!(db::upgrade_plan(db, origin).await.unwrap(), plan);
-    plan.target
-}
-
-async fn legacy_wallet(db: &PgPool, workspace: Uuid) -> (i64, i64, i64, Uuid) {
-    sqlx::query_as(
-        "SELECT w.available_micro_usd,w.reserved_micro_usd,w.revision,j.id
-         FROM relay_hosted.wallets w JOIN relay_hosted.journal_transactions j USING(workspace_id)
-         WHERE w.workspace_id=$1 AND j.operation_kind='payment_credit'",
+    let newer = plan.target + 1;
+    sqlx::query(
+        "INSERT INTO relay_hosted._sqlx_migrations
+         (version,description,success,checksum,execution_time)
+         VALUES ($1,'fixture later version',true,'\\x02',0)",
     )
-    .bind(workspace)
-    .fetch_one(db)
-    .await
-    .unwrap()
-}
-
-async fn legacy_text_listing(db: &PgPool) -> (Uuid, Uuid, Value) {
-    sqlx::raw_sql(
-        "WITH actor AS (INSERT INTO relay_hosted.users(id) VALUES(gen_random_uuid()) RETURNING id),
-         owner AS (INSERT INTO relay_hosted.admin_assignments(user_id,role) SELECT id,'owner' FROM actor RETURNING user_id),
-         issuer AS (INSERT INTO relay_hosted.identity_providers VALUES
-             (gen_random_uuid(),'https://identity.example','fixture',decode(repeat('01',32),'hex')) RETURNING id),
-         scope AS (INSERT INTO relay_hosted.configuration_revisions SELECT gen_random_uuid(),2,1,'qualification',
-             'verify_customer_access',owner.user_id,issuer.id,ARRAY[gen_random_uuid()],now(),now()+interval '1 hour'
-             FROM owner,issuer RETURNING id)
-         UPDATE relay_hosted.service_control SET mode='qualification',revision=2,qualification_scope_ref=(SELECT id FROM scope);
-         INSERT INTO relay_hosted.vault_bindings SELECT id,1,decode(repeat('02',32),'hex') FROM relay_hosted.installations;
-         INSERT INTO relay_hosted.connection_secret_slots SELECT installation_id,gen_random_uuid(),'provider',1,
-             gen_random_uuid(),decode(repeat('03',32),'hex') FROM relay_hosted.vault_bindings;
-         INSERT INTO relay_hosted.text_inventory(id,scope_id,source_id,provider_revision,proxy_revision,uses_proxy,
-             base_url,model,source_label,max_input_bytes,max_output_tokens,tokens_per_byte,overhead_tokens,close_after_s,valid_until)
-         SELECT gen_random_uuid(),s.qualification_scope_ref,v.connection_id,1,0,false,'http://127.0.0.1:38888/v1',
-             'fixture-legacy','Fixture',4000,64,1,0,65,now()+interval '30 minutes'
-         FROM relay_hosted.connection_secret_slots v JOIN relay_hosted.service_control s USING(installation_id);
-         INSERT INTO relay_hosted.text_offers(id,inventory_id,scope_id,source_id,provider_revision,base_url,model,revision,
-             max_input_bytes,max_output_tokens,tokens_per_byte,overhead_tokens,input_rate,cached_rate,output_rate,close_after_s)
-         SELECT gen_random_uuid(),id,scope_id,source_id,provider_revision,base_url,model,1,max_input_bytes,max_output_tokens,
-             tokens_per_byte,overhead_tokens,0,0,0,close_after_s FROM relay_hosted.text_inventory;
-         INSERT INTO relay_hosted.text_model_rules(id,scope_id,model,revision,admitted,draft,last_offer,enabled,first_live_revision)
-         SELECT inventory_id,scope_id,model,3,true,relay_hosted.text_rates(o),id,true,revision FROM relay_hosted.text_offers o;",
-    )
+    .bind(newer)
     .execute(db)
     .await
     .unwrap();
-    sqlx::query_as("SELECT l.item,l.id,relay_hosted.text_rates(o) FROM relay_hosted.active_text_listings l JOIN relay_hosted.text_offers o USING(id)")
-        .fetch_one(db)
+    assert_eq!(
+        db::upgrade_plan(db, origin).await,
+        Err("database schema is newer than this binary")
+    );
+    assert_eq!(
+        db::check_installation(db, origin).await,
+        Err(db::InstallationError::Incompatible)
+    );
+    sqlx::query("DELETE FROM relay_hosted._sqlx_migrations WHERE version=$1")
+        .bind(newer)
+        .execute(db)
         .await
-        .unwrap()
+        .unwrap();
+    plan.target
 }

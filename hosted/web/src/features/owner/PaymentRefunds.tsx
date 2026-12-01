@@ -3,10 +3,11 @@ import { ControlError, uuidText } from "../../api/control";
 import { customerCasePath } from "../../api/customerAccess";
 import { OwnerConfirmationCancelled, ownerConfirmationMessage, type readOwnerOverview } from "../../api/ownerSession";
 import { readRefundCases, refundLabels, reviewRefund, type RefundAction } from "../../api/refunds";
-import { RefreshCw } from "../../components/Icons";
+import { CreditCard, RefreshCw } from "../../components/Icons";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useLocale } from "../../i18n/LocaleProvider";
+import { useFormatters } from "../../i18n/format";
 import type { MessageKey } from "../../i18n/types";
-import { formatMoney } from "../../i18n/values";
 import "../billing/refunds.css";
 
 type Session = Awaited<ReturnType<typeof readOwnerOverview>>;
@@ -18,7 +19,8 @@ const problems: Record<string, MessageKey> = {
 };
 
 export function PaymentRefunds({ session }: { session: Session }) {
-  const { t, locale } = useLocale();
+  const { t } = useLocale();
+  const { formatMoney, formatUtcMinute } = useFormatters();
   const payment = new URLSearchParams(location.search).get("payment_id");
   const valid = payment === null || uuidText.test(payment);
   const [before, setBefore] = useState<string>();
@@ -65,7 +67,6 @@ export function PaymentRefunds({ session }: { session: Session }) {
     }, true);
   }
 
-  const date = new Intl.DateTimeFormat(locale, { timeZone: "UTC", dateStyle: "medium", timeStyle: "short" });
   return <section className="owner-refunds" aria-label={t("refund.title")} aria-busy={busy || (!page && !problem && valid)}>
     <div className="owner-refund-header">
       <h2 ref={heading} tabIndex={-1}>{t("refund.requests")}</h2>
@@ -76,9 +77,9 @@ export function PaymentRefunds({ session }: { session: Session }) {
     {payment !== null && <a className="entry-account-link" href="/admin/payments">{t("refund.all")}</a>}
     {problem && <span className="refund-problem" role="alert">{t(problem)}</span>}
     {!page && valid && !problem && <p role="status">{t("unavailable.connecting")}</p>}
-    {page && !page.items.length && <p>{t("refund.empty")}</p>}
+    {page && !page.items.length && <WorkspaceEmpty icon={CreditCard} title={t("refund.empty")} />}
     {!!page?.items.length && <ul className="own-key-list">{page.items.map(r => {
-      const amount = `${formatMoney(r.amount, 2, locale)} USD`;
+      const amount = `${formatMoney(r.amount, 2)} USD`;
       const selected = confirm?.id === r.id ? confirm : undefined;
       const start = (action: RefundAction) => {
         setProblem(undefined); setConfirm({ id: r.id, action, operation: crypto.randomUUID() });
@@ -86,7 +87,7 @@ export function PaymentRefunds({ session }: { session: Session }) {
       return <li key={r.id}>
         <div className="own-key-detail">
           <strong>{r.label}</strong>
-          <span>{date.format(r.at * 1000)} UTC</span>
+          <span>{formatUtcMinute(r.at)}</span>
           <a className="entry-account-link refund-id" href={"/admin/payments?payment_id=" + r.paymentId}>{r.paymentId}</a>
           <a className="entry-account-link" href={customerCasePath(r.workspace)}
             aria-label={t("access.openCase", { id: r.workspace })}>{t("access.case")}</a>

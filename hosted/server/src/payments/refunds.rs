@@ -1,6 +1,6 @@
 //! Private voluntary refunds: issue after a durable claim; recover by lookup.
+use super::{claim_merchant_operation, merchant_observation};
 use sqlx::PgPool;
-use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(sqlx::FromRow)]
@@ -42,26 +42,23 @@ pub enum RefundError {
     Mismatch,
 }
 
-const MERCHANT_TIMEOUT: Duration = Duration::from_secs(10);
-
 pub async fn submit_next<A: RefundAdapter>(
     worker: &PgPool,
     adapter: &A,
 ) -> Result<Option<Uuid>, RefundError> {
     let binding = adapter.binding();
-    let mut tx = worker.begin().await.map_err(|_| RefundError::Storage)?;
-    let refund = sqlx::query_as("SELECT * FROM relay_hosted.claim_payment_refund($1)")
-        .bind(binding)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|_| RefundError::Storage)?;
-    tx.commit().await.map_err(|_| RefundError::Storage)?;
-    let Some(refund): Option<AuthorizedRefund> = refund else {
+    let Some(refund): Option<AuthorizedRefund> = claim_merchant_operation(
+        worker,
+        "SELECT * FROM relay_hosted.claim_payment_refund($1)",
+        binding,
+    )
+    .await
+    .map_err(|_| RefundError::Storage)?
+    else {
         return Ok(None);
     };
-    let observation = tokio::time::timeout(MERCHANT_TIMEOUT, adapter.submit(&refund))
-        .await
-        .unwrap_or(RefundObservation::Uncertain);
+    let observation =
+        merchant_observation(adapter.submit(&refund), RefundObservation::Uncertain).await;
     record(worker, binding, &refund, observation).await?;
     Ok(Some(refund.id))
 }
@@ -98,9 +95,8 @@ pub async fn reconcile<A: RefundAdapter>(
     if refund.terminal {
         return Ok(());
     }
-    let observation = tokio::time::timeout(MERCHANT_TIMEOUT, adapter.lookup(&refund))
-        .await
-        .unwrap_or(RefundObservation::Uncertain);
+    let observation =
+        merchant_observation(adapter.lookup(&refund), RefundObservation::Uncertain).await;
     record(worker, binding, &refund, observation).await
 }
 

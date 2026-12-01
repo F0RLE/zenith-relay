@@ -85,7 +85,7 @@ test("clearing selection restores filters and bulk actions return focus without 
   await grid.getByRole("checkbox").check();
   await controls.getByRole("button", { name: "Убрать из пула", exact: true }).click();
   await expect(search).toBeFocused();
-  await expect(grid.getByRole("article")).toHaveAttribute("data-status", "idle");
+  await expect(grid.getByRole("article")).toHaveAttribute("data-in-pool", "false");
   expect(await controls.evaluate(el => el.clientHeight)).toBe(height);
 });
 
@@ -94,7 +94,8 @@ test("selection uses the Desktop fill regardless of membership and preserves sta
   const cards = page.locator(".owner-resource-grid:visible article");
   const outside = cards.nth(1);
   await outside.getByRole("button", { name: "Убрать из пула", exact: true }).click();
-  await expect(outside).toHaveAttribute("data-status", "idle");
+  await expect(outside).toHaveAttribute("data-in-pool", "false");
+  await expect(outside).toHaveAttribute("data-status", "ready");
   const identity = await cards.locator(".owner-resource-icon").evaluateAll(icons => icons.map(icon => ({ background: getComputedStyle(icon).backgroundColor, color: getComputedStyle(icon).color })));
   await page.locator(".owner-resource-controls:visible").getByRole("checkbox").check();
   const selected = await cards.evaluateAll(items => items.map(card => ({ background: getComputedStyle(card).backgroundColor, border: getComputedStyle(card).borderColor })));

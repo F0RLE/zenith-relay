@@ -267,12 +267,6 @@
 .owner-catalog-backups input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
 .owner-catalog-risk { display: grid; gap: 3px; overflow-wrap: anywhere; color: var(--secondary); font-size: 13px; }
 .owner-catalog-risk strong { color: var(--warning); font-weight: 550; }
-.owner-catalog-empty {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
-  padding: 16px var(--catalog-inset, 20px); border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
-}
-.owner-catalog-frame > .owner-catalog-empty { border: 0; border-radius: 0; }
-.owner-catalog-empty > p { margin: 0; color: var(--secondary); }
 .owner-catalog-loading { display: grid; gap: 8px; width: min(100%, 24rem); }
 .owner-catalog-loading i { height: 14px; background: var(--border); border-radius: 6px; }
 .owner-catalog-loading i:last-child { width: 65%; }

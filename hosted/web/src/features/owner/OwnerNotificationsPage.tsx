@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { noticeFields } from "../../api/notices";
 import { Bell, Plus } from "../../components/Icons";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { NoticeBody } from "../notifications/NoticeBody";
 import { NoticeFields } from "./NoticeFields";
@@ -55,7 +56,8 @@ export function OwnerNotificationsPage() {
             <button type="button" className="relay-button primary" disabled aria-describedby="owner-notice-delivery">{t("ownerNotices.send")}</button>
           </div>
         </div>
-      </form> : drafts.length === 0 ? <div className="owner-notices-empty"><Bell aria-hidden="true" /><h2>{t("ownerNotices.empty")}</h2></div> : <ul className="owner-notice-list" aria-label={t("ownerNotices.drafts")}>
+      </form> : drafts.length === 0 ? <WorkspaceEmpty heading icon={Bell} title={t("ownerNotices.empty")} />
+        : <ul className="owner-notice-list" aria-label={t("ownerNotices.drafts")}>
         {drafts.map(draft => <li key={draft.id}>
           <article className="owner-notice-row" aria-label={draft.title}>
             <div className="owner-notice-copy"><h2 dir="auto">{draft.title}</h2><NoticeBody message={draft.message} /><span className="owner-notice-draft-label">{t("ownerNotices.draft")}</span></div>

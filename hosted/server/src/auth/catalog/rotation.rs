@@ -57,7 +57,7 @@ pub(in crate::auth) async fn read(
     {
         Ok(view) if view.get("error").is_none() => http::success(view),
         Ok(view) if view["error"] == "missing" => http::not_found().await,
-        Ok(_) => capacity(),
+        Ok(_) => CAPACITY.response(),
         Err(response) => response.into_response(),
     }
 }
@@ -71,10 +71,18 @@ pub(in crate::auth) async fn change(
         cmd.valid().then_some(cmd)
     })
     .await?;
-    Ok(respond(
-        cmd.query(&s, &tag).fetch_one(&s.pool).await,
-        cmd.operation_id,
-    ))
+    let result = cmd.query(&s, &tag).fetch_one(&s.pool).await;
+    let response = confirmation::mutation_response(result, cmd.operation_id, invalid, |code| {
+        Some(match code {
+            "capacity" => CAPACITY,
+            "conflict" => MutationRejection::conflict(
+                "pool_rotation_changed",
+                "Reload the current rotation policy.",
+            ),
+            _ => return None,
+        })
+    });
+    Ok(response)
 }
 
 fn invalid() -> Response {
@@ -85,23 +93,7 @@ fn invalid() -> Response {
     )
 }
 
-fn capacity() -> Response {
-    http::error(
-        StatusCode::CONFLICT,
-        "pool_rotation_capacity",
-        "The member list exceeds the rotation editor limit.",
-    )
-}
-
-fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
-    match result.as_deref() {
-        Ok("capacity") => capacity(),
-        Ok("conflict") => http::error(
-            StatusCode::CONFLICT,
-            "pool_rotation_changed",
-            "Reload the current rotation policy.",
-        ),
-        Ok(code) => confirmation::mutation_response(code, operation_id, invalid),
-        Err(_) => unavailable(),
-    }
-}
+const CAPACITY: MutationRejection = MutationRejection::conflict(
+    "pool_rotation_capacity",
+    "The member list exceeds the rotation editor limit.",
+);

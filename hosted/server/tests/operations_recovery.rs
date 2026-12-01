@@ -5,7 +5,11 @@ mod fixture_files;
 
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use zenith_relay_hosted::{config::Config, db, inference, operations::Reconciliation};
+use zenith_relay_hosted::{
+    config::Config,
+    db, inference,
+    operations::{ProjectionCleanup, Reconciliation},
+};
 
 const ORIGIN: &str = "http://localhost:1443";
 const TAG: &[u8] = &[72; 32];
@@ -139,18 +143,24 @@ async fn owner_observations_are_scoped_grouped_bounded_and_independent() {
     );
 
     sql(
-        &runtime,
-        "SELECT relay_hosted.observe_projection_cleanup(true,true,false,true,true,false)",
+        &admin,
+        "REVOKE EXECUTE ON FUNCTION relay_hosted.prune_checkout_quotes() FROM fixture_runtime",
     )
     .await;
+    let mut cleanup = ProjectionCleanup::default();
+    cleanup.run(&runtime).await;
     assert_eq!(
         job(&runtime, "checkout_quote_cleanup").await["state"],
         "failed"
     );
-    assert_eq!(
-        job(&runtime, "checkout_resume_cleanup").await["state"],
-        "succeeded"
-    );
+    for name in [
+        "usage_report_cleanup",
+        "service_notice_cleanup",
+        "checkout_resume_cleanup",
+        "request_diagnostic_cleanup",
+    ] {
+        assert_eq!(job(&runtime, name).await["state"], "succeeded", "{name}");
+    }
     let mut reconcile = Reconciliation::default();
     assert_eq!(reconcile.run(&worker).await.unwrap(), 0);
     assert_eq!(
@@ -259,11 +269,7 @@ async fn owner_observations_are_scoped_grouped_bounded_and_independent() {
         "cursor_unavailable"
     );
     assert_eq!(events(&runtime, None).await["items"], json!([]));
-    sql(
-        &runtime,
-        "SELECT relay_hosted.observe_projection_cleanup(true,true,false,true,true,false)",
-    )
-    .await;
+    cleanup.run(&runtime).await;
     let retained: i64 = sqlx::query_scalar("SELECT count(*) FROM relay_hosted.operation_events")
         .fetch_one(&admin)
         .await
@@ -273,6 +279,19 @@ async fn owner_observations_are_scoped_grouped_bounded_and_independent() {
         "aged groups are pruned; continuing failure starts a new group"
     );
     assert_eq!(events(&runtime, None).await["items"][0]["observations"], 1);
+    sql(
+        &admin,
+        "GRANT EXECUTE ON FUNCTION relay_hosted.prune_checkout_quotes() TO fixture_runtime",
+    )
+    .await;
+    cleanup.run(&runtime).await;
+    assert_eq!(
+        job(&runtime, "checkout_quote_cleanup").await["state"],
+        "succeeded"
+    );
+    let recovered = events(&runtime, None).await;
+    assert_eq!(recovered["items"][0]["job"], "checkout_quote_cleanup");
+    assert_eq!(recovered["items"][0]["code"], "job_recovered");
     let last_seen: String =
         sqlx::query_scalar("SELECT last_seen_at::text FROM relay_hosted.admin_sessions")
             .fetch_one(&admin)

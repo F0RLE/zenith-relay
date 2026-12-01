@@ -11,7 +11,7 @@ mod sessions;
 mod tests;
 mod totp;
 pub(crate) use credential::{
-    CustomerCredential, credential, credential_in_closed_setup, read_collection,
+    CustomerCredential, credential, credential_in_closed_setup, fetch_payload, read_collection,
 };
 pub use oidc::OidcSettings;
 pub use providers::CustomerFederationSettings;

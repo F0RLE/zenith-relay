@@ -1,5 +1,6 @@
 use super::*;
 use axum::extract::Path;
+use confirmation::MutationRejection;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -108,25 +109,20 @@ pub(super) async fn change(
 }
 
 fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
-    match result.as_deref() {
-        Ok("conflict") => http::error(
-            StatusCode::CONFLICT,
-            "notice_changed",
-            "Review the current notification.",
-        ),
-        Ok("no_audience") => http::error(
-            StatusCode::CONFLICT,
-            "notice_no_audience",
-            "No eligible customers.",
-        ),
-        Ok("capacity") => http::error(
-            StatusCode::CONFLICT,
-            "notice_capacity",
-            "Notification limit reached.",
-        ),
-        Ok(code) => confirmation::mutation_response(code, operation_id, invalid),
-        Err(_) => unavailable(),
-    }
+    confirmation::mutation_response(result, operation_id, invalid, |code| {
+        Some(match code {
+            "conflict" => {
+                MutationRejection::conflict("notice_changed", "Review the current notification.")
+            }
+            "no_audience" => {
+                MutationRejection::conflict("notice_no_audience", "No eligible customers.")
+            }
+            "capacity" => {
+                MutationRejection::conflict("notice_capacity", "Notification limit reached.")
+            }
+            _ => return None,
+        })
+    })
 }
 
 #[cfg(test)]

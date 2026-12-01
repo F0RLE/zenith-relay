@@ -2,6 +2,7 @@ import type { SavedSource } from "../../api/connections";
 import { ListMinus, Pencil, RefreshCw } from "../../components/Icons";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { ResourceMenu } from "../../components/ResourceMenu";
+import { savedSourceHealth } from "./connectionHealth";
 import { ResourceCardHeading } from "./OwnerResourceCard";
 import { SourceServingStatus, servingLabels, type ServingAction } from "./SourceServing";
 
@@ -15,9 +16,7 @@ export function SavedConnectionCard({ source, blocked, refreshOnly, webChecks, r
   const paused = serving?.state === "paused";
   const name = source.label ?? source.id;
   const proxy = t(source.proxy_bound ? "connections.proxyAssigned" : "connections.noProxyAssigned");
-  const state = t(revoked ? "connections.credentialRevoked"
-    : serving?.draining ? "sourceServing.draining" : paused ? "connections.paused"
-    : serving?.in_pool ? "connections.inPool" : "connections.outsidePool");
+  const health = savedSourceHealth(source);
   const availability = paused ? "resume" : "pause";
   const refreshLabel = t("sourceServing.refresh");
   const showsCatalog = !!(source.observed_catalog || source.catalog_refresh_failed || webChecks && source.endpoint);
@@ -27,8 +26,8 @@ export function SavedConnectionCard({ source, blocked, refreshOnly, webChecks, r
   const catalogHint = source.catalog_refresh_failed ? t("sourceCatalog.refreshFailed")
     : showsCatalog && count === undefined ? t("sourceCatalog.notRead") : undefined;
   return <article className="owner-resource-card saved-source-card" aria-label={name} data-source-id={source.id}
-    data-kind="api" data-status={revoked ? "error" : paused ? "disabled" : serving?.in_pool ? "pool" : "idle"}>
-    <ResourceCardHeading name={name} api status={state} meta={<>
+    data-kind="api" data-status={health.tone} data-in-pool={serving?.in_pool ?? false}>
+    <ResourceCardHeading name={name} api status={t(health.label)} meta={<>
       {source.endpoint && <span className="owner-source-endpoint" data-relay-tooltip={source.endpoint}>{source.endpoint}</span>}
       <span>{proxy}</span>
     </>}
@@ -42,7 +41,7 @@ export function SavedConnectionCard({ source, blocked, refreshOnly, webChecks, r
         },
       ]} />} />
     <div className="owner-source-body">
-      <div className="saved-source-state">{serving ? <SourceServingStatus view={serving} /> : <span>{state}</span>}</div>
+      <div className="saved-source-state">{serving ? <SourceServingStatus view={serving} /> : <span>{t(health.label)}</span>}</div>
       {!revoked && (hasModels ? <div className="owner-source-models">
         <span>{t(showsCatalog ? "sourceCatalog.providerModels" : count ? "connections.verifiedModels"
           : serving?.in_pool || !declared ? "source.section.models" : "sourceIntake.unverified")}</span>

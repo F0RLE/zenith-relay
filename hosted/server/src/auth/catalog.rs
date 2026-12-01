@@ -1,7 +1,7 @@
 use super::*;
 use crate::accounting::Rate;
 use axum::extract::{Path, RawQuery};
-use confirmation::ChangeQuery;
+use confirmation::{ChangeQuery, MutationRejection};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -18,17 +18,44 @@ pub(super) mod supply;
 pub(super) mod templates;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Prices {
-    input: Rate,
-    cached: Rate,
-    output: Rate,
+#[serde(
+    deny_unknown_fields,
+    bound(serialize = "T: Copy + Into<Option<Rate>> + Serialize")
+)]
+struct Prices<T = Rate> {
+    #[serde(skip_serializing_if = "rate_is_absent")]
+    input: T,
+    #[serde(skip_serializing_if = "rate_is_absent")]
+    cached: T,
+    #[serde(skip_serializing_if = "rate_is_absent")]
+    output: T,
 }
-impl Prices {
-    fn valid(&self) -> bool {
+
+fn rate_is_absent<T: Copy + Into<Option<Rate>>>(rate: &T) -> bool {
+    (*rate).into().is_none()
+}
+
+impl<T: Copy> Prices<T> {
+    fn rates(&self) -> [T; 3] {
         [self.input, self.cached, self.output]
+    }
+}
+
+impl<T: Copy + Into<Option<Rate>>> Prices<T> {
+    fn valid(&self) -> bool {
+        self.rates()
             .into_iter()
+            .filter_map(Into::into)
             .all(Rate::fits_text_catalog)
+    }
+}
+
+impl Prices {
+    fn any_rate_above(&self, baseline: Self) -> bool {
+        self.rates()
+            .into_iter()
+            .zip(baseline.rates())
+            .any(|(rate, previous)| rate > previous)
     }
 }
 
@@ -267,53 +294,102 @@ async fn apply_rule_change(
     .bind(payload)
     .fetch_one(&s.pool)
     .await;
-    respond(result, cmd.operation_id).await
+    respond(result, cmd.operation_id)
 }
 
-async fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
-    match result.as_deref() {
-        Ok("missing") => http::not_found().await,
-        Ok("notice_required") => http::error(
-            StatusCode::CONFLICT,
-            "price_notice_required",
-            "A price increase needs advance notice.",
-        ),
-        Ok("purchase_required") => http::error(
-            StatusCode::CONFLICT,
-            "purchase_prices_required",
-            "Set purchase prices before publishing.",
-        ),
-        Ok("review_stale") => http::error(
-            StatusCode::CONFLICT,
-            "price_review_stale",
-            "Review prices again after the purchase inputs changed.",
-        ),
-        Ok("no_proposal") => http::error(
-            StatusCode::CONFLICT,
-            "no_price_proposal",
-            "No admitted source can propose a selling price under that rule.",
-        ),
-        Ok("unrepresentable") => http::error(
-            StatusCode::CONFLICT,
-            "unrepresentable_markup",
-            "The calculated price exceeds the supported range or precision.",
-        ),
-        Ok("conflict" | "inactive") => http::error(
-            StatusCode::CONFLICT,
-            "rule_changed",
-            "Review the current model rule.",
-        ),
-        Ok(code) => confirmation::mutation_response(code, operation_id, invalid),
-        Err(e) if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("RH005") => {
-            publications::pending()
-        }
-        Err(_) => unavailable(),
+fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
+    if result
+        .as_ref()
+        .is_err_and(|e| e.as_database_error().and_then(|e| e.code()).as_deref() == Some("RH005"))
+    {
+        return publications::PENDING.response();
     }
+    confirmation::mutation_response(result, operation_id, invalid, |code| {
+        Some(match code {
+            "missing" => MutationRejection::Missing,
+            "notice_required" => MutationRejection::conflict(
+                "price_notice_required",
+                "A price increase needs advance notice.",
+            ),
+            "purchase_required" => MutationRejection::conflict(
+                "purchase_prices_required",
+                "Set purchase prices before publishing.",
+            ),
+            "review_stale" => MutationRejection::conflict(
+                "price_review_stale",
+                "Review prices again after the purchase inputs changed.",
+            ),
+            "no_proposal" => MutationRejection::conflict(
+                "no_price_proposal",
+                "No admitted source can propose a selling price under that rule.",
+            ),
+            "unrepresentable" => MutationRejection::conflict(
+                "unrepresentable_markup",
+                "The calculated price exceeds the supported range or precision.",
+            ),
+            "conflict" | "inactive" => {
+                MutationRejection::conflict("rule_changed", "Review the current model rule.")
+            }
+            _ => return None,
+        })
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complete_prices_require_all_fields_while_templates_keep_zero_and_omission_distinct() {
+        let free = json!({"cached": "0.000000000000"});
+        assert!(serde_json::from_value::<Prices>(free.clone()).is_err());
+        let template: Prices<Option<Rate>> = serde_json::from_value(free.clone()).unwrap();
+        assert!(template.valid());
+        assert_eq!(json!(template), free);
+
+        let inherit =
+            serde_json::from_value::<Prices<Option<Rate>>>(json!({"cached": null})).unwrap();
+        assert!(inherit.valid());
+        assert_eq!(json!(inherit), json!({}));
+        assert!(
+            serde_json::from_value::<Prices<Option<Rate>>>(json!({"cache_write": "0"})).is_err()
+        );
+    }
+
+    #[test]
+    fn complete_and_partial_prices_share_the_same_component_limits() {
+        for (rate, valid) in [
+            ("999999999999.999999999999", true),
+            ("1000000000000", false),
+        ] {
+            let rates = json!({"input": "0", "cached": rate, "output": "1"});
+            assert_eq!(
+                serde_json::from_value::<Prices>(rates.clone())
+                    .unwrap()
+                    .valid(),
+                valid
+            );
+            assert_eq!(
+                serde_json::from_value::<Prices<Option<Rate>>>(rates)
+                    .unwrap()
+                    .valid(),
+                valid
+            );
+        }
+    }
+
+    #[test]
+    fn a_price_increase_checks_each_component_independently() {
+        let original: Prices =
+            serde_json::from_value(json!({"input": "2", "cached": "0", "output": "4"})).unwrap();
+        let new: Prices = serde_json::from_value(
+            json!({"input": "1", "cached": "0.000000000001", "output": "4"}),
+        )
+        .unwrap();
+        assert!(new.any_rate_above(original));
+        assert!(original.any_rate_above(new));
+        assert!(!original.any_rate_above(original));
+    }
 
     #[test]
     fn member_order_is_bounded_unique_and_non_nil() {

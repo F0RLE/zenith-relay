@@ -25,15 +25,15 @@ export function ConnectionCommandButton({ label, hint = label, icon, pressed, di
     disabled={disabled} onClick={onClick}>{icon}</button>;
 }
 
-export function ConnectionControls({ stats, query, onQuery, filters = [], addAction, tools, selection, paged, label = "connections.manageConnections" }: {
+export function ConnectionControls({ stats, query, onQuery, filters = [], tools, selection, paged, layout, label = "connections.manageConnections" }: {
   stats?: ResourceStat[] | undefined;
   query: string;
   onQuery: (query: string) => void;
   filters?: ConnectionFilter[];
-  addAction?: ReactNode;
   tools?: ReactNode;
   selection?: { visible: number; count: number; toggleAll: () => void; clear: () => void; actions: ReactNode };
   paged?: boolean;
+  layout?: "accounts" | undefined;
   label?: MessageKey;
 }) {
   const { t, locale } = useLocale();
@@ -46,7 +46,7 @@ export function ConnectionControls({ stats, query, onQuery, filters = [], addAct
     }
     wasSelecting.current = selecting;
   }, [selecting]);
-  return <section className="owner-resource-controls owner-connection-controls" aria-label={t(label)}>
+  return <section className="owner-resource-controls owner-connection-controls" data-layout={layout} aria-label={t(label)}>
     {stats && <div className="owner-resource-summary-band"><ResourceCounts stats={stats} showLabels /></div>}
     <div className="owner-resource-toolbar owner-connection-toolbar">
       {selection && <ResourceSelection label={t("connections.selectAllVisibleConnections")}
@@ -60,7 +60,6 @@ export function ConnectionControls({ stats, query, onQuery, filters = [], addAct
                 placeholder={t(paged ? "connections.searchPage" : "common.search")} value={query}
                 onChange={event => onQuery(event.currentTarget.value)} />
             </label>
-            {addAction}
           </div>
           {filters.length > 0 && <div className="owner-connection-facets">
             {filters.map(filter => {

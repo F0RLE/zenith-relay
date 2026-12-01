@@ -65,6 +65,9 @@ test("proxy workspace matches launcher flows without network side effects or sto
   await search.fill(account.name);
   await expect(workspace.getByRole("article")).toHaveCount(1);
   await expect(first).toBeVisible();
+  await search.fill("missing-fixture-proxy");
+  await expect(workspace.locator(".workspace-empty").getByRole("status")).toHaveText("Ничего не найдено");
+  await expect(search).toBeVisible();
   await search.fill("");
   await first.getByRole("button", { name: /^Действия:/ }).click();
   await page.getByRole("menuitem", { name: "Переименовать прокси", exact: true }).click();

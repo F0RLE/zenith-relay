@@ -14,7 +14,6 @@
 .hosted-app .payment-panel .payment-table td { padding: var(--space-2) 20px; }
 .hosted-app .payment-panel .payment-table :is(th, td):not(:last-child) { text-align: start; }
 .hosted-app .payment-panel .payment-table :is(th, td):last-child { text-align: end; font-variant-numeric: tabular-nums; }
-.hosted-app .payment-empty { padding: 40px 24px; color: var(--muted); text-align: center; }
 @container payment-history (min-width: 40rem) {
   .hosted-app .billing-layout .payment-panel > header { grid-template-columns: auto minmax(0, 1fr); }
   .hosted-app .payment-filters { inline-size: min(100%, 28rem); justify-self: end; }

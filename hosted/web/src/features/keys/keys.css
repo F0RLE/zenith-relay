@@ -116,3 +116,4 @@
 @media (hover: hover) and (pointer: fine) {
   .hosted-app .key-sort:hover, .hosted-app .keys-table .key-policy-sort .option-trigger:is(:hover, :focus-visible, [aria-expanded="true"]) { color: var(--accent); background: var(--accent-soft); }
 }
+.hosted-app .keys-unavailable { padding: 48px 24px; color: var(--secondary); text-align: center; line-height: 1.7; }

@@ -16,7 +16,7 @@ pub(super) fn routes() -> Router<App> {
         .route("/api/hosted/v1/account/sessions/{id}", delete(revoke))
 }
 
-async fn list(State(s): State<App>, headers: HeaderMap) -> Response {
+async fn list(State(s): State<App>, headers: HeaderMap) -> http::ResponseResult {
     read_collection(
         &s,
         &headers,

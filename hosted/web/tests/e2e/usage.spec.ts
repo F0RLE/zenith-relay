@@ -83,36 +83,32 @@ test("compact desktop keeps dates, status labels and API key names intact", asyn
   }
 });
 
-test("usage views fit beside the title or fill the row below it", async ({ page }, testInfo) => {
+test("usage has a single title row at each width", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== "desktop-light", "Explicit viewport coverage runs once.");
   const header = page.locator(".usage-page .relay-workspace-header");
   await expect(header.getByRole("heading", { name: "Использование", exact: true })).toBeVisible();
   await page.evaluate(() => document.fonts.ready);
 
-  async function checkLayout(width: number, inline: boolean) {
+  async function checkLayout(width: number) {
     await page.setViewportSize({ width, height: 900 });
     await expect.poll(() => header.evaluate(element => {
       const heading = document.createRange();
       heading.selectNodeContents(element.querySelector("h1")!);
       const title = heading.getBoundingClientRect();
       const tools = document.querySelector(".hosted-tools")!.getBoundingClientRect();
-      const frame = element.getBoundingClientRect();
-      const tabs = [...element.querySelectorAll(".relay-tabs button")].map(button => button.getBoundingClientRect());
-      const onTitleRow = tabs.every(tab => tab.top < title.bottom && tab.left >= title.right);
-      const clearOfTools = [title, ...tabs].every(box => box.right <= tools.left || box.top >= tools.bottom);
-      const fullRow = tabs[0]!.left === frame.left && tabs.at(-1)!.right === frame.right;
-      return { onTitleRow, clearOfTools, fits: onTitleRow || fullRow, overflow: element.scrollWidth > element.clientWidth };
-    })).toEqual({ onTitleRow: inline, clearOfTools: true, fits: true, overflow: false });
+      return { children: element.children.length, clearOfTools: title.right <= tools.left || title.top >= tools.bottom,
+        overflow: element.scrollWidth > element.clientWidth };
+    })).toEqual({ children: 1, clearOfTools: true, overflow: false });
   }
 
-  await checkLayout(1180, true);
-  await checkLayout(1024, false);
+  await checkLayout(1180);
+  await checkLayout(1024);
   const grip = page.locator(".hosted-sidebar-grip");
   await grip.press("Enter");
   await expect(grip).toHaveAttribute("aria-expanded", "false");
-  await checkLayout(1024, true);
-  await checkLayout(768, false);
-  await checkLayout(320, false);
+  await checkLayout(1024);
+  await checkLayout(768);
+  await checkLayout(320);
 });
 
 test("secondary filters open without shifting rows and show only the applied secondary count", async ({ page }, testInfo) => {
@@ -125,12 +121,9 @@ test("secondary filters open without shifting rows and show only the applied sec
   const panel = page.getByRole("group", { name: "Дополнительные фильтры" });
   const table = page.locator(".table-shell");
   const before = await table.boundingBox();
-  const selectedTab = page.getByRole("group", { name: "Представление использования", exact: true }).getByRole("button", { pressed: true });
-  const selectedFill = await selectedTab.evaluate(button => getComputedStyle(button).backgroundColor);
   await expect(panel).toBeHidden();
   await more.hover();
   await expect(more).toHaveCSS("border-top-color", "rgba(0, 0, 0, 0)");
-  await expect(more).toHaveCSS("background-color", selectedFill);
   await toolbar.getByRole("searchbox").press("Tab");
   await expect(more).toBeFocused();
   await expect(more).toHaveCSS("text-decoration-line", "underline");
@@ -162,7 +155,6 @@ test("secondary filters open without shifting rows and show only the applied sec
   await expect(panel).toBeHidden();
   await expect(more.locator(".usage-filter-count")).toHaveText("1");
   await expect(more).toHaveCSS("border-top-color", "rgba(0, 0, 0, 0)");
-  await expect(more).toHaveCSS("background-color", selectedFill);
   await toolbar.screenshot({ path: testInfo.outputPath("active-filters-no-border.png") });
 });
 
@@ -356,8 +348,7 @@ test("running and completed-but-pending requests never look free", async ({ page
   await expect(dialog.locator(".request-technical-body")).toContainText("Ожидает данных");
 });
 
-test("usage keeps the same KPI grid and drills down by exact model ID", async ({ page }) => {
-  const tabs = page.getByRole("group", { name: "Представление использования", exact: true });
+test("the model filter updates the request list and full-period summary", async ({ page }) => {
   const metrics = page.locator(".usage-metrics > .usage-metric");
   const positions = () => metrics.evaluateAll(nodes => nodes.map(node => {
     const { x, y, width, height } = node.getBoundingClientRect();
@@ -367,29 +358,25 @@ test("usage keeps the same KPI grid and drills down by exact model ID", async ({
   await expect(metrics.locator(".usage-metric-copy > span")).toHaveText(["Запросы", "Успешно", "Всего токенов", "Списано"]);
   await page.evaluate(() => document.fonts.ready);
   const before = await positions();
-  const values = await metrics.locator("strong").allTextContents();
   const pager = page.getByRole("navigation", { name: "Страницы использования", exact: true });
   await pager.getByRole("button", { name: "Следующая страница", exact: true }).click();
-  await expect(metrics.locator("strong")).toHaveText(values);
-  await tabs.getByRole("button", { name: "API-ключи", exact: true }).click();
-  await expect(metrics.locator("strong")).toHaveText(values);
-  expect(await positions()).toEqual(before);
-  await tabs.getByRole("button", { name: "Модели", exact: true }).click();
-  await expect(metrics.locator("strong")).toHaveText(values);
-  expect(await positions()).toEqual(before);
-
-  const groups = page.locator(".aggregate-table");
-  await expect(groups.getByRole("button")).toHaveText(["demo-gpt", "demo-claude", "demo-gemini"]);
-  await groups.getByRole("button", { name: "demo-claude", exact: true }).click();
-  await expect(tabs.getByRole("button", { name: "Запросы", exact: true })).toHaveAttribute("aria-pressed", "true");
   if (phoneFilters(page)) await showExtraFilters(page);
-  await expect(page.getByRole("combobox", { name: "Модель", exact: true })).toHaveText("demo-claude");
+  const model = page.getByRole("combobox", { name: "Модель", exact: true });
+  await model.click();
+  await page.getByRole("option", { name: "demo-claude", exact: true }).click();
+  await expect(model).toHaveText("demo-claude");
+  if (phoneFilters(page)) await page.keyboard.press("Escape");
+  await expect(pager.getByRole("status")).toHaveText("1–8 из 9");
+  await expect(metrics.first().locator("strong")).toHaveText("9");
+  expect(await positions()).toEqual(before);
   const models = page.locator('.request-table td[data-column="model"]');
-  await expect(models.first()).toHaveText("demo-claude");
-  expect(new Set(await models.allTextContents())).toEqual(new Set(["demo-claude"]));
+  await expect(models).toHaveText(Array(8).fill("demo-claude"));
+  await pager.getByRole("button", { name: "Следующая страница", exact: true }).click();
+  await expect(models).toHaveText(["demo-claude"]);
+  await expect(metrics.first().locator("strong")).toHaveText("9");
 });
 
-test("filters survive detail close; key groups drill into requests", async ({ page }) => {
+test("the API key filter survives closing request details and can be reset", async ({ page }) => {
   const phone = phoneFilters(page);
   const key = page.getByRole("combobox", { name: "API-ключ", exact: true });
   if (phone) await showExtraFilters(page);
@@ -404,10 +391,11 @@ test("filters survive detail close; key groups drill into requests", async ({ pa
   if (phone) await expect(more).toHaveAccessibleDescription("Активных дополнительных фильтров: 1");
   else await expect(more).not.toHaveAttribute("data-active", "true");
   await page.getByRole("button", { name: "Сбросить фильтры", exact: true }).click();
-  await page.getByRole("group", { name: "Представление использования" }).getByRole("button", { name: "API-ключи", exact: true }).click();
-  await page.getByRole("button", { name: "My project", exact: true }).click();
   if (phone) await showExtraFilters(page);
+  await key.click();
+  await page.getByRole("option", { name: "My project", exact: true }).click();
   await expect(key).toHaveText("My project");
+  await expect(page.locator('.request-table td[data-column="key"]')).toHaveText(Array(8).fill("My project"));
   if (phone) await page.keyboard.press("Escape");
   await page.getByLabel("ID запроса или клиент").fill("not-a-real-request");
   await expect(page.getByText("Запросов не найдено", { exact: true })).toBeVisible();
@@ -433,14 +421,10 @@ test("usage shows only the full key name and reveals the mask in a tooltip", asy
   await expect(tooltip).toHaveText("demo_…7P2");
   await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
 
-  await page.getByRole("group", { name: "Представление использования" }).getByRole("button", { name: "API-ключи", exact: true }).click();
-  const key = page.getByRole("button", { name: "My project", exact: true });
-  await key.scrollIntoViewIfNeeded();
-  await key.hover();
-  await expect(tooltip).toHaveText("demo_…9K4");
-  await key.click();
   if (phoneFilters(page)) await showExtraFilters(page);
   const filter = page.getByRole("combobox", { name: "API-ключ", exact: true });
+  await filter.click();
+  await page.getByRole("option", { name: "My project", exact: true }).click();
   await expect(filter).toHaveText("My project");
   await page.mouse.move(0, 0);
   await filter.scrollIntoViewIfNeeded();
@@ -449,7 +433,13 @@ test("usage shows only the full key name and reveals the mask in a tooltip", asy
 });
 
 test("failed request preserves consumed charge and network failure details", async ({ page }) => {
-  await page.getByRole("group", { name: "Представление использования" }).getByRole("button", { name: "Ошибки", exact: true }).click();
+  if (phoneFilters(page)) await showExtraFilters(page);
+  await page.getByRole("combobox", { name: "Выполнение", exact: true }).click();
+  await page.getByRole("option", { name: "Ошибка", exact: true }).click();
+  if (phoneFilters(page)) await page.keyboard.press("Escape");
+  const list = page.locator(".request-table tbody");
+  await expect(list.getByRole("img", { name: "Ошибка", exact: true })).toHaveCount(2);
+  await expect(list.locator("tr")).toHaveCount(2);
   await page.getByRole("button", { name: "Подробнее: demo_request_0008", exact: true }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("Перед повтором проверьте результат");

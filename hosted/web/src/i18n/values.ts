@@ -33,6 +33,17 @@ export function formatTime(iso: string, locale: Locale = defaultLocale): string 
   return new Date(iso).toLocaleString(locale, { timeZone: "UTC", dateStyle: "short", timeStyle: "medium" });
 }
 
+const utcMinuteFormatters = new Map<Locale, Intl.DateTimeFormat>();
+
+export function formatUtcMinute(seconds: number, locale: Locale = defaultLocale): string {
+  let formatter = utcMinuteFormatters.get(locale);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, { timeZone: "UTC", dateStyle: "medium", timeStyle: "short" });
+    utcMinuteFormatters.set(locale, formatter);
+  }
+  return `${formatter.format(seconds * 1000)} UTC`;
+}
+
 export function formatDuration(ms: number | null, locale: Locale = defaultLocale, minimumFractionDigits = 0): string {
   return ms === null ? "—" : new Intl.NumberFormat(locale, {
     style: "unit", unit: "second", unitDisplay: "short", minimumFractionDigits, maximumFractionDigits: 2,

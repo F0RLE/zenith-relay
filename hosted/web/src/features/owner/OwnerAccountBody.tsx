@@ -1,6 +1,8 @@
 import { Calendar, KeyRound } from "../../components/Icons";
 import type { OwnerAccountPresentation } from "./accountPresentation";
 import { ownerAccountValue, ownerQuotaPercent, ownerQuotaWindows, ownerRemainingTime } from "./accountPresentation";
+import { OwnerQuotaLimit } from "./OwnerQuotaLimit";
+import type { PreviewQuotaControl, PreviewQuotaWindow } from "./previewQuotaLimits";
 import { useLocale } from "../../i18n/LocaleProvider";
 
 const statusLabels = {
@@ -9,7 +11,10 @@ const statusLabels = {
 } as const;
 
 /** Same section order as Desktop AccountCard and PoolMemberCard. */
-export function OwnerAccountBody({ account, nowMs, valuesVisible = true }: { account?: OwnerAccountPresentation | undefined; nowMs: number; valuesVisible?: boolean }) {
+export function OwnerAccountBody({ account, nowMs, valuesVisible = true, quotaControls, onQuotaLimit }: {
+  account?: OwnerAccountPresentation | undefined; nowMs: number; valuesVisible?: boolean;
+  quotaControls?: readonly PreviewQuotaControl[]; onQuotaLimit?: (window: PreviewQuotaWindow, limit: number) => void;
+}) {
   const { t, locale } = useLocale();
   const windows = ownerQuotaWindows(account, locale);
   const value = ownerAccountValue(account, nowMs, locale);
@@ -24,13 +29,17 @@ export function OwnerAccountBody({ account, nowMs, valuesVisible = true }: { acc
       {windows.length ? windows.map(({ id, label, window }) => {
         const percent = ownerQuotaPercent(window.availableBasisPoints);
         const expired = window.resetAtMs != null && window.resetAtMs <= nowMs;
+        const control = quotaControls?.find(item => item.slot === id);
+        const time = expired ? t("account.awaitingRefresh") : remainingTime(window.resetAtMs);
+        const track = <div className="owner-quota-track" role="meter" aria-label={t("account.quotaRemaining", { label })} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent ?? undefined} aria-valuetext={percent == null ? t("common.unknown") : expired ? t("account.lastMeasurement", { percent }) : `${percent}%`}>
+          {percent != null && <span style={{ width: `${percent}%` }} />}
+        </div>;
         return <div className="owner-quota-meter" key={id} data-level={percent == null ? "unknown" : percent <= 5 ? "critical" : percent <= 20 ? "low" : "normal"} data-stale={expired || undefined}
           data-relay-tooltip={expired ? t("account.expiredWindowHint") : undefined} tabIndex={expired ? 0 : undefined}>
           <span>{label}</span><strong>{percent == null ? "—" : `${percent}%`}</strong>
-          <small>{expired ? t("account.awaitingRefresh") : remainingTime(window.resetAtMs)}</small>
-          <div className="owner-quota-track" role="meter" aria-label={t("account.quotaRemaining", { label })} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent ?? undefined} aria-valuetext={percent == null ? t("common.unknown") : expired ? t("account.lastMeasurement", { percent }) : `${percent}%`}>
-            {percent != null && <span style={{ width: `${percent}%` }} />}
-          </div>
+          {control && onQuotaLimit
+            ? <OwnerQuotaLimit control={control} label={label} time={time} track={track} save={limit => onQuotaLimit(control.id, limit)} />
+            : <><small>{time}</small><div className="owner-quota-hit">{track}</div></>}
         </div>;
       }) : <div className="owner-quota-empty" role="status" data-state={account?.quotaStatus ?? "pending"}>{t(statusLabels[account?.quotaStatus ?? "pending"])}</div>}
     </div>

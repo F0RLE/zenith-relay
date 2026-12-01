@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog } from "../../components/Dialog";
-import { RotateCcw, Trash, X } from "../../components/Icons";
+import { RotateCcw, Search, Trash, X } from "../../components/Icons";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { ConnectionTrashCard, ConnectionTrashToolbar } from "./ConnectionTrash";
 import type { ConnectionAction, OwnerConnection } from "./model";
@@ -52,7 +53,8 @@ export function PreviewConnectionTrash({ connections, change, active }: {
         selection={<ResourceSelection label={t("connections.select", { name: item.name })}
           checked={selected} onChange={() => selection.toggle(item.id)} />}
         restore={() => restore([item])} remove={() => setReview([item])} />;
-    })}</div> : <p className="owner-trash-empty" role="status">{t(search ? "connections.noConnectionsFound" : "connections.trashIsEmpty")}</p>}
+    })}</div> : <WorkspaceEmpty icon={search ? Search : Trash}
+      title={t(search ? "connections.noConnectionsFound" : "connections.trashIsEmpty")} />}
     {review && <Dialog title={removeLabel} className="owner-source-dialog" onClose={() => setReview(undefined)} focusFallback={focusSearch}>
       <strong>{review.length === 1 ? review[0]!.name : t("connections.selectedCount", { count: review.length.toLocaleString(locale) })}</strong>
       <p id="trash-purge-effect">{t("connections.purgeEffect")}</p>

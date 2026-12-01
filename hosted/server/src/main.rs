@@ -500,7 +500,7 @@ async fn run() -> Result<(), &'static str> {
             let listener = bind_listener(bind).await?;
             tokio::select! {
                 result = serve_until(listener, app, shutdown(), grace, Some(&drain)) => result?,
-                result = recover(&pool, &c.server.public_origin) => result?,
+                result = operations::reconcile_continuously(&pool, &c.server.public_origin) => result?,
             }
         }
         Action::Transfers(bind, dir) => {
@@ -702,66 +702,14 @@ async fn serve(
         lease.reset_owner_sessions(&origin).await?;
         tokio::select! {
             result = serve_bound(listener, app) => result,
-            reason = control_jobs(pool, &origin, &mut lease) => Err(reason),
+            reason = operations::run_control_jobs(pool, &origin, &mut lease) => Err(reason),
         }
     } else {
         let app = zenith_relay_hosted::auth::BrowserCutover::load()?.protect(app);
         tokio::select! {
             result = serve_until(listener, app, shutdown(), CONTROL_DRAIN, None) => result,
-            never = slot_jobs(pool, &origin) => match never {},
+            never = operations::run_slot_jobs(pool, &origin) => match never {},
         }
-    }
-}
-
-async fn slot_jobs(pool: &sqlx::PgPool, origin: &str) -> ! {
-    let mut failed = false;
-    loop {
-        match db::ControlLease::try_acquire(pool).await {
-            Ok(Some(mut lease)) => {
-                failed = false;
-                eprintln!("relay-hosted: control jobs lease acquired");
-                eprintln!(
-                    "relay-hosted: {}",
-                    control_jobs(pool, origin, &mut lease).await
-                );
-            }
-            Ok(None) => failed = false,
-            Err(reason) if !failed => {
-                failed = true;
-                eprintln!("relay-hosted: {reason}; will retry");
-            }
-            Err(_) => (),
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
-}
-
-async fn control_jobs(
-    pool: &sqlx::PgPool,
-    origin: &str,
-    lease: &mut db::ControlLease,
-) -> &'static str {
-    tokio::select! {
-        reason = lease.wait_lost() => reason,
-        never = operations::prune_projections(pool) => match never {},
-        never = operations::activate_publications(pool, origin) => match never {},
-    }
-}
-
-async fn recover(pool: &sqlx::PgPool, origin: &str) -> Result<(), &'static str> {
-    let mut reconciliation = operations::Reconciliation::default();
-    let mut failed = false;
-    loop {
-        let missed = match db::check_installation(pool, origin).await {
-            Ok(()) => reconciliation.run(pool).await.is_err(),
-            Err(db::InstallationError::Unavailable) => true,
-            Err(error) => return Err(error.message()),
-        };
-        if missed && !failed {
-            eprintln!("relay-hosted: request reconciliation unavailable; will retry");
-        }
-        failed = missed;
-        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 

@@ -31,9 +31,10 @@ export function useOwnerConnectionsTab(active = true) {
   return [tab, select] as const;
 }
 
-export function OwnerConnectionsHeader({ tab, select, action, accountActions }: {
+export function OwnerConnectionsHeader({ tab, select, action, accountActions, apiActions }: {
   tab: OwnerConnectionsTab; select: (tab: OwnerConnectionsTab) => void; action?: ReactNode;
   accountActions: { openImport: () => void; openSignIn: () => void } | { unavailable: string; inspect: () => void };
+  apiActions?: ReactNode;
 }) {
   const { t } = useLocale();
   const available = "openImport" in accountActions;
@@ -41,10 +42,10 @@ export function OwnerConnectionsHeader({ tab, select, action, accountActions }: 
   const description = available ? undefined : accountActions.unavailable;
   return <OwnerSectionHeader title="nav.connections" group="connections.connectionType"
     tabs={ownerConnectionsTabs} tab={tab} select={select} action={action} wrapControls
-    headingActions={tab === "accounts" && <>
+    headingActions={tab === "accounts" ? <>
       <button className="relay-button" type="button" aria-haspopup="dialog"
         onClick={available ? accountActions.openImport : accountActions.inspect}><Upload />{t(available ? "connections.import" : "connections.inspectFile")}</button>
       <button className="relay-button primary" type="button" aria-haspopup={dialog} aria-describedby={description}
         disabled={!available} onClick={available ? accountActions.openSignIn : undefined}><LogIn />{t("connections.signIn")}</button>
-    </>} />;
+    </> : tab === "api" ? apiActions : undefined} />;
 }

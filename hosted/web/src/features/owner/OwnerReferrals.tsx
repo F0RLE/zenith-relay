@@ -5,6 +5,8 @@ import { changeReferrals, readOwnerReferrals, type ReferralOwnerCommand } from "
 import { OwnerConfirmationCancelled, ownerConfirmationMessage } from "../../api/ownerSession";
 import { CopyButton } from "../../components/CopyButton";
 import { Dialog } from "../../components/Dialog";
+import { Wallet } from "../../components/Icons";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useFormatters } from "../../i18n/format";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
@@ -79,7 +81,7 @@ export function OwnerReferrals({ csrf }: { csrf: string }) {
         <button type="button" className="button" disabled={busy || loading} onClick={refresh}>{t("checkout.refresh")}</button></div>
       {error && !confirm && <p role="alert" className="profile-error">{t(error)}</p>}
       {loading && !data && <p role="status">{t("unavailable.connecting")}</p>}
-      {data && !data.payouts.length && <p>{t("referral.ownerEmpty")}</p>}
+      {data && !data.payouts.length && <WorkspaceEmpty compact icon={Wallet} title={t("referral.ownerEmpty")} />}
       {!!data?.payouts.length && <ul className="own-key-list">{data.payouts.map(p => <li key={p.id}>
         <div className="own-key-detail">
           <strong>{t(p.method === "card" ? "referral.card" : "referral.usdt")} · {formatUsd(p.amount - p.fee)}</strong>

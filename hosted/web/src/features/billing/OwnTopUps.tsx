@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { confirmTopUp, parseCreditInput, quoteTopUp, readCheckoutMethods, readTopUps, resumeTopUp } from "../../api/checkout";
+import { confirmTopUp, quoteTopUp, readCheckoutMethods, readTopUps, resumeTopUp } from "../../api/checkout";
 import type { CheckoutMethod, CheckoutQuote, TopUp } from "../../api/checkout";
 import { ControlError, uuidText } from "../../api/control";
+import { formatMicroUsdInput, parseCreditInput } from "../../api/moneyInput";
 import { RefreshCw } from "../../components/Icons";
 import { OptionMenu } from "../../components/OptionMenu";
 import { useLocale } from "../../i18n/LocaleProvider";
@@ -27,8 +28,8 @@ const states = { processing: "checkout.processing", awaiting_payment: "checkout.
   paid: "billing.credited", closed: "checkout.closed" } as const;
 
 export function OwnTopUps({ csrf, workspace, onRefresh }: { csrf: string; workspace: string; onRefresh: () => void }) {
-  const { t, locale } = useLocale();
-  const { formatMoney, formatUsd: money } = useFormatters();
+  const { t } = useLocale();
+  const { formatMoney, formatUsd: money, formatUtcMinute } = useFormatters();
   const storage = "relay.pendingTopUp." + workspace;
   const [pending, setPending] = useState(() => readPending(storage));
   const [methods, setMethods] = useState<CheckoutMethod[]>([]);
@@ -160,7 +161,6 @@ export function OwnTopUps({ csrf, workspace, onRefresh }: { csrf: string; worksp
     }
   }
 
-  const date = (s: number) => new Intl.DateTimeFormat(locale, { timeZone: "UTC", dateStyle: "medium", timeStyle: "short" }).format(s * 1000) + " UTC";
   const visibleHistory = !!(page?.items.length || pending);
   if (!method && !visibleHistory && !problem) return null;
   return <section className="own-top-ups" aria-label={t(method ? "billing.topUpBalance" : "billing.paymentHistory")} aria-busy={busy}>
@@ -215,7 +215,7 @@ export function OwnTopUps({ csrf, workspace, onRefresh }: { csrf: string; worksp
           {!!method.quick.length && <div className="checkout-presets" role="group" aria-label={t("billing.quickAmount")}>
             {method.quick.map(n => <button type="button" className="button" key={String(n)} disabled={busy}
               aria-label={`${formatMoney(n, 2)} USD`} aria-pressed={credit === n}
-              onClick={() => setAmount(`${n / 1_000_000n}.${String((n / 10_000n) % 100n).padStart(2, "0")}`)}>
+              onClick={() => setAmount(formatMicroUsdInput(n, 2))}>
               {formatMoney(n, 2)}</button>)}
           </div>}
           {method.custom && amount && !valid && <small>{t("checkout.amountRange", { min: money(method.min), max: money(method.max) })}</small>}
@@ -238,7 +238,7 @@ export function OwnTopUps({ csrf, workspace, onRefresh }: { csrf: string; worksp
         <button className="button checkout-refresh" type="button" disabled={busy} aria-label={t("checkout.refresh")}
           data-relay-tooltip={t("checkout.refresh")} onClick={() => void act(refresh)}><RefreshCw aria-hidden="true" /></button></header>
       {!!page?.items.length && <ul className="own-key-list">{page.items.map(p => <li key={p.id}>
-        <div className="own-key-detail"><strong>{p.label}</strong><span>{date(p.at)}</span>
+        <div className="own-key-detail"><strong>{p.label}</strong><span>{formatUtcMinute(p.at)}</span>
           <span className="checkout-state" data-state={p.state}>{t(states[p.state])}</span></div>
         <div className="own-key-tools"><strong>{money(p.amount)}</strong>
           {p.total !== p.amount && <span>{t(p.state === "paid" ? "checkout.paidTotal" : "checkout.total")}: {money(p.total)}</span>}

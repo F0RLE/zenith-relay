@@ -16,7 +16,6 @@
 .hosted-app .usage-page .request-table :is(td small, td code) { font-size: 13px; }
 .hosted-app .usage-page .request-details-trigger { display: inline-grid; place-items: center; width: 44px; height: 44px; border-color: transparent; background: transparent; color: var(--secondary); }
 .hosted-app .usage-page .request-details-trigger:is(:hover, :focus-visible) { background: var(--accent-soft); color: var(--accent); }
-.hosted-app .usage-page .aggregate-table td:not(:first-child) { font-variant-numeric: tabular-nums; }
 .hosted-app .usage-page .pagination { font-size: 13px; }
 
 .request-table col[data-column="time"] { width: 8.5%; }
@@ -101,19 +100,4 @@
     padding-inline-start: var(--space-2);
     text-align: start;
   }
-}
-@media (max-width: 639px) {
-  .hosted-app .usage-page .aggregate-table { min-width: 0; width: 100%; }
-  .hosted-app .usage-page .aggregate-table thead { display: none; }
-  .hosted-app .usage-page .aggregate-table tbody { display: block; }
-  .hosted-app .usage-page .aggregate-table tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; padding: 12px 14px; border-bottom: 1px solid var(--border); }
-  .hosted-app .usage-page .aggregate-table tr:last-child { border-bottom: 0; }
-  .hosted-app .usage-page .aggregate-table td { display: block; min-width: 0; padding: 0; border: 0; font-size: 12px; overflow-wrap: anywhere; }
-  .hosted-app .usage-page .aggregate-table td:first-child { grid-column: 1; grid-row: 1; text-align: left; }
-  .hosted-app .usage-page .aggregate-table td:first-child button { min-height: 44px; text-align: left; }
-  .hosted-app .usage-page .aggregate-table td:nth-child(2) { grid-column: 1; grid-row: 2; text-align: left; }
-  .hosted-app .usage-page .aggregate-table td:nth-child(3) { grid-column: 2; grid-row: 2; text-align: right; }
-  .hosted-app .usage-page .aggregate-table td:last-child { grid-column: 2; grid-row: 1; padding-top: 4px; text-align: right; }
-  .hosted-app .usage-page .aggregate-table td[data-label]::before { content: attr(data-label); display: block; margin-bottom: 4px; font-size: 10px; color: var(--muted); }
-  .hosted-app .usage-page .aggregate-table td small { margin-top: 4px; font-size: 10px; }
 }

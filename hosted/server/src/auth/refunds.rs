@@ -1,6 +1,6 @@
 use super::*;
 use axum::extract::RawQuery;
-use confirmation::{Execution, Submission};
+use confirmation::{Execution, MutationRejection, Submission};
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
@@ -81,8 +81,8 @@ impl Decision {
         }
     }
 
-    pub(super) async fn respond(&self, result: sqlx::Result<String>) -> Response {
-        respond(result, self.body.operation_id).await
+    pub(super) fn respond(&self, result: sqlx::Result<String>) -> Response {
+        respond(result, self.body.operation_id)
     }
 }
 
@@ -107,30 +107,27 @@ pub(super) async fn submit(
         .await)
 }
 
-async fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
-    match result.as_deref() {
-        Ok("missing") => http::not_found().await,
-        Ok("conflict") => http::error(
-            StatusCode::CONFLICT,
-            "refund_conflict",
-            "The refund request has changed.",
-        ),
-        Ok("remainder") => http::error(
-            StatusCode::CONFLICT,
-            "refund_remainder",
-            "The amount exceeds the refundable credit.",
-        ),
-        Ok("balance") => http::error(
-            StatusCode::CONFLICT,
-            "refund_balance",
-            "The wallet has insufficient available funds.",
-        ),
-        Ok("unavailable") => http::error(
-            StatusCode::FORBIDDEN,
-            "refund_closed",
-            "Refunds are limited to local qualification.",
-        ),
-        Ok(code) => confirmation::mutation_response(code, operation_id, invalid),
-        Err(_) => unavailable(),
-    }
+fn respond(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
+    confirmation::mutation_response(result, operation_id, invalid, |code| {
+        Some(match code {
+            "missing" => MutationRejection::Missing,
+            "conflict" => {
+                MutationRejection::conflict("refund_conflict", "The refund request has changed.")
+            }
+            "remainder" => MutationRejection::conflict(
+                "refund_remainder",
+                "The amount exceeds the refundable credit.",
+            ),
+            "balance" => MutationRejection::conflict(
+                "refund_balance",
+                "The wallet has insufficient available funds.",
+            ),
+            "unavailable" => MutationRejection::Error(
+                StatusCode::FORBIDDEN,
+                "refund_closed",
+                "Refunds are limited to local qualification.",
+            ),
+            _ => return None,
+        })
+    })
 }

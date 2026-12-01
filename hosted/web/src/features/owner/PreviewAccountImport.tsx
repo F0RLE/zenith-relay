@@ -93,6 +93,7 @@ export function PreviewAccountImport({ existing = [], open, onOpen, onImport, on
     try {
       const accounts: PreviewAccount[] = [];
       let desktop = false;
+      let entries = 0;
       for (const file of files) {
         if (file.name.toLowerCase().endsWith(".age")) { setError({ code: "protected", source: "file" }); return; }
         const text = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
@@ -101,7 +102,8 @@ export function PreviewAccountImport({ existing = [], open, onOpen, onImport, on
         if (fileRead.current !== request) return;
         if ("error" in parsed) { setError({ code: parsed.error, source: "file" }); return; }
         if (inspect && !parsed.desktop) { setError({ code: "invalid", source: "file" }); return; }
-        if (accounts.length + parsed.accounts.length > previewAccountImportMaxItems) {
+        entries += parsed.accounts.reduce((sum, account) => sum + (account.linkedMethods?.length ?? 1), 0);
+        if (entries > previewAccountImportMaxItems) {
           setError({ code: "tooLarge", source: "file" });
           return;
         }
@@ -146,9 +148,10 @@ export function PreviewAccountImport({ existing = [], open, onOpen, onImport, on
         {!inspect && <ResourceSelection label={t("connections.selectAll")} checked={eligible.length > 0 && selectedCount === eligible.length}
           mixed={selectedCount > 0 && selectedCount < eligible.length} disabled={!eligible.length}
           onChange={() => setSelected(new Set(selectedCount === eligible.length ? [] : eligible))} />}
-        <h3 ref={heading} tabIndex={-1}>{t(inspect ? "connections.inspectRows" : "connections.importReviewTitle")}</h3>
+        <h3 id={`${id}-review`} ref={heading} tabIndex={-1}>{t(inspect ? "connections.inspectRows" : "connections.importReviewTitle")}</h3>
       </div>
-      <ul className="owner-account-import-list" data-inspect={inspect || undefined}>
+      <ul className="owner-account-import-list" aria-labelledby={`${id}-review`}
+        tabIndex={inspect && rows.length > 6 ? 0 : undefined} data-inspect={inspect || undefined}>
         {rows.map(({ account, duplicate }, index) => <li key={index}>
           {!inspect && <ResourceSelection label={t("connections.select", { name: account.name })} checked={!duplicate && selected.has(index)} disabled={duplicate}
             onChange={() => setSelected(current => {
@@ -157,7 +160,14 @@ export function PreviewAccountImport({ existing = [], open, onOpen, onImport, on
               return next;
             })} />}
           <div className="owner-account-import-identity">
-            <strong>{account.name}</strong><small>{previewSignInMethods[account.method].route}</small>
+            <strong>{account.name}</strong>
+            <div className="owner-account-import-methods">
+              {(account.linkedMethods ?? [account]).map(({ method }) => <small key={method}
+                data-current={account.linkedMethods && method === account.method ? true : undefined}>
+                {previewSignInMethods[method].route}
+                {account.linkedMethods && method === account.method && <span className="sr-only"> · {t("connections.importSelectedMethod")}</span>}
+              </small>)}
+            </div>
           </div>
           {duplicate && <small>{t("connections.importDuplicate")}</small>}
         </li>)}

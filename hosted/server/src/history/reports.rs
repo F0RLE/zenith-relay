@@ -6,7 +6,7 @@ use axum::{
     Router,
     extract::{Path, RawQuery, Request, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    response::IntoResponse,
     routing::{get, post},
 };
 use ring::hmac;
@@ -63,67 +63,59 @@ struct Series {
     model: Option<String>,
 }
 
-fn invalid() -> Response {
+fn invalid() -> http::Rejection {
     http::error(
         StatusCode::BAD_REQUEST,
         "invalid_filter",
         "Invalid usage filter.",
     )
+    .into()
 }
 
-fn result(data: Result<Option<Value>, sqlx::Error>) -> Result<Value, fn() -> Response> {
-    let payload = match data {
-        Ok(Some(Value::Object(v))) => Value::Object(v),
-        Ok(None) => return Err(identity::denied),
-        _ => return Err(identity::unavailable),
-    };
-    if let Some(code) = payload["error"].as_str() {
-        return Err(match code {
-            "invalid_filter" => invalid,
-            "report_not_found" => || {
-                http::error(
-                    StatusCode::NOT_FOUND,
-                    "report_not_found",
-                    "Usage report not available.",
-                )
-            },
-            "report_busy" => || {
-                http::error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "report_busy",
-                    "Too many active usage reports.",
-                )
-            },
-            "report_too_large" => || {
-                http::error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "report_too_large",
-                    "Too many requests in this period.",
-                )
-            },
-            _ => identity::unavailable,
-        });
+fn checked_report(payload: Value) -> http::ResponseResult<Value> {
+    if !payload.is_object() {
+        return Err(identity::unavailable().into());
     }
-    Ok(payload)
+    let Some(code) = payload["error"].as_str() else {
+        return Ok(payload);
+    };
+    let response = match code {
+        "invalid_filter" => return Err(invalid()),
+        "report_not_found" => http::error(
+            StatusCode::NOT_FOUND,
+            "report_not_found",
+            "Usage report not available.",
+        ),
+        "report_busy" => http::error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "report_busy",
+            "Too many active usage reports.",
+        ),
+        "report_too_large" => http::error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "report_too_large",
+            "Too many requests in this period.",
+        ),
+        _ => identity::unavailable(),
+    };
+    Err(response.into())
 }
 
-async fn start(State(s): State<App>, req: Request) -> Response {
-    let a = match identity::credential(&s, req.headers(), true) {
-        Ok(a) => a,
-        Err(e) => return e.response(),
-    };
+async fn start(State(s): State<App>, req: Request) -> http::ResponseResult {
+    let auth = identity::credential(&s, req.headers(), true)?;
     let Some(p) = crate::setup::credential::<StartReport>(req).await else {
-        return invalid();
+        return Err(invalid());
     };
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return identity::unavailable();
-    }
-    let v = a
-        .query_scalar::<Option<Value>>("SELECT relay_hosted.start_usage_report($1,$2,$3,$4,$5)")
-        .bind(p.hours.hours())
-        .fetch_one(&s.pool)
-        .await;
-    result(v).map_or_else(|r| r(), http::success)
+    db::closed_setup(&s.pool, &s.origin)
+        .await
+        .map_err(|_| identity::unavailable())?;
+    let payload = identity::fetch_payload(
+        &s.pool,
+        auth.query_scalar("SELECT relay_hosted.start_usage_report($1,$2,$3,$4,$5)")
+            .bind(p.hours.hours()),
+    )
+    .await?;
+    Ok(http::success(checked_report(payload)?))
 }
 
 async fn summary(
@@ -131,9 +123,9 @@ async fn summary(
     h: HeaderMap,
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
-) -> Response {
+) -> http::ResponseResult {
     let (Ok(id), Some(q)) = (id.parse(), query::<Series>(raw.as_deref())) else {
-        return invalid();
+        return Err(invalid());
     };
     read(
         s,
@@ -148,14 +140,14 @@ async fn summary(
     .await
 }
 
-async fn page(State(s): State<App>, h: HeaderMap, RawQuery(raw): RawQuery) -> Response {
+async fn page(State(s): State<App>, h: HeaderMap, RawQuery(raw): RawQuery) -> http::ResponseResult {
     let Some(q) = query::<Page>(raw.as_deref()) else {
-        return invalid();
+        return Err(invalid());
     };
     if (q.report.is_none() && (q.id.is_none() || q.has_filter() || q.before.is_some()))
         || (q.id.is_some() && q.before.is_some())
     {
-        return invalid();
+        return Err(invalid());
     }
     read(s, h, q, View::Page).await
 }
@@ -165,12 +157,12 @@ async fn export(
     h: HeaderMap,
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
-) -> Response {
+) -> http::ResponseResult {
     let (Ok(id), Some(mut q)) = (id.parse(), query::<Page>(raw.as_deref())) else {
-        return invalid();
+        return Err(invalid());
     };
     if q.report.is_some() || q.before.is_some() || q.id.is_some() {
-        return invalid();
+        return Err(invalid());
     }
     q.report = Some(id);
     read(s, h, q, View::Export).await
@@ -218,11 +210,8 @@ impl Page {
     }
 }
 
-async fn read(s: App, h: HeaderMap, q: Page, view: View) -> Response {
-    let a = match identity::credential(&s, &h, false) {
-        Ok(a) => a,
-        Err(e) => return e.response(),
-    };
+async fn read(s: App, h: HeaderMap, q: Page, view: View) -> http::ResponseResult {
+    let auth = identity::credential(&s, &h, false)?;
     if q.model.as_deref().is_some_and(|m| !is_hosted_model_id(m))
         || q.bucket.is_some_and(|i| !(0..30).contains(&i))
         || q.execution.as_deref().is_some_and(|state| {
@@ -232,60 +221,59 @@ async fn read(s: App, h: HeaderMap, q: Page, view: View) -> Response {
             )
         })
     {
-        return invalid();
+        return Err(invalid());
     }
-    let key = hmac::Key::new(hmac::HMAC_SHA256, a.session_tag().as_ref());
-    let before = match q.before.as_deref() {
-        Some(raw) => match q.decode(&key, raw) {
-            Some(id) => Some(id),
-            None => return invalid(),
-        },
-        None => None,
-    };
+    let key = hmac::Key::new(hmac::HMAC_SHA256, auth.session_tag().as_ref());
+    let before = q
+        .before
+        .as_deref()
+        .map(|raw| q.decode(&key, raw).ok_or_else(invalid))
+        .transpose()?;
     static EXPORT_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let _export_slot = if view == View::Export {
         match EXPORT_SLOTS.try_acquire() {
             Ok(permit) => Some(permit),
             Err(_) => {
                 // An unavailable installation takes precedence over export contention.
-                if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-                    return identity::unavailable();
-                }
-                return http::error(
+                db::closed_setup(&s.pool, &s.origin)
+                    .await
+                    .map_err(|_| identity::unavailable())?;
+                return Err(http::error(
                     StatusCode::TOO_MANY_REQUESTS,
                     "export_busy",
                     "Too many downloads in progress.",
-                );
+                )
+                .into());
             }
         }
     } else {
         None
     };
-    let v = a
-        .closed_read(db::current_installation_query!(closed
-            "relay_hosted.read_usage_report($1,$4,$5,$6,$7,
+    let report = auth
+        .closed_read(
+            &s.pool,
+            db::current_installation_query!(closed
+                "relay_hosted.read_usage_report($1,$4,$5,$6,$7,
             ROW($8::text,$9::integer,$10::uuid,$11::text)::relay_hosted.usage_filter,$12,$13,$14)"
-        ))
-        .bind(q.report)
-        .bind(&q.model)
-        .bind(q.bucket)
-        .bind(q.key_id)
-        .bind(&q.execution)
-        .bind(before)
-        .bind(q.id)
-        .bind(view.as_str())
-        .fetch_one(&s.pool)
-        .await;
-    let mut payload = match result(v) {
-        Ok(payload) => payload,
-        Err(r) => return r(),
-    };
+            ),
+            |query| {
+                query
+                    .bind(q.report)
+                    .bind(&q.model)
+                    .bind(q.bucket)
+                    .bind(q.key_id)
+                    .bind(&q.execution)
+                    .bind(before)
+                    .bind(q.id)
+                    .bind(view.as_str())
+            },
+        )
+        .await?;
+    let mut payload = checked_report(report)?;
     if view == View::Export {
-        let Some(bytes) = csv::render(payload) else {
-            return identity::unavailable();
-        };
+        let bytes = csv::render(payload).ok_or_else(identity::unavailable)?;
         use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
-        return (
+        return Ok((
             [
                 (CONTENT_TYPE, "text/csv; charset=utf-8"),
                 (
@@ -295,26 +283,24 @@ async fn read(s: App, h: HeaderMap, q: Page, view: View) -> Response {
             ],
             bytes,
         )
-            .into_response();
+            .into_response());
     }
     if view == View::Page {
-        let Some(rows) = payload["items"].as_array_mut() else {
-            return identity::unavailable();
-        };
+        let rows = payload["items"]
+            .as_array_mut()
+            .ok_or_else(identity::unavailable)?;
         let next = if let Some(last) = http::truncate_page(rows) {
-            let Some(id) = rows[last]["request_id"]
+            let id = rows[last]["request_id"]
                 .as_str()
                 .and_then(|i| i.parse().ok())
-            else {
-                return identity::unavailable();
-            };
+                .ok_or_else(identity::unavailable)?;
             Some(q.encode(&key, id))
         } else {
             None
         };
         payload["next_before"] = json!(next);
     }
-    http::success(payload)
+    Ok(http::success(payload))
 }
 
 #[cfg(test)]

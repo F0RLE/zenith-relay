@@ -92,7 +92,6 @@
 .owner-rotation-order-actions button:disabled, .owner-rotation-handle:disabled { opacity: .45; cursor: not-allowed; }
 .hosted-app .owner-pool-rotation .owner-rotation-number:last-child input,
 .owner-rotation-order-actions button:last-child { border-start-end-radius: 8px; border-end-end-radius: 8px; }
-.owner-rotation-empty { margin: 0; padding: 14px 0; color: var(--secondary); font-size: 13px; }
 .hosted-app .owner-pool-rotation :is(button, input, .owner-rotation-avatar):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 @media (hover: hover) {
   .owner-rotation-modes button[aria-checked="false"]:hover:not(:disabled) { background: var(--subtle); color: var(--text); }

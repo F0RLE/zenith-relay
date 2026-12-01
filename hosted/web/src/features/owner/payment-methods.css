@@ -1,8 +1,3 @@
-.hosted-entry .payment-heading {
-  color: var(--text);
-  font-size: clamp(24px, 4vw, 28px);
-  line-height: 1.3;
-}
 .payment-builder { display: grid; gap: 16px; width: 100%; min-width: 0; text-align: start; }
 .payment-builder-panel { min-width: 0; padding-inline: 20px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
 .payment-panel-heading, .payment-list > li, .payment-actions, .payment-row-controls {

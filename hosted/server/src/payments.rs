@@ -5,8 +5,35 @@ pub mod referral_evidence;
 pub mod refunds;
 pub mod registry;
 pub(crate) use customer::routes;
-use sqlx::PgPool;
+use sqlx::{FromRow, PgPool, postgres::PgRow};
+use std::time::Duration;
 use uuid::Uuid;
+
+const MERCHANT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Commit the claim before the caller can send the operation to the merchant.
+async fn claim_merchant_operation<T>(
+    worker: &PgPool,
+    claim_sql: &'static str,
+    binding: Uuid,
+) -> Result<Option<T>, sqlx::Error>
+where
+    T: for<'r> FromRow<'r, PgRow> + Send + Unpin,
+{
+    let mut tx = worker.begin().await?;
+    let claimed = sqlx::query_as(claim_sql)
+        .bind(binding)
+        .fetch_optional(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(claimed)
+}
+
+async fn merchant_observation<T>(call: impl Future<Output = T>, uncertain: T) -> T {
+    tokio::time::timeout(MERCHANT_TIMEOUT, call)
+        .await
+        .unwrap_or(uncertain)
+}
 
 /// Normalized paid evidence, not deserialized by any public Hosted route.
 pub struct PaidInvoice {
@@ -105,4 +132,19 @@ async fn post(pool: &PgPool, notice: &PaidInvoice) -> Result<Uuid, CreditError> 
     .ok_or(CreditError::InvoiceMismatch)?;
     tx.commit().await.map_err(storage)?;
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MERCHANT_TIMEOUT, merchant_observation};
+    use std::future::{pending, ready};
+    use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn merchant_deadline_keeps_unknown_outcomes_uncertain() {
+        assert_eq!(merchant_observation(ready(Some(1)), None).await, Some(1));
+        let start = Instant::now();
+        assert_eq!(merchant_observation(pending(), None::<i32>).await, None);
+        assert_eq!(start.elapsed(), MERCHANT_TIMEOUT);
+    }
 }

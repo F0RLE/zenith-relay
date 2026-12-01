@@ -164,6 +164,7 @@ async fn login_context(s: &App, p: &Provider) -> Result<Option<Login>, sqlx::Err
 pub(super) async fn methods(State(s): State<App>) -> Response {
     let mut methods = Vec::new();
     if let Some(admin) = &s.auth
+        && admin.totp.is_some()
         && !admin.federation.providers.is_empty()
     {
         if db::closed_setup(&s.pool, &s.origin).await.is_err() {
@@ -211,6 +212,9 @@ async fn begin(
     let Some(p) = Method::parse(&raw).and_then(|m| admin.federation.provider(m)) else {
         return http::not_found().await;
     };
+    if admin.totp.is_none() {
+        return denied();
+    }
     let (start, state) = match admin.federation.start_attempt(&headers) {
         Ok(attempt) => attempt,
         Err(response) => return response.into_response(),
@@ -352,7 +356,7 @@ async fn links(s: &App, tag: &hmac::Tag) -> Result<Vec<(String, Vec<u8>)>, sqlx:
 
 async fn settings(State(s): State<App>, headers: HeaderMap) -> http::ResponseResult {
     let owner = OwnerProjection::new(&s, &headers)?;
-    projection::required(projection::refresh_mode(&s, owner.tag()).await)?;
+    let enrolled = totp::settings(&s, owner.tag()).await?.is_some();
     let saved = links(&s, owner.tag()).await.map_err(|_| unavailable())?;
     let methods: Vec<_> = [Method::Google, Method::Telegram]
         .into_iter()
@@ -360,7 +364,11 @@ async fn settings(State(s): State<App>, headers: HeaderMap) -> http::ResponseRes
             let configured = owner.admin.federation.provider(method);
             let link = saved.iter().find(|(name, _)| name == method.name());
             let status = match (configured, link) {
-                (Some(p), Some((_, binding))) if binding.as_slice() == p.binding => "linked",
+                (Some(p), Some((_, binding)))
+                    if binding.as_slice() == p.binding && owner.admin.totp.is_some() =>
+                {
+                    if enrolled { "linked" } else { "totp_required" }
+                }
                 (_, Some(_)) => "unavailable",
                 (Some(_), None) => "unlinked",
                 (None, None) => return None,
@@ -460,27 +468,34 @@ async fn finish(State(s): State<App>, headers: HeaderMap) -> Response {
             Ok(_) => denied(),
             Err(e) => e.response(),
         },
+        Intent::SignIn(..) if admin.totp.is_none() => denied(),
         Intent::SignIn(login, destination) => {
-            let Some(session) = browser::random() else {
-                return unavailable();
-            };
-            let tag = admin.session_tag(&session);
-            let Some(issued) = v.fence.write(&s.pool, async |tx| {
-                sqlx::query_as("SELECT * FROM relay_hosted.complete_owner_identity_login($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
-                    .bind(&s.origin).bind(login.owner_id).bind(login.link_id).bind(p.binding.as_slice()).bind(v.subject.as_slice())
-                    .bind(login.epochs.installation_epoch).bind(login.epochs.user_epoch).bind(login.epochs.login_revision)
-                    .bind(login.epochs.deadline_ms).bind(tag.as_ref())
-                    .fetch_optional(tx).await
-            }).await else { return denied(); };
-            signin::first_proof(
-                admin,
-                login.owner_id,
-                signin::Source::Identity(login.link_id),
-                login.epochs,
-                &session,
-                issued,
-                Some(&destination),
+            let check = sqlx::query_as::<_, (Uuid, i64)>(
+                "SELECT * FROM relay_hosted.complete_owner_identity_login($1,$2,$3,$4,$5,$6,$7,$8,$9)",
             )
+            .bind(&s.origin)
+            .bind(login.owner_id)
+            .bind(login.link_id)
+            .bind(p.binding.as_slice())
+            .bind(v.subject.as_slice())
+            .bind(login.epochs.installation_epoch)
+            .bind(login.epochs.user_epoch)
+            .bind(login.epochs.login_revision)
+            .bind(login.epochs.deadline_ms)
+            .fetch_optional(&s.pool);
+            match v.fence.run(check).await {
+                Some(Ok(Some((factor, deadline_ms)))) => signin::require_second_factor(
+                    admin,
+                    login.owner_id,
+                    signin::Source::Identity(login.link_id),
+                    login.epochs,
+                    factor,
+                    deadline_ms,
+                    Some(&destination),
+                ),
+                Some(Err(_)) => unavailable(),
+                _ => denied(),
+            }
         }
     };
     browser::set(&mut r, FINISH, None, 0);

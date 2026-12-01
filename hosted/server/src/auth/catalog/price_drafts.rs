@@ -296,11 +296,7 @@ fn quote(
         PublicationStatus::PendingChange
     } else if basis.enabled && effective == Some(rates) {
         PublicationStatus::AlreadyLive
-    } else if published.is_some_and(|item| {
-        rates.input > item.rates.input
-            || rates.cached > item.rates.cached
-            || rates.output > item.rates.output
-    }) {
+    } else if published.is_some_and(|item| rates.any_rate_above(item.rates)) {
         PublicationStatus::NoticeRequired
     } else if !basis.supply_ready
         || candidates
@@ -314,11 +310,10 @@ fn quote(
     if !save_draft && publication == PublicationStatus::AlreadyLive {
         return Ok(Err(Skip::Unchanged));
     }
-    let below_cost = candidates.iter().filter(|rule| rule.admitted).any(|rule| {
-        rule.purchase.is_some_and(|cost| {
-            rates.input < cost.input || rates.cached < cost.cached || rates.output < cost.output
-        })
-    });
+    let below_cost = candidates
+        .iter()
+        .filter(|rule| rule.admitted)
+        .any(|rule| rule.purchase.is_some_and(|cost| cost.any_rate_above(rates)));
     let publish = if publication == PublicationStatus::Ready {
         Some(Publish {
             head_revision: published

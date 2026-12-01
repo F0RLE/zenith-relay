@@ -29,7 +29,6 @@
 .hosted-app .owner-resource-toolbar .relay-icon-button.owner-resource-add:is(:focus-visible, :hover) { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
 .hosted-app .owner-values-toggle > span { font-size: 18px; font-weight: 500; }
 .hosted-app .owner-resource-bulk { position: absolute; inset: 0; display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
-.hosted-app .owner-resource-empty { margin: 20px 0; padding: 32px 20px; text-align: center; color: var(--secondary); font-size: 13px; border: 1px dashed var(--border); border-radius: 12px; }
 @media (hover: hover) and (pointer: fine) {
   .hosted-app .owner-resource-select[data-state="unchecked"]:not(:has(input:disabled)):hover .owner-selection-mark { background: var(--subtle); color: var(--text); }
 }

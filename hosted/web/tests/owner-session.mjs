@@ -189,8 +189,11 @@ export async function checkOwnerSession(origin, owner, foreign) {
   await expect(details.getByText("Request not found in retained history.")).toBeVisible();
   await details.getByRole("button", { name: "Close", exact: true }).click();
   await expect(owner).toHaveURL(origin + usage);
-  await expect(owner.getByRole("link", { name: "Errors", exact: true })).toHaveAttribute("aria-current", "page");
   await expect(owner.getByText("No requests requiring attention in this interval", { exact: true })).toBeVisible();
+  const filters = owner.getByRole("button", { name: "Additional filters", exact: true });
+  await filters.click();
+  await expect(owner.getByRole("combobox", { name: "Issues", exact: true })).toHaveValue("errors");
+  await filters.click();
   const { csrf_token: caseSession } = (await (await request.get(read)).json()).data;
   const endedInOtherTab = await request.post(logout, { headers: { Origin: origin, "X-Relay-CSRF": caseSession } });
   expect(endedInOtherTab.status()).toBe(200);

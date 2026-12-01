@@ -473,8 +473,9 @@ Hosted functional icons are authored in `src/components/Icons.tsx`; the shared
 joins/caps, `currentColor`, no silhouette fill and a 1.5px non-scaling stroke.
 Small solid points are part of the glyph, not a second decorative colour.
 Navigation and utility icons are 20px; standard actions and section icons 18px;
-inline metadata, metrics and status icons 16px; dropdown chevrons 14px and
-selection checks 16px. Keep both dimensions equal and preserve control targets.
+inline metadata, metrics and status icons 16px; dropdown chevrons 14px (12px in the
+compact account sign-in switch) and selection checks 16px. Keep both dimensions
+equal and preserve control targets.
 
 The model catalog uses the same four-part symbol in navigation and Overview;
 request traffic uses opposed arrows rather than a medical activity line.
@@ -721,6 +722,8 @@ Option triggers (including pagination) and request disclosures use the shared tr
 Inputs/selects/option triggers use surface/text, a seam-colored border, 8px corners and 13px text; ordinary triggers are at least 40px, with usage filters fixed to 40px (44px on phones). Direct form inputs now use at least 44px height, 10px 12px padding and a 9px label gap; forms use a 22px gap. The native settings-select rule retains 8px 12px, while option triggers use 9px 12px with no lift. Form fieldsets use 16px padding, subtle fill, no border and 12px corners. Preserve placeholder contrast and checkbox/radio/toggle semantics.
 
 Flat information cards have a 1px seam, surface fill, 16px corners and 24px padding (20px on phones). Status badges remain compact, text-bearing and semantic: accent-soft/primary for normal status, error-soft/error for failed, and warning with its existing mixed background for pending/held/running. Do not replace warning copy, accounting state or request detail with decorative color alone.
+
+Loaded empty workspace lists use `WorkspaceEmpty`: a centered 24px glyph and short message with no separate frame. Keep existing toolbars and use the compact variant inside panels. Loading and errors retain their own states.
 
 ### Expiry Calendar
 The key editor keeps “Valid until” as a compact, editable date field with a shared 20-unit calendar glyph. Manual input accepts DD.MM.YYYY, eight numeric digits on phone keyboards, and ISO YYYY-MM-DD; values remain ISO calendar dates without timezone conversion. Invalid dates block submission and show a concise recovery message. Clearing a date restores inherited account policy, not a promise of unlimited validity.

@@ -1,5 +1,5 @@
 use super::*;
-use confirmation::{Execution, Mutation, Outcome, Submission};
+use confirmation::{Execution, Mutation, MutationRejection, Outcome, Submission};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
@@ -99,17 +99,12 @@ impl Mutation for Change {
     }
 
     async fn respond(&self, result: sqlx::Result<String>) -> Response {
-        match result.as_deref() {
-            Ok("conflict") => http::error(
-                StatusCode::CONFLICT,
+        confirmation::mutation_response(result, self.transition.operation_id, invalid, |code| {
+            (code == "conflict").then_some(MutationRejection::conflict(
                 "revision_conflict",
                 "The service configuration changed.",
-            ),
-            Ok(code) => {
-                confirmation::mutation_response(code, self.transition.operation_id, invalid)
-            }
-            Err(_) => unavailable(),
-        }
+            ))
+        })
     }
 }
 

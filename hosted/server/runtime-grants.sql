@@ -20,7 +20,7 @@ GRANT EXECUTE ON FUNCTION relay_hosted.owner_totp_settings(text,bytea),relay_hos
     TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION relay_hosted.owner_identity_login_context(text,text,bytea),
     relay_hosted.owner_identity_links_for_session(text,bytea),
-    relay_hosted.complete_owner_identity_login(text,uuid,uuid,bytea,bytea,bigint,bigint,bigint,bigint,bytea),
+    relay_hosted.complete_owner_identity_login(text,uuid,uuid,bytea,bytea,bigint,bigint,bigint,bigint),
     relay_hosted.change_owner_identity_link(text,bytea,uuid,text,bytea,bytea,uuid,bigint)
     TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION

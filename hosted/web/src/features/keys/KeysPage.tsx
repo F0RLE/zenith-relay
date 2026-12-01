@@ -1,10 +1,11 @@
 import { useRef, useState } from "react";
 import type { KeyStatus } from "../../api/keys";
-import { Plus } from "../../components/Icons";
+import { KeyRound, Plus } from "../../components/Icons";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { displayCalendarDate, todayCalendarISO } from "../../components/calendar-date";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useFormatters } from "../../i18n/format";
-import type { CustomerModel } from "../models/ModelsPage";
+import type { CustomerModel } from "../models/model";
 import { KeyDisclosure } from "./KeyDisclosure";
 import { KeyEditor, type KeyDraft } from "./KeyEditor";
 import { focusKey, KeyConfirmation, KeyList, type KeyIntent, type KeySort } from "./KeyList";
@@ -91,7 +92,8 @@ export function KeysPage({ keys, models, onChange }: {
     </header>
     {result && <KeyDisclosure secret={result.secret} onDone={() => { focusKey(result.keyId); setResult(null); }} />}
     {action?.kind === "create" && <KeyEditor key="create" mode="create" onSave={save} onCancel={cancelEditor} />}
-    {!onChange ? <p className="empty-state" role="status">{t("keys.unavailable")}</p> : !keys.length ? <p className="empty-state">{t("keys.empty")}</p> :
+    {!onChange ? <p className="keys-unavailable" role="status">{t("keys.unavailable")}</p>
+      : !keys.length ? <WorkspaceEmpty icon={KeyRound} title={t("keys.empty")} /> :
       <KeyList policyKind="constraints" ordering={{ sort, change: next => { setConfirming(null); setSort(next); } }} rows={orderedKeys.map(key => {
         const arm = (kind: KeyIntent) => { setAction(null); setConfirming({ kind, id: key.id }); };
         const status = statusFor(key);

@@ -61,31 +61,25 @@ fn conflict() -> Response {
     )
 }
 
-async fn list(State(s): State<App>, h: HeaderMap, RawQuery(raw): RawQuery) -> Response {
-    let auth = match identity::credential(&s, &h, false) {
-        Ok(a) => a,
-        Err(error) => return error.response(),
-    };
+async fn list(State(s): State<App>, h: HeaderMap, RawQuery(raw): RawQuery) -> http::ResponseResult {
+    let auth = identity::credential(&s, &h, false)?;
     let Ok(f) = http::parse_bounded_query::<Filter>(raw.as_deref(), 128) else {
-        return invalid();
+        return Err(invalid().into());
     };
     if f.operation_id.is_some() && f.before.is_some() {
-        return invalid();
+        return Err(invalid().into());
     }
-    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
-        return identity::unavailable();
-    }
-    match auth
-        .query_scalar::<Option<Value>>("SELECT relay_hosted.read_customer_keys($1,$2,$3,$4,$5,$6)")
-        .bind(f.operation_id)
-        .bind(f.before)
-        .fetch_one(&s.pool)
+    db::closed_setup(&s.pool, &s.origin)
         .await
-    {
-        Ok(Some(Value::Array(rows))) => http::cursor_page("keys", rows),
-        Ok(None) => identity::denied(),
-        _ => identity::unavailable(),
-    }
+        .map_err(|_| identity::unavailable())?;
+    let rows = identity::fetch_payload(
+        &s.pool,
+        auth.query_scalar("SELECT relay_hosted.read_customer_keys($1,$2,$3,$4,$5,$6)")
+            .bind(f.operation_id)
+            .bind(f.before),
+    )
+    .await?;
+    Ok(http::cursor_page("keys", rows))
 }
 
 async fn issue(State(s): State<App>, req: Request) -> Response {

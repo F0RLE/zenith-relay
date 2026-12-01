@@ -10,6 +10,8 @@ export async function configureCheckout({ owner, ownerRead, customer, origin, ap
   const verification = api + "admin/payments/confirmations/";
   const verify = confirmation => `${verification}${confirmation.confirmation_id}/verify`;
   const buttons = name => owner.getByRole("button", { name, exact: true });
+  const draft = owner.getByRole("region", { name: "Checkout draft", exact: true });
+  const expectStatus = text => expect(draft.getByRole("status").filter({ hasText: text })).toHaveText(text);
   const command = (revision, body) => ({ operation_id: crypto.randomUUID(), expected_revision: revision, command: body });
   const read = async () => {
     const res = await http.get(endpoint);
@@ -32,12 +34,12 @@ export async function configureCheckout({ owner, ownerRead, customer, origin, ap
   };
   const save = async () => {
     await buttons("Save draft").click();
-    await expect(owner.getByRole("status")).toHaveText("Draft saved.");
+    await expectStatus("Draft saved.");
   };
   const publish = async () => {
     await buttons("Publish").click();
     await buttons("Confirm publication").click();
-    await expect(owner.getByRole("status")).toHaveText("Checkout updated.");
+    await expectStatus("Checkout updated.");
   };
   const choose = async method => {
     await owner.getByLabel("Payment method", { exact: true }).selectOption({ label: method });
@@ -108,7 +110,7 @@ export async function configureCheckout({ owner, ownerRead, customer, origin, ap
   expect(await getMethods()).toEqual([]);
 
   await check();
-  await expect(owner.getByRole("status")).toHaveText("Check complete. Methods available to customers: 2.");
+  await expectStatus("Check complete. Methods available to customers: 2.");
   await expect(owner.getByRole("list", { name: "Customer order" }).getByRole("listitem").filter({ hasText: "Voucher" }))
     .toContainText("No eligible amounts");
   expect(await getMethods()).toEqual([]);
@@ -178,7 +180,7 @@ export async function configureCheckout({ owner, ownerRead, customer, origin, ap
     const receipt = owner.waitForResponse(r => r.url() === options && r.ok());
     await buttons("Retry").click();
     expect((await (await receipt).json()).data).toEqual({ applied: true, operation_id: attempts[0].operation_id });
-    await expect(owner.getByRole("status")).toHaveText("Checkout updated.");
+    await expectStatus("Checkout updated.");
   } finally { await owner.unroute(options, observe); }
   expect(attempts).toHaveLength(2);
   expect(attempts[0]).toEqual(attempts[1]);
@@ -241,7 +243,7 @@ export async function configureCheckout({ owner, ownerRead, customer, origin, ap
     await fits(320);
     if (dir) await owner.screenshot({ path: join(dir, "builder-disable-320-dark.png"), fullPage: true });
     await buttons("Confirm disabling").click();
-    await expect(owner.getByRole("status")).toHaveText("Method disabled.");
+    await expectStatus("Method disabled.");
     expect((await read()).draft.methods.map(m => m.code)).toEqual(["bank", "voucher"]);
     expect(await getMethods()).toEqual([methods[1]]);
   } };

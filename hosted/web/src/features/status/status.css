@@ -44,7 +44,6 @@
 .hosted-app .model-status-history > span[data-active="true"]:not([data-state="unknown"]) { outline: 1px solid var(--text); outline-offset: 1px; }
 .hosted-app .model-status-value { color: var(--secondary); font-variant-numeric: tabular-nums; }
 .hosted-app .model-status-mobile-axis, .hosted-app .model-status-cell-label { display: none; }
-.hosted-app .model-status-empty td { padding: 48px 20px; text-align: center; color: var(--secondary); }
 .hosted-app .model-status-legend { display: flex; justify-content: center; flex-wrap: wrap; min-width: 0; gap: 8px 16px; margin: 0; padding: 0; list-style: none; color: var(--secondary); font-size: 12px; line-height: 16px; }
 .hosted-app .model-status-legend li { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
 .hosted-app .model-status-tooltip[data-detail] {
@@ -81,8 +80,6 @@
   .hosted-app .model-status-history-cell { grid-column: 1 / -1; }
   .hosted-app .model-status-mobile-axis { display: flex; }
   .hosted-app .model-status-cell-label { display: block; margin-bottom: 6px; color: var(--secondary); font-size: 12px; line-height: 16px; }
-  .hosted-app .model-status-table tr.model-status-empty { display: block; }
-  .hosted-app .model-status-table tr.model-status-empty td { padding: 40px 20px; text-align: center; }
 }
 @container relay-page (max-width: 820px) {
   .hosted-app .model-status-toolbar { grid-template-columns: minmax(0, 1fr) 240px; }

@@ -15,10 +15,9 @@ The first release starts on a **new, dedicated PostgreSQL 16+ database**.
 [`0001_baseline.sql`](migrations/0001_baseline.sql) creates the schema and its
 initial settings. Subsequent schema changes are append-only from `0002`.
 
-The [pre-release migrations](tests/fixtures/prerelease-migrations/) are test
-fixtures. This binary rejects databases created by them; do not change their
-SQLx history. Keep them with their matching binary and use a separate database
-for the new installation.
+Create a fresh database for this baseline. The server rejects databases with
+incompatible migration histories; do not edit their SQLx records to make them
+start.
 
 ## Install on a VPS
 
@@ -711,10 +710,12 @@ Restore the same key file with the database. If the key or client registration
 changes, unlink the unavailable method and link the new registration explicitly.
 
 In **Profile → Owner security**, confirm linking a configured method using
-[owner confirmation](#owner-confirmation), then complete provider sign-in in
-the same browser. `/admin/login` shows only configured, linked methods. If 2FA
-is enabled, every method requires the authenticator code. Linking or unlinking
-ends owner browser sessions and pending sign-ins.
+[owner confirmation](#owner-confirmation), then confirm the account in the
+same browser. `/admin/login` offers Google or Telegram only when the account
+is linked and [authenticator 2FA](#require-an-authenticator-code) is enabled.
+Signing in through either provider always requires an unused authenticator code.
+Turning off 2FA hides both methods without unlinking them. Linking or
+unlinking ends owner browser sessions and pending sign-ins.
 
 The [local browser journey](src/auth/federation/tests.rs) uses synthetic
 provider identities. Verify each enabled registration against the deployed TLS
@@ -1445,7 +1446,8 @@ sources separately from revoked keys, which remain in **API sources**. Search an
 state filters apply to the current page. Source cards show model checks for the
 current tester scope and credentials. Reads make no provider requests and return
 neither provider secrets nor proxy URLs. **Accounts → Check file** inspects a
-Desktop Zenith export in the browser. It does not upload or activate OAuth
+Desktop Zenith export in the browser. Linked sign-in methods appear in one
+row with the Desktop selection marked. This does not upload or activate OAuth
 sessions. Open password-protected `.age` exports in Desktop. Provider account
 sign-in and quota automations are not enabled in Hosted.
 
@@ -2433,8 +2435,8 @@ the bundled systemd units offline.
 
 Set `RELAY_TEST_PG_BIN` to a PostgreSQL **bin** directory containing `initdb`
 and `pg_ctl`, then run `cargo test --locked --manifest-path hosted/server/Cargo.toml --test schema_baseline --test bootstrap --test payments_postgres -- --ignored`.
-`schema_baseline` uses `pg_dump` and `psql` to compare the release schema and
-seed data with the archived chain. Run it with PostgreSQL 16, the minimum version.
+`schema_baseline` applies version 1 twice and checks that it seeds exactly one
+closed installation and no customer data. Run it with PostgreSQL 16.
 Each test creates and stops its own temporary SCRAM-protected cluster on loopback;
 no test accepts an external database URL. On Unix run as a non-root user.
 For the installer’s first sign-in, also set `RELAY_TEST_CADDY` to the absolute
@@ -2688,8 +2690,7 @@ revocations are outside the replay point. The S3 test creates its
 own loopback TLS repository with generated credentials. It verifies backup and
 WAL evidence, stops the repository to check the pending archive queue, then
 verifies delivery again. The monitor and restore use a read-only S3 identity.
-The same suite checks archived migration `0090` separately from vault seeding
-on the release schema, including rollback, retry and reference enforcement.
+The same suite checks atomic vault seeding and retry on the release schema.
 Printed timings are not deployed RPO/RTO.
 
 ### Web and outbound fixtures

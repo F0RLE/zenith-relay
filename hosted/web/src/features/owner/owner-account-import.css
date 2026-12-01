@@ -85,6 +85,10 @@
   padding: 0;
   border-block: 1px solid var(--border);
   list-style: none;
+  max-block-size: min(44dvh, 416px);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  scrollbar-color: var(--control-edge) transparent;
 }
 .owner-account-import-list > li {
   display: grid;
@@ -98,6 +102,14 @@
 .owner-account-import-list[data-inspect] > li { grid-template-columns: minmax(0, 1fr) auto; }
 .owner-account-import-identity { display: grid; gap: var(--space-1); overflow-wrap: anywhere; }
 .owner-account-import-list small { color: var(--secondary); font-size: 12px; }
+.owner-account-import-methods { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); }
+.owner-account-import-methods [data-current] {
+  padding-inline: var(--space-1);
+  border-radius: var(--radius-control);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 600;
+}
 .owner-account-import-actions {
   display: flex;
   flex-wrap: wrap;

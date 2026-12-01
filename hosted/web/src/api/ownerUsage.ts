@@ -35,7 +35,6 @@ export const isAccounting = (v: unknown): v is Accounting => accountings.include
 
 const diagnosticFields = ["stage", "origin", "category", "severity", "code"] as const;
 const fields = ["model", "workspace_id", "key_id", "source_id", "execution", "accounting", ...diagnosticFields] as const;
-export const hasDiagnosticSelection = (view: Selection) => diagnosticFields.some(field => view[field] !== undefined);
 function decimalMs(v: string | null) {
   return v !== null && /^[1-9]\d{0,14}$/.test(v) && validTimestamp(Number(v)) ? Number(v) : null;
 }
@@ -79,6 +78,7 @@ function params(view: OwnerUsageView, window = view.window) {
 
 export function ownerUsageHref(view: OwnerUsageView, requestId?: string) {
   const p = params(view);
+  // Preserve existing links to the issues filter, including sign-in returns.
   if (view.errors) p.set("tab", "errors");
   return (requestId ? ownerRequestPrefix + requestId : ownerUsagePath) + "?" + p;
 }

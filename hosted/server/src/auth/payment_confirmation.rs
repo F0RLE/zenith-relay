@@ -45,7 +45,7 @@ impl Mutation for Command {
     async fn respond(&self, result: sqlx::Result<String>) -> Response {
         match self {
             Self::Checkout(change) => change.respond(result),
-            Self::Refund(decision) => decision.respond(result).await,
+            Self::Refund(decision) => decision.respond(result),
             Self::Referral(change) => change.respond(result),
         }
     }

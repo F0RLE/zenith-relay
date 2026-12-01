@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { ControlError, uuidText } from "../../api/control";
 import { issueKey, readKeys, revokeKey, setKeyPaused, type OwnKey } from "../../api/keys";
-import { Plus } from "../../components/Icons";
+import { KeyRound, Plus } from "../../components/Icons";
+import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
 import { KeyDisclosure } from "./KeyDisclosure";
@@ -125,7 +126,7 @@ export function OwnKeys({ csrf, workspace, paused }: { csrf: string; workspace: 
     {recovered && <p role="status">{t("keys.issueRecovered")}</p>}
     {error && <div role="alert"><p>{t(error)}</p><button className="button" disabled={busy} onClick={() => setRetry(n => n+1)}>{t("common.retry")}</button></div>}
     {!page && !error && <p role="status">{t("unavailable.connecting")}</p>}
-    {page && !page.keys.length && <p>{t("keys.empty")}</p>}
+    {page && !page.keys.length && <WorkspaceEmpty icon={KeyRound} title={t("keys.empty")} />}
     {!!page?.keys.length && <KeyList rows={page.keys.map(key => ({
       id: key.id, name: key.name, mask: `${key.prefix}…`, status: key.status,
       policy: <KeyTimestamp at={key.expires_at_s * 1000} showYear />,

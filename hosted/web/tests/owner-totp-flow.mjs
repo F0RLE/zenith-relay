@@ -33,7 +33,7 @@ export async function fresh(secret, previous = -1) {
   return { code: codeAt(secret, step), step };
 }
 
-function incorrect(secret) {
+export function incorrect(secret) {
   const step = stepNow();
   const codes = new Set([-2, -1, 0, 1, 2].map(i => codeAt(secret, step + i)));
   let n = 0;
