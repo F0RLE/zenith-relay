@@ -7,7 +7,7 @@ test("Hosted cards use the Desktop hierarchy with dense responsive columns", asy
   await expect(card.getByRole("meter", { name: "Остаток квоты: 5 часов" })).toHaveAttribute("aria-valuenow", "75");
   await expect(card.getByRole("meter", { name: "Остаток квоты: Неделя" })).toHaveAttribute("aria-valuenow", "58");
   await expect(card.locator(".owner-account-plan")).toHaveText("Plus");
-  await expect(card.locator(".owner-account-route")).toHaveText("Excel / BPS");
+  await expect(card.getByRole("combobox", { name: "Авторизация" })).toHaveText("Excel / BPS");
   await expect(card.locator(".owner-account-subscription")).toContainText("26.11.2026");
   await expect(card.locator(".owner-account-values dt")).toHaveText(["API-экв. использ.", "Остаток недели", "Окупаемость"]);
   await expect(card.locator(".owner-resource-models")).toHaveCount(0);

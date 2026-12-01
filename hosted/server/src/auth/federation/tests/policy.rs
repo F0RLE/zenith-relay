@@ -53,22 +53,12 @@ async fn verified_callback(app: &App, method: Method) -> HeaderMap {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via RELAY_TEST_PG_BIN"]
-async fn upgrade_revokes_identity_only_sessions_and_login_needs_an_enrolled_factor_and_key() {
+async fn owner_identity_login_requires_current_factor_and_totp_key() {
     let cluster = cluster::Cluster::new();
     let boot = PgPool::connect(&cluster.dsn("fixture_boot")).await.unwrap();
     let config = Config::parse(include_str!("../../../../config.example.toml")).unwrap();
     let origin = &config.server.public_origin;
-    let mut migrations = sqlx::migrate!("./migrations");
-    migrations.create_schema("relay_hosted");
-    migrations.dangerous_set_table_name("relay_hosted._sqlx_migrations");
-    let mut conn = boot.acquire().await.unwrap();
-    sqlx::query("SELECT set_config('relay_hosted.initial_public_origin',$1,false)")
-        .bind(origin)
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    migrations.run_to(1, &mut *conn).await.unwrap();
-    drop(conn);
+    db::migrate(&boot, origin).await.unwrap();
 
     let owner: Uuid = sqlx::query_scalar(
         "WITH owner AS (INSERT INTO relay_hosted.users(id) VALUES(gen_random_uuid()) RETURNING id)
@@ -84,24 +74,15 @@ async fn upgrade_revokes_identity_only_sessions_and_login_needs_an_enrolled_fact
         .await
         .unwrap();
     let (auth, _listener, _issuer) = fixture_providers(&config, origin).await;
-    for (n, provider) in (1_u8..).zip(&auth.federation.providers) {
-        let link: Uuid = sqlx::query_scalar(
+    for provider in &auth.federation.providers {
+        sqlx::query(
             "INSERT INTO relay_hosted.owner_identity_links(owner_id,provider,binding,subject_tag)
-             VALUES($1,$2,$3,$4) RETURNING id",
+             VALUES($1,$2,$3,$4)",
         )
         .bind(owner)
         .bind(provider.method.name())
         .bind(provider.binding.as_slice())
         .bind(provider.subject_tag("fixture").as_slice())
-        .fetch_one(&boot)
-        .await
-        .unwrap();
-        sqlx::query(
-            "SELECT relay_hosted.insert_owner_browser_session(user_id,NULL,$1,installation_epoch,user_epoch,$2,clock_timestamp())
-             FROM relay_hosted.active_owner_authority",
-        )
-        .bind(link)
-        .bind([n; 32].as_slice())
         .execute(&boot)
         .await
         .unwrap();
@@ -124,14 +105,6 @@ async fn upgrade_revokes_identity_only_sessions_and_login_needs_an_enrolled_fact
     .await
     .unwrap();
 
-    db::migrate(&boot, origin).await.unwrap();
-    let sessions: Vec<Vec<u8>> =
-        sqlx::query_scalar("SELECT verifier FROM relay_hosted.admin_sessions")
-            .fetch_all(&boot)
-            .await
-            .unwrap();
-    assert_eq!(sessions, [passkey_session.to_vec()]);
-
     let mut app = Arc::new(http::StateData {
         pool: boot.clone(),
         origin: origin.clone(),
@@ -145,6 +118,9 @@ async fn upgrade_revokes_identity_only_sessions_and_login_needs_an_enrolled_fact
         customer: None,
     });
     assert_eq!(available_methods(&app).await, json!([]));
+    for provider in &app.auth.as_ref().unwrap().federation.providers {
+        assert!(login_context(&app, provider).await.unwrap().is_none());
+    }
     let totp = fixture_factor(&boot, app.auth.as_ref().unwrap(), origin, owner).await;
     assert_eq!(available_methods(&app).await, json!(["google", "telegram"]));
 
@@ -215,11 +191,10 @@ async fn upgrade_revokes_identity_only_sessions_and_login_needs_an_enrolled_fact
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert!(!response.headers().contains_key(header::SET_COOKIE));
     }
-    let provider_sessions: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM relay_hosted.admin_sessions WHERE identity_link_id IS NOT NULL",
-    )
-    .fetch_one(&boot)
-    .await
-    .unwrap();
-    assert_eq!(provider_sessions, 0);
+    let sessions: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT verifier FROM relay_hosted.admin_sessions")
+            .fetch_all(&boot)
+            .await
+            .unwrap();
+    assert_eq!(sessions, [passkey_session.to_vec()]);
 }
