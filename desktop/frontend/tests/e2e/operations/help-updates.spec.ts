@@ -37,11 +37,14 @@ for (const guide of [
         name: guide.locale === "ru" ? "Как читать графики" : "Reading the charts", exact: true,
       });
       await chartHeading.scrollIntoViewIfNeeded();
-      const chartTable = document.locator("table").filter({
-        hasText: guide.locale === "ru" ? "Скорость E2E" : "E2E speed",
+      const performanceRow = page.getByRole("row").filter({
+        has: page.getByRole("cell", { name: guide.locale === "ru" ? "Производительность" : "Performance", exact: true }),
       });
+      const chartTable = document.getByRole("table").filter({ has: performanceRow });
       await expect(chartTable).toHaveCount(1);
-      await expect(chartTable.locator("tbody tr")).toHaveCount(5);
+      await expect(chartTable.locator("tbody tr")).toHaveCount(4);
+      await expect(performanceRow).toContainText(guide.locale === "ru" ? "Скорость генерации" : "Generation speed");
+      await expect(performanceRow).toContainText(guide.locale === "ru" ? "С учётом ожидания" : "Including wait time");
       await expect(document).toContainText(guide.locale === "ru"
         ? "Codex — для переключения аккаунтов в Codex."
         : "Codex lets you switch accounts in Codex.");
