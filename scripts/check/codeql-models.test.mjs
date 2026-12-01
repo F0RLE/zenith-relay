@@ -59,8 +59,8 @@ test("modeled fixture wrappers remain test-only and reserve through the shared h
   expect(source("crates/relay-core/src/lib.rs")).toMatch(/#\[cfg\(test\)\]\s*mod test_support;/);
   expect(source("desktop/src-tauri/src/files.rs")).toMatch(/#\[cfg\(test\)\]\s*mod test_support;/);
   const core = source("crates/relay-core/src/test_support.rs");
-  expect(core).toContain("SystemRandom::new().fill(&mut random).unwrap()");
-  expect(core).toContain("fixture_root::create(label, &hex::encode(random))");
+  expect(core).toContain("generate::<[u8; N]>(&SystemRandom::new()).unwrap().expose()");
+  expect(core).toContain("fixture_root::create(label, &hex::encode(random_bytes::<16>()))");
   expect(source("desktop/src-tauri/src/files/test_support.rs"))
     .toContain("fixture_root::create(label, &uuid::Uuid::new_v4().simple().to_string())");
 });
