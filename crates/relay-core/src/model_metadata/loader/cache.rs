@@ -2,7 +2,7 @@ use super::{
     CACHE_FORMAT, MAX_CACHE_BYTES, ModelMetadataError, SOURCES, SourceEnvelope, SourceState,
     loaded_state, map_io_error,
 };
-use crate::catalog_io;
+use crate::{bounded_json, catalog_io};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use std::{collections::BTreeMap, path::Path};
@@ -10,10 +10,8 @@ use std::{collections::BTreeMap, path::Path};
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CacheHeader<'a> {
-    #[serde(default)]
-    format: Option<String>,
-    #[serde(default)]
-    schema_version: Value,
+    format: String,
+    schema_version: u32,
     #[serde(default, borrow)]
     sources: Option<&'a RawValue>,
 }
@@ -67,14 +65,16 @@ pub(super) fn read_states(
             return (states, parsed);
         }
     };
-    let header = match serde_json::from_slice::<CacheHeader<'_>>(&cache_bytes) {
-        Ok(header) => header,
-        Err(_) => {
-            states[0] = loaded_state(Err(ModelMetadataError::InvalidCache), now, age);
-            return (states, parsed);
-        }
-    };
-    if header.format.as_deref() != Some(CACHE_FORMAT) || header.schema_version.as_u64() != Some(2) {
+    let header =
+        match bounded_json::from_slice_with_limit::<CacheHeader<'_>, MAX_CACHE_BYTES>(&cache_bytes)
+        {
+            Ok(header) => header,
+            Err(_) => {
+                states[0] = loaded_state(Err(ModelMetadataError::InvalidCache), now, age);
+                return (states, parsed);
+            }
+        };
+    if header.format != CACHE_FORMAT || header.schema_version != 2 {
         states[0] = loaded_state(Err(ModelMetadataError::InvalidCache), now, age);
         return (states, parsed);
     }

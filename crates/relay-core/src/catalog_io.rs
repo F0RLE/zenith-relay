@@ -25,12 +25,14 @@ pub(crate) fn json_fingerprint<T: Serialize + ?Sized>(
     Ok((format!("sha256:{}", hex::encode(digest)), bytes))
 }
 
-pub(crate) fn read_json<T: DeserializeOwned>(
+pub(crate) fn read_json<T: DeserializeOwned, const LIMIT: usize>(
     path: &Path,
-    max_bytes: usize,
 ) -> Result<Option<T>, CatalogIoError> {
-    read_bytes(path, max_bytes)?
-        .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| CatalogIoError::InvalidJson))
+    read_bytes(path, LIMIT)?
+        .map(|bytes| {
+            bounded_json::from_slice_with_limit::<T, LIMIT>(&bytes)
+                .map_err(|_| CatalogIoError::InvalidJson)
+        })
         .transpose()
 }
 
@@ -204,12 +206,30 @@ mod tests {
         let directory = TestDirectory::new();
         let path = directory.path("catalog.json");
         std::fs::write(&path, b"0123456789").unwrap();
-        assert_eq!(read_json::<Value>(&path, 4), Err(CatalogIoError::TooLarge));
+        assert_eq!(read_json::<Value, 4>(&path), Err(CatalogIoError::TooLarge));
         assert!(write_json_if_changed(&path, &serde_json::json!({"ok": true}), 64).unwrap());
         assert_eq!(
-            read_json::<Value>(&path, 64).unwrap(),
+            read_json::<Value, 64>(&path).unwrap(),
             Some(serde_json::json!({"ok": true}))
         );
+    }
+
+    #[test]
+    fn cache_reads_distinguish_invalid_json_from_a_missing_file() {
+        let directory = TestDirectory::new();
+        let path = directory.path("catalog.json");
+        assert_eq!(read_json::<Value, 512>(&path), Ok(None));
+        for invalid in [
+            b"{} true".to_vec(),
+            vec![0xff],
+            format!("{}0{}", "[".repeat(150), "]".repeat(150)).into_bytes(),
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert_eq!(
+                read_json::<Value, 512>(&path),
+                Err(CatalogIoError::InvalidJson)
+            );
+        }
     }
 
     #[test]

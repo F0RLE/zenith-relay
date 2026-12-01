@@ -195,7 +195,7 @@ async fn caches_validated_sources_and_reuses_model_trees_after_304() {
     );
     assert_eq!(loader.status(), CatalogStatus::Current);
     let revision = loader.snapshot().revision.clone();
-    let bundle: Value = catalog_io::read_json(&cache.path(), MAX_CACHE_BYTES)
+    let bundle: Value = catalog_io::read_json::<_, MAX_CACHE_BYTES>(&cache.path())
         .unwrap()
         .unwrap();
     assert_eq!(bundle["schemaVersion"], 2);
@@ -366,7 +366,7 @@ async fn malformed_compact_source_does_not_discard_other_cached_models() {
     let expected = loader
         .snapshot()
         .reasoning_levels_for("openrouter/vendor/model");
-    let mut bundle: Value = catalog_io::read_json(&cache.path(), MAX_CACHE_BYTES)
+    let mut bundle: Value = catalog_io::read_json::<_, MAX_CACHE_BYTES>(&cache.path())
         .unwrap()
         .unwrap();
     bundle["sources"]["models_dev_details"] = serde_json::json!({"payload": "invalid"});
@@ -640,7 +640,7 @@ async fn corrupted_source_hash_does_not_discard_other_sources() {
     let cache = CacheDir::new();
     let server = Server::start().await;
     server.loader(&cache).refresh(false).await.unwrap();
-    let mut bundle: Value = catalog_io::read_json(&cache.path(), MAX_CACHE_BYTES)
+    let mut bundle: Value = catalog_io::read_json::<_, MAX_CACHE_BYTES>(&cache.path())
         .unwrap()
         .unwrap();
     bundle["sources"]["openrouter"]["revision"] = Value::String("tampered".into());

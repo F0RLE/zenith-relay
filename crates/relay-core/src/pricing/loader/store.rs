@@ -42,7 +42,7 @@ impl PricingCacheStore {
     }
 
     fn read_envelope(&self) -> Result<Option<PricingCacheEnvelope>, PricingError> {
-        catalog_io::read_json(&self.path, MAX_CATALOG_RESPONSE_BYTES)
+        catalog_io::read_json::<_, MAX_CATALOG_RESPONSE_BYTES>(&self.path)
             .map_err(|error| map_catalog_io_error(error, true))
     }
 
