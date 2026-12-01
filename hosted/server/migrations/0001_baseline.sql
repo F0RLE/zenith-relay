@@ -5349,7 +5349,7 @@ CREATE TABLE relay_hosted.text_websocket_checks (
 --
 
 CREATE FUNCTION relay_hosted.fresh_text_websocket_check(item uuid, revision bigint, space uuid, stamp timestamp with time zone) RETURNS SETOF relay_hosted.text_websocket_checks
-    LANGUAGE sql STABLE STRICT
+    LANGUAGE sql STABLE STRICT ROWS 1
     SET search_path TO 'pg_catalog'
     AS $_$
     SELECT e.* FROM (
@@ -5839,9 +5839,11 @@ $$;
 -- Name: key_text_catalog(text, uuid, bytea, boolean); Type: FUNCTION; Schema: relay_hosted; Owner: -
 --
 
+-- Keep short catalog reads within the request budget without per-call JIT compilation.
 CREATE FUNCTION relay_hosted.key_text_catalog(origin text, kid uuid, proof bytea, websocket_enabled boolean) RETURNS jsonb
     LANGUAGE sql STABLE STRICT SECURITY DEFINER
     SET search_path TO 'pg_catalog'
+    SET jit TO 'off'
     AS $_$
     WITH authorized AS (SELECT relay_hosted.qualified_key_workspace(origin,kid,proof) AS space),
     display AS MATERIALIZED (

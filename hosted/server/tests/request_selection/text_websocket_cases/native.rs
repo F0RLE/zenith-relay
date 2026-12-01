@@ -30,19 +30,22 @@ async fn answer_idle_ping(client: &mut Client) {
     client.flush().await.unwrap();
 }
 
-async fn profiles(f: &Fixture, server: &Listener) -> Value {
-    let catalog: Value = f
+async fn profiles(f: &Fixture, server: &Listener, stage: &str) -> Value {
+    let started = std::time::Instant::now();
+    let response = f
         .http
         .get(format!("{}/v1/models", server.url))
         .bearer_auth(&f.bearer)
         .send()
         .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_eq!(
+        response.status(),
+        200,
+        "model catalog at {stage} ({:?})",
+        started.elapsed()
+    );
+    let catalog: Value = response.json().await.unwrap();
     let model = catalog["data"]
         .as_array()
         .unwrap()
@@ -71,7 +74,11 @@ async fn responses_websocket_native_warmup_and_tool_cycle_on_one_qualified_socke
     // SSE qualification does not qualify a native socket, nor does an expired
     // native record or a record with the wrong feature.
     qualify(&f, f.a.item, 31, "-20 minutes", "-10 minutes").await;
-    assert!(profiles(&f, &server).await.is_null());
+    assert!(
+        profiles(&f, &server, "expired native check")
+            .await
+            .is_null()
+    );
     send(&mut client, &warmup).await;
     let refusal = event(&mut client, "error").await;
     assert_eq!(refusal["error"]["code"], "relay_websocket_unavailable");
@@ -79,7 +86,7 @@ async fn responses_websocket_native_warmup_and_tool_cycle_on_one_qualified_socke
     qualify(&f, f.a.item, 15, "-1 minute", "10 minutes").await;
     qualify(&f, f.b.item, 16, "0 seconds", "10 minutes").await;
     assert_eq!(
-        profiles(&f, &server).await,
+        profiles(&f, &server, "fresh native checks").await,
         json!([
             {"features":[],"plain":true,"cache_write_ttls":[]},
             {"features":["continuation","function_tools","reasoning","warmup"],"plain":true,"cache_write_ttls":[["12h"]]}
@@ -93,7 +100,7 @@ async fn responses_websocket_native_warmup_and_tool_cycle_on_one_qualified_socke
     assert_eq!(f.a.provider.websocket.upgraded.load(SeqCst), 0);
     payment::assert_wallet(&f.admin, f.space, CREDIT, 1).await;
     qualify(&f, f.a.item, 31, "0 seconds", "10 minutes").await;
-    assert!(profiles(&f, &f.server).await.is_null());
+    assert!(profiles(&f, &f.server, "HTTP-only worker").await.is_null());
 
     let mut contradictory = warmup.clone();
     contradictory["generate"] = json!(true);
