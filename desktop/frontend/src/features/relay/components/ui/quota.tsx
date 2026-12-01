@@ -76,4 +76,3 @@ export function QuotaStack({ snapshot, nowMs, concise = false, hint, stale = fal
       label={limit.control.window === "week" ? t("quota.week") : t("quota.hours", { count: 5 })} {...clock} />)}
   </div>;
 }
-
