@@ -48,6 +48,8 @@ test("a new connection filter clears the previous report while loading", async (
 });
 
 test("an incomplete native projection does not replace Overview with empty analytics", async ({ page }) => {
+  // Keep the two reads in the same hourly scope.
+  await page.clock.setFixedTime(new Date("2026-10-21T12:30:00Z"));
   await installTauriMock(page, { locale: "en", populated: true });
   await page.goto("/");
   const overview = page.locator(".overview-analytics");
