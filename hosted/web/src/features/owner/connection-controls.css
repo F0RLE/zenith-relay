@@ -170,7 +170,6 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(calc(3 * var(--connection-command-size)), 1fr);
   }
-  .hosted-app .owner-connection-controls[data-layout="accounts"] .owner-resource-filters[inert] { display: none; }
   .owner-connection-controls[data-layout="accounts"] .owner-connection-query {
     grid-column: 1 / -1;
     margin-inline-start: var(--selection-inset);
