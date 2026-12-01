@@ -255,11 +255,12 @@ fn input_kind(item: &Value) -> CacheInputKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::random_bytes;
     use serde_json::json;
 
     #[test]
     fn bps_cache_fingerprint_detects_effective_reasoning_changes() {
-        let salt = [7; 32];
+        let salt = random_bytes();
         let before =
             RequestFingerprint::capture(&json!({"reasoning_effort":"low","input":[]}), &salt)
                 .unwrap();
@@ -274,7 +275,7 @@ mod tests {
 
     #[test]
     fn capture_rejects_more_than_the_allowed_input_items() {
-        let salt = [7; 32];
+        let salt = random_bytes();
         assert!(
             RequestFingerprint::capture(
                 &json!({"input":vec![Value::Null; MAX_INPUT_ITEMS]}),

@@ -124,11 +124,12 @@ impl<'a> JsonFingerprinter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::random_bytes;
     use serde_json::{Value, json};
 
     #[test]
     fn streaming_matches_buffered_json_for_escapes_numbers_and_large_payloads() {
-        let prefix = [7; 32];
+        let prefix = random_bytes::<32>();
         let mut batch = JsonFingerprinter::new(&prefix, usize::MAX);
         for value in [
             Value::Null,
@@ -160,7 +161,7 @@ mod tests {
 
     #[test]
     fn buffered_values_share_one_limit_across_flushes() {
-        let prefix = [7; 32];
+        let prefix = random_bytes::<32>();
         let large = json!("x".repeat(16 * 1024));
         let large_bytes = 16 * 1024 + 2;
         let mut batch = JsonFingerprinter::new(&prefix, 4 + large_bytes);
@@ -174,10 +175,15 @@ mod tests {
 
     #[test]
     fn prefix_is_not_counted_and_finalizing_does_not_reopen_the_budget() {
+        let prefix = random_bytes::<32>();
         let mut writer = Sha256Writer::new(5);
-        writer.update_prefix(b"salt");
+        writer.update_prefix(&prefix);
         writer.write_all(b"null").unwrap();
-        let expected: [u8; 32] = Sha256::digest(b"saltnull").into();
+        let expected: [u8; 32] = Sha256::new()
+            .chain_update(prefix)
+            .chain_update(b"null")
+            .finalize()
+            .into();
         assert_eq!(writer.finish(), (expected, 4));
 
         assert!(writer.write_all(b"42").is_err());
