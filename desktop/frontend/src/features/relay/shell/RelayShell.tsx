@@ -10,7 +10,6 @@ import { OverviewPage } from "../pages/overview/OverviewPage";
 import { useRelayState, type Feedback } from "../state/RelayStateProvider";
 import { Button, EmptyState, ErrorDetailsDialog, IconButton } from "../components/Ui";
 import { useAppUpdates, type UpdateCheckState } from "../hooks/useAppUpdates";
-import { UpdateDialog } from "./UpdateDialog";
 
 function lazyNamed<P extends object>(load: () => Promise<ComponentType<P>>) {
   let pending: Promise<{ default: ComponentType<P> }> | undefined;
@@ -40,6 +39,7 @@ const usagePage = lazyNamed(async () => (await import("../pages/usage/UsagePage"
 const profilesPage = lazyNamed(async () => (await import("../pages/profiles/ProfilesPage")).ProfilesPage);
 const settingsPage = lazyNamed(async () => (await import("../pages/settings/SettingsPage")).SettingsPage);
 const helpCenter = lazyNamed(async () => (await import("../help/HelpCenter")).HelpCenter);
+const updateDialog = lazyNamed(async () => (await import("./UpdateDialog")).UpdateDialog);
 const pageModules = { connections: connectionsPage, pool: poolPage, usage: usagePage, integrations: integrationsPage, profiles: profilesPage, settings: settingsPage, help: helpCenter };
 
 type SidebarEntry = { id: PageId; icon: typeof LayoutDashboard };
@@ -265,6 +265,8 @@ export function RelayShell() {
                 type="button"
                 aria-label={t("updates.open", { version: availableUpdate.version })}
                 onClick={openUpdateDialog}
+                onPointerEnter={updateDialog.preload}
+                onFocus={updateDialog.preload}
               >
                 <Download aria-hidden />
                 <span>{t("updates.available")}</span>
@@ -342,15 +344,17 @@ export function RelayShell() {
         </Suspense>
       ) : null}
       {updateDialogOpen && availableUpdate ? (
-        <UpdateDialog
-          update={availableUpdate}
-          installing={installingUpdate}
-          progress={updateProgress}
-          installError={updateInstallError}
-          onInstall={() => void applyUpdate()}
-          onSkip={skipUpdate}
-          onClose={closeUpdateDialog}
-        />
+        <Suspense fallback={null}>
+          <updateDialog.Component
+            update={availableUpdate}
+            installing={installingUpdate}
+            progress={updateProgress}
+            installError={updateInstallError}
+            onInstall={() => void applyUpdate()}
+            onSkip={skipUpdate}
+            onClose={closeUpdateDialog}
+          />
+        </Suspense>
       ) : null}
     </div>
   );
