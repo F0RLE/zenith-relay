@@ -1,7 +1,6 @@
 use super::*;
-use crate::WireApi;
-use crate::runtime::provider_state::RuntimeSourceExecutor;
-use std::time::Duration;
+use crate::runtime::{model_rules, provider_state::RuntimeSourceExecutor};
+use crate::{CandidateKind, RuntimeCandidate, WireApi};
 
 pub(super) fn build_sources(
     sources: Vec<RuntimeSource>,
@@ -9,11 +8,6 @@ pub(super) fn build_sources(
     scheduler: &mut PoolScheduler,
     reference_catalog: Option<&crate::model_metadata::ModelMetadataCatalog>,
 ) -> Result<RuntimeSourceState> {
-    let discovery_client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
     let mut executors = BTreeMap::new();
     let mut recovery_delays_ms = BTreeMap::new();
     for source in sources {
@@ -57,30 +51,20 @@ pub(super) fn build_sources(
             .into_iter()
             .collect();
             let candidate = RuntimeCandidate {
-                id: source_id.clone(),
-                kind: CandidateKind::ApiSource,
-                source_id: source_id.clone(),
-                account_id: None,
-                protocol: source.source.wire_api,
                 models,
-                native_images: false,
                 model_protocols,
                 enabled: source.enabled,
                 draining: source.draining,
                 priority: source.priority,
                 weight: source.weight,
                 model_rules: model_rules(&source.allowed_models, &source.excluded_models),
-                health: CandidateHealth::Healthy,
-                quota: CandidateQuota::Unknown,
-                provider_credits_micro_units: None,
-                provider_credits_unlimited: false,
-                provider_credits_observed_at_ms: None,
-                quota_updated_at_ms: None,
-                quota_reset_at_ms: None,
-                cooldowns: BTreeMap::new(),
                 last_used_at: source.last_used_at_ms,
-
-                secret_available: true,
+                ..RuntimeCandidate::configured(
+                    CandidateKind::ApiSource,
+                    source_id.clone(),
+                    source_id.clone(),
+                    source.source.wire_api,
+                )
             };
             registry.replace(source_id.clone(), source.source.models.iter());
             scheduler.upsert(candidate);
@@ -94,7 +78,6 @@ pub(super) fn build_sources(
         executors.insert(source_id, executor);
     }
     Ok(RuntimeSourceState {
-        discovery_client,
         sources: executors,
         recovery_delays_ms: Mutex::new(recovery_delays_ms),
     })

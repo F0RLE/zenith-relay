@@ -1,7 +1,7 @@
 use super::super::super::errors::{
     AttemptFailure, RejectionBody, TRANSIENT_COOLDOWN_MS, api_error, apply_failure_state,
-    retryable_route_failure, route_forbids_fallback, settle_attempt_failure,
-    settle_image_capability_failure,
+    retryable_route_failure, settle_attempt_failure, settle_image_capability_failure,
+    transport_forbids_fallback,
 };
 use super::super::super::now_ms;
 use super::super::super::response::{
@@ -56,7 +56,7 @@ pub(super) fn handle_collected_image(
             && failure.execution.certainty
                 == crate::scheduler::rotation::ExecutionCertainty::NotSent
             && (retryable_route_failure(route, status, &failure, false) || capability_failure)
-            && !route_forbids_fallback(route, status, &failure);
+            && !transport_forbids_fallback(route.account_transport, status, &failure);
         let failure_state = if capability_rejection {
             settle_image_capability_failure(
                 runtime,

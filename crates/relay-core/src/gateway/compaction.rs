@@ -1,4 +1,4 @@
-use super::errors::AttemptFailure;
+use super::errors::{AttemptFailure, RejectionBody, classify_route_rejection};
 use super::request::codex_client_version;
 use super::streaming::{NativeReplayCapture, parse_sse_event};
 use super::terminal::TerminalOutcome;
@@ -239,9 +239,8 @@ pub(super) async fn execute(
         .await
         .map_err(|_| Box::new((*invalid_stream(), headers.clone())))?;
     if !status.is_success() {
-        let mut failure =
-            AttemptFailure::status_with_headers(status, Some(&response_bytes), &headers);
-        super::errors::apply_degraded_route_policy(runtime, &mut failure);
+        let body = RejectionBody::new(&response_bytes);
+        let failure = classify_route_rejection(runtime, status, &body, &headers);
         return Err(Box::new((failure, headers)));
     }
     let compacted_body =

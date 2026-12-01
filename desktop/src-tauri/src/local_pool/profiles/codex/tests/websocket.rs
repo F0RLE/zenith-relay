@@ -137,6 +137,59 @@ fn local_gateway_websocket_setting_updates_managed_config_and_backup() {
     assert!(!restored.contains("[model_providers.zenith_relay_local]"));
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn stopped_catalog_refresh_rolls_back_transport_on_context_and_catalog_errors() {
+    for (case, fail_context) in [("context", true), ("catalog", false)] {
+        let (root, home, backups) = profile_dirs(&format!("stopped-catalog-rollback-{case}"));
+        let secrets = MemorySecrets::default();
+        attach_with_catalog_for_test(
+            &home,
+            &backups,
+            "http://127.0.0.1:14998/v1",
+            "fixture-key",
+            r#"{"models":[{"slug":"old-model"}]}"#,
+            &secrets,
+        )
+        .unwrap();
+        let config_path = home.join(CONFIG_FILE);
+        let config = format!(
+            "model_context_window = 200000\n{}",
+            fs::read_to_string(&config_path).unwrap()
+        );
+        fs::write(&config_path, &config).unwrap();
+        let catalog_path = managed_model_catalog_path(&backups).unwrap();
+        let undo_path = backups.join("codex-context-overrides.json");
+        if fail_context {
+            fs::write(&undo_path, "malformed undo").unwrap();
+        } else {
+            fs::write(&catalog_path, "external catalog edit").unwrap();
+        }
+        let binding = profile_bindings(&home, &backups).unwrap().pop().unwrap();
+        assert!(binding.active);
+        let backup = fs::read(backup_path(&backups)).unwrap();
+        let catalog_bytes = fs::read(&catalog_path).unwrap();
+        let undo = read_optional_bytes(&undo_path).unwrap();
+
+        let error = refresh_stopped_model_catalog(
+            &home,
+            &backups,
+            CodexCatalog::from_fixture_json(r#"{"models":[{"slug":"new-model"}]}"#).unwrap(),
+            &binding,
+            Some(false),
+            &secrets,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.code, ErrorCode::ProfileRestoreBlocked, "{case}");
+        assert_eq!(fs::read_to_string(config_path).unwrap(), config, "{case}");
+        assert_eq!(fs::read(backup_path(&backups)).unwrap(), backup, "{case}");
+        assert_eq!(fs::read(catalog_path).unwrap(), catalog_bytes, "{case}");
+        assert_eq!(read_optional_bytes(&undo_path).unwrap(), undo, "{case}");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 #[test]
 fn ready_api_websocket_setting_and_restore_use_its_managed_provider_id() {
     let (root, home, backups) = profile_dirs("ready-api-websocket-toggle");

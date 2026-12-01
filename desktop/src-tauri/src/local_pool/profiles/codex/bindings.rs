@@ -143,6 +143,7 @@ pub fn sync_local_gateway_binding(
         path: backup_path,
         bytes: backup_bytes,
         mut backup,
+        ..
     }) = local_backup_snapshot(codex_home, backup_root)?
     else {
         return Ok(false);
@@ -186,21 +187,51 @@ pub fn sync_local_gateway_binding(
     )
 }
 
+pub(in crate::local_pool::profiles) fn refresh_stopped_model_catalog(
+    codex_home: &Path,
+    backup_root: &Path,
+    catalog: CodexCatalog,
+    binding: &ProfileBinding,
+    supports_websockets: Option<bool>,
+    secrets: &impl SecretBackend,
+) -> Result<()> {
+    let set_transport = |enabled| {
+        gateway_attach::set_local_gateway_websockets_with_backend(
+            codex_home,
+            backup_root,
+            enabled,
+            Some(&binding.credential_id),
+            secrets,
+        )
+    };
+    let previous_transport = supports_websockets
+        .map(set_transport)
+        .transpose()?
+        .flatten();
+    let result = (|| {
+        let context_change = context::sync_context_policy(codex_home, backup_root)?;
+        refresh_managed_model_catalog(codex_home, backup_root, catalog, Some(binding))
+            .map_err(|error| context_change.rollback().err().unwrap_or(error))
+    })();
+    if result.is_err()
+        && let Some(previous) = previous_transport
+    {
+        set_transport(previous)?;
+    }
+    result.map(|_| ())
+}
+
 pub(crate) fn refresh_managed_model_catalog(
     codex_home: &Path,
     backup_root: &Path,
-    catalog_json: &str,
+    catalog: CodexCatalog,
     expected_binding: Option<&ProfileBinding>,
 ) -> Result<bool> {
     let _profile_guard = lock_codex_profile();
-    let Some(LocalBackupSnapshot {
-        path: backup_path,
-        bytes: mut backup_bytes,
-        mut backup,
-    }) = local_backup_snapshot(codex_home, backup_root)?
-    else {
+    let Some(mut snapshot) = local_backup_snapshot(codex_home, backup_root)? else {
         return Ok(false);
     };
+    let backup = &snapshot.backup;
     if expected_binding.is_some_and(|binding| {
         binding.credential_kind != backup.credential_kind()
             || binding.credential_id != backup.managed_key_id
@@ -211,11 +242,16 @@ pub(crate) fn refresh_managed_model_catalog(
     if backup.attach_pending || backup.restore_pending {
         return Err(profile_restore_blocked());
     }
-    let catalog_path = managed_model_catalog_path(backup_root)?;
-    let mut catalog_bytes = read_optional_bytes(&catalog_path)?;
-    reconcile_pending_catalog_state(&backup_path, &mut backup_bytes, &mut backup, &catalog_bytes)?;
-    catalog_bytes = read_optional_bytes(&catalog_path)?;
-    if !valid_managed_model_catalog(&backup, &catalog_path, &catalog_bytes) {
+    snapshot.reconcile_pending_catalog()?;
+    let LocalBackupSnapshot {
+        path: backup_path,
+        bytes: backup_bytes,
+        mut backup,
+        catalog_path,
+        catalog_bytes,
+        catalog_ownership,
+    } = snapshot;
+    if catalog_ownership != CatalogOwnership::Verified {
         return Err(profile_restore_blocked());
     }
     if backup.managed_model_catalog_path.is_none() {
@@ -236,7 +272,7 @@ pub(crate) fn refresh_managed_model_catalog(
         codex_home,
         backup.previous_model_catalog_json.as_deref(),
         catalog_bytes.as_deref(),
-        catalog_json,
+        catalog,
     )?;
     if catalog_bytes.as_deref() == Some(catalog.as_bytes()) {
         return Ok(false);
@@ -255,7 +291,6 @@ pub(crate) fn refresh_managed_model_catalog(
         ));
     }
     backup.managed_model_catalog_hash = backup.managed_model_catalog_pending_hash.take();
-    backup.managed_model_catalog_pending_remove = false;
     let committed_backup = serialize_backup(&backup)?;
     replace_if_unchanged(
         &backup_path,

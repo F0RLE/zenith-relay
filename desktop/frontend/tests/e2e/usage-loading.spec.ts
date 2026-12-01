@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "../bun-playwright";
 import { emitTauriEvent, installTauriMock } from "./tauri-mock";
+import { chooseOption } from "./operations/helpers";
 
 type UsageLoadTestWindow = Window & {
   __TAURI_INTERNALS__: { invoke: (command: string, args?: unknown, options?: unknown) => Promise<unknown> };
@@ -119,12 +120,12 @@ test("a history event retains displayed data through pending and failure, then r
   await expect(page.locator(".usage-page")).toHaveAttribute("aria-busy", "false");
 });
 
-test("uncached tabs do not present another query's totals or false empty results", async ({ page }) => {
+test("uncached filters do not present another query's totals or false empty results", async ({ page }) => {
   await openUsage(page);
   await releaseWithStatistics(page);
   await expect(page.locator(".usage-overview")).toBeVisible();
-  for (const name of ["Models", "Pool members", "Errors"]) {
-    await page.getByRole("tab", { name, exact: true }).click();
+  for (const [label, value] of [["Range", "weekly"], ["Status", "success"], ["Status", "failed"]] as const) {
+    await chooseOption(page, page, label, value);
     await expect(page.locator(".usage-page .data-placeholder")).toHaveCount(0);
     await expect(page.locator(".usage-overview")).toHaveCount(0);
     await expect(page.getByText("No matching results", { exact: true })).toHaveCount(0);

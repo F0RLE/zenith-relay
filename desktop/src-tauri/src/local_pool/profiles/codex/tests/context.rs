@@ -195,12 +195,25 @@ fn managed_catalog_policy_applies_after_native_normalization_and_can_return_to_c
         },
         "relay_context_limits": { "gpt-native": {"context": 128000, "input": 100000, "output": 32000} }
     });
-    let managed =
-        catalog::build_managed_model_catalog(&home, None, None, &document.to_string()).unwrap();
-    let managed: Value = serde_json::from_str(&managed).unwrap();
-    assert_eq!(managed["models"][0]["context_window"], 128000);
-    assert_eq!(managed["models"][0]["auto_compact_token_limit"], 96000);
-    assert!(managed.get("relay_context_policy").is_none());
+    let fixture = document.to_string();
+    let managed = catalog::build_managed_model_catalog(
+        &home,
+        None,
+        None,
+        CodexCatalog::from_fixture_json(&fixture).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(managed[0]["context_window"], 128000);
+    assert_eq!(managed[0]["auto_compact_token_limit"], 96000);
+    let refreshed = catalog::build_managed_model_catalog_for_refresh(
+        &home,
+        None,
+        Some(b"{\"models\":[]}"),
+        CodexCatalog::from_fixture_json(&fixture).unwrap(),
+    )
+    .unwrap();
+    let refreshed: Value = serde_json::from_str(&refreshed).unwrap();
+    assert_eq!(refreshed, json!({"models":managed}));
     let original = "model_context_window = 200000\nmodel_auto_compact_token_limit = 190000\n";
     fs::write(home.join(CONFIG_FILE), original).unwrap();
     let secrets = MemorySecrets::default();
@@ -211,7 +224,7 @@ fn managed_catalog_policy_applies_after_native_normalization_and_can_return_to_c
         &backups,
         "http://127.0.0.1:14998/v1",
         "zlr_key",
-        &document.to_string(),
+        &fixture,
         &secrets,
     )
     .unwrap();

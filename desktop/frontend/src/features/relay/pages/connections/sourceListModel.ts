@@ -1,8 +1,10 @@
-import type { CandidateRuntimeSnapshot, SourceSummary } from "../../api/types";
+import type { SourceSummary } from "../../api/types";
 import { compareStableText, createQueryMatcher } from "../../../../../../../shared/frontend/collectionHelpers";
 import { compareRoutingOrder } from "../../routingOrder";
 import { sourceProtocolCapabilities } from "../../../../../../../shared/frontend/sourceProtocolBindings";
 import { sourceHost } from "../../sourceUrl";
+
+export { sourceStatus } from "../../../../../../../shared/frontend/connectionStatus";
 
 export type SourceSortKey = "runtime" | "status" | "name" | "server" | "models";
 export type SourceSortDirection = "asc" | "desc";
@@ -16,28 +18,6 @@ export function sourceListProtocols(source: SourceSummary) {
   const capabilities = sourceProtocolCapabilities(source);
   protocolsBySource.set(source, capabilities);
   return capabilities;
-}
-
-/** Saved source readiness, evaluated independently of pool membership. */
-export function sourceStatus(
-  source: SourceSummary,
-  candidate: CandidateRuntimeSnapshot | undefined,
-  nowMs: number,
-  enabled = source.enabled,
-): { key: string; tone: "ready" | "warning" | "error" | "info" | "disabled" } {
-  if (!enabled) return { key: "disabled", tone: "disabled" };
-  if (!source.secretAvailable) return { key: "keyMissing", tone: "error" };
-  if (source.draining) return { key: "draining", tone: "warning" };
-  if (source.lastErrorCode?.trim()) return { key: "error", tone: "error" };
-  if (candidate?.halfOpen) return { key: "recovering", tone: "info" };
-  if (source.operationalStatus === "quotaWait"
-    || candidate?.available === false && candidate.quotaWait
-    || candidate?.nextRetryAtMs != null && candidate.nextRetryAtMs > nowMs) {
-    return { key: "retryWait", tone: "warning" };
-  }
-  if (candidate?.available === false && candidate.capacityWait) return { key: "busy", tone: "warning" };
-  if (source.operationalStatus === "unavailable") return { key: "unavailable", tone: "error" };
-  return { key: "ready", tone: "ready" };
 }
 
 const sourceStatusRank: Record<SourceSummary["operationalStatus"], number> = {

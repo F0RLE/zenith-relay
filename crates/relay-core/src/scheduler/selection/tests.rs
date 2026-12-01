@@ -11,6 +11,7 @@ mod plan_priority;
 mod policy;
 mod preview;
 mod provider_backoff;
+mod quota_limits;
 mod rate_limits;
 mod recovery;
 mod rotation;
@@ -48,6 +49,7 @@ fn scheduling_evidence_is_account_scoped_and_cannot_survive_removal() {
             ("missing".into(), reference.clone()),
         ]),
         siwc_without_plan: BTreeSet::from(["account".into(), "source".into(), "missing".into()]),
+        ..Default::default()
     };
     assert!(scheduler.set_account_scheduling_resources(resources.clone()));
     assert!(!scheduler.set_account_scheduling_resources(resources.clone()));
@@ -181,6 +183,7 @@ fn candidate(id: &str) -> RuntimeCandidate {
         provider_credits_unlimited: false,
         provider_credits_observed_at_ms: None,
         quota_updated_at_ms: None,
+        quota_limit_evidence: Default::default(),
         quota_reset_at_ms: None,
         cooldowns: BTreeMap::new(),
         last_used_at: None,

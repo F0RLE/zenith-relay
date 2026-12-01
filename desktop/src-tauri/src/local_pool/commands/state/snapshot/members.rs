@@ -2,14 +2,17 @@ use std::collections::BTreeMap;
 
 use crate::local_pool::accounts::proxy::ProxyPool;
 use crate::local_pool::error::LocalPoolError;
+use crate::local_pool::runtime::account_quota_limit_references;
 use crate::local_pool::state::{DesktopState, SnapshotInputs};
 use crate::local_pool::store::telemetry_db::{TelemetryDb, UsageEquivalents};
 use crate::local_pool::weekly_capacity::WeeklyCapacityInputs;
+use zenith_relay_core::QUOTA_STALE_AFTER_MS;
 use zenith_relay_core::pricing::{PricingCatalog, PricingContext};
 use zenith_relay_core::protocol::{
     AccountSummary, QuotaWindowUsage, RuntimeMemberAvailability, SourceSummary,
     WeeklyCapacityCoverageSummary,
 };
+use zenith_relay_core::quota::LinkedAccountQuotaEvidence;
 
 use super::super::super::{
     account_pricing_context, account_pricing_families, insert_source_pricing,
@@ -117,6 +120,12 @@ pub(super) fn project_account_summaries(
         common_proxy_available,
         snapshot_at_ms,
     } = context;
+    let linked_quota_limits = account_quota_limit_references(
+        &inputs.gateway,
+        &inputs.accounts,
+        &inputs.account_facts,
+        snapshot_at_ms,
+    );
     let mut summaries = inputs
         .accounts
         .iter()
@@ -143,6 +152,13 @@ pub(super) fn project_account_summaries(
                     settings: &inputs.gateway,
                     proxy_id: proxy_pool.proxy_id_for_account(&account.id),
                     credentials,
+                    linked_quota_limit: linked_quota_limits.get(&account.id).and_then(|readers| {
+                        LinkedAccountQuotaEvidence::preferred(
+                            readers,
+                            snapshot_at_ms,
+                            QUOTA_STALE_AFTER_MS,
+                        )
+                    }),
                     common_proxy_available,
                     api_equivalent: equivalents
                         .accounts

@@ -301,7 +301,8 @@ impl PoolScheduler {
                             }
                         }
                         super::super::rotation::CandidateAvailability::Blocked(
-                            super::super::rotation::CandidateBlockReason::QuotaExhausted,
+                            super::super::rotation::CandidateBlockReason::QuotaExhausted
+                            | super::super::rotation::CandidateBlockReason::AccountQuotaLimit,
                         ) => quota_wait = true,
                         _ => {}
                     }

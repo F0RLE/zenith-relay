@@ -249,10 +249,7 @@ pub(super) async fn run_selected_attempt(
     )
     .await;
     if collected.is_ok()
-        && let Some(transport) = route
-            .routing
-            .as_mut()
-            .and_then(|routing| routing.transport.as_mut())
+        && let Some(transport) = route.attempt.transport_mut()
     {
         transport.upstream_response_ms = Some(started.elapsed().as_millis() as u64);
     }

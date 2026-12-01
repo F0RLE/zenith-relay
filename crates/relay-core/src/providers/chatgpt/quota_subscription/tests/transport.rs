@@ -298,10 +298,12 @@ async fn incomplete_error_bodies_preserve_http_classification_and_retry_after() 
                 let retry_header = retry_after
                     .map(|seconds| format!("Retry-After: {seconds}\r\n"))
                     .unwrap_or_default();
+                // An advertised oversized body is still a transport failure
+                // when a successful response is interrupted before the cap.
                 socket
                     .write_all(
                         format!(
-                            "HTTP/1.1 {status} Synthetic\r\nContent-Type: text/html\r\nContent-Length: 1024\r\nConnection: close\r\n{retry_header}\r\npartial"
+                            "HTTP/1.1 {status} Synthetic\r\nContent-Type: text/html\r\nContent-Length: 524288\r\nConnection: close\r\n{retry_header}\r\npartial"
                         )
                         .as_bytes(),
                     )

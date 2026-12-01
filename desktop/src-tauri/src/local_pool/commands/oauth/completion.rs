@@ -9,7 +9,7 @@ use crate::local_pool::{
         oauth_flow::{OAuthFlowFailureReason, OAuthFlowProgress, OAuthFlowStage},
         proxy::{effective_proxy_config, ensure_account_proxy},
         quota_refresh::{
-            AccountQuotaOutcome, register_active_authority, sync_account_profile_bindings,
+            AccountQuotaOutcome, register_and_read_authorization, sync_account_profile_bindings,
         },
         records::new_account_record,
     },
@@ -24,15 +24,13 @@ use zenith_relay_core::{
     ProxyConfig,
     accounts::AccountAuthMode,
     providers::chatgpt::{
-        AccountModelsClient, AgentIdentityCredential, CodexQuotaClient, OAuthClientKind,
-        connector::observations,
+        AccountModelsClient, AgentIdentityCredential, CodexQuotaClient, ModelDiscoveryFailure,
+        OAuthClientKind,
+        connector::{credentials::next_credential_generation, observations},
     },
 };
 
-use super::account::{
-    InitialModelIssue, apply_initial_model_issue, find_existing_account, initial_model_issue,
-    preserve_existing_settings,
-};
+use super::account::{apply_sign_in_catalog, find_existing_account, preserve_existing_settings};
 use super::checkpoint::{
     OAuthCompletionCheckpoint, completion_checkpoint, restore_completion_checkpoint,
 };
@@ -46,6 +44,7 @@ struct PreparedOAuthCompletion {
     had_existing: bool,
     credentials: StoredCodexCredentials,
     account_record: LocalAccountRecord,
+    model_read: Result<Vec<String>, ModelDiscoveryFailure>,
     local_account_id: String,
     account_hash: String,
     quota_reset_delay: Option<u64>,
@@ -165,17 +164,10 @@ async fn prepare_oauth_completion(
     let previous_credentials = credential_store
         .load(&local_account_id)
         .map_err(credential_error)?;
-    let generation = existing
-        .map(|account| account.account.token_generation)
-        .into_iter()
-        .chain(
-            previous_credentials
-                .as_ref()
-                .map(StoredCodexCredentials::generation),
-        )
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
+    let generation = next_credential_generation(
+        existing.map(|record| &record.account),
+        previous_credentials.as_ref(),
+    );
     let mut credentials = checkpoint
         .to_credentials(&local_account_id, generation)
         .map_err(credential_error)?;
@@ -191,16 +183,8 @@ async fn prepare_oauth_completion(
         checkpoint.account_is_fedramp,
     )
     .await;
-    let previous_models = existing
-        .map(|account| account.effective_models().to_vec())
-        .unwrap_or_default();
-    let mut account_record = new_account_record(
-        &credentials,
-        AccountAuthMode::OAuth,
-        previous_models.clone(),
-        existing.map_or(0, |account| account.priority),
-        now_ms,
-    )?;
+    let mut account_record =
+        new_account_record(&credentials, AccountAuthMode::OAuth, Vec::new(), 0, now_ms)?;
     account_record.account.identity.identity_hash = checkpoint.identity_hash();
     account_record.sign_in_network =
         flow.callback_proxy_hint(login_id)
@@ -221,19 +205,13 @@ async fn prepare_oauth_completion(
         );
     }
     if let Some(existing) = existing {
-        // Retain the last observation until the new grant is probed. The
-        // commit-time settings merge must not overwrite the probe result.
         account_record.account.quota = existing.account.quota.clone();
-        preserve_existing_settings(
-            &mut account_record,
-            existing,
-            credentials.oauth_client_kind(),
-        );
+        preserve_existing_settings(&mut account_record, existing);
     }
     // Both probes are read-only and independent after agent registration.
     // Discover with the new credentials' plan hint, not the previous record's
     // potentially stale subscription. Fresh quota still gates the durable commit.
-    let (quota_outcome, model_result) = tokio::join!(
+    let (quota_outcome, model_read) = tokio::join!(
         refresh_sign_in_quota(
             &mut account_record,
             credentials.oauth_client_kind(),
@@ -247,31 +225,22 @@ async fn prepare_oauth_completion(
             proxy.as_ref(),
             &credentials,
             &checkpoint.provider_account_id,
-            now_ms,
-            previous_models,
+            now_ms
         ),
     );
-    let (models, model_issue) = model_result?;
+    let model_read = model_read?;
     crate::diagnostics::breadcrumb(
         "oauth",
         "initial_probes_complete",
         &[
             ("login", login_hash),
-            ("models_found", models.len().to_string()),
-            ("model_issue", model_issue.is_some().to_string()),
+            (
+                "models_found",
+                model_read.as_ref().map_or(0, Vec::len).to_string(),
+            ),
+            ("model_issue", model_read.is_err().to_string()),
         ],
     );
-    if existing.is_none() {
-        account_record.models = models.clone();
-    }
-    if model_issue.is_none()
-        && (!models.is_empty() || credentials.oauth_client_kind() != OAuthClientKind::Codex)
-    {
-        account_record.discovered_models = Some(models);
-    }
-    if let Some(issue) = model_issue {
-        apply_initial_model_issue(&mut account_record, issue);
-    }
     let quota_reset_delay = crate::local_pool::refresh::reset_due_delay(
         &account_record.account,
         &quota_outcome,
@@ -286,6 +255,7 @@ async fn prepare_oauth_completion(
         had_existing,
         credentials,
         account_record,
+        model_read,
         local_account_id,
         account_hash,
         quota_reset_delay,
@@ -332,13 +302,12 @@ async fn discover_sign_in_models(
     credentials: &StoredCodexCredentials,
     provider_account_id: &str,
     now_ms: u64,
-    previous_models: Vec<String>,
-) -> LocalResult<(Vec<String>, Option<InitialModelIssue>)> {
+) -> LocalResult<Result<Vec<String>, ModelDiscoveryFailure>> {
     if credentials
         .siwc_registration()
         .is_some_and(|r| !r.plan_use_enabled())
     {
-        return Ok((Vec::new(), None));
+        return Ok(Ok(Vec::new()));
     }
     let client_version = zenith_relay_core::providers::chatgpt::configured_codex_client_version();
     let result = match AccountModelsClient::new_with_proxy(proxy) {
@@ -356,18 +325,15 @@ async fn discover_sign_in_models(
         }
         Err(error) => Err(error),
     };
-    match result {
-        Ok(models) => Ok((models, None)),
-        Err(error) => {
-            crate::local_pool::accounts::model_probe::record_failure(
-                credentials.local_account_id(),
-                credentials.oauth_client_kind(),
-                proxy.is_some(),
-                &error,
-            );
-            Ok((previous_models, Some(initial_model_issue(&error))))
-        }
+    if let Err(error) = &result {
+        crate::local_pool::accounts::model_probe::record_failure(
+            credentials.local_account_id(),
+            credentials.oauth_client_kind(),
+            proxy.is_some(),
+            error,
+        );
     }
+    Ok(result)
 }
 
 async fn refresh_sign_in_quota(
@@ -413,6 +379,7 @@ async fn commit_oauth_completion(
         had_existing,
         credentials,
         mut account_record,
+        model_read,
         local_account_id,
         account_hash,
         quota_reset_delay,
@@ -456,8 +423,10 @@ async fn commit_oauth_completion(
             "OAuth target account changed while completing sign-in",
         ));
     }
-    let generation = next_completion_generation(
-        commit_previous_account.as_ref(),
+    let generation = next_credential_generation(
+        commit_previous_account
+            .as_ref()
+            .map(|record| &record.account),
         commit_previous_credentials.as_ref(),
     );
     let mut committed_credentials = inherit_session_material(
@@ -472,14 +441,17 @@ async fn commit_oauth_completion(
     let committed_credentials =
         with_sign_in_proxy(committed_credentials, sign_in_proxy_url.as_deref())?;
     if let Some(previous_account_snapshot) = commit_previous_account.as_ref() {
-        preserve_existing_settings(
-            &mut account_record,
-            previous_account_snapshot,
-            committed_credentials.oauth_client_kind(),
-        );
+        preserve_existing_settings(&mut account_record, previous_account_snapshot);
     }
-    account_record.account.token_generation = committed_credentials.generation();
-    account_record.account.token_updated_at_ms = Some(committed_credentials.issued_at_ms());
+    apply_sign_in_catalog(
+        &mut account_record,
+        commit_previous_account.as_ref(),
+        committed_credentials.oauth_client_kind(),
+        model_read,
+    );
+    account_record
+        .account
+        .set_token_version(committed_credentials.token_version());
     let authority_tokens = committed_credentials
         .has_oauth()
         .then(|| committed_credentials.to_token_set())
@@ -591,27 +563,23 @@ async fn commit_oauth_completion(
     drop(commit_guard);
 
     if let Some(authority_tokens) = authority_tokens {
-        let registered = register_active_authority(
+        let authorization = register_and_read_authorization(
             state,
             &local_account_id,
             authority_tokens.clone(),
             account_record.account.auth_state,
             "failed to register OAuth account credentials",
-            "OAuth account token state disappeared",
-            "OAuth account authentication state disappeared",
+            "OAuth account authorization disappeared",
         )
         .await?;
-        let authoritative_tokens = registered.tokens;
-        let authoritative_auth_state = registered.auth_state;
-        let authority_state_changed = authoritative_tokens != authority_tokens
-            || authoritative_auth_state != account_record.account.auth_state;
+        let authority_state_changed = authorization.tokens != authority_tokens
+            || authorization.auth_state != account_record.account.auth_state;
         if authority_state_changed
             && reconcile_completion_authority(
                 state,
                 &local_account_id,
                 &account_record,
-                &authoritative_tokens,
-                authoritative_auth_state,
+                &authorization,
             )
             .is_err()
         {
@@ -693,6 +661,4 @@ fn with_sign_in_proxy(
 
 mod saved_state;
 
-pub(super) use saved_state::{
-    current_accounts, next_completion_generation, reconcile_completion_authority,
-};
+pub(super) use saved_state::{current_accounts, reconcile_completion_authority};

@@ -88,6 +88,65 @@ async fn cancelled_discovery_finishes_started_token_renewal_without_reading_cata
 }
 
 #[tokio::test]
+async fn generation_discovery_widens_only_within_key_scope_when_model_is_hidden() {
+    let server = AccessServer::start(json!([{"id":"gpt-test"}]), false).await;
+    let runtime = Arc::new(retry_admission::pool_runtime(&server, 3, false).await);
+    let primary = "synthetic-account-0";
+    let peer = "synthetic-account-1";
+    let excluded = "synthetic-account-2";
+    assert!(runtime.update_account_models(peer, &["gpt-peer-model".into()]));
+    assert!(runtime.update_key_scope(
+        "key-1",
+        CandidateScope {
+            account_ids: Some([primary.into(), peer.into()].into()),
+            ..CandidateScope::default()
+        },
+    ));
+    let key = runtime.authenticate_secret("local-secret").unwrap();
+    let alias = crate::catalog::codex_model_alias("gpt-test");
+    let refresh = || {
+        runtime.refresh_basis_points_access_for_request(&key, &alias, &[WireApi::Responses], None)
+    };
+
+    refresh().await;
+    assert_eq!(server.state.access_requests.load(Ordering::SeqCst), 1);
+    assert!(runtime.fresh_basis_points_access(primary).is_some());
+    assert!(runtime.fresh_basis_points_access(peer).is_none());
+    assert!(runtime.fresh_basis_points_access(excluded).is_none());
+
+    assert!(runtime.set_candidate_health(primary, CandidateHealth::Unhealthy));
+    refresh().await;
+    assert_eq!(server.state.access_requests.load(Ordering::SeqCst), 2);
+    assert!(runtime.fresh_basis_points_access(peer).is_some());
+    assert!(runtime.fresh_basis_points_access(excluded).is_none());
+}
+
+#[tokio::test]
+async fn hidden_literal_codex_id_discovers_the_scope_instead_of_its_decoded_route() {
+    let server = AccessServer::start(json!([{"id":"gpt-test"}]), false).await;
+    let runtime = Arc::new(retry_admission::pool_runtime(&server, 3, false).await);
+    let literal = crate::catalog::codex_model_alias("gpt-test");
+    assert!(runtime.update_account_models("synthetic-account-0", std::slice::from_ref(&literal)));
+    assert!(runtime.set_candidate_health("synthetic-account-0", CandidateHealth::Unhealthy));
+    assert!(runtime.update_account_models("synthetic-account-2", &["gpt-peer-model".into()]));
+
+    let key = runtime.authenticate_secret("local-secret").unwrap();
+    runtime
+        .refresh_basis_points_access_for_request(&key, &literal, &[WireApi::Responses], None)
+        .await;
+
+    assert_eq!(server.state.access_requests.load(Ordering::SeqCst), 2);
+    assert!(
+        runtime
+            .fresh_basis_points_access("synthetic-account-0")
+            .is_none()
+    );
+    for candidate in ["synthetic-account-1", "synthetic-account-2"] {
+        assert!(runtime.fresh_basis_points_access(candidate).is_some());
+    }
+}
+
+#[tokio::test]
 async fn generation_access_prioritizes_the_required_owner_before_slow_peers() {
     let fast = AccessServer::start(json!([{"id":"gpt-test"}]), false).await;
     let mut runtime = retry_admission::pool_runtime(&fast, 5, false).await;
@@ -270,6 +329,23 @@ async fn generation_access_does_not_reuse_expired_permissions_after_denial() {
         .refresh_basis_points_access_for_request(&key, "gpt-test", &[WireApi::Responses], None)
         .await;
     assert_eq!(server.state.access_requests.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn oversized_generation_access_is_retryable_without_publishing_permissions() {
+    let limit = crate::providers::chatgpt::MAX_BASIS_POINTS_ACCESS_BYTES;
+    let server =
+        AccessServer::start(json!([{"id":"gpt-test","extra":"x".repeat(limit)}]), false).await;
+    let runtime = runtime(&server).await;
+
+    assert!(matches!(
+        runtime.prepare_basis_points_authorization("account-1").await,
+        Err(AuthorizedRequestError::ModelAccess(failure))
+            if failure.code == ModelDiscoveryFailureCode::ResponseTooLarge && failure.retryable
+    ));
+    assert!(runtime.fresh_basis_points_access("account-1").is_none());
+    assert_eq!(server.state.access_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.generation_requests.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

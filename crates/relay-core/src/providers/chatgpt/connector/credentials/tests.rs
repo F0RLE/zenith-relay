@@ -1,5 +1,5 @@
 use super::*;
-use crate::accounts::TokenSet;
+use crate::accounts::{AccountLoginNotes, TokenSet};
 use crate::accounts::{SecretBackend, SecretBackendError};
 use crate::providers::chatgpt::AgentIdentityCredential;
 use std::sync::Arc;
@@ -385,12 +385,10 @@ fn snapshot_and_rotation_grant_match_different_state() {
         .clone()
         .with_proxy_url(Some(PROXY.into()))
         .unwrap()
-        .replace_login_notes(
-            "new-note@example.test".into(),
-            String::new(),
-            String::new(),
-            String::new(),
-        )
+        .replace_login_notes(AccountLoginNotes {
+            email: Some("new-note@example.test"),
+            ..Default::default()
+        })
         .unwrap();
     assert!(before.matches_refresh_grant(&settings));
     assert!(!before.matches_snapshot(&settings));
@@ -539,12 +537,11 @@ async fn durable_and_runtime_rotation_retain_the_same_grants() {
         .unwrap()
         .expose();
     let before = fixture()
-        .replace_login_notes(
-            EMAIL.into(),
-            String::new(),
-            hex::encode(nonce),
-            String::new(),
-        )
+        .replace_login_notes(AccountLoginNotes {
+            email: Some(EMAIL),
+            password: Some(hex::encode(nonce).as_str()),
+            ..Default::default()
+        })
         .unwrap()
         .with_refresh_failure(1_000);
     let now_ms = 2_000;

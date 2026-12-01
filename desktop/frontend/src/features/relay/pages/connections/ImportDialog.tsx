@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, Check, FileText, Info, Upload } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { relayCommands } from "../../api/commands";
+import { subscribeToEvent } from "../../api/eventSubscription";
 import type { AccountImportProgress, ConfirmAccountImportResponse, ImportSession, RelayMode } from "../../api/types";
 import { Button, Dialog } from "../../components/Ui";
 import { MarkdownPreview } from "../../components/MarkdownPreview";
@@ -134,12 +135,9 @@ export function ImportDialog({ initialPaths, modeOverride, defaultAddToPool = fa
   }, []);
   useEffect(() => {
     if (!local) return;
-    let disposed = false;
-    let stop: (() => void) | undefined;
-    void relayCommands.onImportProgress((event) => {
-      if (!disposed && active.current === event.sessionId) setProgress(event);
-    }).then((unlisten) => { if (disposed) unlisten(); else stop = unlisten; }).catch(() => undefined);
-    return () => { disposed = true; stop?.(); };
+    return subscribeToEvent(relayCommands.onImportProgress, (event) => {
+      if (active.current === event.sessionId) setProgress(event);
+    });
   }, [local]);
   useEffect(() => {
     if (initialPaths?.length && !started.current) {

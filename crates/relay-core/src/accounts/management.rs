@@ -23,12 +23,22 @@ pub trait ManagedAccount: Clone {
 pub fn copy_route_settings<A: ManagedAccount>(destination: &mut A, source: &A) {
     let source_record = source.account();
     let target = destination.account_mut();
-    target.label = source_record.label.clone();
-    target.tags = source_record.tags.clone();
+    target.label.clone_from(&source_record.label);
+    target.tags.clone_from(&source_record.tags);
     target.enabled = source_record.enabled;
     target.draining = source_record.draining;
     target.in_pool = source_record.in_pool;
     destination.set_route_settings(source.route_settings());
+}
+
+/// Preserve the saved connection's settings and history when replacing credentials.
+pub fn preserve_connection_settings<A: ManagedAccount>(account: &mut A, previous: &A) {
+    copy_route_settings(account, previous);
+    let previous_record = previous.account();
+    let record = account.account_mut();
+    record.created_at_ms = previous_record.created_at_ms;
+    record.last_used_at_ms = previous_record.last_used_at_ms;
+    account.set_images_enabled(previous.images_enabled() && previous_record.in_pool);
 }
 
 /// Validate before editing the affected records. The host keeps its mutation

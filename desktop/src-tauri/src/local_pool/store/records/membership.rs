@@ -77,11 +77,7 @@ impl LocalPoolStore {
         };
         if let Some(previous_account) = previous_account {
             let mut restored_account = previous_account.clone();
-            restored_account
-                .client_auth_status
-                .clone_from(&stored_account.client_auth_status);
-            restored_account.last_client_login_redirect_at_ms =
-                stored_account.last_client_login_redirect_at_ms;
+            restored_account.copy_client_login_observation(stored_account);
             self.upsert_account(restored_account)?;
         } else {
             self.delete_accounts_state(std::slice::from_ref(&attempted_account.account.id), None)?;

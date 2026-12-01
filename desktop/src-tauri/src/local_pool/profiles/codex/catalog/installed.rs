@@ -1,18 +1,17 @@
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
     process::Command,
     time::SystemTime,
 };
-use zenith_relay_core::apply_codex_ultra_from_official_model;
+use zenith_relay_core::catalog::official_codex_ultra_rows;
 
 const MAX_BUNDLED_CODEX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 
-pub(in crate::local_pool::profiles::codex) fn bundled_codex_ultra_models() -> HashMap<String, Value>
-{
+pub(in crate::local_pool) fn bundled_codex_ultra_models() -> BTreeMap<String, Value> {
     // A desktop session often cannot see `codex` on PATH. Try that command,
     // then the newest installed CLI. Relay only consumes bundled metadata
     // published by Codex itself for Ultra orchestration, never context
@@ -91,48 +90,4 @@ fn read_bundled_codex_catalog(executable: &OsString) -> Option<Value> {
         return None;
     }
     serde_json::from_slice(&command_output.stdout).ok()
-}
-
-pub(super) fn official_codex_ultra_rows(catalog: &Value) -> HashMap<String, Value> {
-    let mut rows = HashMap::new();
-    let Some(models) = catalog.get("models").and_then(Value::as_array) else {
-        return rows;
-    };
-    for catalog_entry in models {
-        let Some(slug) = catalog_entry.get("slug").and_then(Value::as_str) else {
-            continue;
-        };
-        let has_ultra = catalog_entry
-            .get("supported_reasoning_levels")
-            .and_then(Value::as_array)
-            .is_some_and(|levels| {
-                levels
-                    .iter()
-                    .any(|level| level.get("effort").and_then(Value::as_str) == Some("ultra"))
-            });
-        if !has_ultra || !zenith_relay_core::is_valid_model_id(slug) {
-            continue;
-        }
-        let mut ultra = json!({
-            "slug": slug,
-            "supported_reasoning_levels": [{"effort": "ultra"}]
-        });
-        for field in ["multi_agent_version", "multi_agent_reasoning_effort"] {
-            if let Some(value) = catalog_entry.get(field).and_then(Value::as_str) {
-                ultra[field] = json!(value);
-            }
-        }
-        rows.insert(zenith_relay_core::model_id_key(slug), ultra);
-    }
-    rows
-}
-
-pub(super) fn add_installed_codex_ultra(
-    catalog_entry: &mut Value,
-    model: &str,
-    bundled: &HashMap<String, Value>,
-) {
-    if let Some(official) = bundled.get(&zenith_relay_core::model_id_key(model)) {
-        apply_codex_ultra_from_official_model(catalog_entry, official, model);
-    }
 }

@@ -143,8 +143,7 @@ fn same_registration(current: &LocalAccountRecord, expected: &LocalAccountRecord
         && current.account.auth_state == expected.account.auth_state
         && current.account.in_pool == expected.account.in_pool
         && current.account.secret_refs == expected.account.secret_refs
-        && current.account.token_generation == expected.account.token_generation
-        && current.account.token_updated_at_ms == expected.account.token_updated_at_ms
+        && current.account.token_version() == expected.account.token_version()
 }
 
 fn load_credentials(root: &Path, account_id: &str) -> Result<StoredCodexCredentials, &'static str> {

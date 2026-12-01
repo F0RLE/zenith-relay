@@ -17,7 +17,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tauri::{Emitter, Manager, UserAttentionType};
-use zenith_relay_core::{ResponseAffinityStore, RuntimeActivitySnapshot, UsageCallback};
+use zenith_relay_core::{
+    ResponseAffinityStore, RuntimeActivitySnapshot, UsageCallback, accounts::TokenVersion,
+};
 
 impl DesktopState {
     pub(crate) fn account_metadata_sink(&self) -> Arc<StoreAccountMetadata> {
@@ -204,8 +206,9 @@ impl AccountMetadataSink for StoreAccountMetadata {
                 .account(local_account_id)
                 .cloned()
                 .ok_or(MetadataSinkError)?;
-            account.account.token_generation = generation;
-            account.account.token_updated_at_ms = Some(updated_at_ms);
+            account
+                .account
+                .set_token_version(TokenVersion::known(generation, updated_at_ms));
             store.upsert_account(account).map_err(|_| MetadataSinkError)
         })
     }

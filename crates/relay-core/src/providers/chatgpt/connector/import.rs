@@ -5,8 +5,8 @@ use super::credentials::StoredCodexCredentials;
 use crate::{
     ProxyConfig,
     accounts::{
-        AccountAuthMode, AccountHealthState, AccountQuotaOutcome, AccountRecord, ImportAuthMode,
-        ParsedImportItem, management::ManagedAccount,
+        AccountAuthMode, AccountHealthState, AccountQuotaOutcome, ImportAuthMode, ParsedImportItem,
+        management::{ManagedAccount, preserve_connection_settings},
     },
     error_codes,
     providers::chatgpt::OAuthClientKind,
@@ -58,7 +58,7 @@ pub trait ImportRecord: ManagedAccount + Send + Sync {
     fn configured_models(&self) -> &[String];
     fn discovered_models(&self) -> Option<&[String]>;
     fn set_discovered_models(&mut self, models: Option<Vec<String>>);
-    /// Preserve host-owned recovery and model restrictions, not new auth evidence.
+    /// Preserve host-owned settings not covered by `ManagedAccount`.
     fn preserve_host_settings(&mut self, previous: &Self);
     fn normalize(&mut self);
 }
@@ -124,25 +124,16 @@ pub fn valid_label(label: &str) -> bool {
         && !label.chars().any(char::is_control)
 }
 
-pub fn preserve_account_metadata(account: &mut AccountRecord, previous: &AccountRecord) {
-    account.label = previous.label.clone();
-    account.tags = previous.tags.clone();
-    account.enabled = previous.enabled;
-    account.in_pool = previous.in_pool;
-    account.draining = previous.draining;
-    account.created_at_ms = previous.created_at_ms;
-    account.last_used_at_ms = previous.last_used_at_ms;
-    account.health = previous.health;
-    account.quota = previous.quota.clone();
-    account.subscription = previous.subscription.clone();
-    account.last_error_code = previous.last_error_code.clone();
-}
-
 pub fn merge_existing_account<A: ImportRecord>(account: &mut A, existing: Option<&A>) {
     if let Some(previous) = existing {
-        preserve_account_metadata(account.account_mut(), previous.account());
-        account.set_images_enabled(previous.images_enabled() && previous.account().in_pool);
+        preserve_connection_settings(account, previous);
         account.preserve_host_settings(previous);
+        let record = account.account_mut();
+        let previous = previous.account();
+        record.health = previous.health;
+        record.quota.clone_from(&previous.quota);
+        record.subscription.clone_from(&previous.subscription);
+        record.last_error_code.clone_from(&previous.last_error_code);
     }
 }
 
@@ -161,7 +152,7 @@ pub async fn import_account<H: ImportHost>(
     let issued_at_ms = host.now_ms();
     let label = item.label.clone();
     let tags = item.tags.clone();
-    let priority = item.priority;
+    let priority = item.priority.unwrap_or_default();
     let resolved = host.resolve(item, issued_at_ms).await?;
     let is_siwc = resolved.credentials.siwc_registration().is_some();
     let discovered = if options.discover_models && resolved.identity_is_registered && !is_siwc {
@@ -183,10 +174,6 @@ pub async fn import_account<H: ImportHost>(
     {
         auth = existing.account().auth_mode;
     }
-    let priority = existing
-        .map(|account| account.route_settings().priority)
-        .or(priority)
-        .unwrap_or_default();
     let mut account =
         host.new_record(&resolved.credentials, auth, models, priority, issued_at_ms)?;
     account.set_discovered_models(discovered.or_else(|| {

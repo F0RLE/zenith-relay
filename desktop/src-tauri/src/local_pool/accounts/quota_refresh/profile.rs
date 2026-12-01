@@ -91,11 +91,7 @@ pub(crate) async fn sync_managed_account_profile(
         .account(account_id)
         .cloned()
         .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "account not found"))?;
-    if persisted_token_generation_is_newer(
-        account_before.account.token_generation,
-        account_before.account.token_updated_at_ms,
-        &tokens,
-    ) {
+    if account_before.account.token_version() > tokens.version() {
         return Ok(false);
     }
     let updated = stored
@@ -104,18 +100,13 @@ pub(crate) async fn sync_managed_account_profile(
     credentials.save(&updated).map_err(credential_local_error)?;
     let account_write = (|| -> LocalResult<()> {
         let (mut store, mut account) = super::load_stored_account(state, account_id)?;
-        if persisted_token_generation_is_newer(
-            account.account.token_generation,
-            account.account.token_updated_at_ms,
-            &tokens,
-        ) {
+        if account.account.token_version() > tokens.version() {
             return Err(LocalPoolError::new(
                 ErrorCode::RecoveryRequired,
                 "managed ChatGPT profile token generation changed during synchronization",
             ));
         }
-        account.account.token_generation = tokens.generation();
-        account.account.token_updated_at_ms = Some(tokens.issued_at_ms());
+        account.account.set_token_version(tokens.version());
         account.account.auth_state = AccountAuthState::Active;
         store.upsert_account(account)
     })();
@@ -132,22 +123,20 @@ pub(crate) async fn sync_managed_account_profile(
     // authority to keep the global lock order acyclic. A conditional register
     // prevents a just-finished automatic refresh from being rolled back.
     drop(profile_sync_guard);
-    let registered = super::register_active_authority(
+    let authorization = super::register_and_read_authorization(
         state,
         account_id,
         tokens.clone(),
         AccountAuthState::Active,
         "failed to register managed ChatGPT tokens",
-        "managed ChatGPT token state disappeared",
-        "managed ChatGPT authentication state disappeared",
+        "managed ChatGPT authorization disappeared",
     )
     .await?;
     project_registered_account(
         state,
         account_id,
         &tokens,
-        &registered.tokens,
-        registered.auth_state,
+        &authorization,
         AccountProjectionErrors {
             persist: "newer managed ChatGPT state could not be persisted",
             missing: "managed ChatGPT account state disappeared",
@@ -171,17 +160,10 @@ pub(crate) async fn sync_managed_account_profile(
             ));
         }
     };
-    codex::sync_account_bindings(
-        &state.profile_backup_root(),
+    super::credentials::sync_codex_profile_bindings(
+        state,
         account_id,
-        &registered.tokens,
-        &provider_account_id,
-    )?;
-    codex::sync_local_gateway_binding(
-        &crate::platform::default_codex_home(),
-        &state.profile_backup_root(),
-        account_id,
-        &registered.tokens,
+        &authorization.tokens,
         &provider_account_id,
     )?;
     Ok(true)

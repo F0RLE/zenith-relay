@@ -102,6 +102,7 @@ async fn siwc_uses_websocket_upstream_for_both_client_modes_and_preserves_tool_h
             .filter(|event| !event.is_request_completion())
             .collect();
         assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].attempt, 1);
         let first = attempts[0].ttft_ms.expect("upstream SSE first output");
         assert!(first <= attempts[0].latency_ms);
         assert_eq!(

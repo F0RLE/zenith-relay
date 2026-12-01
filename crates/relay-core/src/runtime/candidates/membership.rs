@@ -173,17 +173,13 @@ impl GatewayRuntime {
             quotas
                 .iter()
                 .filter(|(_, state)| {
-                    [
-                        state.snapshot.primary.as_ref(),
-                        state.snapshot.secondary.as_ref(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .any(|window| {
-                        window.available_basis_points == Some(0)
-                            && now_ms
-                                .checked_sub(window.observed_at_ms)
-                                .is_some_and(|age| age <= crate::scheduler::QUOTA_STALE_AFTER_MS)
+                    state.snapshot.standard_windows().any(|window| {
+                        window.is_exhausted()
+                            && crate::quota::observation_is_fresh(
+                                Some(window.observed_at_ms),
+                                now_ms,
+                                crate::scheduler::QUOTA_STALE_AFTER_MS,
+                            )
                     })
                 })
                 .map(|(id, _)| id.clone())

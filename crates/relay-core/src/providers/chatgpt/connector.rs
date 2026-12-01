@@ -19,23 +19,6 @@ fn valid_secret_text(text: &str, max_bytes: usize) -> bool {
     !text.is_empty() && text.len() <= max_bytes && !text.bytes().any(|byte| byte.is_ascii_control())
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LimitedBodyError {
-    Transport,
-    TooLarge,
-}
-
-async fn collect_limited(
-    response: reqwest::Response,
-    limit: usize,
-) -> Result<Vec<u8>, LimitedBodyError> {
-    match crate::collect_limited(response, limit).await {
-        Ok(bytes) => Ok(bytes),
-        Err(crate::Error::UpstreamBodyTooLarge) => Err(LimitedBodyError::TooLarge),
-        Err(_) => Err(LimitedBodyError::Transport),
-    }
-}
-
 fn random_urlsafe(bytes: usize) -> String {
     let mut random_bytes = vec![0; bytes];
     rand::rng().fill_bytes(&mut random_bytes);

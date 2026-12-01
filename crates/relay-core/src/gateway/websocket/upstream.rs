@@ -73,7 +73,8 @@ impl HttpFallback {
     }
 
     pub(super) fn retain_recovery(&mut self, recovery: ConnectRecovery) {
-        self.recovery = Some(recovery.into_http_recovery(&self.request));
+        let ownership = std::mem::take(&mut self.request.ownership);
+        self.recovery = Some(recovery.into_http_recovery(ownership));
     }
 }
 

@@ -199,14 +199,34 @@ fn parses_login_notes_and_keeps_them_out_of_debug() {
     assert!(!debug.contains("GEZDGNBVGY3TQOJQ"));
     assert!(!debug.contains("person@example.test"));
 
+    let saved = AccountLoginNotes {
+        email: Some("local@example.test"),
+        password: Some("local-note"),
+        ..Default::default()
+    };
+    let restored = item.restorable_login_notes(saved).unwrap();
+    assert_eq!(
+        restored,
+        AccountLoginNotes {
+            phone: item.phone(),
+            totp_secret: item.totp_secret(),
+            ..saved
+        }
+    );
+    assert_eq!(item.restorable_login_notes(restored), None);
+
     let dropped = parse_import(
-        r#"{"account_id":"acct_login","access_token":"access-super-secret","password":"bad\nsecret","2fa":"11111111"}"#,
+        r#"{"account_id":"acct_login","access_token":"access-super-secret","email":"invalid@email@example.test","password":"bad\nsecret","2fa":"11111111"}"#,
         None,
         &[],
     )
     .unwrap();
     assert_eq!(dropped.items[0].password(), None);
     assert_eq!(dropped.items[0].totp_secret(), None);
+    assert_eq!(
+        dropped.items[0].restorable_login_notes(AccountLoginNotes::default()),
+        None
+    );
     assert_eq!(
         dropped.items[0].secrets().access_token(),
         Some("access-super-secret")

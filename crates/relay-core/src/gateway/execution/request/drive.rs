@@ -1,4 +1,5 @@
 use super::super::basis_points::structured_output::requires_buffering;
+use super::super::preparation::{PreparationError, invalid_request_response};
 use super::super::state::AttemptState;
 use super::completion::{BufferedCompletionInput, CompletionStep, complete_buffered_response};
 use super::dispatch::{
@@ -6,12 +7,11 @@ use super::dispatch::{
 };
 use super::failure::{FailureStep, RejectionCarry, UpstreamFailureInput, handle_upstream_failure};
 use super::prelude::*;
-use super::prepare::{
-    PreparedRequestAttempt, RequestPrepare, RequestPrepareInput, prepare_request_attempt,
-};
+use super::prepare::{PreparedRequestAttempt, RequestPrepareInput, prepare_request_attempt};
 use super::recovery::replay_native_on_selected_route;
 use super::stream::{OpenStreamInput, OpenedStream, open_response_stream};
 use super::{HttpRequestContext, RequestTurn};
+use crate::runtime::RouteAttemptContext;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -106,7 +106,7 @@ async fn drive_attempt(drive_input: DriveAttemptInput<'_>) -> DrivenAttempt {
                     .respond_adapter(runtime, error, started),
             );
         }
-        state.continuation.clear_materialized();
+        state.continuation.ownership.clear_materialized();
         has_previous_response_id = false;
     }
     state.retry.tried.insert(selected.candidate_id.clone());
@@ -126,28 +126,32 @@ async fn drive_attempt(drive_input: DriveAttemptInput<'_>) -> DrivenAttempt {
         service_tier_policy,
         tool_policy,
         candidate_id: &selected.candidate_id,
-        half_open_probe: selected.half_open_probe,
-        diagnostics: selected.diagnostics,
-        client_context_id,
-        client_transport: transport,
+        attempt: RouteAttemptContext::selected(
+            selected.half_open_probe,
+            selected.diagnostics,
+            transport,
+            client_context_id.as_deref(),
+        ),
         retry: &mut state.retry,
     }) {
-        RequestPrepare::Continue => {
+        Ok(prepared) => *prepared,
+        Err(PreparationError::NextCandidate) => {
             state
                 .retry
                 .preparation_exclusions
                 .insert(selected.candidate_id.clone());
             return DrivenAttempt::Continue(turn);
         }
-        RequestPrepare::Reject(error) => {
+        Err(PreparationError::Reject(error)) => {
             return DrivenAttempt::Respond(
                 client
                     .rejection(&turn, state.retry.attempt)
                     .respond_adapter(runtime, error, preparation_clock),
             );
         }
-        RequestPrepare::Respond(response) => return DrivenAttempt::Respond(response),
-        RequestPrepare::Ready(prepared) => *prepared,
+        Err(PreparationError::InvalidRequest(message)) => {
+            return DrivenAttempt::Respond(invalid_request_response(message));
+        }
     };
     let PreparedRequestAttempt {
         preparation,

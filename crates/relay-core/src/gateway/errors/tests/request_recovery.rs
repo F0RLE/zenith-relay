@@ -220,3 +220,59 @@ fn prompt_cache_write_rejection_requires_explicit_cache_creation_wording() {
         br#"{"error":{"message":"cached input is not available"}}"#
     ));
 }
+
+#[test]
+fn cache_write_refusal_cannot_override_execution_or_transport_evidence() {
+    use crate::scheduler::rotation::ExecutionObservation;
+
+    let wire_status = StatusCode::FORBIDDEN;
+    let mut failure = AttemptFailure::classified_with_hint(
+        wire_status,
+        error_codes::UPSTREAM_INVALID_REQUEST,
+        Default::default(),
+    );
+    assert_eq!(failure.status, StatusCode::BAD_REQUEST);
+    for (execution, native_retry) in [
+        (ExecutionObservation::not_sent(), true),
+        (ExecutionObservation::unknown(), false),
+        (ExecutionObservation::accepted(), false),
+    ] {
+        failure.execution = execution;
+        for (transport, expected) in [
+            (AccountTransport::NativeResponses, native_retry),
+            (AccountTransport::ExcelBasisPoints, false),
+            (AccountTransport::Siwc, false),
+        ] {
+            assert_eq!(
+                can_retry_http_rejection(transport, wire_status, &failure, false, true),
+                expected,
+                "{transport:?}: {execution:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn siwc_http_reselection_requires_the_provider_usage_limit_signal() {
+    let status = StatusCode::TOO_MANY_REQUESTS;
+    let mut failure = AttemptFailure::classified_with_hint(
+        status,
+        error_codes::UPSTREAM_QUOTA_EXHAUSTED,
+        Default::default(),
+    );
+    assert!(!can_retry_http_rejection(
+        AccountTransport::Siwc,
+        status,
+        &failure,
+        false,
+        false,
+    ));
+    failure.cooldown_hint.siwc_usage_limit = true;
+    assert!(can_retry_http_rejection(
+        AccountTransport::Siwc,
+        status,
+        &failure,
+        false,
+        false,
+    ));
+}

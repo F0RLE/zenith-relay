@@ -62,7 +62,7 @@ pub use management::{
     merge_configuration_preset_settings, model_has_api_source_route,
     model_has_native_account_route, normalize_configuration_preset, operational_status,
     pool_candidate_count, pool_model_projection_with_pricing, pool_model_summaries_with_pricing,
-    pool_rotation_view, pool_routing_summary, project_account_economics, quota_refresh_status,
+    pool_rotation_view, project_account_economics, quota_refresh_status,
     quota_request_timeout_in_range, update_model_reasoning_policy,
     validate_resolved_configuration_preset_members,
 };

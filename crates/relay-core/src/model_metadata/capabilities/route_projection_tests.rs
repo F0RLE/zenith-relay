@@ -57,11 +57,85 @@ fn exact_route_evidence_fills_unknown_controls_without_inventing_a_default_effor
 
     let mut route = endpoint(json!({}));
     route.reasoning_efforts = vec!["high".into()];
-    let effort = reference.for_route(Some(&route));
+    let projection = reference.project_route(Some(&route));
+    assert_eq!(
+        projection.features[&ProtocolFeature::Reasoning],
+        CapabilityStatus::Declared
+    );
+    let effort = projection.capabilities;
     assert_eq!(effort.reasoning, Some(true));
     assert_eq!(effort.reasoning_effort_levels, ["high"]);
     assert_eq!(effort.default_reasoning_effort, None);
     assert_eq!(reference.reasoning, None);
+}
+
+#[test]
+fn projection_preserves_confirmed_evidence_and_limits_without_rewriting_modalities() {
+    let reference = ModelCapabilities {
+        input_modalities: vec!["text".into(), "image".into(), "audio".into()],
+        context_limit: Some(32_000),
+        input_limit: Some(28_000),
+        output_limit: Some(8_000),
+        ..Default::default()
+    };
+    let mut route = endpoint(json!({
+        "function_tools":"confirmed","message_threads":"confirmed","images":"unsupported"
+    }));
+    route.token_limits = ModelTokenLimits {
+        context: Some(16_000),
+        input: Some(12_000),
+        output: None,
+    };
+    let projection = reference.project_route(Some(&route));
+    assert_eq!(
+        projection.features[&ProtocolFeature::FunctionTools],
+        CapabilityStatus::Confirmed
+    );
+    assert_eq!(
+        projection.features[&ProtocolFeature::MessageThreads],
+        CapabilityStatus::Confirmed
+    );
+    assert!(projection.is_unsupported(ProtocolFeature::Images));
+    let projected = projection.capabilities;
+    assert_eq!(projected.input_modalities, reference.input_modalities);
+    assert_eq!(projected.context_limit, Some(16_000));
+    assert_eq!(projected.input_limit, Some(12_000));
+    assert_eq!(projected.output_limit, Some(8_000));
+}
+
+#[test]
+fn missing_endpoint_efforts_inherit_reference_but_resolved_empty_efforts_do_not() {
+    let reference = ModelCapabilities {
+        reasoning_effort_levels: vec!["low".into(), "Very high".into()],
+        default_reasoning_effort: Some("extra-high".into()),
+        ..Default::default()
+    };
+    let mut route = endpoint(json!({"reasoning":"confirmed"}));
+    let inherited = reference.project_route(Some(&route));
+    assert_eq!(
+        inherited.capabilities.reasoning_effort_levels,
+        ["low", "xhigh"]
+    );
+    assert_eq!(
+        inherited.capabilities.default_reasoning_effort.as_deref(),
+        Some("xhigh")
+    );
+    assert_eq!(
+        inherited.features[&ProtocolFeature::Reasoning],
+        CapabilityStatus::Confirmed
+    );
+
+    route.reasoning_efforts = vec!["VERY_HIGH".into(), "medium".into()];
+    assert_eq!(
+        reference.for_route(Some(&route)).reasoning_effort_levels,
+        ["xhigh"]
+    );
+
+    let resolved = reference.project_resolved_route(&route.features, vec![], Default::default());
+    assert!(resolved.capabilities.reasoning_effort_levels.is_empty());
+    assert!(resolved.capabilities.reasoning_effort_conflict);
+    assert_eq!(resolved.capabilities.reasoning, Some(true));
+    assert_eq!(resolved.capabilities.default_reasoning_effort, None);
 }
 
 #[test]

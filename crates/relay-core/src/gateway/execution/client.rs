@@ -97,7 +97,7 @@ async fn execute_client_request_inner(
 ) -> Response<Body> {
     let request_started = tokio::time::Instant::now();
     let started = request_started.into_std();
-    let (parts, request_body) = http_request.into_parts();
+    let (mut parts, request_body) = http_request.into_parts();
     let headers = parts.headers;
     if !valid_local_host(&headers) {
         return invalid_host();
@@ -235,10 +235,10 @@ async fn execute_client_request_inner(
     let background_kind = (client_wire_api == WireApi::Responses)
         .then(|| codex_background_request_kind(&headers, &request_json))
         .flatten();
-    let identity = parts.extensions.get::<RoutedRequestIdentity>().cloned();
+    let mut identity = parts.extensions.remove::<RoutedRequestIdentity>();
     let recovery = identity
-        .as_ref()
-        .and_then(|identity| identity.recovery.clone());
+        .as_mut()
+        .and_then(|identity| identity.recovery.take());
     let transport = identity
         .as_ref()
         .map(|identity| identity.transport)
@@ -246,14 +246,21 @@ async fn execute_client_request_inner(
     let transport_fallback = identity
         .as_ref()
         .and_then(|identity| identity.transport_fallback);
-    let (request_id, budget) = identity.map_or_else(
+    let (request_id, budget, siwc_socket_context) = identity.map_or_else(
         || {
             (
                 request_id(),
                 SharedRequestBudget::for_incoming_request(runtime.request_dispatch_budget()),
+                None,
             )
         },
-        |identity| (identity.request_id, identity.budget),
+        |identity| {
+            (
+                identity.request_id,
+                identity.budget,
+                identity.siwc_socket_context,
+            )
+        },
     );
     let stream = match request_json.get("stream") {
         Some(Value::Bool(stream)) => *stream,
@@ -352,9 +359,9 @@ async fn execute_client_request_inner(
     } else {
         let access_started = detailed.then(std::time::Instant::now);
         let access_owner = continuation
-            .response_affinity_key
+            .affinity_key
             .as_deref()
-            .filter(|_| continuation.requires_affinity_owner)
+            .filter(|_| continuation.requires_owner)
             .and_then(|affinity| runtime.response_affinity_candidate(affinity, now_ms()));
         runtime
             .refresh_basis_points_access_for_request(
@@ -444,10 +451,7 @@ async fn execute_client_request_inner(
         forwarded_headers,
         client_context_id,
         client_affinity_id: client_identity.affinity_id,
-        siwc_socket_context: parts
-            .extensions
-            .get::<RoutedRequestIdentity>()
-            .and_then(|identity| identity.siwc_socket_context.clone()),
+        siwc_socket_context,
         state,
         client_wire_api,
         message_thread,

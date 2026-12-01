@@ -54,17 +54,7 @@ pub async fn probe_source_generation_with_scope(
     let endpoint = connector
         .endpoint(binding.key(), model_id, false)
         .ok_or_else(|| Error::Validation("probe endpoint is invalid".into()))?;
-    let client_builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(PROBE_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none());
-    let client_builder = match source.proxy_url.as_deref() {
-        Some(proxy_url) if !proxy_url.trim().is_empty() => crate::ProxyConfig::parse(proxy_url)
-            .map_err(|message| Error::Validation(message.to_string()))?
-            .apply(client_builder),
-        _ => client_builder,
-    };
-    let client = client_builder.build()?;
+    let client = connector.management_client(Duration::from_secs(5), PROBE_TIMEOUT)?;
     let (header, authorization) = connector.authorization_for_binding(&binding);
     let probe_request = client
         .post(endpoint)

@@ -1,3 +1,4 @@
+use crate::protocol::token_counts::cache_write;
 use serde_json::{Value, json};
 use std::borrow::{Borrow, BorrowMut};
 
@@ -28,7 +29,7 @@ fn merge_usage_fields(snapshot: &mut Value, next: &Value) {
         "output_tokens",
         "completion_tokens",
         "cache_read_input_tokens",
-        "cache_creation_input_tokens",
+        cache_write::MESSAGES.total_field,
         "promptTokenCount",
         "candidatesTokenCount",
         "thoughtsTokenCount",

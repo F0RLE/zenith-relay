@@ -46,7 +46,10 @@ fn workspace_prose_nested_hints_and_conflicting_codes_are_not_terminal_evidence(
 fn workspace_header_is_bounded_strict_and_subordinate_to_the_body_code() {
     use base64::Engine;
     let encode = |body: &str| base64::engine::general_purpose::STANDARD.encode(body);
-    let mut headers = axum::http::HeaderMap::new();
+    let classify = |status, body: Option<&[u8]>, headers: &HeaderMap| {
+        AttemptFailure::from_rejection(status, &RejectionBody::from_optional(body), Some(headers))
+    };
+    let mut headers = HeaderMap::new();
     headers.insert(
         "x-error-json",
         encode(r#"{"error":{"code":"invalid_workspace_selected"}}"#)
@@ -57,7 +60,7 @@ fn workspace_header_is_bounded_strict_and_subordinate_to_the_body_code() {
         None,
         Some(br#"{"error":{"message":"Synthetic refusal"}}"#.as_slice()),
     ] {
-        let failure = AttemptFailure::status_with_headers(StatusCode::FORBIDDEN, body, &headers);
+        let failure = classify(StatusCode::FORBIDDEN, body, &headers);
         assert_eq!(failure.category, error_codes::UPSTREAM_INVALID_WORKSPACE);
         assert!(!retryable_failure(failure.status, failure.category, false));
         assert!(!failure_category_affects_account_state(failure.category));
@@ -69,13 +72,12 @@ fn workspace_header_is_bounded_strict_and_subordinate_to_the_body_code() {
         b"malformed",
     ] {
         assert_ne!(
-            AttemptFailure::status_with_headers(StatusCode::FORBIDDEN, Some(body), &headers)
-                .category,
+            classify(StatusCode::FORBIDDEN, Some(body), &headers).category,
             error_codes::UPSTREAM_INVALID_WORKSPACE
         );
     }
     assert_ne!(
-        AttemptFailure::status_with_headers(StatusCode::UNAUTHORIZED, None, &headers).category,
+        classify(StatusCode::UNAUTHORIZED, None, &headers).category,
         error_codes::UPSTREAM_INVALID_WORKSPACE
     );
     for value in [
@@ -89,7 +91,7 @@ fn workspace_header_is_bounded_strict_and_subordinate_to_the_body_code() {
     ] {
         headers.insert("x-error-json", value.parse().unwrap());
         assert_ne!(
-            AttemptFailure::status_with_headers(StatusCode::FORBIDDEN, None, &headers).category,
+            classify(StatusCode::FORBIDDEN, None, &headers).category,
             error_codes::UPSTREAM_INVALID_WORKSPACE
         );
     }
@@ -101,7 +103,7 @@ fn workspace_header_is_bounded_strict_and_subordinate_to_the_body_code() {
     );
     headers.append("x-error-json", "ambiguous".parse().unwrap());
     assert_ne!(
-        AttemptFailure::status_with_headers(StatusCode::FORBIDDEN, None, &headers).category,
+        classify(StatusCode::FORBIDDEN, None, &headers).category,
         error_codes::UPSTREAM_INVALID_WORKSPACE
     );
 }

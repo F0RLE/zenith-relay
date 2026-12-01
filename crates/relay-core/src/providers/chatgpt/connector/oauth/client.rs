@@ -1,4 +1,3 @@
-use super::super::{LimitedBodyError, collect_limited};
 use super::error::{OAuthError, OAuthErrorCode};
 use super::exchange::{OAuthCallback, OAuthStart, OAuthTokenSet};
 use super::parse::{
@@ -9,7 +8,6 @@ use super::{
     BASIS_POINTS_OAUTH_REDIRECT_URI, CALLBACK_PATH, CODEX_OAUTH_CALLBACK_PORTS, CODEX_OAUTH_ISSUER,
     CODEX_OAUTH_ORIGINATOR, MAX_TOKEN_RESPONSE_BYTES, OAuthClientKind,
 };
-use crate::ProxyConfig;
 use crate::accounts::{
     TokenRefresh, TokenRefreshAdapter, TokenRefreshFailure, TokenRefreshFailureKind,
 };
@@ -17,6 +15,7 @@ use crate::error_codes;
 use crate::providers::chatgpt::connector::random_urlsafe;
 use crate::providers::chatgpt::{token_refresh_failure_kind, token_refresh_provider_error_code};
 use crate::scheduler::refresh::http::{HttpClass, management_http_gate};
+use crate::{Error, ProxyConfig, collect_limited};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::redirect::Policy;
@@ -252,10 +251,10 @@ impl CodexOAuthClient {
         let token_response_body = collect_limited(response, MAX_TOKEN_RESPONSE_BYTES)
             .await
             .map_err(|error| match error {
-                LimitedBodyError::Transport => OAuthError::new(OAuthErrorCode::Transport, true),
-                LimitedBodyError::TooLarge => {
+                Error::UpstreamBodyTooLarge => {
                     OAuthError::new(OAuthErrorCode::ResponseTooLarge, false)
                 }
+                _ => OAuthError::new(OAuthErrorCode::Transport, true),
             })?;
         drop(permit);
         if !status.is_success() {
@@ -326,13 +325,11 @@ impl CodexOAuthClient {
         let token_response_body = collect_limited(response, MAX_TOKEN_RESPONSE_BYTES)
             .await
             .map_err(|error| match error {
-                LimitedBodyError::Transport => {
-                    TokenRefreshFailure::new(TokenRefreshFailureKind::Transient, "transport")
-                }
-                LimitedBodyError::TooLarge => TokenRefreshFailure::new(
+                Error::UpstreamBodyTooLarge => TokenRefreshFailure::new(
                     TokenRefreshFailureKind::Transient,
                     "response_too_large",
                 ),
+                _ => TokenRefreshFailure::new(TokenRefreshFailureKind::Transient, "transport"),
             })?;
         drop(permit);
         if !status.is_success() {

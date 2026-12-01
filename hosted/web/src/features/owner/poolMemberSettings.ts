@@ -1,5 +1,6 @@
 import { modelIdKey, uniqueModelIds } from "../../../../../shared/frontend/modelCatalog";
-import { memberModelIsEnabled, modelSelectionPayload } from "../../../../../shared/frontend/modelSelection";
+import { enabledMemberModels, modelSelectionPayload } from "../../../../../shared/frontend/modelSelection";
+import { parseMicroUsdInput } from "../../api/moneyInput";
 import type { OwnerConnection } from "./model";
 
 export interface OwnerMemberSettings {
@@ -15,12 +16,12 @@ export function ownerMemberModels(member: OwnerConnection) {
   const policy = member.modelPolicy;
   return {
     modelIds,
-    enabledModels: modelIds.filter(model => memberModelIsEnabled(policy?.allowedModels ?? [], policy?.excludedModels ?? [], model)),
+    enabledModels: enabledMemberModels(modelIds, policy?.allowedModels ?? [], policy?.excludedModels ?? []),
   };
 }
 
 export function ownerMemberModelPolicy(member: OwnerConnection, enabledModels: readonly string[]) {
-  const { modelIds } = ownerMemberModels(member);
+  const modelIds = uniqueModelIds(member.models);
   const known = new Set(modelIds.map(modelIdKey));
   const selection = modelSelectionPayload(modelIds, enabledModels);
   // Temporarily absent models must not lose their saved exclusion.
@@ -33,18 +34,22 @@ export function ownerMemberModelPolicy(member: OwnerConnection, enabledModels: r
 
 /** Exact USD-to-microUSD conversion; empty means unknown, not a free account. */
 export function parseMemberPurchaseCost(text: string): number | null | undefined {
-  const value = text.trim().replace(",", ".");
+  const value = text.trim();
   if (!value) return null;
-  if (!/^\d+(?:\.\d{1,6})?$/.test(value)) return undefined;
-  const [whole, fraction = ""] = value.split(".");
-  const microUsd = Number(whole) * 1_000_000 + Number(fraction.padEnd(6, "0"));
-  return Number.isSafeInteger(microUsd) && microUsd >= 0 && microUsd <= 1_000_000_000_000 ? microUsd : undefined;
+  const amount = parseMicroUsdInput(value.replace(/^0+(?=\d)/, ""));
+  if (amount === null) return undefined;
+  const cost = Number(amount);
+  return validPurchaseCost(cost) ? cost : undefined;
+}
+
+function validPurchaseCost(cost: number): boolean {
+  return Number.isSafeInteger(cost) && cost >= 0 && cost <= 1_000_000_000_000;
 }
 
 export function validMemberSettings(settings: OwnerMemberSettings) {
   const cost = settings.purchaseCostMicroUsd;
   return typeof settings.paused === "boolean"
-    && (cost === null || Number.isSafeInteger(cost) && cost >= 0 && cost <= 1_000_000_000_000)
+    && (cost === null || validPurchaseCost(cost))
     && [settings.allowedModels, settings.excludedModels].every(models => Array.isArray(models)
       && models.every(model => typeof model === "string" && model.trim().length > 0));
 }

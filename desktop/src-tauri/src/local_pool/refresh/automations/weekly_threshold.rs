@@ -13,38 +13,21 @@ fn current_threshold_deadline(
     now_ms: u64,
 ) -> Result<Option<u64>> {
     let store = state.store()?;
-    store.ensure_account_refresh_current(fence)?;
-    store.ensure_account_refresh_current(member_fence)?;
-    let credentials = linked_credential_facts(state, &store, [fence.account_id.as_str()])?;
     let Some(ResetTarget { reader, selected }) =
-        current_weekly_reset_target(&store, response, &fence.account_id, &credentials)
+        recheck_weekly_reset_target(state, &store, response, fence, member_fence)?
     else {
         return Ok(None);
     };
-    if selected.account.id != member_fence.account_id {
-        return Ok(None);
-    }
     let records = store.automations();
-    let Some(deadline) = threshold_window(
+    Ok(threshold_window(
         reader,
         selected,
         &records.tasks,
         matches!(response.quota, AccountQuotaOutcome::Updated { .. }),
         now_ms,
     )
-    .and_then(|window| window.reset_at_ms) else {
-        return Ok(None);
-    };
-    if has_pending_confirmation(
-        records,
-        store.accounts(),
-        store.gateway(),
-        &fence.account_id,
-    ) || already_attempted(records, store.gateway(), &fence.account_id, now_ms)
-    {
-        return Ok(None);
-    }
-    Ok(Some(deadline))
+    .and_then(|window| window.reset_at_ms)
+    .filter(|_| !already_attempted(records, store.gateway(), &fence.account_id, now_ms)))
 }
 
 #[cfg(test)]

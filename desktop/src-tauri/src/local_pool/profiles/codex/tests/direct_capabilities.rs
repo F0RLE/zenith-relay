@@ -56,8 +56,7 @@ fn direct_codex_uses_exact_responses_endpoint_controls_without_changing_referenc
     )
     .unwrap()
     .unwrap();
-    let catalog: Value = serde_json::from_str(&catalog).unwrap();
-    let model = &catalog["models"][0];
+    let model = &catalog.models[0];
     assert_eq!(model["input_modalities"], json!(["text", "audio"]));
     assert_eq!(model["supports_parallel_tool_calls"], false);
     assert_eq!(model["max_context_window"], 2000);
@@ -69,10 +68,12 @@ fn direct_codex_uses_exact_responses_endpoint_controls_without_changing_referenc
     assert_eq!(model["service_tiers"], json!([]));
     assert_eq!(model["additional_speed_tiers"], json!([]));
     assert_eq!(
-        catalog["relay_context_limits"]["vendor/synthetic"],
-        json!({
-            "context":2000,"input":1800,"output":200
-        })
+        catalog.token_limits["vendor/synthetic"],
+        zenith_relay_core::ModelTokenLimits {
+            context: Some(2000),
+            input: Some(1800),
+            output: Some(200),
+        }
     );
     let reference = metadata.capabilities_for("vendor/synthetic");
     assert_eq!(reference.context_limit, Some(100000));
@@ -125,9 +126,8 @@ fn direct_codex_endpoint_claims_cannot_revive_reference_exclusions() {
     )
     .unwrap()
     .unwrap();
-    let catalog: Value = serde_json::from_str(&catalog).unwrap();
-    assert_eq!(catalog["models"][0]["input_modalities"], json!(["text"]));
-    assert_eq!(catalog["models"][0]["supports_parallel_tool_calls"], false);
+    assert_eq!(catalog.models[0]["input_modalities"], json!(["text"]));
+    assert_eq!(catalog.models[0]["supports_parallel_tool_calls"], false);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -149,17 +149,18 @@ fn authoritative_empty_refresh_clears_only_owned_catalog_and_can_recover() {
     let before_catalog = fs::read(&catalog_path).unwrap();
     let before_config = fs::read(home.join(CONFIG_FILE)).unwrap();
     let before_auth = fs::read(home.join(AUTH_FILE)).unwrap();
-    assert!(refresh_managed_model_catalog(&home, &backups, r#"{"models":null}"#, None).is_err());
+    assert!(refresh_fixture_catalog(&home, &backups, r#"{"models":"#, None).is_err());
+    assert!(refresh_fixture_catalog(&home, &backups, r#"{"models":null}"#, None).is_err());
     assert_eq!(fs::read(&catalog_path).unwrap(), before_catalog);
     let empty = r#"{"models":[]}"#;
-    assert!(refresh_managed_model_catalog(&home, &backups, empty, None).unwrap());
+    assert!(refresh_fixture_catalog(&home, &backups, empty, None).unwrap());
     let cleared: Value =
         zenith_relay_core::bounded_json::from_slice(&fs::read(&catalog_path).unwrap()).unwrap();
     assert_eq!(cleared["models"], json!([]));
     assert_eq!(fs::read(home.join(CONFIG_FILE)).unwrap(), before_config);
     assert_eq!(fs::read(home.join(AUTH_FILE)).unwrap(), before_auth);
-    assert!(!refresh_managed_model_catalog(&home, &backups, empty, None).unwrap());
-    assert!(refresh_managed_model_catalog(&home, &backups, source, None).unwrap());
+    assert!(!refresh_fixture_catalog(&home, &backups, empty, None).unwrap());
+    assert!(refresh_fixture_catalog(&home, &backups, source, None).unwrap());
     restore_with(&home, &backups, &secrets).unwrap();
     fs::remove_dir_all(root).unwrap();
 }

@@ -148,8 +148,7 @@ enabled accounts/API sources; **Models**, the pool's published models.
 | **Token usage** | Input includes instructions/history/tools and cache reads/writes; output includes reported reasoning. Left axis: tokens; right: cache-hit %. |
 | **API equiv. used** | Estimated cost at API prices. Coverage depends on available prices. |
 | **Requests** | Requests per interval, including errors; individual outcomes are in **Usage**. |
-| **Generation speed** | Output tokens/s after the first token, excluding reported reasoning and initial waiting. |
-| **E2E speed** | Output tokens / full duration including initial waiting. |
+| **Performance** | **Generation speed**: output tokens/s after the first token, excluding reported reasoning. **Including wait time**: output tokens/s over the whole request. Click a label to toggle its line. |
 
 Purple dashes show **Cache hit rate**, the cached share of input. Headers summarize
 the period; speed is total tokens/time. Hover or focus for exact values.
@@ -259,13 +258,15 @@ private and do not use the same refresh token on two devices.
 When signing in again, a hint below **Notes** can show a previous proxy
 sign-in or a country from a proxy check. It does not change the route.
 
-Cards, search and plan filters use the plan from the selected sign-in or a
-linked Excel/BPS or Codex sign-in. Without SIWC quota, Relay reads fresh
-linked Excel/BPS quota, then Codex. A confirmed BPS limit pauses SIWC; fresh
-positive quota resumes rotation if SIWC is ready. BPS errors leave SIWC
-signed in. Hover or focus the status, plan or meters for details. **Refresh**
-rereads the linked quota. Credits and quota age separately; rotation uses
-fresh data, and the last balance stays visible until a complete poll.
+Cards and plan filters use the selected or a linked sign-in's plan. If SIWC
+has no quota readings, Relay shows fresh Excel/BPS quota or falls back to
+Codex. Confirmed BPS exhaustion pauses SIWC; BPS errors don't sign it out.
+**Refresh** rereads the linked quota. Hover or focus for the source and
+freshness. Credits age separately and remain visible until a complete read.
+
+Drag the **5 hours** or **Weekly** bar to set a limit for the selected sign-in,
+including SIWC with linked quota. **100%** removes it. An active limit blocks
+new requests if the reading expires.
 
 BPS cards also show token expiry (hover for date; `—` if unknown).
 A refresh token may renew access; a revoked session needs sign-in.
@@ -779,10 +780,9 @@ ID such as `degrade2`. Dated versions of the same model are accepted.
 
 ## 5. Usage
 
-Filter local pool requests by period, status, model or member; open a row in
-**Sends** or **Errors**. **24 hours** is a rolling period. Pages hold up to 50
-records. **More filters** adds protocol, transport, error category and request ID;
-its **Reset** clears only that group.
+Filter the list by period, status, model or pool member. Choose **Failed** to
+see errors. **More filters** adds protocol, transport, error category and request
+ID. **24 hours** is a rolling period. Pages hold up to 50 records.
 
 Details show the outcome, timing, cost and tokens. **Input from cache** is the
 share of input tokens the provider reported as cached for that send. No valid
@@ -792,8 +792,8 @@ connection choice, model differences and copyable IDs. If the provider reports
 cache storage, its default and the writes for each duration appear there separately.
 `≈` marks an API-price estimate; `—` marks missing data, distinct from zero.
 
-**Sends** counts calls, retries and tool lookups; **Client requests** counts final
-outcomes once. Timings start with the client request. Cache tokens are included in
+The list includes retries and tool lookups; **Client requests** counts each final
+outcome once. Timings start with the client request. Cache tokens are included in
 input, reasoning in output. Logs exclude request/response text and secrets.
 
 Cache reads and writes are different; paid writes can cost more than ordinary

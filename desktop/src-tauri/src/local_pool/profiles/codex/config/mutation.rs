@@ -239,30 +239,20 @@ pub(in crate::local_pool::profiles::codex) fn restore_local_config(
 
 pub(in crate::local_pool::profiles::codex) fn reasoning_effort_for_attach(
     document: &DocumentMut,
-    catalog_json: Option<&str>,
+    models: Option<&[Value]>,
 ) -> Option<String> {
     let current_effort = root_model_reasoning_effort(document);
     let Some(selected_model) = document.get("model").and_then(Item::as_str) else {
         return current_effort;
     };
-    let Some(catalog_json) = catalog_json else {
-        return current_effort;
-    };
-    let Ok(catalog) = serde_json::from_str::<Value>(catalog_json) else {
-        return current_effort;
-    };
-    let model_entry = catalog
-        .get("models")
-        .and_then(Value::as_array)
-        .and_then(|models| {
-            models.iter().find(|model| {
-                model
-                    .get("slug")
-                    .and_then(Value::as_str)
-                    .is_some_and(|slug| slug.eq_ignore_ascii_case(selected_model))
-            })
-        });
-    let Some(model_entry) = model_entry else {
+    let Some(model_entry) = models.and_then(|models| {
+        models.iter().find(|model| {
+            model
+                .get("slug")
+                .and_then(Value::as_str)
+                .is_some_and(|slug| slug.eq_ignore_ascii_case(selected_model))
+        })
+    }) else {
         return current_effort;
     };
     let supported_levels = model_entry

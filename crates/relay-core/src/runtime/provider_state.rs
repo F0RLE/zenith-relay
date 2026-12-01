@@ -15,7 +15,6 @@ use std::sync::{Arc, Mutex};
 /// acquire the scheduler before recovery_delays_ms; readers copy a delay before
 /// entering the scheduler. Connection changes still replace the routing graph.
 pub(super) struct RuntimeSourceState {
-    pub(super) discovery_client: reqwest::Client,
     /// An API source's ID is its scheduler candidate ID across all protocols.
     pub(super) sources: BTreeMap<String, RuntimeSourceExecutor>,
     pub(super) recovery_delays_ms: Mutex<BTreeMap<String, u64>>,

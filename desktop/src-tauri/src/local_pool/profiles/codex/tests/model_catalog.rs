@@ -303,10 +303,12 @@ fn managed_catalog_preserves_native_model_settings() {
     native["native_setting"] = Value::String("keep-me".into());
     native["use_responses_lite"] = json!(true);
     assert!(codex_catalog_entry_is_compatible(&native));
-    let catalog = serde_json::to_string(&json!({"models": [native]})).unwrap();
-
-    let managed = catalog::build_managed_model_catalog(&home, None, None, &catalog).unwrap();
-    let model = &serde_json::from_str::<Value>(&managed).unwrap()["models"][0];
+    let catalog = CodexCatalog {
+        models: vec![native],
+        ..Default::default()
+    };
+    let managed = catalog::build_managed_model_catalog(&home, None, None, catalog).unwrap();
+    let model = &managed[0];
 
     assert_eq!(model["display_name"], "Native model title");
     assert_eq!(model["input_modalities"], json!(["text", "image"]));
@@ -325,10 +327,6 @@ fn managed_catalog_preserves_native_model_settings() {
     assert_eq!(model["auto_compact_token_limit"], 110_000);
     assert_eq!(model["native_setting"], "keep-me");
     assert_eq!(model["use_responses_lite"], false);
-    assert_eq!(
-        serde_json::from_str::<Value>(&catalog).unwrap()["models"][0]["use_responses_lite"],
-        true
-    );
     fs::remove_dir_all(root).unwrap();
 }
 #[test]
@@ -360,13 +358,16 @@ fn managed_gpt_catalog_refresh_keeps_native_ids_without_copying_cached_capabilit
             model
         })
         .collect::<Vec<_>>();
-    let catalog = json!({"models": expected}).to_string();
-
-    let managed =
-        catalog::build_managed_model_catalog(&home, None, Some(previous.as_bytes()), &catalog)
-            .unwrap();
-    let document: Value = serde_json::from_str(&managed).unwrap();
-    let models = document["models"].as_array().unwrap();
+    let models = catalog::build_managed_model_catalog(
+        &home,
+        None,
+        Some(previous.as_bytes()),
+        CodexCatalog {
+            models: expected,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(models.len(), 2);
     for ((model, id), label) in models.iter().zip(ids).zip(["6 Astra", "5.6 Sol"]) {
         assert_eq!(model["slug"], id);
@@ -396,13 +397,10 @@ fn generated_catalogs_do_not_require_cached_native_metadata() {
         &home,
         None,
         None,
-        r#"{"models":[{"slug":"vendor/managed"}]}"#,
+        CodexCatalog::from_fixture_json(r#"{"models":[{"slug":"vendor/managed"}]}"#).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&managed).unwrap()["models"][0]["slug"],
-        "vendor/managed"
-    );
+    assert_eq!(managed[0]["slug"], "vendor/managed");
     fs::remove_dir_all(root).unwrap();
 }
 #[test]
@@ -413,10 +411,13 @@ fn managed_catalog_does_not_add_context_to_an_incomplete_native_row() {
         &home,
         None,
         None,
-        r#"{"models":[{"slug":"gpt-native","display_name":null}]}"#,
+        CodexCatalog::from_fixture_json(
+            r#"{"models":[{"slug":"gpt-native","display_name":null}]}"#,
+        )
+        .unwrap(),
     )
     .unwrap();
-    let model = &serde_json::from_str::<Value>(&managed).unwrap()["models"][0];
+    let model = &managed[0];
 
     assert_eq!(model["slug"], "gpt-native");
     assert!(model.get("context_window").is_none());
@@ -471,7 +472,7 @@ fn active_managed_catalog_refreshes_without_replacing_the_profile() {
         Some(110_000)
     );
     assert!(
-        refresh_managed_model_catalog(
+        refresh_fixture_catalog(
             &home,
             &backups,
             r#"{"models":[{"slug":"new-model","use_responses_lite":true}]}"#,
@@ -494,7 +495,7 @@ fn active_managed_catalog_refreshes_without_replacing_the_profile() {
     assert_eq!(refreshed["use_responses_lite"], false);
     assert!(!cache_path.exists());
     assert!(
-        !refresh_managed_model_catalog(
+        !refresh_fixture_catalog(
             &home,
             &backups,
             r#"{"models":[{"slug":"new-model","use_responses_lite":true}]}"#,
@@ -537,7 +538,7 @@ fn stale_catalog_refresh_cannot_replace_a_different_profile_binding() {
             stale.credential_id = "synthetic-previous-key".into();
         }
         assert!(
-            !refresh_managed_model_catalog(
+            !refresh_fixture_catalog(
                 &home,
                 &backups,
                 r#"{"models":[{"slug":"stale-model"}]}"#,
@@ -548,7 +549,7 @@ fn stale_catalog_refresh_cannot_replace_a_different_profile_binding() {
         assert_eq!(fs::read(&catalog_path).unwrap(), before);
     }
     assert!(
-        refresh_managed_model_catalog(
+        refresh_fixture_catalog(
             &home,
             &backups,
             r#"{"models":[{"slug":"new-model"}]}"#,
@@ -591,7 +592,7 @@ fn repeated_oauth_pool_attach_refreshes_missing_and_empty_speed_tiers() {
             "http://127.0.0.1:14998/v1",
             "fixture-key",
             LocalAttachOptions {
-                catalog_json: Some(catalog),
+                catalog: Some(CodexCatalog::from_fixture_json(catalog).unwrap()),
                 bound_oauth: Some(BoundOAuthProfile {
                     account_id: "fixture-account",
                     tokens: &tokens,
@@ -640,24 +641,24 @@ fn repeated_oauth_pool_attach_refreshes_missing_and_empty_speed_tiers() {
         );
     }
     let backup = local_backup(&home, &backups).unwrap().unwrap();
-    assert!(valid_managed_model_catalog(
-        &backup,
-        &catalog_path,
-        &Some(saved)
-    ));
+    assert_eq!(
+        managed_catalog_ownership(&backup, &catalog_path, Some(&saved)),
+        CatalogOwnership::Verified
+    );
     fs::remove_dir_all(root).unwrap();
 }
 #[test]
 fn catalog_refresh_recovers_an_interrupted_catalog_commit() {
     let (root, home, backups) = profile_dirs("model-catalog-interrupted-refresh");
     let secrets = MemorySecrets::default();
+    let previous_source_catalog = r#"{"models":[{"slug":"old-model"}]}"#;
     let next_source_catalog = r#"{"models":[{"slug":"new-model"}]}"#;
     attach_with_catalog_for_test(
         &home,
         &backups,
         "http://127.0.0.1:14998/v1",
         "zlr_key",
-        r#"{"models":[{"slug":"old-model"}]}"#,
+        previous_source_catalog,
         &secrets,
     )
     .unwrap();
@@ -669,23 +670,33 @@ fn catalog_refresh_recovers_an_interrupted_catalog_commit() {
     let mut backup = parse_backup_snapshot(&backup_bytes, &backup_path)
         .unwrap()
         .expect("profile backup");
-    let next_catalog = catalog::build_managed_model_catalog(
+    let next_catalog = catalog::build_managed_model_catalog_for_refresh(
         &home,
         backup.previous_model_catalog_json.as_deref(),
         Some(&previous_catalog),
-        next_source_catalog,
+        CodexCatalog::from_fixture_json(next_source_catalog).unwrap(),
     )
     .unwrap();
 
-    // Simulate a process stop after the catalog is written but before its
-    // pending backup metadata is committed.
     backup.managed_model_catalog_pending_hash = Some(key_hash(&next_catalog));
     backup.managed_model_catalog_pending_remove = false;
+    let pending_metadata = serialize_backup(&backup).unwrap();
+    fs::write(&backup_path, &pending_metadata).unwrap();
+    assert!(!refresh_fixture_catalog(&home, &backups, previous_source_catalog, None).unwrap());
+    let recovered = local_backup(&home, &backups).unwrap().unwrap();
+    assert_eq!(
+        recovered.managed_model_catalog_hash,
+        backup.managed_model_catalog_hash
+    );
+    assert!(recovered.managed_model_catalog_pending_hash.is_none());
+    assert_eq!(fs::read(&catalog_path).unwrap(), previous_catalog);
+
+    // Also recover after the catalog write but before committing its metadata.
+    fs::write(&backup_path, pending_metadata).unwrap();
     fs::write(&catalog_path, &next_catalog).unwrap();
-    fs::write(&backup_path, serialize_backup(&backup).unwrap()).unwrap();
 
     assert!(
-        !refresh_managed_model_catalog(&home, &backups, next_source_catalog, None).unwrap(),
+        !refresh_fixture_catalog(&home, &backups, next_source_catalog, None).unwrap(),
         "the recovered catalog already matches the requested catalog"
     );
     let recovered = local_backup(&home, &backups)
@@ -877,7 +888,10 @@ fn missing_managed_catalog_is_migrated_for_safe_restore() {
         .unwrap()
         .expect("profile backup");
     assert!(backup.restore_pending);
-    assert!(valid_managed_model_catalog(&backup, &catalog_path, &None));
+    assert_eq!(
+        managed_catalog_ownership(&backup, &catalog_path, None),
+        CatalogOwnership::Verified
+    );
 
     restore_with(&home, &backups, &secrets).unwrap();
     assert!(!backup_path(&backups).exists());
@@ -916,7 +930,7 @@ fn externally_edited_managed_catalog_does_not_trap_profile_recovery() {
             Some(ProfileCredentialKind::LocalGateway)
         );
         assert_eq!(profile_bindings(&home, &backups).unwrap().len(), 1);
-        let error = refresh_managed_model_catalog(
+        let error = refresh_fixture_catalog(
             &home,
             &backups,
             r#"{"models":[{"slug":"new-model"}]}"#,
@@ -1075,23 +1089,19 @@ fn direct_source_catalog_publishes_known_limits_without_client_context_policy() 
     )
     .unwrap()
     .unwrap();
-    let value: Value = serde_json::from_str(&catalog).unwrap();
-    assert_eq!(value["models"][0]["display_name"], "Catalog Display Name");
-    assert_eq!(value["models"][0]["slug"], "text-only");
-    assert_eq!(value["models"][1]["display_name"], "Unknown");
-    assert_eq!(value["models"][0]["input_modalities"], json!(["text"]));
-    assert!(value["models"][0].get("context_window").is_none());
-    assert_eq!(value["models"][0]["max_context_window"], 64_000);
-    assert!(value["models"][0].get("auto_compact_token_limit").is_none());
-    assert!(
-        value["models"][0]
-            .get("effective_context_window_percent")
-            .is_none()
-    );
-    assert_eq!(value["models"][1]["input_modalities"], json!(["text"]));
-    assert_eq!(value["models"][1]["supported_reasoning_levels"], json!([]));
-    assert!(value["models"][1].get("context_window").is_none());
-    assert!(value["models"][1].get("auto_compact_token_limit").is_none());
+    let models = &catalog.models;
+    assert_eq!(models[0]["display_name"], "Catalog Display Name");
+    assert_eq!(models[0]["slug"], "text-only");
+    assert_eq!(models[1]["display_name"], "Unknown");
+    assert_eq!(models[0]["input_modalities"], json!(["text"]));
+    assert!(models[0].get("context_window").is_none());
+    assert_eq!(models[0]["max_context_window"], 64_000);
+    assert!(models[0].get("auto_compact_token_limit").is_none());
+    assert!(models[0].get("effective_context_window_percent").is_none());
+    assert_eq!(models[1]["input_modalities"], json!(["text"]));
+    assert_eq!(models[1]["supported_reasoning_levels"], json!([]));
+    assert!(models[1].get("context_window").is_none());
+    assert!(models[1].get("auto_compact_token_limit").is_none());
     let image = direct_source_model_catalog(
         &home,
         &["gpt-image-2".into(), "vendor/degrade2-model".into()],
@@ -1101,8 +1111,8 @@ fn direct_source_catalog_publishes_known_limits_without_client_context_policy() 
     let image: Value = serde_json::from_str(&image).unwrap();
     assert_eq!(image["models"][0]["slug"], "gpt-image-2");
     assert_eq!(image["models"][1]["slug"], "vendor/degrade2-model");
-    let managed = catalog::build_managed_model_catalog(&home, None, None, &catalog).unwrap();
-    let managed: Value = serde_json::from_str(&managed).unwrap();
-    assert_eq!(managed["models"], value["models"]);
+    let expected = models.clone();
+    let managed = catalog::build_managed_model_catalog(&home, None, None, catalog).unwrap();
+    assert_eq!(managed, expected);
     fs::remove_dir_all(root).unwrap();
 }

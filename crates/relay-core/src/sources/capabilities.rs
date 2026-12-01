@@ -110,7 +110,7 @@ mod catalog;
 mod config;
 mod limits;
 pub(crate) use catalog::catalog_capabilities;
-pub use config::SourceProtocolResolution;
+pub use config::{SourceProtocolResolution, SourceProtocolSnapshot};
 pub use limits::ModelTokenLimits;
 pub fn endpoint_url_protocol(base_url: &str) -> Option<WireApi> {
     let url = url::Url::parse(base_url).ok()?;

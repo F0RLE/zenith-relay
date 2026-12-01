@@ -71,47 +71,29 @@ pub async fn attach_codex_to_local_gateway(
         bound_oauth_account_id.as_deref(),
     )?;
     let base_url = format!("http://{address}/v1");
-    let catalog = fetch_local_codex_model_catalog(&base_url, &secret).await?;
-    let catalog = super::catalog::context_catalog(&state, &catalog)?;
+    let catalog =
+        prepare_pool_catalog(&state, &base_url, &secret, CodexCatalogPurpose::Attach).await?;
     let stopped = stop_codex_and_sync_account(&state).await?;
     let activation_result: Result<ProfileActivation, CommandError> = async {
         let bound_oauth = resolve_gateway_oauth_binding(&state, binding_request).await?;
-        let binding = with_chatgpt_context(&state, &profile_dir, || {
-            let history_backup = synchronize_history_for_command(
-                &state,
-                &profile_dir,
-                CodexHistoryProvider::LocalGateway,
-            )?;
-            let attached: Result<_, CommandError> = match bound_oauth.as_ref() {
-                Some((account_id, prepared)) => codex::attach_with_oauth_and_options(
-                    &profile_dir,
-                    &state.profile_backup_root(),
-                    &key_id,
-                    &base_url,
-                    &secret,
-                    codex::OAuthAttachOptions {
-                        catalog_json: &catalog,
-                        bound_oauth: codex::BoundOAuthProfile {
-                            account_id,
-                            tokens: prepared.tokens(),
-                            provider_account_id: prepared.provider_account_id(),
-                        },
-                        supports_websockets,
-                    },
-                ),
-                None => codex::attach_with_catalog_and_websockets(
-                    &profile_dir,
-                    &state.profile_backup_root(),
-                    &key_id,
-                    &base_url,
-                    &secret,
-                    &catalog,
-                    supports_websockets,
-                ),
-            }
-            .map_err(Into::into);
-            rollback_history_on_error(&state, history_backup.as_deref(), attached)
-        })?;
+        let binding = attach_codex_gateway_with_history(
+            &state,
+            &profile_dir,
+            &key_id,
+            &base_url,
+            &secret,
+            codex::GatewayAttachOptions {
+                catalog,
+                bound_oauth: bound_oauth.as_ref().map(|(account_id, prepared)| {
+                    codex::BoundOAuthProfile {
+                        account_id,
+                        tokens: prepared.tokens(),
+                        provider_account_id: prepared.provider_account_id(),
+                    }
+                }),
+                supports_websockets,
+            },
+        )?;
         set_runtime_pool_interface_reserve(
             &state,
             binding.bound_oauth_account_id.as_deref(),

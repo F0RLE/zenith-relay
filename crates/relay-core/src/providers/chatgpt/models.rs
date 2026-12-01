@@ -12,13 +12,13 @@ mod basis_points;
 mod failure;
 mod parse;
 mod request;
-pub(crate) use basis_points::normalize_basis_points_reasoning_effort;
 pub use basis_points::{
     BASIS_POINTS_ACCESS_ENDPOINT, BasisPointsCatalogDiagnostics, BasisPointsModelAccess,
     BasisPointsModelDiagnostic, BasisPointsModelOutcome, MAX_BASIS_POINTS_ACCESS_BYTES,
     basis_points_access_url, parse_basis_points_model_access,
     parse_basis_points_model_access_with_diagnostics,
 };
+pub(crate) use basis_points::{BasisPointsModel, normalize_basis_points_reasoning_effort};
 pub use failure::{ModelDiscoveryFailure, ModelDiscoveryFailureCode};
 
 pub const CODEX_MODELS_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/models";
@@ -26,7 +26,6 @@ pub const CODEX_MODELS_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/m
 const MAX_ACCOUNT_ID_BYTES: usize = 512;
 const MAX_MODEL_SLUG_BYTES: usize = 256;
 const MAX_MODELS: usize = 4_096;
-const MAX_MODELS_RESPONSE_BYTES: usize = crate::transport::MAX_MODEL_CATALOG_BODY_BYTES;
 
 #[derive(Clone, Debug)]
 pub struct AccountModelsDiscovery {
@@ -196,27 +195,11 @@ impl AccountModelsClient {
         let (status, retry_after_ms, models_response_body) =
             self.read_response(request, basis_points).await?;
         if !status.is_success() {
-            let (code, retryable) = if is_agent_identity_task_invalid_response(
-                status.as_u16(),
-                &models_response_body,
-            ) {
-                (ModelDiscoveryFailureCode::AgentTaskInvalid, false)
-            } else {
-                match status.as_u16() {
-                    401 => (ModelDiscoveryFailureCode::Unauthorized, false),
-                    403 => (ModelDiscoveryFailureCode::Forbidden, false),
-                    404 => (ModelDiscoveryFailureCode::EndpointNotFound, false),
-                    429 => (ModelDiscoveryFailureCode::RateLimited, true),
-                    _ if status.is_server_error() => (ModelDiscoveryFailureCode::Upstream, true),
-                    _ => (ModelDiscoveryFailureCode::HttpStatus, false),
-                }
-            };
-            return Err(ModelDiscoveryFailure {
-                code,
-                retryable,
-                http_status: Some(status.as_u16()),
-                retry_after_ms,
-            });
+            let mut failure = ModelDiscoveryFailure::from_http_status(status, retry_after_ms);
+            if is_agent_identity_task_invalid_response(status.as_u16(), &models_response_body) {
+                failure.code = ModelDiscoveryFailureCode::AgentTaskInvalid;
+            }
+            return Err(failure);
         }
 
         let (models, basis_points_diagnostics) = if basis_points && collect_diagnostics {

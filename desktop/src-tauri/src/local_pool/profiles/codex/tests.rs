@@ -14,6 +14,20 @@ mod recovery;
 mod snapshots;
 mod websocket;
 
+fn refresh_fixture_catalog(
+    home: &Path,
+    backups: &Path,
+    json: &str,
+    binding: Option<&ProfileBinding>,
+) -> Result<bool> {
+    super::refresh_managed_model_catalog(
+        home,
+        backups,
+        CodexCatalog::from_fixture_json(json)?,
+        binding,
+    )
+}
+
 #[derive(Default)]
 struct MemorySecrets(Mutex<HashMap<String, String>>);
 

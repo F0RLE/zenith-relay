@@ -1,8 +1,7 @@
 use super::persist;
-use super::settings::is_debug_enabled;
 use super::{
-    Breadcrumb, FrontendDiagnosticInput, MAX_STACK_BYTES, SESSION_ACTIVE, safe_detail,
-    safe_operation, safe_text,
+    Breadcrumb, FrontendDiagnosticInput, MAX_STACK_BYTES, SESSION_ACTIVE, is_debug_enabled,
+    safe_detail, safe_operation, safe_text,
 };
 use chrono::{SecondsFormat, Utc};
 use sha2::{Digest, Sha256};

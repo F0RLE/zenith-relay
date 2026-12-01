@@ -99,12 +99,8 @@ impl ImportRecord for LocalAccountRecord {
         self.discovered_models = models;
     }
     fn preserve_host_settings(&mut self, previous: &Self) {
-        self.recovery = previous.recovery.clone();
-        self.allowed_models = previous.allowed_models.clone();
-        self.excluded_models = previous.excluded_models.clone();
-        self.priority = previous.priority;
-        self.weight = previous.weight;
-        self.sign_in_network = previous.sign_in_network.clone();
+        self.preserve_local_pool_settings(previous);
+        self.sign_in_network.clone_from(&previous.sign_in_network);
     }
     fn normalize(&mut self) {
         LocalAccountRecord::normalize(self);

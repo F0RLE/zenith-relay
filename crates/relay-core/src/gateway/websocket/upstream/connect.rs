@@ -35,21 +35,7 @@ pub(super) async fn connect_upstream(
         // Read the live setting on every retry cycle so disabling it wakes
         // an active persistent wait through the configuration event.
         let wait_for_candidate_availability = runtime.route_recovery_enabled();
-        if !recovery.repairs.quota_yield {
-            recovery.repairs.quota_yield = true;
-            if let Some(affinity_key) = request.response_affinity_key.clone()
-                && runtime.automatic_response_owner_should_yield(
-                    key,
-                    &affinity_key,
-                    &request.resolved_model,
-                    WEBSOCKET_PROTOCOLS,
-                    &recovery.tried,
-                    now_ms(),
-                )
-            {
-                request.yield_response_owner(runtime, &key.id);
-            }
-        }
+        request.try_quota_handoff(runtime, key, &recovery.tried, &mut recovery.repairs);
         let (incompatible, mut admitted) = request.compatible_routes(runtime, key)?;
         let mut selection_exclusions = recovery.tried.clone();
         selection_exclusions.extend(incompatible.iter().cloned());
@@ -60,7 +46,7 @@ pub(super) async fn connect_upstream(
                 WEBSOCKET_PROTOCOLS,
                 &selection_exclusions,
                 (
-                    request.response_affinity_key.as_deref(),
+                    request.ownership.affinity_key.as_deref(),
                     request.prompt_affinity_key.as_deref(),
                 ),
                 now_ms(),
@@ -168,7 +154,7 @@ pub(super) async fn connect_upstream(
             model: &request.resolved_model,
             protocols: WEBSOCKET_PROTOCOLS,
             tried: &incompatible,
-            response_affinity: request.response_affinity_key.as_deref(),
+            response_affinity: request.ownership.affinity_key.as_deref(),
             operation: crate::scheduler::rotation::RotationOperation::Text,
         },
         now_ms(),
@@ -178,43 +164,4 @@ pub(super) async fn connect_upstream(
     Err(recovery
         .last_failure
         .unwrap_or_else(GatewayFailure::unavailable))
-}
-
-pub(super) fn upstream_headers(
-    client_headers: &HeaderMap,
-    prepared: &crate::runtime::PreparedAuthorization,
-    responses_lite: bool,
-    request_id: &str,
-) -> HeaderMap {
-    let mut headers = forwarded_codex_headers(client_headers, request_id);
-    headers.insert(prepared.header_name.clone(), prepared.authorization.clone());
-    if let Some(identity) = prepared.identity.as_ref() {
-        let identity = codex_client_version(client_headers)
-            .and_then(|version| identity.with_client_version(version).ok())
-            .unwrap_or_else(|| identity.clone());
-        identity.insert(&mut headers);
-    }
-    if responses_lite {
-        headers.insert(
-            HeaderName::from_static(CODEX_RESPONSES_LITE_HEADER),
-            HeaderValue::from_static("true"),
-        );
-    }
-    ensure_websocket_beta(&mut headers);
-    headers
-}
-
-fn ensure_websocket_beta(headers: &mut HeaderMap) {
-    let header_name = HeaderName::from_static("openai-beta");
-    let present = headers
-        .get_all(&header_name)
-        .iter()
-        .filter_map(|header_value| header_value.to_str().ok())
-        .any(|header_value| header_value.contains("responses_websockets="));
-    if !present {
-        headers.append(
-            header_name,
-            HeaderValue::from_static(RESPONSES_WEBSOCKET_BETA),
-        );
-    }
 }

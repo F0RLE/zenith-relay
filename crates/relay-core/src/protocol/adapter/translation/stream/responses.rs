@@ -1,6 +1,6 @@
 use super::*;
+use crate::protocol::response_snapshots::{TerminalCiphertext, reconcile_terminal_item};
 use responses_call::{ResponsesCall, ResponsesCallKind, validate_execution};
-mod snapshots;
 
 // Only fixed protocol labels may enter diagnostics, never an upstream-supplied
 // event type, item identity, tool arguments or response content.
@@ -448,7 +448,7 @@ impl TranslationStream {
             }
         }
         self.merge_item_annotations(output_index, &mut item)?;
-        self.validate_final_item(output_index, &item)?;
+        self.reconcile_final_item(output_index, &mut item)?;
         let state = self
             .response_items
             .get_mut(&output_index)
@@ -484,7 +484,7 @@ impl TranslationStream {
         Ok(())
     }
 
-    fn validate_final_item(&self, index: u64, item: &Value) -> AdapterResult<()> {
+    fn reconcile_final_item(&self, index: u64, item: &mut Value) -> AdapterResult<()> {
         let invalid =
             || AdapterError::upstream_stream_invalid().with_parameter("response.output_item");
         let state = self.response_items.get(&index).ok_or_else(|| {
@@ -504,7 +504,7 @@ impl TranslationStream {
             }
         }
         if state.closed {
-            return snapshots::validate_unchanged(&state.item, item);
+            return reconcile_terminal_item(&state.item, item, TerminalCiphertext::MatchDone);
         }
         if let Some(kind) = kind {
             let index = state.tool_block.ok_or_else(invalid)?;
@@ -577,30 +577,16 @@ impl TranslationStream {
             .ok_or_else(|| invalid().with_parameter("response.terminal.output"))?;
         for (index, item) in output.iter_mut().enumerate() {
             self.merge_item_annotations(index as u64, item)?;
-            if let Some(state) = self
-                .response_items
-                .get(&(index as u64))
-                .filter(|state| state.closed)
-            {
-                snapshots::retain_completed_reasoning(&state.item, item)?;
-                snapshots::retain_completed_web_search(&state.item, item)?;
-            }
         }
-        let output = terminal_response
-            .get("output")
-            .and_then(Value::as_array)
-            .ok_or_else(invalid)?;
         if !self.response_items.is_empty() {
             if output.len() != self.response_items.len() {
                 return Err(invalid().with_parameter("response.terminal.output_count"));
             }
             for &index in self.response_items.keys() {
                 let item = output
-                    .get(usize::try_from(index).map_err(|_| invalid())?)
+                    .get_mut(usize::try_from(index).map_err(|_| invalid())?)
                     .ok_or_else(|| invalid().with_parameter("response.terminal.output_index"))?;
-                // Completed reasoning keeps its authoritative done ciphertext;
-                // other fields still retain the completed item and every delta.
-                self.validate_final_item(index, item)?;
+                self.reconcile_final_item(index, item)?;
             }
         }
         for &(output_index, _, _) in self.response_annotations.keys() {

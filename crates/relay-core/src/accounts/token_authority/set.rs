@@ -1,4 +1,4 @@
-use crate::accounts::TokenMaterial;
+use crate::accounts::{TokenMaterial, TokenVersion};
 use std::fmt;
 
 #[derive(Clone, Eq, PartialEq)]
@@ -74,6 +74,10 @@ impl TokenSet {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn version(&self) -> TokenVersion {
+        TokenVersion::known(self.generation, self.issued_at_ms)
     }
 
     pub fn is_access_usable(&self, now_ms: u64, refresh_skew_ms: u64) -> bool {

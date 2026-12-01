@@ -173,13 +173,6 @@ impl PricingCatalog {
         rows
     }
 
-    /// Returns a token quote for an explicitly declared official provider
-    /// family. This helper keeps account/image callers from reaching into the
-    /// resolver's matching internals.
-    pub fn official_token_price(&self, model: &str, provider_family: &str) -> Option<TokenPrice> {
-        self.resolve_account(model, Some(provider_family)).quote
-    }
-
     pub fn handle(self) -> PricingCatalogHandle {
         PricingCatalogHandle::new(self)
     }

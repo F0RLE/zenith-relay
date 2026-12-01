@@ -1,12 +1,10 @@
-use crate::json_fingerprint::Sha256Writer;
+use crate::json_fingerprint::JsonFingerprinter;
 use crate::usage::{
     CacheContextSection, CacheHistoryComparison, CacheHistoryDiagnostics, CacheInputKind,
     CachePolicyDiagnostics, LeadingContextAlignment,
 };
-use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io::{BufWriter, Write};
 
 const MAX_FINGERPRINT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_INPUT_ITEMS: usize = 1_024;
@@ -62,7 +60,7 @@ impl RequestFingerprint {
                     .then(|| request.get("reasoning_effort"))
                     .flatten()
             });
-            sections.push((section, fingerprints.fingerprint(&value)?.0));
+            sections.push((section, fingerprints.fingerprint(&value).ok()?.0));
         }
         for (section, value) in [
             (
@@ -74,7 +72,7 @@ impl RequestFingerprint {
                 request.pointer("/text/verbosity"),
             ),
         ] {
-            sections.push((section, fingerprints.fingerprint(&value)?.0));
+            sections.push((section, fingerprints.fingerprint(&value).ok()?.0));
         }
         // comparison_response_id requests diagnostics; it does not alter caching.
         let cache_policy = (
@@ -84,7 +82,7 @@ impl RequestFingerprint {
         );
         sections.push((
             CacheContextSection::CachePolicy,
-            fingerprints.fingerprint(&cache_policy)?.0,
+            fingerprints.fingerprint(&cache_policy).ok()?.0,
         ));
         let mut input = Vec::new();
         let mut input_bytes = 0;
@@ -97,12 +95,12 @@ impl RequestFingerprint {
             return None;
         }
         for item in items {
-            let (digest, bytes) = fingerprints.fingerprint(item)?;
+            let (digest, bytes) = fingerprints.fingerprint(item).ok()?;
             input.push(InputFingerprint {
                 digest,
                 kind: input_kind(item),
             });
-            input_bytes += bytes;
+            input_bytes += bytes as u64;
         }
         if request.get("input").is_some_and(Value::is_array) {
             input_bytes += 2 + items.len().saturating_sub(1) as u64;
@@ -236,30 +234,6 @@ pub(super) fn identity(salt: &[u8; 32], parts: &[&[u8]]) -> Fingerprint {
     digest.finalize().into()
 }
 
-struct JsonFingerprinter<'a> {
-    salt: &'a [u8; 32],
-    writer: BufWriter<Sha256Writer>,
-}
-
-impl<'a> JsonFingerprinter<'a> {
-    fn new(salt: &'a [u8; 32], max_bytes: usize) -> Self {
-        Self {
-            salt,
-            writer: Sha256Writer::buffered(max_bytes),
-        }
-    }
-
-    fn fingerprint(&mut self, value: &impl Serialize) -> Option<(Fingerprint, u64)> {
-        // Reuse one small buffer across sections/items. Flush before finalizing
-        // each digest so boundaries, byte counts and the shared budget stay exact.
-        self.writer.get_mut().update_prefix(self.salt);
-        serde_json::to_writer(&mut self.writer, value).ok()?;
-        self.writer.flush().ok()?;
-        let (digest, bytes) = self.writer.get_mut().finish();
-        Some((digest, bytes as u64))
-    }
-}
-
 fn input_kind(item: &Value) -> CacheInputKind {
     match item.get("type").and_then(Value::as_str) {
         Some("function_call_output" | "custom_tool_call_output") => CacheInputKind::ToolResult,
@@ -299,54 +273,14 @@ mod tests {
     }
 
     #[test]
-    fn buffered_fingerprints_match_original_json_bytes_and_boundaries() {
-        let salt = ring::rand::generate::<[u8; 32]>(&ring::rand::SystemRandom::new())
-            .unwrap()
-            .expose();
-        let mut fingerprints = JsonFingerprinter::new(&salt, MAX_FINGERPRINT_BYTES);
-        for value in [
-            Value::Null,
-            json!({"text":"Synthetic \"quotes\", \\paths,\n\tкириллица\u{0}"}),
-            serde_json::from_str::<Value>(r#"{"large":90071992547409931234567,"small":1e-100}"#)
-                .unwrap(),
-            json!({"text":"Synthetic \"escaped\" text. ".repeat(4096)}),
-            json!([true, false, null, {"ordered":1,"keys":2}]),
-        ] {
-            let serialized = serde_json::to_vec(&value).unwrap();
-            let mut expected = Sha256::new();
-            expected.update(salt);
-            expected.update(&serialized);
-            let expected: Fingerprint = expected.finalize().into();
-            assert_eq!(
-                fingerprints.fingerprint(&value),
-                Some((expected, serialized.len() as u64))
-            );
-        }
-    }
-
-    #[test]
-    fn buffering_does_not_bypass_aggregate_byte_limits_or_serialization_errors() {
-        let salt = ring::rand::generate::<[u8; 32]>(&ring::rand::SystemRandom::new())
-            .unwrap()
-            .expose();
-        let mut fingerprints = JsonFingerprinter::new(&salt, 8);
-        assert!(fingerprints.fingerprint(&Value::Null).is_some());
-        assert!(fingerprints.fingerprint(&Value::Null).is_some());
-        assert!(fingerprints.fingerprint(&Value::Null).is_none());
-
-        let mut fingerprints = JsonFingerprinter::new(&salt, 1);
-        assert!(fingerprints.fingerprint(&json!("x")).is_none());
-
-        struct Invalid;
-        impl Serialize for Invalid {
-            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
-                Err(serde::ser::Error::custom("synthetic serialization failure"))
-            }
-        }
+    fn capture_rejects_more_than_the_allowed_input_items() {
+        let salt = [7; 32];
         assert!(
-            JsonFingerprinter::new(&salt, MAX_FINGERPRINT_BYTES)
-                .fingerprint(&Invalid)
-                .is_none()
+            RequestFingerprint::capture(
+                &json!({"input":vec![Value::Null; MAX_INPUT_ITEMS]}),
+                &salt
+            )
+            .is_some()
         );
         assert!(
             RequestFingerprint::capture(

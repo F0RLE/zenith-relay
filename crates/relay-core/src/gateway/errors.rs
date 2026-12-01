@@ -1,12 +1,15 @@
 use super::now_ms;
 use crate::error_codes;
-use crate::runtime::{AuthorizedRequestError, ExecutorPrepareError, ExecutorRoute};
+use crate::runtime::{
+    AccountTransport, AuthorizedRequestError, ExecutorPrepareError, ExecutorRoute,
+};
+use crate::scheduler::rotation::ExecutionCertainty;
 use crate::scheduler::{CooldownReason, CooldownRequest};
 use crate::{GatewayRuntime, UsageEvent};
 use axum::Json;
 use axum::body::Body;
 use axum::http::header::RETRY_AFTER;
-use axum::http::{HeaderValue, Response, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use axum::response::IntoResponse;
 use serde_json::{Value, json};
 use std::time::SystemTime;
@@ -84,20 +87,23 @@ pub(super) fn retryable_recovery_wait(
 /// Basis Points returns credential and permission refusals without replaying
 /// the generation. Token recovery happens before a subsequent client request.
 /// SIWC permits quota fallback only; callers still require proven non-execution.
-pub(super) fn route_forbids_fallback(
-    route: &ExecutorRoute,
+pub(super) fn transport_forbids_fallback(
+    transport: AccountTransport,
     status: StatusCode,
     failure: &AttemptFailure,
 ) -> bool {
-    let category = failure.category;
-    if route.account_transport == crate::runtime::AccountTransport::Siwc {
-        return status != StatusCode::TOO_MANY_REQUESTS
-            || category != error_codes::UPSTREAM_QUOTA_EXHAUSTED
-            || !failure.cooldown_hint.siwc_usage_limit;
+    match transport {
+        AccountTransport::NativeResponses => false,
+        AccountTransport::Siwc => {
+            status != StatusCode::TOO_MANY_REQUESTS
+                || failure.category != error_codes::UPSTREAM_QUOTA_EXHAUSTED
+                || !failure.cooldown_hint.siwc_usage_limit
+        }
+        AccountTransport::ExcelBasisPoints => {
+            matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                || failure.category == error_codes::UPSTREAM_MODEL_UNAVAILABLE
+        }
     }
-    route.account_transport == crate::runtime::AccountTransport::ExcelBasisPoints
-        && (matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-            || category == error_codes::UPSTREAM_MODEL_UNAVAILABLE)
 }
 
 pub(crate) fn basis_points_transport_rejected(status: u16, category: Option<&str>) -> bool {
@@ -130,10 +136,23 @@ pub(super) fn retryable_route_failure(
     failure: &AttemptFailure,
     has_previous_response_id: bool,
 ) -> bool {
-    if route_forbids_fallback(route, status, failure) {
-        return false;
-    }
-    retryable_failure(status, failure.category, has_previous_response_id)
+    !transport_forbids_fallback(route.account_transport, status, failure)
+        && retryable_failure(status, failure.category, has_previous_response_id)
+}
+
+/// A cache-write refusal can change selection, but cannot bypass the transport
+/// or execution gate. The transport gate uses the provider's actual HTTP status.
+pub(super) fn can_retry_http_rejection(
+    transport: AccountTransport,
+    wire_status: StatusCode,
+    failure: &AttemptFailure,
+    has_previous_response_id: bool,
+    cache_write_rejected: bool,
+) -> bool {
+    failure.execution.certainty == ExecutionCertainty::NotSent
+        && !transport_forbids_fallback(transport, wire_status, failure)
+        && (cache_write_rejected
+            || retryable_failure(wire_status, failure.category, has_previous_response_id))
 }
 
 pub(super) fn retryable_route_status(
@@ -253,6 +272,17 @@ pub(super) fn upstream_failure_message(category: &str) -> &'static str {
 pub(super) fn apply_degraded_route_policy(runtime: &GatewayRuntime, failure: &mut AttemptFailure) {
     (failure.status, failure.category, failure.message) =
         effective_upstream_failure(runtime, failure.status, failure.category, failure.message);
+}
+
+pub(super) fn classify_route_rejection(
+    runtime: &GatewayRuntime,
+    status: StatusCode,
+    body: &RejectionBody<'_>,
+    headers: &HeaderMap,
+) -> AttemptFailure {
+    let mut failure = AttemptFailure::from_rejection(status, body, Some(headers));
+    apply_degraded_route_policy(runtime, &mut failure);
+    failure
 }
 
 pub(super) fn effective_upstream_failure(

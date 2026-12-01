@@ -16,6 +16,11 @@ pub(super) fn project_account_scheduling_resources(
     now_ms: u64,
 ) -> AccountSchedulingResources {
     let mut resources = AccountSchedulingResources {
+        quota_limits: accounts
+            .iter()
+            .filter(|account| !account.quota_limits.is_unlimited())
+            .map(|account| (account.account.id.clone(), account.quota_limits))
+            .collect(),
         spend_deadlines: spending::account_spend_deadlines(accounts, now_ms),
         ..Default::default()
     };
@@ -25,6 +30,8 @@ pub(super) fn project_account_scheduling_resources(
     };
     resources.quota_references =
         quota_references::account_quota_references(settings, accounts, credentials, now_ms);
+    resources.linked_quota_limit_readers =
+        quota_references::account_quota_limit_references(settings, accounts, credentials, now_ms);
     resources.siwc_without_plan =
         quota_references::siwc_accounts_without_plan(settings, accounts, credentials);
     spending::inherit_linked_deadlines(

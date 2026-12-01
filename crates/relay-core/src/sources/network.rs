@@ -117,13 +117,8 @@ pub async fn check_source_connection(
     source: &ProviderSource,
     bindings: &[SourceProtocolBinding],
 ) -> Result<SourceConnectionDiagnostics> {
-    source.validate()?;
-    let bindings = super::normalize_source_protocol_bindings(
-        bindings.to_vec(),
-        source.wire_api,
-        &source.models,
-    )?;
-    let connector = SourceConnector::new(source, &bindings)?;
+    let connector = SourceConnector::from_configured_bindings(source, bindings)?;
+    let bindings = connector.protocol_bindings();
     let binding = bindings
         .iter()
         .find(|binding| binding.wire_api == source.wire_api)

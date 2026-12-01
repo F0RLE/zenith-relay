@@ -1,7 +1,7 @@
 use super::persist;
 use super::{
-    DEBUG_ENABLED, LOGS_DIRECTORY, PANIC_HOOK_INSTALLED, SESSION_ACTIVE, SESSION_MARKER_FILE,
-    breadcrumb, record_error, record_operation,
+    LOGS_DIRECTORY, PANIC_HOOK_INSTALLED, SESSION_ACTIVE, SESSION_MARKER_FILE, breadcrumb,
+    record_error, record_operation,
 };
 use std::fs;
 use std::panic;
@@ -29,15 +29,7 @@ pub(crate) fn initialize(root: &Path) {
     *zenith_relay_core::poison::mutex(&state.root) = root.to_path_buf();
     let layout_ready = persist::ensure_layout(root);
     let debug_marker = layout_ready.then(|| persist::read_debug_marker(root));
-    let debug_enabled = match debug_marker
-        .as_ref()
-        .and_then(|debug_marker_result| debug_marker_result.as_ref().ok())
-    {
-        Some(enabled) => *enabled,
-        None => false,
-    };
-    DEBUG_ENABLED.store(debug_enabled, Ordering::Release);
-    super::collection::set_debug_enabled(debug_enabled);
+    super::collection::set_debug_enabled(matches!(debug_marker, Some(Ok(true))));
     if debug_marker.is_some_and(|debug_marker_result| debug_marker_result.is_err()) {
         record_error(
             "desktop",

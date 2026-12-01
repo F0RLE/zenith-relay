@@ -32,7 +32,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, State};
 use zenith_relay_core::ProxyConfig;
-use zenith_relay_core::accounts::{AccountAuthState, ReauthReason, TokenSet};
+use zenith_relay_core::accounts::{
+    AccountAuthState, AccountAuthorizationSnapshot, ReauthReason, TokenSet,
+};
 use zenith_relay_core::error_codes;
 #[cfg(test)]
 use zenith_relay_core::providers::chatgpt::CodexSubscriptionMetadata;
@@ -85,9 +87,7 @@ pub(in crate::local_pool::accounts) use types::{
 
 #[cfg(test)]
 pub(in crate::local_pool::accounts) use credentials::is_credential_refresh_error_code;
-pub(in crate::local_pool::accounts) use credentials::{
-    persist_authorization_failure, persisted_token_generation_is_newer, token_set_is_newer,
-};
+pub(in crate::local_pool::accounts) use credentials::persist_authorization_failure;
 pub(in crate::local_pool::accounts) use types::MANAGED_PROFILE_OBSERVATION_LOCK;
 
 struct AccountProjectionErrors {
@@ -96,22 +96,16 @@ struct AccountProjectionErrors {
     policy: &'static str,
 }
 
-pub(in crate::local_pool) struct RegisteredAccountAuthority {
-    pub(in crate::local_pool) tokens: TokenSet,
-    pub(in crate::local_pool) auth_state: AccountAuthState,
-}
-
-/// Registers tokens, then reads back the authority state that won.
-/// A newer registration can replace this one before the read returns.
-pub(in crate::local_pool) async fn register_active_authority(
+/// Registers newer tokens, then reads the current authorization, which may
+/// already belong to a later login or refresh.
+pub(in crate::local_pool) async fn register_and_read_authorization(
     state: &DesktopState,
     account_id: &str,
     tokens: TokenSet,
     auth_state: AccountAuthState,
     register_error: &str,
-    missing_tokens: &str,
-    missing_auth: &str,
-) -> LocalResult<RegisteredAccountAuthority> {
+    missing_authorization: &str,
+) -> LocalResult<AccountAuthorizationSnapshot> {
     let authority = state.token_authority();
     if let Err(error) = authority
         .register_if_newer(account_id, tokens, auth_state)
@@ -123,36 +117,27 @@ pub(in crate::local_pool) async fn register_active_authority(
         )
         .await);
     }
-    let Some(tokens) = authority.tokens(account_id).await else {
-        return Err(
-            crate::local_pool::runtime::fail_closed(state, missing_tokens.to_string()).await,
-        );
+    let Some(authorization) = authority.authorization_snapshot(account_id).await else {
+        return Err(crate::local_pool::runtime::fail_closed(
+            state,
+            missing_authorization.to_string(),
+        )
+        .await);
     };
-    let Some(auth_state) = authority.auth_state(account_id).await else {
-        return Err(crate::local_pool::runtime::fail_closed(state, missing_auth.to_string()).await);
-    };
-    Ok(RegisteredAccountAuthority { tokens, auth_state })
+    Ok(authorization)
 }
 
 async fn project_registered_account(
     state: &DesktopState,
     account_id: &str,
     tokens: &TokenSet,
-    authoritative_tokens: &TokenSet,
-    authoritative_auth_state: AccountAuthState,
+    authorization: &AccountAuthorizationSnapshot,
     errors: AccountProjectionErrors,
 ) -> LocalResult<()> {
-    let authority_state_changed = token_set_is_newer(authoritative_tokens, tokens)
-        || authoritative_auth_state != AccountAuthState::Active;
+    let authority_state_changed = authorization.tokens.version() > tokens.version()
+        || authorization.auth_state != AccountAuthState::Active;
     if authority_state_changed
-        && reconcile_registered_account_record(
-            state,
-            account_id,
-            tokens,
-            authoritative_tokens,
-            authoritative_auth_state,
-        )
-        .is_err()
+        && reconcile_registered_account_record(state, account_id, tokens, authorization).is_err()
     {
         return Err(
             crate::local_pool::runtime::fail_closed(state, errors.persist.to_string()).await,

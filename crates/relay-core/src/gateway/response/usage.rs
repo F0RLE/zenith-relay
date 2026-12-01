@@ -1,6 +1,7 @@
 use super::super::now_ms;
 use crate::protocol::token_counts::{
-    GeminiTokenFields, messages_total_input, output_reasoning_tokens, output_with_reasoning,
+    GeminiTokenFields, cache_write, messages_total_input, output_reasoning_tokens,
+    output_with_reasoning,
 };
 use crate::runtime::{AccountTransport, ExecutorRoute};
 use crate::usage::{ReasoningEffortDiagnostics, normalize_reported_cache_ttls};
@@ -36,7 +37,7 @@ pub(in crate::gateway) fn usage_event(
         requested_model,
         tool_use,
     } = attempt;
-    let mut routing = route.routing.clone();
+    let mut routing = route.attempt.routing.clone();
     if let Some(diagnostics) = routing.as_mut() {
         diagnostics.endpoint_kind = Some(match route.account_transport {
             AccountTransport::NativeResponses => route
@@ -56,14 +57,14 @@ pub(in crate::gateway) fn usage_event(
         account_id: route.account_id.clone(),
         account_token_generation: route.account_token_generation,
         account_token_revision: route.account_token_revision.clone(),
-        client_context_id: route.client_context_id.clone(),
+        client_context_id: route.attempt.client_context_id.clone(),
         routing,
         requested_model: Some(requested_model.to_string()),
         resolved_model: Some(route.source_model.clone()),
         requested_reasoning_effort: None,
         effective_reasoning_effort: None,
         wire_api: route.client_wire_api,
-        transport: route.client_transport,
+        transport: route.attempt.client_transport,
         service_tier: route.service_tier,
         applied_service_tier: None,
         success,
@@ -244,9 +245,7 @@ pub(in crate::gateway) fn apply_usage(event: &mut UsageEvent, usage: &Value) {
         .or(gemini.input)
         .and_then(Value::as_u64);
     let anthropic_cache_read_tokens = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
-    let anthropic_cache_write_tokens = usage
-        .get("cache_creation_input_tokens")
-        .and_then(Value::as_u64);
+    let anthropic_cache_write_tokens = cache_write::MESSAGES.total(usage);
     if reported_input_tokens.is_some() {
         event.input_tokens = messages_total_input(
             reported_input_tokens,
@@ -255,11 +254,11 @@ pub(in crate::gateway) fn apply_usage(event: &mut UsageEvent, usage: &Value) {
         );
     }
     let cached_input_tokens = usage
-        .get("input_tokens_details")
+        .get(cache_write::RESPONSES_INPUT_DETAILS)
         .and_then(|details| details.get("cached_tokens"))
         .or_else(|| {
             usage
-                .get("prompt_tokens_details")
+                .get(cache_write::CHAT_INPUT_DETAILS)
                 .and_then(|details| details.get("cached_tokens"))
         })
         .or_else(|| usage.get("cached_tokens"))
@@ -271,15 +270,7 @@ pub(in crate::gateway) fn apply_usage(event: &mut UsageEvent, usage: &Value) {
     if let Some(cached_input_tokens) = cached_input_tokens {
         event.cached_input_tokens = Some(cached_input_tokens);
     }
-    let cache_write_input_tokens = [
-        "/input_tokens_details/cache_write_tokens",
-        "/prompt_tokens_details/cache_write_tokens",
-        "/cache_write_tokens",
-        "/cache_creation_input_tokens",
-    ]
-    .into_iter()
-    .find_map(|path| usage.pointer(path).and_then(Value::as_u64));
-    if let Some(cache_write_input_tokens) = cache_write_input_tokens {
+    if let Some(cache_write_input_tokens) = cache_write::reported_total(usage) {
         event.cache_write_input_tokens = Some(cache_write_input_tokens);
     }
     if let Some(ttl) = cache_write_ttl_from_usage(usage) {
@@ -381,23 +372,11 @@ pub(in crate::gateway) fn response_id(response_payload: &Value) -> Option<&str> 
 }
 
 pub(in crate::gateway::response) fn cache_write_ttl_from_usage(usage: &Value) -> Option<String> {
-    let mut windows = crate::usage::reported_cache_write_buckets(usage)
+    let mut windows = cache_write::reported_buckets(usage)
         .filter(|(_, count)| *count > 0)
         .map(|(ttl, _)| ttl.to_string())
         .collect::<Vec<_>>();
-    let mut usage_objects = vec![usage];
-    for field in [
-        "input_tokens_details",
-        "prompt_tokens_details",
-        "inputTokensDetails",
-        "promptTokensDetails",
-    ] {
-        if let Some(details) = usage.get(field) {
-            usage_objects.push(details);
-        }
-    }
-
-    for usage_object in usage_objects {
+    for usage_object in cache_write::usage_sections(usage) {
         for field in [
             "cache_write_ttl",
             "cacheWriteTtl",

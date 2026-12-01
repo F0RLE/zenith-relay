@@ -55,7 +55,7 @@ impl super::client::CodexOAuthClient {
         if !response.status().is_success() {
             return Err(invalid());
         }
-        let bytes = super::super::collect_limited(response, super::MAX_TOKEN_RESPONSE_BYTES)
+        let bytes = crate::collect_limited(response, super::MAX_TOKEN_RESPONSE_BYTES)
             .await
             .map_err(|_| invalid())?;
         drop(permit);
@@ -80,7 +80,7 @@ impl super::client::CodexOAuthClient {
             .await
             .map_err(|_| invalid())?;
         let status = response.status();
-        let _ = super::super::collect_limited(response, super::MAX_TOKEN_RESPONSE_BYTES)
+        let _ = crate::collect_limited(response, super::MAX_TOKEN_RESPONSE_BYTES)
             .await
             .map_err(|_| invalid())?;
         drop(permit);
@@ -227,7 +227,7 @@ impl super::client::CodexOAuthClient {
             .get("x-request-id")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let bytes = super::super::collect_limited(response, super::MAX_TOKEN_RESPONSE_BYTES)
+        let bytes = crate::collect_limited(response, super::MAX_TOKEN_RESPONSE_BYTES)
             .await
             .map_err(|_| {
                 invalid()

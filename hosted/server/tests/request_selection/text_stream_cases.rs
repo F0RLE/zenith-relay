@@ -12,7 +12,6 @@ use axum::{
     extract::Request,
 };
 use tokio::time::{sleep, timeout};
-use zenith_relay_core::gateway::hosted::hosted_response_event;
 
 const SSE: &str = "text/event-stream";
 
@@ -50,7 +49,12 @@ async fn sse_outlives_the_old_body_deadline_and_replays_an_incomplete_native_ite
     up.write(end.clone());
     let terminal = first.bytes().await.unwrap();
     assert_eq!(terminal, end);
-    let event = hosted_response_event(&terminal).unwrap().unwrap();
+    let data = std::str::from_utf8(&terminal)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap();
+    let event: Value = serde_json::from_str(data).unwrap();
     let item = &event["response"]["output"][0];
     assert_eq!(item["status"], "incomplete");
     let first_receipt = at_status(&f, id).await;

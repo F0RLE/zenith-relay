@@ -45,13 +45,25 @@ impl PoolScheduler {
             rotation_candidate.priority = candidate.priority;
             rotation_candidate.weight = candidate.weight.clamp(1, 100);
         }
-        rotation_candidate.provider_credits_micro_units = candidate.provider_credits_micro_units;
-        rotation_candidate.provider_credits_unlimited = candidate.provider_credits_unlimited;
-        rotation_candidate.provider_credits_observed_at_ms =
-            candidate.provider_credits_observed_at_ms;
         rotation_candidate.enabled = candidate.enabled;
         rotation_candidate.draining = candidate.draining;
         let account_resources = &self.account_resources;
+        rotation_candidate.quota_limits = account_resources
+            .quota_limits
+            .get(&candidate.id)
+            .copied()
+            .unwrap_or_default();
+        rotation_candidate.quota_limit_evidence = candidate.quota_limit_evidence;
+        if !rotation_candidate.quota_limits.is_unlimited()
+            && !candidate.quota_limit_evidence.has_reported_base_quota()
+            && let Some(readers) = account_resources
+                .linked_quota_limit_readers
+                .get(&candidate.id)
+        {
+            rotation_candidate
+                .linked_quota_limit_readers
+                .clone_from(readers);
+        }
         rotation_candidate.quota_reference = account_resources
             .quota_references
             .get(&candidate.id)

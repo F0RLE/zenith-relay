@@ -257,6 +257,7 @@ fn account(id: &str, models: &[&str]) -> LocalAccountRecord {
         image_pool_enabled: false,
         provider_family: Some("openai".into()),
         purchase_cost_micro_usd: None,
+        quota_limits: Default::default(),
         recovery: None,
         wire_api: WireApi::Responses,
         models: models.iter().map(|model| (*model).to_string()).collect(),

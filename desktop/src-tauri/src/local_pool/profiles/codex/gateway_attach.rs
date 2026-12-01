@@ -1,12 +1,12 @@
 use super::*;
 
-pub fn attach_with_catalog(
+pub(crate) fn attach_gateway(
     codex_home: &Path,
     backup_root: &Path,
     key_id: &str,
     base_url: &str,
     local_key: &str,
-    catalog_json: &str,
+    options: GatewayAttachOptions<'_>,
 ) -> Result<ProfileBinding> {
     switch_to_local_with(
         codex_home,
@@ -15,32 +15,9 @@ pub fn attach_with_catalog(
         base_url,
         local_key,
         LocalAttachOptions {
-            catalog_json: Some(catalog_json),
-            rebase_newer_login: true,
-            ..LocalAttachOptions::default()
-        },
-        &OsSecretBackend,
-    )
-}
-
-pub fn attach_with_catalog_and_websockets(
-    codex_home: &Path,
-    backup_root: &Path,
-    key_id: &str,
-    base_url: &str,
-    local_key: &str,
-    catalog_json: &str,
-    supports_websockets: bool,
-) -> Result<ProfileBinding> {
-    switch_to_local_with(
-        codex_home,
-        backup_root,
-        key_id,
-        base_url,
-        local_key,
-        LocalAttachOptions {
-            catalog_json: Some(catalog_json),
-            supports_websockets,
+            bound_oauth: options.bound_oauth,
+            catalog: Some(options.catalog),
+            supports_websockets: options.supports_websockets,
             rebase_newer_login: true,
             ..LocalAttachOptions::default()
         },
@@ -61,7 +38,7 @@ pub(crate) fn direct_source_model_catalog_with_capabilities(
     source_models: &[String],
     metadata: &ModelMetadataCatalog,
     endpoint_capabilities: &[zenith_relay_core::ModelEndpointCapability],
-) -> Result<Option<String>> {
+) -> Result<Option<CodexCatalog>> {
     catalog::direct_source_model_catalog_with_capabilities(
         codex_home,
         source_models,
@@ -77,31 +54,6 @@ pub(crate) fn direct_source_model_catalog_with_manifest(
     source_manifest: Option<&Value>,
 ) -> Result<Option<String>> {
     catalog::direct_source_model_catalog_with_manifest(codex_home, source_models, source_manifest)
-}
-
-pub(crate) fn attach_with_oauth_and_options(
-    codex_home: &Path,
-    backup_root: &Path,
-    key_id: &str,
-    base_url: &str,
-    local_key: &str,
-    options: OAuthAttachOptions<'_>,
-) -> Result<ProfileBinding> {
-    switch_to_local_with(
-        codex_home,
-        backup_root,
-        key_id,
-        base_url,
-        local_key,
-        LocalAttachOptions {
-            bound_oauth: Some(options.bound_oauth),
-            catalog_json: Some(options.catalog_json),
-            supports_websockets: options.supports_websockets,
-            rebase_newer_login: true,
-            ..LocalAttachOptions::default()
-        },
-        &OsSecretBackend,
-    )
 }
 
 pub fn restore(codex_home: &Path, backup_root: &Path) -> Result<()> {
@@ -174,26 +126,16 @@ pub(super) fn set_local_gateway_websockets_with_backend(
         if !managed_config_matches(&document, &backup) {
             return Ok(None);
         }
-        let previous_enabled = document
+        let configured = document
             .get("model_providers")
             .and_then(Item::as_table_like)
             .and_then(|providers| providers.get(&backup.managed_provider_id))
             .and_then(Item::as_table_like)
             .and_then(|provider| provider.get("supports_websockets"))
-            .and_then(Item::as_bool)
-            // A managed provider predates this field in some profiles. The
-            // current Codex contract treats the omitted field as enabled.
-            .or(Some(true));
-        if document
-            .get("model_providers")
-            .and_then(Item::as_table_like)
-            .and_then(|providers| providers.get(&backup.managed_provider_id))
-            .and_then(Item::as_table_like)
-            .and_then(|provider| provider.get("supports_websockets"))
-            .and_then(Item::as_bool)
-            == Some(enabled)
-            && backup.managed_supports_websockets == Some(enabled)
-        {
+            .and_then(Item::as_bool);
+        // Older managed profiles omit the setting; treat it as enabled for rollback.
+        let previous_enabled = Some(configured.unwrap_or(true));
+        if configured == Some(enabled) && backup.managed_supports_websockets == Some(enabled) {
             return Ok(previous_enabled);
         }
         if !set_managed_websockets(&mut document, &backup.managed_provider_id, enabled) {

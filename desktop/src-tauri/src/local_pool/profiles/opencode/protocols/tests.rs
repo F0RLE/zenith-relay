@@ -64,13 +64,14 @@ fn direct_connection_chooses_a_streaming_native_protocol_and_rejects_an_empty_se
     let metadata =
         ModelMetadataCatalog::from_models_dev_json(r#"{"test/opaque-model":{}}"#).unwrap();
     source.protocol_config.capabilities = [
-        (WireApi::Responses, "unsupported"),
-        (WireApi::Messages, "declared"),
+        (WireApi::Responses, "unsupported", 1000),
+        (WireApi::Messages, "declared", 2000),
     ]
-    .map(|(protocol, status)| {
+    .map(|(protocol, status, context)| {
         serde_json::from_value(json!({
             "modelId":"opaque-model","upstreamWireApi":protocol,"status":"declared",
-            "origin":"catalog","checkedAtMs":1,"features":{"streaming":status}
+            "origin":"catalog","checkedAtMs":1,"features":{"streaming":status},
+            "tokenLimits":{"context":context,"output":context/10}
         }))
         .unwrap()
     })
@@ -83,10 +84,9 @@ fn direct_connection_chooses_a_streaming_native_protocol_and_rejects_an_empty_se
             .get("opaque-model")
             .is_none()
     );
-    assert!(
-        config["providers"]["zenith-relay-messages"]["models"]
-            .get("opaque-model")
-            .is_some()
+    assert_eq!(
+        config["providers"]["zenith-relay-messages"]["models"]["opaque-model"]["limit"],
+        json!({"context":2000,"output":200})
     );
     for endpoint in &mut source.protocol_config.capabilities {
         endpoint.features.insert(

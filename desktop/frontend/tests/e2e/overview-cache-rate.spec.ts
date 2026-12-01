@@ -49,22 +49,24 @@ for (const locale of ["en", "ru"] as const) {
       await expect(chart.locator(".overview-token-trend-summary small")).not.toHaveAttribute("data-relay-tooltip");
       const dots = chart.locator(".overview-token-trend-dot.is-cache-rate");
       await expect(dots).toHaveCount(2);
-      await expect(dots.nth(0)).toHaveAttribute("aria-label", /25%/);
-      await expect(dots.nth(1)).toHaveAttribute("aria-label", /75%$/);
       await expect(chart.locator("path.is-cache-rate")).toHaveCount(1);
       await expect(chart.locator(".overview-token-trend-dot.is-input")).toHaveCount(2);
-      await dots.nth(1).focus();
-      await expect(dots.nth(1).getByRole("tooltip")).toBeVisible();
-      await expect(dots.nth(1).getByRole("tooltip")).toHaveText(locale === "en"
-        ? /.+Cache hit rate: 75%$/ : /.+Попадания в кэш: 75%$/);
+      const plot = chart.locator(".overview-token-trend-canvas");
+      const tooltip = chart.getByRole("tooltip");
+      const cacheRate = tooltip.locator(".is-cache-rate");
+      await plot.press("End");
+      await plot.press("ArrowLeft");
+      await expect(cacheRate.locator("dd")).toHaveText("25%");
+      await plot.press("ArrowRight");
+      await expect(tooltip).toBeVisible();
+      await expect(cacheRate.locator("dt")).toHaveText(locale === "en" ? "Cache hit rate" : "Попадания в кэш");
+      await expect(cacheRate.locator("dd")).toHaveText("75%");
       await expect(chart).not.toContainText(/Рассчитано|Based on|Missing measurements|Неизвестные измерения/);
       await chart.screenshot({ path: `output/playwright/overview-cache-rate-${locale}-${requests}.png` });
       await page.setViewportSize({ width: 390, height: 844 });
-      await dots.nth(1).focus();
-      const tooltip = await dots.nth(1).getByRole("tooltip").boundingBox();
-      expect(tooltip).not.toBeNull();
-      expect(tooltip!.x).toBeGreaterThanOrEqual(0);
-      expect(tooltip!.x + tooltip!.width).toBeLessThanOrEqual(390);
+      const bounds = (await tooltip.boundingBox())!;
+      expect(bounds.x).toBeGreaterThanOrEqual(0);
+      expect(bounds.x + bounds.width).toBeLessThanOrEqual(390);
     });
   }
 }

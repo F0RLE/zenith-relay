@@ -60,7 +60,7 @@ their implementation rather than under the IPC command tree.
 
 Client integrations live together under `local_pool/profiles/`: `codex/`,
 `opencode/`, and `claude_desktop/` own their configuration, recovery and tests;
-`profiles/catalog.rs` owns Codex catalog refresh and the shared refresh result.
+`profiles/catalog.rs` prepares Codex catalogs for attachment and refresh.
 Runtime calls the profile refresh coordinator directly. Desktop command
 registration references the owning integration modules without changing IPC names.
 
@@ -1030,8 +1030,9 @@ and its token, models-and-inference, preview-limitations and recovery references
 Zenith account bundles preserve all three OAuth client kinds. Bundles without
 proxy data remain v1. Opt-in v2 exports carry only selected effective proxies
 in a file-local table. Preview shows origins without userinfo; for a bound row
-network checks wait for the importer's route choice. Existing accounts keep
-their route. Configuration presets contain proxy references, not proxy credentials.
+network checks wait for the importer's route choice. Re-import keeps the saved
+connection's route and purchase cost. Configuration presets contain proxy
+references, not proxy credentials.
 
 CLIProxyAPI exports carry one Codex connection per file and include its `proxy_url`
 only by opt-in. Imports of standalone Codex records accept that field for HTTP(S)
@@ -1350,11 +1351,11 @@ controls from the selected SDK client's resolved alternatives; reference denials
 remain authoritative. Explicit effort lists honor the raw saved policy captured
 with the same snapshot, even when Model Rules has no reference enum. Empty or
 disjoint effort sets stay empty and do not create a default. Both snapshot modes
-perform their projection within the bounded worker. Direct connections choose only
-native, stream-capable SDK bindings; a non-streaming preferred binding cannot hide a usable
-alternative. Unsupported SDK protocols and explicit streaming denials cannot return
-through refresh. A new connection with no compatible streaming model fails before
-replacing the client configuration; refresh can remove stale managed model rows.
+perform their projection within the bounded worker. Direct connections use one
+source snapshot for native SDK bindings and endpoint capabilities. A non-streaming
+preferred binding cannot hide a usable alternative; the selected endpoint supplies
+the model configuration. A new connection with no compatible streaming model fails
+before replacing the client configuration; refresh can remove stale managed rows.
 
 The live Codex catalog uses the requesting key's Responses routes that do not
 explicitly exclude streaming, because
@@ -1370,11 +1371,11 @@ before checking whether the applicable routes expose effort controls.
 
 Direct Codex API profiles use the exact Responses endpoint's controls, effort
 intersection, numeric ceilings and service-tier restrictions. They exclude explicit
-streaming denials and retain independently declared non-image modalities. Generated
-pool and direct catalogs carry their scoped numeric ceilings in Relay's existing
-`relay_context_limits` metadata; Desktop context-policy projection preserves these
-limits instead of replacing them with model-wide input/output maxima. Native cards
-without an evidenced window do not acquire one from that transfer metadata.
+streaming denials and retain independently declared non-image modalities. Desktop
+uses the same in-memory catalog for direct API limits and `relay_context_limits`
+from the pool response. Its context policy preserves route ceilings and does not
+invent a missing native window. The pool response and the managed file each have
+a 4 MiB limit; the managed file omits the transfer metadata.
 
 An authoritative successful empty catalog refresh removes stale rows from the
 Relay-owned managed catalog using its normal binding, ownership and atomic-write
@@ -1630,9 +1631,10 @@ origins do not participate.
   their last good inventory. A successful
   SIWC read with no visible models clears current discovery, including through
   reauthorization's settings merges; its saved baseline remains intact but is
-  not routed. Failed discovery preserves the last observation, including an
-  empty SIWC catalog. Repair preserves authentication failures, inventory,
-  membership and operator choices; it never supplies models or bypasses BPS access checks.
+  not routed. Without a new catalog, reauthorization keeps the latest stored
+  observation at commit, including an empty SIWC catalog. Repair preserves
+  authentication failures, inventory, membership and operator choices; it never
+  supplies models or bypasses BPS access checks.
   Failed login/import/refresh model probes use the existing error log to retain
   the attempt time, static endpoint stage, configured-proxy/default transport,
   safe code and HTTP status. Default transport is not proof of bypassing system
@@ -1906,6 +1908,16 @@ band. Unknown, stale or expired dates provide no priority; absent usable dates,
 normal adaptive selection applies. Existing response ownership and warm-chat
 retention remain unchanged. Both modes expose the backend's displayed member
 order and preserve saved request shares and concurrency limits.
+
+Desktop stores optional spend caps per sign-in connection for the standard
+5-hour and 7-day quota windows. A cap has a 10-basis-point step; 100% removes it.
+Window duration, not slot order, identifies the counter. If selected SIWC has
+no own quota, its cap uses fresh per-window observations from the same linked
+Excel/BPS or Codex connection shown on the card. The cap stays on SIWC, not on
+that reader. Linked observations never replace quota reported by SIWC itself.
+A reached cap or missing fresh evidence blocks admission and physical dispatch;
+provider credits and reset deadlines do not bypass it. Editing the cap neither
+interrupts dispatched requests nor changes continuation ownership.
 
 Automatic selection first filters compatible, enabled, available members.
 Independent work prefers ready Desktop SIWC members without a direct or linked

@@ -262,6 +262,7 @@ impl Reply {
         Ok(HostedStreamFrame {
             bytes: Bytes::from(raw),
             observation,
+            responses_event: Some(value),
         })
     }
 

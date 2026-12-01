@@ -34,6 +34,24 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn bounded_reads_keep_desktop_error_kinds() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("profile.json");
+    assert_eq!(
+        read_regular_file_bounded(&path, 4).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    fs::write(&path, b"null").unwrap();
+    assert_eq!(read_regular_file_bounded(&path, 4).unwrap(), b"null");
+    for rejected in [&path, &fixture.0] {
+        assert_eq!(
+            read_regular_file_bounded(rejected, 3).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
+
+#[test]
 fn atomic_write_preserves_unrelated_legacy_temporary_file() {
     let fixture = Fixture::new();
     let path = fixture.0.join("profile.json");

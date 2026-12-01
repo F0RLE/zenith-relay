@@ -1,5 +1,4 @@
 use super::*;
-use serde_json::json;
 
 #[test]
 fn completed_reasoning_keeps_done_ciphertext_without_rewriting_other_fields() {
@@ -18,9 +17,8 @@ fn completed_reasoning_keeps_done_ciphertext_without_rewriting_other_fields() {
         if let Some(replacement) = replacement {
             terminal["encrypted_content"] = replacement;
         }
-        retain_completed_reasoning(&previous, &mut terminal).unwrap();
+        reconcile_terminal_item(&previous, &mut terminal, TerminalCiphertext::MatchDone).unwrap();
         assert_eq!(terminal, previous);
-        validate_unchanged(&previous, &terminal).unwrap();
     }
     for (field, value) in [
         (
@@ -33,15 +31,16 @@ fn completed_reasoning_keeps_done_ciphertext_without_rewriting_other_fields() {
         let mut terminal = previous.clone();
         terminal["encrypted_content"] = json!("synthetic-terminal-cipher");
         terminal[field] = value.clone();
-        retain_completed_reasoning(&previous, &mut terminal).unwrap();
+        let error =
+            reconcile_terminal_item(&previous, &mut terminal, TerminalCiphertext::MatchDone)
+                .unwrap_err();
         assert_eq!(terminal[field], value);
-        let error = validate_unchanged(&previous, &terminal).unwrap_err();
         assert!(!error.to_string().contains("synthetic-private"));
     }
 }
 
 #[test]
-fn reasoning_reconciliation_rejects_invalid_cipher_types_and_never_invents_done_state() {
+fn reasoning_reconciliation_rejects_invalid_cipher_types() {
     let previous = json!({"type":"reasoning","id":"rs_synthetic","summary":[],
         "encrypted_content":"synthetic-done-cipher"});
     for invalid in [
@@ -52,15 +51,23 @@ fn reasoning_reconciliation_rejects_invalid_cipher_types_and_never_invents_done_
     ] {
         let mut terminal = previous.clone();
         terminal["encrypted_content"] = invalid;
-        let error = retain_completed_reasoning(&previous, &mut terminal).unwrap_err();
+        let error =
+            reconcile_terminal_item(&previous, &mut terminal, TerminalCiphertext::MatchDone)
+                .unwrap_err();
         assert_eq!(
             error.parameter(),
             Some("response.output_item.encrypted_content")
         );
         assert!(!error.to_string().contains("synthetic-private"));
     }
+}
+
+#[test]
+fn only_output_reconstruction_can_fill_missing_done_ciphertext() {
+    let terminal = json!({"type":"reasoning","id":"rs_synthetic","summary":[],
+        "encrypted_content":"synthetic-terminal-cipher"});
     for absent in [None, Some(Value::Null)] {
-        let mut previous = previous.clone();
+        let mut previous = terminal.clone();
         previous
             .as_object_mut()
             .unwrap()
@@ -68,12 +75,17 @@ fn reasoning_reconciliation_rejects_invalid_cipher_types_and_never_invents_done_
         if let Some(absent) = absent {
             previous["encrypted_content"] = absent;
         }
-        let mut terminal = previous.clone();
-        terminal["encrypted_content"] = json!("synthetic-terminal-cipher");
-        let unchanged = terminal.clone();
-        retain_completed_reasoning(&previous, &mut terminal).unwrap();
-        assert_eq!(terminal, unchanged);
-        assert!(validate_unchanged(&previous, &terminal).is_err());
+        let mut projected = terminal.clone();
+        let error =
+            reconcile_terminal_item(&previous, &mut projected, TerminalCiphertext::MatchDone)
+                .unwrap_err();
+        assert_eq!(
+            error.parameter(),
+            Some("response.output_item.encrypted_content")
+        );
+        reconcile_completed_output(&[(Some(0), previous)], std::slice::from_mut(&mut projected))
+            .unwrap();
+        assert_eq!(projected, terminal);
     }
 }
 

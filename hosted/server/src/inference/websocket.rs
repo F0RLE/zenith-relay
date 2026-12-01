@@ -3,7 +3,9 @@ mod upstream;
 
 use super::{
     Continuation, HostedTextRequest, Ingress, Key, PREVIOUS_RESPONSE_NOT_FOUND, ReadError,
-    Transport, bearer, err, protocol_http, repeated_turn, stream, submit,
+    Transport, bearer, err, protocol_http, repeated_turn,
+    stream::{Reply, SocketEvent},
+    submit,
 };
 use crate::auth::browser;
 use axum::{
@@ -25,7 +27,6 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout},
 };
-use tokio_stream::StreamExt;
 use upstream::{NativeHistory, NativeTurn, ReplayMode};
 use uuid::Uuid;
 use yawc::{
@@ -37,7 +38,7 @@ use zenith_relay_core::{
     WireApi,
     gateway::hosted::{
         HOSTED_TEXT_BODY_BYTES, HostedRequestError, HostedResponsesHistory, HostedSocketTurn,
-        hosted_response_event,
+        HostedTerminalKind,
     },
     is_ascii_token,
     protocol::{RESPONSES_WEBSOCKET_LIFETIME, responses_websocket_limit_event},
@@ -258,11 +259,11 @@ async fn run(
         let request = async {
             let current = match ingress.workspace(key).await {
                 Ok(current) if current == workspace => current,
-                Ok(_) => return (err(401, "relay_invalid_key", None), None, None),
-                Err((status, code)) => return (err(status, code, None), None, None),
+                Ok(_) => return Err(err(401, "relay_invalid_key", None)),
+                Err((status, code)) => return Err(err(status, code, None)),
             };
             let Some(permit) = ingress.capacity.try_enter(current) else {
-                return (err(429, "relay_capacity", None), None, None);
+                return Err(err(429, "relay_capacity", None));
             };
             let uri = Uri::from_static("/v1/responses");
             if mode.native() {
@@ -276,34 +277,34 @@ async fn run(
                 let turn = match turn {
                     Ok(turn) => turn,
                     Err(stable) => {
-                        return (missing_parent(ingress, key, op, stable).await, None, None);
+                        return Err(missing_parent(ingress, key, op, stable).await);
                     }
                 };
-                let response = submit(ingress, key, permit, op, &text, uri, turn.transport()).await;
-                return (response, Some(text), Some(turn));
+                let reply = submit(ingress, key, permit, op, &text, uri, turn.transport()).await;
+                return Ok((reply, text, Some(turn)));
             }
             let (text, continuation) = match previous_response_id {
                 Some(id) => {
                     let stable = continuation_tag(key, &id, &text);
                     let Some(checkpoint) = history.find(&id, tag.lane) else {
-                        return (missing_parent(ingress, key, op, stable).await, None, None);
+                        return Err(missing_parent(ingress, key, op, stable).await);
                     };
                     let parent = checkpoint.request_id;
                     let text = match checkpoint.history.append(text) {
                         Ok(text) => text,
                         Err(HostedRequestError::TooLarge) => {
                             let (status, code) = HostedRequestError::TooLarge.wire_failure();
-                            return (err(status, code, None), None, None);
+                            return Err(err(status, code, None));
                         }
                         Err(HostedRequestError::Invalid) => {
-                            return (missing_parent(ingress, key, op, stable).await, None, None);
+                            return Err(missing_parent(ingress, key, op, stable).await);
                         }
                     };
                     (text, Some(Continuation { parent, stable }))
                 }
                 None => (text, None),
             };
-            let response = submit(
+            let reply = submit(
                 ingress,
                 key,
                 permit,
@@ -313,22 +314,16 @@ async fn run(
                 Transport::Bridge(continuation),
             )
             .await;
-            (response, Some(text), None)
+            Ok((reply, text, None))
         };
-        let Some((response, text, turn)) = while_open(socket, request).await else {
+        let Some(result) = while_open(socket, request).await else {
             return;
         };
-        if !deliver(
-            socket,
-            key,
-            tag,
-            response,
-            text.as_ref(),
-            turn,
-            &mut history,
-        )
-        .await
-        {
+        let (reply, text, turn) = match result {
+            Ok((reply, text, turn)) => (reply, Some(text), turn),
+            Err(response) => (response.into(), None, None),
+        };
+        if !deliver(socket, key, tag, reply, text.as_ref(), turn, &mut history).await {
             return;
         }
     }
@@ -459,75 +454,62 @@ async fn deliver(
     socket: &mut ClientSocket,
     key: &Key,
     mut tag: EventTag<'_>,
-    response: Response,
+    reply: Reply,
     request: Option<&HostedTextRequest>,
     mut turn: Option<NativeTurn>,
     history: &mut SocketHistory,
 ) -> bool {
-    let status = response.status().as_u16();
-    tag.request = response
-        .headers()
-        .get("x-request-id")
-        .and_then(|id| Uuid::try_parse_ascii(id.as_bytes()).ok());
-    if status != 200 {
-        // Only Relay-created HTTP error envelopes reach this path.
-        let value = to_bytes(response.into_body(), 4096)
-            .await
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .unwrap_or_default();
-        let code = value["error"]["code"]
-            .as_str()
-            .unwrap_or("relay_unavailable");
-        if code == "relay_outcome_pending" {
-            history.forget(tag.lane);
+    let mut events = match reply {
+        Reply::Http(response) => {
+            // Only Relay-created HTTP error envelopes reach this path.
+            let status = response.status().as_u16();
+            tag.request = response
+                .headers()
+                .get("x-request-id")
+                .and_then(|id| Uuid::try_parse_ascii(id.as_bytes()).ok());
+            let value = to_bytes(response.into_body(), 4096)
+                .await
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .unwrap_or_default();
+            let code = value["error"]["code"]
+                .as_str()
+                .unwrap_or("relay_unavailable");
+            if code == "relay_outcome_pending" {
+                history.forget(tag.lane);
+            }
+            return send(socket, tag.error(status, code, None)).await && status != 401;
         }
-        return send(socket, tag.error(status, code, None)).await && status != 401;
-    }
+        Reply::WebSocket { request_id, events } => {
+            tag.request = Some(request_id);
+            events
+        }
+    };
     // Only possible or confirmed dispatch consumes this lane's parent. A
     // duplicate or rejected reservation must not discard a completed turn.
     history.forget(tag.lane);
-    let native = response.headers().contains_key(stream::UPSTREAM_WEBSOCKET);
-    let mut stream = response.into_body().into_data_stream();
     loop {
-        let Some(next) = while_open(socket, stream.next()).await else {
+        let Some(next) = while_open(socket, events.recv()).await else {
             return false;
         };
-        let Some(Ok(bytes)) = next else {
+        let Some(next) = next else {
             break;
         };
-        let event = if native {
-            serde_json::from_slice::<Value>(&bytes)
-                .map(Some)
-                .map_err(|_| ())
-        } else {
-            hosted_response_event(&bytes).map_err(|_| ())
-        };
-        let mut event = match event {
-            Ok(Some(event)) => event,
-            Ok(None) => continue,
-            Err(_) => break,
-        };
-        let terminal = match event["type"].as_str() {
-            Some("error") => {
-                let code = event["code"].as_str().unwrap_or("relay_outcome_pending");
-                if code == PREVIOUS_RESPONSE_NOT_FOUND {
-                    return send(socket, tag.error(400, code, None)).await;
-                }
-                if code == CONNECTION_LIMIT {
-                    close_at_connection_limit(socket, Some(&tag)).await;
-                    return false;
-                }
-                return send(socket, tag.error(503, code, None)).await;
+        let (mut event, terminal) = match next {
+            SocketEvent::Output { value, terminal } => (value, terminal),
+            SocketEvent::Error(PREVIOUS_RESPONSE_NOT_FOUND) => {
+                return send(socket, tag.error(400, PREVIOUS_RESPONSE_NOT_FOUND, None)).await;
             }
-            Some("response.completed" | "response.incomplete" | "response.failed") => true,
-            Some(_) => false,
-            None => break,
+            SocketEvent::Error(CONNECTION_LIMIT) => {
+                close_at_connection_limit(socket, Some(&tag)).await;
+                return false;
+            }
+            SocketEvent::Error(code) => return send(socket, tag.error(503, code, None)).await,
         };
-        if terminal && let Some(request) = request {
+        if let (Some(kind), Some(request)) = (terminal, request) {
             // The pump forwards a terminal only after its evidence commits.
             if let Some(turn) = turn.take() {
-                if event["type"] == "response.completed" {
+                if kind == HostedTerminalKind::Completed {
                     history
                         .native
                         .record(key, &tag, &request.model, &event["response"], turn);
@@ -536,12 +518,12 @@ async fn deliver(
                 history.terminal(&tag, request, &event["response"]);
             }
         }
-        let expose_request = terminal || event["type"] == "response.created";
+        let expose_request = terminal.is_some() || event["type"] == "response.created";
         tag.apply(&mut event, expose_request);
         if !send(socket, event).await {
             return false;
         }
-        if terminal {
+        if terminal.is_some() {
             return true;
         }
     }

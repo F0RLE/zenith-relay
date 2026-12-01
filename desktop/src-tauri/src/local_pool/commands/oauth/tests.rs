@@ -13,6 +13,7 @@ use crate::local_pool::{
 };
 
 use std::collections::BTreeSet;
+use zenith_relay_core::accounts::AccountLoginNotes;
 
 mod siwc_models;
 
@@ -173,18 +174,17 @@ use uuid::Uuid;
 
 use zenith_relay_core::{
     accounts::{AccountAuthMode, AccountAuthState, AccountHealthState},
-    providers::chatgpt::{AgentIdentityCredential, ModelDiscoveryFailure, OAuthClientKind},
+    providers::chatgpt::{
+        AgentIdentityCredential, ModelDiscoveryFailure, OAuthClientKind,
+        connector::credentials::next_credential_generation,
+    },
 };
 
-use super::account::{
-    apply_initial_model_issue, find_existing_account, initial_model_issue,
-    preserve_existing_settings,
-};
+use super::account::{apply_sign_in_catalog, find_existing_account, preserve_existing_settings};
 use super::checkpoint::{
     COMPLETION_CHECKPOINT_VERSION, OAuthCompletionCheckpoint, decode_completion_checkpoint,
     encode_completion_checkpoint,
 };
-use super::completion::next_completion_generation;
 use super::flow::validated_authorization_url;
 
 use zenith_relay_core::providers::chatgpt::ModelDiscoveryFailureCode;
@@ -361,9 +361,11 @@ fn exchanged_token_checkpoint_is_recoverable_and_fully_redacted() {
 fn failed_initial_probe_keeps_account_with_typed_error() {
     let mut record = account("account_saved", "provider-account", "refresh-token");
     record.models.clear();
-    apply_initial_model_issue(
+    apply_sign_in_catalog(
         &mut record,
-        initial_model_issue(&ModelDiscoveryFailure {
+        None,
+        OAuthClientKind::Codex,
+        Err(ModelDiscoveryFailure {
             code: ModelDiscoveryFailureCode::Unauthorized,
             retryable: false,
             retry_after_ms: None,
@@ -398,9 +400,11 @@ fn initial_model_catalog_forbidden_degrades_without_blocking_or_inventing_models
         let previous_models = record.models.clone();
         let previous_discovered = record.discovered_models.clone();
         let previous_membership = record.account.in_pool;
-        apply_initial_model_issue(
+        apply_sign_in_catalog(
             &mut record,
-            initial_model_issue(&ModelDiscoveryFailure {
+            None,
+            OAuthClientKind::Codex,
+            Err(ModelDiscoveryFailure {
                 code: ModelDiscoveryFailureCode::Forbidden,
                 retryable: false,
                 retry_after_ms: None,
@@ -418,18 +422,21 @@ fn initial_model_catalog_forbidden_degrades_without_blocking_or_inventing_models
         assert_eq!(record.discovered_models, previous_discovered);
         assert_eq!(record.account.in_pool, previous_membership);
 
-        let state = &mut record.account;
-        assert!(zenith_relay_core::accounts::accept_discovered_models(
-            &mut record.models,
-            &mut record.discovered_models,
-            &mut state.auth_state,
-            &mut state.health,
-            &mut state.last_error_code,
-            vec!["synthetic-recovered-model".into()],
-        ));
-        assert_eq!(state.auth_state, AccountAuthState::Active);
-        assert_eq!(state.health, AccountHealthState::Healthy);
-        assert!(state.last_error_code.is_none());
+        apply_sign_in_catalog(
+            &mut record,
+            None,
+            OAuthClientKind::Codex,
+            Ok(vec!["synthetic-recovered-model".into()]),
+        );
+        assert_eq!(record.account.auth_state, AccountAuthState::Active);
+        assert_eq!(record.account.health, AccountHealthState::Healthy);
+        assert!(record.account.last_error_code.is_none());
+        let expected_baseline = if cached {
+            "gpt-test"
+        } else {
+            "synthetic-recovered-model"
+        };
+        assert_eq!(record.models, [expected_baseline]);
         assert_eq!(
             record.discovered_models,
             Some(vec!["synthetic-recovered-model".into()])
@@ -476,9 +483,11 @@ fn initial_model_issue_preserves_independent_account_failures() {
             record.account.auth_state = auth;
             record.account.health = health;
             record.account.last_error_code = Some(code.into());
-            apply_initial_model_issue(
+            apply_sign_in_catalog(
                 &mut record,
-                initial_model_issue(&ModelDiscoveryFailure {
+                None,
+                OAuthClientKind::Codex,
+                Err(ModelDiscoveryFailure {
                     code: failure,
                     retryable,
                     retry_after_ms: None,
@@ -543,6 +552,9 @@ fn initial_model_probe_uses_the_registered_agent_identity() {
 
 #[test]
 fn duplicate_identity_preserves_local_id_and_user_settings() {
+    use crate::local_pool::models::SignInNetwork;
+    use zenith_relay_core::accounts::AccountProxyHint;
+
     let mut current = account("account_existing", "provider-account", "old-refresh");
     current.account.label = "My Codex".into();
     current.account.tags = BTreeSet::from(["work".into()]);
@@ -557,6 +569,14 @@ fn duplicate_identity_preserves_local_id_and_user_settings() {
     current.priority = -10;
     current.weight = 4;
     current.purchase_cost_micro_usd = Some(42_000_000);
+    current.account.health = AccountHealthState::Blocked;
+    current.account.last_error_code = Some("old_probe_failed".into());
+    current.sign_in_network = Some(SignInNetwork {
+        from_file: true,
+        hint: AccountProxyHint::CheckedProxy {
+            country_code: "DE".into(),
+        },
+    });
     current.cooldowns.insert("gpt-test".into(), 900);
     current.consecutive_failures = 3;
 
@@ -565,8 +585,18 @@ fn duplicate_identity_preserves_local_id_and_user_settings() {
         .unwrap()
         .unwrap();
     let mut updated_account = account("account_existing", "provider-account", "new-refresh");
-    updated_account.models = vec!["new-model".into()];
-    preserve_existing_settings(&mut updated_account, existing, OAuthClientKind::Codex);
+    let sign_in_network = SignInNetwork {
+        from_file: false,
+        hint: AccountProxyHint::LastSignIn { country_code: None },
+    };
+    updated_account.sign_in_network = Some(sign_in_network.clone());
+    preserve_existing_settings(&mut updated_account, existing);
+    apply_sign_in_catalog(
+        &mut updated_account,
+        Some(existing),
+        OAuthClientKind::Codex,
+        Ok(vec!["new-model".into()]),
+    );
 
     assert_eq!(updated_account.account.id, "account_existing");
     assert_eq!(updated_account.account.label, "My Codex");
@@ -590,6 +620,9 @@ fn duplicate_identity_preserves_local_id_and_user_settings() {
     assert_eq!(updated_account.priority, -10);
     assert_eq!(updated_account.weight, 4);
     assert_eq!(updated_account.purchase_cost_micro_usd, Some(42_000_000));
+    assert_eq!(updated_account.account.health, AccountHealthState::Healthy);
+    assert!(updated_account.account.last_error_code.is_none());
+    assert_eq!(updated_account.sign_in_network, Some(sign_in_network));
     assert!(updated_account.cooldowns.is_empty());
     assert_eq!(updated_account.consecutive_failures, 0);
     assert_eq!(updated_account.models, vec!["gpt-test"]);
@@ -602,16 +635,17 @@ fn duplicate_identity_preserves_local_id_and_user_settings() {
 
 #[test]
 fn duplicate_identity_keeps_models_when_the_new_snapshot_is_empty() {
-    let current = account("account_empty_models", "provider-account", "old-refresh");
-    let mut updated_account = account("account_empty_models", "provider-account", "new-refresh");
-    updated_account.models.clear();
-    updated_account.discovered_models = Some(Vec::new());
-
-    preserve_existing_settings(&mut updated_account, &current, OAuthClientKind::Codex);
-
-    assert_eq!(updated_account.models, current.models);
-    assert!(updated_account.discovered_models.is_none());
-    assert_eq!(updated_account.effective_models(), ["gpt-test"]);
+    let mut current = account("account_empty_models", "provider-account", "old-refresh");
+    let mut updated = account("account_empty_models", "provider-account", "new-refresh");
+    for client in [OAuthClientKind::Codex, OAuthClientKind::ExcelBps] {
+        for latest in [None, Some(vec!["gpt-latest".into()])] {
+            current.discovered_models = latest;
+            apply_sign_in_catalog(&mut updated, Some(&current), client, Ok(Vec::new()));
+            assert_eq!(updated.models, current.models);
+            assert_eq!(updated.discovered_models, current.discovered_models);
+            assert_eq!(updated.effective_models(), current.effective_models());
+        }
+    }
 }
 
 #[test]
@@ -624,12 +658,12 @@ fn reauthentication_settings_merge_preserves_the_new_quota_observation() {
     updated.account.quota.updated_at_ms = Some(2_000);
     let fresh_quota = updated.account.quota.clone();
 
-    preserve_existing_settings(&mut updated, &current, OAuthClientKind::Codex);
+    preserve_existing_settings(&mut updated, &current);
 
     assert_eq!(updated.account.quota, fresh_quota);
     assert_ne!(updated.account.quota, current.account.quota);
     current.account.quota.updated_at_ms = Some(3_000);
-    preserve_existing_settings(&mut updated, &current, OAuthClientKind::Codex);
+    preserve_existing_settings(&mut updated, &current);
     assert_eq!(updated.account.quota, current.account.quota);
 }
 
@@ -645,7 +679,7 @@ fn reauth_does_not_restore_an_expired_subscription_date_without_new_metadata() {
         },
     );
     let mut updated_account = account("account_expired", "provider-account", "new-refresh");
-    preserve_existing_settings(&mut updated_account, &current, OAuthClientKind::Codex);
+    preserve_existing_settings(&mut updated_account, &current);
 
     assert_eq!(updated_account.account.subscription.active_until_ms, None);
     assert_eq!(
@@ -688,7 +722,7 @@ fn changed_email_reuses_the_original_account_id() {
     .unwrap();
     let fresh = checkpoint.to_credentials(&existing.account.id, 2).unwrap();
     let mut updated = new_account_record(&fresh, AccountAuthMode::OAuth, Vec::new(), 0, 2).unwrap();
-    preserve_existing_settings(&mut updated, existing, saved.oauth_client_kind());
+    preserve_existing_settings(&mut updated, existing);
     assert_eq!(updated.account.id, "original");
     assert_eq!(updated.account.last_used_at_ms, Some(150));
     assert!(updated.account.in_pool);
@@ -747,12 +781,10 @@ fn legacy_login_notes_do_not_confirm_a_different_email() {
     let saved = checkpoint.to_credentials("original", 1).unwrap();
     let record = new_account_record(&saved, AccountAuthMode::OAuth, Vec::new(), 0, 1).unwrap();
     let edited = saved
-        .replace_login_notes(
-            "new@example.test".into(),
-            String::new(),
-            String::new(),
-            String::new(),
-        )
+        .replace_login_notes(AccountLoginNotes {
+            email: Some("new@example.test"),
+            ..Default::default()
+        })
         .unwrap();
     assert!(checkpoint.matches_saved_account(&record, Some(&edited)));
     checkpoint.email = Some("new@example.test".into());
@@ -781,8 +813,19 @@ fn oauth_commit_uses_the_freshest_durable_token_generation() {
     .unwrap();
 
     assert_eq!(
-        next_completion_generation(Some(&account), Some(&credentials)),
+        next_credential_generation(Some(&account.account), Some(&credentials)),
         10
+    );
+    account.account.token_generation = 12;
+    assert_eq!(
+        next_credential_generation(Some(&account.account), Some(&credentials)),
+        13
+    );
+    assert_eq!(next_credential_generation(None, None), 1);
+    account.account.token_generation = u64::MAX;
+    assert_eq!(
+        next_credential_generation(Some(&account.account), None),
+        u64::MAX
     );
 }
 

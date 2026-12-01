@@ -3,7 +3,11 @@ use super::{AdapterError, AdapterResult};
 use serde_json::Value;
 
 mod web_search;
-pub(crate) use web_search::retain as retain_completed_web_search;
+
+pub(crate) enum TerminalCiphertext {
+    MatchDone,
+    FillMissingFromTerminal,
+}
 
 /// Optional nullable Responses fields with equivalent omitted and null values.
 pub(crate) fn is_nullable_item_field(kind: Option<&str>, field: &str) -> bool {
@@ -16,6 +20,14 @@ pub(crate) fn is_nullable_item_field(kind: Option<&str>, field: &str) -> bool {
 }
 
 pub(crate) fn validate_unchanged(previous: &Value, terminal: &Value) -> AdapterResult<()> {
+    compare_items(previous, terminal, TerminalCiphertext::MatchDone)
+}
+
+fn compare_items(
+    previous: &Value,
+    terminal: &Value,
+    ciphertext: TerminalCiphertext,
+) -> AdapterResult<()> {
     let previous_item = previous;
     let invalid = |reason, before, after| {
         AdapterError::upstream_stream_invalid()
@@ -29,6 +41,8 @@ pub(crate) fn validate_unchanged(previous: &Value, terminal: &Value) -> AdapterR
         return Ok(());
     }
     let kind = previous.get("type").and_then(Value::as_str);
+    let fill_missing_ciphertext = matches!(ciphertext, TerminalCiphertext::FillMissingFromTerminal)
+        && kind == Some("reasoning");
     for field in previous.keys().chain(terminal.keys()) {
         let before = previous.get(field);
         let after = terminal.get(field);
@@ -42,6 +56,10 @@ pub(crate) fn validate_unchanged(previous: &Value, terminal: &Value) -> AdapterR
         if before == after
             || (nullable && before.is_none_or(Value::is_null) && after.is_none_or(Value::is_null))
             || omitted_completed_status
+            || (fill_missing_ciphertext
+                && field == "encrypted_content"
+                && before.is_none_or(Value::is_null)
+                && after.is_some_and(Value::is_string))
         {
             continue;
         }
@@ -110,7 +128,7 @@ pub(crate) fn ordered_completed_output(
         let index =
             usize::try_from(index.ok_or_else(invalid_index)?).map_err(|_| invalid_index())?;
         if let Some(previous) = output.get(index) {
-            retain_completed_web_search(previous, &mut item)?;
+            web_search::retain(previous, &mut item)?;
             validate_unchanged(previous, &item)?;
             output[index] = item;
         } else if index == output.len() {
@@ -122,10 +140,7 @@ pub(crate) fn ordered_completed_output(
     Ok(output)
 }
 
-pub(crate) fn retain_completed_reasoning(
-    previous: &Value,
-    terminal: &mut Value,
-) -> AdapterResult<()> {
+fn retain_completed_reasoning(previous: &Value, terminal: &mut Value) -> AdapterResult<()> {
     if previous.get("type").and_then(Value::as_str) != Some("reasoning")
         || terminal.get("type").and_then(Value::as_str) != Some("reasoning")
     {
@@ -149,13 +164,22 @@ pub(crate) fn retain_completed_reasoning(
     Ok(())
 }
 
+/// Preserve completed state while reconciling the terminal item's projection.
+pub(crate) fn reconcile_terminal_item(
+    completed: &Value,
+    terminal: &mut Value,
+    ciphertext: TerminalCiphertext,
+) -> AdapterResult<()> {
+    retain_completed_reasoning(completed, terminal)?;
+    web_search::retain(completed, terminal)?;
+    compare_items(completed, terminal, ciphertext)
+}
+
 /// A terminal may fill missing snapshots, but cannot rewrite completed output.
 pub(crate) fn reconcile_completed_output(
     completed: &[(Option<u64>, Value)],
     output: &mut [Value],
 ) -> AdapterResult<()> {
-    let invalid =
-        || AdapterError::upstream_stream_invalid().with_parameter("response.output_item.changed");
     let positional =
         completed.len() == output.len() && completed.iter().all(|(index, _)| index.is_none());
     let mut seen = std::collections::BTreeMap::new();
@@ -193,28 +217,7 @@ pub(crate) fn reconcile_completed_output(
         let terminal = output
             .get_mut(index)
             .ok_or_else(|| mismatch("response.output_item.index", "index_out_of_bounds"))?;
-        retain_completed_reasoning(item, terminal)?;
-        retain_completed_web_search(item, terminal)?;
-        // An otherwise unchanged reasoning item may first receive opaque state
-        // in the terminal. Keep that state when no done ciphertext was supplied.
-        if item["type"] == "reasoning"
-            && item.get("encrypted_content").is_none_or(Value::is_null)
-            && terminal["encrypted_content"].is_string()
-        {
-            let mut comparison = terminal.clone();
-            match item.get("encrypted_content") {
-                Some(value) => comparison["encrypted_content"] = value.clone(),
-                None => {
-                    comparison
-                        .as_object_mut()
-                        .ok_or_else(invalid)?
-                        .remove("encrypted_content");
-                }
-            }
-            validate_unchanged(item, &comparison)?;
-        } else {
-            validate_unchanged(item, terminal)?;
-        }
+        reconcile_terminal_item(item, terminal, TerminalCiphertext::FillMissingFromTerminal)?;
     }
     Ok(())
 }
@@ -223,6 +226,8 @@ pub(crate) fn reconcile_completed_output(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    mod terminal;
 
     #[test]
     fn snapshot_mismatch_diagnostics_explain_changes_without_private_fields() {
@@ -407,15 +412,5 @@ mod tests {
             assert_eq!(error.parameter(), Some(parameter));
             assert!(!error.to_string().contains("synthetic-private"));
         }
-    }
-
-    #[test]
-    fn terminal_ciphertext_remains_when_no_completed_ciphertext_was_observed() {
-        let terminal = json!({"type":"reasoning","id":"rs_synthetic","summary":[],
-            "encrypted_content":"synthetic-terminal-cipher"});
-        let mut output = vec![terminal.clone()];
-        let done = json!({"type":"reasoning","id":"rs_synthetic","summary":[]});
-        reconcile_completed_output(&[(Some(0), done)], &mut output).unwrap();
-        assert_eq!(output, vec![terminal]);
     }
 }

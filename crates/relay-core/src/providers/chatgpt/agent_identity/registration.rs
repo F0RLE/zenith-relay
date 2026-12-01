@@ -7,7 +7,6 @@ use super::{
 use base64::{Engine as _, engine::general_purpose};
 use chrono::{SecondsFormat, Utc};
 use dryoc::dryocbox::VecBox;
-use futures_util::StreamExt;
 use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -276,18 +275,10 @@ fn retry_delay(attempt: usize) -> Duration {
 async fn collect_registration_response(
     response: reqwest::Response,
 ) -> Result<Vec<u8>, AgentIdentityError> {
-    let mut registration_response_bytes = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| AgentIdentityError::RegistrationTransport)?;
-        if registration_response_bytes
-            .len()
-            .saturating_add(chunk.len())
-            > MAX_REGISTRATION_RESPONSE_BYTES
-        {
-            return Err(AgentIdentityError::RegistrationResponseTooLarge);
-        }
-        registration_response_bytes.extend_from_slice(&chunk);
-    }
-    Ok(registration_response_bytes)
+    crate::transport::collect_stream_limited(response, MAX_REGISTRATION_RESPONSE_BYTES)
+        .await
+        .map_err(|error| match error {
+            crate::Error::UpstreamBodyTooLarge => AgentIdentityError::RegistrationResponseTooLarge,
+            _ => AgentIdentityError::RegistrationTransport,
+        })
 }

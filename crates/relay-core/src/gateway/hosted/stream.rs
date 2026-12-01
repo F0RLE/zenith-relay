@@ -59,6 +59,19 @@ pub enum HostedStreamObservation {
 pub struct HostedStreamFrame {
     pub bytes: Bytes,
     pub observation: HostedStreamObservation,
+    /// Validated Responses payload for WebSocket delivery. Comment-only frames
+    /// and other protocols only carry their original wire bytes.
+    pub responses_event: Option<Value>,
+}
+
+impl HostedStreamFrame {
+    fn wire_only(bytes: Bytes, observation: HostedStreamObservation) -> Self {
+        Self {
+            bytes,
+            observation,
+            responses_event: None,
+        }
+    }
 }
 
 /// Holds the physical core slot until the stream ends or is dropped.
@@ -225,28 +238,55 @@ impl ProtocolEvents {
                     HostedUnknown::MissingTerminal,
                 ));
             };
-            let observation = match self {
-                Self::Responses(events) => events.observe(&bytes, at)?,
-                Self::Messages(events) => events.observe(&bytes)?,
-                Self::Gemini(events) => {
-                    let progress = events.observe(&bytes)?;
-                    if events.finished() {
-                        // Hold the closing frames for clean EOF, but make their
-                        // usage available even if the connection then breaks.
-                        events.defer(&bytes);
-                        if matches!(progress, Usage(_)) {
-                            return Ok(HostedStreamFrame {
-                                bytes: Bytes::new(),
-                                observation: progress,
-                            });
-                        }
-                        continue;
-                    }
-                    progress
+            let frame = self.observe(bytes, at)?;
+            if let Self::Gemini(events) = self
+                && events.finished()
+            {
+                // Hold the closing frames for clean EOF, but make their
+                // usage available even if the connection then breaks.
+                events.defer(&frame.bytes);
+                if matches!(frame.observation, Usage(_)) {
+                    return Ok(HostedStreamFrame::wire_only(
+                        Bytes::new(),
+                        frame.observation,
+                    ));
                 }
-            };
-            return Ok(HostedStreamFrame { bytes, observation });
+                continue;
+            }
+            return Ok(frame);
         }
+    }
+
+    fn observe(
+        &mut self,
+        bytes: Bytes,
+        at: Instant,
+    ) -> Result<HostedStreamFrame, HostedExecutionError> {
+        let Some(value) = parse_sse_data(&bytes)? else {
+            return Ok(HostedStreamFrame::wire_only(
+                bytes,
+                HostedStreamObservation::None,
+            ));
+        };
+        let kind = match self {
+            Self::Gemini(_) => "message",
+            _ => value["type"].as_str().ok_or(INVALID_RESPONSE)?,
+        };
+        if !label_matches(&bytes, kind) {
+            return Err(INVALID_RESPONSE);
+        }
+        let observation = match self {
+            Self::Responses(events) => {
+                return Ok(HostedStreamFrame {
+                    observation: events.observe_event(kind, &value, at)?,
+                    bytes,
+                    responses_event: Some(value),
+                });
+            }
+            Self::Messages(events) => events.observe(kind, &value)?,
+            Self::Gemini(events) => events.observe(&value)?,
+        };
+        Ok(HostedStreamFrame::wire_only(bytes, observation))
     }
 }
 
@@ -338,27 +378,6 @@ impl Events {
             sequence: 0,
             generation: Generation::default(),
         }
-    }
-
-    fn observe(
-        &mut self,
-        frame: &[u8],
-        at: Instant,
-    ) -> Result<HostedStreamObservation, HostedExecutionError> {
-        use HostedStreamObservation::None as NoObservation;
-        std::str::from_utf8(frame).map_err(|_| INVALID_RESPONSE)?;
-        let data = sse::event_data(frame);
-        if data.is_empty() {
-            return Ok(NoObservation);
-        }
-        let value =
-            crate::strict_json::parse(std::str::from_utf8(&data).map_err(|_| INVALID_RESPONSE)?)
-                .map_err(|_| INVALID_RESPONSE)?;
-        let kind = value["type"].as_str().ok_or(INVALID_RESPONSE)?;
-        if !label_matches(frame, kind) {
-            return Err(INVALID_RESPONSE);
-        }
-        self.observe_event(kind, &value, at)
     }
 
     fn observe_event(
@@ -485,9 +504,9 @@ fn progress(response: &Value) -> HostedStreamObservation {
     }
 }
 
-/// The Hosted stream pump delivers complete, validated SSE frames to its
-/// transports. Comment-only frames do not produce a WebSocket event.
-pub fn hosted_response_event(frame: &[u8]) -> Result<Option<Value>, HostedExecutionError> {
+fn parse_sse_data(frame: &[u8]) -> Result<Option<Value>, HostedExecutionError> {
+    // Validate even the comments and labels that are forwarded unchanged.
+    std::str::from_utf8(frame).map_err(|_| INVALID_RESPONSE)?;
     let data = sse::event_data(frame);
     if data.is_empty() {
         return Ok(None);

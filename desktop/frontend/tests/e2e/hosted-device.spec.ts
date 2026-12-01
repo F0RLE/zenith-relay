@@ -156,6 +156,14 @@ test("Hosted sidebar reads the selected server view and clears data when access 
   await expect(trend.locator(".overview-token-trend-dot.is-input")).toHaveCount(11);
   await expect(trend.locator(".overview-token-trend-dot.is-output")).toHaveCount(11);
   await expect(trend.locator(".overview-token-trend-dot.is-cache-rate")).toHaveCount(0);
+  const input = trend.getByRole("button", { name: "Input", exact: true });
+  await input.click();
+  await expect(input).toHaveAttribute("aria-pressed", "false");
+  await expect(trend.locator(".overview-token-trend-dot.is-input")).toHaveCount(0);
+  await trend.locator(".overview-token-trend-canvas").press("End");
+  await expect(trend.getByRole("tooltip").locator("dt")).toHaveText(["Output"]);
+  await input.press("Space");
+  await expect(trend.locator(".overview-token-trend-dot.is-input")).toHaveCount(11);
   await expect(requests.locator(".overview-chart-bar")).toHaveCount(12);
   await expect(speed.locator(".overview-chart-dot")).toHaveCount(11);
   await expect(speed.locator(".overview-chart-summary")).toHaveText("42.5 tok/s");

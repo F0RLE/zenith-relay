@@ -1,4 +1,5 @@
 use super::*;
+use zenith_relay_core::{SourceProtocolResolution, model_id_key};
 
 pub(in crate::local_pool::profiles::opencode) fn apply(
     config: &mut Map<String, Value>,
@@ -13,7 +14,7 @@ pub(in crate::local_pool::profiles::opencode) fn apply(
             && model
                 .protocol_routes
                 .iter()
-                .any(|route| supports_sdk(route.client_wire_api) && supports_streaming(route))
+                .any(|route| supports_sdk(route.client_wire_api) && route.supports_streaming())
     }) {
         // Keep the old provider/model identifier while it is still a usable
         // route, but never let a converted route pin a model that has a native
@@ -57,73 +58,73 @@ pub(in crate::local_pool::profiles::opencode) fn apply_source(
     metadata: &ModelMetadataCatalog,
     select_connection: bool,
 ) -> Result<Vec<String>, LocalPoolError> {
-    let routes =
-        zenith_relay_core::SourceProtocolResolution::resolved_protocol_bindings_with_catalog(
-            source,
-            Some(metadata),
-        )
-        .map_err(LocalPoolError::invalid_state)?;
-    let mut groups = BTreeMap::<WireApi, Vec<String>>::new();
-    let endpoint_capabilities = source
-        .protocol_config
-        .effective_capabilities(&source.base_url, &source.models);
-    let native = routes
-        .into_iter()
-        .filter(|binding| {
-            binding.adapter == SourceAdapter::Native && supports_sdk(binding.wire_api)
-        })
-        .map(|mut binding| {
-            binding.model_ids.retain(|model| {
-                let endpoint =
-                    source_model_endpoint(model, binding.wire_api, &endpoint_capabilities);
-                metadata
-                    .capabilities_for(model)
-                    .for_route(endpoint)
-                    .streaming
-                    != Some(false)
-            });
-            binding
-        })
-        .filter(|binding| !binding.model_ids.is_empty())
-        .collect::<Vec<_>>();
-    if select_connection && native.is_empty() {
+    let snapshot = source.resolved_protocol_snapshot(Some(metadata));
+    let routes = snapshot.bindings.map_err(LocalPoolError::invalid_state)?;
+    let mut endpoints = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for endpoint in &snapshot.config.capabilities {
+        endpoints
+            .entry(model_id_key(&endpoint.model_id))
+            .or_default()
+            .entry(endpoint.upstream_wire_api)
+            .or_insert(endpoint);
+    }
+    let mut native_models = BTreeMap::<String, Vec<WireApi>>::new();
+    for binding in routes.into_iter().filter(|binding| {
+        binding.adapter == SourceAdapter::Native && supports_sdk(binding.wire_api)
+    }) {
+        for model in binding.model_ids {
+            native_models
+                .entry(model)
+                .or_default()
+                .push(binding.wire_api);
+        }
+    }
+    let mut groups = BTreeMap::<WireApi, Map<String, Value>>::new();
+    for (model, mut protocols) in native_models {
+        let preferred = metadata
+            .native_protocol_for(&model)
+            .or_else(|| metadata.preferred_protocol_for(&model));
+        // Keep binding order for equally preferred protocols.
+        protocols.sort_by_key(|protocol| {
+            if Some(*protocol) == preferred {
+                0
+            } else if *protocol == source.wire_api {
+                1
+            } else {
+                2
+            }
+        });
+        let reference = metadata.capabilities_for(&model);
+        let endpoints = endpoints.get(&model_id_key(&model));
+        if let Some((protocol, configured)) = protocols.into_iter().find_map(|protocol| {
+            let endpoint = endpoints.and_then(|routes| routes.get(&protocol)).copied();
+            direct_model_config(&model, &reference, protocol, endpoint)
+                .map(|configured| (protocol, configured))
+        }) {
+            groups
+                .entry(protocol)
+                .or_default()
+                .insert(model, configured);
+        }
+    }
+    if select_connection && groups.is_empty() {
         return Err(LocalPoolError::new(
             ErrorCode::Conflict,
             "the source has no streaming models supported by OpenCode",
         ));
     }
-    let model_ids = zenith_relay_core::normalize_model_ids(
-        native.iter().flat_map(|binding| binding.model_ids.iter()),
-    );
-    for model in model_ids {
-        let supported = native
-            .iter()
-            .filter(|binding| binding.model_ids.contains(&model))
-            .map(|binding| binding.wire_api)
-            .collect::<Vec<_>>();
-        let protocol = metadata
-            .native_protocol_for(&model)
-            .or_else(|| metadata.preferred_protocol_for(&model))
-            .filter(|protocol| supported.contains(protocol))
-            .or_else(|| {
-                supported
-                    .contains(&source.wire_api)
-                    .then_some(source.wire_api)
-            })
-            .or_else(|| supported.first().copied())
-            .ok_or_else(|| {
-                LocalPoolError::invalid_state("source model has no native protocol route")
-            })?;
-        groups.entry(protocol).or_default().push(model);
-    }
-    let model_order = metadata.order_model_ids(groups.values().flatten());
-    let mut generated_groups = Vec::new();
-    for (protocol, _, _) in GROUPS {
-        let models = groups.remove(&protocol).unwrap_or_default();
-        let configured = model_config_ids(&models, metadata, protocol, &endpoint_capabilities);
-        let generated = provider_with_models(&source.base_url, secret, configured, protocol)?;
-        generated_groups.push(generated);
-    }
+    let model_order = metadata.order_model_ids(groups.values().flat_map(Map::keys));
+    let generated_groups = GROUPS
+        .into_iter()
+        .map(|(protocol, _, _)| {
+            provider_with_models(
+                &source.base_url,
+                secret,
+                groups.remove(&protocol).unwrap_or_default(),
+                protocol,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     merge_groups(config, generated_groups, select_connection)?;
     Ok(model_order)
 }

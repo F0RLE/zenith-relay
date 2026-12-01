@@ -245,18 +245,6 @@ impl AttemptFailure {
         Self::from_rejection(status, &RejectionBody::from_optional(response_body), None)
     }
 
-    pub(crate) fn status_with_headers(
-        status: StatusCode,
-        response_body: Option<&[u8]>,
-        headers: &HeaderMap,
-    ) -> Self {
-        Self::from_rejection(
-            status,
-            &RejectionBody::from_optional(response_body),
-            Some(headers),
-        )
-    }
-
     pub(in crate::gateway) fn from_rejection(
         status: StatusCode,
         body: &RejectionBody<'_>,

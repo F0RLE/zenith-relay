@@ -500,7 +500,9 @@ async fn generate(State(s): State<Arc<Ingress>>, req: Request) -> Response {
         }
     };
     drop(bytes);
-    submit(&s, &key, permit, op, &text, parts.uri, Transport::Http).await
+    submit(&s, &key, permit, op, &text, parts.uri, Transport::Http)
+        .await
+        .into_http()
 }
 
 struct Continuation {
@@ -559,7 +561,7 @@ async fn submit(
     text: &HostedTextRequest,
     uri: axum::http::Uri,
     transport: Transport<'_>,
-) -> Response {
+) -> stream::Reply {
     let wire = text.wire;
     let fail = |status, code, id| protocol_http::refusal(wire, status, code, id);
     let unavailable = || fail(503, "relay_unavailable", None);
@@ -578,9 +580,12 @@ async fn submit(
     };
     let gemini = text.gemini_continuation();
     let gemini_resume = gemini.and_then(HostedGeminiContinuation::resume_key);
-    let cache_affinity = match transport {
-        Transport::Http => text.responses_cache_routing_key(),
-        _ => None,
+    let (downstream, cache_affinity) = match transport {
+        Transport::Http => (
+            stream::Downstream::Http(wire),
+            text.responses_cache_routing_key(),
+        ),
+        _ => (stream::Downstream::WebSocket, None),
     };
     let (parent, socket, features, auto_history) = match transport {
         Transport::WebSocket {
@@ -606,7 +611,7 @@ async fn submit(
         let cache = match text.gemini_cache() {
             Some(name) => match gemini_cache::resource_id(name) {
                 Some(cache) => Some(cache),
-                None => return fail(400, "relay_invalid_request", None),
+                None => return fail(400, "relay_invalid_request", None).into(),
             },
             None => None,
         };
@@ -659,9 +664,10 @@ async fn submit(
                 "in_progress" => fail(409, "relay_request_in_progress", id),
                 "finished" => fail(409, "relay_request_result_unavailable", id),
                 _ => unavailable(),
-            };
+            }
+            .into();
         }
-        Err(_) => return unavailable(),
+        Err(_) => return unavailable().into(),
     };
     let started = Instant::now();
     let result = tokio::time::timeout(
@@ -702,7 +708,7 @@ async fn submit(
                 running,
                 permit,
                 started,
-                wire,
+                downstream,
                 stream::Continuations { thread_key, gemini },
             );
         }
@@ -721,7 +727,8 @@ async fn submit(
                             fail(status, code, Some(rid))
                         } else {
                             fail(503, "relay_outcome_pending", Some(rid))
-                        };
+                        }
+                        .into();
                     }
                 }
                 Err(_) => s
@@ -747,7 +754,8 @@ async fn submit(
                 }
                 Ok("released") => fail(503, "relay_not_dispatched", Some(rid)),
                 _ => fail(503, "relay_outcome_pending", Some(rid)),
-            };
+            }
+            .into();
         }
     };
     let store = s.store.clone();
@@ -772,11 +780,11 @@ async fn submit(
     .await
     .unwrap_or(false);
     if !applied {
-        return fail(503, "relay_outcome_pending", Some(rid));
+        return fail(503, "relay_outcome_pending", Some(rid)).into();
     }
     let mut response = Json(reply.body).into_response();
     protocol_http::set_request_id(wire, &mut response, rid);
-    response
+    response.into()
 }
 
 async fn status(State(s): State<Arc<Ingress>>, Path(id): Path<String>, h: HeaderMap) -> Response {

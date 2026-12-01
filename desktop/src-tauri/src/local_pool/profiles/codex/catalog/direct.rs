@@ -1,13 +1,27 @@
 use super::*;
 use std::collections::BTreeMap;
 
+#[cfg(test)]
 pub(in crate::local_pool::profiles::codex) fn direct_source_model_catalog_with_manifest(
     codex_home: &Path,
     source_models: &[String],
     source_manifest: Option<&Value>,
 ) -> Result<Option<String>> {
+    let models = direct_source_catalog_models(codex_home, source_models, source_manifest)?;
+    if models.is_empty() {
+        return Ok(None);
+    }
+    super::managed::serialize_model_catalog(&models).map(Some)
+}
+
+fn direct_source_catalog_models(
+    codex_home: &Path,
+    source_models: &[String],
+    source_manifest: Option<&Value>,
+) -> Result<Vec<Value>> {
     let user_catalog_path = configured_model_catalog_path(codex_home)?;
-    let template = collect_native_catalog_template(codex_home, user_catalog_path.as_deref(), None)?;
+    let template =
+        collect_native_catalog_template(codex_home, user_catalog_path.as_deref(), Vec::new())?;
     // A catalog override is optional in Codex. Relay should prefer a verified
     // native row when one is present, but must not make profile attachment
     // depend on a cache that it deliberately invalidates after catalog changes.
@@ -40,9 +54,9 @@ pub(in crate::local_pool::profiles::codex) fn direct_source_model_catalog_with_m
         }
     }
     if models.is_empty() {
-        return Ok(None);
+        return Ok(models);
     }
-    Ok(Some(normalize_model_catalog_values(models)?))
+    normalize_model_catalog_values(models)
 }
 
 pub(in crate::local_pool::profiles::codex) fn direct_source_model_catalog_with_capabilities(
@@ -50,7 +64,7 @@ pub(in crate::local_pool::profiles::codex) fn direct_source_model_catalog_with_c
     source_models: &[String],
     metadata: &ModelMetadataCatalog,
     endpoint_capabilities: &[zenith_relay_core::ModelEndpointCapability],
-) -> Result<Option<String>> {
+) -> Result<Option<CodexCatalog>> {
     let endpoints = endpoint_capabilities
         .iter()
         .filter(|endpoint| endpoint.upstream_wire_api == zenith_relay_core::WireApi::Responses)
@@ -62,50 +76,26 @@ pub(in crate::local_pool::profiles::codex) fn direct_source_model_catalog_with_c
         })
         .collect::<BTreeMap<_, _>>();
     let ordered_models = metadata.order_model_ids(source_models);
-    let catalog = direct_source_model_catalog_with_manifest(codex_home, &ordered_models, None)?;
-    let Some(catalog) = catalog else {
-        return Ok(None);
-    };
-    let mut catalog_document: Value = serde_json::from_str(&catalog)
-        .map_err(|_| LocalPoolError::invalid_state("model catalog is invalid"))?;
-    let mut context_limits = serde_json::Map::new();
-    if let Some(models) = catalog_document
-        .get_mut("models")
-        .and_then(Value::as_array_mut)
-    {
-        models.retain_mut(|model| {
-            let Some(slug) = model.get("slug").and_then(Value::as_str) else {
-                return false;
-            };
-            let decoded = decode_codex_model_alias(slug).unwrap_or_else(|| slug.to_string());
-            let endpoint = endpoints
-                .get(&zenith_relay_core::model_id_key(&decoded))
-                .copied();
-            let capabilities = metadata.capabilities_for(&decoded).for_route(endpoint);
-            if capabilities.streaming == Some(false) {
-                return false;
-            }
-            model["display_name"] = Value::String(metadata.codex_display_name(&decoded));
-            metadata.apply_codex_capabilities_for_route(&decoded, endpoint, model);
-            zenith_relay_core::publish_routed_codex_context(model, capabilities.context_limit);
-            context_limits.insert(
-                zenith_relay_core::model_id_key(&decoded),
-                serde_json::json!(zenith_relay_core::ModelTokenLimits {
-                    context: capabilities.context_limit,
-                    input: capabilities.input_limit,
-                    output: capabilities.output_limit,
-                }),
-            );
-            true
-        });
-        if models.is_empty() {
-            return Ok(None);
-        }
-    }
-    catalog_document["relay_context_limits"] = Value::Object(context_limits);
-    Ok(Some(
-        serde_json::to_string(&catalog_document).map_err(LocalPoolError::invalid_state)?,
-    ))
+    let mut models = direct_source_catalog_models(codex_home, &ordered_models, None)?;
+    let mut token_limits = BTreeMap::new();
+    models.retain_mut(|model| {
+        let Some(slug) = model_slug(model) else {
+            return false;
+        };
+        let model_id = decode_codex_model_alias(slug).unwrap_or_else(|| slug.to_owned());
+        let key = zenith_relay_core::model_id_key(&model_id);
+        let endpoint = endpoints.get(&key).copied();
+        let Some(limits) = metadata.project_direct_codex_route(&model_id, endpoint, model) else {
+            return false;
+        };
+        token_limits.insert(key, limits);
+        true
+    });
+    Ok((!models.is_empty()).then_some(CodexCatalog {
+        models,
+        token_limits,
+        context_policies: None,
+    }))
 }
 
 fn is_direct_source_model(model: &str) -> bool {
@@ -128,27 +118,6 @@ pub(in crate::local_pool::profiles::codex) fn is_native_catalog_entry(
                     .and_then(Value::as_str)
                     .is_none_or(|hash| hash != CODEX_RELAY_CATALOG_HASH)
         })
-}
-
-pub(super) fn cached_native_catalog_models(codex_home: &Path) -> Vec<Value> {
-    let Ok(content) = crate::files::read_regular_file_bounded(
-        &codex_home.join(MODELS_CACHE_FILE),
-        super::MAX_MODEL_CATALOG_BYTES as u64,
-    ) else {
-        return Vec::new();
-    };
-    let Ok(cache) = zenith_relay_core::bounded_json::from_slice::<Value>(&content) else {
-        return Vec::new();
-    };
-    cache
-        .get("models")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|catalog_entry| is_native_catalog_entry(catalog_entry))
-        .filter(|catalog_entry| codex_catalog_entry_is_compatible(catalog_entry))
-        .cloned()
-        .collect()
 }
 
 pub(super) fn model_slug(catalog_entry: &Value) -> Option<&str> {

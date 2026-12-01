@@ -4,9 +4,11 @@ use super::super::transport::{UpgradeResponse, upgrade};
 
 use super::super::*;
 use super::ConnectTrace;
-use super::connect::upstream_headers;
 use super::telemetry::settle_and_record_connect_failure;
 use crate::runtime::PreparedAuthorization;
+
+#[cfg(test)]
+mod tests;
 
 #[allow(clippy::large_enum_variant)]
 pub(super) enum AuthorizationUpgrade {
@@ -18,8 +20,8 @@ pub(super) enum AuthorizationUpgrade {
 
 pub(super) fn can_use_optional_fast_path(route: &ExecutorRoute, request: &ClientRequest) -> bool {
     !request.has_previous_response_id()
-        && request.response_affinity_key.is_none()
-        && !route.half_open_probe
+        && request.ownership.affinity_key.is_none()
+        && !route.attempt.half_open_probe
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -49,21 +51,11 @@ pub(super) async fn upgrade_with_authorization_refresh(
         }
         let mut headers = upstream_headers(
             client_headers,
+            &route.upstream_headers,
             prepared,
             route.account_id.is_some() && request.responses_lite,
             &request.request_id,
         );
-        for (name, value) in &route.upstream_headers {
-            if name != prepared.header_name {
-                headers.insert(name.clone(), value.clone());
-            }
-        }
-        if let Some(identity) = prepared.identity.as_ref() {
-            let identity = codex_client_version(client_headers)
-                .and_then(|version| identity.with_client_version(version).ok())
-                .unwrap_or_else(|| identity.clone());
-            identity.insert(&mut headers);
-        }
         apply_codex_routing_hint(&mut headers, &route.source_model, route.service_tier);
         let turn_scope = request_scope(
             &key.id,
@@ -161,6 +153,50 @@ pub(super) async fn upgrade_with_authorization_refresh(
                 );
             }
         }
+    }
+}
+
+fn upstream_headers(
+    client_headers: &HeaderMap,
+    route_headers: &HeaderMap,
+    prepared: &PreparedAuthorization,
+    responses_lite: bool,
+    request_id: &str,
+) -> HeaderMap {
+    let mut headers = forwarded_codex_headers(client_headers, request_id);
+    headers.insert(prepared.header_name.clone(), prepared.authorization.clone());
+    if responses_lite {
+        headers.insert(
+            HeaderName::from_static(CODEX_RESPONSES_LITE_HEADER),
+            HeaderValue::from_static("true"),
+        );
+    }
+    ensure_websocket_beta(&mut headers);
+    for (name, value) in route_headers {
+        if name != prepared.header_name {
+            headers.insert(name.clone(), value.clone());
+        }
+    }
+    if let Some(identity) = prepared.identity.as_ref() {
+        let client_identity = codex_client_version(client_headers)
+            .and_then(|version| identity.with_client_version(version).ok());
+        client_identity
+            .as_ref()
+            .unwrap_or(identity)
+            .insert(&mut headers);
+    }
+    headers
+}
+
+fn ensure_websocket_beta(headers: &mut HeaderMap) {
+    let name = HeaderName::from_static("openai-beta");
+    let present = headers
+        .get_all(&name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| value.contains("responses_websockets="));
+    if !present {
+        headers.append(name, HeaderValue::from_static(RESPONSES_WEBSOCKET_BETA));
     }
 }
 

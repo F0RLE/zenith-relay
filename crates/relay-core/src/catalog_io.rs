@@ -1,10 +1,10 @@
 use crate::atomic_file::{StagedWrite, StagingMode};
-use crate::bounded_read;
+use crate::{bounded_json, regular_file};
 use reqwest::Response;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    fs::{self, File},
-    io::{BufRead, BufReader, Write},
+    fs,
+    io::{BufRead, BufReader, ErrorKind, Write},
     path::Path,
 };
 
@@ -36,27 +36,12 @@ pub(crate) fn read_json<T: DeserializeOwned>(
 
 pub(crate) fn read_bytes(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, CatalogIoError> {
     let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(CatalogIoError::Io),
-    };
-    if !metadata.is_file() {
-        return Err(CatalogIoError::Io);
+    match regular_file::read_bytes(path, limit) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == ErrorKind::FileTooLarge => Err(CatalogIoError::TooLarge),
+        Err(_) => Err(CatalogIoError::Io),
     }
-    if metadata.len() > limit {
-        return Err(CatalogIoError::TooLarge);
-    }
-    let file = File::open(path).map_err(|_| CatalogIoError::Io)?;
-    if !file.metadata().map_err(|_| CatalogIoError::Io)?.is_file() {
-        return Err(CatalogIoError::Io);
-    }
-    let mut bytes = Vec::with_capacity(max_bytes.min(64 * 1024));
-    bounded_read::read_to_end(file, limit, &mut bytes).map_err(|error| match error {
-        bounded_read::Error::TooLarge => CatalogIoError::TooLarge,
-        bounded_read::Error::Io(_) => CatalogIoError::Io,
-    })?;
-    Ok(Some(bytes))
 }
 
 pub(crate) fn write_json_if_changed<T: Serialize>(
@@ -64,12 +49,13 @@ pub(crate) fn write_json_if_changed<T: Serialize>(
     json_value: &T,
     max_bytes: usize,
 ) -> Result<bool, CatalogIoError> {
-    let serialized_json =
-        serde_json::to_vec(json_value).map_err(|_| CatalogIoError::InvalidJson)?;
-    if serialized_json.len() > max_bytes {
-        return Err(CatalogIoError::TooLarge);
-    }
-    if existing_bytes_equal(path, &serialized_json, max_bytes) {
+    let serialized_json = bounded_json::to_vec_with_limit(json_value, max_bytes, false).map_err(
+        |error| match error.io_error_kind() {
+            Some(ErrorKind::FileTooLarge) => CatalogIoError::TooLarge,
+            _ => CatalogIoError::InvalidJson,
+        },
+    )?;
+    if existing_bytes_equal(path, &serialized_json) {
         return Ok(false);
     }
     let parent = path.parent().ok_or(CatalogIoError::Io)?;
@@ -85,20 +71,12 @@ pub(crate) fn write_json_if_changed<T: Serialize>(
     Ok(true)
 }
 
-fn existing_bytes_equal(path: &Path, expected: &[u8], max_bytes: usize) -> bool {
-    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
-        return false;
-    }
-    let Ok(file) = File::open(path) else {
+fn existing_bytes_equal(path: &Path, expected: &[u8]) -> bool {
+    let expected_len = expected.len() as u64;
+    let Ok((file, metadata)) = regular_file::open(path, expected_len) else {
         return false;
     };
-    let Ok(metadata) = file.metadata() else {
-        return false;
-    };
-    if !metadata.is_file()
-        || metadata.len() != expected.len() as u64
-        || metadata.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX)
-    {
+    if metadata.len() != expected_len {
         return false;
     }
     // Comparing a catalog must not retain a second complete file in memory.
@@ -184,6 +162,28 @@ mod tests {
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
     }
 
+    #[test]
+    fn rejected_encoding_leaves_the_published_catalog_unchanged() {
+        let directory = TestDirectory::new();
+        let path = directory.path("catalog.json");
+        let catalog = serde_json::json!({"name": "é"});
+        let bytes = serde_json::to_vec(&catalog).unwrap();
+        assert!(write_json_if_changed(&path, &catalog, bytes.len()).unwrap());
+
+        let updated = serde_json::json!({"name": "ø"});
+        assert_eq!(
+            write_json_if_changed(&path, &updated, bytes.len() - 1),
+            Err(CatalogIoError::TooLarge)
+        );
+        let invalid = std::collections::BTreeMap::from([([0_u8], true)]);
+        assert_eq!(
+            write_json_if_changed(&path, &invalid, bytes.len()),
+            Err(CatalogIoError::InvalidJson)
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn cache_reads_do_not_follow_links_and_publish_replaces_only_the_cache_leaf() {
@@ -213,12 +213,12 @@ mod tests {
     }
 
     #[test]
-    fn streamed_cache_comparison_checks_boundaries_lengths_and_limits() {
+    fn streamed_cache_comparison_checks_chunk_boundaries_and_lengths() {
         let directory = TestDirectory::new();
         let path = directory.path("catalog.json");
         let expected: Vec<u8> = (0..3 * 64 * 1024 + 17).map(|i| (i % 251) as u8).collect();
         std::fs::write(&path, &expected).unwrap();
-        assert!(existing_bytes_equal(&path, &expected, expected.len()));
+        assert!(existing_bytes_equal(&path, &expected));
         for index in [
             0,
             64 * 1024 - 1,
@@ -228,18 +228,16 @@ mod tests {
         ] {
             let mut different = expected.clone();
             different[index] ^= 1;
-            assert!(!existing_bytes_equal(&path, &different, expected.len()));
+            assert!(!existing_bytes_equal(&path, &different));
         }
-        assert!(!existing_bytes_equal(&path, &expected, expected.len() - 1));
         assert!(!existing_bytes_equal(
             &path,
             &expected[..expected.len() - 1],
-            expected.len()
         ));
         let mut longer = expected.clone();
         longer.push(1);
-        assert!(!existing_bytes_equal(&path, &longer, longer.len()));
+        assert!(!existing_bytes_equal(&path, &longer));
         std::fs::write(&path, []).unwrap();
-        assert!(existing_bytes_equal(&path, &[], 0));
+        assert!(existing_bytes_equal(&path, &[]));
     }
 }

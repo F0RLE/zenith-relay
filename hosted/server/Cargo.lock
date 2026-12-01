@@ -4734,6 +4734,7 @@ dependencies = [
  "hyper-util",
  "jsonschema",
  "jsonwebtoken",
+ "libc",
  "memchr",
  "multer",
  "os_info",
@@ -4752,6 +4753,7 @@ dependencies = [
  "tokio-util",
  "tungstenite 0.30.0",
  "url",
+ "windows-sys 0.61.2",
  "yawc",
  "zstd",
 ]

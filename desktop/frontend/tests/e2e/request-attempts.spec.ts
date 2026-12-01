@@ -1,6 +1,7 @@
 import { test, expect } from "../bun-playwright";
 import { installTauriMock } from "./tauri-mock";
 import { noOutputUsage, setUsageEventOverrides } from "./request-details-fixture";
+import { chooseOption } from "./operations/helpers";
 
 for (const locale of ["en", "ru"] as const) {
   for (const category of [null, "upstream_quota_exhausted", "client_cancelled"] as const) {
@@ -128,15 +129,17 @@ for (const mode of ["local"] as const) {
     await expect(details.locator(".request-details-status")).toHaveText("Tool lookup");
     await expect(details.locator(".request-details-error")).toHaveCount(0);
     await page.keyboard.press("Escape");
-    await page.getByRole("tab", { name: "Models", exact: true }).click();
-    const lookupGroup = page.locator(".usage-aggregate-table tbody tr").filter({ hasText: "lookup-model" });
-    await expect(lookupGroup.locator('td[data-column="requests"]')).toHaveText("0");
-    await expect(lookupGroup.locator('td[data-column="input"]')).toHaveText("20");
-    await expect(lookupGroup.locator('td[data-column="output"]')).toHaveText("8");
-    await expect(lookupGroup).not.toContainText("NaN");
-    await page.getByRole("tab", { name: "Errors", exact: true }).click();
-    await expect(page.locator(".usage-error-table tbody tr")).toHaveCount(1);
-    await page.getByRole("tab", { name: "Sends", exact: true }).click();
+    await chooseOption(page, page, "Model", "lookup-model");
+    await expect(rows.locator('td[data-column="model"]')).toHaveText(["lookup-model"]);
+    await expect(page.locator(".usage-overview .usage-metric").filter({ hasText: "Client requests" }).locator("strong")).toHaveText("0");
+    await expect(page.locator(".usage-token-totals dd").nth(0)).toHaveText("20");
+    await expect(page.locator(".usage-token-totals dd").nth(1)).toHaveText("8");
+    await page.getByRole("button", { name: "Clear filters", exact: true }).click();
+    await chooseOption(page, page, "Status", "failed");
+    await expect(rows).toHaveCount(1);
+    await expect(rows.getByRole("img", { name: "Upstream failure" })).toBeVisible();
+    await page.getByRole("button", { name: "Clear filters", exact: true }).click();
+    await expect(rows).toHaveCount(3);
     await rows.last().getByRole("button", { name: /^Request details:/ }).click();
     await page.setViewportSize({ width: 390, height: 800 });
     expect(await details.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);

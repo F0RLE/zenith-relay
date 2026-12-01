@@ -555,7 +555,10 @@ async fn upload_image(
             AttachmentFailure::Retry(Box::new(failure))
         });
     }
-    let upload_response_body = read_capped(upstream.response, MAX_UPLOAD_RESPONSE_BYTES).await?;
+    let upload_response_body =
+        crate::transport::collect_stream_limited(upstream.response, MAX_UPLOAD_RESPONSE_BYTES)
+            .await
+            .map_err(|_| upload_failed())?;
     let upload_response: Value =
         serde_json::from_slice(&upload_response_body).map_err(|_| upload_failed())?;
     upload_response
@@ -565,25 +568,6 @@ async fn upload_image(
         .filter(|file_id| !file_id.is_empty() && file_id.len() <= MAX_FILE_ID_LEN)
         .map(str::to_string)
         .ok_or_else(upload_failed)
-}
-
-async fn read_capped(
-    mut upstream_response: reqwest::Response,
-    limit: usize,
-) -> Result<Vec<u8>, AttachmentFailure> {
-    let mut response_body = Vec::new();
-    loop {
-        match upstream_response.chunk().await {
-            Ok(Some(chunk)) => {
-                if response_body.len().saturating_add(chunk.len()) > limit {
-                    return Err(upload_failed());
-                }
-                response_body.extend_from_slice(&chunk);
-            }
-            Ok(None) => return Ok(response_body),
-            Err(_) => return Err(upload_failed()),
-        }
-    }
 }
 
 fn multipart_body(image: &InlineImage) -> (String, Vec<u8>) {

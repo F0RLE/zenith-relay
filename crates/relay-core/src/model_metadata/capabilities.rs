@@ -1,5 +1,19 @@
 use super::ModelCapabilities;
+use crate::{CapabilityStatus, ModelEndpointCapability, ModelTokenLimits, ProtocolFeature};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// Model controls and protocol evidence for the same route scope.
+pub struct RouteCapabilityProjection {
+    pub capabilities: ModelCapabilities,
+    pub features: BTreeMap<ProtocolFeature, CapabilityStatus>,
+}
+
+impl RouteCapabilityProjection {
+    pub fn is_unsupported(&self, feature: ProtocolFeature) -> bool {
+        self.features.get(&feature) == Some(&CapabilityStatus::Unsupported)
+    }
+}
 
 impl ModelCapabilities {
     pub fn unknown_model() -> Self {
@@ -12,7 +26,6 @@ impl ModelCapabilities {
 
     /// Supply the text baseline without guessing optional capabilities.
     pub fn with_defaults(mut self) -> Self {
-        let baseline = Self::unknown_model();
         if self.attachment.is_none()
             && self
                 .input_modalities
@@ -22,10 +35,10 @@ impl ModelCapabilities {
             self.attachment = Some(true);
         }
         if self.input_modalities.is_empty() {
-            self.input_modalities = baseline.input_modalities;
+            self.input_modalities.push("text".into());
         }
         if self.output_modalities.is_empty() {
-            self.output_modalities = baseline.output_modalities;
+            self.output_modalities.push("text".into());
         }
         self.reasoning_effort_levels =
             crate::canonicalize_reasoning_levels(self.reasoning_effort_levels);
@@ -53,16 +66,21 @@ impl ModelCapabilities {
         self
     }
 
-    pub fn protocol_features(
-        &self,
-    ) -> std::collections::BTreeMap<crate::ProtocolFeature, crate::CapabilityStatus> {
-        use crate::{CapabilityStatus, ProtocolFeature};
+    pub fn token_limits(&self) -> ModelTokenLimits {
+        ModelTokenLimits {
+            context: self.context_limit,
+            input: self.input_limit,
+            output: self.output_limit,
+        }
+    }
+
+    pub fn protocol_features(&self) -> BTreeMap<ProtocolFeature, CapabilityStatus> {
         let capability_status = |capability_flag| match capability_flag {
             Some(true) => CapabilityStatus::Declared,
             Some(false) => CapabilityStatus::Unsupported,
             None => CapabilityStatus::Unknown,
         };
-        std::collections::BTreeMap::from([
+        BTreeMap::from([
             (ProtocolFeature::Text, CapabilityStatus::Declared),
             (
                 ProtocolFeature::Streaming,
@@ -101,13 +119,10 @@ impl ModelCapabilities {
     /// exclusion into support.
     pub fn protocol_features_for_route(
         &self,
-        route: Option<&crate::ModelEndpointCapability>,
-    ) -> std::collections::BTreeMap<crate::ProtocolFeature, crate::CapabilityStatus> {
-        use crate::{CapabilityStatus, ProtocolFeature};
-
-        let reference_features = self.protocol_features();
+        route: Option<&ModelEndpointCapability>,
+    ) -> BTreeMap<ProtocolFeature, CapabilityStatus> {
         let Some(route) = route else {
-            return reference_features;
+            return self.protocol_features();
         };
         if route.status == CapabilityStatus::Unsupported {
             return ProtocolFeature::ALL
@@ -116,138 +131,71 @@ impl ModelCapabilities {
                 .collect();
         }
 
-        ProtocolFeature::ALL
-            .into_iter()
-            .map(|feature| {
-                let reference_feature_status = reference_features
-                    .get(&feature)
-                    .copied()
-                    .unwrap_or(CapabilityStatus::Unknown);
-                let route_feature_status = route
-                    .features
-                    .get(&feature)
-                    .copied()
-                    .unwrap_or(CapabilityStatus::Unknown);
-                (
-                    feature,
-                    merge_route_capability_status(reference_feature_status, route_feature_status),
-                )
-            })
-            .collect()
+        self.merge_protocol_features(&route.features)
     }
 
-    /// Return reasoning effort levels that are valid for the selected route.
-    /// An exact route list narrows the reference list; when the reference does
-    /// not publish levels, the route list is still useful evidence.
-    pub(crate) fn reasoning_effort_levels_for_route(
+    fn merge_protocol_features(
         &self,
-        route: Option<&crate::ModelEndpointCapability>,
-    ) -> Vec<String> {
-        use crate::{CapabilityStatus, ProtocolFeature};
-
-        let reference_capabilities = self.clone().with_defaults();
-        let Some(route) = route else {
-            return reference_capabilities.reasoning_effort_levels;
-        };
-        // A route catalog can describe the protocol it exposes, but it cannot
-        // revive reasoning that the trusted model reference explicitly marks
-        // as unsupported. Keep this invariant in the level projection too;
-        // callers such as management snapshots do not always inspect the
-        // feature map first.
-        if reference_capabilities.reasoning == Some(false) {
-            return Vec::new();
+        route_features: &BTreeMap<ProtocolFeature, CapabilityStatus>,
+    ) -> BTreeMap<ProtocolFeature, CapabilityStatus> {
+        let mut features = self.protocol_features();
+        for feature in ProtocolFeature::ALL {
+            let reference = features.entry(feature).or_default();
+            let route = route_features.get(&feature).copied().unwrap_or_default();
+            *reference = merge_route_capability_status(*reference, route);
         }
-        if route.status == CapabilityStatus::Unsupported
-            || route.features.get(&ProtocolFeature::Reasoning)
-                == Some(&CapabilityStatus::Unsupported)
-        {
-            return Vec::new();
-        }
-
-        let route_levels = crate::canonicalize_reasoning_levels(&route.reasoning_efforts);
-        if route_levels.is_empty() {
-            return reference_capabilities.reasoning_effort_levels;
-        }
-        if reference_capabilities.reasoning_effort_levels.is_empty() {
-            return route_levels;
-        }
-        route_levels
-            .into_iter()
-            .filter(|level| {
-                reference_capabilities
-                    .reasoning_effort_levels
-                    .iter()
-                    .any(|reference_level| reference_level.eq_ignore_ascii_case(level))
-            })
-            .collect()
+        features
     }
 
-    /// Clone reference metadata with the exact selected endpoint's generation
-    /// controls and numeric restrictions. Callers retain route/model ownership;
-    /// the shared reference and protocol-specific media contract are unchanged.
-    pub fn for_route(&self, route: Option<&crate::ModelEndpointCapability>) -> Self {
+    pub fn for_route(&self, route: Option<&ModelEndpointCapability>) -> Self {
+        self.project_route(route).capabilities
+    }
+
+    /// Project the exact endpoint's controls, feature evidence and limits.
+    pub fn project_route(
+        &self,
+        route: Option<&ModelEndpointCapability>,
+    ) -> RouteCapabilityProjection {
         let mut capabilities = self.clone().with_defaults();
         let features = capabilities.protocol_features_for_route(route);
-        let route_efforts = if capabilities.reasoning_effort_conflict {
-            Vec::new()
-        } else {
-            self.reasoning_effort_levels_for_route(route)
-        };
-        let conflicting_efforts = !capabilities.reasoning_effort_levels.is_empty()
-            && route.is_some_and(|route| !route.reasoning_efforts.is_empty())
-            && route_efforts.is_empty();
-        capabilities.reasoning_effort_levels = route_efforts;
-        capabilities.reasoning_effort_conflict |= conflicting_efforts;
-        capabilities.apply_generation_features(&features);
         if let Some(route) = route {
+            let levels = crate::canonicalize_reasoning_levels(&route.reasoning_efforts);
+            // No endpoint effort list leaves the reference levels in charge.
+            if !levels.is_empty() {
+                capabilities.constrain_reasoning_efforts(levels);
+            }
             route.token_limits.constrain(&mut capabilities);
         }
-        capabilities
+        capabilities.finish_route_projection(features)
     }
 
     /// Apply already-resolved alternatives without treating an empty effort
     /// intersection as missing evidence or synthesizing an endpoint record.
-    pub(crate) fn for_resolved_route(
+    pub(crate) fn project_resolved_route(
         &self,
-        features: &std::collections::BTreeMap<crate::ProtocolFeature, crate::CapabilityStatus>,
-        efforts: &[String],
-        token_limits: crate::ModelTokenLimits,
-    ) -> Self {
+        features: &BTreeMap<ProtocolFeature, CapabilityStatus>,
+        efforts: Vec<String>,
+        token_limits: ModelTokenLimits,
+    ) -> RouteCapabilityProjection {
         let mut capabilities = self.clone().with_defaults();
-        let features = capabilities
-            .protocol_features()
-            .into_iter()
-            .map(|(feature, reference)| {
-                let resolved = features
-                    .get(&feature)
-                    .copied()
-                    .unwrap_or(crate::CapabilityStatus::Unknown);
-                (feature, merge_route_capability_status(reference, resolved))
-            })
-            .collect();
-        let levels = crate::canonicalize_reasoning_levels(efforts);
-        let had_reference_levels = !capabilities.reasoning_effort_levels.is_empty();
-        let levels = levels
-            .into_iter()
-            .filter(|level| {
-                !capabilities.reasoning_effort_conflict
-                    && (!had_reference_levels
-                        || capabilities.reasoning_effort_levels.contains(level))
-            })
-            .collect::<Vec<_>>();
-        capabilities.reasoning_effort_conflict |= had_reference_levels && levels.is_empty();
-        capabilities.reasoning_effort_levels = levels;
-        capabilities.apply_generation_features(&features);
+        let features = capabilities.merge_protocol_features(features);
+        capabilities.constrain_reasoning_efforts(crate::canonicalize_reasoning_levels(efforts));
         token_limits.constrain(&mut capabilities);
-        capabilities
+        capabilities.finish_route_projection(features)
     }
 
-    fn apply_generation_features(
-        &mut self,
-        features: &std::collections::BTreeMap<crate::ProtocolFeature, crate::CapabilityStatus>,
-    ) {
-        use crate::{CapabilityStatus, ProtocolFeature};
+    fn constrain_reasoning_efforts(&mut self, mut levels: Vec<String>) {
+        if !self.reasoning_effort_levels.is_empty() {
+            levels.retain(|level| self.reasoning_effort_levels.contains(level));
+            self.reasoning_effort_conflict |= levels.is_empty();
+        }
+        self.reasoning_effort_levels = levels;
+    }
 
+    fn finish_route_projection(
+        mut self,
+        mut features: BTreeMap<ProtocolFeature, CapabilityStatus>,
+    ) -> RouteCapabilityProjection {
         let flag = |feature| match features.get(&feature) {
             Some(CapabilityStatus::Declared | CapabilityStatus::Confirmed) => Some(true),
             Some(CapabilityStatus::Unsupported) => Some(false),
@@ -265,13 +213,22 @@ impl ModelCapabilities {
         if self.reasoning == Some(false) {
             self.reasoning_effort_levels.clear();
             self.reasoning_effort_conflict = false;
+        } else if self.reasoning_effort_conflict {
+            self.reasoning_effort_levels.clear();
         } else if !self.reasoning_effort_levels.is_empty() {
             self.reasoning = Some(true);
+            if features.get(&ProtocolFeature::Reasoning) == Some(&CapabilityStatus::Unknown) {
+                features.insert(ProtocolFeature::Reasoning, CapabilityStatus::Declared);
+            }
         }
         self.default_reasoning_effort = self
             .default_reasoning_effort
             .take()
             .filter(|default| self.reasoning_effort_levels.contains(default));
+        RouteCapabilityProjection {
+            capabilities: self,
+            features,
+        }
     }
 
     /// Project reference semantics while retaining the owning account's Codex
@@ -544,7 +501,7 @@ mod tests {
             Some(&crate::CapabilityStatus::Declared)
         );
         assert_eq!(
-            reference.reasoning_effort_levels_for_route(Some(&route)),
+            reference.for_route(Some(&route)).reasoning_effort_levels,
             ["low"]
         );
     }
@@ -673,7 +630,8 @@ mod tests {
         };
         assert!(
             reference
-                .reasoning_effort_levels_for_route(Some(&route))
+                .for_route(Some(&route))
+                .reasoning_effort_levels
                 .is_empty()
         );
     }

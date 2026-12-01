@@ -86,12 +86,9 @@ pub(super) async fn for_token(http: &reqwest::Client, token: &str) -> Result<Jwk
             if !response.status().is_success() {
                 return Err(unavailable());
             }
-            let bytes = super::super::super::collect_limited(
-                response,
-                super::super::MAX_TOKEN_RESPONSE_BYTES,
-            )
-            .await
-            .map_err(|_| unavailable())?;
+            let bytes = crate::collect_limited(response, super::super::MAX_TOKEN_RESPONSE_BYTES)
+                .await
+                .map_err(|_| unavailable())?;
             drop(permit);
             serde_json::from_slice(&bytes).map_err(|_| unavailable())
         })

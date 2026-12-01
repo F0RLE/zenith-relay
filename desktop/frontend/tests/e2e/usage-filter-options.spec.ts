@@ -142,11 +142,9 @@ for (const locale of ["ru", "en"] as const) {
   test(`usage model and member selectors retain history outside the catalog: ${locale}`, async ({ page }) => {
     const labels = locale === "ru" ? {
       usage: "Использование", model: "Модель", member: "Участник пула", range: "Период",
-      models: "Модели", members: "Участники пула", errors: "Ошибки", requests: "Отправки",
       filters: "Другие фильтры", clear: "Сбросить фильтры",
     } : {
       usage: "Usage", model: "Model", member: "Pool member", range: "Range",
-      models: "Models", members: "Pool members", errors: "Errors", requests: "Sends",
       filters: "More filters", clear: "Clear filters",
     };
     await installTauriMock(page, {
@@ -189,14 +187,6 @@ for (const locale of ["ru", "en"] as const) {
     await expectOptions(page, labels.member, memberValues);
     await page.getByRole("button", { name: labels.clear, exact: true }).click();
 
-    await page.getByRole("tab", { name: labels.models, exact: true }).click();
-    await expectOptions(page, labels.member, memberValues);
-    await page.getByRole("tab", { name: labels.members, exact: true }).click();
-    await expectOptions(page, labels.model, modelValues);
-    await page.getByRole("tab", { name: labels.errors, exact: true }).click();
-    await expectOptions(page, labels.model, modelValues);
-    await expectOptions(page, labels.member, memberValues);
-    await page.getByRole("tab", { name: labels.requests, exact: true }).click();
     await page.getByRole("button", { name: new RegExp(`^${labels.range}:`) }).click();
     await page.locator('[role="option"][data-value="daily"]').click();
     await expectOptions(page, labels.model, ["history-requested", "history-served"]);

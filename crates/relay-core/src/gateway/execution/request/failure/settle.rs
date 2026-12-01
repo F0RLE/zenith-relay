@@ -1,14 +1,16 @@
-use super::super::super::rejection::adapter_error_response;
+use super::super::super::rejection::{
+    adapter_error_response, proxy_route_rejection, record_retry_selection,
+};
 use super::super::prelude::*;
 use super::super::recovery::replay_native_on_selected_route;
-use super::{CollectedRejection, FailureStep, RejectionCarry, retry_selection};
+use super::{CollectedRejection, FailureStep, RejectionCarry};
 use crate::gateway::errors::blocks_rejection_repair;
 
 pub(super) fn requires_immediate_settlement(rejection: &CollectedRejection<'_>) -> bool {
     let route = rejection.route;
     let failure = &rejection.failure;
     (route.account_transport == AccountTransport::Siwc
-        && route_forbids_fallback(route, failure.status, failure))
+        && transport_forbids_fallback(route.account_transport, failure.status, failure))
         || blocks_rejection_repair(failure.category)
 }
 
@@ -45,7 +47,8 @@ pub(super) fn settle_collected_rejection(
     let rejection_state = settle_route_failure(runtime, lease, route, &failure, response_headers);
     if lease.has_transient_retry() {
         apply_failure_state(&mut event, rejection_state);
-        return retry_selection(runtime, retry, event, failure, selected_error_origin);
+        record_retry_selection(runtime, retry, event, failure, selected_error_origin);
+        return FailureStep::Continue;
     }
     if immediate {
         apply_failure_state(&mut event, rejection_state);
@@ -85,7 +88,7 @@ pub(super) fn settle_collected_rejection(
         && adapter_is_passthrough
         && has_previous_response_id
         && response_affinity_hit
-        && continuation.requires_affinity_owner
+        && continuation.ownership.requires_owner
         && !continuation.repairs.native_replay
         && (retryable_route_failure(route, status, &failure, has_previous_response_id)
             || affinity_miss)
@@ -99,7 +102,7 @@ pub(super) fn settle_collected_rejection(
             &mut continuation.repairs.native_replay,
         ) {
             Ok(true) => {
-                continuation.retain_materialized_owner();
+                continuation.ownership.retain_materialized_owner();
                 if response_missing {
                     // The owner is healthy but has lost its opaque
                     // response id. It can safely accept the
@@ -127,23 +130,28 @@ pub(super) fn settle_collected_rejection(
     if cache_write_rejected {
         runtime.reject_prompt_affinity(lease);
     }
-    if failure.execution.certainty == ExecutionCertainty::NotSent
-        && (affinity_miss
-            || (cache_write_rejected && !route_forbids_fallback(route, status, &failure))
-            || retryable_route_failure(route, status, &failure, has_previous_response_id))
+    if (affinity_miss && failure.execution.certainty == ExecutionCertainty::NotSent)
+        || can_retry_http_rejection(
+            route.account_transport,
+            status,
+            &failure,
+            has_previous_response_id,
+            cache_write_rejected,
+        )
     {
         if affinity_miss {
             continuation.confirmed_response_missing = true;
-            runtime.invalidate_response_affinity(continuation.response_affinity_key.as_deref());
+            runtime.invalidate_response_affinity(continuation.ownership.affinity_key.as_deref());
             event.error_category = Some(error_codes::RESPONSE_AFFINITY_MISS.to_string());
         } else {
             apply_failure_state(&mut event, rejection_state);
         }
-        let step = retry_selection(runtime, retry, event, failure, selected_error_origin);
-        if affinity_miss && response_affinity_hit {
-            return FailureStep::Break;
-        }
-        return step;
+        record_retry_selection(runtime, retry, event, failure, selected_error_origin);
+        return if affinity_miss && response_affinity_hit {
+            FailureStep::Break
+        } else {
+            FailureStep::Continue
+        };
     }
     emit_usage(runtime, event);
     if !adapter_is_passthrough {
@@ -154,18 +162,13 @@ pub(super) fn settle_collected_rejection(
             request_id,
         ));
     }
-    let origin = selected_error_origin.for_category(failure.category);
-    let mut error_response = proxy_error_response(
+    FailureStep::Respond(proxy_route_rejection(
+        route,
         status,
         response_headers,
         &bytes,
-        origin,
-        failure.category,
-        Some(request_id),
-        failure.downstream_retry_advice(),
-    );
-    if route.account_id.is_some() {
-        relay_account_response_header(forwarded_headers, response_headers, &mut error_response);
-    }
-    FailureStep::Respond(error_response)
+        &failure,
+        request_id,
+        forwarded_headers,
+    ))
 }

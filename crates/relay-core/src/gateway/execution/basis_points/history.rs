@@ -1,7 +1,7 @@
 use super::catalog::client_tool_call_name;
 use super::codec::{encode_function_arguments, parse_function_arguments};
 use super::{TRANSPORT_TOOL, is_transport_tool};
-use crate::gateway::request::responses_item_has_ciphertext as has_item_ciphertext;
+use crate::gateway::request::{keep_visible_reasoning, responses_item_has_ciphertext};
 use crate::protocol::AdapterError;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -217,10 +217,10 @@ pub(super) fn translate_input_items_with_context(
                 // Preserve ciphertext on the first attempt for same-account
                 // continuity. Account recovery removes a rejected blob and its
                 // bound ID while retaining any visible summary.
-                if has_item_ciphertext(input_object.get("encrypted_content")) {
+                if responses_item_has_ciphertext(input_object.get("encrypted_content"))
+                    || keep_visible_reasoning(&mut input_item)
+                {
                     translated_items.push(input_item);
-                } else if let Some(visible_item) = visible_item_without_ciphertext(input_item) {
-                    translated_items.push(visible_item);
                 }
             }
             "additional_tools" | "tool_search_output" => {
@@ -246,30 +246,4 @@ pub(super) fn translate_input_items_with_context(
         items: translated_items,
         catalog,
     })
-}
-
-/// Drop a ciphertext blob and the id bound to it. Visible summary text stays.
-fn visible_item_without_ciphertext(mut item: Value) -> Option<Value> {
-    let kept = item.as_object_mut()?;
-    kept.remove("encrypted_content");
-    kept.remove("id");
-    has_visible_text(kept).then_some(item)
-}
-
-fn has_visible_text(item_object: &Map<String, Value>) -> bool {
-    text_list_has_content(item_object.get("summary"))
-        || text_list_has_content(item_object.get("content"))
-}
-
-fn text_list_has_content(content_value: Option<&Value>) -> bool {
-    content_value
-        .and_then(Value::as_array)
-        .is_some_and(|content_parts| {
-            content_parts.iter().any(|content_part| {
-                content_part
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .is_some_and(|text| !text.trim().is_empty())
-            })
-        })
 }

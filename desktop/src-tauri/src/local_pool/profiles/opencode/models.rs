@@ -1,7 +1,7 @@
 use serde_json::{Map, Value, json};
 use zenith_relay_core::{
-    CapabilityStatus, ModelEndpointCapability, ProtocolFeature, WireApi,
-    model_metadata::{ModelCapabilities, ModelMetadataCatalog},
+    ModelEndpointCapability, ProtocolFeature, WireApi,
+    model_metadata::ModelCapabilities,
     protocol::{ModelProtocolRoute, ModelSummary},
 };
 
@@ -10,9 +10,8 @@ fn capability_config(
     capabilities: &ModelCapabilities,
     levels: &[String],
     protocol: WireApi,
-    route_allows_images: bool,
+    images: bool,
 ) -> Value {
-    let images = route_allows_images && capabilities.attachment != Some(false);
     let input = capabilities
         .input_modalities
         .iter()
@@ -106,11 +105,12 @@ pub(super) fn model_config_for_protocol(
                             .map_or(capabilities.context_limit, |windows| windows.maximum_tokens),
                     );
             }
-            let capabilities = ModelProtocolRoute::capabilities_for_client(
+            let projection = ModelProtocolRoute::project_for_client(
                 &model.protocol_routes,
                 protocol,
                 &capabilities,
             )?;
+            let capabilities = &projection.capabilities;
             let levels = capabilities
                 .reasoning_effort_levels
                 .iter()
@@ -119,59 +119,36 @@ pub(super) fn model_config_for_protocol(
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            let images = model.protocol_routes.iter().any(|route| {
-                route.client_wire_api == protocol
-                    && super::protocols::supports_streaming(route)
-                    && route.features.get(&ProtocolFeature::Images)
-                        != Some(&CapabilityStatus::Unsupported)
-            });
             Some((
                 model.id.clone(),
-                capability_config(&model.id, &capabilities, &levels, protocol, images),
+                capability_config(
+                    &model.id,
+                    capabilities,
+                    &levels,
+                    protocol,
+                    !projection.is_unsupported(ProtocolFeature::Images),
+                ),
             ))
         })
         .collect()
 }
 
-pub(super) fn model_config_ids(
-    models: &[String],
-    metadata: &ModelMetadataCatalog,
-    protocol: WireApi,
-    endpoint_capabilities: &[ModelEndpointCapability],
-) -> Map<String, Value> {
-    models
-        .iter()
-        .filter(|model| !model.trim().is_empty())
-        .filter_map(|model| {
-            let endpoint = source_model_endpoint(model, protocol, endpoint_capabilities);
-            let capabilities = metadata.capabilities_for(model).for_route(endpoint);
-            if capabilities.streaming == Some(false) {
-                return None;
-            }
-            let images = capabilities
-                .protocol_features_for_route(endpoint)
-                .get(&ProtocolFeature::Images)
-                != Some(&CapabilityStatus::Unsupported);
-            let configured = capability_config(
-                model,
-                &capabilities,
-                &capabilities.reasoning_effort_levels,
-                protocol,
-                images,
-            );
-            Some((model.clone(), configured))
-        })
-        .collect()
-}
-
-pub(super) fn source_model_endpoint<'a>(
+pub(super) fn direct_model_config(
     model: &str,
+    reference: &ModelCapabilities,
     protocol: WireApi,
-    endpoint_capabilities: &'a [ModelEndpointCapability],
-) -> Option<&'a ModelEndpointCapability> {
-    let model = zenith_relay_core::model_id_key(model);
-    endpoint_capabilities.iter().find(|endpoint| {
-        endpoint.upstream_wire_api == protocol
-            && zenith_relay_core::model_id_key(&endpoint.model_id) == model
-    })
+    endpoint: Option<&ModelEndpointCapability>,
+) -> Option<Value> {
+    let projection = reference.project_route(endpoint);
+    let capabilities = &projection.capabilities;
+    if capabilities.streaming == Some(false) {
+        return None;
+    }
+    Some(capability_config(
+        model,
+        capabilities,
+        &capabilities.reasoning_effort_levels,
+        protocol,
+        !projection.is_unsupported(ProtocolFeature::Images),
+    ))
 }

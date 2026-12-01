@@ -1,6 +1,6 @@
 use super::super::tests::{cleanup, state};
 use super::*;
-use crate::local_pool::store::secret_store;
+use crate::local_pool::{error::ErrorCode, store::secret_store};
 use axum::{Json, Router, http::StatusCode, routing::get};
 use serde_json::json;
 use std::{
@@ -64,26 +64,26 @@ fn source_model_refresh_reports_unique_committed_changes_without_credentials() {
     previous.models = vec!["old".into(), "keep".into(), "keep".into()];
     let mut updated = previous.clone();
     updated.models = vec!["keep".into(), "new".into(), "new".into()];
-    let result = SourceModelRefresh::new(
+    let result = SourceCatalogRefresh::new(
         &previous.models,
-        updated,
+        &updated,
         SourceCatalogRefreshStatus::Partial,
     );
-    assert_eq!(result.summary.added_models, 1);
-    assert_eq!(result.summary.removed_models, 1);
+    assert_eq!(result.added_models, 1);
+    assert_eq!(result.removed_models, 1);
     assert_eq!(
-        serde_json::to_value(result.summary).unwrap(),
+        serde_json::to_value(result).unwrap(),
         json!({
             "sourceId": "synthetic-source", "status": "partial", "addedModels": 1, "removedModels": 1
         })
     );
-    let unchanged = SourceModelRefresh::new(
+    let unchanged = SourceCatalogRefresh::new(
         &previous.models,
-        previous.clone(),
+        &previous,
         SourceCatalogRefreshStatus::Manual,
     );
-    assert_eq!(unchanged.summary.added_models, 0);
-    assert_eq!(unchanged.summary.removed_models, 0);
+    assert_eq!(unchanged.added_models, 0);
+    assert_eq!(unchanged.removed_models, 0);
 }
 
 #[tokio::test]
@@ -212,7 +212,9 @@ async fn model_and_balance_reads_do_not_bypass_a_missing_source_proxy() {
     secret_store::save(&source.secret_ref, "synthetic-key").unwrap();
 
     for error in [
-        request_models(&state, &source.id, true).await.unwrap_err(),
+        request_model_refresh(&state, &source.id, true)
+            .await
+            .unwrap_err(),
         request_stats(&state, &source.id, true).await.unwrap_err(),
     ] {
         assert_eq!(error.code, ErrorCode::InvalidState);
@@ -331,7 +333,7 @@ async fn late_source_reads_cannot_commit_after_connection_or_catalog_changes() {
             let owner = state.clone();
             let reader = tokio::spawn(async move {
                 if kind == RefreshKind::Models {
-                    request_models(&owner, "synthetic-source", true)
+                    request_model_refresh(&owner, "synthetic-source", true)
                         .await
                         .map(|_| ())
                 } else {
@@ -468,10 +470,10 @@ async fn partial_catalog_refresh_preserves_failed_history_and_recovers_on_a_vali
     let refresh = request_model_refresh(&state, &source.id, true)
         .await
         .unwrap();
-    assert_eq!(refresh.summary.status, SourceCatalogRefreshStatus::Partial);
-    assert_eq!(refresh.summary.added_models, 1);
-    assert_eq!(refresh.summary.removed_models, 1);
-    let partial = refresh.source;
+    assert_eq!(refresh.status, SourceCatalogRefreshStatus::Partial);
+    assert_eq!(refresh.added_models, 1);
+    assert_eq!(refresh.removed_models, 1);
+    let partial = state.store().unwrap().source(&source.id).unwrap().clone();
     assert_eq!(partial.models, ["new-responses", "old-messages"]);
     assert_eq!(partial.protocol_bindings.len(), 2);
     assert_eq!(partial.last_test_status.as_deref(), Some("error"));
@@ -499,10 +501,10 @@ async fn partial_catalog_refresh_preserves_failed_history_and_recovers_on_a_vali
     let refresh = request_model_refresh(&state, &source.id, true)
         .await
         .unwrap();
-    assert_eq!(refresh.summary.status, SourceCatalogRefreshStatus::Complete);
-    assert_eq!(refresh.summary.added_models, 0);
-    assert_eq!(refresh.summary.removed_models, 1);
-    let recovered = refresh.source;
+    assert_eq!(refresh.status, SourceCatalogRefreshStatus::Complete);
+    assert_eq!(refresh.added_models, 0);
+    assert_eq!(refresh.removed_models, 1);
+    let recovered = state.store().unwrap().source(&source.id).unwrap().clone();
     assert_eq!(recovered.models, ["new-responses"]);
     assert_eq!(recovered.last_test_status.as_deref(), Some("ok"));
     assert!(recovered.last_error.is_none());
@@ -637,7 +639,10 @@ async fn paged_model_refresh_commits_only_after_every_page_is_valid() {
             .unwrap();
         secret_store::save(&source.secret_ref, "synthetic-key").unwrap();
         let before = state.store().unwrap().source(&source.id).unwrap().clone();
-        let updated = request_models(&state, &source.id, true).await.unwrap();
+        request_model_refresh(&state, &source.id, true)
+            .await
+            .unwrap();
+        let updated = state.store().unwrap().source(&source.id).unwrap().clone();
         if complete {
             assert_eq!(updated.last_test_status.as_deref(), Some("ok"));
             assert_eq!(updated.models, ["new-first", "new-second"]);
@@ -701,7 +706,10 @@ async fn malformed_or_failed_model_refresh_preserves_catalog_but_valid_empty_ref
             .unwrap();
         secret_store::save(&source.secret_ref, "synthetic-key").unwrap();
         let before = state.store().unwrap().source(&source.id).unwrap().clone();
-        let updated = request_models(&state, &source.id, true).await.unwrap();
+        request_model_refresh(&state, &source.id, true)
+            .await
+            .unwrap();
+        let updated = state.store().unwrap().source(&source.id).unwrap().clone();
         assert_eq!(updated.base_url, before.base_url);
         assert_eq!(updated.enabled, before.enabled);
         assert_eq!(updated.in_pool, before.in_pool);
@@ -771,7 +779,10 @@ async fn model_refresh_preserves_manual_endpoint_and_feature_exclusions_in_saved
             .upsert_source(source.clone())
             .unwrap();
         secret_store::save(&source.secret_ref, "synthetic-key").unwrap();
-        let updated = request_models(&state, &source.id, true).await.unwrap();
+        request_model_refresh(&state, &source.id, true)
+            .await
+            .unwrap();
+        let updated = state.store().unwrap().source(&source.id).unwrap().clone();
         assert_eq!(updated.last_test_status.as_deref(), Some("ok"));
         assert!(updated.last_error.is_none());
         assert_eq!(updated.models, vec!["test"]);
@@ -832,7 +843,7 @@ async fn manual_catalog_is_checked_after_waiting_for_the_configuration_owner() {
         .upsert_source(source.clone())
         .unwrap();
     let guard = state.setup_guard().await;
-    let mut reader = Box::pin(request_models(&state, &source.id, false));
+    let mut reader = Box::pin(request_model_refresh(&state, &source.id, false));
     assert!(futures_util::poll!(&mut reader).is_pending());
     source.last_test_status = Some("manual".into());
     state
@@ -841,7 +852,10 @@ async fn manual_catalog_is_checked_after_waiting_for_the_configuration_owner() {
         .upsert_source(source.clone())
         .unwrap();
     drop(guard);
-    assert_eq!(reader.await.unwrap(), source);
+    let refresh = reader.await.unwrap();
+    assert_eq!(refresh.status, SourceCatalogRefreshStatus::Manual);
+    assert_eq!((refresh.added_models, refresh.removed_models), (0, 0));
+    assert_eq!(state.store().unwrap().source(&source.id), Some(&source));
     let (_, fence) = state
         .store()
         .unwrap()

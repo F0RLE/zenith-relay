@@ -104,7 +104,7 @@ test("clearing unfinished search cancels its timer and keeps the current report"
   await expect(page.locator(".usage-request-table tbody tr")).toHaveCount(1);
 });
 
-test("leaving the request tab cancels a pending search without filtering aggregates", async ({ page }) => {
+test("leaving Usage cancels a pending search", async ({ page }) => {
   await page.clock.install();
   await installTauriMock(page, { locale: "en" });
   await page.goto("/");
@@ -112,11 +112,12 @@ test("leaving the request tab cancels a pending search without filtering aggrega
   await expect(page.locator(".usage-page")).toHaveAttribute("aria-busy", "false");
   await page.getByRole("button", { name: "More filters", exact: true }).click();
   await page.getByRole("textbox", { name: "Request ID", exact: true }).fill("req_synthetic_local");
-  await page.getByRole("tab", { name: "Models", exact: true }).click();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
   await page.clock.fastForward(1_000);
   expect(await searchedRequests(page)).toEqual([]);
-  await expect(page.locator(".usage-page")).toHaveAttribute("aria-busy", "false");
-  await page.getByRole("tab", { name: "Sends", exact: true }).click();
+  await page.getByRole("button", { name: "Usage", exact: true }).click();
   await page.clock.fastForward(300);
-  await expect.poll(() => searchedRequests(page)).toEqual(["req_synthetic_local"]);
+  await expect(page.locator(".usage-request-table tbody tr")).toHaveCount(1);
+  expect(await searchedRequests(page)).toEqual([]);
 });

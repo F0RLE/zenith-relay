@@ -201,6 +201,9 @@ impl RotationEngine {
                     && !runtime.candidate.draining
                     && runtime.candidate.auth == AuthState::Ready
                     && runtime.candidate.quota == pending.quota
+                    && !runtime
+                        .candidate
+                        .quota_limit_blocks(now_ms, self.quota_stale_after_ms)
                     && runtime
                         .candidate
                         .linked_quota_wait_until(now_ms, self.quota_stale_after_ms)

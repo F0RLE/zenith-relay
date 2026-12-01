@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatQuotaRemaining, formatSupplementalQuotaLabel, formatWindowDuration, isFastSupplementalQuota, quotaWindowLabel } from "../../../shared/frontend/quotaFormatting";
+import { formatQuotaRemaining, formatSupplementalQuotaLabel, formatWindowDuration, isFastSupplementalQuota, quotaLimitPresentation, quotaWindowLabel } from "../../../shared/frontend/quotaFormatting";
 
 const countTranslation = ((key: string, options?: { count?: number }) => `${key}:${options?.count ?? ""}`) as never;
 
@@ -13,6 +13,18 @@ describe("quota formatting", () => {
   test("formats remaining quota as a percentage without inventing unknown values", () => {
     expect(formatQuotaRemaining(7_500, "en-US")).toBe("75%");
     expect(formatQuotaRemaining(null, "en-US")).toBe("—");
+  });
+
+  test("only a current quota reading at or beyond the limit reaches it", () => {
+    expect(quotaLimitPresentation(4_250, 5_751, "en-US")).toEqual({
+      limited: true, reached: false, percent: "42.5%",
+    });
+    expect(quotaLimitPresentation(4_250, 5_750, "en-US").reached).toBeTrue();
+    expect(quotaLimitPresentation(4_250, null, "en-US").reached).toBeFalse();
+    expect(quotaLimitPresentation(0, 10_000, "en-US").reached).toBeTrue();
+    expect(quotaLimitPresentation(10_000, 0, "en-US")).toEqual({
+      limited: false, reached: false, percent: "100%",
+    });
   });
 
   test("does not round reported quota windows up to a larger unit", () => {

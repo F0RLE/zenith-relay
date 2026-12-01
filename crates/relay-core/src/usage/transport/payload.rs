@@ -222,21 +222,14 @@ impl RequestPayloadDiagnostics {
 impl ExecutorRoute {
     pub(crate) fn observe_websocket_reuse(&mut self) {
         self.observe_websocket_dispatch(None);
-        if let Some(transport) = self
-            .routing
-            .as_mut()
-            .and_then(|routing| routing.transport.as_mut())
-        {
+        if let Some(transport) = self.attempt.transport_mut() {
             transport.connection_reused = Some(true);
         }
     }
 
     pub(crate) fn observe_http_payload(&mut self, response: &reqwest::Response) {
-        if let Some(transport) = self
-            .routing
-            .as_mut()
-            .and_then(|routing| routing.transport.as_mut())
-        {
+        let client_transport = self.attempt.client_transport;
+        if let Some(transport) = self.attempt.transport_mut() {
             if let Some(socket) = response
                 .extensions()
                 .get::<crate::runtime::siwc_socket::SocketDiagnostics>()
@@ -250,7 +243,7 @@ impl ExecutorRoute {
                     transport.session_wait_ms = None;
                     transport.connection_reset_reason = None;
                     transport.response_format = None;
-                    transport.fallback_reason = (self.client_transport
+                    transport.fallback_reason = (client_transport
                         == crate::UsageTransport::Websocket)
                         .then_some(super::TransportFallbackReason::ExistingHttpBridge);
                 }
@@ -265,11 +258,7 @@ impl ExecutorRoute {
     }
 
     pub(crate) fn observe_websocket_payload(&mut self, payload: &str) {
-        if let Some(transport) = self
-            .routing
-            .as_mut()
-            .and_then(|routing| routing.transport.as_mut())
-        {
+        if let Some(transport) = self.attempt.transport_mut() {
             transport.request_payload = Some(RequestPayloadDiagnostics::identity(
                 payload.as_bytes(),
                 transport.mode,

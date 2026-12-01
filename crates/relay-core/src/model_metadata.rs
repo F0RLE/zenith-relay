@@ -19,6 +19,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+pub use capabilities::RouteCapabilityProjection;
 pub(crate) use display_projection::DisplayProjection;
 pub use export::{MODEL_CATALOG_SCHEMA, PublicModelCatalog, PublicModelCatalogEntry};
 pub use loader::{ModelMetadataCatalogLoader, ModelMetadataError};

@@ -1,8 +1,7 @@
 use super::{
     ChatGptAccountExecutor, GatewayRuntimeOptions, PassiveQuotaState, RuntimeHttpClients,
     RuntimeKey, RuntimeSource, RuntimeSourceState, all_native_wire_apis,
-    client_wire_apis_to_native, model_rules, normalize_client_wire_api, normalize_prefix,
-    normalized_set,
+    client_wire_apis_to_native, normalize_client_wire_api, normalize_prefix, normalized_set,
 };
 use super::{
     GatewayRuntime, LocalGatewayKey, NEXT_ACTIVITY_RUNTIME_ID, ProviderSource, RuntimeControl,
@@ -11,8 +10,8 @@ use super::{
 use crate::protocol::ClientWireApi;
 use crate::providers::chatgpt::{RuntimeChatGptAccount, RuntimeChatGptAuth};
 use crate::{
-    CandidateHealth, CandidateKind, CandidateQuota, CandidateScope, Error, ModelRegistry,
-    ModelRules, PoolScheduler, Result, RuntimeCandidate, RuntimeMixedLocalKey, SourceConnector,
+    CandidateScope, Error, ModelRegistry, ModelRules, PoolScheduler, Result, RuntimeMixedLocalKey,
+    SourceConnector,
 };
 use ring::{hmac, rand::SystemRandom};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -32,6 +31,7 @@ pub(super) enum ReachabilityRequirement {
     AllowUnroutable,
 }
 
+#[derive(Default)]
 pub(super) struct AccountRuntimeParts {
     pub(super) executors: BTreeMap<String, ChatGptAccountExecutor>,
     pub(super) passive_quotas: BTreeMap<String, PassiveQuotaState>,

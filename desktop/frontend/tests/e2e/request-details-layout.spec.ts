@@ -29,6 +29,8 @@ for (const locale of ["ru", "en"] as const) {
         const metrics = dialog.locator(".request-details-metrics");
         await expect(metrics).toHaveAccessibleName(ru ? "Показатели запроса" : "Request metrics");
         await expect(metrics.locator("dt")).toHaveCount(4);
+        expect(await metrics.locator("dt, dd").evaluateAll((els) =>
+          els.every((el) => getComputedStyle(el).textAlign === "center"))).toBe(true);
         const top = (await metrics.boundingBox())!;
         const table = (await ledger.boundingBox())!;
         expect(table.y).toBeGreaterThan(top.y + top.height);

@@ -98,6 +98,8 @@ fn account_summary(in_pool: bool, models: &[&str]) -> AccountSummary {
         purchase_cost_micro_usd: None,
         subscription: Subscription::default(),
         quota: QuotaSnapshot::default(),
+        quota_limit_source_account_id: None,
+        quota_limit_controls: Vec::new(),
         quota_refresh_status: QuotaRefreshStatus::default(),
         refresh_state: AccountRefreshState::default(),
         secret_available: true,

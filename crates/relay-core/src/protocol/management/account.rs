@@ -2,7 +2,7 @@ use super::{AccountRoutingBlockReason, OperationalStatus, ProxyMode, QuotaRefres
 use crate::{
     ApiEquivalentSummary,
     accounts::AccountAuthState,
-    quota::{QuotaSnapshot, Subscription},
+    quota::{AccountQuotaLimitControl, QuotaSnapshot, Subscription},
     scheduler::refresh::RefreshFreshness,
 };
 use serde::{Deserialize, Serialize};
@@ -105,6 +105,11 @@ pub struct AccountSummary {
     pub purchase_cost_micro_usd: Option<u64>,
     pub subscription: Subscription,
     pub quota: QuotaSnapshot,
+    /// The linked reader whose displayed windows the selected route's controls use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_limit_source_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_limit_controls: Vec<AccountQuotaLimitControl>,
     #[serde(default)]
     pub quota_refresh_status: QuotaRefreshStatus,
     /// Quota and model evidence remain independent of account auth/health.

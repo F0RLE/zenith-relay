@@ -19,8 +19,8 @@ pub(super) use background::{CODEX_MEMORY_DISABLED_MESSAGE, codex_background_requ
 pub(super) use dispatch::{chat_completions, gemini, interactions, messages, responses};
 pub(super) use responses_items::{
     ResponsesToolHistory, contains_tool_call_output, has_unpaired_responses_output,
-    remove_unpaired_responses_tool_call, repair_legacy_responses_call_ids, response_tool_call_ids,
-    responses_item_has_ciphertext,
+    keep_visible_reasoning, remove_unpaired_responses_tool_call, repair_legacy_responses_call_ids,
+    response_tool_call_ids, responses_item_has_ciphertext,
 };
 pub(super) use routing::{
     candidate_protocols, chat_request_has_supported_content, request_id, requested_reasoning_effort,
@@ -54,7 +54,7 @@ pub(in crate::gateway) use codex_reasoning::normalize_codex_reasoning_placeholde
 pub(in crate::gateway) use normalization::coerce_responses_input_array;
 pub(super) use normalization::{
     ServiceTierPolicy, apply_account_prompt_cache_key, normalize_account_request,
-    normalize_compact_account_request, responses_lite_parallel_tool_calls_valid,
+    normalize_compact_account_request, validate_responses_lite_parallel_tool_calls,
 };
 #[cfg(test)]
 pub(super) use normalization::{apply_default_service_tier_if_missing, request_service_tier};

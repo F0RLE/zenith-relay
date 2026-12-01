@@ -66,15 +66,8 @@ fn diagnostic_root(args: &[std::ffi::OsString]) -> Result<Option<&Path>, &'stati
 
 async fn compare(root: &Path) -> Result<serde_json::Value, &'static str> {
     let metadata = std::fs::symlink_metadata(root).map_err(|_| "data_root_unavailable")?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+    if !metadata.is_dir() || crate::files::is_link_or_reparse_point(&metadata) {
         return Err("data_root_unsafe");
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return Err("data_root_unsafe");
-        }
     }
     let vault_root = StoragePaths::from_root(root).vault_root();
     let pool = ProxyPool::load_read_only(&vault_root).map_err(|_| "proxy_pool_unavailable")?;

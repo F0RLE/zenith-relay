@@ -1,3 +1,4 @@
+use super::super::super::state::HistoryResetAffinity;
 use super::super::prelude::*;
 use super::super::recovery::replay_native_on_selected_route;
 use super::{CollectedRejection, FailureStep};
@@ -26,12 +27,7 @@ pub(super) fn try_repair(
     let local_key_id = rejection.local_key_id;
     let route = rejection.route;
     if carry.adapter_is_passthrough
-        && (continuation.repairs.repair_legacy_tool_links(
-            request,
-            || status.is_client_error() && responses_tool_call_links_rejected(bytes),
-            &mut continuation.has_unpaired_tool_output,
-            &mut continuation.requires_affinity_owner,
-        ) || continuation.repairs.repair_item_ids(request, bytes))
+        && continuation.repair_http_identifiers(request, bytes, status.is_client_error())
     {
         return Ok(Some(Repair::Identifiers));
     }
@@ -61,49 +57,39 @@ pub(super) fn try_repair(
                 HistoryStream::FromRequest,
             )
         {
-            continuation.clear_materialized();
+            continuation.ownership.clear_materialized();
             return Ok(Some(Repair::History));
         }
     }
     if carry.allow_previous_response_reset
         && !continuation.repairs.model_switch_reset
-        && reset_materialized_continuation(
-            &mut ContinuationReset {
-                attempted: &mut continuation.repairs.model_switch_reset,
-                response_affinity_key: &mut continuation.response_affinity_key,
-                requires_affinity_owner: &mut continuation.requires_affinity_owner,
-            },
-            recoverable_response_model_switch(
-                status,
-                failure.category,
-                carry.has_previous_response_id,
-                continuation.has_unpaired_tool_output,
-                bytes,
-            ),
+        && recoverable_response_model_switch(
+            status,
+            failure.category,
+            carry.has_previous_response_id,
+            continuation.ownership.has_unpaired_tool_output,
+            bytes,
+        )
+        && continuation.reset_materialized_history(
             runtime,
             local_key_id,
             request,
             carry.resolved_model,
+            HistoryResetAffinity::Release,
         )
     {
         return Ok(Some(Repair::ModelSwitch));
     }
-    // An explicit account rejection permits one cleanup retry. Compaction
-    // blocks this repair; visible summaries remain.
     if route.account_id.is_some()
-        && failure.category == error_codes::UPSTREAM_ENCRYPTED_CONTENT_INVALID
-        && continuation
-            .repairs
-            .repair_encrypted_context(request, bytes)
-    {
-        bind_encrypted_context_repair_owner(
-            &mut continuation.repairs,
-            &mut continuation.response_affinity_key,
-            &mut continuation.requires_affinity_owner,
+        && continuation.repair_encrypted_history(
             runtime,
             rejection.request_id,
             &route.candidate_id,
-        );
+            request,
+            failure.category,
+            bytes,
+        )
+    {
         return Ok(Some(Repair::History));
     }
     Ok(None)

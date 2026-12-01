@@ -1,6 +1,6 @@
 use super::{
     MAX_MODELS_DEV_JSON_BYTES, ModelCapabilities, ModelMetadata, ModelMetadataCatalog,
-    ModelMetadataError,
+    ModelMetadataError, RouteCapabilityProjection,
     display_projection::sort_and_merge_models,
     order, parsing,
     provenance::{OriginFormat, SourceRevisions},
@@ -47,12 +47,37 @@ impl ModelMetadataCatalog {
         route: Option<&crate::ModelEndpointCapability>,
         catalog_entry: &mut Value,
     ) {
-        let capabilities = self.capabilities_for(model).for_route(route);
-        capabilities.apply_to_codex(catalog_entry);
-        if capabilities
-            .protocol_features_for_route(route)
-            .get(&crate::ProtocolFeature::Images)
-            == Some(&crate::CapabilityStatus::Unsupported)
+        let projection = self.capabilities_for(model).project_route(route);
+        self.apply_codex_route_metadata(model, route, &projection, catalog_entry);
+    }
+
+    /// Project a direct API card and return the same route's limits.
+    pub fn project_direct_codex_route(
+        &self,
+        model: &str,
+        route: Option<&crate::ModelEndpointCapability>,
+        catalog_entry: &mut Value,
+    ) -> Option<crate::ModelTokenLimits> {
+        let projection = self.capabilities_for(model).project_route(route);
+        let capabilities = &projection.capabilities;
+        if capabilities.streaming == Some(false) {
+            return None;
+        }
+        catalog_entry["display_name"] = Value::String(self.codex_display_name(model));
+        self.apply_codex_route_metadata(model, route, &projection, catalog_entry);
+        crate::publish_routed_codex_context(catalog_entry, capabilities.context_limit);
+        Some(capabilities.token_limits())
+    }
+
+    fn apply_codex_route_metadata(
+        &self,
+        model: &str,
+        route: Option<&crate::ModelEndpointCapability>,
+        projection: &RouteCapabilityProjection,
+        catalog_entry: &mut Value,
+    ) {
+        projection.capabilities.apply_to_codex(catalog_entry);
+        if projection.is_unsupported(crate::ProtocolFeature::Images)
             && let Some(modalities) = catalog_entry
                 .get_mut("input_modalities")
                 .and_then(Value::as_array_mut)

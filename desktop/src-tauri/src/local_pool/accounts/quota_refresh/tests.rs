@@ -12,16 +12,6 @@ fn successful_refresh_only_clears_credential_owned_error_codes() {
 }
 
 #[test]
-fn stale_authorization_failure_never_wins_over_a_newer_token_snapshot() {
-    let failed = TokenSet::new("access", Some("refresh".into()), None, None, 100, 7).unwrap();
-
-    assert!(!persisted_token_generation_is_newer(7, Some(100), &failed));
-    assert!(persisted_token_generation_is_newer(8, Some(1), &failed));
-    assert!(persisted_token_generation_is_newer(7, Some(101), &failed));
-    assert!(!persisted_token_generation_is_newer(6, Some(999), &failed));
-}
-
-#[test]
 fn model_refresh_preparation_errors_have_stable_codes() {
     assert_eq!(
         model_refresh_error_kind(ErrorCode::GatewayUnavailable),

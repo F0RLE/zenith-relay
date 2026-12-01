@@ -1,4 +1,5 @@
 use super::{AccountSummary, SourceSummary};
+use crate::model_metadata::{ModelCapabilities, RouteCapabilityProjection};
 use crate::{
     CapabilityStatus, MessagesReasoningMode, ModelRules, ProtocolFeature, SourceAdapter, WireApi,
 };
@@ -24,14 +25,20 @@ pub struct ModelProtocolRoute {
 }
 
 impl ModelProtocolRoute {
+    pub fn supports_streaming(&self) -> bool {
+        SourceAdapter::between(self.client_wire_api, self.upstream_wire_api).is_some()
+            && self.features.get(&ProtocolFeature::Streaming)
+                != Some(&CapabilityStatus::Unsupported)
+    }
+
     /// Combine only executable streaming alternatives for the selected client.
     /// The reference remains authoritative for explicit model-wide exclusions.
-    pub fn capabilities_for_client(
+    pub fn project_for_client(
         routes: &[Self],
         client: WireApi,
-        reference: &crate::model_metadata::ModelCapabilities,
-    ) -> Option<crate::model_metadata::ModelCapabilities> {
-        projection::capabilities_for_client(routes, client, reference)
+        reference: &ModelCapabilities,
+    ) -> Option<RouteCapabilityProjection> {
+        projection::project_for_client(routes, client, reference)
     }
 
     pub(super) fn project_reasoning(&mut self, fallback: &[String]) {

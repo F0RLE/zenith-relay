@@ -2,7 +2,7 @@ use super::super::errors::{AttemptFailure, api_error_with_origin_and_category, c
 use super::super::now_ms;
 use super::super::request::request_id;
 use super::{IMAGE_PROTOCOLS, ImageEndpoint, PreparedImageRequest};
-use crate::runtime::{AdmissionRoute, AuthenticatedKey};
+use crate::runtime::{AdmissionRoute, AuthenticatedKey, RouteAttemptContext};
 use crate::{ErrorOrigin, GatewayRuntime};
 use attempt::SelectedImageRoute;
 use attempt::run_selected_attempt;
@@ -49,21 +49,7 @@ async fn execute_attempts(
     request_id: &str,
     budget: &crate::scheduler::rotation::SharedRequestBudget,
 ) -> Response<Body> {
-    budget.retain_input_bytes(
-        prepared
-            .input_images
-            .iter()
-            .map(String::capacity)
-            .fold(
-                prepared.raw_body.len().saturating_add(
-                    crate::gateway::request_body::retained_object_bytes(&prepared.fields),
-                ),
-                usize::saturating_add,
-            )
-            .saturating_add(prepared.mask_image.as_ref().map_or(0, String::capacity))
-            .saturating_mul(3)
-            .saturating_add(16 * 1024),
-    );
+    budget.retain_input_bytes(prepared.retained_request_bytes());
     let mut tried = HashSet::new();
     let mut last_failure = None;
     let mut last_failure_origin = ErrorOrigin::Relay;
@@ -96,9 +82,12 @@ async fn execute_attempts(
         ) else {
             continue;
         };
-        route.half_open_probe = selected.half_open_probe;
-        route.routing = Some(selected.diagnostics);
-        route.client_context_id = prepared.client_context_id.clone();
+        route.attempt = RouteAttemptContext::selected(
+            selected.half_open_probe,
+            selected.diagnostics,
+            crate::UsageTransport::Http,
+            prepared.client_context_id.as_deref(),
+        );
         if let Some(started) = selection_started {
             runtime.record_request_selection(request_id, started);
         }

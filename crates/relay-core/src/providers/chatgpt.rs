@@ -15,7 +15,7 @@ pub(crate) use siwc::{prepare_siwc_request, sanitize_siwc_headers, validate_siwc
 pub use siwc_registration::{SIWC_ISSUER, SiwcRegistration, valid_siwc_client_id};
 mod token_errors;
 
-use futures_util::StreamExt;
+use crate::{Error, transport::collect_stream_limited};
 use reqwest::header::{HeaderValue, InvalidHeaderValue};
 
 pub use agent_identity::{
@@ -32,7 +32,6 @@ pub use codex_release::{
     CODEX_RELEASE_REFRESH_INTERVAL, CODEX_RELEASES_API_URL, CodexRelease, CodexReleaseError,
     refresh_codex_client_release,
 };
-pub(crate) use models::normalize_basis_points_reasoning_effort;
 pub use models::{
     AccountModelsClient, AccountModelsDiscovery, BasisPointsCatalogDiagnostics,
     BasisPointsModelAccess, BasisPointsModelDiagnostic, BasisPointsModelOutcome,
@@ -40,6 +39,7 @@ pub use models::{
     ModelDiscoveryFailureCode, basis_points_access_url, parse_basis_points_model_access,
     parse_basis_points_model_access_with_diagnostics,
 };
+pub(crate) use models::{BasisPointsModel, normalize_basis_points_reasoning_effort};
 pub use oauth::{
     BASIS_POINTS_OAUTH_CLIENT_ID, BASIS_POINTS_OAUTH_REDIRECT_URI, CODEX_OAUTH_CLIENT_ID,
     OAuthClientKind, SIWC_BOOTSTRAP_CLIENT_ID, SIWC_RESOURCE,
@@ -124,27 +124,34 @@ pub(super) async fn collect_response_body(
     response: reqwest::Response,
     limit: usize,
 ) -> std::result::Result<Vec<u8>, ResponseBodyError> {
-    let mut response_bytes = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| {
-            if error.is_timeout() {
-                ResponseBodyError::Timeout
-            } else {
-                ResponseBodyError::Transport
-            }
-        })?;
-        if response_bytes.len().saturating_add(chunk.len()) > limit {
-            return Err(ResponseBodyError::TooLarge);
-        }
-        response_bytes.extend_from_slice(&chunk);
-    }
-    Ok(response_bytes)
+    collect_stream_limited(response, limit)
+        .await
+        .map_err(|error| match error {
+            Error::UpstreamBodyTooLarge => ResponseBodyError::TooLarge,
+            Error::Upstream(error) if error.is_timeout() => ResponseBodyError::Timeout,
+            _ => ResponseBodyError::Transport,
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
+
+    #[tokio::test]
+    async fn provider_body_read_distinguishes_timeout_from_transport_failure() {
+        for (kind, expected) in [
+            (io::ErrorKind::TimedOut, ResponseBodyError::Timeout),
+            (io::ErrorKind::ConnectionReset, ResponseBodyError::Transport),
+        ] {
+            let body = reqwest::Body::wrap_stream(futures_util::stream::iter([
+                Ok("partial"),
+                Err(io::Error::from(kind)),
+            ]));
+            let response = axum::http::Response::new(body).into();
+            assert_eq!(collect_response_body(response, 8).await, Err(expected));
+        }
+    }
 
     #[test]
     fn access_tokens_are_bounded_and_header_safe() {

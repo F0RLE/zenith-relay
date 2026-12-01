@@ -1,62 +1,46 @@
 use super::*;
 
-pub(super) fn reconcile_pending_catalog_state(
-    backup_path: &Path,
-    backup_bytes: &mut Option<Vec<u8>>,
-    backup: &mut ProfileBackup,
-    catalog_bytes: &Option<Vec<u8>>,
-) -> Result<()> {
-    let Some(pending_hash) = backup.managed_model_catalog_pending_hash.clone() else {
-        return Ok(());
-    };
-    let current_hash = catalog_bytes.as_deref().map(bytes_hash);
-    let stable_hash = backup.managed_model_catalog_hash.clone();
-    if current_hash.as_deref() == Some(pending_hash.as_str()) {
-        backup.managed_model_catalog_hash = Some(pending_hash);
-        backup.managed_model_catalog_pending_hash = None;
-    } else if current_hash == stable_hash || (stable_hash.is_none() && catalog_bytes.is_none()) {
-        backup.managed_model_catalog_pending_hash = None;
-    } else {
-        return Err(profile_restore_blocked());
-    }
-    let updated = serialize_backup(backup)?;
-    replace_if_unchanged(backup_path, backup_bytes, &updated)?;
-    *backup_bytes = Some(updated.into_bytes());
-    Ok(())
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CatalogOwnership {
+    Verified,
+    ExternalEdit,
+    InvalidMetadata,
+    Unverified,
 }
 
-pub(super) fn valid_managed_model_catalog(
+pub(super) fn managed_catalog_ownership(
     backup: &ProfileBackup,
     expected_catalog_path: &Path,
-    catalog_bytes: &Option<Vec<u8>>,
-) -> bool {
+    catalog_bytes: Option<&[u8]>,
+) -> CatalogOwnership {
     if !valid_managed_model_catalog_metadata(backup, expected_catalog_path, catalog_bytes) {
-        return false;
+        return CatalogOwnership::InvalidMetadata;
     }
-    if backup.managed_model_catalog_path.is_none() {
-        return true;
+    if backup.managed_model_catalog_path.is_none()
+        || (catalog_bytes.is_none()
+            && (backup.restore_pending || backup.managed_model_catalog_pending_remove))
+    {
+        return CatalogOwnership::Verified;
     }
-    if backup.restore_pending && catalog_bytes.is_none() {
-        return true;
+    let current_hash = catalog_bytes.map(bytes_hash);
+    let stable_hash = backup.managed_model_catalog_hash.as_deref();
+    let pending_hash = backup.managed_model_catalog_pending_hash.as_deref();
+    if current_hash.as_deref() == stable_hash
+        || pending_hash.is_some_and(|hash| current_hash.as_deref() == Some(hash))
+    {
+        CatalogOwnership::Verified
+    } else if catalog_bytes.is_some() && (stable_hash.is_some() || pending_hash.is_some()) {
+        // Restore can leave an externally edited file alone; refresh cannot replace it.
+        CatalogOwnership::ExternalEdit
+    } else {
+        CatalogOwnership::Unverified
     }
-    let current_hash = catalog_bytes.as_deref().map(bytes_hash);
-    let stable_valid = match backup.managed_model_catalog_hash.as_deref() {
-        Some(hash) => current_hash.as_deref() == Some(hash),
-        None => catalog_bytes.is_none(),
-    };
-    let pending_valid = backup
-        .managed_model_catalog_pending_hash
-        .as_deref()
-        .is_some_and(|hash| current_hash.as_deref() == Some(hash));
-    let pending_remove_valid =
-        backup.managed_model_catalog_pending_remove && catalog_bytes.is_none();
-    stable_valid || pending_valid || pending_remove_valid
 }
 
 fn valid_managed_model_catalog_metadata(
     backup: &ProfileBackup,
     expected_catalog_path: &Path,
-    catalog_bytes: &Option<Vec<u8>>,
+    catalog_bytes: Option<&[u8]>,
 ) -> bool {
     if backup
         .managed_model_catalog_hash
@@ -78,29 +62,6 @@ fn valid_managed_model_catalog_metadata(
             && catalog_bytes.is_none();
     };
     portable_path_value(recorded_catalog_path) == portable_path_string(expected_catalog_path)
-}
-
-/// A known Relay catalog path contains bytes not written by the current or
-/// interrupted attach. It is not a corrupt backup: restore may leave the file
-/// alone, while attach/refresh must still refuse to replace it.
-pub(super) fn externally_changed_managed_model_catalog(
-    backup: &ProfileBackup,
-    expected_catalog_path: &Path,
-    catalog_bytes: &Option<Vec<u8>>,
-) -> bool {
-    if !valid_managed_model_catalog_metadata(backup, expected_catalog_path, catalog_bytes)
-        || backup.managed_model_catalog_path.is_none()
-        || (backup.managed_model_catalog_hash.is_none()
-            && backup.managed_model_catalog_pending_hash.is_none())
-    {
-        return false;
-    }
-    let Some(catalog_bytes) = catalog_bytes.as_deref() else {
-        return false;
-    };
-    let current_hash = bytes_hash(catalog_bytes);
-    backup.managed_model_catalog_hash.as_deref() != Some(current_hash.as_str())
-        && backup.managed_model_catalog_pending_hash.as_deref() != Some(current_hash.as_str())
 }
 
 pub(super) fn managed_model_catalog_path(backup_root: &Path) -> Result<PathBuf> {
@@ -174,6 +135,39 @@ pub(super) struct LocalBackupSnapshot {
     pub(super) path: PathBuf,
     pub(super) bytes: Option<Vec<u8>>,
     pub(super) backup: ProfileBackup,
+    pub(super) catalog_path: PathBuf,
+    pub(super) catalog_bytes: Option<Vec<u8>>,
+    pub(super) catalog_ownership: CatalogOwnership,
+}
+
+impl LocalBackupSnapshot {
+    pub(super) fn reconcile_pending_catalog(&mut self) -> Result<()> {
+        let Some(pending_hash) = self.backup.managed_model_catalog_pending_hash.as_deref() else {
+            return Ok(());
+        };
+        let current_hash = read_optional_bytes(&self.catalog_path)?
+            .as_deref()
+            .map(bytes_hash);
+        if current_hash.as_deref() == Some(pending_hash) {
+            self.backup.managed_model_catalog_hash =
+                self.backup.managed_model_catalog_pending_hash.take();
+        } else if current_hash.as_deref() == self.backup.managed_model_catalog_hash.as_deref() {
+            self.backup.managed_model_catalog_pending_hash = None;
+        } else {
+            return Err(profile_restore_blocked());
+        }
+        let updated = serialize_backup(&self.backup)?;
+        replace_if_unchanged(&self.path, &self.bytes, &updated)?;
+        self.bytes = Some(updated.into_bytes());
+        // Recheck ownership after committing recovery metadata.
+        self.catalog_bytes = read_optional_bytes(&self.catalog_path)?;
+        self.catalog_ownership = managed_catalog_ownership(
+            &self.backup,
+            &self.catalog_path,
+            self.catalog_bytes.as_deref(),
+        );
+        Ok(())
+    }
 }
 
 pub(super) fn local_backup(codex_home: &Path, backup_root: &Path) -> Result<Option<ProfileBackup>> {
@@ -218,6 +212,8 @@ pub(super) fn local_backup_snapshot(
         (None, None) => true,
         _ => false,
     };
+    let catalog_ownership =
+        managed_catalog_ownership(&backup, &catalog_path, catalog_bytes.as_deref());
     let invalid_reason = if backup.version != 1 {
         Some("unsupported backup version")
     } else if backup.managed_key_hash.len() != 64 {
@@ -226,18 +222,16 @@ pub(super) fn local_backup_snapshot(
         Some("missing managed gateway address")
     } else if !oauth_metadata_valid {
         Some("invalid OAuth ownership metadata")
-    } else if !valid_managed_model_catalog(&backup, &catalog_path, &catalog_bytes)
-        && !externally_changed_managed_model_catalog(&backup, &catalog_path, &catalog_bytes)
-    {
-        Some(
-            if valid_managed_model_catalog_metadata(&backup, &catalog_path, &catalog_bytes) {
-                "managed model catalog is missing or cannot be verified"
-            } else {
-                "invalid managed model catalog reference or fingerprint"
-            },
-        )
     } else {
-        None
+        match catalog_ownership {
+            CatalogOwnership::Verified | CatalogOwnership::ExternalEdit => None,
+            CatalogOwnership::InvalidMetadata => {
+                Some("invalid managed model catalog reference or fingerprint")
+            }
+            CatalogOwnership::Unverified => {
+                Some("managed model catalog is missing or cannot be verified")
+            }
+        }
     };
     if let Some(reason) = invalid_reason {
         return Err(LocalPoolError::new(
@@ -249,6 +243,9 @@ pub(super) fn local_backup_snapshot(
         path: backup_path,
         bytes: backup_snapshot,
         backup,
+        catalog_path,
+        catalog_bytes,
+        catalog_ownership,
     }))
 }
 

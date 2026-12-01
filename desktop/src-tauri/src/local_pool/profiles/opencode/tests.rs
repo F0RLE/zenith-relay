@@ -220,13 +220,16 @@ fn model_capabilities_are_shared_by_pool_and_direct_source_configs() {
     zenith_relay_core::protocol::apply_model_metadata(&mut models, &metadata);
     models[0].protocol_routes[0].reasoning_efforts = vec!["low".into(), "high".into()];
     let pooled = responses_models(&models);
-    let direct = super::model_config_ids(
-        &["text-only".into(), "unknown".into()],
-        &metadata,
-        WireApi::Responses,
-        &[],
+    let mut direct = Map::new();
+    let mut source = source(Vec::new());
+    source.models = vec!["text-only".into(), "unknown".into()];
+    protocols::apply_source(&mut direct, &source, "synthetic", &metadata, true).unwrap();
+    assert_eq!(
+        direct["providers"][PROVIDER_ID]["models"]
+            .as_object()
+            .unwrap(),
+        &pooled
     );
-    assert_eq!(pooled, direct);
     assert_eq!(
         pooled["text-only"]["capabilities"]["input"],
         json!(["text"])

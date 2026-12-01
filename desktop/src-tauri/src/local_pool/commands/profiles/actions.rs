@@ -51,7 +51,7 @@ pub async fn launch_codex_source(
         .source(&source_id)
         .cloned()
         .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "source not found"))?;
-    let response_models = validate_direct_source(&source_record)?;
+    let catalog_input = DirectCodexCatalog::from_source(&source_record)?;
     let api_key = load_direct_source_api_key(
         &source_record.base_url,
         &source_record.secret_ref,
@@ -60,44 +60,21 @@ pub async fn launch_codex_source(
         secret_store::save,
     )?;
     let profile_dir = default_codex_home();
-    let catalog = codex::direct_source_model_catalog_with_capabilities(
-        &profile_dir,
-        &response_models,
-        &state.model_metadata_catalog(),
-        &source_record
-            .protocol_config
-            .effective_capabilities(&source_record.base_url, &source_record.models),
-    )?;
-    if catalog.is_none() {
-        return Err(LocalPoolError::new(
-            ErrorCode::Conflict,
-            "source has no compatible text models",
-        )
-        .into());
-    }
-    let catalog = match catalog {
-        Some(catalog) => Some(super::catalog::context_catalog(&state, &catalog)?),
-        None => None,
-    };
+    let catalog = catalog_input.prepare(&state, &profile_dir, CodexCatalogPurpose::Attach)?;
     let stopped = stop_codex_and_sync_account(&state).await?;
-    let attach_result = with_chatgpt_context(&state, &profile_dir, || {
-        let history_backup = synchronize_history_for_command(
-            &state,
-            &profile_dir,
-            CodexHistoryProvider::LocalGateway,
-        )?;
-        let profile_attach_result = codex::attach_with_catalog(
-            &profile_dir,
-            &state.profile_backup_root(),
-            &source_record.id,
-            &source_record.base_url,
-            &api_key,
-            catalog.as_deref().expect("validated direct source catalog"),
-        )
-        .map(|binding| ProfileActivation { binding })
-        .map_err(Into::into);
-        rollback_history_on_error(&state, history_backup.as_deref(), profile_attach_result)
-    });
+    let attach_result = attach_codex_gateway_with_history(
+        &state,
+        &profile_dir,
+        &source_record.id,
+        &source_record.base_url,
+        &api_key,
+        codex::GatewayAttachOptions {
+            catalog,
+            bound_oauth: None,
+            supports_websockets: true,
+        },
+    )
+    .map(|binding| ProfileActivation { binding });
     let activation_result =
         restart_codex_after_failed_change(stopped, attach_result, launch_codex_with_profile);
     if activation_result.is_ok() {

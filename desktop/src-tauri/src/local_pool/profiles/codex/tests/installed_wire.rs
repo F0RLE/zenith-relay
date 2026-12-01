@@ -190,6 +190,7 @@ fn installed_codex_completes_gateway_tool_cycle() {
     )
     .unwrap()
     .expect("generated fixture catalog");
+    let catalog = super::catalog::serialize_model_catalog(&catalog.models).unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

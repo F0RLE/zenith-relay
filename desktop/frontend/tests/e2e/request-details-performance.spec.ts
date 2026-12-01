@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "../bun-playwright";
 import { installTauriMock } from "./tauri-mock";
+import { chooseOption } from "./operations/helpers";
 
 async function trackDateFormatting(page: Page) {
   await page.addInitScript(() => {
@@ -21,8 +22,8 @@ const usageReads = (page: Page) => page.evaluate(() => (window as unknown as {
   __TAURI_TEST_INVOKES__: Array<{ command: string }>;
 }).__TAURI_TEST_INVOKES__.filter(({ command }) => command === "get_local_usage_page").length);
 
-for (const view of ["Sends", "Errors"] as const) {
-  test(`closing request details leaves the 50-row ${view} table untouched while native detail reads are pending`, async ({ page }) => {
+for (const failedOnly of [false, true]) {
+  test(`closing details leaves the 50-row table untouched while native reads are pending (failed filter=${failedOnly})`, async ({ page }) => {
     await trackDateFormatting(page);
     await installTauriMock(page, {
       locale: "en",
@@ -32,8 +33,8 @@ for (const view of ["Sends", "Errors"] as const) {
     });
     await page.goto("/");
     await page.getByRole("button", { name: "Usage", exact: true }).click();
-    if (view === "Errors") await page.getByRole("tab", { name: view, exact: true }).click();
-    const table = page.locator(view === "Sends" ? ".usage-request-table" : ".usage-error-table");
+    if (failedOnly) await chooseOption(page, page, "Status", "failed");
+    const table = page.locator(".usage-request-table");
     await expect(table.locator("tbody tr")).toHaveCount(50);
     await expect(page.locator(".usage-page")).toHaveAttribute("aria-busy", "false");
     await page.evaluate(() => {

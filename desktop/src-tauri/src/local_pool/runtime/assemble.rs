@@ -201,9 +201,7 @@ pub(in crate::local_pool) async fn runtime_from_store(
     runtime.set_route_recovery_enabled(settings.chatgpt_retry_until_available);
     runtime.set_block_degraded_routes_enabled(settings.block_degraded_routes_enabled);
     runtime.set_official_codex_ultra_models(
-        crate::local_pool::profiles::codex::official_codex_ultra_models()
-            .into_iter()
-            .collect(),
+        crate::local_pool::profiles::codex::official_codex_ultra_models(),
     );
     runtime.set_protected_candidate(
         protected_account_id.as_deref(),

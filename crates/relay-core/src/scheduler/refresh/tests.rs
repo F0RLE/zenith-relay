@@ -482,6 +482,29 @@ fn auth_is_expiry_driven_and_does_not_start_a_polling_loop_after_success() {
 }
 
 #[test]
+fn explicit_schedule_uses_the_same_registration_limit_and_keeps_the_origin() {
+    let mut coordinator = RefreshCoordinator::new(RefreshLimits {
+        max_entries: 1,
+        ..RefreshLimits::default()
+    })
+    .unwrap();
+    let member = identity(1);
+    assert!(coordinator.register_origin(
+        member.clone(),
+        RefreshKind::Quota,
+        "shared-origin".into(),
+        0,
+        true,
+        false,
+    ));
+    assert!(!coordinator.schedule_at(identity(2), RefreshKind::Quota, 10, true));
+    assert!(coordinator.schedule_at(member, RefreshKind::Quota, 10, true));
+    assert_eq!(coordinator.claim_due(9), None);
+    let job = coordinator.claim_due(10).unwrap();
+    assert_eq!(coordinator.jobs[&job.id].origin, "shared-origin");
+}
+
+#[test]
 fn repeated_dirty_events_join_one_in_flight_job_and_requeue_after_completion() {
     let mut coordinator = coordinator();
     let member = identity(1);
@@ -669,6 +692,7 @@ fn ordinary_work_cannot_consume_auth_reserve_at_runtime_or_origin() {
         running.push(job);
     }
     assert_eq!(running.len(), 7);
+    assert_eq!(coordinator.next_wake(), None);
     let mut by_origin = BTreeMap::new();
     for job in coordinator.jobs.values() {
         *by_origin.entry(&job.origin).or_insert(0) += 1;
@@ -682,6 +706,7 @@ fn ordinary_work_cannot_consume_auth_reserve_at_runtime_or_origin() {
         true,
         true,
     );
+    assert_eq!(coordinator.next_wake(), Some(0));
     assert_eq!(coordinator.claim_due(0).unwrap().kind, RefreshKind::Auth);
     assert!(coordinator.claim_due(0).is_none());
 }
@@ -709,6 +734,24 @@ fn origin_and_global_start_spacing_limit_resume_bursts() {
     );
     assert!(coordinator.claim_due(1_000_100).is_none());
     assert_eq!(coordinator.next_wake(), Some(1_000_250));
+}
+
+#[test]
+fn shared_retry_floor_preserves_the_original_deadline_order() {
+    let mut coordinator = coordinator();
+    let earlier = RefreshIdentity::new("z", 1, 1);
+    let later = RefreshIdentity::new("a", 1, 1);
+    let kind = RefreshKind::Balance;
+    coordinator.schedule_at(earlier.clone(), kind, 10, true);
+    coordinator.schedule_at(later.clone(), kind, 20, true);
+    coordinator.defer_until(&earlier, kind, 100);
+    coordinator.defer_until(&later, kind, 100);
+
+    assert_eq!(coordinator.next_wake(), Some(100));
+    assert!(coordinator.claim_due(99).is_none());
+    let job = coordinator.claim_due(100).unwrap();
+    assert_eq!(job.identity, earlier);
+    assert_eq!(job.due_at_ms, 100);
 }
 
 #[test]

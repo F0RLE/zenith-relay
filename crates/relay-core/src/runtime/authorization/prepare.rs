@@ -86,10 +86,7 @@ impl GatewayRuntime {
                         ),
                     });
                 }
-                Err(error) if account.token_authority.tokens(&account.id).await.is_none() => {
-                    return Err(error);
-                }
-                Err(_) => {}
+                Err(error) => account.require_oauth_fallback(error).await?,
             }
         }
         self.prepare_oauth_authorization(candidate_id, account, now_ms)
@@ -227,8 +224,8 @@ impl GatewayRuntime {
             .await
         {
             Ok(_) => self.prepare_authorization(candidate_id, now_ms).await,
-            Err(error) if account.token_authority.tokens(&account.id).await.is_none() => Err(error),
-            Err(_) => {
+            Err(error) => {
+                account.require_oauth_fallback(error).await?;
                 self.prepare_oauth_authorization(candidate_id, account, now_ms)
                     .await
             }
@@ -265,6 +262,16 @@ fn source_authorization(
 }
 
 impl ChatGptAccountExecutor {
+    async fn require_oauth_fallback(
+        &self,
+        agent_error: ExecutorPrepareError,
+    ) -> std::result::Result<(), ExecutorPrepareError> {
+        self.token_authority
+            .with_current_authorization(&self.id, |_, _| ())
+            .await
+            .ok_or(agent_error)
+    }
+
     async fn ensure_agent_identity_task(
         &self,
         expected_task_id: Option<&str>,

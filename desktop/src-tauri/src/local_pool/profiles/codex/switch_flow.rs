@@ -231,7 +231,7 @@ pub(super) fn attach_with_catalog_for_test(
         base_url,
         local_key,
         LocalAttachOptions {
-            catalog_json: Some(catalog_json),
+            catalog: Some(CodexCatalog::from_fixture_json(catalog_json)?),
             ..LocalAttachOptions::default()
         },
         secrets,

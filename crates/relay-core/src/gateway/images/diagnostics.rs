@@ -34,7 +34,7 @@ pub(super) async fn observe_request(
     if !runtime.diagnostics_enabled() || !route.diagnostics_enabled {
         return;
     }
-    let Some(routing) = route.routing.as_mut() else {
+    let Some(routing) = route.attempt.routing.as_mut() else {
         return;
     };
     let requested = requested_options(prepared);

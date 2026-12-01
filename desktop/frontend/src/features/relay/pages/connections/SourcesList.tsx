@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { ArrowDownUp, CircleAlert, CircleCheck, CirclePause, Cloud, DollarSign, ListMinus, ListPlus, Pencil, Play, Plus, Power, RefreshCw, Search, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { relayCommands } from "../../api/commands";
@@ -8,6 +8,7 @@ import { SourceStatsPanel } from "../../components/SourceStatsPanel";
 import { ActionMenu, ActionMenuItem, Button, EmptyState, ErrorDetailsDialog, IconButton, OptionMenu, StatusIcon, useConfirm } from "../../components/Ui";
 import type { FeedbackError } from "../../state/feedback";
 import { useRelayState } from "../../state/RelayStateProvider";
+import { clearPendingValues, reconcilePendingValues, rememberPendingValues } from "../../state/pendingValues";
 import { retainSelectedIds, setVisibleIdsSelected, toggleSelectedId } from "../../state/selectionModel";
 import { candidateRetryHint } from "../../poolFormatting";
 import { NoResults } from "./connectionHelpers";
@@ -60,10 +61,9 @@ export function SourcesList({ query, onQuery, sourceStats, onAdd, onEdit, onRefr
   }, [mode]);
   const membershipSignature = sourcesSnapshot.map((source) => `${source.id}:${source.inPool}:${source.enabled}`).join("|");
   useEffect(() => {
-    const savedPool = new Map(sourcesSnapshot.map((source) => [source.id, source.inPool]));
-    const savedEnabled = new Map(sourcesSnapshot.map((source) => [source.id, source.enabled]));
-    setPendingPool((previousPendingPool) => dropConfirmedFlags(previousPendingPool, savedPool));
-    setPendingEnabled((previousPendingEnabled) => dropConfirmedFlags(previousPendingEnabled, savedEnabled));
+    const options = { dropMissing: true };
+    setPendingPool(previous => reconcilePendingValues(previous, sourcesSnapshot, source => source.inPool, options));
+    setPendingEnabled(previous => reconcilePendingValues(previous, sourcesSnapshot, source => source.enabled, options));
   }, [membershipSignature]);
   const runtimeOrder = runtime?.gateway.routingOrder ?? EMPTY_RUNTIME_ORDER;
   const runtimeBySource = useMemo(() => {
@@ -128,92 +128,57 @@ export function SourcesList({ query, onQuery, sourceStats, onAdd, onEdit, onRefr
     value: "reverse",
     label: t(sort.direction === "asc" ? "sources.sortDescending" : "sources.sortAscending", { column: sortLabels[sort.key] }),
   });
-  const rememberFlag = (
-    setFlag: (update: (previousFlags: Record<string, boolean>) => Record<string, boolean>) => void,
-    id: string,
-    flagValue: boolean,
+  const saveSourceFlags = (
+    setPending: Dispatch<SetStateAction<Record<string, boolean>>>,
+    sourceIds: readonly string[],
+    value: boolean,
+    operation: string,
+    save: () => Promise<unknown>,
   ) => {
-    setFlag((previousFlags) => ({ ...previousFlags, [id]: flagValue }));
-  };
-  const rollbackFlag = (
-    setFlag: (update: (previousFlags: Record<string, boolean>) => Record<string, boolean>) => void,
-    id: string,
-    flagValue: boolean,
-  ) => {
-    setFlag((previousFlags) => {
-      if (previousFlags[id] !== flagValue) return previousFlags;
-      const remainingFlags = { ...previousFlags };
-      delete remainingFlags[id];
-      return remainingFlags;
+    setPending(previous => rememberPendingValues(previous, sourceIds, value));
+    return perform(operation, save, "feedback.saved", { backgroundRefresh: true }).then(ok => {
+      if (!ok) setPending(previous => clearPendingValues(previous, sourceIds, value));
+      return ok;
     });
   };
-  const updateParticipation = (source: SourceSummary, inPool: boolean) => {
-    rememberFlag(setPendingPool, source.id, inPool);
-    void perform(
-      `source-pool-${source.id}`,
-      () => updatePoolMembership(mode, { accountIds: [], sourceIds: [source.id], inPool }),
-      "feedback.saved",
-      { backgroundRefresh: true },
-    ).then((ok) => {
-      if (!ok) rollbackFlag(setPendingPool, source.id, inPool);
-    });
-  };
-  const updateEnabled = (source: SourceSummary, enabled: boolean) => {
-    rememberFlag(setPendingEnabled, source.id, enabled);
-    void perform(
-      `toggle-${source.id}`,
-      () => relayCommands.setSourceEnabled(source.id, enabled),
-      "feedback.saved",
-      { backgroundRefresh: true },
-    ).then((ok) => {
-      if (!ok) rollbackFlag(setPendingEnabled, source.id, enabled);
-    });
-  };
-  const updateSelectedParticipation = async (inPool: boolean) => {
+  const updateParticipation = (sourceIds: string[], inPool: boolean, operation: string) => saveSourceFlags(
+    setPendingPool, sourceIds, inPool, operation,
+    () => updatePoolMembership(mode, { accountIds: [], sourceIds, inPool }),
+  );
+  const updateEnabled = (source: SourceSummary, enabled: boolean) => saveSourceFlags(
+    setPendingEnabled, [source.id], enabled, `toggle-${source.id}`,
+    () => relayCommands.setSourceEnabled(source.id, enabled),
+  );
+  const updateSelectedParticipation = (inPool: boolean) => {
     const sourceIds = selectedSources
       .filter((source) => (pendingPool[source.id] ?? source.inPool) !== inPool)
       .map((source) => source.id);
-    if (!sourceIds.length) return;
-    for (const id of sourceIds) rememberFlag(setPendingPool, id, inPool);
-    const ok = await perform(
-      "sources-pool-selected",
-      () => updatePoolMembership(mode, { accountIds: [], sourceIds, inPool }),
-      "feedback.saved",
-      { backgroundRefresh: true },
-    );
-    if (!ok) for (const id of sourceIds) rollbackFlag(setPendingPool, id, inPool);
+    if (sourceIds.length) void updateParticipation(sourceIds, inPool, "sources-pool-selected");
+  };
+  const applySourceCommands = async (sourceIds: readonly string[], change: (id: string) => Promise<unknown>) => {
+    try {
+      for (const id of sourceIds) await change(id);
+    } catch (cause) {
+      // Earlier changes may have committed even if the batch stops here.
+      await refresh().catch(() => undefined);
+      throw cause;
+    }
   };
   const updateSelectedEnabled = (enabled: boolean) => {
     const sourceIds = selectedSources
       .filter((source) => (pendingEnabled[source.id] ?? source.enabled) !== enabled)
       .map((source) => source.id);
     if (!sourceIds.length) return;
-    void perform("sources-enabled-selected", async () => {
-      try {
-        for (const id of sourceIds) {
-          await relayCommands.setSourceEnabled(id, enabled);
-        }
-      } catch (cause) {
-        // Earlier commands may have succeeded; show the saved state before reporting the failure.
-        await refresh().catch(() => undefined);
-        throw cause;
-      }
-    }, "feedback.saved");
+    void perform("sources-enabled-selected",
+      () => applySourceCommands(sourceIds, id => relayCommands.setSourceEnabled(id, enabled)), "feedback.saved");
   };
   const deleteSelected = async () => {
     const sourceIds = selectedSources.map((source) => source.id);
     if (!sourceIds.length || !await confirm(t("sources.deleteSelectedConfirm", { count: sourceIds.length }), { danger: true })) return;
-    await perform("sources-delete-selected", async () => {
-      try {
-        for (const id of sourceIds) {
-          await relayCommands.deleteSource(id);
-          setSelected((previous) => previous.filter((selectedId) => selectedId !== id));
-        }
-      } catch (cause) {
-        await refresh().catch(() => undefined);
-        throw cause;
-      }
-    }, "feedback.deleted");
+    await perform("sources-delete-selected", () => applySourceCommands(sourceIds, async (id) => {
+      await relayCommands.deleteSource(id);
+      setSelected(previous => previous.filter(selectedId => selectedId !== id));
+    }), "feedback.deleted");
   };
   return (
     <div className="sources-workspace">
@@ -356,7 +321,7 @@ export function SourcesList({ query, onQuery, sourceStats, onAdd, onEdit, onRefr
                 label={t(inPool ? "sources.removeFromPoolAction" : "sources.addToPoolAction")}
                 icon={inPool ? <ListMinus aria-hidden /> : <ListPlus aria-hidden />}
                 disabled={Boolean(busy)}
-                onClick={() => void updateParticipation(source, !inPool)}
+                onClick={() => void updateParticipation([source.id], !inPool, `source-pool-${source.id}`)}
               />
               <IconButton
                 label={t("sources.refreshData")}
@@ -392,16 +357,4 @@ export function SourcesList({ query, onQuery, sourceStats, onAdd, onEdit, onRefr
       /> : null}
     </div>
   );
-}
-
-function dropConfirmedFlags(pending: Record<string, boolean>, saved: ReadonlyMap<string, boolean>) {
-  let changed = false;
-  const remainingFlags = { ...pending };
-  for (const [id, pendingValue] of Object.entries(pending)) {
-    if (!saved.has(id) || saved.get(id) === pendingValue) {
-      delete remainingFlags[id];
-      changed = true;
-    }
-  }
-  return changed ? remainingFlags : pending;
 }

@@ -1,5 +1,12 @@
 use super::*;
-use zenith_relay_core::{PoolRoutingMode, PoolRoutingPolicy};
+use crate::local_pool::{
+    commands::state::build_local_runtime_state, models::synthetic_responses_source,
+    state::DesktopState,
+};
+use zenith_relay_core::{
+    PoolMemberKind, PoolRoutingMember, PoolRoutingMode, PoolRoutingPolicy,
+    accounts::AccountRouteGroup,
+};
 
 fn legacy_policy() -> PoolRoutingPolicy {
     PoolRoutingPolicy {
@@ -7,6 +14,75 @@ fn legacy_policy() -> PoolRoutingPolicy {
         mode: PoolRoutingMode::Smart,
         members: Vec::new(),
     }
+}
+
+#[tokio::test]
+async fn snapshot_rotation_uses_the_same_configured_inventory_as_startup() {
+    let root = crate::files::test_temp_root("rotation-snapshot");
+    let mut store = LocalPoolStore::open(root.clone()).unwrap();
+    let selected = "snapshot-rotation-selected";
+    let inactive = "snapshot-rotation-inactive";
+    let mut source = synthetic_responses_source();
+    source.id = selected.into();
+    source.enabled = false;
+    store.upsert_source(source).unwrap();
+    store
+        .replace_accounts(vec![account_record(selected), account_record(inactive)])
+        .unwrap();
+
+    let members = vec![
+        PoolRoutingMember {
+            kind: PoolMemberKind::Source,
+            id: selected.into(),
+            weight: 2,
+            max_concurrency: 0,
+        },
+        PoolRoutingMember {
+            kind: PoolMemberKind::Account,
+            id: selected.into(),
+            weight: 7,
+            max_concurrency: 3,
+        },
+    ];
+    let mut legacy = store.gateway().clone();
+    legacy.account_routes = vec![AccountRouteGroup {
+        account_ids: vec![selected.into(), inactive.into()],
+        selected_account_id: selected.into(),
+        notes_account_id: None,
+    }];
+    legacy.pool_routing = Some(PoolRoutingPolicy {
+        version: 2,
+        mode: PoolRoutingMode::RoundRobin,
+        members: members.clone(),
+    });
+    // Both legacy records still have inPool set; the group selects only one.
+    store
+        .database
+        .replace_state_json(&[(STATE_GATEWAY, serialize_state(&legacy).unwrap())])
+        .unwrap();
+    drop(store);
+
+    let state = DesktopState::open(root.clone()).unwrap();
+    let saved = state
+        .store()
+        .unwrap()
+        .gateway()
+        .pool_routing
+        .clone()
+        .unwrap();
+    let snapshot = build_local_runtime_state(&state).await.unwrap();
+    assert_eq!(saved.version, 3);
+    assert_eq!(saved.mode, PoolRoutingMode::RoundRobin);
+    assert_eq!(saved.members, members);
+    assert_eq!(snapshot.gateway.pool_routing, Some(saved));
+    assert!(
+        snapshot
+            .accounts
+            .iter()
+            .any(|account| account.id == inactive && account.route_inactive)
+    );
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

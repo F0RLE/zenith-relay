@@ -1,27 +1,19 @@
-use super::super::super::errors::{AttemptFailure, api_error};
+use super::super::super::errors::AttemptFailure;
 use super::super::super::request::{
     AccountEndpoint, RequestToolPolicy, ServiceTierPolicy, account_endpoint_url,
-    responses_lite_parallel_tool_calls_valid,
 };
 use super::super::super::response::route_error_origin;
+use super::super::compatibility::basis_points_admission_error;
+use super::super::preparation::{PreparationError, encode_body};
 use super::super::state::RetryState;
-use crate::error_codes;
+use super::super::transport_policy::{prepare_siwc_body, responses_lite_header};
 use crate::protocol::AdapterError;
-use crate::runtime::{AccountTransport, AuthenticatedKey, DefaultServiceTier, ExecutorRoute};
-use crate::scheduler::RoutingDiagnostics;
+use crate::runtime::{AccountTransport, AuthenticatedKey, ExecutorRoute, RouteAttemptContext};
 use crate::usage::{ReasoningEffortDiagnostics, RequestPreparationDiagnostics, ToolUseDiagnostics};
 use crate::{ErrorOrigin, GatewayRuntime};
-use axum::body::Body;
-use axum::http::{HeaderValue, Response, StatusCode};
+use axum::http::HeaderValue;
 use serde_json::Value;
 use std::borrow::Cow;
-
-pub(super) enum AccountPrepare {
-    Continue,
-    Reject(AdapterError),
-    Respond(Response<Body>),
-    Ready(Box<PreparedAccountAttempt>),
-}
 
 pub(super) struct PreparedAccountAttempt {
     pub(super) preparation: RequestPreparationDiagnostics,
@@ -52,9 +44,7 @@ pub(super) struct AccountPrepareInput<'a> {
     pub(super) service_tier_policy: &'a ServiceTierPolicy,
     pub(super) tool_policy: &'a mut RequestToolPolicy,
     pub(super) candidate_id: &'a str,
-    pub(super) half_open_probe: bool,
-    pub(super) diagnostics: RoutingDiagnostics,
-    pub(super) client_context_id: &'a Option<String>,
+    pub(super) attempt: RouteAttemptContext,
     pub(super) retry: &'a mut RetryState,
 }
 
@@ -63,7 +53,7 @@ pub(super) struct AccountPrepareInput<'a> {
 /// immediately.
 pub(super) fn prepare_account_attempt(
     account_prepare_input: AccountPrepareInput<'_>,
-) -> AccountPrepare {
+) -> Result<Box<PreparedAccountAttempt>, PreparationError> {
     let AccountPrepareInput {
         runtime,
         key,
@@ -75,11 +65,8 @@ pub(super) fn prepare_account_attempt(
         service_tier_policy,
         tool_policy,
         candidate_id,
-        half_open_probe,
-        diagnostics,
-        client_context_id,
+        attempt,
         retry,
-        ..
     } = account_prepare_input;
     let RetryState {
         last_failure,
@@ -93,69 +80,48 @@ pub(super) fn prepare_account_attempt(
         &[crate::WireApi::Responses],
         false,
     ) else {
-        return AccountPrepare::Continue;
+        return Err(PreparationError::NextCandidate);
     };
     if route.account_id.is_none() {
-        return AccountPrepare::Continue;
+        return Err(PreparationError::NextCandidate);
     }
-    if let Err(error) =
-        runtime.validate_key_upstream_protocol(key, &route, request, crate::unix_time_ms())
-    {
-        *last_adapter_error = Some(error);
-        return AccountPrepare::Continue;
-    }
-    let selected_service_tier = match service_tier_policy.prepare_route(request, &mut route) {
-        Ok(tier) => tier,
-        Err(error) => {
-            *last_adapter_error = Some(error);
-            return AccountPrepare::Continue;
-        }
-    };
-    route.half_open_probe = half_open_probe;
-    route.routing = Some(diagnostics);
-    route.client_context_id = client_context_id.clone();
+    runtime
+        .validate_key_upstream_protocol(key, &route, request, crate::unix_time_ms())
+        .map_err(|error| PreparationError::skip(error, last_adapter_error))?;
+    let selected_service_tier = service_tier_policy
+        .prepare_route(request, &mut route)
+        .map_err(|error| PreparationError::skip(error, last_adapter_error))?;
+    route.attempt = attempt;
     let basis_points_route = route.account_transport == AccountTransport::ExcelBasisPoints;
     let siwc_route = route.account_transport == AccountTransport::Siwc;
     if siwc_route && endpoint == AccountEndpoint::AlphaSearch {
-        return AccountPrepare::Reject(AdapterError::parameter_unsupported_for("endpoint"));
+        return Err(PreparationError::Reject(
+            AdapterError::parameter_unsupported_for("endpoint"),
+        ));
     }
     if basis_points_route
-        && let Some(step) = reject_account_basis_points(
+        && let Some(error) = basis_points_admission_error(
             request,
             service_tier_policy,
             selected_service_tier,
-            endpoint,
-            last_adapter_error,
+            endpoint != AccountEndpoint::Wake,
         )
     {
-        return step;
+        return Err(PreparationError::skip(error, last_adapter_error));
     }
-    // BPS accepts the item-level catalog without inheriting native Lite's
-    // serial execution restriction.
-    let route_responses_lite = if basis_points_route || siwc_route {
-        None
-    } else {
-        responses_lite.clone()
-    };
-    let normalize_responses_lite =
-        route_responses_lite.is_some() || (basis_points_route && responses_lite.is_some());
     let selected_error_origin = route_error_origin(&route);
-    let Some(upstream_url) =
-        account_upstream_url(&route, endpoint, basis_points_route, last_failure)
-    else {
-        return AccountPrepare::Continue;
-    };
-    let mut upstream_body = match prepare_account_upstream_body(
+    let upstream_url = account_upstream_url(&route, endpoint, basis_points_route, last_failure)
+        .ok_or(PreparationError::NextCandidate)?;
+    let route_responses_lite = responses_lite_header(&route, request, responses_lite.as_ref())
+        .map_err(PreparationError::InvalidRequest)?;
+    let mut upstream_body = prepare_account_upstream_body(
         request,
         &route.source_model,
         rewrite_model,
         endpoint,
-        normalize_responses_lite,
+        route_responses_lite.is_some(),
         basis_points_route,
-    ) {
-        Ok(upstream_response_body) => upstream_response_body,
-        Err(step) => return step,
-    };
+    );
     if !siwc_route && let Some(timezone) = runtime.request_timezone(candidate_id) {
         crate::request_timezone::rewrite_request_timezone(upstream_body.to_mut(), &timezone);
     }
@@ -165,53 +131,40 @@ pub(super) fn prepare_account_attempt(
             .as_object_mut()
             .expect("validated account request");
         if !super::super::super::compaction::prepare_routed_compaction_request(fields) {
-            return AccountPrepare::Reject(AdapterError::invalid_request());
+            return Err(PreparationError::Reject(AdapterError::invalid_request()));
         }
-        match crate::protocol::prepare_bridged_compaction(&upstream_body) {
-            Ok(compaction) => {
-                upstream_body = Cow::Owned(compaction.request(&upstream_body).clone())
-            }
-            Err(error) => {
-                return AccountPrepare::Reject(error);
-            }
-        }
+        let compaction = crate::protocol::prepare_bridged_compaction(&upstream_body)
+            .map_err(PreparationError::Reject)?;
+        upstream_body = Cow::Owned(compaction.request(&upstream_body).clone());
     }
     // Only a text-summary bridge omits tools; ordinary account requests keep them.
     tool_policy.capture_forwarded_catalog(&upstream_body);
     let mut preparation = RequestPreparationDiagnostics::default();
     if siwc_route {
-        match crate::providers::chatgpt::prepare_siwc_request(upstream_body.to_mut()) {
-            Ok(omitted) => preparation.siwc_output_limit_omitted = omitted.then_some(true),
-            Err(error) => {
-                if error.parameter() == Some("previous_response_id") {
-                    return AccountPrepare::Reject(error);
-                }
-                *last_adapter_error = Some(error);
-                return AccountPrepare::Continue;
-            }
-        }
-        crate::gateway::request::apply_account_prompt_cache_key(
-            upstream_body
-                .to_mut()
-                .as_object_mut()
-                .expect("validated SIWC request"),
+        preparation.siwc_output_limit_omitted = prepare_siwc_body(
+            upstream_body.to_mut(),
             &key.id,
             resolved_model,
-            client_context_id.as_deref(),
-        );
+            route.attempt.client_context_id.as_deref(),
+        )
+        .map_err(|error| {
+            if error.parameter() == Some("previous_response_id") {
+                PreparationError::Reject(error)
+            } else {
+                PreparationError::skip(error, last_adapter_error)
+            }
+        })?;
     }
     let (payload, reasoning_effort) = if basis_points_route {
         let mut catalog = super::super::basis_points::RequestCatalog::default();
-        match rewrite_account_basis_points_body(
+        let prepared = super::super::basis_points::prepare_request_with_catalog(
             &upstream_body,
-            last_adapter_error,
             &mut preparation.schema_validation_ms,
             tool_policy.diagnostics.client_context.is_some(),
             &mut catalog,
-        ) {
-            Ok(prepared) => upstream_body = Cow::Owned(prepared),
-            Err(step) => return step,
-        }
+        )
+        .map_err(|error| PreparationError::from_adapter(error, last_adapter_error))?;
+        upstream_body = Cow::Owned(prepared);
         (
             AccountPayload::BasisPoints(catalog),
             ReasoningEffortDiagnostics::from_basis_points_bodies(
@@ -221,15 +174,8 @@ pub(super) fn prepare_account_attempt(
             ),
         )
     } else {
-        let Ok(encoded) = serde_json::to_vec(&upstream_body) else {
-            return AccountPrepare::Respond(api_error(
-                StatusCode::BAD_REQUEST,
-                "request body could not be serialized",
-                error_codes::INVALID_REQUEST,
-            ));
-        };
         (
-            AccountPayload::Encoded(encoded),
+            AccountPayload::Encoded(encode_body(&upstream_body)?),
             ReasoningEffortDiagnostics::from_bodies(
                 request,
                 &upstream_body,
@@ -239,7 +185,7 @@ pub(super) fn prepare_account_attempt(
         )
     };
     let tool_use = tool_policy.diagnostics.clone();
-    AccountPrepare::Ready(Box::new(PreparedAccountAttempt {
+    Ok(Box::new(PreparedAccountAttempt {
         preparation,
         route,
         route_responses_lite,
@@ -250,24 +196,6 @@ pub(super) fn prepare_account_attempt(
         reasoning_effort,
         tool_use,
     }))
-}
-
-fn reject_account_basis_points(
-    request: &Value,
-    service_tier_policy: &ServiceTierPolicy,
-    selected_service_tier: DefaultServiceTier,
-    endpoint: AccountEndpoint,
-    last_adapter_error: &mut Option<AdapterError>,
-) -> Option<AccountPrepare> {
-    let error = super::super::compatibility::basis_points_admission_error(
-        request,
-        request.get("stream").and_then(Value::as_bool) == Some(true),
-        service_tier_policy,
-        selected_service_tier,
-        endpoint != AccountEndpoint::Wake,
-    )?;
-    *last_adapter_error = Some(error);
-    Some(AccountPrepare::Continue)
 }
 
 fn account_upstream_url(
@@ -286,15 +214,14 @@ fn account_upstream_url(
     upstream_url
 }
 
-#[allow(clippy::result_large_err)]
 fn prepare_account_upstream_body<'a>(
     request: &'a Value,
     source_model: &str,
     rewrite_model: bool,
     endpoint: AccountEndpoint,
-    responses_lite: bool,
+    native_responses_lite: bool,
     basis_points_route: bool,
-) -> Result<Cow<'a, Value>, AccountPrepare> {
+) -> Cow<'a, Value> {
     // BPS creates its own wire history. Borrow the client body until a real
     // route-specific rewrite needs ownership instead of cloning it twice.
     let mut upstream_body = if basis_points_route {
@@ -309,55 +236,19 @@ fn prepare_account_upstream_body<'a>(
             .unwrap()
             .insert("model".to_string(), Value::String(source_model.to_string()));
     }
-    if responses_lite && let Some(object) = upstream_body.as_object() {
-        if !responses_lite_parallel_tool_calls_valid(object) {
-            return Err(AccountPrepare::Respond(api_error(
-                StatusCode::BAD_REQUEST,
-                "responses Lite requires parallel_tool_calls to be a boolean",
-                error_codes::INVALID_REQUEST,
-            )));
-        }
-        if !basis_points_route && object.get("parallel_tool_calls") == Some(&Value::Bool(true)) {
-            return Err(AccountPrepare::Respond(api_error(
-                StatusCode::BAD_REQUEST,
-                "selected Responses Lite transport does not support parallel_tool_calls: true",
-                error_codes::INVALID_REQUEST,
-            )));
-        }
-        if !basis_points_route {
-            let object = upstream_body.to_mut().as_object_mut().unwrap();
-            if endpoint == AccountEndpoint::Compact {
-                crate::gateway::request::normalize_compact_account_request(object, true);
-            } else {
-                crate::gateway::request::normalize_account_request(object, true);
-            }
+    if native_responses_lite {
+        let object = upstream_body
+            .to_mut()
+            .as_object_mut()
+            .expect("validated Responses Lite request");
+        if endpoint == AccountEndpoint::Compact {
+            crate::gateway::request::normalize_compact_account_request(object, true);
+        } else {
+            crate::gateway::request::normalize_account_request(object, true);
         }
     }
     // Empty context_management is omitted by BPS preparation itself.
-    Ok(upstream_body)
-}
-
-#[allow(clippy::result_large_err)]
-fn rewrite_account_basis_points_body(
-    upstream_body: &Value,
-    last_adapter_error: &mut Option<AdapterError>,
-    schema_validation_ms: &mut Option<u64>,
-    diagnostics_enabled: bool,
-    catalog: &mut super::super::basis_points::RequestCatalog,
-) -> Result<Value, AccountPrepare> {
-    match super::super::basis_points::prepare_request_with_catalog(
-        upstream_body,
-        schema_validation_ms,
-        diagnostics_enabled,
-        catalog,
-    ) {
-        Ok(prepared) => Ok(prepared),
-        Err(error) if error.is_route_incompatible() => {
-            *last_adapter_error = Some(error);
-            Err(AccountPrepare::Continue)
-        }
-        Err(error) => Err(AccountPrepare::Reject(error)),
-    }
+    upstream_body
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@ use super::connection::{install_connected, send_request};
 use super::preparation::Preparation;
 use super::terminal::{clear_connection_responses, finish_incomplete};
 use super::{BridgeState, InFlight, LiveBridge, authorization};
-use crate::runtime::AdmissionRoute;
+use crate::runtime::{AdmissionRoute, RouteAttemptContext};
 
 pub(super) async fn handle_downstream_message(
     downstream: &mut WebSocket,
@@ -148,28 +148,23 @@ async fn start_next_request(
         .previous_response_id()
         .is_some_and(|response_id| state.responses.contains(response_id));
     let concurrent = !state.other_requests.is_empty();
-    let response_affinity_key = client_request.response_affinity_key.clone();
+    let response_affinity_key = client_request.ownership.affinity_key.as_deref();
     let model_switch = same_response_id
-        && !client_request.has_unpaired_tool_output()
+        && !client_request.ownership.has_unpaired_tool_output
         && runtime.response_affinity_owner_lacks_route(
             key,
-            response_affinity_key.as_deref(),
+            response_affinity_key,
             &client_request.resolved_model,
             WEBSOCKET_PROTOCOLS,
             now_ms(),
         );
-    let owner_should_yield = response_affinity_key
-        .as_deref()
-        .is_some_and(|affinity_key| {
-            runtime.automatic_response_owner_should_yield(
-                key,
-                affinity_key,
-                &client_request.resolved_model,
-                WEBSOCKET_PROTOCOLS,
-                &Default::default(),
-                now_ms(),
-            )
-        });
+    let owner_should_yield = client_request.ownership.quota_prefers_another_owner(
+        runtime,
+        key,
+        &client_request.resolved_model,
+        WEBSOCKET_PROTOCOLS,
+        &Default::default(),
+    );
     if concurrent && (model_switch || owner_should_yield) {
         downstream.defer_until_idle(message).await?;
         return Ok(true);
@@ -193,7 +188,7 @@ async fn start_next_request(
             WEBSOCKET_PROTOCOLS,
             &tried,
             (
-                client_request.response_affinity_key.as_deref(),
+                client_request.ownership.affinity_key.as_deref(),
                 client_request.prompt_affinity_key.as_deref(),
             ),
             now_ms(),
@@ -230,7 +225,8 @@ async fn start_next_request(
             // the normal bounded replay path. That path materializes the local
             // Responses history and removes the opaque owner reference before
             // choosing a compatible account or API source.
-            if client_request.has_previous_response_id() && client_request.requires_affinity_owner {
+            if client_request.has_previous_response_id() && client_request.ownership.requires_owner
+            {
                 let connected = connect_upstream_while_client_connected(
                     downstream,
                     runtime,
@@ -250,7 +246,7 @@ async fn start_next_request(
                     model: &client_request.resolved_model,
                     protocols: WEBSOCKET_PROTOCOLS,
                     tried: &tried,
-                    response_affinity: client_request.response_affinity_key.as_deref(),
+                    response_affinity: client_request.ownership.affinity_key.as_deref(),
                     operation: crate::scheduler::rotation::RotationOperation::Text,
                 },
                 now_ms(),
@@ -290,10 +286,12 @@ async fn start_next_request(
             .await?;
             return Ok(install_connected(upstream, runtime, key, state, connected));
         }
-        route.client_transport = crate::UsageTransport::Websocket;
-        route.half_open_probe = selected.half_open_probe;
-        route.routing = Some(selected.diagnostics);
-        route.client_context_id = client_request.client_context_id.clone();
+        route.attempt = RouteAttemptContext::selected(
+            selected.half_open_probe,
+            selected.diagnostics,
+            crate::UsageTransport::Websocket,
+            client_request.client_context_id.as_deref(),
+        );
         client_request.apply_service_tier();
         route.service_tier = client_request.service_tier();
         let started = Instant::now();
@@ -342,10 +340,7 @@ async fn start_next_request(
         }
         let mut current_route = current_route.expect("validated authorization route");
         runtime.set_route_streaming(&mut current_route, false);
-        current_route.client_transport = route.client_transport;
-        current_route.half_open_probe = route.half_open_probe;
-        current_route.routing = route.routing.take();
-        current_route.client_context_id = route.client_context_id.take();
+        current_route.attempt = route.attempt;
         current_route.service_tier = route.service_tier;
         route = current_route;
         let search_activation = state.upstream_search_declared == Some(false)

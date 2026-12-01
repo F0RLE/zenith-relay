@@ -1,5 +1,14 @@
-use serde_json::Value;
-use zenith_relay_core::{ModelTokenLimits, model_metadata::ModelCapabilities};
+use serde_json::{Map, Value};
+use zenith_relay_core::ModelTokenLimits;
+
+fn read_limits(values: &Map<String, Value>) -> ModelTokenLimits {
+    let positive = |key| values.get(key).and_then(Value::as_u64).filter(|n| *n > 0);
+    ModelTokenLimits {
+        context: positive("context"),
+        input: positive("input"),
+        output: positive("output"),
+    }
+}
 
 /// User windows remain preferences within the current generated hard ceilings.
 /// Without a known ceiling, retain the user's existing configuration.
@@ -7,30 +16,19 @@ pub(super) fn merge(generated: Option<&Value>, saved: &Value) -> Value {
     let Some(generated) = generated.and_then(Value::as_object) else {
         return saved.clone();
     };
-    let positive = |value: Option<&Value>| value.and_then(Value::as_u64).filter(|value| *value > 0);
-    let ceilings = ModelTokenLimits {
-        context: positive(generated.get("context")),
-        input: positive(generated.get("input")),
-        output: positive(generated.get("output")),
-    };
+    let ceilings = read_limits(generated);
     if ceilings == ModelTokenLimits::default() {
         return saved.clone();
     }
     let Some(saved) = saved.as_object() else {
         return Value::Object(generated.clone());
     };
-    let mut capabilities = ModelCapabilities {
-        context_limit: positive(saved.get("context")),
-        input_limit: positive(saved.get("input")),
-        output_limit: positive(saved.get("output")),
-        ..Default::default()
-    };
-    ceilings.constrain(&mut capabilities);
+    let limits = read_limits(saved).constrained_by(ceilings);
     let mut merged = saved.clone();
     for (name, value) in [
-        ("context", capabilities.context_limit),
-        ("input", capabilities.input_limit),
-        ("output", capabilities.output_limit),
+        ("context", limits.context),
+        ("input", limits.input),
+        ("output", limits.output),
     ] {
         if let Some(value) = value {
             merged.insert(name.into(), value.into());

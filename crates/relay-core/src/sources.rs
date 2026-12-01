@@ -20,10 +20,10 @@ pub use probe::{
 
 pub use capabilities::{
     CapabilityOrigin, CapabilityStatus, ModelEndpointCapability, ModelTokenLimits, ProtocolFeature,
-    SourceProtocolConfig, SourceProtocolResolution, endpoint_url_protocol, service_protocol,
+    SourceProtocolConfig, SourceProtocolResolution, SourceProtocolSnapshot, endpoint_url_protocol,
+    service_protocol,
 };
 pub use connector::SourceConnector;
-pub(crate) use discovery::discover_models_with_client;
 pub use discovery::{
     SourceCatalogEvidence, SourceCatalogFailure, SourceCatalogRecord, SourceDiscovery,
     discover_source_models, discover_source_models_and_protocol_bindings,

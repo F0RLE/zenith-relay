@@ -121,6 +121,12 @@ impl PreparedToken {
     }
 }
 
+/// A point-in-time read of one registration, not a dispatch permit.
+pub struct AccountAuthorizationSnapshot {
+    pub tokens: TokenSet,
+    pub auth_state: AccountAuthState,
+}
+
 struct TokenSlot {
     tokens: TokenSet,
     auth_state: AccountAuthState,
@@ -275,11 +281,6 @@ impl TokenAuthority {
     ) -> Result<(), TokenAuthorityError> {
         self.current_slots(account_id, entry).map(|_| ())
     }
-}
-
-fn token_set_is_newer(candidate: &TokenSet, existing: &TokenSet) -> bool {
-    (candidate.generation(), candidate.issued_at_ms())
-        > (existing.generation(), existing.issued_at_ms())
 }
 
 mod persistence;

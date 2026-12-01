@@ -1,6 +1,6 @@
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Component, Path};
 
 use super::super::*;
@@ -60,23 +60,47 @@ fn absolute_environment_path(value: Option<std::ffi::OsString>) -> Option<PathBu
 }
 
 fn checked_absolute_path(path: PathBuf) -> Option<PathBuf> {
-    if !path.is_absolute()
-        || path
+    is_clean_absolute_path(&path).then_some(path)
+}
+
+fn is_clean_absolute_path(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
             .components()
             .any(|component| component == Component::ParentDir)
-    {
-        return None;
-    }
-    Some(path)
 }
 
 pub(in crate::diagnostics) fn read_debug_marker(root: &Path) -> Result<bool, String> {
-    let marker = root.join(LOGS_DIRECTORY).join(DEBUG_MARKER_FILE);
+    debug_marker_exists(&debug_marker_path(root))
+}
+
+pub(in crate::diagnostics) fn write_debug_marker(root: &Path, enabled: bool) -> Result<(), String> {
+    if !ensure_layout(root) {
+        return Err("diagnostic log directory is unavailable".to_string());
+    }
+    let marker = debug_marker_path(root);
+    match (debug_marker_exists(&marker)?, enabled) {
+        (false, true) => OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(marker)
+            .map(drop),
+        (true, false) => fs::remove_file(marker),
+        _ => Ok(()),
+    }
+    .map_err(|_| "diagnostic debug setting could not be saved".to_string())
+}
+
+fn debug_marker_path(root: &Path) -> PathBuf {
+    root.join(LOGS_DIRECTORY).join(DEBUG_MARKER_FILE)
+}
+
+fn debug_marker_exists(marker: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(marker) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => Ok(true),
         Ok(_) => Err("diagnostic debug marker is unsafe".to_string()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err("diagnostic debug marker could not be read".to_string()),
+        Err(_) => Err("diagnostic debug setting could not be read".to_string()),
     }
 }
 
@@ -127,11 +151,7 @@ pub(in crate::diagnostics) fn ensure_layout(root: &Path) -> bool {
 }
 
 pub(in crate::diagnostics::persist) fn ensure_real_directory(path: &Path) -> bool {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|component| component == Component::ParentDir)
-    {
+    if !is_clean_absolute_path(path) {
         return false;
     }
     match fs::symlink_metadata(path) {
@@ -158,27 +178,31 @@ pub(in crate::diagnostics::persist) fn ensure_area(root: &Path, area: &str) -> O
     .then_some(directory)
 }
 
-pub(in crate::diagnostics::persist) fn prune_files(directory: &Path, prefix: &str, keep: usize) {
-    let Ok(entries) = fs::read_dir(directory) else {
-        return;
-    };
-    let mut files = entries
+pub(super) fn regular_files(
+    directory: &Path,
+) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
+    Ok(fs::read_dir(directory)?.filter_map(|entry| {
+        entry
+            .and_then(|entry| {
+                let kind = entry.file_type()?;
+                Ok((kind.is_file() && !kind.is_symlink()).then_some(entry))
+            })
+            .transpose()
+    }))
+}
+
+pub(super) fn regular_files_with_prefix(
+    directory: &Path,
+    prefix: &str,
+) -> impl Iterator<Item = (String, PathBuf)> {
+    regular_files(directory)
+        .into_iter()
         .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let file_name = path.file_name()?.to_str()?;
-            let metadata = entry.file_type().ok()?;
-            if !metadata.is_file() || metadata.is_symlink() || !file_name.starts_with(prefix) {
-                return None;
-            }
-            Some((file_name.to_string(), path))
+        .filter_map(move |entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            name.starts_with(prefix).then(|| (name, entry.path()))
         })
-        .collect::<Vec<_>>();
-    files.sort_by(|left, right| left.0.cmp(&right.0));
-    let remove_count = files.len().saturating_sub(keep);
-    for (_, path) in files.into_iter().take(remove_count) {
-        let _ = fs::remove_file(path);
-    }
 }
 
 #[cfg(test)]

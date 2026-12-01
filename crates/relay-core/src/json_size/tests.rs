@@ -30,13 +30,18 @@ fn serialization_failure_does_not_return_a_partial_size() {
 }
 
 #[test]
-fn oversized_writes_leave_the_counter_within_its_limit() {
-    let mut budget = JsonByteBudget::new(3);
-    assert_eq!(budget.write(b"ab").unwrap(), 2);
-    assert!(budget.write(b"cd").is_err());
-    assert_eq!(budget.written, 2);
-    assert_eq!(budget.write(b"c").unwrap(), 1);
-    assert_eq!(budget.written, 3);
+fn rejected_chunk_reaches_neither_the_counter_nor_the_sink() {
+    let mut writer = BoundedJsonWriter::with_sink(Vec::new(), 3);
+    assert_eq!(writer.write(b"ab").unwrap(), 2);
+    assert!(writer.write_all(b"cd").is_err());
+    assert_eq!(writer.sink, b"ab");
+    assert_eq!(writer.take_written(), 2);
+
+    assert!(writer.write(b"cd").is_err());
+    writer.write_all(b"c").unwrap();
+    assert_eq!(writer.take_written(), 1);
+    assert!(writer.write_all(b"d").is_err());
+    assert_eq!(writer.into_inner(), b"abc");
 }
 
 #[test]

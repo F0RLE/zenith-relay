@@ -2,6 +2,7 @@ use serde::Deserialize;
 
 pub(crate) mod delete;
 pub(crate) mod edit;
+pub(crate) mod quota_limits;
 pub(in crate::local_pool) mod rollback;
 
 #[cfg(test)]

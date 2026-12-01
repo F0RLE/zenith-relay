@@ -241,7 +241,7 @@ pub(in crate::gateway) fn normalize_compact_account_request(
     normalize_account_request_common(request_fields, responses_lite);
 }
 
-pub(in crate::gateway) use shape::responses_lite_parallel_tool_calls_valid;
+pub(in crate::gateway) use shape::validate_responses_lite_parallel_tool_calls;
 
 #[cfg(test)]
 mod tests;

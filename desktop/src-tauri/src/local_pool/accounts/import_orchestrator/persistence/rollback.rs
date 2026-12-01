@@ -128,20 +128,14 @@ pub(super) async fn reconcile_import_authority(
     attempted_tokens: &TokenSet,
 ) -> ItemResult<()> {
     let authority = state.token_authority();
-    let authoritative_tokens = authority.tokens(&commit.account_id).await.ok_or_else(|| {
-        ImportItemError::recovery("newer account token state disappeared during import")
-    })?;
-    let authoritative_auth_state =
-        authority
-            .auth_state(&commit.account_id)
-            .await
-            .ok_or_else(|| {
-                ImportItemError::recovery(
-                    "newer account authentication state disappeared during import",
-                )
-            })?;
-    if authoritative_tokens == *attempted_tokens
-        && authoritative_auth_state == commit.attempted_account.account.auth_state
+    let authorization = authority
+        .authorization_snapshot(&commit.account_id)
+        .await
+        .ok_or_else(|| {
+            ImportItemError::recovery("newer account authorization disappeared during import")
+        })?;
+    if authorization.tokens == *attempted_tokens
+        && authorization.auth_state == commit.attempted_account.account.auth_state
     {
         return Ok(());
     }
@@ -165,7 +159,7 @@ pub(super) async fn reconcile_import_authority(
     let credential_matches_authority = current_credentials
         .as_ref()
         .and_then(|credentials| credentials.to_token_set().ok())
-        .is_some_and(|tokens| tokens == authoritative_tokens);
+        .is_some_and(|tokens| tokens == authorization.tokens);
     if credential_matches_attempt {
         let stored_credentials = current_credentials.as_ref().ok_or_else(|| {
             ImportItemError::recovery(
@@ -173,7 +167,7 @@ pub(super) async fn reconcile_import_authority(
             )
         })?;
         let updated = stored_credentials
-            .with_token_set(&authoritative_tokens)
+            .with_token_set(&authorization.tokens)
             .map_err(credential_item_error)?;
         credential_store
             .save(&updated)
@@ -193,9 +187,7 @@ pub(super) async fn reconcile_import_authority(
     if !import_token_state_matches(&account, &commit.attempted_account) {
         return Ok(());
     }
-    account.account.token_generation = authoritative_tokens.generation();
-    account.account.token_updated_at_ms = Some(authoritative_tokens.issued_at_ms());
-    account.account.auth_state = authoritative_auth_state;
+    account.account.apply_authorization_snapshot(&authorization);
     store
         .upsert_account(account)
         .map_err(|_| ImportItemError::recovery("failed to persist newer account token state"))
@@ -206,7 +198,6 @@ fn import_token_state_matches(
     attempted: &LocalAccountRecord,
 ) -> bool {
     stored_account.account.source_id == attempted.account.source_id
-        && stored_account.account.token_generation == attempted.account.token_generation
-        && stored_account.account.token_updated_at_ms == attempted.account.token_updated_at_ms
+        && stored_account.account.token_version() == attempted.account.token_version()
         && stored_account.account.auth_state == attempted.account.auth_state
 }

@@ -224,7 +224,7 @@ async fn catalog_body_limit_applies_to_all_pages_together() {
                 let page = observed.fetch_add(1, Ordering::SeqCst);
                 Json(json!({"data": [{"id": format!("synthetic-{page}")}],
                     "has_more": page == 0, "last_id": "next",
-                    "padding": "x".repeat(crate::transport::MAX_MODEL_CATALOG_BODY_BYTES / 2 + 1)}))
+                    "padding": "x".repeat(crate::catalog::MAX_MODEL_CATALOG_BYTES / 2 + 1)}))
             }
         }),
     );

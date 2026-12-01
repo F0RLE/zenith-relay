@@ -4,8 +4,10 @@ use std::collections::BTreeMap;
 use zenith_relay_core::{
     AccountPoolCatalog, ApiModelPriceOverride, PoolAccess, PoolParticipant, ProviderSource,
     SourceProtocolBinding, SourceProtocolConfig, SourceProtocolResolution, WireApi,
+    account_candidate_health,
     accounts::{AccountProxyHint, AccountRecord},
     automations::{WakeAutomationState, WakeTask},
+    quota::AccountQuotaLimits,
     usage::{normalize_model_price_keys, validate_model_price_overrides},
 };
 
@@ -90,6 +92,8 @@ pub struct LocalAccountRecord {
     pub provider_family: Option<String>,
     #[serde(default)]
     pub purchase_cost_micro_usd: Option<u64>,
+    #[serde(default, skip_serializing_if = "AccountQuotaLimits::is_unlimited")]
+    pub quota_limits: AccountQuotaLimits,
     /// Local recovery evidence; dispatch requires separate admission.
     #[serde(
         default,
@@ -143,6 +147,18 @@ impl LocalAccountRecord {
         self.recovery.is_none() && self.account.is_automatic_quota_monitoring_eligible()
     }
 
+    pub(crate) fn can_set_new_quota_limit(&self, plan_use_enabled: bool) -> bool {
+        plan_use_enabled
+            && self.recovery.is_none()
+            && account_candidate_health(
+                self.account.auth_state,
+                self.account.health,
+                self.account.subscription.status,
+                self.account.last_error_code.as_deref(),
+            )
+            .is_eligible()
+    }
+
     pub fn pool_models(&self, codex_text_models_enabled: bool) -> impl Iterator<Item = &str> {
         AccountPoolCatalog::new(
             self.effective_models(),
@@ -168,13 +184,30 @@ impl LocalAccountRecord {
             })
     }
 
+    pub(crate) fn preserve_local_pool_settings(&mut self, previous: &Self) {
+        self.recovery.clone_from(&previous.recovery);
+        self.allowed_models.clone_from(&previous.allowed_models);
+        self.excluded_models.clone_from(&previous.excluded_models);
+        if self.oauth_client_kind.unwrap_or_default()
+            == previous.oauth_client_kind.unwrap_or_default()
+            && self.account.identity.identity_hash == previous.account.identity.identity_hash
+        {
+            self.quota_limits = previous.quota_limits;
+        }
+    }
+
+    pub(crate) fn copy_client_login_observation(&mut self, source: &Self) {
+        self.client_auth_status
+            .clone_from(&source.client_auth_status);
+        self.last_client_login_redirect_at_ms = source.last_client_login_redirect_at_ms;
+    }
+
     /// Compares the operational record while ignoring Codex client-login
     /// observations. Those can change during a credential transaction and do
     /// not prove that this record was replaced.
     pub fn matches_rollback_snapshot(&self, attempted: &Self) -> bool {
         let mut comparable = self.clone();
-        comparable.client_auth_status = attempted.client_auth_status.clone();
-        comparable.last_client_login_redirect_at_ms = attempted.last_client_login_redirect_at_ms;
+        comparable.copy_client_login_observation(attempted);
         comparable == *attempted
     }
 

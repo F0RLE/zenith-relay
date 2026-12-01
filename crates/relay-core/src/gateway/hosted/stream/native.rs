@@ -1,6 +1,6 @@
 use super::{
     HostedExecutionError, HostedGeminiToken, HostedStreamFrame, HostedStreamObservation,
-    HostedTerminalKind, HostedUnknown, HostedUsage, INVALID_RESPONSE, label_matches,
+    HostedTerminalKind, HostedUnknown, HostedUsage, INVALID_RESPONSE,
 };
 use crate::WireApi;
 use crate::gateway::hosted::meter::CacheWrites;
@@ -10,23 +10,11 @@ use crate::gateway::hosted::native::{
 use crate::protocol::{
     completion::{GeminiStreamCompletion, MessagesStreamCompletion, ResponseCompletion},
     message_threads::ThreadStreamResponse,
-    sse,
 };
 use axum::body::Bytes;
 use serde_json::Value;
 
 type Observation = Result<HostedStreamObservation, HostedExecutionError>;
-
-fn payload(frame: &[u8]) -> Result<Option<Value>, HostedExecutionError> {
-    std::str::from_utf8(frame).map_err(|_| INVALID_RESPONSE)?;
-    let data = sse::event_data(frame);
-    if data.is_empty() {
-        return Ok(None);
-    }
-    crate::strict_json::parse_slice(&data)
-        .map(Some)
-        .map_err(|_| INVALID_RESPONSE)
-}
 
 fn update(previous: &mut HostedUsage, next: HostedUsage) -> Result<(), HostedExecutionError> {
     if previous
@@ -83,14 +71,7 @@ impl Messages {
         self.thread.as_ref()?.1.response_id()
     }
 
-    pub(super) fn observe(&mut self, frame: &[u8]) -> Observation {
-        let Some(value) = payload(frame)? else {
-            return Ok(HostedStreamObservation::None);
-        };
-        let kind = value["type"].as_str().ok_or(INVALID_RESPONSE)?;
-        if !label_matches(frame, kind) {
-            return Err(INVALID_RESPONSE);
-        }
+    pub(super) fn observe(&mut self, kind: &str, value: &Value) -> Observation {
         if kind == "error"
             && value["error"]["type"] == "overloaded_error"
             && value["error"]["message"].is_string()
@@ -101,13 +82,13 @@ impl Messages {
         }
         let done = self
             .completion
-            .observe(&value)
+            .observe(value)
             .map_err(|_| INVALID_RESPONSE)?;
         if let Some((model, thread)) = &mut self.thread {
             if kind == "message_start" && value["message"]["model"] != *model {
                 self.thread = None;
             } else {
-                thread.observe(&value);
+                thread.observe(value);
             }
         }
         match kind {
@@ -164,14 +145,8 @@ impl Gemini {
         }
     }
 
-    pub(super) fn observe(&mut self, frame: &[u8]) -> Observation {
-        let Some(value) = payload(frame)? else {
-            return Ok(HostedStreamObservation::None);
-        };
-        if !label_matches(frame, "message") {
-            return Err(INVALID_RESPONSE);
-        }
-        gemini_shape(&value).ok_or(INVALID_RESPONSE)?;
+    pub(super) fn observe(&mut self, value: &Value) -> Observation {
+        gemini_shape(value).ok_or(INVALID_RESPONSE)?;
         if !value["candidates"].is_array()
             && !value["promptFeedback"].is_object()
             && !value["usageMetadata"].is_object()
@@ -179,12 +154,12 @@ impl Gemini {
             return Err(INVALID_RESPONSE);
         }
         self.completion
-            .observe(&value)
+            .observe(value)
             .map_err(|_| INVALID_RESPONSE)?;
-        if let Some(token) = HostedGeminiToken::from_response(&value) {
+        if let Some(token) = HostedGeminiToken::from_response(value) {
             self.continuation = Some(token);
         }
-        self.text |= hosted_has_text(WireApi::Gemini, &value);
+        self.text |= hosted_has_text(WireApi::Gemini, value);
         if let Some(usage) = value.get("usageMetadata")
             && !usage.is_null()
         {
@@ -204,9 +179,10 @@ impl Gemini {
     }
 
     pub(super) fn finish(&mut self) -> Result<HostedStreamFrame, HostedExecutionError> {
-        Ok(HostedStreamFrame {
-            observation: terminal(self.completion.outcome(), self.usage, self.text)?,
-            bytes: Bytes::from(std::mem::take(&mut self.pending)),
-        })
+        let observation = terminal(self.completion.outcome(), self.usage, self.text)?;
+        Ok(HostedStreamFrame::wire_only(
+            Bytes::from(std::mem::take(&mut self.pending)),
+            observation,
+        ))
     }
 }

@@ -41,7 +41,6 @@ pub(crate) use reasoning::ReasoningEffortDiagnostics;
 pub use reasoning::normalize_reasoning_effort;
 pub use report_totals::measured_generation_output_tokens;
 pub use structured::ProviderUsageDetails;
-pub(crate) use structured::reported_cache_write_buckets;
 pub use tools::{
     BasisPointsCatalogDiagnostics, BasisPointsCatalogSelectionReason, TerminalOutputKind,
     ToolChoiceMode, ToolUseDiagnostics,

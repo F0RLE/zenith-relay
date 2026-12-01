@@ -55,6 +55,7 @@ pub mod proxy;
 pub mod quality;
 pub mod quota;
 mod record_impl;
+pub mod regular_file;
 pub mod request_timezone;
 mod runtime;
 pub mod scheduler;

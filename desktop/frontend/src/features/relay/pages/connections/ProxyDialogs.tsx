@@ -24,7 +24,7 @@ type AccountProxyChoice = "direct" | "automatic" | "stored" | "custom" | "common
 
 const EMPTY_PROXIES: readonly ProxyPoolEntry[] = [];
 
-export function ProxyStorageView({ revision, diagnostics, onImport }: { revision: number; diagnostics: ProxyChecks; onImport: () => void }) {
+export function ProxyStorageView({ revision, diagnostics }: { revision: number; diagnostics: ProxyChecks }) {
   const { t, i18n } = useTranslation();
   const { runtime, busy, perform } = useRelayState();
   const confirm = useConfirm();
@@ -164,7 +164,7 @@ export function ProxyStorageView({ revision, diagnostics, onImport }: { revision
       </div>
     </div> : commonProxyControl ? <div className="inline-actions">{commonProxyControl}</div> : null}
     {deleteError ? <p className="proxy-storage-error" role="alert"><CircleAlert aria-hidden />{deleteError}</p> : null}
-    {!pool.total ? <EmptyState title={t("proxies.emptyTitle")} description={t("proxies.emptyDescription")} action={<Button variant="primary" icon={<Upload aria-hidden />} onClick={onImport}>{t("proxies.import")}</Button>} />
+    {!pool.total ? <EmptyState title={t("proxies.emptyTitle")} description={t("proxies.emptyDescription")} />
       : !visibleRows.length ? <NoResults />
         : <div className="account-list proxy-storage-list" role="list">{visibleRows.map(({ entry: proxyEntry, usage, pending, lastCheck }) => {
           const { state, location, checkedAt, label: statusLabel, tone } = proxyCheckPresentation(lastCheck, pending, language, t);

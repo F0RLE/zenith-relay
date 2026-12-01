@@ -1,4 +1,5 @@
 use super::auth::{client_api_forbidden, invalid_host, unauthorized, valid_local_host};
+use super::request_body::{request_working_set_bytes, retained_object_bytes};
 use crate::protocol::ClientWireApi;
 use crate::{GatewayRuntime, WireApi};
 use axum::body::{Body, Bytes};
@@ -49,6 +50,22 @@ struct PreparedImageRequest {
     stream: bool,
     response_format: String,
     client_context_id: Option<String>,
+}
+
+impl PreparedImageRequest {
+    fn retained_request_bytes(&self) -> usize {
+        let base = self
+            .raw_body
+            .len()
+            .saturating_add(retained_object_bytes(&self.fields));
+        let input_bytes = self
+            .input_images
+            .iter()
+            .chain(self.mask_image.iter())
+            .map(String::capacity)
+            .fold(base, usize::saturating_add);
+        request_working_set_bytes(input_bytes)
+    }
 }
 
 type ParsedImageFields = (Map<String, Value>, Vec<String>, Option<String>);

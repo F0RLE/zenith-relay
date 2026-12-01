@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "../bun-playwright";
 import type { LocalUsagePage } from "../../src/features/relay/api/types";
 import { emitTauriEvent, installTauriMock, type MockOptions } from "./tauri-mock";
+import { chooseOption } from "./operations/helpers";
 
 const usageReads = (page: Page) => page.evaluate(() => (window as unknown as {
   __TAURI_TEST_INVOKES__: Array<{ command: string }>;
@@ -229,7 +230,7 @@ for (const fail of [false, true]) {
   });
 }
 
-for (const destination of ["settings", "models"] as const) {
+for (const destination of ["settings", "filtered usage"] as const) {
   test(`queued history refresh is discarded after switching to ${destination}`, async ({ page }) => {
     await openUsage(page);
     const before = await usageReads(page);
@@ -243,14 +244,14 @@ for (const destination of ["settings", "models"] as const) {
       await page.getByRole("button", { name: "Settings", exact: true }).click();
       await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
     } else {
-      await page.getByRole("tab", { name: "Models", exact: true }).click();
+      await chooseOption(page, page, "Status", "success");
       await expect(page.locator(".usage-page")).toHaveAttribute("aria-busy", "true");
     }
     expect(await usageReads(page)).toBe(before + 1);
     await releaseSlowUsage(page);
-    const expectedReads = before + (destination === "models" ? 2 : 1);
+    const expectedReads = before + (destination === "filtered usage" ? 2 : 1);
     await expect.poll(() => usageReads(page)).toBe(expectedReads);
-    if (destination === "models") {
+    if (destination === "filtered usage") {
       await expect(page.locator(".usage-page")).toHaveAttribute("aria-busy", "false");
     }
     await page.clock.fastForward(5_000);

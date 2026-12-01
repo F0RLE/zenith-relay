@@ -127,7 +127,7 @@ fn restored_gateway_binding_refreshes_catalog_and_disconnects() {
     assert!(profile_bindings(&home, &backups).unwrap()[0].active);
     let catalog =
         json!({"models": [routed_codex_catalog_entry(None, "synthetic-updated", 1, None)]});
-    assert!(refresh_managed_model_catalog(&home, &backups, &catalog.to_string(), None).unwrap());
+    assert!(refresh_fixture_catalog(&home, &backups, &catalog.to_string(), None).unwrap());
     assert!(profile_bindings(&home, &backups).unwrap()[0].active);
     restore_with(&home, &backups, &secrets).unwrap();
     assert!(profile_bindings(&home, &backups).unwrap().is_empty());
@@ -289,7 +289,7 @@ fn gateway_keyring_snapshot_preserves_the_original_native_login() {
         "http://127.0.0.1:14998/v1",
         "synthetic-key",
         LocalAttachOptions {
-            catalog_json: Some(&catalog),
+            catalog: Some(CodexCatalog::from_fixture_json(&catalog).unwrap()),
             ..LocalAttachOptions::default()
         },
         &secrets,

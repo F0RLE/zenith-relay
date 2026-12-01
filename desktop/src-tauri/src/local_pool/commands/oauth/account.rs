@@ -7,16 +7,10 @@ use crate::local_pool::{
 use super::checkpoint::OAuthCompletionCheckpoint;
 
 use zenith_relay_core::{
-    accounts::apply_model_discovery_failure,
-    providers::chatgpt::{ModelDiscoveryFailure, OAuthClientKind},
+    accounts::management::preserve_connection_settings,
+    providers::chatgpt::{ModelDiscoveryFailure, OAuthClientKind, connector::observations},
     quota::SubscriptionStatus,
 };
-
-#[derive(Clone, Copy)]
-pub(super) struct InitialModelIssue {
-    code: &'static str,
-    retryable: bool,
-}
 
 pub(super) fn find_existing_account<'a>(
     accounts: &'a [LocalAccountRecord],
@@ -44,78 +38,46 @@ pub(super) fn find_existing_account<'a>(
 }
 
 pub(super) fn preserve_existing_settings(
-    account_to_update: &mut LocalAccountRecord,
-    existing_account: &LocalAccountRecord,
+    record: &mut LocalAccountRecord,
+    previous: &LocalAccountRecord,
+) {
+    preserve_connection_settings(record, previous);
+    record.preserve_local_pool_settings(previous);
+    record.account.id.clone_from(&previous.account.id);
+    if previous.account.quota.updated_at_ms > record.account.quota.updated_at_ms {
+        record.account.quota.clone_from(&previous.account.quota);
+    }
+    let subscription = &mut record.account.subscription;
+    let saved_subscription = &previous.account.subscription;
+    if subscription.plan_type.is_none() {
+        subscription
+            .plan_type
+            .clone_from(&saved_subscription.plan_type);
+    }
+    if subscription.active_until_ms.is_none()
+        && saved_subscription.status != SubscriptionStatus::Expired
+    {
+        subscription.active_until_ms = saved_subscription.active_until_ms;
+    }
+}
+
+pub(super) fn apply_sign_in_catalog(
+    record: &mut LocalAccountRecord,
+    previous: Option<&LocalAccountRecord>,
     client_kind: OAuthClientKind,
+    read: Result<Vec<String>, ModelDiscoveryFailure>,
 ) {
-    account_to_update.account.id = existing_account.account.id.clone();
-    account_to_update.account.label = existing_account.account.label.clone();
-    account_to_update.account.tags = existing_account.account.tags.clone();
-    account_to_update.account.enabled = existing_account.account.enabled;
-    account_to_update.account.in_pool = existing_account.account.in_pool;
-    account_to_update.image_pool_enabled =
-        existing_account.image_pool_enabled && existing_account.account.in_pool;
-    account_to_update.account.draining = existing_account.account.draining;
-    account_to_update.account.created_at_ms = existing_account.account.created_at_ms;
-    account_to_update.account.last_used_at_ms = existing_account.account.last_used_at_ms;
-    if existing_account.account.quota.updated_at_ms > account_to_update.account.quota.updated_at_ms
-    {
-        account_to_update.account.quota = existing_account.account.quota.clone();
+    if let Some(previous) = previous {
+        record.models.clone_from(&previous.models);
+        record
+            .discovered_models
+            .clone_from(&previous.discovered_models);
     }
-    account_to_update.purchase_cost_micro_usd = existing_account.purchase_cost_micro_usd;
-    account_to_update.recovery = existing_account.recovery.clone();
-    let fresh_models = std::mem::take(&mut account_to_update.models);
-    // An empty SIWC result is authoritative for the newly selected grant.
-    // Native clients retain their last-good-catalog behavior.
-    let fresh_discovered_models = account_to_update
-        .discovered_models
-        .take()
-        .filter(|models| client_kind == OAuthClientKind::Siwc || !models.is_empty());
-    account_to_update.models = existing_account.models.clone();
-    account_to_update.discovered_models = fresh_discovered_models.or_else(|| {
-        if fresh_models.is_empty() {
-            existing_account.discovered_models.clone()
-        } else {
-            Some(fresh_models)
-        }
-    });
-    if account_to_update.account.subscription.plan_type.is_none() {
-        account_to_update.account.subscription.plan_type =
-            existing_account.account.subscription.plan_type.clone();
-    }
-    if account_to_update
-        .account
-        .subscription
-        .active_until_ms
-        .is_none()
-        && existing_account.account.subscription.status != SubscriptionStatus::Expired
-    {
-        account_to_update.account.subscription.active_until_ms =
-            existing_account.account.subscription.active_until_ms;
-    }
-    account_to_update.allowed_models = existing_account.allowed_models.clone();
-    account_to_update.excluded_models = existing_account.excluded_models.clone();
-    account_to_update.priority = existing_account.priority;
-    account_to_update.weight = existing_account.weight;
-}
-
-pub(super) fn initial_model_issue(error: &ModelDiscoveryFailure) -> InitialModelIssue {
-    InitialModelIssue {
-        code: error.code.management_code(),
-        retryable: error.retryable,
-    }
-}
-
-pub(super) fn apply_initial_model_issue(
-    account_record: &mut LocalAccountRecord,
-    issue: InitialModelIssue,
-) {
-    let account = &mut account_record.account;
-    apply_model_discovery_failure(
-        &mut account.auth_state,
-        &mut account.health,
-        &mut account.last_error_code,
-        issue.code,
-        issue.retryable,
+    observations::apply_model_catalog_read(
+        &mut record.account,
+        &mut record.discovered_models,
+        previous.is_none().then_some(&mut record.models),
+        client_kind,
+        read,
     );
 }

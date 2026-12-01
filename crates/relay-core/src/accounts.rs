@@ -11,6 +11,7 @@ mod routes;
 mod secrets;
 mod token_authority;
 mod token_material;
+mod token_version;
 mod transfer_routes;
 mod transfer_tags;
 
@@ -41,7 +42,7 @@ pub use import::{
 };
 pub use jwt::decode_unverified_jwt_payload;
 pub use login_notes::{
-    normalize_login_email, normalize_login_password, normalize_login_phone,
+    AccountLoginNotes, normalize_login_email, normalize_login_password, normalize_login_phone,
     normalize_login_totp_secret,
 };
 pub use proxy_hint::{AccountProxyHint, normalize_country_code};
@@ -49,9 +50,9 @@ pub use quota_state::{AccountQuotaOutcome, AccountQuotaUpdate, reduce_account_qu
 pub use record::{
     AccountAccessState, AccountAuthMode, AccountAuthState, AccountHealthState, AccountIdentity,
     AccountRecord, AccountUsageObservation, AccountUsageState, AccountUsageUpdate,
-    ProviderAccountFailure, ReauthReason, accept_discovered_models, apply_model_discovery_failure,
-    automatic_quota_monitoring_eligible, clear_false_upstream_block, provider_account_failure,
-    recover_model_discovery_state, reduce_account_usage, repair_model_discovery_block,
+    ProviderAccountFailure, ReauthReason, automatic_quota_monitoring_eligible,
+    clear_false_upstream_block, provider_account_failure, reduce_account_usage,
+    repair_model_discovery_block,
 };
 pub use routes::{
     AccountRouteGroup, AccountRouteIdentity, associate_account_route_groups, detach_account_route,
@@ -59,10 +60,12 @@ pub use routes::{
     validate_account_route_principals,
 };
 pub use token_authority::{
-    PrepareStatus, PreparedToken, TokenAuthority, TokenAuthorityError, TokenDispatchRevision,
-    TokenDispatchRevisionGuard, TokenPersistenceAdapter, TokenPersistenceFailure, TokenRefresh,
-    TokenRefreshAdapter, TokenRefreshFailure, TokenRefreshFailureKind, TokenRefreshStage, TokenSet,
+    AccountAuthorizationSnapshot, PrepareStatus, PreparedToken, TokenAuthority,
+    TokenAuthorityError, TokenDispatchRevision, TokenDispatchRevisionGuard,
+    TokenPersistenceAdapter, TokenPersistenceFailure, TokenRefresh, TokenRefreshAdapter,
+    TokenRefreshFailure, TokenRefreshFailureKind, TokenRefreshStage, TokenSet,
 };
 pub(crate) use token_material::TokenMaterial;
 pub use token_material::{TOKEN_REFRESH_SKEW_MS, access_token_is_usable};
+pub use token_version::TokenVersion;
 pub use transfer_routes::{BundleRouteGroup, BundleRouteHint};

@@ -59,7 +59,14 @@ for (const theme of ["light", "dark"] as const) {
         expect(firstRequest!.y).toBeLessThan(700);
       }
       await expectReportFits(page);
-      expect(await page.locator(".usage-page .relay-workspace-header .relay-tabs").evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+      const header = page.locator(".usage-page .relay-workspace-header");
+      await expect(header.getByRole("tab")).toHaveCount(0);
+      expect(await header.evaluate((element) => {
+        const title = element.querySelector("h1")!.getBoundingClientRect();
+        const menu = element.querySelector(".relay-page-actions")!.getBoundingClientRect();
+        return element.scrollWidth <= element.clientWidth && title.right <= menu.left
+          && Math.abs((title.top + title.bottom) - (menu.top + menu.bottom)) <= 2;
+      })).toBe(true);
       await page.mouse.move(0, 0);
       await page.screenshot({ path: `output/playwright/usage-${theme}-${width}.png` });
       if (width === 1160 || width === 390 || width === 360) {
@@ -109,14 +116,6 @@ for (const theme of ["light", "dark"] as const) {
       await page.locator(".relay-modal-backdrop").click({ position: { x: 2, y: 2 } });
       await expect(dialog).toHaveCount(0);
 
-      for (const [tab, table] of [["Модели", ".usage-models-table"], ["Участники пула", ".usage-connections-table"], ["Ошибки", ".usage-error-table"]] as const) {
-        await page.getByRole("tab", { name: tab, exact: true }).click();
-        await expect(page.locator(`${table} tbody tr`)).toHaveCount(1);
-        await expectReportFits(page);
-        if (width === 1160 || width === 390) await page.screenshot({ path: `output/playwright/${table.slice(1)}-${theme}-${width}.png` });
-      }
-
-      await page.getByRole("tab", { name: "Отправки", exact: true }).click();
       await page.getByRole("button", { name: /^Участник пула:/ }).click();
       await page.getByRole("option", { name: "Personal Plus", exact: true }).click();
       const account = page.locator(".usage-account-value");

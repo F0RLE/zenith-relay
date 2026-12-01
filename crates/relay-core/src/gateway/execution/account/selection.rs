@@ -1,6 +1,6 @@
 use super::super::request::should_wait_for_candidate_availability;
-use super::super::state::AttemptState;
-use super::super::{CandidateRecovery, ContinuationReset, reset_materialized_continuation};
+use super::super::state::{AttemptState, HistoryResetAffinity};
+use super::super::{CandidateRecovery, RecoveryWait};
 use axum::body::Body;
 use axum::http::Response;
 use serde_json::Value;
@@ -38,55 +38,40 @@ pub(super) async fn handle_account_selection_miss(
     if let Some(error) = crate::gateway::errors::admission_error(recovery.budget) {
         return AccountSelectionMiss::Respond(error);
     }
-    if recovery.release_soft_affinity(
-        continuation.requires_affinity_owner,
-        &mut continuation.response_affinity_key,
-    ) {
+    if recovery.release_soft_affinity(&mut continuation.ownership) {
         return AccountSelectionMiss::Continue;
     }
     if has_previous_response_id
-        && !continuation.has_unpaired_tool_output
+        && !continuation.ownership.has_unpaired_tool_output
         && !continuation.repairs.model_switch_reset
-        && recovery.owner_lacks_route(continuation.response_affinity_key.as_deref())
-        && reset_materialized_continuation(
-            &mut ContinuationReset {
-                attempted: &mut continuation.repairs.model_switch_reset,
-                response_affinity_key: &mut continuation.response_affinity_key,
-                requires_affinity_owner: &mut continuation.requires_affinity_owner,
-            },
-            true,
+        && recovery.owner_lacks_route(continuation.ownership.affinity_key.as_deref())
+        && continuation.reset_materialized_history(
             recovery.runtime,
             &recovery.key.id,
             request,
             recovery.resolved_model,
+            HistoryResetAffinity::Release,
         )
     {
         return AccountSelectionMiss::Continue;
     }
-    let affinity_key = continuation.response_affinity_key.as_deref();
-    if recovery
-        .wait_for_recovery(&mut retry.tried, affinity_key)
-        .await
-    {
-        return AccountSelectionMiss::Continue;
-    }
-    if should_wait_for_candidate_availability(
+    let allow_persistent_wait = should_wait_for_candidate_availability(
         wait_for_candidate_availability,
         &retry.last_failure,
         has_preparation_error,
         has_previous_response_id,
-    ) {
-        if !recovery
-            .wait_for_candidate_retry(&mut retry.tried, affinity_key)
-            .await
-        {
-            return AccountSelectionMiss::Stop {
-                retry_window_expired: true,
-            };
-        }
-        return AccountSelectionMiss::Continue;
-    }
-    AccountSelectionMiss::Stop {
-        retry_window_expired: false,
+    );
+    match recovery
+        .wait_after_miss(
+            &mut retry.tried,
+            continuation.ownership.affinity_key.as_deref(),
+            allow_persistent_wait,
+        )
+        .await
+    {
+        RecoveryWait::Retry => AccountSelectionMiss::Continue,
+        wait => AccountSelectionMiss::Stop {
+            retry_window_expired: matches!(wait, RecoveryWait::Stopped),
+        },
     }
 }

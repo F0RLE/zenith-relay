@@ -430,12 +430,7 @@ pub(in crate::gateway::execution) async fn resolve(
         if let Err(error) = run.prepare_next_round(context.runtime, context.tool_use, &mut event) {
             return Err(context.adapter_failure(event, error));
         }
-        if let Some(transport) = context
-            .route
-            .routing
-            .as_mut()
-            .and_then(|routing| routing.transport.as_mut())
-        {
+        if let Some(transport) = context.route.attempt.transport_mut() {
             transport.request_payload = None;
         }
         let before = run.budget.dispatches();

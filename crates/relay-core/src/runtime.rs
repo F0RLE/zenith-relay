@@ -10,7 +10,6 @@ use crate::providers::chatgpt::{
 use crate::providers::chatgpt::{RuntimeChatGptAccount, RuntimeChatGptAuth};
 use crate::quota::QuotaSnapshot;
 use crate::scheduler::CooldownRequest;
-use crate::sources::discover_models_with_client;
 use crate::{
     CacheWriteTtl, CandidateScope, Error, LocalGatewayKey, MessagesReasoningMode, ModelRules,
     NativeResponsesReplayStore, PoolScheduler, ProviderSource, Result, RoutingDiagnostics,
@@ -260,7 +259,6 @@ pub(crate) struct ExecutorRoute {
     /// request. This is request-local provenance, not route configuration.
     pub(crate) account_token_generation: Option<u64>,
     pub(crate) account_token_revision: Option<TokenDispatchRevision>,
-    pub(crate) client_context_id: Option<String>,
     /// Volatile downstream WS lane identity; never an upstream cache key.
     pub(crate) siwc_socket_context: Option<String>,
     /// Client contract. The adapter maps it to the upstream protocol.
@@ -273,18 +271,41 @@ pub(crate) struct ExecutorRoute {
     pub(crate) upstream_url: Url,
     pub(crate) upstream_headers: HeaderMap,
     pub(crate) account_transport: AccountTransport,
-    pub(crate) client_transport: crate::UsageTransport,
     pub(crate) source_model: String,
     /// Source-local capability evidence for the selected route. OAuth account
     /// routes currently rely on the shared reference catalog and keep this
     /// unset until the account endpoint reports model capabilities.
     pub(crate) route_capability: Option<crate::ModelEndpointCapability>,
-    pub(crate) half_open_probe: bool,
     pub(crate) diagnostics_enabled: bool,
     pub(crate) basis_points_discovery: bool,
-    pub(crate) routing: Option<RoutingDiagnostics>,
+    pub(crate) attempt: RouteAttemptContext,
     pub(crate) cache_context_observation: Option<cache_context::CacheContextObservation>,
     pub(crate) cache_context_relay_prefix: std::ops::Range<usize>,
+}
+
+/// Request-local state carried across revalidation of the selected route.
+#[derive(Clone, Default)]
+pub(crate) struct RouteAttemptContext {
+    pub(crate) half_open_probe: bool,
+    pub(crate) routing: Option<RoutingDiagnostics>,
+    pub(crate) client_transport: crate::UsageTransport,
+    pub(crate) client_context_id: Option<String>,
+}
+
+impl RouteAttemptContext {
+    pub(crate) fn selected(
+        half_open_probe: bool,
+        routing: RoutingDiagnostics,
+        client_transport: crate::UsageTransport,
+        client_context_id: Option<&str>,
+    ) -> Self {
+        Self {
+            half_open_probe,
+            routing: Some(routing),
+            client_transport,
+            client_context_id: client_context_id.map(str::to_owned),
+        }
+    }
 }
 
 impl ExecutorRoute {
@@ -389,24 +410,6 @@ impl RuntimeHttpClients {
 }
 
 impl GatewayRuntime {
-    pub async fn discover_models(&self) -> Result<Vec<String>> {
-        let provider_source = self
-            .source_state
-            .sources
-            .values()
-            .next()
-            .map(|source| &source.connector)
-            .ok_or_else(|| {
-                Error::Validation("at least one provider source is required".to_string())
-            })?;
-        discover_models_with_client(
-            &self.source_state.discovery_client,
-            provider_source,
-            provider_source.protocol_bindings(),
-        )
-        .await
-    }
-
     fn lock_scheduler(&self) -> MutexGuard<'_, PoolScheduler> {
         crate::poison::mutex(&self.scheduler)
     }
@@ -426,6 +429,12 @@ pub(crate) enum AuthorizationIdentityPolicy {
 }
 
 impl ChatGptAccountExecutor {
+    fn has_saved_model(&self, model: &str) -> bool {
+        crate::poison::read(&self.model_inventory)
+            .canonical_id(model)
+            .is_some()
+    }
+
     fn canonical_model(&self, model: &str) -> Option<String> {
         crate::poison::read(&self.model_inventory)
             .canonical_id(model)

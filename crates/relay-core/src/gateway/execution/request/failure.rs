@@ -1,5 +1,7 @@
-use super::super::rejection::{observe_upstream_rejection, reject_adapter_attempt};
-use super::super::state::{AttemptState, RetryState};
+use super::super::rejection::{
+    observe_upstream_rejection, record_retry_selection, reject_adapter_attempt,
+};
+use super::super::state::AttemptState;
 use super::prelude::*;
 use crate::gateway::response::{has_complete_rejection_body, populate_decoded_tokens};
 mod repair;
@@ -125,7 +127,8 @@ pub(super) async fn handle_upstream_failure(
                 let failure_state =
                     settle_route_failure(runtime, lease, route, &failure, response_headers);
                 apply_failure_state(&mut event, failure_state);
-                return retry_selection(runtime, &mut carry.state.retry, event, failure, origin);
+                record_retry_selection(runtime, &mut carry.state.retry, event, failure, origin);
+                return FailureStep::Continue;
             }
             if let Some(routing) = event.routing.as_mut() {
                 routing.attempt_outcome = Some(crate::AttemptOutcome::ExecutionUncertain);
@@ -165,8 +168,7 @@ pub(super) async fn handle_upstream_failure(
         ));
     }
     let body = RejectionBody::new(&bytes);
-    let mut failure = AttemptFailure::from_rejection(status, &body, Some(response_headers));
-    super::super::super::errors::apply_degraded_route_policy(runtime, &mut failure);
+    let failure = classify_route_rejection(runtime, status, &body, response_headers);
     carry.state.retry.last_preserved_upstream_error =
         observe_upstream_rejection(&mut event, &body, &failure, response_headers);
 
@@ -200,19 +202,4 @@ pub(super) async fn handle_upstream_failure(
         }
     }
     settle::settle_collected_rejection(rejection, immediate)
-}
-
-fn retry_selection(
-    runtime: &GatewayRuntime,
-    retry: &mut RetryState,
-    mut event: UsageEvent,
-    failure: AttemptFailure,
-    origin: ErrorOrigin,
-) -> FailureStep {
-    if let Some(routing) = event.routing.as_mut() {
-        routing.attempt_outcome = Some(crate::AttemptOutcome::RetrySelection);
-    }
-    emit_usage(runtime, event);
-    retry.remember_failure(failure, origin);
-    FailureStep::Continue
 }

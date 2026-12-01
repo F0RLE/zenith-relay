@@ -55,6 +55,24 @@ fn request() -> PreparedImageRequest {
 }
 
 #[test]
+fn image_retention_includes_wire_body_and_separately_retained_inputs() {
+    let mut request = request();
+    request.input_images.clear();
+    request.mask_image = None;
+    let fields_only = request.retained_request_bytes();
+    let image = String::with_capacity(1024);
+    let mask = String::with_capacity(2048);
+    let attachment_bytes = image.capacity() + mask.capacity();
+    request.input_images.push(image);
+    request.mask_image = Some(mask);
+    request.raw_body = Bytes::from_static(b"multipart");
+    assert_eq!(
+        request.retained_request_bytes() - fields_only,
+        3 * (attachment_bytes + request.raw_body.len())
+    );
+}
+
+#[test]
 fn image_capability_requires_an_explicit_error_not_echoed_request_fields() {
     use super::account::image_capability_unavailable;
     use crate::gateway::errors::RejectionBody;

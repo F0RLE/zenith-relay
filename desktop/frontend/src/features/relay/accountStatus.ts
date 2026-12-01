@@ -1,5 +1,8 @@
 import type { AccountSummary, CandidateRuntimeSnapshot, OperationalStatus } from "./api/types";
+import { accountConnectionStatus, type AccountDisplayStatus } from "../../../../../shared/frontend/connectionStatus";
 import { hasBaseQuotaCounters } from "../../../../../shared/frontend/quotaFormatting";
+
+export { operationalStatusTone } from "../../../../../shared/frontend/connectionStatus";
 
 export function canDisplayAccountQuota(account: AccountSummary): boolean {
   return account.authState.state === "active" && account.secretAvailable
@@ -24,18 +27,11 @@ const terminalBlockReasons = new Set([
 ]);
 
 type RuntimeWaitStatus = "quotaWait" | "cooldown" | "busy";
-export type MemberDisplayStatus = OperationalStatus | RuntimeWaitStatus | "draining";
+export type MemberDisplayStatus = AccountDisplayStatus;
 
 /** Presentation groups only; dispatch priority stays owned by the scheduler. */
 export function compareOperationalStatus(left: OperationalStatus, right: OperationalStatus) {
   return operationalStatusOrder[left] - operationalStatusOrder[right];
-}
-
-export function operationalStatusTone(status: OperationalStatus): "ready" | "warning" | "error" | "disabled" {
-  if (status === "rotation") return "ready";
-  if (status === "quotaWait") return "warning";
-  if (status === "unavailable") return "error";
-  return "disabled";
 }
 
 /** A bare unavailable preview does not imply a specific wait. */
@@ -71,26 +67,16 @@ export function accountStatusLabelKey(account: Pick<AccountSummary, "oauthClient
 }
 
 /** Shared account indicator; monitoring errors never override routing blocks. */
-export function accountSurfaceTone(account: AccountSummary, recoveryRequired = Boolean(account.recoveryRequired), candidate?: CandidateRuntimeSnapshot): "ready" | "warning" | "error" | "info" | "disabled" {
-  if (recoveryRequired) return "info";
-  const status = accountDisplayStatus(account, candidate);
-  if (status === "disabled" || status === "draining") return "disabled";
-  if (status === "unavailable") return "error";
-  if (status === "cooldown" || status === "busy") return "warning";
+export function accountSurfaceTone(account: AccountSummary, recoveryRequired = Boolean(account.recoveryRequired), candidate?: CandidateRuntimeSnapshot) {
   const quotaStatus = accountQuotaRefreshState(account);
-  const displayedError = quotaStatus === "refreshing" ? null : currentAccountErrorCode(account);
-  if (displayedError) {
-    // Monitoring is separate from admission: a failed quota/model read does
-    // not prove the account cannot execute. Actual routing blocks take priority.
-    const monitoringError = displayedError.startsWith("models_")
-      || (quotaStatus === "failed" && displayedError === account.quota.error?.code.trim());
-    return monitoringError ? "warning" : "error";
-  }
-  if (quotaStatus === "refreshing" || quotaStatus === "pending") return "disabled";
-  if (quotaStatus === "requires_reauth") return "error";
-  if (quotaStatus === "failed") return "warning";
-  if (account.clientAuthStatus === "login_required") return "warning";
-  return operationalStatusTone(status);
+  const error = currentAccountErrorCode(account);
+  const monitoringError = error?.startsWith("models_")
+    || (quotaStatus === "failed" && error === account.quota.error?.code.trim());
+  return accountConnectionStatus({
+    status: accountDisplayStatus(account, candidate), quotaStatus, recoveryRequired,
+    failure: error ? (monitoringError ? "monitoring" : "account") : undefined,
+    clientAuthRequired: account.clientAuthStatus === "login_required",
+  }).tone;
 }
 
 export function transientCandidateTone(

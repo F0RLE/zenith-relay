@@ -1,7 +1,7 @@
 //! Provider observations are reduced independently of host persistence and UI events.
 use crate::accounts::{AccountQuotaOutcome, AccountRecord, reduce_account_quota};
 use crate::error_codes;
-use crate::providers::chatgpt::QuotaRefreshOutcome;
+use crate::providers::chatgpt::{ModelDiscoveryFailure, OAuthClientKind, QuotaRefreshOutcome};
 use crate::quota::{QuotaRefreshFailure, QuotaRefreshResult, QuotaSnapshot, Subscription};
 
 pub enum SubscriptionObservation {
@@ -13,6 +13,34 @@ impl From<Subscription> for SubscriptionObservation {
     fn from(subscription: Subscription) -> Self {
         Self::Timestamped(subscription)
     }
+}
+
+/// Apply discovery to the latest record. Pass a baseline only when this read
+/// may initialize it. An explicitly empty SIWC catalog withdraws visible models.
+pub fn apply_model_catalog_read(
+    account: &mut AccountRecord,
+    discovered_models: &mut Option<Vec<String>>,
+    baseline: Option<&mut Vec<String>>,
+    client_kind: OAuthClientKind,
+    read: Result<Vec<String>, ModelDiscoveryFailure>,
+) {
+    let models = match read {
+        Ok(models) => models,
+        Err(error) => {
+            account.apply_model_discovery_failure(error.code.management_code(), error.retryable);
+            return;
+        }
+    };
+    let confirmed_empty = models.is_empty() && client_kind == OAuthClientKind::Siwc;
+    let models = crate::normalize_model_ids(models);
+    if models.is_empty() && !confirmed_empty {
+        return;
+    }
+    if let Some(baseline) = baseline.filter(|baseline| baseline.is_empty()) {
+        baseline.clone_from(&models);
+    }
+    *discovered_models = Some(models);
+    account.recover_model_discovery();
 }
 
 /// Apply a read with no independent subscription observation on failure.

@@ -34,7 +34,7 @@ use super::rotation::{
     SettlementError as RotationSettlementError,
 };
 use crate::WireApi;
-use crate::quota::QuotaSpendDeadline;
+use crate::quota::{AccountQuotaLimits, LinkedAccountQuotaEvidence, QuotaSpendDeadline};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub use snapshot::{
@@ -81,6 +81,8 @@ pub struct Selection {
 /// Related account observations projected into routing together.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AccountSchedulingResources {
+    pub quota_limits: BTreeMap<String, AccountQuotaLimits>,
+    pub linked_quota_limit_readers: BTreeMap<String, Vec<LinkedAccountQuotaEvidence>>,
     pub quota_references: BTreeMap<String, CandidateQuotaReference>,
     pub siwc_without_plan: BTreeSet<String>,
     pub spend_deadlines: BTreeMap<String, QuotaSpendDeadline>,

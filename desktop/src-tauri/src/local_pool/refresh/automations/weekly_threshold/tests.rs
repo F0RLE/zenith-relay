@@ -39,6 +39,16 @@ async fn threshold_rechecks_the_current_rule_and_observation() {
     let window = response.account.account.quota.secondary.as_ref().unwrap();
     assert_eq!(deadline(), window.reset_at_ms);
 
+    // A Reserve attempt still waiting for confirmation blocks Threshold too.
+    state
+        .mark_weekly_reset_applied(id, "synthetic-exhaustion")
+        .unwrap();
+    assert_eq!(deadline(), None);
+    state
+        .clear_weekly_reset_attempt(&fence, "synthetic-exhaustion")
+        .unwrap();
+    assert_eq!(deadline(), window.reset_at_ms);
+
     let mut latest = response.account.clone();
     latest.account.quota.secondary.as_mut().unwrap().reset_at_ms = Some(now_ms + 60_000);
     state.store().unwrap().upsert_account(latest).unwrap();

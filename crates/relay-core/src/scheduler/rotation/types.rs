@@ -122,6 +122,9 @@ pub struct RotationCandidate {
     /// `Available`; zero and missing values do not outrank anyone.
     pub quota_remaining_basis_points: Option<u64>,
     pub quota_observed_at_ms: Option<u64>,
+    pub(crate) quota_limits: crate::quota::AccountQuotaLimits,
+    pub(crate) quota_limit_evidence: crate::quota::AccountQuotaEvidence,
+    pub(crate) linked_quota_limit_readers: Vec<crate::quota::LinkedAccountQuotaEvidence>,
     pub quota_reference: Option<crate::CandidateQuotaReference>,
     /// A warm route can keep chat affinity without a direct quota measurement.
     pub(crate) keep_unknown_quota_affinity: bool,
@@ -150,6 +153,16 @@ fn valid_rotation_route(key: &str, model: &str) -> bool {
 }
 
 impl RotationCandidate {
+    pub(super) fn quota_limit_blocks(&self, now_ms: u64, stale_after_ms: u64) -> bool {
+        let evidence = crate::quota::LinkedAccountQuotaEvidence::preferred(
+            &self.linked_quota_limit_readers,
+            now_ms,
+            stale_after_ms,
+        )
+        .map_or(self.quota_limit_evidence, |linked| linked.windows);
+        self.quota_limits.blocks(evidence, now_ms, stale_after_ms)
+    }
+
     pub(super) fn linked_quota_wait_until(&self, now_ms: u64, stale_after_ms: u64) -> Option<u64> {
         if self.quota != QuotaState::Unknown {
             return None;
@@ -188,6 +201,9 @@ impl RotationCandidate {
             quota: QuotaState::Unknown,
             quota_remaining_basis_points: None,
             quota_observed_at_ms: None,
+            quota_limits: Default::default(),
+            quota_limit_evidence: Default::default(),
+            linked_quota_limit_readers: Vec::new(),
             quota_reference: None,
             keep_unknown_quota_affinity: false,
             siwc_plan_unreported: false,
@@ -328,6 +344,7 @@ pub enum CandidateBlockReason {
     AuthBlocked,
     QuotaExhausted,
     LinkedQuotaExhausted,
+    AccountQuotaLimit,
     RateLimited,
     CircuitOpen,
     RecoveryBusy,

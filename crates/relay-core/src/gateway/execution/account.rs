@@ -9,19 +9,21 @@ mod prepare;
 mod selection;
 mod success;
 
-use super::super::continuation::{prepare_response_continuation, prepare_response_owner_change};
-use super::super::errors::AttemptFailure;
+use super::super::continuation::prepare_response_continuation;
 use super::super::now_ms;
 use super::super::request::{
     AccountEndpoint, RequestToolPolicy, ServiceTierPolicy, client_request_identity, request_id,
 };
 use super::super::response::{UsageAttempt, attach_request_id, usage_event};
 use super::CandidateRecovery;
+use super::finish_exhausted_request;
+use super::preparation::{PreparationError, invalid_request_response};
 use super::rejection::{RejectedRequest, adapter_error_response};
 use super::state::AttemptState;
-use super::{RequestFailureInput, finish_request_failure};
 use crate::protocol::previous_response_id;
-use crate::runtime::{AdmissionRoute, AuthenticatedKey, CandidateLease, ExecutorRoute};
+use crate::runtime::{
+    AdmissionRoute, AuthenticatedKey, CandidateLease, ExecutorRoute, RouteAttemptContext,
+};
 use crate::scheduler::rotation::{RotationOperation, SharedRequestBudget};
 use crate::{ErrorOrigin, GatewayRuntime, UsageEvent, WireApi};
 use axum::body::Body;
@@ -30,7 +32,7 @@ use dispatch::{
     AccountDispatch, AccountDispatchInput, DispatchedAccountAttempt, dispatch_account_attempt,
 };
 use failure::{AccountStatusFailure, AccountStatusFailureInput, handle_account_status_failure};
-use prepare::{AccountPrepare, AccountPrepareInput, prepare_account_attempt};
+use prepare::{AccountPrepareInput, prepare_account_attempt};
 use selection::{AccountSelectionMiss, AccountSelectionMissInput, handle_account_selection_miss};
 use serde_json::Value;
 use std::sync::Arc;
@@ -190,32 +192,16 @@ async fn execute_account_endpoint_inner(
         if !budget.can_dispatch() {
             break;
         }
-        // Wake checks one named account. Compact and search can leave that
-        // account once, before selection, when ordinary admission prefers
-        // another physical member and the saved history can be resent.
-        if !state.continuation.repairs.quota_yield {
-            state.continuation.repairs.quota_yield = true;
-            if endpoint != AccountEndpoint::Wake
-                && let Some(affinity_key) = state.continuation.response_affinity_key.clone()
-                && runtime.automatic_response_owner_should_yield(
-                    &key,
-                    &affinity_key,
-                    &resolved_model,
-                    &[WireApi::Responses],
-                    &state.retry.tried,
-                    now_ms(),
-                )
-                && prepare_response_owner_change(
-                    &runtime,
-                    &key.id,
-                    &mut request,
-                    &resolved_model,
-                    state.continuation.requires_affinity_owner,
-                    now_ms(),
-                )
-            {
-                state.continuation.clear_materialized();
-            }
+        // Wake always checks one named account.
+        if endpoint != AccountEndpoint::Wake {
+            state.continuation.repairs.try_quota_handoff(
+                &runtime,
+                &key,
+                (&resolved_model, &[WireApi::Responses]),
+                &state.retry.tried,
+                &mut state.continuation.ownership,
+                &mut request,
+            );
         }
         // A model-switch or stale-tool recovery can remove the opaque
         // continuation id. Retry policy must then use the repaired request,
@@ -237,7 +223,7 @@ async fn execute_account_endpoint_inner(
                 &[WireApi::Responses],
                 &selection_exclusions,
                 (
-                    state.continuation.response_affinity_key.as_deref(),
+                    state.continuation.ownership.affinity_key.as_deref(),
                     prompt_affinity_key.as_deref(),
                 ),
                 now_ms(),
@@ -295,12 +281,16 @@ async fn execute_account_endpoint_inner(
             service_tier_policy: &service_tier_policy,
             tool_policy: &mut tool_policy,
             candidate_id: &selected_candidate.candidate_id,
-            half_open_probe: selected_candidate.half_open_probe,
-            diagnostics: selected_candidate.diagnostics,
-            client_context_id: &client_context_id,
+            attempt: RouteAttemptContext::selected(
+                selected_candidate.half_open_probe,
+                selected_candidate.diagnostics,
+                crate::UsageTransport::Http,
+                client_context_id.as_deref(),
+            ),
             retry: &mut state.retry,
         }) {
-            AccountPrepare::Continue => {
+            Ok(prepared) => *prepared,
+            Err(PreparationError::NextCandidate) => {
                 state
                     .retry
                     .preparation_exclusions
@@ -308,15 +298,14 @@ async fn execute_account_endpoint_inner(
                 state.continuation.release_repair_owner(&runtime);
                 continue;
             }
-            AccountPrepare::Reject(error) => {
+            Err(PreparationError::Reject(error)) => {
                 state.retry.last_adapter_error = Some(error);
                 break;
             }
-            AccountPrepare::Respond(response) => {
+            Err(PreparationError::InvalidRequest(message)) => {
                 state.continuation.release_repair_owner(&runtime);
-                return response;
+                return invalid_request_response(message);
             }
-            AccountPrepare::Ready(prepared) => *prepared,
         };
         let dispatches_before = budget.dispatches();
         let dispatch = dispatch_account_attempt(AccountDispatchInput {
@@ -441,24 +430,18 @@ async fn execute_account_endpoint_inner(
         }
         .respond_adapter(&runtime, error, started);
     }
-    let failure = AttemptFailure::after_exhausted_attempts(
-        state.retry.window_expired,
-        state.retry.last_failure,
-    );
-    finish_request_failure(RequestFailureInput {
-        runtime: &runtime,
-        budget: &budget,
-        route: AdmissionRoute {
+    finish_exhausted_request(
+        &runtime,
+        &budget,
+        AdmissionRoute {
             key: &key,
             model: &resolved_model,
             protocols: &[WireApi::Responses],
             tried: &account_only_exclusions,
-            response_affinity: state.continuation.response_affinity_key.as_deref(),
+            response_affinity: state.continuation.ownership.affinity_key.as_deref(),
             operation,
         },
-        failure,
-        preserved: state.retry.last_preserved_upstream_error.as_ref(),
-        failure_origin: state.retry.last_failure_origin,
-        request_id: &request_id,
-    })
+        &state.retry,
+        &request_id,
+    )
 }

@@ -7,50 +7,18 @@ use super::{
 use crate::scheduler::refresh::http::ManagementHttpScope;
 use crate::{ApiModelPriceOverride, Error, Result, UpstreamProtocol};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-
-pub(crate) async fn discover_models_with_client(
-    client: &reqwest::Client,
-    source: &SourceConnector,
-    bindings: &[SourceProtocolBinding],
-) -> Result<Vec<String>> {
-    // GatewayRuntime only retains normalized bindings, so it cannot tell a
-    // legacy expanded model list from an explicit per-protocol allow-list.
-    // Keep this compatibility helper broad; management paths use the public
-    // discovery API above and retain that distinction.
-    let discovery = discover_protocol_bindings_with_client(
-        client,
-        source,
-        bindings,
-        &BTreeMap::new(),
-        &SourceReadHints::default(),
-        &ManagementHttpScope::default(),
-    )
-    .await?;
-    if discovery.failures.is_empty() {
-        return Ok(discovery.models);
-    }
-    let mut seen = BTreeSet::new();
-    let previous = bindings
-        .iter()
-        .flat_map(|binding| &binding.model_ids)
-        .filter(|model| seen.insert(crate::model_id_key(model)))
-        .cloned()
-        .collect::<Vec<_>>();
-    Ok(discovery.models_with_previous(&previous))
-}
+use std::collections::{BTreeMap, HashSet};
 
 pub(super) async fn discover_protocol_bindings_with_client(
     client: &reqwest::Client,
     source: &SourceConnector,
-    bindings: &[SourceProtocolBinding],
     model_filters: &BTreeMap<SourceProtocolBindingKey, CatalogModelFilter>,
     hints: &SourceReadHints,
     scope: &ManagementHttpScope,
 ) -> Result<SourceDiscovery> {
+    let bindings = source.protocol_bindings();
     let mut last_error = None;
-    let mut connector = source.clone();
-    let mut resolved_base_url = None;
+    let mut resolved_connector = None;
     let mut discovered_models = Vec::new();
     let mut discovered_model_keys = HashSet::new();
     let mut discovered_bindings = Vec::new();
@@ -61,14 +29,18 @@ pub(super) async fn discover_protocol_bindings_with_client(
     let mut remaining_budgets = Vec::<std::time::Duration>::new();
     for (index, binding) in bindings.iter().enumerate() {
         let started = tokio::time::Instant::now();
-        let mut result =
-            read_binding_catalog(client, &connector, binding, bindings, hints, scope).await;
+        let mut result = read_binding_catalog(
+            client,
+            resolved_connector.as_ref().unwrap_or(source),
+            binding,
+            hints,
+            scope,
+        )
+        .await;
         let remaining = CATALOG_TIMEOUT.saturating_sub(started.elapsed());
         if let Ok(catalog) = &mut result
             && let Some(resolved) = catalog.resolved_connector.take()
         {
-            resolved_base_url = Some(resolved.base_url.as_str().trim_end_matches('/').to_string());
-            connector = resolved;
             // A source has one base URL. Re-read earlier catalogs at the
             // resolved root instead of mixing evidence from different paths.
             for ((previous, read), &budget) in bindings[..index]
@@ -81,16 +53,19 @@ pub(super) async fn discover_protocol_bindings_with_client(
                 } else {
                     tokio::time::timeout(
                         budget,
-                        read_binding_catalog(client, &connector, previous, bindings, hints, scope),
+                        read_binding_catalog(client, &resolved, previous, hints, scope),
                     )
                     .await
                     .unwrap_or(Err(Error::ManagementHttpUnavailable))
                 };
             }
+            resolved_connector = Some(resolved);
         }
         reads.push(result);
         remaining_budgets.push(remaining);
     }
+    let resolved_base_url = resolved_connector
+        .map(|resolved| resolved.base_url.as_str().trim_end_matches('/').to_string());
     if resolved_base_url.is_some() && reads.iter().any(Result::is_err) {
         return Err(reads
             .into_iter()

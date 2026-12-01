@@ -83,6 +83,7 @@ export function accountMetadataDeadlines(accounts: readonly AccountSummary[] = [
     account.subscription.activeUntilMs,
     account.quota.primary?.resetAtMs,
     account.quota.secondary?.resetAtMs,
+    ...(account.quotaLimitControls ?? []).map((control) => control.confirmedUntilMs),
     ...(account.quota.supplemental ?? []).map((item) => item.window.resetAtMs),
   ]);
 }
@@ -173,6 +174,12 @@ function needsLinkedQuota(account: AccountSummary) {
 }
 
 function selectLinkedQuotaSource(account: AccountSummary, connections: readonly AccountSummary[], nowMs: number) {
+  const limitSourceId = account.quotaLimitSourceAccountId;
+  if (limitSourceId && account.quotaLimitControls?.some(control => (control.confirmedUntilMs ?? 0) > nowMs)) {
+    const source = connections.find(connection => connection.id === limitSourceId);
+    if (source) return source;
+  }
+
   let quota = account;
   for (const connection of connections) {
     if (!hasBaseQuotaCounters(connection.quota) || connection.subscription.status === "forbidden") continue;

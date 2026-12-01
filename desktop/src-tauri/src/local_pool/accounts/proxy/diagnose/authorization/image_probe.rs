@@ -182,7 +182,7 @@ async fn probe(
         .json(&request)
         .send()
         .await;
-    let mut response = match response {
+    let response = match response {
         Ok(response) => response,
         Err(_) => {
             result["status"] = json!("execution_uncertain");
@@ -192,20 +192,11 @@ async fn probe(
     };
     result["httpStatus"] = json!(response.status().as_u16());
     let success_status = response.status().is_success();
-    let mut bytes = Vec::new();
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) if bytes.len().saturating_add(chunk.len()) <= MAX_BODY_BYTES => {
-                bytes.extend_from_slice(&chunk)
-            }
-            Ok(None) => break,
-            _ => {
-                result["status"] = json!("execution_uncertain");
-                result["stage"] = json!("response_body");
-                return Ok(result);
-            }
-        }
-    }
+    let Ok(bytes) = zenith_relay_core::collect_limited(response, MAX_BODY_BYTES).await else {
+        result["status"] = json!("execution_uncertain");
+        result["stage"] = json!("response_body");
+        return Ok(result);
+    };
     result["elapsedMs"] = json!(started.elapsed().as_millis() as u64);
     result["responseBytes"] = json!(bytes.len());
     let parsed = serde_json::from_slice::<Value>(&bytes).ok();

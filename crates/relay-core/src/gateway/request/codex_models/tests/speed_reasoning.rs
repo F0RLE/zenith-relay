@@ -180,9 +180,10 @@ fn manual_reasoning_modes_prefer_medium_over_provider_ultra_default() {
         ]
     });
 
-    apply_model_reasoning_allowed_levels(
+    publish_reasoning_levels(
         &mut model,
-        Some(&["low".to_string(), "medium".to_string(), "ultra".to_string()]),
+        &["low".to_string(), "medium".to_string(), "ultra".to_string()],
+        false,
     );
 
     assert_eq!(model["default_reasoning_level"], "medium");
@@ -199,9 +200,10 @@ fn manual_reasoning_modes_do_not_keep_provider_ultra_default_without_medium() {
         ]
     });
 
-    apply_model_reasoning_allowed_levels(
+    publish_reasoning_levels(
         &mut model,
-        Some(&["low".to_string(), "high".to_string(), "ultra".to_string()]),
+        &["low".to_string(), "high".to_string(), "ultra".to_string()],
+        false,
     );
 
     assert!(model.get("default_reasoning_level").is_none());
@@ -216,9 +218,10 @@ fn manual_reasoning_modes_allow_provider_specific_efforts() {
         ]
     });
 
-    apply_model_reasoning_allowed_levels(
+    publish_reasoning_levels(
         &mut model,
-        Some(&["low".to_string(), "xhigh".to_string(), "max".to_string()]),
+        &["low".to_string(), "xhigh".to_string(), "max".to_string()],
+        false,
     );
 
     assert_eq!(
@@ -241,7 +244,7 @@ fn very_high_aliases_keep_the_provider_description_and_one_picker_option() {
             {"effort":"high","description":"Provider high"}
         ]
     });
-    super::super::project::sort_supported_reasoning_levels(&mut model);
+    publish_reasoning_levels(&mut model, &["extra_high".into(), "high".into()], false);
     assert_eq!(
         model["supported_reasoning_levels"],
         json!([
@@ -249,7 +252,7 @@ fn very_high_aliases_keep_the_provider_description_and_one_picker_option() {
             {"effort":"xhigh","description":"Provider very high"}
         ])
     );
-    apply_model_reasoning_allowed_levels(&mut model, Some(&["extra_high".into()]));
+    publish_reasoning_levels(&mut model, &["extra_high".into()], false);
     assert_eq!(
         model["supported_reasoning_levels"],
         json!([
@@ -270,7 +273,11 @@ fn no_manual_override_preserves_provider_reasoning_modes() {
         ]
     });
 
-    apply_model_reasoning_allowed_levels(&mut model, None);
+    publish_reasoning_levels(
+        &mut model,
+        &["low".into(), "high".into(), "ultra".into()],
+        true,
+    );
 
     assert_eq!(
         model["supported_reasoning_levels"],
@@ -280,18 +287,18 @@ fn no_manual_override_preserves_provider_reasoning_modes() {
 }
 
 #[test]
-fn missing_reasoning_metadata_stays_empty_until_catalog_evidence_exists() {
-    let model = json!({"supported_reasoning_levels": []});
+fn empty_routable_efforts_clear_catalog_defaults_and_summary_controls() {
+    let mut model = json!({
+        "supported_reasoning_levels":[{"effort":"max"}],
+        "default_reasoning_level":"max",
+        "default_reasoning_summary":"auto",
+        "supports_reasoning_summary_parameter":true,
+        "supports_reasoning_summaries":true
+    });
+    publish_reasoning_levels(&mut model, &[], true);
     assert_eq!(model["supported_reasoning_levels"], json!([]));
     assert!(model.get("default_reasoning_level").is_none());
-}
-
-#[test]
-fn provider_empty_reasoning_metadata_is_not_replaced_by_known_defaults() {
-    let model = json!({"supported_reasoning_levels": []});
-
-    // The caller skips this fallback when the provider explicitly sent an
-    // empty field; the helper itself remains a no-op for unknown models.
-
-    assert_eq!(model["supported_reasoning_levels"], json!([]));
+    assert_eq!(model["default_reasoning_summary"], "none");
+    assert_eq!(model["supports_reasoning_summary_parameter"], false);
+    assert_eq!(model["supports_reasoning_summaries"], false);
 }

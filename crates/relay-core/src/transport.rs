@@ -15,8 +15,6 @@ mod header_tests;
 #[cfg(test)]
 mod limited_body_tests;
 
-pub(crate) const MAX_MODEL_CATALOG_BODY_BYTES: usize = 4 * 1024 * 1024;
-
 /// Optional native HTTP deadline from connect through response headers.
 pub(crate) fn http_headers_timeout(image_generation: bool) -> Option<Duration> {
     let general = parse_http_headers_timeout(
@@ -243,8 +241,26 @@ pub async fn collect_limited_into(
     {
         return Err(Error::UpstreamBodyTooLarge);
     }
+    append_limited_stream(response, limit, bytes).await
+}
+
+/// Limit actual bytes read so a timeout or truncation before the cap remains a
+/// transport error, even if the advertised length exceeds the cap.
+pub(crate) async fn collect_stream_limited(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    append_limited_stream(response, limit, &mut bytes).await?;
+    Ok(bytes)
+}
+
+async fn append_limited_stream(
+    response: reqwest::Response,
+    mut remaining: usize,
+    bytes: &mut Vec<u8>,
+) -> Result<()> {
     let mut stream = response.bytes_stream();
-    let mut remaining = limit;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         remaining = remaining

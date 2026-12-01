@@ -88,6 +88,31 @@ for (const mode of ["local"] as const) {
 }
 
 
+test("native model drag highlights only model rows and saves the same order", async ({ page }) => {
+  await installTauriMock(page, {
+    mode: "local", locale: "en", populated: true,
+    serverModelOrder: ["gpt-5.4", "gpt-5.4-mini", "claude-opus-4-8"],
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Pool", exact: true }).click();
+  await page.getByRole("tab", { name: "Model Rules", exact: true }).click();
+  const source = page.locator('[data-model-id="gpt-5.4-mini"]');
+  const target = page.locator('[data-model-id="gpt-5.4"]');
+  const group = page.locator(".model-group-row").first();
+  const dataTransfer = await page.evaluateHandle(() => new DataTransfer());
+
+  await source.dispatchEvent("dragstart", { dataTransfer });
+  await expect(source).toHaveClass(/model-dragging/);
+  await group.dispatchEvent("dragover", { dataTransfer });
+  await expect(group).not.toHaveAttribute("data-drop-target");
+  await target.dispatchEvent("dragover", { dataTransfer });
+  await expect(target).toHaveAttribute("data-drop-target", "true");
+  await target.dispatchEvent("drop", { dataTransfer });
+  await expect(page.locator(".model-rules tr[data-model-id]").first()).toHaveAttribute("data-model-id", "gpt-5.4-mini");
+  await expect(page.locator(".model-rules [data-drop-target]")).toHaveCount(0);
+  await dataTransfer.dispose();
+});
+
 test("model order reset fits the Russian dark compact toolbar", async ({ page }) => {
   await installTauriMock(page, { locale: "ru", theme: "dark", populated: true, mixedModels: true });
   await page.setViewportSize({ width: 840, height: 560 });

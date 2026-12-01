@@ -1,13 +1,26 @@
 use super::super::GatewayRuntime;
+use crate::quota::AccountQuotaLimits;
 use crate::{AccountSchedulingResources, CandidateHealth, CandidateQuota, CandidateQuotaState};
 
 impl GatewayRuntime {
+    pub fn set_account_quota_limits(&self, account_id: &str, limits: AccountQuotaLimits) {
+        if self
+            .lock_scheduler()
+            .set_account_quota_limits(account_id, limits)
+        {
+            self.candidate_availability.notify_waiters();
+        }
+    }
+
     pub fn set_account_scheduling_resources(&self, mut resources: AccountSchedulingResources) {
         resources
             .siwc_without_plan
             .retain(|id| self.is_siwc_account(id));
         resources
             .quota_references
+            .retain(|id, _| self.is_siwc_account(id));
+        resources
+            .linked_quota_limit_readers
             .retain(|id, _| self.is_siwc_account(id));
         resources
             .spend_deadlines

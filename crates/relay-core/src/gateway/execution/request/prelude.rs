@@ -1,21 +1,21 @@
 pub(super) use super::super::super::continuation::{
     RESPONSE_CONTINUATION_UNAVAILABLE_CODE, RESPONSE_CONTINUATION_UNAVAILABLE_MESSAGE,
-    drop_materialized_previous_response_id, prepare_response_owner_change,
+    drop_materialized_previous_response_id,
 };
 pub(super) use super::super::super::errors::{
-    AttemptFailure, RejectionBody, api_error, apply_failure_state, cooldown_error,
-    failure_category_is_request_terminal, failure_category_requires_cooldown,
-    previous_response_not_found, previous_response_requires_websocket, prompt_cache_write_rejected,
+    AttemptFailure, RejectionBody, api_error, apply_failure_state, can_retry_http_rejection,
+    classify_route_rejection, cooldown_error, failure_category_is_request_terminal,
+    failure_category_requires_cooldown, previous_response_not_found,
+    previous_response_requires_websocket, prompt_cache_write_rejected,
     recoverable_response_affinity_miss, recoverable_response_model_switch,
-    responses_function_call_output_has_invalid_call_id, responses_tool_call_links_rejected,
-    retryable_route_failure, retryable_route_status, route_forbids_fallback, settle_route_failure,
+    responses_function_call_output_has_invalid_call_id, retryable_route_failure,
+    retryable_route_status, settle_route_failure, transport_forbids_fallback,
 };
 pub(super) use super::super::super::now_ms;
 pub(super) use super::super::super::request::{
     CODEX_RESPONSES_LITE_HEADER, RequestToolPolicy, apply_codex_routing_hint, candidate_protocols,
     contains_tool_call_output, forwarded_bridge_gemini_headers, forwarded_bridge_messages_headers,
     forwarded_messages_headers, forwarded_responses_headers, normalize_account_request,
-    responses_lite_parallel_tool_calls_valid,
 };
 pub(super) use super::super::super::response::{
     UsageAttempt, collect_upstream_response, emit_repair, emit_usage, populate_tokens,
@@ -27,13 +27,9 @@ pub(super) use super::super::super::turn_state::{
     CODEX_TURN_STATE_HEADER, relay_account_response_header, request_scope,
 };
 pub(super) use super::super::CandidateRecovery;
-pub(super) use super::super::bind_encrypted_context_repair_owner;
 pub(super) use super::super::bind_responses_turn;
-pub(super) use super::super::{ContinuationReset, reset_materialized_continuation};
 pub(super) use super::super::{HistoryStream, settle_repaired_candidate};
-pub(super) use super::super::{
-    RequestFailureInput, attempt_error_response, finish_request_failure,
-};
+pub(super) use super::super::{attempt_error_response, finish_exhausted_request};
 pub(super) use crate::error_codes;
 pub(super) use crate::protocol::{
     AdapterError, AdapterRequestContext, AdapterResponse, PreparedAdapterRequest,

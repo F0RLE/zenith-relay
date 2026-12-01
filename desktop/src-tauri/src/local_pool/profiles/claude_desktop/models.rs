@@ -75,16 +75,17 @@ pub(super) fn inference_models_for_client(
                         reasoning_effort_levels: model.catalog_reasoning_effort_levels.clone(),
                         ..ModelCapabilities::unknown_model()
                     });
-            let capabilities = ModelProtocolRoute::capabilities_for_client(
+            let projection = ModelProtocolRoute::project_for_client(
                 &model.protocol_routes,
                 WireApi::Messages,
                 &reference,
             )?;
+            let capabilities = &projection.capabilities;
             if capabilities.streaming == Some(false) {
                 return None;
             }
             let label = model.catalog_name.as_deref().unwrap_or(&model.id);
-            let cap = native_effort_cap(model, &capabilities);
+            let cap = native_effort_cap(model, capabilities);
             let identity = if supports_model_identity && cap.is_some() {
                 catalog_claude_identity(model)
             } else {

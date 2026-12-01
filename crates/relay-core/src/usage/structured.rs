@@ -1,4 +1,5 @@
 //! Optional provider-reported counters, never inferred charges or extra tokens.
+use crate::protocol::token_counts::cache_write;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -64,7 +65,7 @@ impl ProviderUsageDetails {
                     }
                 }
             }
-            for (ttl, count) in reported_cache_write_buckets(usage) {
+            for (ttl, count) in cache_write::reported_buckets(usage) {
                 if self.cache_write_tokens_by_ttl.contains_key(ttl)
                     || self.cache_write_tokens_by_ttl.len() < 24
                 {
@@ -82,42 +83,6 @@ impl ProviderUsageDetails {
     }
 }
 
-/// Provider-reported subsets only; no defaults, summation, or price inference.
-pub(crate) fn reported_cache_write_buckets(usage: &Value) -> impl Iterator<Item = (&str, u64)> {
-    [
-        Some(usage),
-        usage.get("input_tokens_details"),
-        usage.get("prompt_tokens_details"),
-        usage.get("inputTokensDetails"),
-        usage.get("promptTokensDetails"),
-    ]
-    .into_iter()
-    .flatten()
-    .flat_map(|owner| {
-        [
-            (
-                owner
-                    .get("cache_creation")
-                    .or_else(|| owner.get("cacheCreation")),
-                "ephemeral_",
-                "_input_tokens",
-            ),
-            (owner.get("cache_write_tokens_details"), "ttl_", "_tokens"),
-        ]
-        .into_iter()
-        .filter_map(|(value, prefix, suffix)| {
-            value?.as_object().map(|fields| (fields, prefix, suffix))
-        })
-    })
-    .flat_map(|(fields, prefix, suffix)| {
-        fields.iter().filter_map(move |(field, value)| {
-            let ttl = field.strip_prefix(prefix)?.strip_suffix(suffix)?;
-            let count = value.as_u64()?;
-            valid_ttl(ttl).then_some((ttl, count))
-        })
-    })
-}
-
 fn observe(counters: &mut BTreeMap<String, u64>, key: &str, value: u64) {
     // Usage snapshots are cumulative within one attempt, not additive deltas.
     // Missing or provisional zero snapshots must not erase measured usage.
@@ -125,17 +90,6 @@ fn observe(counters: &mut BTreeMap<String, u64>, key: &str, value: u64) {
         .entry(key.to_owned())
         .and_modify(|count| *count = (*count).max(value))
         .or_insert(value);
-}
-
-fn valid_ttl(ttl: &str) -> bool {
-    let Some(unit) = ttl.as_bytes().last() else {
-        return false;
-    };
-    matches!(unit, b's' | b'm' | b'h')
-        && ttl.len() <= 10
-        && ttl[..ttl.len() - 1]
-            .parse::<u32>()
-            .is_ok_and(|value| value > 0)
 }
 
 #[cfg(test)]

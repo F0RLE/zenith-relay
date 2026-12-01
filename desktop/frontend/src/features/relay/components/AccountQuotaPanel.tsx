@@ -1,10 +1,12 @@
 import { CheckCheck, Clock3, Info, Loader2, LogIn, RefreshCw } from "lucide-react";
 import { useId } from "react";
 import { useTranslation } from "react-i18next";
+import { relayCommands } from "../api/commands";
 import type { AccountSummary } from "../api/types";
 import { accountQuotaRefreshState, canDisplayAccountQuota } from "../accountStatus";
 import { accountMetadataPresentation, accountRouteConnections, preferredAccountRouteConnection } from "../accountRoutes";
 import { useAccountSignIn } from "../hooks/useAccountSignIn";
+import { fullQuotaBasisPoints } from "../../../../../../shared/frontend/quota";
 import { hasBaseQuotaCounters, isFastSupplementalQuota } from "../../../../../../shared/frontend/quotaFormatting";
 import { Button, QuotaStack } from "./Ui";
 import { useRelayState } from "../state/RelayStateProvider";
@@ -57,7 +59,7 @@ export function AccountQuotaPanel({ account, quotaSource, nowMs, quotaWaiting, o
   onReauthenticate: (account: AccountSummary, automatic?: boolean) => void;
 }) {
   const { t, i18n } = useTranslation();
-  const { mode, runtime } = useRelayState();
+  const { mode, runtime, runtimeReady, perform } = useRelayState();
   const accounts = runtime?.accounts ?? [];
   const canAutomate = account.oauthClientKind === "excel_bps";
   const status = accountQuotaRefreshState(account);
@@ -72,14 +74,31 @@ export function AccountQuotaPanel({ account, quotaSource, nowMs, quotaWaiting, o
   }
 
   const { quota } = quotaSource;
+  const ownQuota = quotaSource.id === account.id;
+  const usesLimitSource = quotaSource.id === (account.quotaLimitSourceAccountId ?? account.id);
+  const limits = mode === "local" && runtimeReady && !account.routeInactive
+    ? (account.quotaLimitControls ?? []).flatMap(control => {
+      const fresh = usesLimitSource && (control.confirmedUntilMs ?? 0) > nowMs;
+      if (!fresh && control.basisPoints === fullQuotaBasisPoints) return [];
+      return [{
+        control: usesLimitSource ? control : { window: control.window, basisPoints: control.basisPoints },
+        fresh,
+        save: (basisPoints: number) => perform(`account-quota-limit-${account.id}-${control.window}`, () =>
+          relayCommands.setAccountQuotaLimit({
+            accountId: account.id, window: control.window, basisPoints, expectedBasisPoints: control.basisPoints,
+            ...(fresh && !ownQuota ? { expectedQuotaSourceAccountId: quotaSource.id } : {}),
+          }), undefined, { uiLock: false, refreshOnError: true }),
+      }];
+    })
+    : [];
   const hasQuota = account.oauthClientKind === "siwc"
     ? hasBaseQuotaCounters(quota)
     : quota.primary || quota.secondary || quota.supplemental?.some((window) => !isFastSupplementalQuota(window));
-  if (hasQuota) {
-    const reference = quotaSource.id !== account.id
+  if (hasQuota || limits.length) {
+    const reference = !ownQuota
       ? accountMetadataPresentation(quotaSource, "quota", nowMs, t, i18n.language)
       : null;
-    return <QuotaStack snapshot={quota} nowMs={nowMs} concise hint={reference?.hint} stale={reference?.stale ?? false} />;
+    return <QuotaStack key={`${account.id}:${quotaSource.id}`} snapshot={quota} nowMs={nowMs} concise hint={reference?.hint} stale={reference?.stale ?? false} limits={limits} />;
   }
 
   if (mode === "local" && status === "not_available" && account.oauthClientKind === "siwc" && !quotaWaiting

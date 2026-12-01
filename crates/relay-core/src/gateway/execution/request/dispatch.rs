@@ -277,10 +277,7 @@ pub(super) async fn dispatch_request_attempt(
                 upstream.response = crate::gateway::response::normalize_event_stream(
                     upstream.response,
                     started,
-                    route
-                        .routing
-                        .as_mut()
-                        .and_then(|routing| routing.transport.as_mut()),
+                    route.attempt.transport_mut(),
                     if basis_points_route {
                         crate::transport::basis_points_progress_timeout()
                     } else {

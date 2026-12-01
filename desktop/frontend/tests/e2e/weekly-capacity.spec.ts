@@ -58,14 +58,17 @@ for (const locale of ["ru", "en"] as const) {
     await expect(chart.locator(".overview-chart-summary")).toBeFocused();
     await expect(page.getByRole("tooltip", { name: locale === "ru" ? /^Данные на / : /^Data as of / })).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath(`weekly-capacity-${locale}-summary.png`) });
-    const sampledDot = chart.locator(".overview-chart-dot").first();
-    await sampledDot.focus();
-    const sampledTooltip = sampledDot.getByRole("tooltip");
+    const plot = chart.locator(".overview-chart-canvas");
+    await page.keyboard.press("Tab");
+    await expect(plot).toBeFocused();
+    await plot.press("End");
+    await plot.press("ArrowLeft");
+    const sampledTooltip = chart.getByRole("tooltip");
     await expect(sampledTooltip).toBeVisible();
-    const observedAt = new Date(report.summaries[0]!.points[0]!.observedAtMs).toLocaleString(locale, {
+    const observedAt = new Date(report.summaries[0]!.points.at(-2)!.observedAtMs).toLocaleString(locale, {
       year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
     });
-    await expect(sampledDot).toHaveAccessibleName(new RegExp(`^${observedAt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:`));
+    await expect(plot).toHaveAccessibleDescription(new RegExp(observedAt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
     await expect(sampledTooltip).toContainText(observedAt);
     await expect(sampledTooltip.locator("strong")).toContainText(/\d/);
     await expect(sampledTooltip).not.toContainText(/Аккаунтов в расчёте|Accounts sampled|Примерная оценка|Approximate estimate/);
@@ -95,9 +98,12 @@ for (const locale of ["ru", "en"] as const) {
     expect(bounds.scroll).toBeLessThanOrEqual(bounds.width + 1);
     expect((await chart.locator(".relay-option-trigger").first().boundingBox())!.width).toBeLessThan(100);
     expect((await chart.locator(".relay-option-trigger").last().boundingBox())!.width).toBeLessThan(150);
-    const latestDot = chart.locator(".overview-chart-dot").last();
-    await latestDot.hover();
-    const singleTooltip = latestDot.getByRole("tooltip");
+    const hoverLatest = async () => {
+      const { width, height } = (await plot.boundingBox())!;
+      await plot.hover({ position: { x: width - 2, y: height / 2 } });
+    };
+    await hoverLatest();
+    const singleTooltip = chart.getByRole("tooltip");
     await expect(singleTooltip).toBeVisible();
     await expect(singleTooltip.locator("strong")).toContainText(/\d/);
     await expect(singleTooltip).not.toContainText(/Аккаунтов в расчёте|Accounts sampled|Примерная оценка|Approximate estimate/);
@@ -111,7 +117,7 @@ for (const locale of ["ru", "en"] as const) {
     await page.screenshot({ path: testInfo.outputPath(`weekly-capacity-${locale}-compact.png`) });
     await page.setViewportSize({ width: 1280, height: 900 });
     await chart.scrollIntoViewIfNeeded();
-    await latestDot.hover();
+    await hoverLatest();
     await expect(singleTooltip).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath(`weekly-capacity-${locale}-wide.png`) });
   });
@@ -193,9 +199,11 @@ test("Month connects daily weekly quota estimates into one line and keeps the cu
   await expect(chart.locator("details, table, svg text")).toHaveCount(0);
   await expect(page.locator(".overview-chart.requests .overview-chart-bar")).toHaveCount(1);
   await expect(page.locator(".overview-token-trend-dot.is-input")).toHaveCount(1);
-  await expect(page.locator(".overview-chart.cost .overview-chart-empty")).toHaveCount(0);
-  await expect(page.locator(".overview-chart.cost .overview-chart-bar")).toHaveAttribute("aria-label", /\$0\.00$/);
-  const dot = buckets.nth(1).locator(".overview-chart-dot");
+  const cost = page.locator(".overview-chart.cost");
+  await expect(cost.locator(".overview-chart-empty")).toHaveCount(0);
+  await cost.locator(".overview-chart-canvas").press("End");
+  await expect(cost.getByRole("tooltip")).toContainText("$0.00");
+  const plot = chart.locator(".overview-chart-canvas");
   const observedAt = new Date(points[1]!.observedAtMs).toLocaleString("en", {
     year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
   });
@@ -204,9 +212,10 @@ test("Month connects daily weekly quota estimates into one line and keeps the cu
   await chart.screenshot({ path: testInfo.outputPath("monthly-quota-line.png") });
   await chart.locator(".overview-chart-summary").focus();
   await page.keyboard.press("Tab");
-  await page.keyboard.press("Tab");
-  await expect(dot).toBeFocused();
-  const tooltip = dot.getByRole("tooltip");
+  await expect(plot).toBeFocused();
+  await plot.press("Home");
+  await plot.press("ArrowRight");
+  const tooltip = chart.getByRole("tooltip");
   await expect(tooltip).toBeVisible();
   await expect(tooltip).toContainText(observedAt);
   await expect(tooltip.locator("strong")).toHaveText("≈$54.912347");
@@ -258,9 +267,10 @@ test("historical measurements remain visible without a current estimate", async 
   await expect(chart.locator(".overview-chart-summary")).toHaveText("—");
   await expect(chart.locator(".overview-chart-dot")).toHaveCount(5);
   await expect(chart).not.toContainText("No measurements");
-  const dot = chart.locator(".overview-chart-dot").first();
-  await dot.focus();
-  await expect(dot.getByRole("tooltip")).toContainText("Estimate range:");
+  const plot = chart.locator(".overview-chart-canvas");
+  await plot.press("End");
+  await plot.press("ArrowLeft");
+  await expect(chart.getByRole("tooltip")).toContainText("Estimate range:");
 });
 
 test("unrelated state events and navigation do not reload measured history", async ({ page }) => {

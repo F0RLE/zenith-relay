@@ -5,7 +5,7 @@ use super::recovery::should_wait_for_candidate_availability;
 use super::translate::{
     ClientRendering, ClientWireBody, CompletedClientResponse, translate_completed_response,
 };
-use crate::gateway::continuation::ContinuationState;
+use crate::gateway::continuation::ContinuationOwnership;
 use crate::gateway::errors::AttemptFailure;
 use crate::{
     AdapterError, AdapterRequestContext, CacheWriteTtl, ErrorOrigin, MessagesReasoningMode,
@@ -16,9 +16,9 @@ use serde_json::{Value, json};
 
 #[test]
 fn materializing_continuation_keeps_retry_history_and_preparation_exclusions() {
-    let mut state = super::super::state::AttemptState::from_prepared(ContinuationState {
-        response_affinity_key: Some("response-owner".into()),
-        requires_affinity_owner: true,
+    let mut state = super::super::state::AttemptState::from_prepared(ContinuationOwnership {
+        affinity_key: Some("response-owner".into()),
+        requires_owner: true,
         has_unpaired_tool_output: true,
     });
     state.retry.attempt = 3;
@@ -27,11 +27,11 @@ fn materializing_continuation_keeps_retry_history_and_preparation_exclusions() {
         .retry
         .preparation_exclusions
         .insert("unprepared-route".into());
-    let continuation = &mut state.continuation;
-    continuation.clear_materialized();
-    assert!(continuation.response_affinity_key.is_none());
-    assert!(!continuation.requires_affinity_owner);
-    assert!(!continuation.has_unpaired_tool_output);
+    state.continuation.ownership.clear_materialized();
+    assert_eq!(
+        state.continuation.ownership,
+        ContinuationOwnership::default()
+    );
     assert_eq!(state.retry.attempt, 3);
     assert!(state.retry.tried.contains("dispatched-route"));
     assert!(

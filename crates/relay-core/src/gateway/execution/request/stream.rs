@@ -102,10 +102,7 @@ pub(super) async fn open_response_stream(stream_input: OpenStreamInput<'_>) -> O
             started,
             native_interactions: client_wire_api == WireApi::GeminiInteractions
                 && adapter_is_passthrough,
-            transport: route
-                .routing
-                .as_mut()
-                .and_then(|routing| routing.transport.as_mut()),
+            transport: route.attempt.transport_mut(),
         },
     );
     let opened = crate::gateway::streaming::bootstrap_observed_stream(

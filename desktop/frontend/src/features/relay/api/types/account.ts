@@ -8,6 +8,21 @@ import type { RefreshStatus } from "./source";
 
 export type OAuthClientKind = "codex" | "siwc" | "excel_bps";
 
+export type AccountQuotaLimitControl = {
+  window: "five_hours" | "week";
+  slot?: "primary" | "secondary";
+  basisPoints: number;
+  confirmedUntilMs?: number;
+};
+
+export type AccountQuotaLimitUpdate = {
+  accountId: string;
+  window: AccountQuotaLimitControl["window"];
+  basisPoints: number;
+  expectedBasisPoints: number;
+  expectedQuotaSourceAccountId?: string;
+};
+
 export type AccountEconomics = {
   groupId: string;
   apiEquivalent: ApiEquivalentSummary;
@@ -61,6 +76,8 @@ export type AccountSummary = {
   purchaseCostMicroUsd?: number | null;
   subscription: { planType: string | null; activeUntilMs: number | null; status: string; updatedAtMs: number | null };
   quota: QuotaSnapshot;
+  quotaLimitSourceAccountId?: string;
+  quotaLimitControls?: AccountQuotaLimitControl[];
   quotaRefreshStatus: "pending" | "refreshing" | "updated" | "failed" | "requires_reauth";
   /** Saved values are not assumed fresh after restart. */
   refreshState?: { models: RefreshStatus; quota: RefreshStatus };

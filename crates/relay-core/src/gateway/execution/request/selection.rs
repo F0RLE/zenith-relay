@@ -1,4 +1,5 @@
-use super::super::state::AttemptState;
+use super::super::RecoveryWait;
+use super::super::state::{AttemptState, HistoryResetAffinity};
 use super::prelude::*;
 use super::recovery::should_wait_for_candidate_availability;
 
@@ -25,10 +26,10 @@ pub(super) async fn handle_selection_miss(mut input: SelectionMissInput<'_>) -> 
     if let Some(error) = crate::gateway::errors::admission_error(input.recovery.budget) {
         return SelectionMiss::Respond(error);
     }
-    if input.recovery.release_soft_affinity(
-        input.state.continuation.requires_affinity_owner,
-        &mut input.state.continuation.response_affinity_key,
-    ) {
+    if input
+        .recovery
+        .release_soft_affinity(&mut input.state.continuation.ownership)
+    {
         return SelectionMiss::Continue;
     }
     // A model change requires plaintext replay. For a scope change, give
@@ -45,18 +46,30 @@ pub(super) async fn handle_selection_miss(mut input: SelectionMissInput<'_>) -> 
     if let Some(step) = reject_unavailable_pinned_owner(&input) {
         return step;
     }
-    if input
+    let allow_persistent_wait = should_wait_for_candidate_availability(
+        input.retry_until_available,
+        &input.state.retry.last_failure,
+        !input.has_compatible_route
+            && (!input.state.retry.preparation_exclusions.is_empty()
+                || input.state.retry.last_adapter_error.is_some()),
+        input.has_previous_response_id,
+    );
+    match input
         .recovery
-        .wait_for_recovery(
+        .wait_after_miss(
             &mut input.state.retry.tried,
-            input.state.continuation.response_affinity_key.as_deref(),
+            input.state.continuation.ownership.affinity_key.as_deref(),
+            allow_persistent_wait,
         )
         .await
     {
-        return SelectionMiss::Continue;
-    }
-    if let Some(step) = wait_for_candidate_availability(&mut input).await {
-        return step;
+        RecoveryWait::Retry => return SelectionMiss::Continue,
+        RecoveryWait::Stopped => {
+            return SelectionMiss::Stop {
+                retry_window_expired: true,
+            };
+        }
+        RecoveryWait::NotWaiting => {}
     }
     if let Some(step) = first_attempt_cooldown(&input) {
         return step;
@@ -69,7 +82,7 @@ fn replay_pinned_continuation(input: &mut SelectionMissInput<'_>) -> Option<Sele
     let continuation = &mut input.state.continuation;
     if input.client_wire_api != WireApi::Responses
         || !input.has_previous_response_id
-        || !continuation.requires_affinity_owner
+        || !continuation.ownership.requires_owner
         || continuation.repairs.native_replay
     {
         return None;
@@ -77,7 +90,8 @@ fn replay_pinned_continuation(input: &mut SelectionMissInput<'_>) -> Option<Sele
     let recovery = &input.recovery;
     let now = now_ms();
     let candidate_id = continuation
-        .response_affinity_key
+        .ownership
+        .affinity_key
         .as_deref()
         .and_then(|affinity| recovery.runtime.response_affinity_candidate(affinity, now))?;
     match recovery.runtime.materialize_native_responses_request(
@@ -91,7 +105,7 @@ fn replay_pinned_continuation(input: &mut SelectionMissInput<'_>) -> Option<Sele
         Ok(Some(materialized)) => {
             *input.request_json = materialized;
             continuation.repairs.native_replay = true;
-            continuation.clear_materialized();
+            continuation.ownership.clear_materialized();
             Some(SelectionMiss::Continue)
         }
         Ok(None) => None,
@@ -101,11 +115,11 @@ fn replay_pinned_continuation(input: &mut SelectionMissInput<'_>) -> Option<Sele
 }
 
 fn reject_unavailable_pinned_owner(input: &SelectionMissInput<'_>) -> Option<SelectionMiss> {
-    let continuation = &input.state.continuation;
-    let unavailable = continuation.requires_affinity_owner
+    let ownership = &input.state.continuation.ownership;
+    let unavailable = ownership.requires_owner
         && input
             .recovery
-            .owner_lacks_route(continuation.response_affinity_key.as_deref());
+            .owner_lacks_route(ownership.affinity_key.as_deref());
     if !unavailable {
         return None;
     }
@@ -116,34 +130,6 @@ fn reject_unavailable_pinned_owner(input: &SelectionMissInput<'_>) -> Option<Sel
     )))
 }
 
-async fn wait_for_candidate_availability(
-    input: &mut SelectionMissInput<'_>,
-) -> Option<SelectionMiss> {
-    if !should_wait_for_candidate_availability(
-        input.retry_until_available,
-        &input.state.retry.last_failure,
-        !input.has_compatible_route
-            && (!input.state.retry.preparation_exclusions.is_empty()
-                || input.state.retry.last_adapter_error.is_some()),
-        input.has_previous_response_id,
-    ) {
-        return None;
-    }
-    if !input
-        .recovery
-        .wait_for_candidate_retry(
-            &mut input.state.retry.tried,
-            input.state.continuation.response_affinity_key.as_deref(),
-        )
-        .await
-    {
-        return Some(SelectionMiss::Stop {
-            retry_window_expired: true,
-        });
-    }
-    Some(SelectionMiss::Continue)
-}
-
 fn first_attempt_cooldown(input: &SelectionMissInput<'_>) -> Option<SelectionMiss> {
     if input.state.retry.attempt != 0 {
         return None;
@@ -152,7 +138,7 @@ fn first_attempt_cooldown(input: &SelectionMissInput<'_>) -> Option<SelectionMis
     let (retry_at, reason) = recovery.runtime.all_applicable_cooldown(
         recovery.route(
             &input.state.retry.tried,
-            input.state.continuation.response_affinity_key.as_deref(),
+            input.state.continuation.ownership.affinity_key.as_deref(),
         ),
         now_ms(),
     )?;
@@ -183,24 +169,19 @@ fn reset_pinned_continuation<'a>(
     if input.client_wire_api != WireApi::Responses
         || !input.allow_previous_response_reset
         || !input.has_previous_response_id
-        || !continuation.requires_affinity_owner
-        || continuation.has_unpaired_tool_output
+        || !continuation.ownership.requires_owner
+        || continuation.ownership.has_unpaired_tool_output
         || continuation.repairs.model_switch_reset
     {
         return false;
     }
     let recovery = &input.recovery;
-    let eligible = owner_lacks_support(recovery, continuation.response_affinity_key.as_deref());
-    reset_materialized_continuation(
-        &mut ContinuationReset {
-            attempted: &mut continuation.repairs.model_switch_reset,
-            response_affinity_key: &mut continuation.response_affinity_key,
-            requires_affinity_owner: &mut continuation.requires_affinity_owner,
-        },
-        eligible,
-        recovery.runtime,
-        &recovery.key.id,
-        input.request_json,
-        recovery.resolved_model,
-    )
+    owner_lacks_support(recovery, continuation.ownership.affinity_key.as_deref())
+        && continuation.reset_materialized_history(
+            recovery.runtime,
+            &recovery.key.id,
+            input.request_json,
+            recovery.resolved_model,
+            HistoryResetAffinity::Release,
+        )
 }

@@ -153,22 +153,22 @@ impl PoolRoutingPolicy {
     /// Reconcile inventory, never transient health: disabled and exhausted
     /// members keep their position, while new members append exactly once.
     pub fn reconcile(&self, members: Vec<PoolRoutingMember>) -> Self {
-        let known: BTreeSet<_> = members.iter().map(|m| (m.kind, m.id.as_str())).collect();
         let mut reconciled_policy = self.clone();
+        reconciled_policy.reconcile_inventory(members);
         reconciled_policy
-            .members
+    }
+
+    fn reconcile_inventory(&mut self, mut inventory: Vec<PoolRoutingMember>) {
+        let known: BTreeSet<_> = inventory.iter().map(|m| (m.kind, m.id.as_str())).collect();
+        self.members
             .retain(|m| known.contains(&(m.kind, m.id.as_str())));
-        let existing: BTreeSet<_> = reconciled_policy
+        let existing: BTreeSet<_> = self
             .members
             .iter()
-            .map(|m| (m.kind, m.id.clone()))
+            .map(|m| (m.kind, m.id.as_str()))
             .collect();
-        reconciled_policy.members.extend(
-            members
-                .into_iter()
-                .filter(|m| !existing.contains(&(m.kind, m.id.clone()))),
-        );
-        reconciled_policy
+        inventory.retain(|m| !existing.contains(&(m.kind, m.id.as_str())));
+        self.members.append(&mut inventory);
     }
 }
 
@@ -200,7 +200,8 @@ pub fn resolve_pool_routing(
         .collect();
     let mut policy = saved.cloned().unwrap_or_default();
     policy.upgrade_legacy_format();
-    policy.reconcile(members)
+    policy.reconcile_inventory(members);
+    policy
 }
 
 impl PoolRoutingPolicy {

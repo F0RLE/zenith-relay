@@ -85,9 +85,12 @@ async fn buffer_request(
 /// parsed container allocations, repair/bridge copies and fixed request state;
 /// compressed length alone would severely undercharge arrays and uploads.
 pub(super) fn retained_request_bytes(request_json: &Value) -> usize {
-    retained_value_bytes(request_json)
-        .saturating_mul(3)
-        .saturating_add(16 * 1024)
+    request_working_set_bytes(retained_value_bytes(request_json))
+}
+
+/// Reserve for retained input, temporary copies, and fixed request state.
+pub(super) fn request_working_set_bytes(input_bytes: usize) -> usize {
+    input_bytes.saturating_mul(3).saturating_add(16 * 1024)
 }
 
 pub(super) fn retained_object_bytes(request_fields: &Map<String, Value>) -> usize {
@@ -709,6 +712,14 @@ mod tests {
         let digits = "7".repeat(4096);
         let number: Value = serde_json::from_str(&digits).unwrap();
         assert!(retained_request_bytes(&number) >= 3 * digits.len() + 16 * 1024);
+    }
+
+    #[test]
+    fn working_set_estimate_saturates_instead_of_wrapping() {
+        assert_eq!(request_working_set_bytes(0), 16 * 1024);
+        assert_eq!(request_working_set_bytes(1024), 19 * 1024);
+        assert_eq!(request_working_set_bytes(usize::MAX / 3), usize::MAX);
+        assert_eq!(request_working_set_bytes(usize::MAX), usize::MAX);
     }
 
     #[test]

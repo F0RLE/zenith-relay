@@ -349,7 +349,8 @@ async fn stale_import_reconciliation_persists_the_authoritative_tokens() {
     let attempted_credentials = credentials(&account_id, "attempted", 20, 2);
     let authoritative_credentials = credentials(&account_id, "authoritative", 30, 3);
     let previous_account = account(&previous_credentials);
-    let attempted_account = account(&attempted_credentials);
+    let mut attempted_account = account(&attempted_credentials);
+    attempted_account.account.auth_state = AccountAuthState::DegradedAccessOnly;
     credential_store
         .save(&attempted_credentials)
         .expect("attempted secret");
@@ -378,7 +379,7 @@ async fn stale_import_reconciliation_persists_the_authoritative_tokens() {
             .register_if_newer(
                 &account_id,
                 attempted_tokens.clone(),
-                AccountAuthState::Active
+                attempted_account.account.auth_state
             )
             .await
             .expect("stale registration")

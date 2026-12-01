@@ -36,9 +36,9 @@ impl ImageAttempt<'_> {
             status.as_u16(),
             category,
             self.route
-                .routing
-                .as_ref()
-                .and_then(|routing| routing.transport.as_ref()?.upstream_response_ms)
+                .attempt
+                .transport()
+                .and_then(|transport| transport.upstream_response_ms)
                 .unwrap_or_else(|| self.started.elapsed().as_millis() as u64),
         );
         event.image_usage = Some(crate::usage::ImageUsage::default());

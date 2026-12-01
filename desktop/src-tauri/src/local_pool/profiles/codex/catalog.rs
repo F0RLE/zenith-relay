@@ -1,11 +1,11 @@
-use super::MODELS_CACHE_FILE;
-use crate::local_pool::error::{LocalPoolError, Result};
+use crate::local_pool::error::Result;
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 #[cfg(test)]
 use std::fs;
 use std::{collections::HashSet, path::Path};
+pub(super) use zenith_relay_core::catalog::MAX_MODEL_CATALOG_BYTES;
 use zenith_relay_core::model_metadata::ModelMetadataCatalog;
 use zenith_relay_core::{
     CODEX_RELAY_CATALOG_HASH, codex_catalog_entry_is_compatible, codex_model_display_name,
@@ -13,19 +13,13 @@ use zenith_relay_core::{
     normalize_upstream_codex_catalog_entry, routed_codex_catalog_entry,
 };
 
-// Keep the desktop catalog bound aligned with the shared model-discovery
-// transport limit. Native ChatGPT catalogs can legitimately exceed 512 KiB
-// once capability metadata for the full visible inventory is included.
-pub(super) const MAX_MODEL_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 const DIRECT_SOURCE_FALLBACK_PRIORITY: u64 = 1_000;
 
 mod installed;
 
-pub(super) use installed::bundled_codex_ultra_models;
+pub(in crate::local_pool) use installed::bundled_codex_ultra_models;
 #[cfg(test)]
-use installed::{
-    codex_cli_file_name, newest_installed_codex_executable, official_codex_ultra_rows,
-};
+use installed::{codex_cli_file_name, newest_installed_codex_executable};
 #[cfg(test)]
 use std::time::SystemTime;
 
@@ -33,17 +27,21 @@ mod direct;
 
 #[cfg(test)]
 pub(in crate::local_pool::profiles::codex) use direct::direct_source_model_catalog_with_manifest;
-use direct::{cached_native_catalog_models, catalog_entry_is_picker_eligible, model_slug};
+use direct::{catalog_entry_is_picker_eligible, model_slug};
 pub(in crate::local_pool::profiles::codex) use direct::{
     direct_source_model_catalog_with_capabilities, is_native_catalog_entry,
 };
 
+mod input;
 mod managed;
 
+pub(crate) use input::CodexCatalog;
 pub(super) use managed::build_managed_model_catalog_for_refresh;
 #[cfg(test)]
 pub(super) use managed::build_managed_model_catalog_with_bundled;
-pub(super) use managed::{build_managed_model_catalog, read_catalog_values};
+pub(super) use managed::{
+    build_managed_model_catalog, read_catalog_values, serialize_model_catalog,
+};
 use managed::{
     collect_native_catalog_template, configured_model_catalog_path, normalize_model_catalog_values,
 };
@@ -51,6 +49,7 @@ use managed::{
 #[cfg(test)]
 mod ultra_tests {
     use super::*;
+    use zenith_relay_core::catalog::official_codex_ultra_rows;
 
     #[test]
     fn bundled_codex_metadata_uses_exact_models_and_only_client_owned_fields() {
@@ -98,7 +97,7 @@ mod ultra_tests {
             None,
             None,
             &relay_catalog.to_string(),
-            &official,
+            official,
         )
         .unwrap();
         let managed: Value = serde_json::from_str(&managed).unwrap();
@@ -158,7 +157,7 @@ mod ultra_tests {
             None,
             None,
             &json!({"models": [relay, grok]}).to_string(),
-            &official,
+            official,
         )
         .unwrap();
         let managed: Value = serde_json::from_str(&managed).unwrap();
@@ -179,33 +178,6 @@ mod ultra_tests {
                 .all(|level| level["effort"] != "ultra")
         );
         fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
-    fn bundled_codex_ultra_rows_skip_malformed_entries_and_keep_the_last_valid_duplicate() {
-        for catalog in [json!(null), json!([]), json!({}), json!({"models":{}})] {
-            assert!(official_codex_ultra_rows(&catalog).is_empty());
-        }
-        let rows = official_codex_ultra_rows(&json!({"models":[
-            null,
-            {"slug":42,"supported_reasoning_levels":[{"effort":"ultra"}]},
-            {"slug":"","supported_reasoning_levels":[{"effort":"ultra"}]},
-            {"slug":"gpt-test","supported_reasoning_levels":[{"effort":"ultra"}],"multi_agent_version":"v1"},
-            {"slug":"gpt-test","supported_reasoning_levels":[{"effort":"ultra"}],"multi_agent_version":"v2","multi_agent_reasoning_effort":null},
-            {"slug":"gpt-test","supported_reasoning_levels":"ultra"},
-            {"slug":"gpt-test","supported_reasoning_levels":[null,{"effort":"max"}]}
-        ]}));
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows["gpt-test"]["multi_agent_version"], "v2");
-        assert_eq!(
-            rows["gpt-test"]["supported_reasoning_levels"],
-            json!([{"effort":"ultra"}])
-        );
-        assert!(
-            rows["gpt-test"]
-                .get("multi_agent_reasoning_effort")
-                .is_none()
-        );
     }
 
     #[test]
@@ -258,5 +230,59 @@ mod ultra_tests {
         let content = serde_json::to_vec(&catalog).unwrap();
         assert!(content.len() > 512 * 1024);
         assert_eq!(read_catalog_values(&content, false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn catalog_reads_preserve_size_limits_and_strict_compatibility() {
+        let partial = json!({"slug": "gpt-synthetic"});
+        let content = json!({"models": [partial]}).to_string();
+        assert_eq!(
+            read_catalog_values(content.as_bytes(), false).unwrap(),
+            vec![partial]
+        );
+        assert_eq!(
+            read_catalog_values(content.as_bytes(), true)
+                .unwrap_err()
+                .message,
+            "ChatGPT model catalog contains incompatible model entries"
+        );
+        let max_rows = json!({"models": vec![Value::Null; 4_096]}).to_string();
+        assert_eq!(
+            read_catalog_values(max_rows.as_bytes(), false)
+                .unwrap()
+                .len(),
+            4_096
+        );
+        let too_many = json!({"models": vec![Value::Null; 4_097]}).to_string();
+        assert_eq!(
+            read_catalog_values(too_many.as_bytes(), false)
+                .unwrap_err()
+                .message,
+            "ChatGPT model catalog has no usable models"
+        );
+        let too_large = vec![b' '; MAX_MODEL_CATALOG_BYTES + 1];
+        assert_eq!(
+            read_catalog_values(&too_large, false).unwrap_err().message,
+            "ChatGPT model catalog exceeds 4 MiB"
+        );
+    }
+
+    #[test]
+    fn published_catalog_keeps_a_byte_budget_even_with_pretty_printing() {
+        let overhead = r#"{"models":[{"description":""}]}"#.len() + 1;
+        let within_budget = json!({"description": "x".repeat(MAX_MODEL_CATALOG_BYTES - overhead)});
+        let content = serialize_model_catalog(&[within_budget]).unwrap();
+        assert_eq!(content.len(), MAX_MODEL_CATALOG_BYTES);
+        assert_eq!(
+            read_catalog_values(content.as_bytes(), false)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let outside_budget =
+            json!({"description": "x".repeat(MAX_MODEL_CATALOG_BYTES - overhead + 1)});
+        let error = serialize_model_catalog(&[outside_budget]).unwrap_err();
+        assert_eq!(error.message, "ChatGPT model catalog exceeds 4 MiB");
     }
 }

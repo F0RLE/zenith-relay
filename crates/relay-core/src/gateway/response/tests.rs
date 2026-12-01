@@ -862,13 +862,17 @@ fn cache_usage_accepts_generic_provider_window_fields() {
         "input_tokens_details": {
             "cache_write_tokens_30m": 5
         },
+        "promptTokensDetails": {
+            "cacheWriteTtl": "45m",
+            "cacheCreation": {"ephemeral_10m_input_tokens": 1}
+        },
         "prompt_cache_ttl": "24h",
         "cache_creation_input_tokens": 7
     });
 
     assert_eq!(
         cache_write_ttl_from_usage(&usage).as_deref(),
-        Some("5m, 30m, 2h")
+        Some("5m, 10m, 30m, 45m, 2h")
     );
 }
 

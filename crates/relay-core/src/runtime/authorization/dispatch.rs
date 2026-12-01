@@ -7,6 +7,7 @@ use super::AuthorizationDispatch;
 use super::prepare::{agent_credential_fingerprint, inspect_agent_identity_unauthorized};
 use crate::accounts::TokenDispatchRevisionGuard;
 use crate::providers::chatgpt::AgentIdentityCredential;
+use crate::scheduler::rotation::DispatchStartError;
 use reqwest::StatusCode;
 use std::sync::RwLockReadGuard;
 use std::sync::atomic::Ordering;
@@ -20,6 +21,14 @@ pub(in crate::runtime) struct PreparedAuthorizationDispatchGuard<'a> {
 enum AuthorizationRepair<'a> {
     AgentTask(&'a str),
     OAuth,
+}
+
+fn dispatch_start_error(error: DispatchStartError) -> AuthorizedRequestError {
+    if error == DispatchStartError::BudgetExhausted {
+        AuthorizedRequestError::DispatchBudgetExhausted
+    } else {
+        AuthorizedRequestError::Prepare(ExecutorPrepareError::Transient)
+    }
 }
 
 impl GatewayRuntime {
@@ -259,22 +268,17 @@ impl GatewayRuntime {
         generation: Option<u64>,
         response: &reqwest::Response,
     ) {
-        let Some((template, started)) = dispatch.tracked_usage() else {
+        let Some((mut event, started)) = dispatch.tracked_attempt(generation) else {
             return;
         };
-        if template
+        if event
             .account_id
             .as_deref()
             .is_some_and(|id| !self.account_candidate_is_active(id))
         {
             return;
         }
-        let mut event = template.clone();
         event.latency_ms = started.elapsed().as_millis() as u64;
-        event.attempt = dispatch
-            .budget
-            .map_or(event.attempt, |budget| u16::from(budget.dispatches()));
-        event.account_token_generation = generation;
         event.error_category = Some(crate::error_codes::UPSTREAM_UNAUTHORIZED.to_string());
         if let Some(routing) = event.routing.as_mut() {
             routing.attempt_outcome = Some(crate::AttemptOutcome::RetryAuthorization);
@@ -528,19 +532,10 @@ impl GatewayRuntime {
                         self,
                         Some(socket.peer_close.clone()),
                     )
-                    .map_err(|error| {
-                        if error == crate::scheduler::rotation::DispatchStartError::BudgetExhausted
-                        {
-                            AuthorizedRequestError::DispatchBudgetExhausted
-                        } else {
-                            stale_authorization()
-                        }
-                    })?;
-                if let Some((template, started)) = dispatch.tracked_usage() {
-                    let mut event = template.clone();
-                    event.attempt =
-                        budget.map_or(event.attempt, |budget| u16::from(budget.dispatches()));
-                    event.account_token_generation = prepared.token_generation;
+                    .map_err(dispatch_start_error)?;
+                if let Some((mut event, started)) =
+                    dispatch.tracked_attempt(prepared.token_generation)
+                {
                     socket.observe_pending(&mut event);
                     self.track_dispatch_usage(event, started);
                 }
@@ -551,14 +546,7 @@ impl GatewayRuntime {
             if let Some(lease) = lease {
                 lease
                     .begin_rotation_http_dispatch_for(prepared, self)
-                    .map_err(|error| {
-                        if error == crate::scheduler::rotation::DispatchStartError::BudgetExhausted
-                        {
-                            AuthorizedRequestError::DispatchBudgetExhausted
-                        } else {
-                            AuthorizedRequestError::Prepare(ExecutorPrepareError::Transient)
-                        }
-                    })?;
+                    .map_err(dispatch_start_error)?;
             } else {
                 budget.with_budget(|request_budget| {
                     let _guard = prepared
@@ -615,11 +603,8 @@ impl GatewayRuntime {
             .map(|_| std::time::Instant::now());
         let pending_payload_diagnostics = payload_diagnostics.clone();
         let send = async move {
-            if let Some((template, started)) = dispatch.tracked_usage() {
-                let mut event = template.clone();
-                event.attempt =
-                    budget.map_or(event.attempt, |budget| u16::from(budget.dispatches()));
-                event.account_token_generation = prepared.token_generation;
+            if let Some((mut event, started)) = dispatch.tracked_attempt(prepared.token_generation)
+            {
                 if let Some(transport) = event
                     .routing
                     .as_mut()

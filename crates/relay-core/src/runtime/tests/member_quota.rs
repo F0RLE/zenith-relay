@@ -661,6 +661,42 @@ async fn image_http_responses_cannot_overwrite_the_text_quota_ledger() {
     );
     server.abort();
 }
+
+#[test]
+fn runtime_build_and_refresh_publish_the_same_confirmed_credits() {
+    let now_ms = 1_000;
+    for (available, unlimited) in [(false, false), (false, true), (true, false), (true, true)] {
+        let snapshot = QuotaSnapshot {
+            available_credits_micro_units: Some(200),
+            provider_credits_available: available,
+            provider_credits_unlimited: unlimited,
+            provider_credits_observed_at_ms: Some(now_ms),
+            updated_at_ms: Some(now_ms),
+            ..Default::default()
+        };
+        let runtime = quota_runtime(snapshot.clone());
+        for refresh in [false, true] {
+            if refresh {
+                assert!(runtime.sync_account_quota_snapshot("account-1", &snapshot, now_ms));
+            }
+            let scheduler = runtime.lock_scheduler();
+            let candidate = scheduler.candidate("account-1").unwrap();
+            assert_eq!(
+                candidate.provider_credits_micro_units,
+                available.then_some(200)
+            );
+            assert_eq!(candidate.provider_credits_unlimited, available && unlimited);
+            let member = &scheduler.runtime_order(now_ms)[0];
+            let headroom = member.resource_headroom.as_ref().unwrap();
+            assert_eq!(
+                headroom.provider_credits_micro_units,
+                (available && !unlimited).then_some(200)
+            );
+            assert_eq!(headroom.provider_credits_unlimited, available && unlimited);
+        }
+    }
+}
+
 #[test]
 fn refreshed_quota_snapshot_replaces_passive_state_before_header_merges() {
     let initial = QuotaSnapshot {

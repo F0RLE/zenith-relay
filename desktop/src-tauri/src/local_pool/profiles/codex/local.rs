@@ -17,6 +17,7 @@ pub(super) fn prepare_existing_local_binding_locked(
         path: backup_file_path,
         bytes: backup_bytes,
         mut backup,
+        ..
     }) = local_backup_snapshot(codex_home, backup_root)?
     else {
         return Ok(());

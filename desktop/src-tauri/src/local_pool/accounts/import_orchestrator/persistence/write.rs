@@ -77,9 +77,7 @@ pub(in crate::local_pool::accounts) async fn persist_imported_account(
     // A CDP login observation is presentation-only. It may legitimately arrive
     // while the import is committed and must not be erased by the account row.
     if let Some(previous_account_snapshot) = previous_account.as_ref() {
-        attempted_account.client_auth_status = previous_account_snapshot.client_auth_status.clone();
-        attempted_account.last_client_login_redirect_at_ms =
-            previous_account_snapshot.last_client_login_redirect_at_ms;
+        attempted_account.copy_client_login_observation(previous_account_snapshot);
     }
     // Re-import may replace an existing login and executor. Close pending
     // final dispatches before the first credential write, not only when the

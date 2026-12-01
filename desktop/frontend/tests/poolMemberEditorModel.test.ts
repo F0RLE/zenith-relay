@@ -1,12 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import type { AccountSummary, RuntimeSnapshot, SourceSummary } from "../src/features/relay/api/types";
 import { groupModels } from "../../../shared/frontend/modelCatalog";
+import { enabledMemberModels, modelSelectionPayload } from "../../../shared/frontend/modelSelection";
 import { memberModelCatalog } from "../src/features/relay/modelCatalogSnapshot";
-import {
-  memberModelIsEnabled,
-  modelSelectionForMember,
-  modelSelectionPayload,
-} from "../src/features/relay/components/poolMemberEditorModel";
+import { modelSelectionForMember } from "../src/features/relay/components/poolMemberEditorModel";
 
 const source = (overrides: Partial<SourceSummary> = {}): SourceSummary => ({
   id: "source",
@@ -55,13 +52,11 @@ const account = (overrides: Partial<AccountSummary> = {}): AccountSummary => ({
 
 describe("pool member editor model", () => {
   test("prefix and catch-all rules match the runtime, with exclusions taking precedence", () => {
-    expect(memberModelIsEnabled(["gpt-*"], [], "GPT-5.4")).toBe(true);
-    expect(memberModelIsEnabled(["*"], [], "claude-sonnet")).toBe(true);
-    expect(memberModelIsEnabled([], ["gpt-*"], "gpt-5.4")).toBe(false);
-    expect(memberModelIsEnabled(["gpt-*"], ["gpt-private*"], "gpt-private-1")).toBe(false);
-    expect(memberModelIsEnabled(["  gpt-*  "], [], "gpt-5.4")).toBe(true);
-    expect(memberModelIsEnabled(["gpt-*"], [], "claude-sonnet")).toBe(false);
-    expect(memberModelIsEnabled(["gpt.*"], [], "gptX5")).toBe(false);
+    const models = ["GPT-5.4", "claude-sonnet", "gpt-private-1", "gpt-5.4-mini"];
+    expect(enabledMemberModels(models, ["  gpt-*  "], ["gpt-private*"])).toEqual(["GPT-5.4", "gpt-5.4-mini"]);
+    expect(enabledMemberModels(models, ["*"], [])).toEqual(models);
+    expect(enabledMemberModels(models, [], ["gpt-*"])).toEqual(["claude-sonnet"]);
+    expect(enabledMemberModels(["gptX5", "gpt.5"], ["gpt.*"], [])).toEqual(["gpt.5"]);
   });
   test("complete metadata groups excluded models without guessing from IDs", () => {
     const catalog = memberModelCatalog({
@@ -97,9 +92,10 @@ describe("pool member editor model", () => {
   });
 
   test("a model missing from an exact saved snapshot stays enabled", () => {
-    expect(memberModelIsEnabled(["gpt-5.4"], ["gpt-old"], "gpt-5.5")).toBe(true);
-    expect(memberModelIsEnabled(["gpt-5.4"], ["gpt-old"], "gpt-old")).toBe(false);
-    expect(memberModelIsEnabled(["gpt-*"], [], "claude-new")).toBe(false);
+    const models = ["gpt-5.5", "gpt-old", "gpt-5.4", "claude-new"];
+    expect(enabledMemberModels(models, ["gpt-5.4"], ["gpt-old"])).toEqual(["gpt-5.5", "gpt-5.4", "claude-new"]);
+    expect(enabledMemberModels(models, ["gpt-5.4"], ["gpt-old*"])).toEqual(["gpt-5.4"]);
+    expect(enabledMemberModels(models, ["gpt-*"], ["gpt-old"])).toEqual(["gpt-5.5", "gpt-5.4"]);
   });
 
   test("account rules cannot reorder the complete backend inventory", () => {

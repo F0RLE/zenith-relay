@@ -12,7 +12,7 @@ import { sanitizeFeedbackError } from "../src/features/relay/state/feedback";
 describe("Relay translations", () => {
   test("the receipt's connection outcomes are translated in both languages", () => {
     for (const translations of [en, ru]) {
-      for (const reason of ["responseOwner", "chatOwner", "usedBefore", "changed", "rateLimit", "quota"] as const) {
+      for (const reason of ["responseOwner", "chatOwner", "usedBefore", "changed", "rateLimit", "quota", "quotaLimit"] as const) {
         expect(translations.usage.connectionChoices[reason].length).toBeGreaterThan(0);
       }
     }

@@ -10,7 +10,8 @@ fn weekly_reset_still_current(
     response: &AccountQuotaRefreshResponse,
     fence: &AccountRefreshFence,
 ) -> Result<bool> {
-    super::weekly_reset_still_current(state, response, fence, fence)
+    let store = state.store()?;
+    Ok(current_reserve_reader(state, &store, response, fence, fence, current_time_ms())?.is_some())
 }
 
 pub(super) fn exhausted_response(state: &DesktopState) -> AccountQuotaRefreshResponse {
@@ -89,49 +90,61 @@ async fn linked_reader_uses_selected_members_rule_without_joining_the_pool() {
             AccountSelector::AccountIds([selected_id.clone()].into());
         store.replace_automations(automations).unwrap();
     }
-    let (_, fence) = state
-        .store()
-        .unwrap()
-        .account_refresh_scope(&reader_id)
-        .unwrap();
     let credentials = crate::local_pool::accounts::pool_resources::tests::native_facts(
         std::slice::from_ref(&response.account),
     );
-    assert!(weekly_reset_current(
-        &state.store().unwrap(),
-        &response,
-        &fence,
-        &selected_id,
-        &credentials,
-        current_time_ms()
-    ));
-    assert!(!weekly_reset_current(
-        &state.store().unwrap(),
-        &response,
-        &fence,
-        "previous-selected",
-        &credentials,
-        current_time_ms()
-    ));
-    assert!(
-        !state
-            .store()
-            .unwrap()
-            .account(&reader_id)
-            .unwrap()
-            .account
-            .in_pool
-    );
+    {
+        let store = state.store().unwrap();
+        let ResetTarget { reader, selected } =
+            current_weekly_reset_target(&store, &response, &reader_id, &credentials).unwrap();
+        assert_eq!(selected.account.id, selected_id);
+        assert_eq!(
+            weekly_reset_mode(&store.automations().tasks, reader, selected),
+            Some(WeeklyResetMode::Reserve)
+        );
+        assert!(!reader.account.in_pool);
+    }
     selected.account.enabled = false;
     state.store().unwrap().upsert_account(selected).unwrap();
-    assert!(!weekly_reset_current(
-        &state.store().unwrap(),
-        &response,
-        &fence,
-        &selected_id,
-        &credentials,
-        current_time_ms()
-    ));
+    assert!(
+        current_weekly_reset_target(&state.store().unwrap(), &response, &reader_id, &credentials)
+            .is_none()
+    );
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn automatic_reset_recheck_requires_both_current_fences_and_the_same_member() {
+    let state = state();
+    let response = exhausted_response(&state);
+    let reader_id = &response.account.account.id;
+    let other = account();
+    let other_id = other.account.id.clone();
+    {
+        let mut store = state.store().unwrap();
+        store.upsert_account(other).unwrap();
+        let reader = store.account_refresh_fence(reader_id).unwrap();
+        let other = store.account_refresh_fence(&other_id).unwrap();
+        let recheck =
+            |store: &LocalPoolStore, reader: &AccountRefreshFence, member: &AccountRefreshFence| {
+                recheck_weekly_reset_target(&state, store, &response, reader, member)
+                    .map(|target| target.is_some())
+            };
+        assert!(recheck(&store, &reader, &reader).unwrap());
+        assert!(!recheck(&store, &reader, &other).unwrap());
+
+        store.invalidate_account_refresh(&[&other_id]).unwrap();
+        assert_eq!(
+            recheck(&store, &reader, &other).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        store.invalidate_account_refresh(&[reader_id]).unwrap();
+        let current = store.account_refresh_fence(reader_id).unwrap();
+        assert_eq!(
+            recheck(&store, &reader, &current).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+    }
     cleanup(state).await;
 }
 

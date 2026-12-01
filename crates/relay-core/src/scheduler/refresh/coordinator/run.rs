@@ -5,13 +5,9 @@ impl RefreshCoordinator {
         let key = self
             .entries
             .iter()
-            .filter(|(key, refresh_entry)| {
-                refresh_entry.in_flight.is_none()
-                    && !refresh_entry.unsupported
-                    && self.capacity_available(refresh_entry, key.kind)
-                    && self
-                        .eligible_at(refresh_entry)
-                        .is_some_and(|at| at <= now_ms)
+            .filter(|(key, entry)| {
+                self.eligible_at(key.kind, entry)
+                    .is_some_and(|at| at <= now_ms)
             })
             .min_by_key(|(key, refresh_entry)| {
                 (
@@ -246,12 +242,7 @@ impl RefreshCoordinator {
     pub fn next_wake(&self) -> Option<u64> {
         self.entries
             .iter()
-            .filter(|(key, refresh_entry)| {
-                refresh_entry.in_flight.is_none()
-                    && !refresh_entry.unsupported
-                    && self.capacity_available(refresh_entry, key.kind)
-            })
-            .filter_map(|(_, refresh_entry)| self.eligible_at(refresh_entry))
+            .filter_map(|(key, entry)| self.eligible_at(key.kind, entry))
             .min()
     }
 

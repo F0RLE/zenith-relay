@@ -73,10 +73,7 @@ where
                 .credentials
                 .require(account_id)
                 .map_err(|_| TokenPersistenceFailure::new(error_codes::CREDENTIAL_LOAD_FAILED))?;
-            if stored_credentials.generation() > tokens.generation()
-                || (stored_credentials.generation() == tokens.generation()
-                    && stored_credentials.issued_at_ms() >= tokens.issued_at_ms())
-            {
+            if stored_credentials.token_version() >= tokens.version() {
                 stored_credentials
             } else {
                 let updated = stored_credentials

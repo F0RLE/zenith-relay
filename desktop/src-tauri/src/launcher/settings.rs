@@ -1,4 +1,4 @@
-use crate::files::stage_private_write;
+use crate::files::{read_regular_file_bounded, stage_private_write};
 use crate::storage_paths::StoragePaths;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -10,6 +10,7 @@ use std::{
 use tauri_plugin_dialog::DialogExt;
 
 type Result<T> = std::result::Result<T, String>;
+const MAX_PREFERENCES_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd)]
 #[serde(rename_all = "kebab-case")]
@@ -164,19 +165,15 @@ impl PreferenceStore {
     }
 
     fn read(&self) -> Result<Preferences> {
-        let metadata = match fs::symlink_metadata(&self.path) {
-            Ok(metadata) => metadata,
+        let bytes = match read_regular_file_bounded(&self.path, MAX_PREFERENCES_BYTES as u64) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Preferences::default());
             }
             Err(_) => return Err(settings_io_error()),
         };
-        if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 32 * 1024 {
-            return Err(settings_io_error());
-        }
         let preferences: Preferences =
-            serde_json::from_slice(&fs::read(&self.path).map_err(|_| settings_io_error())?)
-                .map_err(|_| settings_io_error())?;
+            serde_json::from_slice(&bytes).map_err(|_| settings_io_error())?;
         if !preferences
             .native_connections
             .values()
@@ -253,7 +250,7 @@ impl PreferenceStore {
 
     fn write(&self, preferences: &Preferences) -> Result<()> {
         let content = serde_json::to_vec_pretty(preferences).map_err(|_| settings_io_error())?;
-        if content.len() > 32 * 1024 {
+        if content.len() > MAX_PREFERENCES_BYTES {
             return Err(settings_io_error());
         }
         let parent = self.path.parent().ok_or_else(settings_io_error)?;

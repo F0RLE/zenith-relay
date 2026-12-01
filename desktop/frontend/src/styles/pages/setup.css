@@ -133,11 +133,6 @@
   outline: 0;
 }
 
-.relay-option-list.setup-language-options button[aria-selected="true"] {
-  background: color-mix(in srgb, var(--relay-accent) 14%, var(--relay-surface));
-  color: var(--relay-accent-hover);
-}
-
 .product-intro {
   width: min(1080px, 100%);
   min-height: 0;

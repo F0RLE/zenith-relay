@@ -4,7 +4,7 @@ use crate::error_codes;
 use crate::{
     ModelRules, WireApi,
     accounts::{AccountAuthState, AccountHealthState},
-    quota::SubscriptionStatus,
+    quota::{AccountQuotaEvidence, QuotaSnapshot, SubscriptionStatus},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +44,7 @@ impl CandidateHealth {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CandidateQuotaState {
     pub quota: CandidateQuota,
+    pub quota_limit_evidence: AccountQuotaEvidence,
     pub updated_at_ms: Option<u64>,
     pub reset_at_ms: Option<u64>,
     pub provider_credits_micro_units: Option<u64>,
@@ -52,20 +53,27 @@ pub struct CandidateQuotaState {
 }
 
 impl CandidateQuotaState {
-    pub fn from_snapshot(
-        snapshot: &crate::quota::QuotaSnapshot,
-        now_ms: u64,
-        stale_after_ms: u64,
+    pub fn from_snapshot(snapshot: &QuotaSnapshot, now_ms: u64, stale_after_ms: u64) -> Self {
+        Self::from_classified_snapshot(
+            snapshot,
+            CandidateQuota::from_snapshot(snapshot, now_ms, stale_after_ms),
+        )
+    }
+
+    pub(crate) fn from_classified_snapshot(
+        snapshot: &QuotaSnapshot,
+        quota: CandidateQuota,
     ) -> Self {
+        let credits_available = snapshot.has_usable_provider_credits();
         Self {
-            quota: CandidateQuota::from_snapshot(snapshot, now_ms, stale_after_ms),
+            quota,
+            quota_limit_evidence: AccountQuotaEvidence::from_snapshot(snapshot),
             updated_at_ms: snapshot.quota_observed_at_ms(),
             reset_at_ms: snapshot.limiting_reset_at_ms(),
             provider_credits_micro_units: snapshot
                 .available_credits_micro_units
-                .filter(|_| snapshot.has_usable_provider_credits()),
-            provider_credits_unlimited: snapshot.has_usable_provider_credits()
-                && snapshot.provider_credits_unlimited,
+                .filter(|_| credits_available),
+            provider_credits_unlimited: credits_available && snapshot.provider_credits_unlimited,
             provider_credits_observed_at_ms: snapshot.provider_credits_observed_at_ms,
         }
     }
@@ -193,6 +201,8 @@ pub struct RuntimeCandidate {
     pub model_rules: ModelRules,
     pub health: CandidateHealth,
     pub quota: CandidateQuota,
+    #[serde(default, skip_serializing_if = "AccountQuotaEvidence::is_empty")]
+    pub quota_limit_evidence: AccountQuotaEvidence,
     /// Fresh provider-reported credits are a secondary routing signal. They
     /// remain separate from percentage quota so diagnostics describe the
     /// actual rate-limit window.
@@ -209,8 +219,44 @@ pub struct RuntimeCandidate {
 }
 
 impl RuntimeCandidate {
+    pub(crate) fn configured(
+        kind: CandidateKind,
+        id: String,
+        source_id: String,
+        protocol: WireApi,
+    ) -> Self {
+        let account_id = (kind == CandidateKind::OAuthAccount).then(|| id.clone());
+        Self {
+            id,
+            kind,
+            source_id,
+            account_id,
+            protocol,
+            model_protocols: BTreeMap::new(),
+            enabled: true,
+            draining: false,
+            priority: 0,
+            weight: 1,
+            models: BTreeSet::new(),
+            native_images: false,
+            model_rules: ModelRules::default(),
+            health: CandidateHealth::Healthy,
+            quota: CandidateQuota::Unknown,
+            quota_limit_evidence: Default::default(),
+            provider_credits_micro_units: None,
+            provider_credits_unlimited: false,
+            provider_credits_observed_at_ms: None,
+            quota_updated_at_ms: None,
+            quota_reset_at_ms: None,
+            cooldowns: BTreeMap::new(),
+            last_used_at: None,
+            secret_available: true,
+        }
+    }
+
     pub(crate) fn set_quota_state(&mut self, state: CandidateQuotaState) {
         self.quota = state.quota;
+        self.quota_limit_evidence = state.quota_limit_evidence;
         self.quota_updated_at_ms = state.updated_at_ms;
         self.quota_reset_at_ms = state.reset_at_ms;
         self.provider_credits_micro_units = state.provider_credits_micro_units;

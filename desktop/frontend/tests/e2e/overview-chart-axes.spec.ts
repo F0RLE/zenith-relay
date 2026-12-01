@@ -2,6 +2,67 @@ import { expect, test } from "../bun-playwright";
 import { installTauriMock } from "./tauri-mock";
 import { overviewPalette } from "../../../../shared/frontend/test-fixtures/overviewPalette";
 
+test("token legend toggles lines, tooltip rows and scales without changing period totals", async ({ page }, info) => {
+  await page.setViewportSize({ width: 390, height: 900 });
+  await installTauriMock(page, {
+    mode: "local", locale: "ru", theme: "dark", populated: true,
+    usageSummaryTotals: {
+      inputTokens: 800, outputTokens: 160, totalTokens: 960,
+      cachedInputTokens: 400, cachedInputSamples: 1, cacheRateInputTokens: 800, cacheRateCachedInputTokens: 400,
+      cacheWriteInputTokens: 200, cacheWriteInputSamples: 1,
+    },
+  });
+  await page.goto("/");
+  const chart = page.locator(".overview-token-trend");
+  const legend = chart.getByRole("group", { name: "Тренд использования токенов" });
+  const input = legend.getByRole("button", { name: "Вход", exact: true });
+  const hitRate = legend.getByRole("button", { name: "Попадания в кэш", exact: true });
+  const plot = chart.locator(".overview-token-trend-canvas");
+  const tooltip = chart.getByRole("tooltip");
+  const tokenScale = chart.locator(".overview-token-trend-axis span");
+  const rateScale = chart.locator(".overview-token-trend-rate-axis span");
+
+  await expect(legend.getByRole("button", { pressed: true })).toHaveCount(5);
+  await expect(tokenScale).toHaveText(["800", "400", "0"]);
+  await input.click();
+  await expect(input).toHaveAttribute("aria-pressed", "false");
+  await expect(input).toHaveCSS("text-decoration-line", "line-through");
+  await expect(plot.locator(".is-input")).toHaveCount(0);
+  await expect(tokenScale).toHaveText(["400", "200", "0"]);
+  await hitRate.press("Space");
+  await expect(hitRate).toHaveAttribute("aria-pressed", "false");
+  await expect(rateScale).toHaveCount(0);
+  await expect(plot.locator(".is-cache-rate")).toHaveCount(0);
+  await legend.getByRole("button", { name: "Создание кэша", exact: true }).click();
+  await plot.press("End");
+  await expect(tooltip.locator("dt")).toHaveText(["Выход", "Чтение кэша"]);
+  await expect(tooltip.locator(".is-cache-read")).toHaveCSS("border-top-width", "1px");
+  await chart.screenshot({ path: info.outputPath("token-legend-filtered.png") });
+
+  for (const name of ["Выход", "Чтение кэша"]) {
+    await legend.getByRole("button", { name, exact: true }).click();
+  }
+  await expect(plot).toContainText("Выберите показатель");
+  await expect(plot).not.toHaveAttribute("tabindex");
+  await expect(plot.locator(".overview-token-trend-line, .overview-token-trend-dot")).toHaveCount(0);
+  await expect(tokenScale).toHaveCount(0);
+
+  await hitRate.press("Space");
+  await expect(hitRate).toHaveAttribute("aria-pressed", "true");
+  await expect(tokenScale).toHaveCount(0);
+  await expect(rateScale).toHaveText(["100%", "50%", "0%"]);
+  await expect(plot.locator("path.is-cache-rate")).toHaveCount(1);
+  await expect(plot.locator(".overview-token-trend-dot.is-cache-rate")).toHaveCount(1);
+  await plot.press("End");
+  await expect(tooltip.locator("dt")).toHaveText(["Попадания в кэш"]);
+  await expect(tooltip.locator("dd")).toHaveText(["50%"]);
+  await input.click();
+  await expect(input).toHaveAttribute("aria-pressed", "true");
+  await expect(tokenScale).toHaveText(["800", "400", "0"]);
+  await expect(chart.locator(".overview-token-trend-summary strong")).toHaveText("960");
+  await expect(chart.locator(".overview-token-trend-summary small")).toHaveText("50% попадания");
+});
+
 for (const theme of ["light", "dark"] as const) {
   test(`${theme} overview uses the shared palette for plots and legend`, async ({ page }) => {
     await installTauriMock(page, { mode: "local", theme, populated: true });
@@ -17,15 +78,17 @@ for (const theme of ["light", "dark"] as const) {
     }
     await expect(tokens.locator(".overview-token-trend-legend .is-cache-rate i")).toHaveCSS("border-top-style", "dashed");
 
+    const performance = page.locator(".overview-chart.performance");
     for (const tone of ["speed", "e2e-speed"] as const) {
-      const chart = page.locator(`.overview-chart.${tone}`);
-      await expect(chart.locator(".overview-chart-line").first()).toHaveCSS("stroke", overviewPalette[tone][theme]);
-      await expect(chart.locator(".overview-chart-dot").first()).toHaveCSS("border-top-color", overviewPalette[tone][theme]);
+      const color = overviewPalette[tone][theme];
+      await expect(performance.locator(`.overview-chart-legend .is-${tone} i`)).toHaveCSS("border-top-color", color);
+      await expect(performance.locator(`.overview-chart-line.is-${tone}`).first()).toHaveCSS("stroke", color);
+      await expect(performance.locator(`.overview-chart-dot.is-${tone}`).first()).toHaveCSS("border-top-color", color);
     }
     for (const tone of ["cost", "requests"] as const) {
-      const bar = page.locator(`.overview-chart.${tone} .overview-chart-bar`).first();
-      await bar.focus();
-      await expect(bar).toHaveCSS("background-color", overviewPalette[tone][theme]);
+      const chart = page.locator(`.overview-chart.${tone}`);
+      await chart.locator(".overview-chart-canvas").press("End");
+      await expect(chart.locator("[data-active] > .overview-chart-bar")).toHaveCSS("background-color", overviewPalette[tone][theme]);
     }
   });
 }
@@ -33,12 +96,15 @@ for (const theme of ["light", "dark"] as const) {
 for (const locale of ["en", "ru"] as const) {
   for (const theme of ["light", "dark"] as const) {
     test(`${locale} ${theme} overview aligns token scales and mirrors numeric axes`, async ({ page }) => {
-      await installTauriMock(page, { mode: "local", locale, theme, populated: true });
+      await installTauriMock(page, {
+        mode: "local", locale, theme, populated: true,
+        usageSummaryTotals: { generationOutputTokens: 1_000, generationMs: 1_000 },
+      });
       await page.goto("/");
       await expect(page.locator(".overview-analytics")).toHaveClass(/has-data/);
       await expect(page.locator(".overview-analytics")).toHaveAttribute("aria-busy", "false");
 
-      const tones = ["cost", "requests", "speed", "e2e-speed", "weekly-capacity"];
+      const tones = ["performance", "cost", "requests", "weekly-capacity"];
       const stack = page.locator(".overview-chart-stack");
       await expect(stack.locator(":scope > .overview-chart:not(.tokens)")).toHaveCount(tones.length);
       for (const viewport of [{ width: 1600, height: 1000 }, { width: 1160, height: 900 }, { width: 390, height: 844 }]) {
@@ -54,20 +120,19 @@ for (const locale of ["en", "ru"] as const) {
             }),
           };
         });
-        expect(layout.charts).toHaveLength(6);
-        for (const chart of [layout.charts[0], layout.charts[5]]) {
+        expect(layout.charts).toHaveLength(5);
+        for (const chart of [layout.charts[0], layout.charts[1], layout.charts[4]]) {
           expect(Math.abs(chart.left - layout.left)).toBeLessThan(1);
           expect(Math.abs(chart.width - layout.width)).toBeLessThan(1);
         }
         if (viewport.width === 1600) {
-          for (const [left, right] of [[layout.charts[1], layout.charts[2]], [layout.charts[3], layout.charts[4]]]) {
-            expect(Math.abs(left.top - right.top)).toBeLessThan(1);
-            expect(Math.abs(left.width - right.width)).toBeLessThan(1);
-            expect(left.right).toBeLessThanOrEqual(right.left);
-          }
+          const [, , left, right] = layout.charts;
+          expect(Math.abs(left.top - right.top)).toBeLessThan(1);
+          expect(Math.abs(left.width - right.width)).toBeLessThan(1);
+          expect(left.right).toBeLessThanOrEqual(right.left);
           expect(layout.charts[0].bottom).toBeLessThanOrEqual(layout.charts[1].top);
-          expect(layout.charts[2].bottom).toBeLessThanOrEqual(layout.charts[3].top);
-          expect(layout.charts[4].bottom).toBeLessThanOrEqual(layout.charts[5].top);
+          expect(layout.charts[1].bottom).toBeLessThanOrEqual(left.top);
+          expect(right.bottom).toBeLessThanOrEqual(layout.charts[4].top);
         } else {
           for (const [index, chart] of layout.charts.entries()) {
             expect(Math.abs(chart.left - layout.left)).toBeLessThan(1);
@@ -76,6 +141,14 @@ for (const locale of ["en", "ru"] as const) {
           }
         }
         await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+        const performanceHeader = stack.locator(".performance > header");
+        await expect.poll(() => performanceHeader.evaluate((header) => {
+          const title = header.querySelector(".overview-chart-title")!;
+          const summary = header.querySelector(".overview-chart-summary")!;
+          const label = title.getBoundingClientRect();
+          const number = summary.getBoundingClientRect();
+          return title.scrollWidth <= title.clientWidth + 1 && (label.right <= number.left || label.bottom <= number.top);
+        })).toBe(true);
         for (const tone of tones) {
           const chart = page.locator(`.overview-chart.${tone}`);
           const left = chart.locator(".overview-chart-y-axis:not(.overview-chart-y-axis-right)");

@@ -1,5 +1,5 @@
 use crate::providers::chatgpt::OAuthClientKind;
-use crate::{Error, Result, is_valid_model_id};
+use crate::{Error, ModelRegistry, Result, RuntimeCandidate, is_valid_model_id};
 
 /// Native Codex Images routes supported by Relay, not account entitlement evidence.
 /// Keep the default first; explicit model selections are never substituted.
@@ -63,7 +63,7 @@ pub struct AccountPoolCatalog<'a> {
     configured_models: &'a [String],
     kind: OAuthClientKind,
     pub(super) images_only: bool,
-    pub(super) native_images: bool,
+    native_images: bool,
 }
 
 impl<'a> AccountPoolCatalog<'a> {
@@ -105,6 +105,14 @@ impl<'a> AccountPoolCatalog<'a> {
             .map(String::as_str)
             .filter(move |model| !exclude_images || !is_image_model_id(model))
             .chain(native)
+    }
+
+    /// Publish scheduling and discovery from the same account inventory.
+    pub(super) fn publish(&self, candidate: &mut RuntimeCandidate, registry: &mut ModelRegistry) {
+        let models = self.model_ids().collect::<Vec<_>>();
+        candidate.models = models.iter().copied().map(str::to_owned).collect();
+        candidate.native_images = self.native_images;
+        registry.replace(candidate.id.as_str(), models);
     }
 }
 

@@ -1,8 +1,9 @@
 use super::super::*;
 use crate::model_metadata::{ModelMetadataCatalog, ModelMetadataCatalogHandle};
 use crate::{
-    CacheWriteTtl, CapabilityOrigin, GatewayRuntimeOptions, LocalGatewayKey, MessagesReasoningMode,
-    ModelEndpointCapability, ProviderSource, RuntimeLocalKey, RuntimeSource, SourceAdapter,
+    CacheWriteTtl, CapabilityOrigin, CapabilityStatus, GatewayRuntimeOptions, LocalGatewayKey,
+    MessagesReasoningMode, ModelEndpointCapability, ProviderSource, RuntimeLocalKey, RuntimeSource,
+    SourceAdapter,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -339,16 +340,31 @@ fn source_output_limits_filter_only_the_owning_route_before_execution() {
         r#"{"zhipuai/glm-test":{"name":"Synthetic model","family":"glm","reasoning":false}}"#,
     );
     let key = runtime.authenticate_secret("synthetic-secret").unwrap();
-    let projected = runtime.token_limits_for_routes(&runtime.configured_executor_routes(
-        &key,
-        "glm-test",
-        &[WireApi::Responses],
-        false,
-    ));
+    let reference = runtime.reference_catalog_snapshot();
+    let projected = runtime
+        .client_catalog_routes(
+            &key,
+            "glm-test",
+            WireApi::Responses,
+            false,
+            reference.as_deref(),
+        )
+        .map(|route| {
+            (
+                route.executor.candidate_id,
+                route.projection.capabilities.token_limits(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
     assert_eq!(
-        (projected.context, projected.input, projected.output),
-        (Some(1000), Some(900), Some(100))
+        projected["synthetic-source"],
+        crate::ModelTokenLimits {
+            context: Some(1000),
+            input: Some(900),
+            output: Some(100),
+        }
     );
+    assert_eq!(projected["large-source"].output, Some(200));
     assert_eq!(runtime.model_capabilities("glm-test").output_limit, None);
     for stream in [false, true] {
         let request = json!({"model":"glm-test", "input":"Synthetic", "max_output_tokens":150});

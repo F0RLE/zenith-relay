@@ -114,8 +114,7 @@ impl BodyRecovery<'_> {
             && continuation.repairs.repair_legacy_tool_links(
                 request,
                 || upstream.responses_tool_call_links_rejected,
-                &mut continuation.has_unpaired_tool_output,
-                &mut continuation.requires_affinity_owner,
+                &mut continuation.ownership,
             )
         {
             settle_repaired_candidate(&mut retry.tried, lease);
@@ -180,10 +179,10 @@ impl BodyRecovery<'_> {
         };
         if replayed || stale_history_repaired {
             if replayed && previous_response_missing {
-                continuation.retain_materialized_owner();
+                continuation.ownership.retain_materialized_owner();
                 event.error_category = Some(error_codes::RESPONSE_AFFINITY_MISS.to_string());
             } else {
-                continuation.clear_materialized();
+                continuation.ownership.clear_materialized();
             }
             emit_repair(runtime, event);
             retry.remember_failure(failure, selected_error_origin);
@@ -195,7 +194,7 @@ impl BodyRecovery<'_> {
         let request_terminal = failure_category_is_request_terminal(failure.category);
         let is_terminal = || {
             request_terminal
-                || (route_forbids_fallback(route, failure.status, &failure)
+                || (transport_forbids_fallback(route.account_transport, failure.status, &failure)
                     && !lease.has_transient_retry())
                 || failure.execution.certainty != ExecutionCertainty::NotSent
         };

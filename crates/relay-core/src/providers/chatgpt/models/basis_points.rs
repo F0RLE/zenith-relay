@@ -1,7 +1,7 @@
 use super::{MAX_MODELS, ModelDiscoveryFailure, ModelDiscoveryFailureCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use url::Url;
 
 mod diagnostics;
@@ -51,11 +51,12 @@ impl BasisPointsModel {
     }
 
     pub(crate) fn supports_reasoning_effort(&self, effort: &str) -> bool {
-        let normalized = normalize_basis_points_reasoning_effort(effort);
-        self.reasoning_levels().is_none_or(|levels| {
-            levels
-                .iter()
-                .any(|level| normalize_basis_points_reasoning_effort(level) == normalized)
+        self.efforts.as_ref().is_none_or(|efforts| {
+            let normalized = normalize_basis_points_reasoning_effort(effort);
+            !normalized.is_empty()
+                && efforts.iter().any(|declared| {
+                    normalize_basis_points_reasoning_effort(&declared.value) == normalized
+                })
         })
     }
 }
@@ -69,12 +70,22 @@ pub(crate) fn normalize_basis_points_reasoning_effort(effort: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct BasisPointsModelAccess {
-    pub models: Vec<BasisPointsModel>,
+    models: Vec<BasisPointsModel>,
+    positions: HashMap<String, usize>,
 }
 
 impl BasisPointsModelAccess {
+    pub(crate) fn model(&self, id: &str) -> Option<&BasisPointsModel> {
+        let position = if id.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            self.positions.get(&id.to_ascii_lowercase())
+        } else {
+            self.positions.get(id)
+        }?;
+        self.models.get(*position)
+    }
+
     pub fn model_ids(&self) -> Vec<String> {
         self.models.iter().map(|model| model.id.clone()).collect()
     }
@@ -157,7 +168,7 @@ fn parse_model_access(
                 );
             }
         }
-        return Ok((BasisPointsModelAccess { models: Vec::new() }, diagnostics));
+        return Ok((BasisPointsModelAccess::default(), diagnostics));
     }
     let catalog = envelope.model_catalog.ok_or_else(invalid)?;
     let raw_models = catalog.models.ok_or_else(invalid)?;
@@ -169,8 +180,7 @@ fn parse_model_access(
         .iter()
         .map(|id| crate::model_id_key(id))
         .collect::<HashSet<_>>();
-    let mut seen = HashSet::new();
-    let mut models = Vec::new();
+    let mut access = BasisPointsModelAccess::default();
     for (row, raw_model) in raw_models.into_iter().enumerate() {
         // Diagnose the same decision that supplies executable access; do not
         // reconstruct it with a second set of filtering rules.
@@ -184,9 +194,10 @@ fn parse_model_access(
             continue;
         };
         let normalized_id = model.id.trim();
+        let id_key = crate::model_id_key(normalized_id);
         let outcome = if !crate::is_valid_model_token(normalized_id) {
             BasisPointsModelOutcome::InvalidId
-        } else if restricted.contains(&crate::model_id_key(normalized_id)) {
+        } else if restricted.contains(&id_key) {
             BasisPointsModelOutcome::Restricted
         } else if model.available == Some(false) {
             BasisPointsModelOutcome::Unavailable
@@ -201,20 +212,21 @@ fn parse_model_access(
             )
         }) {
             BasisPointsModelOutcome::PolicyBlocked
-        } else if !seen.insert(crate::model_id_key(normalized_id)) {
-            BasisPointsModelOutcome::Duplicate
-        } else {
+        } else if let Entry::Vacant(position) = access.positions.entry(id_key) {
+            position.insert(access.models.len());
             BasisPointsModelOutcome::Accepted
+        } else {
+            BasisPointsModelOutcome::Duplicate
         };
         if collect_diagnostics {
             diagnostics.observe(row, model_id, outcome);
         }
         if outcome == BasisPointsModelOutcome::Accepted {
             model.id = normalized_id.to_string();
-            models.push(model);
+            access.models.push(model);
         }
     }
-    Ok((BasisPointsModelAccess { models }, diagnostics))
+    Ok((access, diagnostics))
 }
 
 #[cfg(test)]
@@ -238,12 +250,15 @@ mod tests {
     fn reasoning_access_matches_wire_aliases_without_inventing_levels() {
         let access = parse_basis_points_model_access(
             br#"{"allowed":true,"model_catalog":{"models":[
-                {"id":"explicit","efforts":[{"value":"max"},{"value":"future"}]},
+                {"id":"explicit","efforts":[{"value":"max"},{"value":"future"},{"value":" "}]},
                 {"id":"empty","efforts":[]},
                 {"id":"unspecified"}
             ]}}"#,
         )
         .unwrap();
+        let explicit = access.model("EXPLICIT").unwrap();
+        assert!(access.model("explicit-other").is_none());
+        assert!(access.model(" explicit ").is_none());
         for alias in [
             "max",
             "xhigh",
@@ -255,17 +270,15 @@ mod tests {
             "x_high",
             " MAX ",
         ] {
-            assert!(access.models[0].supports_reasoning_effort(alias), "{alias}");
+            assert!(explicit.supports_reasoning_effort(alias), "{alias}");
             assert_eq!(normalize_basis_points_reasoning_effort(alias), "xhigh");
         }
-        assert!(access.models[0].supports_reasoning_effort(" FUTURE "));
-        assert!(!access.models[0].supports_reasoning_effort("medium"));
+        assert!(explicit.supports_reasoning_effort(" FUTURE "));
+        assert!(!explicit.supports_reasoning_effort("medium"));
+        assert!(!explicit.supports_reasoning_effort(" "));
         assert!(!access.models[1].supports_reasoning_effort("max"));
         assert!(access.models[2].supports_reasoning_effort("future"));
-        assert_eq!(
-            access.models[0].reasoning_levels().unwrap(),
-            ["max", "future"]
-        );
+        assert_eq!(explicit.reasoning_levels().unwrap(), ["max", "future"]);
     }
 
     #[test]
@@ -275,12 +288,13 @@ mod tests {
                 {"id":"gpt-test-b","efforts":[{"value":"high"},{"value":"ultra"},{"value":"future"}]},
                 {"id":"gpt-test-a"},{"id":"restricted"},{"id":"disabled","enabled":false},
                 {"id":"unconfigured","policy":{"state":"unconfigured"}},
-                {"id":"gpt-test-b"}
+                {"id":" GPT-TEST-B ","efforts":[{"value":"none"}]}
             ],"restricted_models":["restricted"]}
         })).unwrap()).unwrap();
         assert_eq!(access.model_ids(), ["gpt-test-b", "gpt-test-a"]);
+        let first = access.model("GPT-TEST-B").unwrap();
         assert_eq!(
-            access.models[0].reasoning_levels().unwrap(),
+            first.reasoning_levels().unwrap(),
             ["high", "ultra", "future"]
         );
         assert_eq!(access.models[1].reasoning_levels(), None);

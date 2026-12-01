@@ -2,8 +2,9 @@ use super::super::auth::{invalid_host, unauthorized, valid_local_host};
 use super::super::errors::api_error;
 use super::super::now_ms;
 use crate::catalog::{
-    apply_codex_ultra_from_official_model, normalize_codex_catalog_priorities,
-    normalize_native_codex_catalog_entry, set_codex_service_tiers,
+    MAX_MODEL_CATALOG_BYTES, apply_codex_ultra_from_official_model,
+    normalize_codex_catalog_priorities, normalize_native_codex_catalog_entry,
+    set_codex_service_tiers,
 };
 use crate::error_codes;
 use crate::protocol::ClientWireApi;
@@ -25,15 +26,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-const MAX_CODEX_MODELS_BODY_BYTES: usize = crate::transport::MAX_MODEL_CATALOG_BODY_BYTES;
 const CODEX_MODELS_FETCH_CONCURRENCY: usize = 4;
 const CODEX_MODELS_FETCH_BUDGET: Duration = Duration::from_secs(12);
 
 mod project;
 #[cfg(test)]
-use project::apply_model_reasoning_allowed_levels;
-#[cfg(test)]
 pub(in crate::gateway) use project::build_codex_models_response;
+#[cfg(test)]
+use project::publish_reasoning_levels;
 use project::{
     allowed_codex_model_protocols, allowed_openai_model_protocols,
     build_codex_models_response_from_manifests, upstream_codex_models,
@@ -217,7 +217,7 @@ async fn fetch_codex_account_manifest(
         }
         let authorization = response.authorization_incarnation;
         let Ok(manifest_body) =
-            crate::transport::collect_limited(response.response, MAX_CODEX_MODELS_BODY_BYTES).await
+            crate::transport::collect_limited(response.response, MAX_MODEL_CATALOG_BYTES).await
         else {
             continue;
         };

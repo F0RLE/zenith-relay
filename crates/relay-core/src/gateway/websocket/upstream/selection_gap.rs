@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use super::super::*;
 use super::ConnectRecovery;
-use crate::gateway::execution::CandidateRecovery;
+use crate::gateway::execution::{CandidateRecovery, RecoveryWait};
 use crate::scheduler::rotation::{RotationOperation, SharedRequestBudget};
 
 pub(super) enum GapAction {
@@ -47,18 +47,15 @@ pub(super) async fn recover_without_candidate(gap: &mut SelectionGap<'_>) -> Gap
         gap.incompatible,
         &client_request.budget,
     );
-    if candidates.release_soft_affinity(
-        client_request.requires_affinity_owner,
-        &mut client_request.response_affinity_key,
-    ) {
+    if candidates.release_soft_affinity(&mut client_request.ownership) {
         return GapAction::Continue;
     }
     // On this transport, try the structural reset before native replay.
     if *allow_previous_response_reset
         && client_request.has_previous_response_id()
-        && !client_request.has_unpaired_tool_output()
+        && !client_request.ownership.has_unpaired_tool_output
         && !*model_switch_reset_attempted
-        && candidates.owner_lacks_route(client_request.response_affinity_key.as_deref())
+        && candidates.owner_lacks_route(client_request.ownership.affinity_key.as_deref())
         && client_request.drop_previous_response_id(runtime, &key.id)
     {
         *model_switch_reset_attempted = true;
@@ -69,8 +66,8 @@ pub(super) async fn recover_without_candidate(gap: &mut SelectionGap<'_>) -> Gap
     // replay before waiting, then let the next selection choose any
     // compatible candidate (OAuth or API source).
     if client_request.has_previous_response_id()
-        && client_request.requires_affinity_owner
-        && let Some(affinity_key) = client_request.response_affinity_key.as_deref()
+        && client_request.ownership.requires_owner
+        && let Some(affinity_key) = client_request.ownership.affinity_key.as_deref()
         && let Some(owner_candidate_id) =
             runtime.response_affinity_candidate(affinity_key, now_ms())
     {
@@ -106,8 +103,8 @@ pub(super) async fn recover_without_candidate(gap: &mut SelectionGap<'_>) -> Gap
         gap.incompatible,
         &client_request.budget,
     );
-    let affinity_key = client_request.response_affinity_key.as_deref();
-    if client_request.requires_affinity_owner && candidates.owner_lacks_route(affinity_key) {
+    let affinity_key = client_request.ownership.affinity_key.as_deref();
+    if client_request.ownership.requires_owner && candidates.owner_lacks_route(affinity_key) {
         return GapAction::Fail(GatewayFailure::continuation_unavailable());
     }
     let may_wait_for_route = last_failure.as_ref().is_none_or(|failure| {
@@ -120,20 +117,17 @@ pub(super) async fn recover_without_candidate(gap: &mut SelectionGap<'_>) -> Gap
     if websocket_http_fallback_origin.is_some() || !may_wait_for_route {
         return GapAction::Break;
     }
-    if candidates.wait_for_recovery(tried, affinity_key).await {
-        return GapAction::Continue;
-    }
-    if wait_for_candidate_availability {
-        if !candidates
-            .wait_for_candidate_retry(tried, affinity_key)
-            .await
-        {
+    match candidates
+        .wait_after_miss(tried, affinity_key, wait_for_candidate_availability)
+        .await
+    {
+        RecoveryWait::Retry => GapAction::Continue,
+        RecoveryWait::Stopped => {
             *retry_window_expired = true;
-            return GapAction::Break;
+            GapAction::Break
         }
-        return GapAction::Continue;
+        RecoveryWait::NotWaiting => GapAction::Break,
     }
-    GapAction::Break
 }
 
 fn candidate_recovery<'a>(

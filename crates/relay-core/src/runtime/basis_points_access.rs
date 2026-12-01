@@ -1,23 +1,29 @@
 //! Fresh BPS access is bound to the executor's proxy and exact credential incarnation.
-use super::{AuthenticatedKey, ExecutorPrepareError, GatewayRuntime, PreparedAuthorization};
+use super::{
+    AuthenticatedKey, CandidateScope, ExecutorPrepareError, GatewayRuntime, PoolScheduler,
+    PreparedAuthorization,
+};
+use crate::RuntimeCandidate;
 use crate::accounts::TokenDispatchRevision;
 use crate::providers::chatgpt::{
     BASIS_POINTS_RATE_LIMIT_COOLDOWN_MS, BasisPointsModelAccess, MAX_BASIS_POINTS_ACCESS_BYTES,
     ModelDiscoveryFailure, ModelDiscoveryFailureCode, OAuthClientKind, basis_points_access_url,
     basis_points_headers, parse_basis_points_model_access,
 };
-use futures_util::{StreamExt, stream};
+use futures_util::{Stream, StreamExt, stream};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ACCESS_TTL: Duration = Duration::from_secs(60);
 const ACCESS_TIMEOUT: Duration = Duration::from_secs(5);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(12);
+const DISCOVERY_CONCURRENCY: usize = 4;
 
 #[derive(Clone)]
 pub(super) struct CachedBasisPointsAccess {
-    result: Result<BasisPointsModelAccess, ModelDiscoveryFailure>,
+    result: Result<Arc<BasisPointsModelAccess>, ModelDiscoveryFailure>,
     revision: TokenDispatchRevision,
     expires_at: Instant,
 }
@@ -32,7 +38,8 @@ impl CachedBasisPointsAccess {
 /// Catalog filtering uses a snapshot taken before the scheduler lock. Credential
 /// guards precede that lock during dispatch and access publication.
 pub(super) struct BasisPointsModelSnapshot {
-    models_by_account: HashMap<String, HashSet<String>>,
+    // Missing account: not BPS. Missing access: no text models authorized.
+    access_by_account: HashMap<String, Option<Arc<BasisPointsModelAccess>>>,
 }
 
 impl BasisPointsModelSnapshot {
@@ -40,19 +47,19 @@ impl BasisPointsModelSnapshot {
         // Office Images is a standalone endpoint, not a Responses model/tool.
         super::is_image_model_id(source_model)
             || self
-                .models_by_account
+                .access_by_account
                 .get(candidate_id)
-                .is_none_or(|models| models.contains(&crate::model_id_key(source_model)))
+                .is_none_or(|access| {
+                    access
+                        .as_ref()
+                        .is_some_and(|access| access.model(source_model.trim()).is_some())
+                })
     }
 }
 
-fn failure(code: ModelDiscoveryFailureCode, retryable: bool) -> ModelDiscoveryFailure {
-    ModelDiscoveryFailure {
-        code,
-        retryable,
-        http_status: None,
-        retry_after_ms: None,
-    }
+enum BasisPointsDiscovery {
+    Catalog(Vec<String>),
+    Model { id: String, candidates: Vec<String> },
 }
 
 impl GatewayRuntime {
@@ -74,28 +81,23 @@ impl GatewayRuntime {
     }
 
     pub(super) fn basis_points_model_snapshot(&self) -> BasisPointsModelSnapshot {
-        let models_by_account = self
+        let access_by_account = self
             .account_state
             .executors
             .values()
             .filter(|account| account.oauth_client_kind == OAuthClientKind::ExcelBps)
             .map(|account| {
-                let models = self
-                    .fresh_basis_points_access(&account.id)
-                    .into_iter()
-                    .flat_map(|access| access.models)
-                    .map(|model| crate::model_id_key(&model.id))
-                    .collect();
-                (account.id.clone(), models)
+                let id = &account.id;
+                (id.clone(), self.fresh_basis_points_access(id))
             })
             .collect();
-        BasisPointsModelSnapshot { models_by_account }
+        BasisPointsModelSnapshot { access_by_account }
     }
 
     pub(crate) fn fresh_basis_points_access(
         &self,
         candidate_id: &str,
-    ) -> Option<BasisPointsModelAccess> {
+    ) -> Option<Arc<BasisPointsModelAccess>> {
         self.cached_basis_points_access(candidate_id)?.result.ok()
     }
 
@@ -129,37 +131,13 @@ impl GatewayRuntime {
         protocols: &[crate::WireApi],
     ) -> bool {
         let scope = key.scope_snapshot();
-        let candidate_ids = self
-            .lock_scheduler()
-            .candidates()
-            .filter(|candidate| {
-                self.is_basis_points_account(&candidate.id)
-                    && candidate.is_configured(model, protocols, &scope)
-            })
-            .map(|candidate| candidate.id.clone())
-            .collect::<Vec<_>>();
+        let candidate_ids = self.basis_points_candidate_ids(&self.lock_scheduler(), |candidate| {
+            candidate.is_configured(model, protocols, &scope)
+        });
         candidate_ids.iter().any(|candidate_id| {
             self.cached_basis_points_access(candidate_id)
                 .is_some_and(|cached| cached.result.is_err())
         })
-    }
-
-    pub(crate) fn basis_points_reasoning_available(
-        &self,
-        candidate_id: &str,
-        model: &str,
-        effort: &str,
-    ) -> bool {
-        !self.is_basis_points_account(candidate_id)
-            || self
-                .fresh_basis_points_access(candidate_id)
-                .and_then(|access| {
-                    access
-                        .models
-                        .into_iter()
-                        .find(|entry| entry.id.eq_ignore_ascii_case(model))
-                })
-                .is_some_and(|entry| entry.supports_reasoning_effort(effort))
     }
 
     pub(super) async fn prepare_basis_points_authorization(
@@ -216,13 +194,27 @@ impl GatewayRuntime {
     }
 
     pub(crate) async fn refresh_basis_points_access(self: &Arc<Self>, key: &AuthenticatedKey) {
-        let candidate_ids = self.scoped_basis_points_candidates(key, None);
-        let refreshes =
-            stream::iter(candidate_ids).for_each_concurrent(4, |candidate_id| async move {
-                self.refresh_missing_basis_points_access(&candidate_id)
-                    .await;
-            });
-        let _ = tokio::time::timeout(Duration::from_secs(12), refreshes).await;
+        let scope = key.scope_snapshot();
+        let candidates = self.basis_points_catalog_candidates(&self.lock_scheduler(), &scope);
+        self.refresh_basis_points_catalog(candidates).await;
+    }
+
+    async fn refresh_basis_points_catalog(self: &Arc<Self>, candidates: Vec<String>) {
+        let refreshes = self.basis_points_access_refreshes(candidates);
+        let _ = tokio::time::timeout(DISCOVERY_TIMEOUT, refreshes.for_each(|()| async {})).await;
+    }
+
+    fn basis_points_access_refreshes(
+        self: &Arc<Self>,
+        candidates: Vec<String>,
+    ) -> impl Stream<Item = ()> + Send + use<> {
+        let runtime = self.clone();
+        stream::iter(candidates)
+            .map(move |id| {
+                let runtime = runtime.clone();
+                async move { runtime.refresh_missing_basis_points_access(&id).await }
+            })
+            .buffer_unordered(DISCOVERY_CONCURRENCY)
     }
 
     async fn refresh_missing_basis_points_access(self: &Arc<Self>, candidate_id: &str) {
@@ -282,25 +274,23 @@ impl GatewayRuntime {
         {
             return;
         }
-        let Some(model) = self.resolve_configured_model(key, requested_model, protocols) else {
-            self.refresh_basis_points_access(key).await;
-            return;
+        let (scope, discovery) = self.inspect_configured_model(
+            key,
+            requested_model,
+            protocols,
+            |scheduler, scope, model| {
+                let discovery = self.basis_points_discovery(scheduler, &scope, model, protocols);
+                (scope, discovery)
+            },
+        );
+        let (model, mut pending) = match discovery {
+            BasisPointsDiscovery::Catalog(candidates) => {
+                self.refresh_basis_points_catalog(candidates).await;
+                return;
+            }
+            BasisPointsDiscovery::Model { id, candidates } => (id, candidates),
         };
-        let scope = key.scope_snapshot();
-        if !self
-            .lock_scheduler()
-            .candidates()
-            .any(|candidate| candidate.is_catalog_visible(&model, protocols, &scope))
-        {
-            self.refresh_basis_points_access(key).await;
-            return;
-        }
-        let candidates = self.scoped_basis_points_candidates(key, Some((&model, protocols)));
-        let mut pending = candidates
-            .iter()
-            .filter(|id| self.cached_basis_points_access(id).is_none())
-            .cloned()
-            .collect::<Vec<_>>();
+        pending.retain(|id| self.cached_basis_points_access(id).is_none());
         if pending.is_empty() {
             return;
         }
@@ -313,9 +303,10 @@ impl GatewayRuntime {
             // Credential guards must precede the scheduler lock. Stale access
             // stays ineligible even while its replacement is being fetched.
             let fresh = self.basis_points_model_snapshot();
+            let now = super::runtime_now_ms();
             self.lock_scheduler().candidates().any(|candidate| {
                 response_owner.is_none_or(|owner| candidate.id == owner)
-                    && candidate.is_eligible(&model, protocols, &scope, super::runtime_now_ms())
+                    && candidate.is_eligible(&model, protocols, &scope, now)
                     && fresh.model_available(&candidate.id, &model)
             })
         };
@@ -325,83 +316,99 @@ impl GatewayRuntime {
             .clone()
             .try_lock_owned()
             .ok();
-        if ready() && guard.is_none() {
+        let mut route_ready = ready();
+        if route_ready && guard.is_none() {
             return;
         }
-        let runtime = self.clone();
-        let mut refreshes = stream::iter(pending.into_iter().map(move |candidate_id| {
-            let runtime = runtime.clone();
-            async move {
-                runtime
-                    .refresh_missing_basis_points_access(&candidate_id)
-                    .await;
-            }
-        }))
-        .buffer_unordered(4)
-        .boxed();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        let mut refreshes = self.basis_points_access_refreshes(pending).boxed();
+        let deadline = tokio::time::Instant::now() + DISCOVERY_TIMEOUT;
         // A cold request needs one freshly authorized route, not the slowest
         // account in the pool. Finish warming peers without delaying dispatch.
-        while !ready() {
+        while !route_ready {
             if !matches!(
                 tokio::time::timeout_at(deadline, refreshes.next()).await,
                 Ok(Some(()))
             ) {
                 return;
             }
+            route_ready = ready();
         }
         if let Some(guard) = guard {
             tokio::spawn(async move {
                 let _guard = guard;
-                let _ = tokio::time::timeout_at(deadline, refreshes.collect::<Vec<_>>()).await;
+                let _ = tokio::time::timeout_at(deadline, refreshes.for_each(|()| async {})).await;
             });
         }
     }
 
-    fn scoped_basis_points_candidates(
+    fn basis_points_discovery(
         &self,
-        key: &AuthenticatedKey,
-        model: Option<(&str, &[crate::WireApi])>,
-    ) -> Vec<String> {
-        let scope = key.scope_snapshot();
-        {
-            let scheduler = self.lock_scheduler();
-            let model = model.filter(|&(model, protocols)| {
-                scheduler
-                    .candidates()
-                    .any(|candidate| candidate.is_catalog_visible(model, protocols, &scope))
-            });
-            self.account_state
-                .executors
-                .values()
-                .filter(|account| {
-                    account.oauth_client_kind == OAuthClientKind::ExcelBps
-                        && scheduler.candidate(&account.id).is_some_and(|candidate| {
-                            candidate.is_discovery_visible(&scope)
-                                && model.is_none_or(|(model, protocols)| {
-                                    candidate.is_configured(model, protocols, &scope)
-                                })
-                        })
+        scheduler: &PoolScheduler,
+        scope: &CandidateScope,
+        model: Option<String>,
+        protocols: &[crate::WireApi],
+    ) -> BasisPointsDiscovery {
+        if let Some(model) = model {
+            let visible = |candidate: &RuntimeCandidate| {
+                candidate.is_catalog_visible(&model, protocols, scope)
+            };
+            let candidates = self.basis_points_candidate_ids(scheduler, visible);
+            // A visible native or API route also makes this a known model.
+            if !candidates.is_empty()
+                || scheduler.candidates().any(|candidate| {
+                    !self.is_basis_points_account(&candidate.id) && visible(candidate)
                 })
-                .map(|account| account.id.clone())
-                .collect::<Vec<_>>()
+            {
+                return BasisPointsDiscovery::Model {
+                    id: model,
+                    candidates,
+                };
+            }
         }
+        BasisPointsDiscovery::Catalog(self.basis_points_catalog_candidates(scheduler, scope))
     }
 
-    pub(super) async fn read_basis_points_access(
+    fn basis_points_catalog_candidates(
+        &self,
+        scheduler: &PoolScheduler,
+        scope: &CandidateScope,
+    ) -> Vec<String> {
+        self.basis_points_candidate_ids(scheduler, |candidate| {
+            candidate.is_discovery_visible(scope)
+        })
+    }
+
+    fn basis_points_candidate_ids(
+        &self,
+        scheduler: &PoolScheduler,
+        include: impl Fn(&RuntimeCandidate) -> bool,
+    ) -> Vec<String> {
+        self.account_state
+            .executors
+            .values()
+            .filter(|account| {
+                account.oauth_client_kind == OAuthClientKind::ExcelBps
+                    && scheduler.candidate(&account.id).is_some_and(&include)
+            })
+            .map(|account| account.id.clone())
+            .collect()
+    }
+
+    async fn read_basis_points_access(
         &self,
         candidate_id: &str,
         prepared: &PreparedAuthorization,
-    ) -> Result<BasisPointsModelAccess, ModelDiscoveryFailure> {
+    ) -> Result<Arc<BasisPointsModelAccess>, ModelDiscoveryFailure> {
         let account = self
             .account_state
             .executors
             .get(candidate_id)
-            .ok_or_else(|| failure(ModelDiscoveryFailureCode::InvalidAccountId, false))?;
-        let revision = prepared
-            .token_revision
-            .as_ref()
-            .ok_or_else(|| failure(ModelDiscoveryFailureCode::InvalidAccessToken, false))?;
+            .ok_or_else(|| {
+                ModelDiscoveryFailure::new(ModelDiscoveryFailureCode::InvalidAccountId)
+            })?;
+        let revision = prepared.token_revision.as_ref().ok_or_else(|| {
+            ModelDiscoveryFailure::new(ModelDiscoveryFailureCode::InvalidAccessToken)
+        })?;
         let _refresh = account.basis_points_access_refresh.lock().await;
         if let Some(cached) = self
             .cached_basis_points_access(candidate_id)
@@ -409,14 +416,19 @@ impl GatewayRuntime {
         {
             return cached.result;
         }
-        let result = self.fetch_basis_points_access(candidate_id, prepared).await;
-        let _guard = prepared
-            .dispatch_guard(self, candidate_id)
-            .ok_or_else(|| failure(ModelDiscoveryFailureCode::Transport, true))?;
+        let result = self
+            .fetch_basis_points_access(candidate_id, prepared)
+            .await
+            .map(Arc::new);
+        let _guard = prepared.dispatch_guard(self, candidate_id).ok_or_else(|| {
+            ModelDiscoveryFailure::retryable(ModelDiscoveryFailureCode::Transport)
+        })?;
         let cache_ttl = match &result {
             Ok(access) => {
                 if !self.update_account_models(candidate_id, &access.model_ids()) {
-                    return Err(failure(ModelDiscoveryFailureCode::Transport, true));
+                    return Err(ModelDiscoveryFailure::retryable(
+                        ModelDiscoveryFailureCode::Transport,
+                    ));
                 }
                 ACCESS_TTL
             }
@@ -492,11 +504,16 @@ impl GatewayRuntime {
             .account_state
             .executors
             .get(candidate_id)
-            .ok_or_else(|| failure(ModelDiscoveryFailureCode::InvalidAccountId, false))?;
-        let url = basis_points_access_url(&account.basis_points_url)
-            .ok_or_else(|| failure(ModelDiscoveryFailureCode::InvalidEndpoint, false))?;
+            .ok_or_else(|| {
+                ModelDiscoveryFailure::new(ModelDiscoveryFailureCode::InvalidAccountId)
+            })?;
+        let url = basis_points_access_url(&account.basis_points_url).ok_or_else(|| {
+            ModelDiscoveryFailure::new(ModelDiscoveryFailureCode::InvalidEndpoint)
+        })?;
         if prepared.dispatch_guard(self, candidate_id).is_none() {
-            return Err(failure(ModelDiscoveryFailureCode::Transport, true));
+            return Err(ModelDiscoveryFailure::retryable(
+                ModelDiscoveryFailureCode::Transport,
+            ));
         }
         let response = account
             .clients
@@ -513,51 +530,23 @@ impl GatewayRuntime {
             .send()
             .await
             .map_err(|error| {
-                failure(
-                    if error.is_timeout() {
-                        ModelDiscoveryFailureCode::Timeout
-                    } else {
-                        ModelDiscoveryFailureCode::Transport
-                    },
-                    true,
-                )
+                ModelDiscoveryFailure::retryable(ModelDiscoveryFailureCode::transport(
+                    error.is_timeout(),
+                ))
             })?;
         let status = response.status();
         if !status.is_success() {
-            let code = match status.as_u16() {
-                401 => ModelDiscoveryFailureCode::Unauthorized,
-                403 => ModelDiscoveryFailureCode::Forbidden,
-                404 => ModelDiscoveryFailureCode::EndpointNotFound,
-                429 => ModelDiscoveryFailureCode::RateLimited,
-                _ if status.is_server_error() => ModelDiscoveryFailureCode::Upstream,
-                _ => ModelDiscoveryFailureCode::HttpStatus,
-            };
             let header_delay =
                 crate::transport::retry_after_ms(response.headers(), std::time::SystemTime::now());
-            // Keep bounded error bodies only long enough to extract a retry
-            // deadline; malformed bodies must not replace the proven status.
-            return Err(ModelDiscoveryFailure {
-                code,
-                retryable: status.as_u16() == 429 || status.is_server_error(),
-                http_status: Some(status.as_u16()),
-                retry_after_ms: header_delay,
-            });
+            return Err(ModelDiscoveryFailure::from_http_status(
+                status,
+                header_delay,
+            ));
         }
         let bytes = crate::transport::collect_limited(response, MAX_BASIS_POINTS_ACCESS_BYTES)
             .await
             .map_err(|error| {
-                failure(
-                    match error {
-                        crate::Error::UpstreamBodyTooLarge => {
-                            ModelDiscoveryFailureCode::ResponseTooLarge
-                        }
-                        crate::Error::Upstream(error) if error.is_timeout() => {
-                            ModelDiscoveryFailureCode::Timeout
-                        }
-                        _ => ModelDiscoveryFailureCode::Transport,
-                    },
-                    true,
-                )
+                ModelDiscoveryFailure::retryable(ModelDiscoveryFailureCode::from_body_error(&error))
             })?;
         parse_basis_points_model_access(&bytes)
     }
@@ -601,11 +590,7 @@ impl GatewayRuntime {
         else {
             return Ok(());
         };
-        let Some(available) = access
-            .models
-            .iter()
-            .find(|entry| entry.id.eq_ignore_ascii_case(model))
-        else {
+        let Some(available) = access.model(model) else {
             return Err(super::AuthorizedRequestError::ModelUnavailable);
         };
         if let Some(effort) = body

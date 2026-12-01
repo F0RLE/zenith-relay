@@ -12,7 +12,7 @@ pub(in crate::gateway) fn prepare(
     local_key: &str,
     request: &Value,
     now_ms: u64,
-) -> Result<super::ContinuationState, ()> {
+) -> Result<super::ContinuationOwnership, ()> {
     let resume = resume_reference(local_key, request)?;
     let previous = crate::protocol::interactions::previous_id(request)
         .map_err(|_| ())?

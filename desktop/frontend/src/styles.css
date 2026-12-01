@@ -17,6 +17,7 @@
 @import "../../../shared/frontend/styles/pages/workspace.css";
 @import "./styles/pages/integrations.css";
 @import "./styles/pages/sources.css";
+@import "./styles/quota-limits.css";
 @import "./styles/localization.css";
 
 :root {

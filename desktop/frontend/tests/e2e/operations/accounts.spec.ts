@@ -155,11 +155,11 @@ test("connection search and request ID filters change visible rows", async ({ pa
   await expect(page.getByRole("button", { name: "Request details: req_synthetic_local", exact: true })).toBeVisible();
 });
 
-test("usage pagination follows the errors table", async ({ page }) => {
+test("usage pagination follows the failed-status filter", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true, usageFailure: true, usageTotalPages: 3 });
   await page.goto("/");
   await page.getByRole("button", { name: "Usage", exact: true }).click();
-  await page.getByRole("tab", { name: "Errors", exact: true }).click();
+  await chooseOption(page, page, "Status", "failed");
 
   const pagination = page.getByRole("navigation", { name: "Usage pages" });
   await expect(pagination.locator('[aria-current="page"]')).toHaveText("1");
@@ -218,7 +218,7 @@ for (const mode of ["local"] as const) {
     await expect(pagination.getByRole("button", { name: "Page 383", exact: true })).toBeFocused();
     expect((await requestedPages()).at(-1)).toBe(383);
 
-    await page.getByRole("tab", { name: "Errors", exact: true }).click();
+    await chooseOption(page, page, "Status", "failed");
     await expect(pagination.locator('[aria-current="page"]')).toHaveText("1");
     await expect.poll(async () => (await requestedPages()).at(-1)).toBe(1);
   });

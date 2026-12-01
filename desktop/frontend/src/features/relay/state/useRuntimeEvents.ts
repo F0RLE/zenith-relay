@@ -1,5 +1,6 @@
 import { useEffect, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 import { relayCommands } from "../api/commands";
+import { subscribeToEvent } from "../api/eventSubscription";
 import type { PageId, RelayMode, RuntimeActivitySnapshot, RuntimeActivityState, RuntimeSnapshot } from "../api/types";
 import { applyRuntimeActivities, compareRuntimeActivity } from "../routingOrder";
 import {
@@ -44,9 +45,6 @@ export function useRuntimeEvents({
     let runtimeRefreshTimer: number | undefined;
     let usageRefreshTimer: number | undefined;
     let usageDirty = false;
-    let unlisten: (() => void) | undefined;
-    let unlistenUsage: (() => void) | undefined;
-    let unlistenRuntimeActivity: (() => void) | undefined;
     let runtimeActivityFrame: number | undefined;
     let runtimeActivityFlushQueued = false;
     let pendingRuntimeActivity: RuntimeActivityState | null = null;
@@ -104,7 +102,7 @@ export function useRuntimeEvents({
       invalidateUsageCache();
       usageDirty = true;
       const targetPage = pageRef.current;
-      if (!active || document.visibilityState !== "visible" || !isUsageRefreshPage(targetPage) || usageRefreshTimer !== undefined) return;
+      if (document.visibilityState !== "visible" || !isUsageRefreshPage(targetPage) || usageRefreshTimer !== undefined) return;
       usageRefreshTimer = window.setTimeout(() => {
         usageRefreshTimer = undefined;
         if (!active || document.visibilityState !== "visible" || !isUsageRefreshPage(pageRef.current)) return;
@@ -112,8 +110,7 @@ export function useRuntimeEvents({
         usageDirty = false;
       }, usageRefreshDebounceMs(targetPage));
     };
-    void relayCommands.onStateChanged(() => {
-      if (!active) return;
+    const stopState = subscribeToEvent(relayCommands.onStateChanged, () => {
       stateRevision.current += 1;
       // Settings can change labels/pricing on the next visit, but quota,
       // discovery and account health events are not history writes. Only a
@@ -127,14 +124,9 @@ export function useRuntimeEvents({
         runBackgroundRefresh();
         runtimeRefreshQueued = false;
       }, RUNTIME_EVENT_REFRESH_DEBOUNCE_MS);
-    }).then((stop) => {
-      if (active) unlisten = stop;
-      else stop();
-    }).catch(() => {
-      // Initial load and periodic refresh still keep the UI current if Tauri event wiring is unavailable.
     });
-    void relayCommands.onRuntimeActivity((activity) => {
-      if (!active || modeRef.current !== "local") return;
+    const stopActivity = subscribeToEvent(relayCommands.onRuntimeActivity, (activity) => {
+      if (modeRef.current !== "local") return;
       const runtimeId = activity.runtimeId ?? 0;
       if (runtimeId < Math.max(runtimeActivityRuntimeId.current, runtimeRoutingOrderBase.current[0]?.runtimeId ?? 0)) return;
       if (runtimeId > runtimeActivityRuntimeId.current) {
@@ -157,30 +149,20 @@ export function useRuntimeEvents({
       }
       scheduleRuntimeActivityFlush();
       requestRoutingRefresh();
-    }).then((stop) => {
-      if (active) unlistenRuntimeActivity = stop;
-      else stop();
-    }).catch(() => {
-      // The short routing poll remains the fallback when activity events are unavailable.
     });
-    void relayCommands.onUsageRecorded(() => {
+    const stopUsage = subscribeToEvent(relayCommands.onUsageRecorded, () => {
       if (modeRef.current === "local") scheduleUsageRefresh();
-    }).then((stop) => {
-      if (active) unlistenUsage = stop;
-      else stop();
-    }).catch(() => {
-      // The manual refresh remains available if event wiring is unavailable.
     });
     return () => {
       active = false;
+      stopState();
+      stopActivity();
+      stopUsage();
       if (runtimeRefreshTimer !== undefined) window.clearTimeout(runtimeRefreshTimer);
       if (usageRefreshTimer !== undefined) window.clearTimeout(usageRefreshTimer);
       if (runtimeActivityFrame !== undefined) window.cancelAnimationFrame(runtimeActivityFrame);
       pendingRuntimeActivity = null;
       document.removeEventListener("visibilitychange", handleActivityVisibilityChange);
-      unlisten?.();
-      unlistenUsage?.();
-      unlistenRuntimeActivity?.();
     };
   }, [requestRoutingRefresh, runBackgroundRefresh, invalidateUsageCache]);
 }

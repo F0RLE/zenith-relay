@@ -29,9 +29,15 @@ for (const narrow of [false, true]) {
 }
 
 test("usage filters are named and stay scoped to the request report", async ({ page }) => {
-  await installTauriMock(page, { mode: "local", locale: "en", populated: true });
+  await installTauriMock(page, { mode: "local", locale: "en", populated: true, usageFilterHistory: [
+    { wireApi: "responses", transport: "http", errorCategory: "upstream_failure", resolvedModel: "filtered-model", accountId: "filter-account" },
+    { wireApi: "responses", transport: "http", errorCategory: null, resolvedModel: "filtered-model", accountId: "filter-account" },
+    { wireApi: "responses", transport: "http", errorCategory: "upstream_failure", resolvedModel: "other-model", accountId: "filter-account" },
+    { wireApi: "responses", transport: "http", errorCategory: "upstream_failure", resolvedModel: "filtered-model", accountId: "other-account" },
+  ] });
   await page.goto("/");
   await page.getByRole("button", { name: "Usage", exact: true }).click();
+  await expect(page.locator(".usage-page").getByRole("tab")).toHaveCount(0);
   await page.getByRole("button", { name: /^Status:/ }).click();
   await expect(page.getByRole("option").first()).toHaveText("Any status");
   await page.locator('[role="option"][data-value="all"]').click();
@@ -40,16 +46,18 @@ test("usage filters are named and stay scoped to the request report", async ({ p
   await expect(page.getByRole("option").first()).toHaveText("Any protocol");
   await page.locator('[role="option"][data-value="responses"]').click();
   await chooseOption(page, page, "Status", "failed");
+  await chooseOption(page, page, "Model", "filtered-model");
+  await chooseOption(page, page, "Pool member", "filter-account");
   await expect.poll(() => page.evaluate(() => {
-    const calls = (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: { input?: { success?: boolean; wireApi?: string; includeEvents?: boolean; includeModels?: boolean; includePoolMembers?: boolean } } }> }).__TAURI_TEST_INVOKES__;
-    return calls.findLast((call) => call.command === "get_local_usage_page")?.args.input;
-  })).toMatchObject({ success: false, wireApi: "responses", includeEvents: true, includeModels: false, includePoolMembers: false });
-
-  await page.getByRole("tab", { name: "Models" }).click();
-  await expect.poll(() => page.evaluate(() => {
-    const calls = (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: { input?: { success?: boolean; wireApi?: string; includeEvents?: boolean; includeModels?: boolean; includePoolMembers?: boolean } } }> }).__TAURI_TEST_INVOKES__;
-    return calls.findLast((call) => call.command === "get_local_usage_page")?.args.input ?? {};
-  })).toMatchObject({ includeEvents: false, includeModels: true, includePoolMembers: false });
+    const calls = (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: { input?: Record<string, unknown> } }> }).__TAURI_TEST_INVOKES__;
+    return calls.findLast(({ command, args }) => command === "get_local_usage_page" && args.input?.includeEvents)?.args.input;
+  })).toMatchObject({ success: false, wireApi: "responses", modelQuery: "filtered-model", sourceOrAccountQuery: "filter-account",
+    includeEvents: true, includeModels: false, includePoolMembers: false });
+  const rows = page.locator(".usage-request-table tbody tr");
+  await expect(rows).toHaveCount(1);
+  await expect(rows.getByRole("button", { name: "Request details: req_filter_1" })).toBeVisible();
+  await page.getByRole("button", { name: "Clear filters", exact: true }).click();
+  await expect(rows).toHaveCount(4);
 });
 
 for (const mode of ["local"] as const) {
@@ -91,10 +99,6 @@ test("account usage keeps API equivalent, payback, and provider quota windows se
     return calls.findLast((call) => call.command === "get_local_usage_page")?.args.input?.sourceOrAccountQuery;
   })).toMatch(/^(account_synthetic|a1b2c3d4e5f6)$/);
 
-  await page.getByRole("tab", { name: "Models" }).click();
-  await expect(page.locator(".usage-aggregate-table thead th")).toHaveText([
-    "Model", "Client requests", "Input tokens", "Output tokens", "Cache reads", "API equiv.",
-  ]);
   await page.setViewportSize({ width: 840, height: 560 });
   await expect(accountUsage).toBeVisible();
 });
@@ -178,12 +182,6 @@ test("usage shows request speed while keeping protocol, service tier and identif
   await expect(page.locator(".usage-overview .usage-metric")).toHaveCount(6);
   await expect(page.locator(".usage-metrics > .usage-metric")).toHaveCount(4);
   await expect(page.locator(".usage-secondary-metrics .usage-metric")).toHaveCount(2);
-  await page.getByRole("tab", { name: "Models", exact: true }).click();
-  await expect(page.locator(".usage-overview .usage-metric")).toHaveCount(3);
-  await page.getByRole("tab", { name: "Errors", exact: true }).click();
-  await expect(page.locator(".usage-overview .usage-metric")).toHaveCount(3);
-  await expect(page.locator(".usage-overview").getByText("Success", { exact: true })).toHaveCount(0);
-  await expect(page.locator(".usage-overview").getByText("Generation speed", { exact: true })).toHaveCount(0);
 });
 
 test("usage preserves saved column order and retires fixed widths", async ({ page }) => {
@@ -290,14 +288,10 @@ test("usage attributes API token totals to the selected account", async ({ page 
   const summary = page.locator(".usage-metrics");
   await expect(summary.locator(":scope > div")).toHaveCount(4);
   expect(await summary.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
-  await page.getByRole("tab", { name: "Pool members" }).click();
-
-  const account = page.getByRole("row").filter({ hasText: "Personal Plus" });
-  await expect(account.getByRole("cell")).toHaveText(["Personal Plus", "1", "100%", "In20Out8Cache read12Cache write4Reason5", "28", "≈$0.0001", "6.7 tok/s", "128 ms / 428 ms"]);
-  await expect(account.locator(".usage-token-breakdown span")).toHaveText(["In20", "Out8", "Cache read12", "Cache write4", "Reason5"]);
-  await expect(page.locator(".usage-metrics > .usage-metric")).toHaveCount(3);
-
-  await page.getByRole("tab", { name: "Sends" }).click();
+  await chooseOption(page, page, "Pool member", "account_synthetic");
+  await expect(page.locator('.usage-request-table td[data-column="connection"]')).toHaveText(["Personal Plus"]);
+  await expect(page.locator(".usage-token-totals dd")).toHaveText(["20", "8", "12", "4"]);
+  await expect(page.locator(".usage-token-metric strong")).toHaveText("28");
   await expect(page.locator(".usage-secondary-metrics")).toContainText("Generation speed6.7 tok/s");
   await expect(page.locator(".usage-secondary-metrics")).toContainText("E2E speed18.7 tok/s");
   await page.getByRole("button", { name: "Request details: req_synthetic_local" }).click();

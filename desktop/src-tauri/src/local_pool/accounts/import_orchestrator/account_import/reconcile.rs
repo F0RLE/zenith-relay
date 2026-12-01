@@ -9,6 +9,7 @@ use crate::local_pool::models::{GatewaySettings, LocalAccountRecord};
 use crate::local_pool::state::DesktopState;
 use uuid::Uuid;
 use zenith_relay_core::error_codes;
+use zenith_relay_core::providers::chatgpt::connector::credentials::next_credential_generation;
 
 type ReconciledImportCredentials =
     zenith_relay_core::providers::chatgpt::connector::import::ResolvedImport<LocalAccountRecord>;
@@ -70,18 +71,10 @@ pub(super) fn reconcile_imported_credentials(
             .and_then(StoredCodexCredentials::refresh_token)
             .map(str::to_string);
     }
-    let generation = old_credential
-        .as_ref()
-        .map(StoredCodexCredentials::generation)
-        .into_iter()
-        .chain(
-            existing_account
-                .as_ref()
-                .map(|account| account.account.token_generation),
-        )
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
+    let generation = next_credential_generation(
+        existing_account.as_ref().map(|record| &record.account),
+        old_credential.as_ref(),
+    );
     let subscription_active_until_ms = material.subscription_active_until_ms;
     let mut credentials = material.into_stored(&local_account_id, issued_at_ms, generation)?;
     if let Some(previous_credentials) = old_credential.as_ref() {

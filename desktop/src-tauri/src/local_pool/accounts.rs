@@ -18,23 +18,6 @@ pub(crate) mod refresh_observations;
 pub(crate) mod reset_credits;
 pub(crate) mod wake;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum LimitedBodyError {
-    Transport,
-    TooLarge,
-}
-
-pub(crate) async fn collect_limited(
-    response: reqwest::Response,
-    limit: usize,
-) -> Result<Vec<u8>, LimitedBodyError> {
-    match zenith_relay_core::collect_limited(response, limit).await {
-        Ok(response_bytes) => Ok(response_bytes),
-        Err(zenith_relay_core::Error::UpstreamBodyTooLarge) => Err(LimitedBodyError::TooLarge),
-        Err(_) => Err(LimitedBodyError::Transport),
-    }
-}
-
 #[cfg(test)]
 mod operation_tests;
 

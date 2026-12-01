@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { formatTokenSpeed } from "../../usageSpeed";
 import { formatCompactNumber, formatFullNumber } from "../../usageTotals";
 import type { UsageRow } from "./usageData";
-import { formatReasoningEffort, requestStatusKind } from "./usageReportFormat";
+import { requestStatusKind } from "./usageReportFormat";
 
 export function RequestDetailMetric({ label, value }: { label: string; value: ReactNode }) {
   return <div className="request-details-metric"><dt>{label}</dt><dd>{value}</dd></div>;
@@ -20,18 +20,6 @@ export function RequestStatusGlyph({ row }: { row: Pick<UsageRow, "success" | "r
   const Icon = row.requestOrigin ? Bot : status === "success" ? CircleCheck
     : status === "pending" ? Clock3 : status === "cancelled" ? Ban : CircleAlert;
   return <Icon aria-hidden />;
-}
-
-export function UsageModel({ row }: { row: Pick<UsageRow, "model" | "requestedReasoningEffort" | "effectiveReasoningEffort"> }) {
-  const { t } = useTranslation();
-  const requested = row.requestedReasoningEffort;
-  const effective = row.effectiveReasoningEffort;
-  const effort = effective ?? requested;
-  const changed = Boolean(requested && effective && requested !== effective);
-  return <span className="usage-model-value">
-    <code>{row.model ?? "-"}</code>
-    {effort ? <small data-relay-tooltip={changed ? t("usage.reasoningEffortChanged", { requested: formatReasoningEffort(requested, t), effective: formatReasoningEffort(effective, t) }) : formatReasoningEffort(effort, t)}>{changed ? `${formatReasoningEffort(requested, t)} → ${formatReasoningEffort(effective, t)}` : formatReasoningEffort(effort, t)}</small> : null}
-  </span>;
 }
 
 export function CompactNumber({ value, locale }: { value: number; locale: string }) {

@@ -1,4 +1,8 @@
 use super::*;
+use crate::model_metadata::ModelCapabilities;
+
+mod routes;
+use routes::CodexCatalogRoutes;
 
 #[cfg(test)]
 pub(in crate::gateway) fn build_codex_models_response(
@@ -24,7 +28,6 @@ pub(super) fn build_codex_models_response_from_manifests(
     visible_models: &[String],
     upstreams: impl IntoIterator<Item = (String, Value)>,
 ) -> Option<Value> {
-    let upstream_manifests = upstreams.into_iter().collect::<Vec<_>>();
     let visible = visible_models
         .iter()
         .filter_map(|display_id| {
@@ -43,8 +46,9 @@ pub(super) fn build_codex_models_response_from_manifests(
     // presentation boundary: it groups familiar model IDs while the upstream
     // account catalog supplies transport templates for those same IDs.
     let mut upstream_by_model = HashMap::<String, Vec<(String, Value)>>::new();
-    for (candidate_id, manifest) in &upstream_manifests {
-        let Some(models) = upstream_codex_models(manifest) else {
+    let visible_ids = visible.iter().map(|(id, _)| id).collect::<HashSet<_>>();
+    for (candidate_id, manifest) in upstreams {
+        let Some(models) = upstream_codex_models(&manifest) else {
             continue;
         };
         for model in models {
@@ -67,10 +71,7 @@ pub(super) fn build_codex_models_response_from_manifests(
                 continue;
             }
             let normalized = crate::model_id_key(slug);
-            if visible
-                .iter()
-                .any(|(upstream_id, _)| upstream_id == &normalized)
-            {
+            if visible_ids.contains(&normalized) {
                 upstream_by_model
                     .entry(normalized)
                     .or_default()
@@ -79,6 +80,8 @@ pub(super) fn build_codex_models_response_from_manifests(
         }
     }
 
+    let reference_catalog = runtime.reference_catalog_snapshot();
+    let catalog = reference_catalog.as_deref();
     let mut models = Vec::with_capacity(visible.len());
     let mut context_limits = serde_json::Map::new();
     for (index, (normalized, (upstream_id, display_id))) in visible.into_iter().enumerate() {
@@ -89,75 +92,60 @@ pub(super) fn build_codex_models_response_from_manifests(
             continue;
         }
         let priority = crate::CODEX_CATALOG_PRIORITY_BASE.saturating_add(index as u64);
-        // Codex always requests streaming Responses. Non-streaming alternatives
-        // cannot supply picker capabilities, context limits or speed modes.
-        let configured_routes =
-            runtime.client_catalog_routes(key, &upstream_id, WireApi::Responses, true);
-        if configured_routes.is_empty() {
+        let mut capabilities = catalog.map_or_else(ModelCapabilities::unknown_model, |catalog| {
+            catalog.capabilities_for(&upstream_id)
+        });
+        let Some(routes) = CodexCatalogRoutes::project(
+            runtime,
+            key,
+            &upstream_id,
+            catalog,
+            &capabilities.service_tiers,
+        ) else {
             continue;
-        }
-        // These helpers accept the client-facing model spelling because they
-        // resolve the key prefix internally. Passing the already-resolved
-        // upstream id would make prefixed keys look like API-only routes.
-        let native_account_ids = runtime
-            .codex_model_native_responses_account_ids(key, &display_id)
-            .into_iter()
-            .filter(|id| {
-                configured_routes
-                    .iter()
-                    .any(|route| route.account_id.as_deref() == Some(id.as_str()))
-            })
-            .collect::<Vec<_>>();
-        let has_native_account_route = !native_account_ids.is_empty();
-        let mut capabilities = runtime.model_capabilities(&upstream_id);
+        };
+        let has_native_account_route = !routes.native_account_ids.is_empty();
         if !has_native_account_route {
-            runtime
-                .token_limits_for_routes(&configured_routes)
-                .constrain(&mut capabilities);
+            routes.limits.constrain(&mut capabilities);
         }
-        let native_entries = upstream_by_model
+        let display_name = catalog.map_or_else(
+            || crate::codex_model_display_name(&upstream_id),
+            |catalog| catalog.codex_display_name(&upstream_id),
+        );
+        // Only the owning account can supply native transport metadata.
+        let native_catalog_model = upstream_by_model
             .get(&normalized)
+            .filter(|_| has_native_account_route)
             .into_iter()
             .flatten()
-            .filter(|(candidate_id, _)| {
-                candidate_id.is_empty()
-                    || native_account_ids
-                        .iter()
-                        .any(|account_id| account_id == candidate_id)
+            .filter(|(id, _)| id.is_empty() || routes.native_account_ids.contains(id))
+            .find_map(|(_, manifest)| {
+                // Overlay shared semantics before validating the native
+                // template; participant reasoning and media fields are advisory.
+                let mut entry = manifest.clone();
+                capabilities.apply_to_native_codex(&mut entry);
+                entry["display_name"] = json!(display_name);
+                normalize_native_codex_catalog_entry(
+                    entry.as_object()?,
+                    &upstream_id,
+                    priority,
+                    None,
+                )
+                .map(|entry| (entry, manifest))
             });
-        // Only the exact owning account's card can supply native transport.
-        // Model identity is independent: a missing card must not rename a GPT
-        // model or copy another account/model's transport controls.
-        let native_catalog_model = has_native_account_route
-            .then(|| {
-                native_entries.clone().find_map(|(_, account_manifest)| {
-                    // Ignore participant semantic fields before validation too:
-                    // malformed reasoning/image metadata must not discard the
-                    // account's otherwise valid transport template.
-                    let official_manifest = account_manifest.clone();
-                    let mut catalog_entry = account_manifest.clone();
-                    capabilities.apply_to_native_codex(&mut catalog_entry);
-                    catalog_entry["display_name"] =
-                        json!(runtime.codex_model_display_name(&upstream_id));
-                    catalog_entry
-                        .as_object()
-                        .and_then(|normalized| {
-                            normalize_native_codex_catalog_entry(
-                                normalized,
-                                &upstream_id,
-                                priority,
-                                None,
-                            )
-                        })
-                        .map(|normalized| (normalized, official_manifest))
-                })
-            })
-            .flatten();
-        let mut catalog_model = native_catalog_model
-            .as_ref()
-            .map(|(normalized, _)| normalized.clone())
-            .unwrap_or_else(|| routed_codex_catalog_entry(None, &display_id, priority, None));
-        catalog_model["display_name"] = json!(runtime.codex_model_display_name(&upstream_id));
+        let (mut catalog_model, native_manifest) = match native_catalog_model {
+            Some((entry, manifest)) => (entry, Some(manifest)),
+            None => {
+                let mut entry = routed_codex_catalog_entry(None, &display_id, priority, None);
+                entry["display_name"] = Value::String(display_name);
+                capabilities.apply_to_codex(&mut entry);
+                // Without its own card an account does not inherit an API window.
+                if !has_native_account_route {
+                    crate::publish_routed_codex_context(&mut entry, capabilities.context_limit);
+                }
+                (entry, None)
+            }
+        };
         // Account models and unqualified GPT IDs retain their public spelling,
         // including an explicitly configured key prefix. Qualified provider
         // IDs keep reversible aliases; a similar leaf is not the same model.
@@ -166,21 +154,8 @@ pub(super) fn build_codex_models_response_from_manifests(
         if crate::catalog::codex_model_uses_public_id(&upstream_id, has_native_account_route) {
             catalog_model["slug"] = Value::String(display_id.clone());
         }
-        if native_catalog_model.is_some() {
-            capabilities.apply_to_native_codex(&mut catalog_model);
-        } else {
-            capabilities.apply_to_codex(&mut catalog_model);
-            // An account without its own card must not inherit the reference
-            // API maximum as its native Codex conversation window.
-            let context_limit = if has_native_account_route {
-                None
-            } else {
-                capabilities.context_limit
-            };
-            crate::publish_routed_codex_context(&mut catalog_model, context_limit);
-        }
-        let mut supported = runtime.reasoning_levels_for_routes(&configured_routes);
-        let native_ultra = native_catalog_model.as_ref().is_some_and(|(_, official)| {
+        let mut supported = routes.efforts;
+        let native_ultra = native_manifest.is_some_and(|official| {
             apply_codex_ultra_from_official_model(&mut catalog_model, official, &upstream_id)
         });
         // Codex reads this live catalog, not the managed file. Use the same
@@ -195,55 +170,32 @@ pub(super) fn build_codex_models_response_from_manifests(
                         &upstream_id,
                     )
                 });
-        let ultra_route_available = configured_routes.iter().any(|route| {
-            let capabilities = runtime
-                .model_capabilities(&route.source_model)
-                .for_route(route.route_capability.as_ref());
-            route.adapter.supports_reasoning_effort_for_model(
-                route.reasoning_mode,
-                "ultra",
-                &capabilities,
-            ) && runtime.basis_points_reasoning_available(
-                &route.candidate_id,
-                &route.source_model,
-                "ultra",
-            )
-        });
         if (native_ultra || installed_ultra)
-            && ultra_route_available
+            && routes.ultra_available
             && !supported.iter().any(|level| level == "ultra")
         {
             supported.push("ultra".into());
         }
-        let catalog_default = catalog_model["default_reasoning_level"]
-            .as_str()
-            .filter(|default| supported.iter().any(|level| level == default))
-            .map(str::to_owned);
-        apply_model_reasoning_allowed_levels(&mut catalog_model, Some(&supported));
-        if let Some(default) = catalog_default {
-            catalog_model["default_reasoning_level"] = json!(default);
+        let policy = runtime.model_reasoning_policy_levels(&upstream_id);
+        let keep_reference_default = policy.is_none();
+        if let Some(mut allowed) = policy {
+            allowed.retain(|level| supported.contains(level));
+            supported = allowed;
         }
-        if let Some(allowed) = runtime.model_reasoning_policy_levels(&upstream_id) {
-            let allowed = allowed
-                .into_iter()
-                .filter(|level| supported.contains(level))
-                .collect::<Vec<_>>();
-            apply_model_reasoning_allowed_levels(&mut catalog_model, Some(&allowed));
-        }
-        // Key scope and transport restrictions narrow the reference modes.
-        set_codex_service_tiers(
-            &mut catalog_model,
-            &runtime.service_tiers_for_routes(&upstream_id, &configured_routes),
-        );
-        sort_supported_reasoning_levels(&mut catalog_model);
+        publish_reasoning_levels(&mut catalog_model, &supported, keep_reference_default);
+        set_codex_service_tiers(&mut catalog_model, &routes.service_tiers);
         runtime.apply_model_context(
             &mut catalog_model,
             &upstream_id,
             has_native_account_route,
-            native_catalog_model.is_some(),
+            native_manifest.is_some(),
             &capabilities,
         );
-        restrict_catalog_route_features(runtime, &configured_routes, &mut catalog_model);
+        restrict_catalog_route_features(
+            &mut catalog_model,
+            routes.images_denied,
+            routes.tools_denied,
+        );
         if !has_native_account_route
             && let Some(slug) = catalog_model.get("slug").and_then(Value::as_str)
         {
@@ -251,11 +203,7 @@ pub(super) fn build_codex_models_response_from_manifests(
                 crate::catalog::decode_codex_model_alias(slug).unwrap_or_else(|| slug.to_owned());
             context_limits.insert(
                 crate::model_id_key(&model),
-                json!(crate::ModelTokenLimits {
-                    context: capabilities.context_limit,
-                    input: capabilities.input_limit,
-                    output: capabilities.output_limit,
-                }),
+                json!(capabilities.token_limits()),
             );
         }
         models.push(catalog_model);
@@ -269,27 +217,7 @@ pub(super) fn build_codex_models_response_from_manifests(
     }
 }
 
-fn restrict_catalog_route_features(
-    runtime: &GatewayRuntime,
-    routes: &[crate::runtime::ExecutorRoute],
-    model: &mut Value,
-) {
-    use crate::{CapabilityStatus, ProtocolFeature};
-
-    let mut images_denied = !routes.is_empty();
-    let mut tools_denied = !routes.is_empty();
-    for route in routes {
-        let features = runtime
-            .model_capabilities(&route.source_model)
-            .protocol_features_for_route(route.route_capability.as_ref());
-        images_denied &=
-            features.get(&ProtocolFeature::Images) == Some(&CapabilityStatus::Unsupported);
-        tools_denied &=
-            features.get(&ProtocolFeature::FunctionTools) == Some(&CapabilityStatus::Unsupported);
-        if !images_denied && !tools_denied {
-            break;
-        }
-    }
+fn restrict_catalog_route_features(model: &mut Value, images_denied: bool, tools_denied: bool) {
     // Narrow existing catalog fields only. Unknown evidence never grants a
     // capability, and an unrelated source/key cannot restore an excluded one.
     if images_denied
@@ -304,112 +232,66 @@ fn restrict_catalog_route_features(
     }
 }
 
-pub(super) fn sort_supported_reasoning_levels(model: &mut Value) {
-    let Some(levels) = model
-        .get_mut("supported_reasoning_levels")
-        .and_then(Value::as_array_mut)
-    else {
-        return;
-    };
-    let mut seen = HashSet::new();
-    levels.retain_mut(|level| {
-        let Some(effort) = level.get("effort").and_then(Value::as_str) else {
-            return false;
-        };
-        let effort = crate::catalog::canonical_reasoning_level(effort);
-        if effort.is_empty() || !seen.insert(effort.clone()) {
-            return false;
-        }
-        level["effort"] = json!(effort);
-        true
-    });
-    levels.sort_by_key(|level| {
-        crate::reasoning_level_rank(
-            level
-                .get("effort")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        )
-    });
-}
-
-pub(super) fn apply_model_reasoning_allowed_levels(
+pub(super) fn publish_reasoning_levels(
     model: &mut Value,
-    allowed_levels: Option<&[String]>,
+    allowed_levels: &[String],
+    keep_reference_default: bool,
 ) {
-    let Some(allowed_levels) = allowed_levels else {
-        // No override: preserve the projected reference modes.
+    let Some(model) = model.as_object_mut() else {
         return;
     };
-    if allowed_levels.is_empty() {
-        model["supported_reasoning_levels"] = Value::Array(Vec::new());
-        model["default_reasoning_summary"] = Value::String("none".into());
-        model["supports_reasoning_summary_parameter"] = Value::Bool(false);
-        model["supports_reasoning_summaries"] = Value::Bool(false);
+    let allowed = crate::canonicalize_reasoning_levels(allowed_levels);
+    let fallback = match allowed.as_slice() {
+        [only] => Some(only.as_str()),
+        _ => allowed
+            .iter()
+            .find(|level| *level == "medium")
+            .map(String::as_str),
+    };
+    let preferred = if keep_reference_default {
         model
-            .as_object_mut()
-            .expect("normalized catalog entry is an object")
-            .remove("default_reasoning_level");
-        return;
+            .get("default_reasoning_level")
+            .and_then(Value::as_str)
+            .filter(|default| allowed.iter().any(|level| level == *default))
+    } else {
+        None
+    };
+    if let Some(effort) = preferred.or(fallback).map(str::to_owned) {
+        model.insert("default_reasoning_level".into(), Value::String(effort));
+    } else {
+        model.remove("default_reasoning_level");
     }
-    let detected_levels = model
-        .get("supported_reasoning_levels")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let detected_by_effort = detected_levels
-        .into_iter()
-        .filter_map(|mut level| {
-            let effort = crate::catalog::canonical_reasoning_level(level.get("effort")?.as_str()?);
-            level["effort"] = json!(effort);
-            (!effort.is_empty()).then_some((effort, level))
-        })
-        .collect::<BTreeMap<_, _>>();
-    let levels = crate::canonicalize_reasoning_levels(allowed_levels.iter())
+
+    let mut detected: BTreeMap<String, Value> = BTreeMap::new();
+    if !allowed.is_empty()
+        && let Some(levels) = model
+            .get_mut("supported_reasoning_levels")
+            .and_then(Value::as_array_mut)
+    {
+        for mut level in std::mem::take(levels) {
+            let Some(effort) = level.get("effort").and_then(Value::as_str) else {
+                continue;
+            };
+            let effort = crate::catalog::canonical_reasoning_level(effort);
+            if !effort.is_empty() {
+                level["effort"] = json!(effort);
+                detected.entry(effort).or_insert(level);
+            }
+        }
+    }
+    let levels = allowed
         .into_iter()
         .map(|effort| {
-            detected_by_effort
-                .get(&effort)
-                .cloned()
+            detected
+                .remove(&effort)
                 .unwrap_or_else(|| json!({"effort": effort, "description": effort}))
         })
-        .collect::<Vec<_>>();
-    let (has_levels, default_reasoning_level) = {
-        let default_reasoning_level = match levels.as_slice() {
-            [] => None,
-            [level] => level
-                .get("effort")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            _ => levels.iter().find_map(|level| {
-                level
-                    .get("effort")
-                    .and_then(Value::as_str)
-                    .filter(|effort| effort.eq_ignore_ascii_case("medium"))
-                    .map(str::to_owned)
-            }),
-        };
-        (!levels.is_empty(), default_reasoning_level)
-    };
-    model["supported_reasoning_levels"] = Value::Array(levels);
-    if !has_levels {
-        model["supported_reasoning_levels"] = Value::Array(Vec::new());
-        model
-            .as_object_mut()
-            .expect("normalized catalog entry is an object")
-            .remove("default_reasoning_level");
-    } else if let Some(effort) = default_reasoning_level {
-        model["default_reasoning_level"] = Value::String(effort);
-    } else {
-        model
-            .as_object_mut()
-            .expect("normalized catalog entry is an object")
-            .remove("default_reasoning_level");
-    }
+        .collect();
+    model.insert("supported_reasoning_levels".into(), Value::Array(levels));
     // Summary controls require support from the selected route.
-    model["default_reasoning_summary"] = Value::String("none".into());
-    model["supports_reasoning_summary_parameter"] = Value::Bool(false);
-    model["supports_reasoning_summaries"] = Value::Bool(false);
+    model.insert("default_reasoning_summary".into(), json!("none"));
+    model.insert("supports_reasoning_summary_parameter".into(), json!(false));
+    model.insert("supports_reasoning_summaries".into(), json!(false));
 }
 
 pub(super) fn upstream_codex_models(catalog_response: &Value) -> Option<&Vec<Value>> {

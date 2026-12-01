@@ -1,5 +1,7 @@
 use serde_json::Value;
 
+pub(crate) mod cache_write;
+
 /// Keep wire field presence intact for both telemetry and strict metering.
 pub(crate) struct GeminiTokenFields<'a> {
     pub(crate) input: Option<&'a Value>,

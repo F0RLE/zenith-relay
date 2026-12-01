@@ -117,12 +117,10 @@ pub(super) async fn handle_upgrade_rejection(
             Some(response_headers),
             body.retry_hint(),
         );
-        if scope.response_affinity_hit
-            && !scope.request.requires_affinity_owner
-            && !lease.has_transient_retry()
-        {
-            scope.request.response_affinity_key = None;
-        }
+        scope
+            .request
+            .ownership
+            .release_failed_preference(scope.response_affinity_hit, lease);
         *progress.last_failure = Some(failure);
         return Ok(UpgradeAction::ContinueCandidates);
     }

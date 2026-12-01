@@ -54,8 +54,7 @@ impl PreparationFailure {
                 Some(attempt_error_response(*failure, None, origin, request_id))
             }
             Self::Attachment(AttachmentFailure::Retry(failure)) => {
-                retry.last_failure = Some(*failure);
-                retry.last_failure_origin = origin;
+                retry.remember_failure(*failure, origin);
                 None
             }
         }
@@ -76,7 +75,7 @@ pub(in crate::gateway::execution) async fn prepare_initial_dispatch(
         ctx.tool_use,
         ctx.runtime,
         ctx.local_key_id,
-        ctx.route.client_context_id.as_deref(),
+        ctx.route.attempt.client_context_id.as_deref(),
     )
     .map_err(PreparationFailure::Catalog)?;
     preparation.finish_catalog();

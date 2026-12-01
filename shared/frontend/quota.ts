@@ -1,5 +1,8 @@
 export type DefaultServiceTier = "standard" | "fast" | "ultrafast";
 
+export const fullQuotaBasisPoints = 10_000;
+export const quotaLimitStep = 10;
+
 export type QuotaWindow = {
   kind: "primary" | "secondary";
   providerCycleId?: string | null;

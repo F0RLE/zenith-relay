@@ -45,7 +45,7 @@ pub use routing::{
     AccountOperationalInput, AccountOperationalSource, AccountOperationalState,
     AccountRoutingBlockReason, OperationalStatus, PoolRotationProjection, PoolRotationView,
     ProxyMode, QuotaRefreshStatus, account_candidate_enabled, account_operational_state,
-    operational_status, pool_rotation_view, pool_routing_summary, quota_refresh_status,
+    operational_status, pool_rotation_view, quota_refresh_status,
 };
 pub use usage::{
     UsageBucket, UsageGroup, UsagePage, UsageQuery, UsageRange, UsageSummary, UsageTokenBreakdown,

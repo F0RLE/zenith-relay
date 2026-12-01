@@ -6,4 +6,4 @@ export type ToolPolicy = {
   mode: ToolPolicyMode;
 };
 export type ObservedServiceTier = string;
-export type OperationalStatus = "rotation" | "quotaWait" | "unavailable" | "disabled";
+export type { OperationalStatus } from "../../../../../../../shared/frontend/connectionStatus";

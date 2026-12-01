@@ -30,7 +30,7 @@ mod policy;
 mod process;
 
 use catalog::{
-    fetch_local_codex_model_catalog, load_direct_source_api_key, validate_direct_source,
+    CodexCatalogPurpose, DirectCodexCatalog, load_direct_source_api_key, prepare_pool_catalog,
 };
 
 pub(crate) use actions::restore_managed_profiles_before_reset;
@@ -62,6 +62,33 @@ fn with_chatgpt_context<T>(
     })
 }
 
+fn attach_codex_gateway_with_history(
+    state: &DesktopState,
+    profile_dir: &Path,
+    key_id: &str,
+    base_url: &str,
+    secret: &str,
+    options: codex::GatewayAttachOptions<'_>,
+) -> Result<codex::ProfileBinding, CommandError> {
+    with_chatgpt_context(state, profile_dir, || {
+        let history_backup = synchronize_history_for_command(
+            state,
+            profile_dir,
+            CodexHistoryProvider::LocalGateway,
+        )?;
+        let attached = codex::attach_gateway(
+            profile_dir,
+            &state.profile_backup_root(),
+            key_id,
+            base_url,
+            secret,
+            options,
+        )
+        .map_err(Into::into);
+        rollback_history_on_error(state, history_backup.as_deref(), attached)
+    })
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileActivation {
@@ -73,6 +100,3 @@ pub struct ProfileActivation {
 pub struct UpdateChatgptQuotaReserveInput {
     reserve_basis_points: u64,
 }
-
-#[cfg(test)]
-mod tests;

@@ -22,16 +22,6 @@ pub async fn check_local_source_connection(
     )
 }
 
-#[tauri::command]
-pub async fn test_local_source(
-    source_id: String,
-    state: State<'_, DesktopState>,
-) -> CommandResult<ProviderSourceRecord> {
-    crate::local_pool::refresh::sources::request_models(&state, &source_id, true)
-        .await
-        .map_err(Into::into)
-}
-
 /// Return the fenced catalog delta; pool actions retain manual lists unless
 /// the caller explicitly requests their replacement. Balance refresh is separate.
 #[tauri::command]
@@ -46,7 +36,6 @@ pub async fn refresh_local_source_data(
         replace_manual.unwrap_or(false),
     )
     .await
-    .map(|refresh| refresh.summary)
     .map_err(Into::into)
 }
 

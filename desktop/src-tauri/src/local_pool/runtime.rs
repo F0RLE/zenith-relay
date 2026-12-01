@@ -30,6 +30,9 @@ pub(in crate::local_pool) use zenith_relay_core::unix_time_ms as current_time_ms
 mod account_resources;
 mod assemble;
 mod quota_references;
+pub(in crate::local_pool) use quota_references::{
+    account_quota_limit_references, linked_quota_limit_readers,
+};
 mod spending;
 mod sync;
 

@@ -10,7 +10,7 @@ use crate::local_pool::state::DesktopState;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use tauri::State;
-use zenith_relay_core::accounts::normalize_login_totp_secret;
+use zenith_relay_core::accounts::{AccountLoginNotes, normalize_login_totp_secret};
 
 type CommandResult<T> = std::result::Result<T, CommandError>;
 
@@ -38,16 +38,16 @@ pub struct AccountLoginDetails {
 
 impl fmt::Debug for AccountLoginDetails {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("AccountLoginDetails")
-            .field("account_id", &self.account_id)
-            .field("email", &self.email.as_ref().map(|_| "[redacted]"))
-            .field("phone", &self.phone.as_ref().map(|_| "[redacted]"))
-            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
-            .field(
-                "totp_secret",
-                &self.totp_secret.as_ref().map(|_| "[redacted]"),
-            )
+        let mut debug = formatter.debug_struct("AccountLoginDetails");
+        debug.field("account_id", &self.account_id);
+        AccountLoginNotes {
+            email: self.email.as_deref(),
+            phone: self.phone.as_deref(),
+            password: self.password.as_deref(),
+            totp_secret: self.totp_secret.as_deref(),
+        }
+        .debug_fields(&mut debug);
+        debug
             .field("totp_code", &self.totp_code.as_ref().map(|_| "[redacted]"))
             .field("totp_expires_at_ms", &self.totp_expires_at_ms)
             .finish()
@@ -95,7 +95,12 @@ pub async fn update_local_account_login(
     })?;
     let credentials = load_account_credentials(&notes_id, &state)?;
     let updated = credentials
-        .replace_login_notes(input.email, input.phone, input.password, input.totp_secret)
+        .replace_login_notes(AccountLoginNotes {
+            email: Some(input.email.as_str()),
+            phone: Some(input.phone.as_str()),
+            password: Some(input.password.as_str()),
+            totp_secret: Some(input.totp_secret.as_str()),
+        })
         .map_err(|_| {
             LocalPoolError::new(ErrorCode::InvalidState, "account login note is invalid")
         })?;

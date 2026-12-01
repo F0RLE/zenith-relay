@@ -1,5 +1,5 @@
 import type { FormatText } from "./formatText";
-import type { DefaultServiceTier, QuotaSnapshot, QuotaWindow } from "./quota";
+import { fullQuotaBasisPoints, type DefaultServiceTier, type QuotaSnapshot, type QuotaWindow } from "./quota";
 import { formatNumber } from "./numberFormatting";
 
 export function formatRemainingTime(targetMs: number, nowMs: number, t: FormatText) {
@@ -25,7 +25,17 @@ export function formatWindowDuration(minutes: number | null, locale: string, fal
 }
 
 export function formatQuotaRemaining(basisPoints: number | null, locale: string) {
-  return basisPoints == null ? "—" : formatNumber(basisPoints / 10_000, locale, { style: "percent", maximumFractionDigits: 1 });
+  return basisPoints == null ? "—" : formatNumber(basisPoints / fullQuotaBasisPoints, locale, { style: "percent", maximumFractionDigits: 1 });
+}
+
+/** `remaining` is null when there is no current observation for this limit. */
+export function quotaLimitPresentation(limit: number, remaining: number | null, locale: string) {
+  const limited = limit < fullQuotaBasisPoints;
+  return {
+    limited,
+    reached: limited && remaining !== null && fullQuotaBasisPoints - remaining >= limit,
+    percent: formatQuotaRemaining(limit, locale),
+  };
 }
 
 export function isFastSupplementalQuota(item: { label: string; serviceTier?: DefaultServiceTier | null }) {

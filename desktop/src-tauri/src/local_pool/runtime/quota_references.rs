@@ -1,6 +1,6 @@
 use crate::local_pool::{
     accounts::{pool_resources::linked_quota_readers, records::candidate_health},
-    models::{GatewaySettings, LocalAccountRecord},
+    models::{AccountRouteGroup, GatewaySettings, LocalAccountRecord},
     state::AccountCredentialFacts,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -8,6 +8,7 @@ use zenith_relay_core::{
     CandidateQuotaReference, QUOTA_STALE_AFTER_MS,
     accounts::{AccountAuthState, AccountHealthState},
     providers::chatgpt::OAuthClientKind,
+    quota::{AccountQuotaEvidence, LinkedAccountQuotaEvidence},
 };
 
 pub(super) fn siwc_accounts_without_plan(
@@ -65,45 +66,114 @@ pub(super) fn account_quota_references(
     now_ms: u64,
 ) -> BTreeMap<String, CandidateQuotaReference> {
     let mut references = BTreeMap::new();
-    for group in &settings.account_routes {
-        let Some(selected) = accounts
-            .iter()
-            .find(|account| account.account.id == group.selected_account_id)
+    for (group, selected) in selected_route_accounts(settings, accounts) {
+        let Some(readers) = siwc_quota_readers(group, selected, accounts, credentials, now_ms)
         else {
             continue;
         };
-        let Some(facts) = credentials
-            .get(&selected.account.id)
-            .and_then(Option::as_ref)
-        else {
-            continue;
-        };
-        if facts.oauth_client_kind != OAuthClientKind::Siwc
-            || !facts.plan_use_enabled
-            || !selected.can_monitor_quota()
-            || selected.account.draining
-            || !candidate_health(&selected.account).is_eligible()
-            || selected.account.quota.has_reported_base_quota()
-        {
-            continue;
-        }
-        let reference =
-            linked_quota_readers(group, &selected.account.id, accounts, credentials, now_ms)
-                .filter_map(|(account, facts)| quota_reference(account, facts, now_ms))
-                .reduce(|current, next| {
-                    if (next.block_when_exhausted, next.observed_at_ms)
-                        > (current.block_when_exhausted, current.observed_at_ms)
-                    {
-                        next
-                    } else {
-                        current
-                    }
-                });
+        let reference = readers
+            .filter_map(|(account, facts)| quota_reference(account, facts, now_ms))
+            .reduce(|current, next| {
+                if (next.block_when_exhausted, next.observed_at_ms)
+                    > (current.block_when_exhausted, current.observed_at_ms)
+                {
+                    next
+                } else {
+                    current
+                }
+            });
         if let Some(reference) = reference {
             references.insert(selected.account.id.clone(), reference);
         }
     }
     references
+}
+
+pub(in crate::local_pool) fn account_quota_limit_references(
+    settings: &GatewaySettings,
+    accounts: &[LocalAccountRecord],
+    credentials: &HashMap<String, Option<AccountCredentialFacts>>,
+    now_ms: u64,
+) -> BTreeMap<String, Vec<LinkedAccountQuotaEvidence>> {
+    selected_route_accounts(settings, accounts)
+        .filter_map(|(group, selected)| {
+            let readers =
+                linked_quota_limit_readers(group, selected, accounts, credentials, now_ms);
+            (!readers.is_empty()).then(|| (selected.account.id.clone(), readers))
+        })
+        .collect()
+}
+
+pub(in crate::local_pool) fn linked_quota_limit_readers(
+    group: &AccountRouteGroup,
+    selected: &LocalAccountRecord,
+    accounts: &[LocalAccountRecord],
+    credentials: &HashMap<String, Option<AccountCredentialFacts>>,
+    now_ms: u64,
+) -> Vec<LinkedAccountQuotaEvidence> {
+    let Some(readers) = siwc_quota_readers(group, selected, accounts, credentials, now_ms) else {
+        return Vec::new();
+    };
+    readers
+        .filter_map(|(account, facts)| {
+            Some(LinkedAccountQuotaEvidence {
+                source_account_id: account.account.id.clone(),
+                windows: AccountQuotaEvidence::from_snapshot(&account.account.quota)
+                    .with_source_expiry(quota_reader_expiry(account, facts)?),
+                excel_bps: facts.oauth_client_kind == OAuthClientKind::ExcelBps,
+            })
+        })
+        .collect()
+}
+
+fn selected_route_accounts<'a>(
+    settings: &'a GatewaySettings,
+    accounts: &'a [LocalAccountRecord],
+) -> impl Iterator<Item = (&'a AccountRouteGroup, &'a LocalAccountRecord)> {
+    settings.account_routes.iter().filter_map(move |group| {
+        let selected = accounts
+            .iter()
+            .find(|account| account.account.id == group.selected_account_id)?;
+        Some((group, selected))
+    })
+}
+
+fn siwc_quota_readers<'a>(
+    group: &'a AccountRouteGroup,
+    selected: &'a LocalAccountRecord,
+    accounts: &'a [LocalAccountRecord],
+    credentials: &'a HashMap<String, Option<AccountCredentialFacts>>,
+    now_ms: u64,
+) -> Option<impl Iterator<Item = (&'a LocalAccountRecord, AccountCredentialFacts)> + 'a> {
+    let account = &selected.account;
+    let facts = credentials.get(&account.id)?.as_ref()?;
+    (group.selected_account_id == account.id
+        && facts.oauth_client_kind == OAuthClientKind::Siwc
+        && facts.plan_use_enabled
+        && selected.can_monitor_quota()
+        && !account.draining
+        && candidate_health(account).is_eligible()
+        && !account.quota.has_reported_base_quota())
+    .then(|| linked_quota_readers(group, &account.id, accounts, credentials, now_ms))
+}
+
+fn quota_reader_expiry(account: &LocalAccountRecord, facts: AccountCredentialFacts) -> Option<u64> {
+    if !facts.has_oauth
+        || !candidate_health(&account.account).is_eligible()
+        || account.account.quota.error.is_some()
+    {
+        return None;
+    }
+    Some(
+        account
+            .account
+            .subscription
+            .active_until_ms
+            .into_iter()
+            .chain(facts.access_only_expiry_ms())
+            .min()
+            .unwrap_or(u64::MAX),
+    )
 }
 
 fn quota_reference(
@@ -112,21 +182,8 @@ fn quota_reference(
     now_ms: u64,
 ) -> Option<CandidateQuotaReference> {
     let quota = &account.account.quota;
-    if !facts.has_oauth
-        || !candidate_health(&account.account).is_eligible()
-        || quota.error.is_some()
-    {
-        return None;
-    }
     let bps = facts.oauth_client_kind == OAuthClientKind::ExcelBps;
-    let source_expiry_ms = account
-        .account
-        .subscription
-        .active_until_ms
-        .into_iter()
-        .chain(facts.access_only_expiry_ms())
-        .min()
-        .unwrap_or(u64::MAX);
+    let source_expiry_ms = quota_reader_expiry(account, facts)?;
     let valid_until = |observed_at_ms: u64, reset_at_ms: Option<u64>| {
         (observed_at_ms != 0 && observed_at_ms <= now_ms)
             .then(|| {

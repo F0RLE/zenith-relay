@@ -1,13 +1,8 @@
-import { type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
+import { type KeyboardEvent, type PointerEvent, useRef, useState } from "react";
 
 export const REQUEST_COLUMN_IDS = ["time", "status", "model", "reasoning", "connection", "timing", "speed", "tokens", "equivalent", "request"] as const;
 export type RequestColumnId = typeof REQUEST_COLUMN_IDS[number];
 export type RequestTableLayout = { order: RequestColumnId[] };
-export const MODEL_COLUMN_IDS = ["name", "requests", "input", "output", "cache", "equivalent"] as const;
-export const CONNECTION_COLUMN_IDS = ["name", "requests", "success", "breakdown", "total", "equivalent", "speed", "timing"] as const;
-export type AggregateColumnId = typeof MODEL_COLUMN_IDS[number] | typeof CONNECTION_COLUMN_IDS[number];
-export const ERROR_COLUMN_IDS = ["time", "model", "connection", "origin", "error", "request"] as const;
-export type ErrorColumnId = typeof ERROR_COLUMN_IDS[number];
 type ColumnDrag<ColumnId extends string> = { column: ColumnId; pointerId: number; target: ColumnId; after: boolean };
 export const REQUEST_TABLE_LAYOUT_KEY = "relay.usageRequestTableLayout";
 export function loadRequestTableLayout(): RequestTableLayout {
@@ -46,20 +41,6 @@ export function shiftColumn<ColumnId extends string>(order: ColumnId[], column: 
   if (moved === undefined) return order;
   shiftedColumns.splice(to, 0, moved);
   return shiftedColumns;
-}
-
-export function useStoredColumnOrder<ColumnId extends string>(storageKey: string, defaults: readonly ColumnId[]) {
-  const [order, setOrder] = useState<ColumnId[]>(() => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(storageKey) ?? "null") as unknown;
-      if (Array.isArray(stored) && stored.length === defaults.length && new Set(stored).size === defaults.length && stored.every((columnId) => defaults.includes(columnId as ColumnId))) return stored as ColumnId[];
-    } catch { }
-    return [...defaults];
-  });
-  useEffect(() => {
-    try { localStorage.setItem(storageKey, JSON.stringify(order)); } catch { }
-  }, [order, storageKey]);
-  return [order, setOrder] as const;
 }
 
 export function useColumnDrag<ColumnId extends string>(moveColumn: (column: ColumnId, target: ColumnId, after: boolean) => void, moveColumnBy: (column: ColumnId, offset: number) => void) {

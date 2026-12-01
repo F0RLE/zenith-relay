@@ -2,7 +2,7 @@ use super::observations::{SourceRead, SourceReadHints};
 use super::{
     ModelEndpointCapability, ProviderSource, SourceAdapter, SourceConnector, SourceProtocolBinding,
     SourceProtocolBindingKey, SourceProtocolConfig, capabilities::catalog_capabilities,
-    normalize_source_protocol_bindings, service_protocol,
+    service_protocol,
 };
 use crate::scheduler::refresh::http::ManagementHttpScope;
 use crate::{ApiModelPriceOverride, Result};
@@ -14,7 +14,6 @@ mod fetch;
 mod pages;
 mod pricing;
 
-pub(crate) use fetch::discover_models_with_client;
 use pricing::detected_model_price;
 
 pub async fn discover_source_models(source: &ProviderSource) -> Result<Vec<String>> {
@@ -43,7 +42,6 @@ pub async fn observed_hosted_models(
     let read = fetch::discover_protocol_bindings_with_client(
         client,
         &connector,
-        &bindings,
         &BTreeMap::new(),
         &SourceReadHints::default(),
         &ManagementHttpScope::default(),
@@ -245,34 +243,22 @@ async fn read_bindings(
     hints: &SourceReadHints,
     scope: &ManagementHttpScope,
 ) -> Result<SourceDiscovery> {
-    source.validate()?;
-    let bindings = normalize_source_protocol_bindings(
-        protocol_bindings.to_vec(),
-        source.wire_api,
+    let connector = SourceConnector::from_configured_bindings(source, protocol_bindings)?;
+    let model_filters = catalog_model_filters(
+        protocol_bindings,
+        connector.protocol_bindings(),
         &source.models,
-    )?;
-    let model_filters = catalog_model_filters(protocol_bindings, &bindings, &source.models);
-    let client_builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none());
-    let client_builder = match source.proxy_url.as_deref() {
-        Some(proxy_url) if !proxy_url.trim().is_empty() => crate::ProxyConfig::parse(proxy_url)
-            .map_err(|message| crate::Error::Validation(message.to_string()))?
-            .apply(client_builder),
-        _ => client_builder,
-    };
-    let client = client_builder.build()?;
+    );
+    let client = connector.management_client(Duration::from_secs(10), pages::CATALOG_TIMEOUT)?;
     let mut discovery = fetch::discover_protocol_bindings_with_client(
         &client,
-        &SourceConnector::new(source, &bindings)?,
-        &bindings,
+        &connector,
         &model_filters,
         hints,
         scope,
     )
     .await?;
-    if let [binding] = bindings.as_slice()
+    if let [binding] = connector.protocol_bindings()
         && matches!(
             model_filters.get(&binding.key()),
             Some(CatalogModelFilter::Automatic(_))

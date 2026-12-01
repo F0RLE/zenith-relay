@@ -305,7 +305,11 @@ test("import checks only new proxies and retains them after a failed check", asy
   await installTauriMock(page, { populated: true, proxyCount: 0, proxyCheckError: "proxy_check_timeout", proxyCheckDelayMs: 200 });
   await openConnections(page);
   await page.getByRole("tab", { name: "Proxies" }).click();
-  await page.getByRole("button", { name: "Import", exact: true }).first().click();
+  await expect(page.getByText("Proxy storage is empty", { exact: true })).toBeVisible();
+  const importButton = page.getByRole("button", { name: "Import", exact: true });
+  await expect(importButton).toHaveCount(1);
+  await expect(page.locator(".relay-page-header").getByRole("button", { name: "Import", exact: true })).toBeVisible();
+  await importButton.click();
   const dialog = page.getByRole("dialog", { name: "Import proxies" });
   await dialog.getByLabel("Proxy list").fill("proxy-new.example.test:1234:user:synthetic-password\nproxy-new.example.test:1234:user:synthetic-password");
   await expect(dialog.getByLabel("Check after adding")).toHaveCount(0);

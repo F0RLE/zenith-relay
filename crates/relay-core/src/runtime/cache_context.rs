@@ -330,7 +330,7 @@ impl GatewayRuntime {
         {
             return;
         }
-        if let Some(routing) = route.routing.as_mut() {
+        if let Some(routing) = route.attempt.routing.as_mut() {
             let now_ms = super::runtime_now_ms();
             let diagnostics = self.session_state.cache_context.prepare_with_prefix(
                 observation,

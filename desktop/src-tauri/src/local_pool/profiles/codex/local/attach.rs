@@ -13,7 +13,7 @@ pub(in crate::local_pool::profiles::codex) fn attach_local_locked(
     let key_id = key_id.trim();
     let local_key = local_key.trim();
     let base_url = base_url.trim_end_matches('/');
-    let catalog_json = options.catalog_json;
+    let input_catalog = options.catalog;
     let provider_id = options.provider_id;
     let supports_websockets = options.supports_websockets;
     let bound_oauth = normalize_bound_oauth(options.bound_oauth)?;
@@ -46,7 +46,8 @@ pub(in crate::local_pool::profiles::codex) fn attach_local_locked(
     }
     let existing_backup = parse_backup_snapshot(&original_backup_bytes, &backup_path)?;
     if existing_backup.as_ref().is_some_and(|backup| {
-        !valid_managed_model_catalog(backup, &catalog_path, &original_catalog_bytes)
+        managed_catalog_ownership(backup, &catalog_path, original_catalog_bytes.as_deref())
+            != CatalogOwnership::Verified
     }) {
         return Err(profile_restore_blocked());
     }
@@ -56,7 +57,7 @@ pub(in crate::local_pool::profiles::codex) fn attach_local_locked(
         .is_some();
     let orphaned_managed_provider = existing_backup.is_none() && document_has_provider(&document);
 
-    if catalog_json.is_some()
+    if input_catalog.is_some()
         && !had_managed_catalog
         && original_catalog_bytes.is_some()
         && !orphaned_managed_provider
@@ -100,19 +101,23 @@ pub(in crate::local_pool::profiles::codex) fn attach_local_locked(
             })
             .or_else(|| root_model_catalog_json(&document))
     };
-    let catalog = catalog_json
-        .map(|content| {
+    let models = input_catalog
+        .map(|catalog| {
             catalog::build_managed_model_catalog(
                 codex_home,
                 user_catalog_path.as_deref(),
                 had_managed_catalog
                     .then_some(original_catalog_bytes.as_deref())
                     .flatten(),
-                content,
+                catalog,
             )
         })
         .transpose()?;
-    let managed_model_reasoning_effort = reasoning_effort_for_attach(&document, catalog.as_deref());
+    let managed_model_reasoning_effort = reasoning_effort_for_attach(&document, models.as_deref());
+    let catalog = models
+        .as_deref()
+        .map(catalog::serialize_model_catalog)
+        .transpose()?;
 
     let staged = stage_managed_profile(
         existing_backup,
@@ -276,14 +281,9 @@ fn stage_managed_profile(
     backup.managed_oauth_access_hash = managed_oauth_access_hash;
     backup.managed_bearer_in_config = true;
     backup.managed_supports_websockets = Some(supports_websockets);
-    let previous_managed_catalog_path = backup.managed_model_catalog_path.clone();
-    let previous_managed_catalog_hash = backup.managed_model_catalog_hash.clone();
-    backup.managed_model_catalog_path = if catalog.is_some() {
-        Some(portable_path_string(catalog_path))
-    } else {
-        previous_managed_catalog_path
-    };
-    backup.managed_model_catalog_hash = previous_managed_catalog_hash;
+    if catalog.is_some() {
+        backup.managed_model_catalog_path = Some(portable_path_string(catalog_path));
+    }
     backup.managed_model_catalog_pending_hash = catalog.as_deref().map(key_hash);
     backup.managed_model_catalog_pending_remove =
         catalog.is_none() && backup.managed_model_catalog_path.is_some();
@@ -439,10 +439,10 @@ fn commit_staged_profile(
         ));
     }
     let pending_backup_bytes = backup_content.into_bytes();
-    backup.managed_model_catalog_path =
-        catalog.as_ref().map(|_| portable_path_string(catalog_path));
-    backup.managed_model_catalog_hash = catalog.as_deref().map(key_hash);
-    backup.managed_model_catalog_pending_hash = None;
+    if catalog.is_none() {
+        backup.managed_model_catalog_path = None;
+    }
+    backup.managed_model_catalog_hash = backup.managed_model_catalog_pending_hash.take();
     backup.managed_model_catalog_pending_remove = false;
     backup.attach_pending = false;
     backup.restore_pending = false;

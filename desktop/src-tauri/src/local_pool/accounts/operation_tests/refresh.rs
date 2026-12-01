@@ -6,8 +6,10 @@ fn apply_model_discovery(
     models: Result<Vec<String>, ModelDiscoveryFailure>,
 ) -> bool {
     let previous = account.effective_models().to_vec();
-    super::super::refresh_observations::apply_model_discovery(
-        account,
+    observations::apply_model_catalog_read(
+        &mut account.account,
+        &mut account.discovered_models,
+        Some(&mut account.models),
         OAuthClientKind::Codex,
         models,
     );

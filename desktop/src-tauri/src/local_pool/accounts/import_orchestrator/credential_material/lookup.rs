@@ -1,17 +1,16 @@
 use super::super::MAX_ACCOUNT_PROFILE_RESPONSE_BYTES;
 use super::{ImportedCredentialMaterial, ImportedIdentity, imported_bearer};
 use crate::local_pool::accounts::import_orchestrator::{ImportItemError, ItemResult};
-use crate::local_pool::accounts::{LimitedBodyError, collect_limited};
 use reqwest::header::{ACCEPT, AUTHORIZATION};
 use reqwest::redirect::Policy;
 use std::time::Duration;
 use url::Url;
-use zenith_relay_core::ProxyConfig;
 use zenith_relay_core::error_codes;
 use zenith_relay_core::providers::chatgpt::{
     AccountCheckIdentityError, CodexSubscriptionMetadata, merge_subscription_metadata,
     push_account_id_hint, resolve_account_check_account_id,
 };
+use zenith_relay_core::{Error, ProxyConfig, collect_limited};
 
 pub(in crate::local_pool::accounts) async fn resolve_import_account_identity(
     mut material: ImportedCredentialMaterial,
@@ -108,15 +107,14 @@ async fn lookup_import_account_id_with_hints(
     let status = response.status();
     let profile_response_body = collect_limited(response, MAX_ACCOUNT_PROFILE_RESPONSE_BYTES)
         .await
-        .map_err(|error| match error {
-            LimitedBodyError::Transport => ImportItemError::new(
+        .map_err(|error| {
+            ImportItemError::new(
                 error_codes::PROVIDER_ACCOUNT_LOOKUP_FAILED,
-                "ChatGPT account lookup response could not be read",
-            ),
-            LimitedBodyError::TooLarge => ImportItemError::new(
-                error_codes::PROVIDER_ACCOUNT_LOOKUP_FAILED,
-                "ChatGPT account lookup response was too large",
-            ),
+                match error {
+                    Error::UpstreamBodyTooLarge => "ChatGPT account lookup response was too large",
+                    _ => "ChatGPT account lookup response could not be read",
+                },
+            )
         })?;
     if !status.is_success() {
         let (code, message) = match status.as_u16() {

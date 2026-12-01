@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from "../bun-playwright";
+import { chooseOption } from "./operations/helpers";
 import { installTauriMock } from "./tauri-mock";
 
 async function columnOrder(table: Locator) {
@@ -16,60 +17,33 @@ async function dragColumn(page: Page, table: Locator, column: string, target: st
 }
 
 async function expectColumnAlignment(table: Locator) {
-  const centered = await table.evaluate((element) => element.classList.contains("usage-request-table"));
-  const alignmentByColumn: Record<string, string> = {
-    time: "left", model: "left", name: "left", connection: "left",
-    timing: "right", speed: "right", tokens: "right", equivalent: "right",
-    requests: "right", success: "right", total: "right", input: "right", output: "right", cache: "right",
-  };
   const cells = await table.locator("th[data-column], td[data-column]").evaluateAll((elements) => elements.map((element) => ({
     column: element.getAttribute("data-column")!,
     alignment: getComputedStyle(element).textAlign,
   })));
   expect(cells.length).toBeGreaterThan(0);
   for (const { column, alignment } of cells) {
-    expect(alignment, `Alignment of ${column}`).toBe(centered ? "center" : alignmentByColumn[column] ?? "center");
+    expect(alignment, `Alignment of ${column}`).toBe("center");
   }
 }
 
-test("usage report columns move with pointer input and persist independently", async ({ page }) => {
+test("usage columns move with pointer input and persist through filtering and reload", async ({ page }) => {
   await installTauriMock(page, { locale: "en", mode: "local", populated: true, usageFailure: true, accountCount: 4 });
   await page.goto("/");
   await page.getByRole("button", { name: "Usage", exact: true }).click();
 
-  let table = page.locator(".usage-request-table");
+  const table = page.locator(".usage-request-table");
+  const order = ["status", "time", "model", "reasoning", "connection", "timing", "speed", "tokens", "equivalent", "request"];
   await dragColumn(page, table, "time", "status");
-  await expect.poll(() => columnOrder(table)).toEqual(["status", "time", "model", "reasoning", "connection", "timing", "speed", "tokens", "equivalent", "request"]);
+  await expect.poll(() => columnOrder(table)).toEqual(order);
   await expectColumnAlignment(table);
 
-  await page.getByRole("tab", { name: "Models" }).click();
-  table = page.locator(".usage-aggregate-table");
-  await dragColumn(page, table, "name", "requests");
-  await expect.poll(() => columnOrder(table)).toEqual(["requests", "name", "input", "output", "cache", "equivalent"]);
-  await expectColumnAlignment(table);
-
-  await page.getByRole("tab", { name: "Pool members" }).click();
-  table = page.locator(".usage-aggregate-table");
-  await dragColumn(page, table, "name", "success");
-  await expect.poll(() => columnOrder(table)).toEqual(["requests", "success", "name", "breakdown", "total", "equivalent", "speed", "timing"]);
-  await expectColumnAlignment(table);
-
-  await page.getByRole("tab", { name: "Errors" }).click();
-  table = page.locator(".usage-error-table");
-  await dragColumn(page, table, "time", "model");
-  await expect.poll(() => columnOrder(table)).toEqual(["model", "time", "connection", "origin", "error", "request"]);
-  await expectColumnAlignment(table);
+  await chooseOption(page, page, "Status", "failed");
+  await expect.poll(() => columnOrder(table)).toEqual(order);
 
   await page.reload();
   await page.getByRole("button", { name: "Usage", exact: true }).click();
-  await expect.poll(() => columnOrder(page.locator(".usage-request-table"))).toEqual(["status", "time", "model", "reasoning", "connection", "timing", "speed", "tokens", "equivalent", "request"]);
-  await page.getByRole("tab", { name: "Models" }).click();
-  await expect.poll(() => columnOrder(page.locator(".usage-aggregate-table"))).toEqual(["requests", "name", "input", "output", "cache", "equivalent"]);
-  await page.getByRole("tab", { name: "Pool members" }).click();
-  await expect.poll(() => columnOrder(page.locator(".usage-aggregate-table"))).toEqual(["requests", "success", "name", "breakdown", "total", "equivalent", "speed", "timing"]);
-  await page.getByRole("tab", { name: "Errors" }).click();
-  await expect.poll(() => columnOrder(page.locator(".usage-error-table"))).toEqual(["model", "time", "connection", "origin", "error", "request"]);
-
+  await expect.poll(() => columnOrder(table)).toEqual(order);
 });
 
 test("account grouping is explicit and saved on connections", async ({ page }) => {

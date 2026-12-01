@@ -6,6 +6,7 @@ use crate::local_pool::{
     },
     error::{CommandError, ErrorCode, LocalPoolError, Result},
     models::{GatewaySettings, LocalAccountRecord},
+    runtime::sync_account_scheduling_resources,
     state::DesktopState,
 };
 use std::{cell::OnceCell, collections::BTreeMap};
@@ -546,18 +547,34 @@ pub async fn detach_local_account_route(
     connection_id: String,
     state: State<'_, DesktopState>,
 ) -> std::result::Result<(), CommandError> {
+    detach_account_route(&state, &account_id, &connection_id).await?;
+    Ok(())
+}
+
+pub(in crate::local_pool) async fn detach_account_route(
+    state: &DesktopState,
+    account_id: &str,
+    connection_id: &str,
+) -> Result<()> {
     let _setup = state.setup_guard().await;
+    let runtime = state.gateway.runtime().await;
     let mut store = state.store()?;
     let accounts = store.accounts().to_vec();
     let mut gateway = store.gateway().clone();
     zenith_relay_core::accounts::detach_account_route(
         &mut gateway.account_routes,
-        &account_id,
-        &connection_id,
+        account_id,
+        connection_id,
     )
     .map_err(conflict)?;
+    let _fence = runtime
+        .as_ref()
+        .and_then(|runtime| runtime.fence_candidate_dispatch(account_id));
     let automations = store.automations().clone();
     store.replace_account_routes(accounts, gateway, automations)?;
+    if let Some(runtime) = runtime.as_deref() {
+        sync_account_scheduling_resources(state, runtime, &store)?;
+    }
     Ok(())
 }
 

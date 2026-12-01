@@ -13,6 +13,7 @@ use axum::{
     response::Response,
 };
 use ring::hmac;
+use serde_json::Value;
 use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::{
     sync::mpsc,
@@ -22,17 +23,53 @@ use tokio_stream::wrappers::ReceiverStream;
 use zenith_relay_core::{
     WireApi,
     gateway::hosted::{
-        HostedExecutionError, HostedGeminiContinuation, HostedStreamObservation,
+        HostedExecutionError, HostedGeminiContinuation, HostedStreamFrame, HostedStreamObservation,
         HostedTerminalKind, HostedUnknown,
     },
 };
 
 const SEND_BUDGET: Duration = Duration::from_secs(5);
-pub(super) const UPSTREAM_WEBSOCKET: &str = "x-relay-internal-upstream-websocket";
 
 pub(super) struct Continuations {
     pub thread_key: Option<hmac::Key>,
     pub gemini: Option<HostedGeminiContinuation>,
+}
+
+pub(super) enum Reply {
+    Http(Response),
+    WebSocket {
+        request_id: uuid::Uuid,
+        events: mpsc::Receiver<SocketEvent>,
+    },
+}
+
+pub(super) enum SocketEvent {
+    Output {
+        value: Value,
+        terminal: Option<HostedTerminalKind>,
+    },
+    Error(&'static str),
+}
+
+impl From<Response> for Reply {
+    fn from(response: Response) -> Self {
+        Self::Http(response)
+    }
+}
+
+impl Reply {
+    pub(super) fn into_http(self) -> Response {
+        let Self::Http(response) = self else {
+            unreachable!("HTTP generation uses HTTP delivery");
+        };
+        response
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Downstream {
+    Http(WireApi),
+    WebSocket,
 }
 
 pub(super) fn respond(
@@ -41,51 +78,121 @@ pub(super) fn respond(
     running: Box<RunningStream>,
     permit: Permit,
     started: std::time::Instant,
-    wire: WireApi,
+    downstream: Downstream,
     continuations: Continuations,
-) -> Response {
-    // Backpressure is bounded even when the caller keeps the connection but stops reading.
-    let (tx, rx) = mpsc::channel(1);
-    let websocket = running.upstream.is_websocket();
-    tokio::spawn(async move {
-        let _permit = permit;
-        pump(&store, ids, *running, tx, started, wire, continuations).await;
-    });
-    let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+) -> Reply {
+    let wire = match downstream {
+        Downstream::Http(wire) => wire,
+        Downstream::WebSocket => WireApi::Responses,
+    };
+    let pump = Pump {
+        store,
+        ids,
+        running,
+        permit,
+        started,
+        wire,
+        continuations,
+    };
+    if matches!(downstream, Downstream::WebSocket) {
+        return Reply::WebSocket {
+            request_id: ids.1,
+            events: pump.start::<Socket>(),
+        };
+    }
+    let mut response = Response::new(Body::from_stream(ReceiverStream::new(pump.start::<Sse>())));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static(if websocket {
-            "application/json"
-        } else {
-            "text/event-stream"
-        }),
+        HeaderValue::from_static("text/event-stream"),
     );
-    if websocket {
-        response
-            .headers_mut()
-            .insert(UPSTREAM_WEBSOCKET, HeaderValue::from_static("1"));
-    }
     response
         .headers_mut()
         .insert("x-accel-buffering", HeaderValue::from_static("no"));
     protocol_http::set_request_id(wire, &mut response, ids.1);
-    response
+    Reply::Http(response)
 }
 
-type Sender = mpsc::Sender<Result<Bytes, Infallible>>;
+trait Delivery {
+    type Frame: Send + 'static;
 
-async fn pump(
-    store: &Store,
+    fn frame(frame: HostedStreamFrame) -> Option<Self::Frame>;
+    fn error(wire: WireApi, rid: uuid::Uuid, code: &'static str, sequence: u64) -> Self::Frame;
+}
+
+struct Sse;
+
+impl Delivery for Sse {
+    type Frame = Result<Bytes, Infallible>;
+
+    fn frame(frame: HostedStreamFrame) -> Option<Self::Frame> {
+        (!frame.bytes.is_empty()).then_some(Ok(frame.bytes))
+    }
+
+    fn error(wire: WireApi, rid: uuid::Uuid, code: &'static str, sequence: u64) -> Self::Frame {
+        let event = if wire == WireApi::Gemini {
+            ""
+        } else {
+            "event: error\n"
+        };
+        let payload = error_payload(wire, rid, code, sequence);
+        Ok(Bytes::from(format!("{event}data: {payload}\n\n")))
+    }
+}
+
+struct Socket;
+
+impl Delivery for Socket {
+    type Frame = SocketEvent;
+
+    fn frame(frame: HostedStreamFrame) -> Option<Self::Frame> {
+        Some(SocketEvent::Output {
+            value: frame.responses_event?,
+            terminal: match frame.observation {
+                HostedStreamObservation::Terminal { kind, .. } => Some(kind),
+                _ => None,
+            },
+        })
+    }
+
+    fn error(_: WireApi, _: uuid::Uuid, code: &'static str, _: u64) -> Self::Frame {
+        SocketEvent::Error(code)
+    }
+}
+
+struct Pump {
+    store: Arc<Store>,
     ids: RequestIds,
-    mut stream: RunningStream,
-    tx: Sender,
+    running: Box<RunningStream>,
+    permit: Permit,
     started: std::time::Instant,
     wire: WireApi,
     continuations: Continuations,
-) {
+}
+
+impl Pump {
+    fn start<D: Delivery + 'static>(self) -> mpsc::Receiver<D::Frame> {
+        // Bound backpressure even when a client keeps the connection but stops reading.
+        let (tx, rx) = mpsc::channel(1);
+        tokio::spawn(pump::<D>(self, tx));
+        rx
+    }
+}
+
+async fn pump<D: Delivery>(pump: Pump, tx: mpsc::Sender<D::Frame>) {
+    let Pump {
+        store,
+        ids,
+        running,
+        permit: _permit,
+        started,
+        wire,
+        continuations,
+    } = pump;
+    let mut stream = *running;
     let websocket = stream.upstream.is_websocket();
     let deadline = stream.deadline;
     let (offer, rid, aid) = ids;
+    let error = |code, sequence| D::error(wire, rid, code, sequence);
     let mut first = true;
     let stop = loop {
         if Instant::now() >= deadline {
@@ -111,7 +218,9 @@ async fn pump(
         if std::mem::take(&mut first) {
             store.milestone(rid, aid, Milestone::FirstStreamFrame);
         }
-        match frame.observation {
+        let observation = frame.observation;
+        let output = D::frame(frame);
+        match observation {
             HostedStreamObservation::None => (),
             HostedStreamObservation::Usage(usage) => {
                 stream.upstream.mark_read_pause();
@@ -146,33 +255,33 @@ async fn pump(
                 let applied = store
                     .apply_terminal(ids, kind.as_str(), usage, started, generation, terminal)
                     .await;
-                let bytes = match (applied, kind) {
-                    (false, _) => {
-                        error_frame(wire, rid, "relay_outcome_pending", sequence, websocket)
-                    }
+                let output = match (applied, kind) {
+                    (false, _) => Some(error("relay_outcome_pending", sequence)),
                     (true, HostedTerminalKind::Failed) => {
-                        error_frame(wire, rid, "relay_upstream_failed", sequence, websocket)
+                        Some(error("relay_upstream_failed", sequence))
                     }
-                    (true, _) => frame.bytes,
+                    (true, _) => output,
                 };
-                if let Err(stop) = send(&tx, Instant::now() + SEND_BUDGET, bytes).await {
+                if let Some(output) = output
+                    && let Err(stop) = send(&tx, Instant::now() + SEND_BUDGET, output).await
+                {
                     store.diagnostics.record(ids, stop);
                 }
                 return;
             }
         }
-        if frame.bytes.is_empty() {
+        let Some(output) = output else {
             continue;
-        }
+        };
         // Backpressure can delay reading the next upstream chunk.
         if tx.capacity() == 0 {
             stream.upstream.mark_read_pause();
         }
-        if let Err(stop) = send(&tx, deadline, frame.bytes).await {
+        if let Err(stop) = send(&tx, deadline, output).await {
             break stop;
         }
     };
-    // Closing our HTTP body cancels local reads. It does not prove what the supplier did.
+    // Closing downstream delivery cancels local reads, not the provider's execution.
     let sequence = stream.upstream.next_sequence_number();
     drop(stream);
     store.milestone(rid, aid, Milestone::RequestInterrupted);
@@ -193,35 +302,19 @@ async fn pump(
         ) => "overloaded_error",
         _ => "relay_outcome_pending",
     };
-    let _ = send(
-        &tx,
-        Instant::now() + SEND_BUDGET,
-        error_frame(wire, rid, code, sequence, websocket),
-    )
-    .await;
+    let _ = send(&tx, Instant::now() + SEND_BUDGET, error(code, sequence)).await;
 }
 
-async fn send(tx: &Sender, deadline: Instant, bytes: Bytes) -> Result<(), Observation> {
-    match timeout_at(
-        deadline.min(Instant::now() + SEND_BUDGET),
-        tx.send(Ok(bytes)),
-    )
-    .await
-    {
+async fn send<T>(tx: &mpsc::Sender<T>, deadline: Instant, frame: T) -> Result<(), Observation> {
+    match timeout_at(deadline.min(Instant::now() + SEND_BUDGET), tx.send(frame)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(_)) => Err(Observation::DeliveryClosed),
         Err(_) => Err(Observation::DeliveryBackpressure),
     }
 }
 
-fn error_frame(
-    wire: WireApi,
-    rid: uuid::Uuid,
-    code: &'static str,
-    sequence: u64,
-    websocket: bool,
-) -> Bytes {
-    let data = match (wire, code) {
+fn error_payload(wire: WireApi, rid: uuid::Uuid, code: &'static str, sequence: u64) -> Value {
+    match (wire, code) {
         (WireApi::Responses, _) => serde_json::json!({
             "type":"error","code":code,"message":code,"param":null,"sequence_number":sequence
         }),
@@ -231,16 +324,7 @@ fn error_frame(
             "request_id":rid
         }),
         _ => protocol_http::error_payload(wire, 503, code, Some(rid)),
-    };
-    if websocket {
-        return Bytes::from(data.to_string());
     }
-    let event = if wire == WireApi::Gemini {
-        ""
-    } else {
-        "event: error\n"
-    };
-    Bytes::from(format!("{event}data: {data}\n\n"))
 }
 
 #[cfg(test)]
@@ -260,7 +344,7 @@ mod tests {
             send(&tx, deadline, Bytes::from_static(b"extra")).await,
             Err(Observation::DeliveryBackpressure)
         ));
-        assert_eq!(rx.try_recv().unwrap().unwrap(), "first");
+        assert_eq!(rx.try_recv().unwrap(), "first");
         assert!(rx.try_recv().is_err());
         drop(rx);
         assert!(matches!(

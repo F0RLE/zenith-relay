@@ -1,8 +1,8 @@
 use super::ModelProtocolRoute;
-use crate::model_metadata::ModelCapabilities;
+use crate::model_metadata::{ModelCapabilities, RouteCapabilityProjection};
 use crate::{
     CapabilityStatus, MessagesReasoningMode, ModelEndpointCapability, ModelTokenLimits,
-    SourceAdapter, WireApi,
+    ProtocolFeature, SourceAdapter, WireApi,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -65,32 +65,19 @@ impl EndpointEvidenceIndex {
                 .and_then(|routes| routes.get(&(route.client_wire_api, route.upstream_wire_api)))
                 .map(Vec::as_slice)
                 .unwrap_or(&fallback);
-            let mut features = BTreeMap::new();
+            let mut envelope = RouteEnvelope::default();
             let mut efforts = BTreeSet::new();
-            let mut ceilings = ModelCapabilities::default();
             let mut eligible = false;
             let adapter = SourceAdapter::between(route.client_wire_api, route.upstream_wire_api);
             for endpoint in alternatives {
                 let endpoint = endpoint.as_deref();
-                let effective = reference.for_route(endpoint);
+                let projection = reference.project_route(endpoint);
+                let effective = projection.capabilities;
                 if streaming && effective.streaming == Some(false) {
                     continue;
                 }
                 eligible = true;
-                ModelTokenLimits {
-                    context: effective.context_limit,
-                    input: effective.input_limit,
-                    output: effective.output_limit,
-                }
-                .constrain(&mut ceilings);
-                for (feature, status) in effective.protocol_features_for_route(endpoint) {
-                    features
-                        .entry(feature)
-                        .and_modify(|previous| {
-                            *previous = union_status(*previous, status);
-                        })
-                        .or_insert(status);
-                }
+                envelope.include(projection.features, effective.token_limits());
                 efforts.extend(
                     effective
                         .reasoning_effort_levels
@@ -110,17 +97,37 @@ impl EndpointEvidenceIndex {
             if !eligible {
                 return false;
             }
-            route.features = features;
+            route.features = envelope.features;
             route.reasoning_efforts = efforts.into_iter().collect();
-            route.token_limits = ModelTokenLimits {
-                context: ceilings.context_limit,
-                input: ceilings.input_limit,
-                output: ceilings.output_limit,
-            };
+            route.token_limits = envelope.token_limits;
             // An empty resolved intersection is not missing reference evidence.
             route.project_reasoning(&[]);
             true
         });
+    }
+}
+
+/// Alternate routes can supply more features, but their shared limits must
+/// fit the most restrictive known route.
+#[derive(Default)]
+struct RouteEnvelope {
+    features: BTreeMap<ProtocolFeature, CapabilityStatus>,
+    token_limits: ModelTokenLimits,
+}
+
+impl RouteEnvelope {
+    fn include(
+        &mut self,
+        features: impl IntoIterator<Item = (ProtocolFeature, CapabilityStatus)>,
+        token_limits: ModelTokenLimits,
+    ) {
+        for (feature, status) in features {
+            self.features
+                .entry(feature)
+                .and_modify(|previous| *previous = union_status(*previous, status))
+                .or_insert(status);
+        }
+        self.token_limits = self.token_limits.constrained_by(token_limits);
     }
 }
 
@@ -134,50 +141,34 @@ fn union_status(left: CapabilityStatus, right: CapabilityStatus) -> CapabilitySt
     }
 }
 
-pub(super) fn capabilities_for_client(
+pub(super) fn project_for_client(
     routes: &[ModelProtocolRoute],
     client: WireApi,
     reference: &ModelCapabilities,
-) -> Option<ModelCapabilities> {
-    let mut features = BTreeMap::new();
+) -> Option<RouteCapabilityProjection> {
+    let mut envelope = RouteEnvelope::default();
     let mut efforts = Vec::new();
-    let mut ceilings = ModelCapabilities::default();
     let mut eligible = false;
-    for route in routes.iter().filter(|route| {
-        route.client_wire_api == client
-            && SourceAdapter::between(client, route.upstream_wire_api).is_some()
-            && route.features.get(&crate::ProtocolFeature::Streaming)
-                != Some(&CapabilityStatus::Unsupported)
-    }) {
+    for route in routes
+        .iter()
+        .filter(|route| route.client_wire_api == client && route.supports_streaming())
+    {
         eligible = true;
-        for feature in crate::ProtocolFeature::ALL {
+        let features = ProtocolFeature::ALL.into_iter().map(|feature| {
             let status = route
                 .features
                 .get(&feature)
                 .copied()
                 .unwrap_or(CapabilityStatus::Unknown);
-            features
-                .entry(feature)
-                .and_modify(|previous| *previous = union_status(*previous, status))
-                .or_insert(status);
-        }
-        if route.features.get(&crate::ProtocolFeature::Reasoning)
-            != Some(&CapabilityStatus::Unsupported)
-        {
+            (feature, status)
+        });
+        envelope.include(features, route.token_limits);
+        if route.features.get(&ProtocolFeature::Reasoning) != Some(&CapabilityStatus::Unsupported) {
             efforts.extend(route.reasoning_efforts.iter().cloned());
         }
-        route.token_limits.constrain(&mut ceilings);
     }
     eligible.then(|| {
-        reference.for_resolved_route(
-            &features,
-            &efforts,
-            ModelTokenLimits {
-                context: ceilings.context_limit,
-                input: ceilings.input_limit,
-                output: ceilings.output_limit,
-            },
-        )
+        reference.project_resolved_route(&envelope.features, efforts, envelope.token_limits)
     })
 }
 

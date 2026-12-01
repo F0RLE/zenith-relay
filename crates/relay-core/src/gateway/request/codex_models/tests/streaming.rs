@@ -107,21 +107,101 @@ fn nonstreaming_alternatives_cannot_change_codex_context_efforts_or_speed() {
         })
     );
     let key = runtime.authenticate_secret("synthetic-0").unwrap();
+    let reference = runtime.reference_catalog_snapshot();
     assert_eq!(
         runtime
-            .token_limits_for_routes(&runtime.configured_executor_routes(
+            .client_catalog_routes(
                 &key,
                 "gpt-test",
-                &[WireApi::Responses],
+                WireApi::Responses,
                 false,
-            ))
-            .context,
+                reference.as_deref(),
+            )
+            .find(|route| route.executor.candidate_id == "denied")
+            .unwrap()
+            .projection
+            .capabilities
+            .context_limit,
         Some(1000)
     );
     assert_eq!(
         runtime.client_reasoning_levels(&key, "gpt-test", WireApi::Responses, false),
         ["low", "high"]
     );
+}
+
+#[test]
+fn route_ceilings_are_combined_before_codex_context_budgeting() {
+    let runtime = runtime_with_endpoints(
+        json!({}),
+        [
+            json!({"tokenLimits":{"context":16000}}),
+            json!({"tokenLimits":{"context":64000,"input":48000,"output":24000}}),
+        ],
+    );
+    let all_routes = catalog(&runtime, 0).unwrap();
+    // A different route's larger output limit must not consume the entire
+    // shorter window as a reserved output budget.
+    assert_eq!(
+        all_routes["relay_context_limits"]["tenant/gpt-test"],
+        json!({"context":16000,"input":null,"output":null})
+    );
+    assert!(
+        all_routes["models"][0]["auto_compact_token_limit"]
+            .as_u64()
+            .unwrap()
+            > 1
+    );
+    let large_only = catalog(&runtime, 2).unwrap();
+    assert_eq!(
+        large_only["relay_context_limits"]["tenant/gpt-test"],
+        json!({"context":64000,"input":48000,"output":24000})
+    );
+}
+
+#[test]
+fn reasoning_defaults_follow_reference_until_operator_policy_is_applied() {
+    let runtime = runtime_with_endpoints(
+        json!({
+            "reasoning":true,
+            "reasoning_effort_levels":["low","medium","high"],
+            "default_reasoning_effort":"high"
+        }),
+        [
+            json!({"features":{"streaming":"unsupported"},"reasoningEfforts":["low"]}),
+            json!({"reasoningEfforts":["medium","high"]}),
+        ],
+    );
+    for (policy, expected_default) in [
+        (None, json!("high")),
+        (
+            Some(vec!["low".into(), "medium".into(), "high".into()]),
+            json!("medium"),
+        ),
+        (Some(vec!["low".into()]), Value::Null),
+    ] {
+        let empty_intersection = expected_default.is_null();
+        if let Some(levels) = policy {
+            runtime
+                .set_model_reasoning_allowed_levels(BTreeMap::from([("gpt-test".into(), levels)]))
+                .unwrap();
+        }
+        let response = catalog(&runtime, 0).unwrap();
+        let model = &response["models"][0];
+        assert_eq!(model["default_reasoning_level"], expected_default);
+        let efforts = model["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|level| level["effort"].as_str())
+            .collect::<Vec<_>>();
+        if empty_intersection {
+            assert!(efforts.is_empty());
+            assert!(model.get("default_reasoning_level").is_none());
+        } else {
+            assert_eq!(efforts, ["medium", "high"]);
+        }
+    }
 }
 
 #[test]

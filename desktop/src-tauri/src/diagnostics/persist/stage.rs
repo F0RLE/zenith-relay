@@ -3,7 +3,9 @@ use std::io::Write;
 use std::path::Path;
 
 use super::super::*;
-use super::layout::{ensure_area, ensure_real_directory, root_path, state};
+use super::layout::{
+    ensure_area, ensure_real_directory, regular_files_with_prefix, root_path, state,
+};
 
 #[derive(Default)]
 pub(in crate::diagnostics) struct StageWriter {
@@ -86,24 +88,7 @@ impl StageWriter {
 
 pub(in crate::diagnostics) fn read_latest_stage(root: &Path) -> Option<Breadcrumb> {
     let directory = root.join(LOGS_DIRECTORY).join(OPERATIONS_DIRECTORY);
-    let Ok(entries) = fs::read_dir(directory) else {
-        return None;
-    };
-    let mut paths = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let file_name = path.file_name()?.to_str()?;
-            let metadata = entry.file_type().ok()?;
-            if !metadata.is_file()
-                || metadata.is_symlink()
-                || !file_name.starts_with(LAST_STAGE_PREFIX)
-            {
-                return None;
-            }
-            Some((file_name.to_string(), path))
-        })
-        .collect::<Vec<_>>();
+    let mut paths = regular_files_with_prefix(&directory, LAST_STAGE_PREFIX).collect::<Vec<_>>();
     // New slots use a monotonic persisted sequence (including across restarts),
     // not wall clock time. Legacy markers remain readable during upgrades.
     paths.sort_by(|left, right| right.0.cmp(&left.0));
@@ -155,21 +140,8 @@ fn sanitize_breadcrumb(mut breadcrumb: Breadcrumb) -> Option<Breadcrumb> {
 
 pub(in crate::diagnostics) fn clear_last_stages(root: &Path) {
     let directory = root.join(LOGS_DIRECTORY).join(OPERATIONS_DIRECTORY);
-    let Ok(entries) = fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(file_name) = path.file_name().and_then(|file_name| file_name.to_str()) else {
-            continue;
-        };
-        let Ok(metadata) = entry.file_type() else {
-            continue;
-        };
-        if metadata.is_file() && !metadata.is_symlink() && file_name.starts_with(LAST_STAGE_PREFIX)
-        {
-            let _ = fs::remove_file(path);
-        }
+    for (_, path) in regular_files_with_prefix(&directory, LAST_STAGE_PREFIX) {
+        let _ = fs::remove_file(path);
     }
 }
 

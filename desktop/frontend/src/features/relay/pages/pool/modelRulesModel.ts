@@ -144,33 +144,3 @@ export function pendingModelEnabled(
 ) {
   return pending[model.id] ?? model.enabled;
 }
-
-/** Drop pending switches once the runtime reports the same value. */
-export function reconcilePendingModelEnabled(
-  pending: Readonly<Record<string, boolean>>,
-  models: readonly { id: string; enabled: boolean }[],
-) {
-  const confirmed = new Map(models.map((model) => [model.id, model.enabled]));
-  let changed = false;
-  const remainingPending: Record<string, boolean> = {};
-  for (const [id, enabled] of Object.entries(pending)) {
-    if (confirmed.get(id) === enabled) {
-      changed = true;
-      continue;
-    }
-    remainingPending[id] = enabled;
-  }
-  return changed ? remainingPending : pending;
-}
-
-/** Remove one pending value only when it is still the failed attempt. */
-export function clearPendingModelEnabled(
-  pending: Readonly<Record<string, boolean>>,
-  id: string,
-  enabled: boolean,
-) {
-  if (pending[id] !== enabled) return pending;
-  const remainingPending = { ...pending };
-  delete remainingPending[id];
-  return remainingPending;
-}

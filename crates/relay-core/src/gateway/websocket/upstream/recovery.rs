@@ -1,4 +1,5 @@
 use super::*;
+use crate::gateway::continuation::ContinuationOwnership;
 use crate::gateway::errors::{
     recoverable_response_affinity_miss, recoverable_response_model_switch,
 };
@@ -42,14 +43,10 @@ impl ConnectRecovery {
 
     pub(super) fn into_http_recovery(
         self,
-        request: &ClientRequest,
+        ownership: ContinuationOwnership,
     ) -> super::super::super::execution::ContinuationRecovery {
         super::super::super::execution::ContinuationRecovery::new(
-            super::super::super::continuation::ContinuationState {
-                response_affinity_key: request.response_affinity_key.clone(),
-                requires_affinity_owner: request.requires_affinity_owner,
-                has_unpaired_tool_output: request.has_unpaired_tool_output,
-            },
+            ownership,
             self.repairs,
             self.confirmed_response_missing,
             self.allow_previous_response_reset,
@@ -132,7 +129,7 @@ impl<'a> ContinuationRejection<'a> {
                 self.status,
                 self.category,
                 true,
-                request.has_unpaired_tool_output(),
+                request.ownership.has_unpaired_tool_output,
                 self.body,
             )
             && request.drop_previous_response_id(runtime, key_id)
@@ -152,7 +149,7 @@ impl<'a> ContinuationRejection<'a> {
         *progress.confirmed_response_missing = true;
         scope
             .runtime
-            .invalidate_response_affinity(scope.request.response_affinity_key.as_deref());
+            .invalidate_response_affinity(scope.request.ownership.affinity_key.as_deref());
         super::telemetry::record_connect_affinity_miss(&scope.trace(), self.status);
     }
 }

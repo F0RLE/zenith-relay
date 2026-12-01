@@ -1,6 +1,8 @@
 use std::fs;
 
-use super::persist::{clear_last_stages, ensure_layout, read_debug_marker, read_latest_stage};
+use super::persist::{
+    clear_last_stages, ensure_layout, read_debug_marker, read_latest_stage, write_debug_marker,
+};
 use super::*;
 
 pub(super) fn test_root(label: &str) -> PathBuf {
@@ -112,12 +114,20 @@ fn layout_uses_separate_error_crash_and_operation_directories() {
 }
 
 #[test]
-fn debug_marker_is_disabled_by_default_and_enabled_by_presence() {
+fn debug_marker_can_be_toggled_and_refuses_non_files() {
     let root = test_root("debug-marker");
     assert!(ensure_layout(&root));
     assert!(!read_debug_marker(&root).expect("default marker state"));
-    fs::write(root.join(LOGS_DIRECTORY).join(DEBUG_MARKER_FILE), b"").expect("marker");
-    assert!(read_debug_marker(&root).expect("enabled marker state"));
+    for enabled in [true, true, false, false] {
+        write_debug_marker(&root, enabled).expect("save debug state");
+        assert_eq!(read_debug_marker(&root).expect("read debug state"), enabled);
+    }
+    let marker = root.join(LOGS_DIRECTORY).join(DEBUG_MARKER_FILE);
+    fs::create_dir(&marker).expect("unsafe marker");
+    assert!(read_debug_marker(&root).is_err());
+    assert!(write_debug_marker(&root, true).is_err());
+    assert!(write_debug_marker(&root, false).is_err());
+    assert!(marker.is_dir());
     fs::remove_dir_all(root).expect("cleanup");
 }
 

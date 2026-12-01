@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SetStateAction } from "react";
 import { relayCommands } from "../api/commands";
+import { subscribeToEvent } from "../api/eventSubscription";
 import type { ProxyPoolSummary } from "../api/types";
 import { createDisplaySnapshotCache } from "../state/displaySnapshotCache";
 
@@ -59,13 +60,11 @@ export function useProxyPool(enabled = true, revision = 0) {
   }, [enabled, load, revision]);
   useEffect(() => {
     if (!enabled) return;
-    let disposed = false;
     let dirty = false;
     let timer: number | undefined;
-    let unlisten: (() => void) | undefined;
     const changed = () => {
       dirty = true;
-      if (disposed || document.visibilityState !== "visible" || timer !== undefined) return;
+      if (document.visibilityState !== "visible" || timer !== undefined) return;
       timer = window.setTimeout(() => {
         timer = undefined;
         if (document.visibilityState !== "visible") return;
@@ -74,14 +73,11 @@ export function useProxyPool(enabled = true, revision = 0) {
       }, 100);
     };
     const visible = () => { if (dirty) changed(); };
-    void relayCommands.onProxyPoolChanged(changed).then((release) => {
-      if (disposed) release(); else unlisten = release;
-    }).catch(() => { /* The next explicit view read still revalidates storage. */ });
+    const stop = subscribeToEvent(relayCommands.onProxyPoolChanged, changed);
     document.addEventListener("visibilitychange", visible);
     return () => {
-      disposed = true;
+      stop();
       if (timer !== undefined) window.clearTimeout(timer);
-      unlisten?.();
       document.removeEventListener("visibilitychange", visible);
     };
   }, [enabled, load]);

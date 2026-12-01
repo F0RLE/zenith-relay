@@ -41,6 +41,8 @@ export type AccountMockOptions = {
   accountOAuthClientKind?: AccountSummary["oauthClientKind"];
   accountPlanType?: AccountSummary["subscription"]["planType"];
   accountQuotaMissing?: boolean;
+  accountQuotaLimitControls?: boolean;
+  accountQuotaLimitSaveError?: boolean;
   accountCalibrationMissing?: boolean;
   accountCalibrationMixed?: boolean;
   accountWeeklyCapacityCoverage?: boolean;

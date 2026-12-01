@@ -4,9 +4,8 @@ use std::{
     path::Path,
 };
 use zenith_relay_core::atomic_file::{StagedWrite, StagingMode};
-
-mod reads;
-pub(crate) use reads::read_regular_file_bounded;
+use zenith_relay_core::regular_file;
+pub(crate) use zenith_relay_core::regular_file::is_link_or_reparse_point;
 
 #[cfg(test)]
 mod test_support;
@@ -17,16 +16,13 @@ pub(crate) use test_support::temp_root as test_temp_root;
 #[cfg(test)]
 pub(crate) use tests::fail_next_atomic_write;
 
-pub(crate) fn is_link_or_reparse_point(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
+pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    regular_file::read_bytes(path, max_bytes).map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::FileTooLarge => {
+            io::Error::new(io::ErrorKind::InvalidData, "file type or size is unsafe")
         }
-    }
-    metadata.file_type().is_symlink()
+        _ => error,
+    })
 }
 
 /// Replace a caller-authorized file using exclusive, owner-private staging.

@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "../bun-playwright";
 import { installTauriMock } from "./tauri-mock";
 import type { RuntimeSnapshot } from "../../src/features/relay/api/types";
+import { chooseOption } from "./operations/helpers";
 
 test("Proxies retain their last snapshot on re-entry and a failed refresh", async ({ page }) => {
   await installTauriMock(page, { locale: "en", populated: true, proxyCount: 1 });
@@ -367,10 +368,10 @@ test("clearing history removes every saved report before restart", async ({ page
   await expect(page.locator(".overview-analytics")).toHaveAttribute("aria-busy", "false");
   await page.getByRole("button", { name: "Usage", exact: true }).click();
   await expect(page.locator(".usage-request-table tbody tr")).toHaveCount(1);
-  await page.getByRole("tab", { name: "Models", exact: true }).click();
+  await chooseOption(page, page, "Status", "success");
   await expect(page.locator(".usage-page")).toHaveAttribute("aria-busy", "false");
   await expect.poll(async () => (await savedSnapshots(page, "usage")).length).toBe(2);
-  await page.getByRole("tab", { name: "Sends", exact: true }).click();
+  await page.getByRole("button", { name: "Clear filters", exact: true }).click();
   await page.locator(".usage-overflow > summary").click();
   await page.getByRole("menuitem", { name: "Clear logs", exact: true }).click();
   await page.getByRole("dialog").getByRole("button", { name: "Confirm", exact: true }).click();

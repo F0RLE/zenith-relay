@@ -6,7 +6,7 @@ mod tests;
 
 use super::{DesktopState, RefreshRead, RefreshReadResult, wait_error};
 use crate::local_pool::{
-    error::{ErrorCode, LocalPoolError, Result},
+    error::{LocalPoolError, Result},
     models::ProviderSourceRecord,
     store::{LocalPoolStore, SourceRefreshFence},
 };
@@ -41,16 +41,10 @@ pub struct SourceCatalogRefresh {
     pub removed_models: usize,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct SourceModelRefresh {
-    pub source: ProviderSourceRecord,
-    pub summary: SourceCatalogRefresh,
-}
-
-impl SourceModelRefresh {
+impl SourceCatalogRefresh {
     fn new(
         previous: &[String],
-        source: ProviderSourceRecord,
+        source: &ProviderSourceRecord,
         status: SourceCatalogRefreshStatus,
     ) -> Self {
         let (added_models, removed_models) = if previous == source.models.as_slice() {
@@ -71,13 +65,10 @@ impl SourceModelRefresh {
             )
         };
         Self {
-            summary: SourceCatalogRefresh {
-                source_id: source.id.clone(),
-                status,
-                added_models,
-                removed_models,
-            },
-            source,
+            source_id: source.id.clone(),
+            status,
+            added_models,
+            removed_models,
         }
     }
 }
@@ -125,8 +116,8 @@ fn register(
         move |state, job| async move {
             let refresh_read = execute::execute(&state, &fence, job.kind, job.manual).await;
             let outcome = match &refresh_read {
-                Ok(RefreshRead::SourceModels(source))
-                    if source.summary.status == SourceCatalogRefreshStatus::Complete =>
+                Ok(RefreshRead::SourceModels(summary))
+                    if summary.status == SourceCatalogRefreshStatus::Complete =>
                 {
                     RefreshOutcome::Success
                 }
@@ -162,65 +153,19 @@ fn is_active(source: &ProviderSourceRecord, activity: &BTreeSet<String>) -> bool
         || activity.contains(&source_member_key(&source.id))
 }
 
-async fn scope(
-    state: &DesktopState,
-    id: &str,
-    kind: RefreshKind,
-) -> Result<(SourceRefreshFence, String)> {
-    let _mutation = state.setup_guard().await;
-    let activity = super::active_members(state).await;
-    let store = state.store()?;
-    let (source, fence) = store.source_refresh_scope(id)?;
-    register(state, source, fence.clone(), kind, false, &activity)?;
-    Ok((fence, source.base_url.clone()))
-}
-
-pub(crate) async fn request_models(
-    state: &DesktopState,
-    id: &str,
-    replace_manual: bool,
-) -> Result<ProviderSourceRecord> {
-    request_model_refresh(state, id, replace_manual)
-        .await
-        .map(|refresh| refresh.source)
+#[derive(Clone, Copy)]
+enum SourceRequest {
+    Catalog { replace_manual: bool },
+    Balance { force: bool },
 }
 
 pub(crate) async fn request_model_refresh(
     state: &DesktopState,
     id: &str,
     replace_manual: bool,
-) -> Result<SourceModelRefresh> {
-    let fence = {
-        let _mutation = state.setup_guard().await;
-        let activity = super::active_members(state).await;
-        let store = state.store()?;
-        let (source, fence) = store.source_refresh_scope(id)?;
-        if !replace_manual && source.has_manual_catalog() {
-            return Ok(SourceModelRefresh::new(
-                &source.models,
-                source.clone(),
-                SourceCatalogRefreshStatus::Manual,
-            ));
-        }
-        register(
-            state,
-            source,
-            fence.clone(),
-            RefreshKind::Models,
-            false,
-            &activity,
-        )?;
-        fence
-    };
-    let models_refresh_result = state
-        .refresh
-        .request(&fence.identity(), RefreshKind::Models)
-        .await
-        .map_err(wait_error)?;
-    let _mutation = state.setup_guard().await;
-    state.store()?.ensure_source_refresh_current(&fence)?;
-    match models_refresh_result.as_ref().clone()? {
-        RefreshRead::SourceModels(source) => Ok(*source),
+) -> Result<SourceCatalogRefresh> {
+    match request_source(state, id, SourceRequest::Catalog { replace_manual }).await? {
+        RefreshRead::SourceModels(summary) => Ok(summary),
         _ => Err(LocalPoolError::invalid_state(
             "unexpected source models result",
         )),
@@ -232,32 +177,80 @@ pub(crate) async fn request_stats(
     id: &str,
     force: bool,
 ) -> Result<SourceProviderStats> {
-    let (fence, base_url) = scope(state, id, RefreshKind::Balance).await?;
-    let identity = fence.identity();
-    if !force {
-        let _mutation = state.setup_guard().await;
-        ensure_stats_current(state, &fence, &base_url)?;
-        if let Some(stats) = cached_stats(state, &identity, &base_url) {
-            return Ok(stats);
-        }
-    }
-    let stats_refresh_result = state
-        .refresh
-        .request(&identity, RefreshKind::Balance)
-        .await
-        .map_err(wait_error)?;
-    let _mutation = state.setup_guard().await;
-    ensure_stats_current(state, &fence, &base_url)?;
-    match stats_refresh_result.as_ref().clone()? {
-        RefreshRead::SourceStats(observation) => {
-            observation.current(&base_url).cloned().ok_or_else(|| {
-                LocalPoolError::new(ErrorCode::Conflict, "source changed during refresh")
-            })
-        }
+    match request_source(state, id, SourceRequest::Balance { force }).await? {
+        RefreshRead::SourceStats(observation) => Ok(observation.stats),
         _ => Err(LocalPoolError::invalid_state(
             "unexpected source stats result",
         )),
     }
+}
+
+async fn request_source(
+    state: &DesktopState,
+    id: &str,
+    request: SourceRequest,
+) -> RefreshReadResult {
+    let kind = match request {
+        SourceRequest::Catalog { .. } => RefreshKind::Models,
+        SourceRequest::Balance { .. } => RefreshKind::Balance,
+    };
+    let (fence, balance_endpoint) = {
+        let _mutation = state.setup_guard().await;
+        let activity = super::active_members(state).await;
+        let store = state.store()?;
+        let (source, fence) = store.source_refresh_scope(id)?;
+        if matches!(
+            request,
+            SourceRequest::Catalog {
+                replace_manual: false
+            }
+        ) && source.has_manual_catalog()
+        {
+            return Ok(RefreshRead::SourceModels(SourceCatalogRefresh::new(
+                &source.models,
+                source,
+                SourceCatalogRefreshStatus::Manual,
+            )));
+        }
+        register(state, source, fence.clone(), kind, false, &activity)?;
+        // A catalog read may update its endpoint; a balance belongs to the one it read.
+        let balance_endpoint = (kind == RefreshKind::Balance).then(|| source.base_url.clone());
+        (fence, balance_endpoint)
+    };
+    let identity = fence.identity();
+    if let (SourceRequest::Balance { force: false }, Some(base_url)) = (request, &balance_endpoint)
+    {
+        let _mutation = state.setup_guard().await;
+        state
+            .store()?
+            .source_at_refresh_endpoint(&fence, base_url)?;
+        if let Some(stats) = cached_stats(state, &identity, base_url) {
+            return Ok(RefreshRead::SourceStats(SourceStatsObservation::new(
+                base_url.clone(),
+                stats,
+            )));
+        }
+    }
+
+    let read = state
+        .refresh
+        .request(&identity, kind)
+        .await
+        .map_err(wait_error)?;
+    let _mutation = state.setup_guard().await;
+    if let Some(base_url) = balance_endpoint {
+        state
+            .store()?
+            .source_at_refresh_endpoint(&fence, &base_url)?;
+        if let Ok(RefreshRead::SourceStats(observation)) = read.as_ref()
+            && observation.current(&base_url).is_none()
+        {
+            return Err(SourceRefreshFence::conflict());
+        }
+    } else {
+        state.store()?.ensure_source_refresh_current(&fence)?;
+    }
+    read.as_ref().clone()
 }
 
 /// Read-only snapshot projection: never schedules provider HTTP.
@@ -272,19 +265,4 @@ pub(crate) fn cached_stats(
             .cached_observation(identity, RefreshKind::Balance),
         base_url,
     )
-}
-
-fn ensure_stats_current(
-    state: &DesktopState,
-    fence: &SourceRefreshFence,
-    base_url: &str,
-) -> Result<()> {
-    let store = state.store()?;
-    if store.source_at_refresh_fence(fence)?.base_url != base_url {
-        return Err(LocalPoolError::new(
-            ErrorCode::Conflict,
-            "source changed during refresh",
-        ));
-    }
-    Ok(())
 }

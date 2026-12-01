@@ -1,9 +1,7 @@
 import type { PoolMember } from "../poolHelpers";
 import { uniqueModelIds } from "../../../../../../shared/frontend/modelCatalog";
-import { memberModelIsEnabled } from "../../../../../../shared/frontend/modelSelection";
+import { enabledMemberModels } from "../../../../../../shared/frontend/modelSelection";
 import { sourcePriceModels } from "./sourcePriceEditorModel";
-
-export { memberModelIsEnabled, modelSelectionPayload } from "../../../../../../shared/frontend/modelSelection";
 
 export type ModelSelection = {
   modelIds: string[];
@@ -18,6 +16,6 @@ export function modelSelectionForMember(member: PoolMember): ModelSelection {
   ]);
   return {
     modelIds,
-    enabledModels: modelIds.filter((model) => memberModelIsEnabled(member.allowedModels, member.excludedModels, model)),
+    enabledModels: enabledMemberModels(modelIds, member.allowedModels, member.excludedModels),
   };
 }

@@ -7,7 +7,8 @@ use crate::local_pool::accounts::{
 };
 use zenith_relay_core::{
     accounts::{
-        AccountAuthMode, AccountAuthState, AccountExportFormat, AccountRouteGroup, ReauthReason,
+        AccountAuthMode, AccountAuthState, AccountExportFormat, AccountLoginNotes,
+        AccountRouteGroup, ReauthReason,
     },
     providers::chatgpt::{
         BasisPointsCapturedHeaders, OAuthClientKind, SIWC_ISSUER, SiwcRegistration,
@@ -79,12 +80,12 @@ async fn zenith_bundle_preserves_shared_notes_and_each_grant_on_retry() {
     .with_oauth_client_kind(OAuthClientKind::ExcelBps)
     .with_basis_points_headers(Some(excel_headers.clone()))
     .unwrap()
-    .replace_login_notes(
-        "shared@example.test".into(),
-        "+15550000123".into(),
-        shared_password.clone(),
-        "GEZDGNBVGY3TQOJQ".into(),
-    )
+    .replace_login_notes(AccountLoginNotes {
+        email: Some("shared@example.test"),
+        phone: Some("+15550000123"),
+        password: Some(shared_password.as_str()),
+        totp_secret: Some("GEZDGNBVGY3TQOJQ"),
+    })
     .unwrap();
     let registration = SiwcRegistration {
         client_id: "oaiapp_synthetic_bundle".into(),
@@ -214,12 +215,10 @@ async fn zenith_bundle_preserves_shared_notes_and_each_grant_on_retry() {
 
     let edited = excel
         .clone()
-        .replace_login_notes(
-            String::new(),
-            String::new(),
-            local_password.clone(),
-            String::new(),
-        )
+        .replace_login_notes(AccountLoginNotes {
+            password: Some(local_password.as_str()),
+            ..Default::default()
+        })
         .unwrap();
     keys.save(&edited).unwrap();
     let mut wrong_grant: serde_json::Value = serde_json::from_str(&document.content).unwrap();
@@ -241,12 +240,12 @@ async fn zenith_bundle_preserves_shared_notes_and_each_grant_on_retry() {
     assert_eq!(result.results[0].status, ImportItemStatus::Succeeded);
     assert_eq!(result.results[0].created, Some(false));
     let expected = edited
-        .replace_login_notes(
-            "shared@example.test".into(),
-            "+15550000123".into(),
-            local_password,
-            "GEZDGNBVGY3TQOJQ".into(),
-        )
+        .replace_login_notes(AccountLoginNotes {
+            email: Some("shared@example.test"),
+            phone: Some("+15550000123"),
+            password: Some(local_password.as_str()),
+            totp_secret: Some("GEZDGNBVGY3TQOJQ"),
+        })
         .unwrap();
     assert!(
         keys.require(&excel_record.account.id)

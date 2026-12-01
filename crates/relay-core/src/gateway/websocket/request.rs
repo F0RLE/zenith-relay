@@ -1,5 +1,6 @@
 use super::{ExecutorRoute, GatewayFailure, request_scope};
 use crate::error_codes;
+use crate::gateway::continuation::ContinuationOwnership;
 use crate::gateway::execution::rejection::RejectedRequest;
 use crate::gateway::request::{RequestToolPolicy, ServiceTierPolicy};
 use crate::runtime::CodexBackgroundTask;
@@ -43,9 +44,7 @@ pub(super) struct ClientRequest {
     pub(super) stream_id: Option<String>,
     pub(super) responses_lite: bool,
     pub(in crate::gateway::websocket) service_tier_policy: ServiceTierPolicy,
-    pub(super) response_affinity_key: Option<String>,
-    pub(super) requires_affinity_owner: bool,
-    pub(super) has_unpaired_tool_output: bool,
+    pub(super) ownership: ContinuationOwnership,
     pub(super) prompt_affinity_key: Option<String>,
     pub(super) client_context_id: Option<String>,
     pub(super) background_kind: Option<CodexBackgroundTask>,
@@ -240,11 +239,12 @@ impl ClientRequest {
         if route.account_id.is_some()
             && route.account_transport == crate::runtime::AccountTransport::NativeResponses
             && self.responses_lite
-            && self.request_body.get("parallel_tool_calls") == Some(&Value::Bool(true))
         {
-            return Err(GatewayFailure::invalid_request(
-                "selected Responses Lite transport does not support parallel_tool_calls: true",
-            ));
+            crate::gateway::request::validate_responses_lite_parallel_tool_calls(
+                self.request_body.get("parallel_tool_calls"),
+                true,
+            )
+            .map_err(GatewayFailure::invalid_request)?;
         }
         let routed_request = self.request_for_route(route);
         let mut policy = self.tool_policy.clone();

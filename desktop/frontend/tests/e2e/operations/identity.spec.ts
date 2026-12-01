@@ -1,6 +1,6 @@
 import { expect, test } from "../../bun-playwright";
 import { installTauriMock } from "../tauri-mock";
-import { connectPoolToChatGPT } from "./helpers";
+import { chooseOption, connectPoolToChatGPT } from "./helpers";
 
 test("OAuth sign-in exposes the SIWC pane and proxy actions without extra descriptions", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true });
@@ -164,8 +164,9 @@ test("account identity visibility applies across the workspace and survives relo
 
   await page.getByRole("button", { name: "Usage", exact: true }).click();
   await expect(page.locator('.usage-request-table tbody tr td[data-column="connection"]')).toHaveText("person@example.test");
-  await page.getByRole("tab", { name: "Pool members", exact: true }).click();
-  await expect(page.locator(".usage-aggregate-table tbody tr td").first()).toHaveText("person@example.test");
+  await chooseOption(page, page, "Pool member", "account_synthetic");
+  await expect(page.getByRole("button", { name: "Pool member: person@example.test", exact: true })).toBeVisible();
+  await expect(page.locator('.usage-request-table tbody tr td[data-column="connection"]')).toHaveText("person@example.test");
 
   await page.reload();
   await page.getByRole("button", { name: "Connections", exact: true }).click();

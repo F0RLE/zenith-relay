@@ -98,13 +98,17 @@ async fn websocket_continuations_default_to_full_and_follow_explicit_lite_metada
     )
     .await;
     let authority = ready_authority("relay-account", "account-access").await;
-    let (gateway, _, _, _) = spawn_mixed_gateway(
+    let (gateway, events, _, _) = spawn_mixed_gateway_with_options(
         Vec::new(),
         vec![account("relay-account", "provider-account", &upstream, 10)],
         vec![mixed_key(None, None)],
         authority,
         refresh_adapter(),
         Arc::new(PersistenceAdapter::default()),
+        GatewayRuntimeOptions {
+            diagnostics_enabled: || true,
+            ..GatewayRuntimeOptions::default()
+        },
     )
     .await;
     let client = reqwest::Client::new();
@@ -124,6 +128,7 @@ async fn websocket_continuations_default_to_full_and_follow_explicit_lite_metada
     let upgraded = client
         .get(format!("{}/v1/responses", gateway.base_url))
         .bearer_auth(LOCAL_KEY)
+        .header("x-codex-session-id", "synthetic-session")
         .upgrade()
         .send()
         .await
@@ -200,6 +205,22 @@ async fn websocket_continuations_default_to_full_and_follow_explicit_lite_metada
             sent["reasoning"].get("context").and_then(Value::as_str),
             lite.then_some("all_turns")
         );
+    }
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), policies.len());
+    let context = events[0].client_context_id.as_deref().unwrap();
+    assert!(context.starts_with("client_"));
+    for (event, reused) in events
+        .iter()
+        .zip([false, true, true, false, true, false, true])
+    {
+        assert_eq!(event.client_context_id.as_deref(), Some(context));
+        assert_eq!(
+            event.transport,
+            zenith_relay_core::UsageTransport::Websocket
+        );
+        let transport = event.routing.as_ref().unwrap().transport.as_ref().unwrap();
+        assert_eq!(transport.connection_reused, Some(reused));
     }
 }
 

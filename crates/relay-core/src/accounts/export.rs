@@ -1,5 +1,6 @@
 mod formats;
 
+use super::AccountLoginNotes;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -142,17 +143,18 @@ pub struct AccountExportCredential {
 
 impl fmt::Debug for AccountExportCredential {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("AccountExportCredential")
+        let mut debug = formatter.debug_struct("AccountExportCredential");
+        debug
             .field("oauth_client_kind", &self.oauth_client_kind)
-            .field("label", &"[redacted]")
-            .field("email", &self.email.as_ref().map(|_| "[redacted]"))
-            .field("phone", &self.phone.as_ref().map(|_| "[redacted]"))
-            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
-            .field(
-                "totp_secret",
-                &self.totp_secret.as_ref().map(|_| "[redacted]"),
-            )
+            .field("label", &"[redacted]");
+        AccountLoginNotes {
+            email: self.email.as_deref(),
+            phone: self.phone.as_deref(),
+            password: self.password.as_deref(),
+            totp_secret: self.totp_secret.as_deref(),
+        }
+        .debug_fields(&mut debug);
+        debug
             .field("access_token", &"[redacted]")
             .field(
                 "refresh_token",

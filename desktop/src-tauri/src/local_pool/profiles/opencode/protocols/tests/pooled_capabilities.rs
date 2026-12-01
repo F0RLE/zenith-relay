@@ -194,15 +194,13 @@ fn pooled_profile_uses_endpoint_evidence_and_preserves_non_image_media() {
 
 #[test]
 fn direct_profile_image_exclusions_do_not_discard_other_declared_modalities() {
-    let source = source();
-    let configured = super::super::super::model_config_ids(
-        &source.models,
-        &metadata(),
-        WireApi::Responses,
-        &source
-            .protocol_config
-            .effective_capabilities(&source.base_url, &source.models),
-    );
+    let summary = source();
+    let mut source = super::super::super::tests::source(Vec::new());
+    source.models = summary.models;
+    source.protocol_config = summary.protocol_config;
+    let mut config = Map::new();
+    apply_source(&mut config, &source, "synthetic", &metadata(), true).unwrap();
+    let configured = &config["providers"][PROVIDER_ID]["models"];
     assert_eq!(
         configured["opaque-model"]["capabilities"]["input"],
         json!(["text", "pdf"])

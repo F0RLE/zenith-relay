@@ -1,5 +1,5 @@
 use super::{
-    DesktopState, RefreshRead, RefreshReadResult, SourceCatalogRefreshStatus, SourceModelRefresh,
+    DesktopState, RefreshRead, RefreshReadResult, SourceCatalogRefresh, SourceCatalogRefreshStatus,
 };
 use crate::local_pool::{
     error::{ErrorCode, LocalPoolError, Result},
@@ -124,12 +124,10 @@ pub(super) async fn execute(
             if changed || manual {
                 queue_active_client_catalog_refresh(state);
             }
-            Ok(RefreshRead::SourceModels(Box::new(
-                SourceModelRefresh::new(
-                    &applied.previous_source.models,
-                    applied.source,
-                    applied.refresh_result,
-                ),
+            Ok(RefreshRead::SourceModels(SourceCatalogRefresh::new(
+                &applied.previous_source.models,
+                &applied.source,
+                applied.refresh_result,
             )))
         }
         RefreshKind::Balance => {
@@ -191,15 +189,9 @@ fn validate(
     checked: &ProviderSource,
 ) -> Result<()> {
     let store = state.store()?;
-    let stored_source = store.source_at_refresh_fence(fence)?;
-    if stored_source.base_url != checked.base_url
-        || secret_store::load(&stored_source.secret_ref)?.as_deref()
-            != Some(checked.api_key.as_str())
-    {
-        return Err(LocalPoolError::new(
-            ErrorCode::Conflict,
-            "source changed during refresh",
-        ));
+    let stored_source = store.source_at_refresh_endpoint(fence, &checked.base_url)?;
+    if secret_store::load(&stored_source.secret_ref)?.as_deref() != Some(checked.api_key.as_str()) {
+        return Err(SourceRefreshFence::conflict());
     }
     Ok(())
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog::MAX_MODEL_CATALOG_BYTES;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::IntoResponse;
 use axum::routing::get;
@@ -484,7 +485,7 @@ async fn oversized_models() -> impl IntoResponse {
         StatusCode::OK,
         format!(
             "provider-body-secret{}",
-            "x".repeat(MAX_MODELS_RESPONSE_BYTES)
+            "x".repeat(MAX_MODEL_CATALOG_BYTES)
         ),
     )
 }

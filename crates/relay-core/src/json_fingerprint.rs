@@ -1,10 +1,10 @@
 //! Stable JSON fingerprints without allocating a complete serialized copy.
-use crate::json_size::JsonByteBudget;
+use crate::json_size::{BoundedJsonWriter, JsonSink};
 use serde::Serialize;
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io::{self, BufWriter, Write};
+use std::io::{BufWriter, Write};
 
 pub(crate) fn sha256(value: &(impl Serialize + ?Sized)) -> Result<[u8; 32], serde_json::Error> {
     sha256_with_len(value).map(|(digest, _)| digest)
@@ -13,10 +13,7 @@ pub(crate) fn sha256(value: &(impl Serialize + ?Sized)) -> Result<[u8; 32], serd
 pub(crate) fn sha256_with_len(
     value: &(impl Serialize + ?Sized),
 ) -> Result<([u8; 32], usize), serde_json::Error> {
-    let mut writer = Sha256Writer::buffered(usize::MAX);
-    serde_json::to_writer(&mut writer, value)?;
-    writer.flush().map_err(serde_json::Error::io)?;
-    Ok(writer.get_mut().finish())
+    JsonFingerprinter::new(&[], usize::MAX).fingerprint(value)
 }
 
 /// Compare JSON structure without changing the outgoing object's key order.
@@ -70,51 +67,57 @@ impl Serialize for Canonical<'_> {
 }
 
 /// Hashes exact serialized bytes within a budget shared across digests.
-pub(crate) struct Sha256Writer {
-    digest: Sha256,
-    budget: JsonByteBudget,
+pub(crate) type Sha256Writer = BoundedJsonWriter<Sha256>;
+
+impl JsonSink for Sha256 {
+    fn append(&mut self, bytes: &[u8]) {
+        self.update(bytes);
+    }
 }
 
 impl Sha256Writer {
     pub(crate) fn new(max_bytes: usize) -> Self {
-        Self {
-            digest: Sha256::new(),
-            budget: JsonByteBudget::new(max_bytes),
-        }
-    }
-
-    pub(crate) fn buffered(max_bytes: usize) -> BufWriter<Self> {
-        BufWriter::with_capacity(8 * 1024, Self::new(max_bytes))
+        Self::with_sink(Sha256::new(), max_bytes)
     }
 
     /// Salt/domain bytes belong to the digest, not the JSON size or budget.
     pub(crate) fn update_prefix(&mut self, prefix: &[u8]) {
-        self.digest.update(prefix);
+        self.inner_mut().update(prefix);
     }
 
     /// Finish this digest without renewing the shared byte budget.
     pub(crate) fn finish(&mut self) -> ([u8; 32], usize) {
         (
-            self.digest.finalize_reset().into(),
-            self.budget.take_written(),
+            self.inner_mut().finalize_reset().into(),
+            self.take_written(),
         )
     }
 }
 
-impl Write for Sha256Writer {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.write_all(bytes)?;
-        Ok(bytes.len())
+pub(crate) struct JsonFingerprinter<'a> {
+    prefix: &'a [u8],
+    writer: BufWriter<Sha256Writer>,
+}
+
+impl<'a> JsonFingerprinter<'a> {
+    pub(crate) fn new(prefix: &'a [u8], max_bytes: usize) -> Self {
+        Self {
+            prefix,
+            writer: BufWriter::with_capacity(8 * 1024, Sha256Writer::new(max_bytes)),
+        }
     }
 
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.budget.write_all(bytes)?;
-        self.digest.update(bytes);
-        Ok(())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+    /// Flush each value before resetting its digest. An error ends the capture.
+    pub(crate) fn fingerprint(
+        &mut self,
+        value: &(impl Serialize + ?Sized),
+    ) -> Result<([u8; 32], usize), serde_json::Error> {
+        if !self.prefix.is_empty() {
+            self.writer.get_mut().update_prefix(self.prefix);
+        }
+        serde_json::to_writer(&mut self.writer, value)?;
+        self.writer.flush().map_err(serde_json::Error::io)?;
+        Ok(self.writer.get_mut().finish())
     }
 }
 
@@ -125,6 +128,8 @@ mod tests {
 
     #[test]
     fn streaming_matches_buffered_json_for_escapes_numbers_and_large_payloads() {
+        let prefix = [7; 32];
+        let mut batch = JsonFingerprinter::new(&prefix, usize::MAX);
         for value in [
             Value::Null,
             json!({"text":"Synthetic \"quotes\", \\paths,\r\n\tкириллица\u{0}","array":[true,1.25,null]}),
@@ -136,12 +141,35 @@ mod tests {
             let expected: [u8; 32] = Sha256::digest(&encoded).into();
             assert_eq!(sha256(&value).unwrap(), expected);
             assert_eq!(sha256_with_len(&value).unwrap(), (expected, encoded.len()));
+
+            let mut salted = Sha256::new();
+            salted.update(prefix);
+            salted.update(&encoded);
+            let expected: [u8; 32] = salted.finalize().into();
+            assert_eq!(
+                batch.fingerprint(&value).unwrap(),
+                (expected, encoded.len())
+            );
         }
         let slice = [json!("first"), json!({"second":2})];
         assert_eq!(
             sha256(&slice.as_slice()).unwrap(),
             sha256(&json!(slice)).unwrap()
         );
+    }
+
+    #[test]
+    fn buffered_values_share_one_limit_across_flushes() {
+        let prefix = [7; 32];
+        let large = json!("x".repeat(16 * 1024));
+        let large_bytes = 16 * 1024 + 2;
+        let mut batch = JsonFingerprinter::new(&prefix, 4 + large_bytes);
+        assert_eq!(batch.fingerprint(&Value::Null).unwrap().1, 4);
+        assert_eq!(batch.fingerprint(&large).unwrap().1, large_bytes);
+        assert!(batch.fingerprint(&Value::Null).unwrap_err().is_io());
+
+        let mut batch = JsonFingerprinter::new(&prefix, large_bytes - 1);
+        assert!(batch.fingerprint(&large).unwrap_err().is_io());
     }
 
     #[test]

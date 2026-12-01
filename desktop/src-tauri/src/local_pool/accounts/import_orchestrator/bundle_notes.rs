@@ -11,7 +11,7 @@ use crate::local_pool::{
 };
 use std::collections::HashMap;
 use zenith_relay_core::{
-    accounts::{AccountQuotaOutcome, ParsedImportItem, normalize_login_email},
+    accounts::{AccountQuotaOutcome, ParsedImportItem},
     error_codes,
     providers::chatgpt::{OAuthClientKind, connector::import::ImportedAccount},
 };
@@ -115,7 +115,7 @@ pub(super) fn missing_bundle_notes(
     let stored = credentials.load(notes_id).map_err(credential_item_error)?;
     Ok(stored
         .as_ref()
-        .is_some_and(|stored| missing_notes(stored, item)))
+        .is_some_and(|stored| item.restorable_login_notes(stored.login_notes()).is_some()))
 }
 
 pub(super) async fn restore_bundle_notes(
@@ -137,29 +137,10 @@ pub(super) async fn restore_bundle_notes(
     let stored = credentials
         .require(notes_id)
         .map_err(credential_item_error)?;
-    if missing_notes(&stored, item) {
-        let email = stored
-            .email()
-            .map(str::to_owned)
-            .or_else(|| item.email().and_then(normalize_login_email));
-        let phone = stored
-            .phone()
-            .or(item.phone())
-            .unwrap_or_default()
-            .to_owned();
-        let password = stored
-            .password()
-            .or(item.password())
-            .unwrap_or_default()
-            .to_owned();
-        let totp_secret = stored
-            .totp_secret()
-            .or(item.totp_secret())
-            .unwrap_or_default()
-            .to_owned();
-        let updated = stored
-            .replace_login_notes(email.unwrap_or_default(), phone, password, totp_secret)
-            .map_err(credential_item_error)?;
+    if let Some(updated) = stored
+        .restore_imported_login_notes(item)
+        .map_err(credential_item_error)?
+    {
         credentials.save(&updated).map_err(credential_item_error)?;
     }
     Ok(ImportedAccount {
@@ -167,13 +148,6 @@ pub(super) async fn restore_bundle_notes(
         quota: AccountQuotaOutcome::Skipped,
         created: false,
     })
-}
-
-fn missing_notes(stored: &StoredCodexCredentials, item: &ParsedImportItem) -> bool {
-    (stored.email().is_none() && item.email().and_then(normalize_login_email).is_some())
-        || (stored.phone().is_none() && item.phone().is_some())
-        || (stored.password().is_none() && item.password().is_some())
-        || (stored.totp_secret().is_none() && item.totp_secret().is_some())
 }
 
 fn unavailable() -> ImportItemError {

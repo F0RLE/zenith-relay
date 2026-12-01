@@ -8,7 +8,7 @@ use super::open::{OpenedSocket, open_upgraded_socket};
 use super::telemetry::settle_and_record_connect_failure;
 use super::upgrade_reject::{UpgradeAction, handle_upgrade_rejection};
 use super::{ConnectRecovery, ConnectScope, ConnectTrace, Connected, HttpFallback};
-use crate::runtime::{AccountTransport, WebsocketTransportPreference};
+use crate::runtime::{AccountTransport, RouteAttemptContext, WebsocketTransportPreference};
 
 #[allow(clippy::large_enum_variant)]
 pub(super) enum DrivenConnect {
@@ -49,11 +49,8 @@ pub(super) async fn drive_selected_candidate(
     recovery.tried.insert(selected.candidate_id.clone());
     let response_affinity_hit = selected.response_affinity_hit;
     runtime.set_route_streaming(&mut route, false);
-    route.client_transport = crate::UsageTransport::Websocket;
     request.apply_service_tier();
     route.service_tier = request.service_tier();
-    route.half_open_probe = selected.half_open_probe;
-    route.client_context_id = request.client_context_id.clone();
     let source_error_origin = route_error_origin(&route);
     if route.client_wire_api != WireApi::Responses {
         return Ok(DrivenConnect::Continue(request));
@@ -72,13 +69,18 @@ pub(super) async fn drive_selected_candidate(
             source_error_origin,
         ))));
     }
-    route.routing = Some(selected.diagnostics.clone());
     if !route.adapter.is_passthrough() {
         drop(lease);
         recovery.http_fallback_origin = Some(source_error_origin);
         recovery.last_failure = Some(GatewayFailure::websocket_http_fallback(source_error_origin));
         return Ok(DrivenConnect::Continue(request));
     }
+    route.attempt = RouteAttemptContext::selected(
+        selected.half_open_probe,
+        selected.diagnostics.clone(),
+        crate::UsageTransport::Websocket,
+        request.client_context_id.as_deref(),
+    );
     let started = Instant::now();
     // Reads the current attempt. The dispatch number changes after the request is sent.
     macro_rules! connect_trace {

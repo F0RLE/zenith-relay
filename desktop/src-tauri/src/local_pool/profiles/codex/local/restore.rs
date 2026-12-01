@@ -30,10 +30,11 @@ fn restore_local_profile_locked(
     let catalog_path = managed_model_catalog_path(backup_root)?;
     let catalog_bytes = read_stable_optional_bytes(&catalog_path)?;
     let external_catalog =
-        externally_changed_managed_model_catalog(&backup, &catalog_path, &catalog_bytes);
-    if !valid_managed_model_catalog(&backup, &catalog_path, &catalog_bytes) && !external_catalog {
-        return Err(profile_restore_blocked());
-    }
+        match managed_catalog_ownership(&backup, &catalog_path, catalog_bytes.as_deref()) {
+            CatalogOwnership::Verified => false,
+            CatalogOwnership::ExternalEdit => true,
+            _ => return Err(profile_restore_blocked()),
+        };
     let config_path = codex_home.join(CONFIG_FILE);
     let auth_path = codex_home.join(AUTH_FILE);
     let mut original_config_bytes = read_stable_optional_bytes(&config_path)?;

@@ -1,14 +1,5 @@
 use super::super::*;
 
-pub(in crate::local_pool::accounts) fn token_set_is_newer(
-    candidate: &TokenSet,
-    existing_tokens: &TokenSet,
-) -> bool {
-    candidate.generation() > existing_tokens.generation()
-        || (candidate.generation() == existing_tokens.generation()
-            && candidate.issued_at_ms() > existing_tokens.issued_at_ms())
-}
-
 pub(in crate::local_pool::accounts) fn is_credential_refresh_error_code(code: &str) -> bool {
     matches!(
         code,
@@ -64,17 +55,10 @@ pub(in crate::local_pool::accounts) async fn persist_authorization_failure(
         return Ok(());
     }
 
-    let Some(authoritative_tokens) = authority.tokens(account_id).await else {
+    let Some(authorization) = authority.authorization_snapshot(account_id).await else {
         return Err(crate::local_pool::runtime::fail_closed(
             state,
-            "newer account token state disappeared".to_string(),
-        )
-        .await);
-    };
-    let Some(authoritative_auth_state) = authority.auth_state(account_id).await else {
-        return Err(crate::local_pool::runtime::fail_closed(
-            state,
-            "newer account authentication state disappeared".to_string(),
+            "newer account authorization disappeared".to_string(),
         )
         .await);
     };
@@ -82,8 +66,7 @@ pub(in crate::local_pool::accounts) async fn persist_authorization_failure(
         state,
         account_id,
         tokens,
-        authoritative_tokens,
-        authoritative_auth_state,
+        &authorization,
         auth_state,
         code,
     ) {
@@ -116,11 +99,8 @@ fn persist_authorization_failure_record(
     code: &str,
 ) -> LocalResult<Option<LocalAccountRecord>> {
     let (mut store, mut account) = super::super::load_stored_account(state, account_id)?;
-    if persisted_token_generation_is_newer(
-        account.account.token_generation,
-        account.account.token_updated_at_ms,
-        expected_tokens,
-    ) || account.account.auth_state.requires_fresh_login()
+    if account.account.token_version() > expected_tokens.version()
+        || account.account.auth_state.requires_fresh_login()
     {
         return Ok(None);
     }
@@ -134,8 +114,7 @@ fn reconcile_authorization_failure_record(
     state: &DesktopState,
     account_id: &str,
     failed_tokens: &TokenSet,
-    authoritative_tokens: TokenSet,
-    authoritative_auth_state: AccountAuthState,
+    authorization: &AccountAuthorizationSnapshot,
     failed_auth_state: AccountAuthState,
     failure_code: &str,
 ) -> LocalResult<Option<LocalAccountRecord>> {
@@ -143,32 +122,16 @@ fn reconcile_authorization_failure_record(
     // Do not overwrite a later persisted observer/refresh result. The check
     // covers both components of the token version because an external client
     // can rotate a generation without changing its access-token expiry.
-    if persisted_token_generation_is_newer(
-        account.account.token_generation,
-        account.account.token_updated_at_ms,
-        failed_tokens,
-    ) || account.account.auth_state != failed_auth_state
+    if account.account.token_version() > failed_tokens.version()
+        || account.account.auth_state != failed_auth_state
         || account.account.last_error_code.as_deref() != Some(failure_code)
     {
         return Ok(None);
     }
-    account.account.token_generation = authoritative_tokens.generation();
-    account.account.token_updated_at_ms = Some(authoritative_tokens.issued_at_ms());
-    account.account.auth_state = authoritative_auth_state;
-    if authoritative_auth_state == AccountAuthState::Active {
+    account.account.apply_authorization_snapshot(authorization);
+    if authorization.auth_state == AccountAuthState::Active {
         account.account.last_error_code = None;
     }
     store.upsert_account(account.clone())?;
     Ok(Some(account))
-}
-
-pub(in crate::local_pool::accounts) fn persisted_token_generation_is_newer(
-    persisted_generation: u64,
-    persisted_updated_at_ms: Option<u64>,
-    expected_tokens: &TokenSet,
-) -> bool {
-    persisted_generation > expected_tokens.generation()
-        || (persisted_generation == expected_tokens.generation()
-            && persisted_updated_at_ms
-                .is_some_and(|updated_at_ms| updated_at_ms > expected_tokens.issued_at_ms()))
 }

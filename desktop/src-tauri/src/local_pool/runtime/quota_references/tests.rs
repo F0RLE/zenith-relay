@@ -41,7 +41,10 @@ use zenith_relay_core::{
     DefaultServiceTier,
     accounts::{AccountAuthMode, ReauthReason},
     providers::chatgpt::SiwcRegistration,
-    quota::{QuotaErrorState, QuotaSnapshot, QuotaWindow, QuotaWindowInput, QuotaWindowKind},
+    quota::{
+        AccountQuotaWindow, QuotaErrorState, QuotaSnapshot, QuotaWindow, QuotaWindowInput,
+        QuotaWindowKind,
+    },
 };
 
 fn connection(id: &str, kind: OAuthClientKind) -> (LocalAccountRecord, StoredCodexCredentials) {
@@ -184,6 +187,58 @@ fn reference_prefers_fresh_bps_and_falls_back_to_codex() {
     assert_eq!(sources[&target].source_account_id, records[2].account.id);
     assert_eq!(sources[&target].remaining_basis_points, 8_000);
     assert!(!sources[&target].block_when_exhausted);
+}
+
+#[test]
+fn linked_cap_can_use_a_fresh_window_without_a_complete_ranking_reference() {
+    let (settings, mut records, mut credentials) = fixture();
+    for donor in &mut records[1..] {
+        donor.account.quota = quota(82.0, 90);
+        let mut weekly = donor.account.quota.primary.clone().unwrap();
+        weekly.kind = QuotaWindowKind::Secondary;
+        weekly.window_minutes = Some(10_080);
+        if donor.account.id == "bps" {
+            weekly.reset_at_ms = Some(110);
+        }
+        donor.account.quota.secondary = Some(weekly);
+    }
+    let caps = |records: &[LocalAccountRecord], credentials: &_, now| {
+        let resources =
+            project_account_scheduling_resources(&settings, records, &[], Some(credentials), now);
+        let readers = resources
+            .linked_quota_limit_readers
+            .get("siwc")
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        LinkedAccountQuotaEvidence::preferred(readers, now, QUOTA_STALE_AFTER_MS).cloned()
+    };
+    assert_eq!(
+        caps(&records, &credentials, 100).unwrap().source_account_id,
+        "bps"
+    );
+    assert_eq!(
+        caps(&records, &credentials, 110).unwrap().source_account_id,
+        "codex"
+    );
+
+    credentials.insert("codex".into(), None);
+    let linked = caps(&records, &credentials, 110).unwrap();
+    assert_eq!(linked.source_account_id, "bps");
+    assert!(
+        linked
+            .windows
+            .confirmed_until(AccountQuotaWindow::FiveHours, 110, QUOTA_STALE_AFTER_MS)
+            .is_some()
+    );
+    assert!(
+        linked
+            .windows
+            .confirmed_until(AccountQuotaWindow::Week, 110, QUOTA_STALE_AFTER_MS)
+            .is_none()
+    );
+    assert!(account_quota_references(&settings, &records, &credentials, 110).is_empty());
+    records[0].account.quota = quota(0.0, 100);
+    assert!(caps(&records, &credentials, 110).is_none());
 }
 
 #[test]
@@ -555,8 +610,12 @@ async fn inactive_reference_refresh_updates_siwc_without_replacing_runtime() {
             credentials::CredentialStore,
             refresh_observations::{AccountRefreshScope, RefreshReadKind, record_read_error},
         },
+        commands::{account_routes::detach_account_route, state::build_local_runtime_state},
         error::{ErrorCode, LocalPoolError},
-        runtime::{runtime_from_store, sync_refreshed_account_or_rollback},
+        runtime::{
+            runtime_from_store, sync_account_scheduling_resources,
+            sync_refreshed_account_or_rollback,
+        },
         store::secret_store,
     };
     use std::sync::Arc;
@@ -652,6 +711,48 @@ async fn inactive_reference_refresh_updates_siwc_without_replacing_runtime() {
         }
         assert!(!runtime.remove_candidate(&donor.account.id));
         assert_member(false, None);
+        {
+            let mut store = state.store().unwrap();
+            selected
+                .quota_limits
+                .set_basis_points(AccountQuotaWindow::FiveHours, 5_000)
+                .unwrap();
+            store.upsert_account(selected.clone()).unwrap();
+            sync_account_scheduling_resources(&state, &runtime, &store).unwrap();
+        }
+        assert_member(false, Some(8_000));
+        let snapshot = build_local_runtime_state(&state).await.unwrap();
+        let card = snapshot
+            .accounts
+            .iter()
+            .find(|summary| summary.id == selected.account.id)
+            .unwrap();
+        assert_eq!(
+            card.quota_limit_source_account_id.as_deref(),
+            Some(donor.account.id.as_str())
+        );
+        let [control] = card.quota_limit_controls.as_slice() else {
+            panic!("expected one 5h quota limit");
+        };
+        assert_eq!(control.window, AccountQuotaWindow::FiveHours);
+        assert_eq!(control.basis_points, 5_000);
+        assert_eq!(control.slot, Some(QuotaWindowKind::Primary));
+        assert!(control.confirmed_until_ms.is_some());
+        detach_account_route(&state, &selected.account.id, &donor.account.id)
+            .await
+            .unwrap();
+        let member = runtime
+            .candidate_runtime_order()
+            .into_iter()
+            .find(|candidate| candidate.candidate_id == selected.account.id)
+            .unwrap();
+        assert!(!member.available);
+        assert!(member.quota_wait);
+        assert!(!member.linked_quota_wait);
+        assert!(Arc::ptr_eq(
+            &runtime,
+            &state.gateway.runtime().await.unwrap()
+        ));
         assert!(
             state
                 .store()

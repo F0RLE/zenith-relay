@@ -1,5 +1,8 @@
 use super::UsageTransport;
-use crate::runtime::{AccountTransport, AuthorizedRequestError, AuthorizedResponse, ExecutorRoute};
+use crate::runtime::{
+    AccountTransport, AuthorizedRequestError, AuthorizedResponse, ExecutorRoute,
+    RouteAttemptContext,
+};
 use crate::transport::{content_media_type, is_event_stream_media_type};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -206,6 +209,16 @@ impl TransportDiagnostics {
     }
 }
 
+impl RouteAttemptContext {
+    pub(crate) fn transport(&self) -> Option<&TransportDiagnostics> {
+        self.routing.as_ref()?.transport.as_ref()
+    }
+
+    pub(crate) fn transport_mut(&mut self) -> Option<&mut TransportDiagnostics> {
+        self.routing.as_mut()?.transport.as_mut()
+    }
+}
+
 impl ExecutorRoute {
     pub(crate) fn observe_authorized_dispatch(
         &mut self,
@@ -221,11 +234,7 @@ impl ExecutorRoute {
     }
 
     fn observe_authorized_dispatch_failure(&mut self, error: &AuthorizedRequestError) {
-        if let Some(transport) = self
-            .routing
-            .as_mut()
-            .and_then(|routing| routing.transport.as_mut())
-        {
+        if let Some(transport) = self.attempt.transport_mut() {
             if matches!(error, AuthorizedRequestError::WebsocketSend) {
                 transport.upstream = UsageTransport::Websocket;
                 transport.fallback_reason = None;
@@ -259,14 +268,14 @@ impl ExecutorRoute {
             TransportMode::ProtocolConversion
         };
         let fallback_reason =
-            (self.client_transport == UsageTransport::Websocket).then(|| match mode {
+            (self.attempt.client_transport == UsageTransport::Websocket).then(|| match mode {
                 TransportMode::BasisPoints => TransportFallbackReason::BasisPointsHttp,
                 TransportMode::ProtocolConversion => TransportFallbackReason::ProtocolConversion,
                 TransportMode::Native => {
                     fallback.unwrap_or(TransportFallbackReason::ExistingHttpBridge)
                 }
             });
-        if let Some(routing) = self.routing.as_mut() {
+        if let Some(routing) = self.attempt.routing.as_mut() {
             routing.transport = Some(TransportDiagnostics {
                 fallback_reason,
                 ..TransportDiagnostics::for_dispatch(UsageTransport::Http, mode)
@@ -279,11 +288,7 @@ impl ExecutorRoute {
         elapsed_ms: u64,
         preparation: RequestPreparationDiagnostics,
     ) {
-        if let Some(transport) = self
-            .routing
-            .as_mut()
-            .and_then(|routing| routing.transport.as_mut())
-        {
+        if let Some(transport) = self.attempt.transport_mut() {
             transport.request_preparation_ms.get_or_insert(elapsed_ms);
             transport.request_preparation.get_or_insert(preparation);
         }
@@ -297,11 +302,7 @@ impl ExecutorRoute {
     }
 
     pub(crate) fn observe_http_response(&mut self, headers: &HeaderMap, elapsed_ms: u64) {
-        let Some(transport) = self
-            .routing
-            .as_mut()
-            .and_then(|routing| routing.transport.as_mut())
-        else {
+        let Some(transport) = self.attempt.transport_mut() else {
             return;
         };
         // SIWC wraps WebSocket events as SSE internally. Those synthetic
@@ -317,7 +318,7 @@ impl ExecutorRoute {
         if !self.diagnostics_enabled {
             return;
         }
-        if let Some(routing) = self.routing.as_mut() {
+        if let Some(routing) = self.attempt.routing.as_mut() {
             routing.transport = Some(TransportDiagnostics {
                 handshake_ms,
                 connection_reused: Some(false),
@@ -336,11 +337,7 @@ impl ExecutorRoute {
         reauth: bool,
     ) {
         self.observe_websocket_dispatch(Some(elapsed_ms));
-        if let Some(transport) = self
-            .routing
-            .as_mut()
-            .and_then(|routing| routing.transport.as_mut())
-        {
+        if let Some(transport) = self.attempt.transport_mut() {
             transport.reauth = Some(reauth);
         }
         if upgraded {
@@ -349,11 +346,7 @@ impl ExecutorRoute {
     }
 
     pub(crate) fn observe_websocket_response(&mut self) {
-        if let Some(transport) = self
-            .routing
-            .as_mut()
-            .and_then(|routing| routing.transport.as_mut())
-        {
+        if let Some(transport) = self.attempt.transport_mut() {
             transport.response_format = Some(TransportResponseFormat::WebsocketFrames);
         }
     }
@@ -420,7 +413,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        route.routing = Some(
+        route.attempt.routing = Some(
             serde_json::from_value(json!({
                 "reason":"only_eligible","eligibleCandidates":1,"quotaRemainingBasisPoints":null,
                 "inFlightBefore":0,"dispatchesBefore":0
@@ -430,12 +423,16 @@ mod tests {
         route
     }
 
+    fn observed_transport(route: &ExecutorRoute) -> &TransportDiagnostics {
+        route.attempt.transport().expect("observed dispatch")
+    }
+
     #[test]
     fn native_converted_and_bps_paths_keep_ingress_and_missing_measurements_separate() {
         let mut route = route();
-        assert!(route.routing.as_ref().unwrap().transport.is_none());
+        assert!(route.attempt.transport().is_none());
         for client in [UsageTransport::Http, UsageTransport::Websocket] {
-            route.client_transport = client;
+            route.attempt.client_transport = client;
             for (account, adapter, mode, fallback) in [
                 (
                     AccountTransport::NativeResponses,
@@ -459,7 +456,7 @@ mod tests {
                 route.account_transport = account;
                 route.adapter = adapter;
                 route.observe_http_dispatch(Some(TransportFallbackReason::WebsocketUnavailable));
-                let actual = route.routing.as_ref().unwrap().transport.as_ref().unwrap();
+                let actual = observed_transport(&route);
                 assert_eq!(actual.upstream, UsageTransport::Http);
                 assert_eq!(actual.mode, mode);
                 assert_eq!(
@@ -468,61 +465,32 @@ mod tests {
                 );
                 assert_eq!(actual.handshake_ms, None);
                 assert_eq!(actual.response_format, None);
-                assert_eq!(route.client_transport, client);
+                assert_eq!(route.attempt.client_transport, client);
             }
         }
         route.observe_websocket_handshake(12, true, false);
-        let actual = route.routing.as_ref().unwrap().transport.as_ref().unwrap();
+        let actual = observed_transport(&route);
         assert_eq!(actual.handshake_ms, Some(12));
         assert_eq!(actual.connection_reused, Some(false));
         assert_eq!(actual.reauth, Some(false));
         route.observe_websocket_handshake(15, false, true);
-        let failed = route.routing.as_ref().unwrap().transport.as_ref().unwrap();
+        let failed = observed_transport(&route);
         assert_eq!(failed.reauth, Some(true));
         assert_eq!(failed.handshake_ms, Some(15));
         assert_eq!(failed.response_format, None);
         route.observe_websocket_handshake(16, true, true);
-        let actual = route.routing.as_ref().unwrap().transport.as_ref().unwrap();
+        let actual = observed_transport(&route);
         assert_eq!(
             actual.response_format,
             Some(TransportResponseFormat::WebsocketFrames)
         );
         route.observe_websocket_reuse();
-        assert_eq!(
-            route
-                .routing
-                .as_ref()
-                .unwrap()
-                .transport
-                .as_ref()
-                .unwrap()
-                .reauth,
-            None
-        );
-        assert_eq!(
-            route
-                .routing
-                .as_ref()
-                .unwrap()
-                .transport
-                .as_ref()
-                .unwrap()
-                .connection_reused,
-            Some(true)
-        );
-        assert_eq!(
-            route
-                .routing
-                .as_ref()
-                .unwrap()
-                .transport
-                .as_ref()
-                .unwrap()
-                .handshake_ms,
-            None
-        );
+        let reused = observed_transport(&route);
+        assert_eq!(reused.reauth, None);
+        assert_eq!(reused.connection_reused, Some(true));
+        assert_eq!(reused.handshake_ms, None);
         route.observe_http_dispatch(None);
-        let actual = route.routing.as_ref().unwrap().transport.as_ref().unwrap();
+        let actual = observed_transport(&route);
         assert_eq!(actual.response_format, None);
         assert_eq!(actual.handshake_ms, None);
         assert_eq!(actual.connection_reused, None);
@@ -535,13 +503,13 @@ mod tests {
         let mut timing = json!({"type":"responsesapi.websocket_timing",
             "timing_metrics":{"engine_service_total_ms":42}});
         route.observe_websocket_handshake(12, true, false);
-        let transport = route.routing.as_mut().unwrap().transport.as_mut().unwrap();
+        let transport = route.attempt.transport_mut().unwrap();
         transport.observe_codex_server_timing(&timing, Some("first"));
         assert!(transport.codex_server_timing.is_some());
 
         // This is the same reset used by the bridge before its second dispatch.
         route.observe_websocket_reuse();
-        let transport = route.routing.as_mut().unwrap().transport.as_mut().unwrap();
+        let transport = route.attempt.transport_mut().unwrap();
         assert!(transport.codex_server_timing.is_none());
         transport.observe_codex_server_timing(&timing, Some("second"));
         assert!(transport.codex_server_timing.is_none());
@@ -590,13 +558,13 @@ mod tests {
         let headers = HeaderMap::new();
         route.observe_http_response(&headers, 0);
         route.observe_http_response(&headers, 55);
-        let transport = route.routing.as_ref().unwrap().transport.as_ref().unwrap();
+        let transport = observed_transport(&route);
         assert_eq!(transport.response_headers_ms, Some(0));
         route.observe_http_dispatch(None);
-        let transport = route.routing.as_ref().unwrap().transport.as_ref().unwrap();
+        let transport = observed_transport(&route);
         assert_eq!(transport.response_headers_ms, None);
         route.observe_websocket_dispatch(None);
-        let transport = route.routing.as_ref().unwrap().transport.as_ref().unwrap();
+        let transport = observed_transport(&route);
         assert_eq!(transport.response_headers_ms, None);
     }
 
@@ -622,7 +590,7 @@ mod tests {
         };
         route.observe_request_preparation(0, preparation.clone());
         route.observe_request_preparation(42, RequestPreparationDiagnostics::default());
-        let transport = route.routing.as_mut().unwrap().transport.as_mut().unwrap();
+        let transport = route.attempt.transport_mut().unwrap();
         assert_eq!(transport.request_preparation_ms, Some(0));
         assert_eq!(transport.request_preparation.as_ref(), Some(&preparation));
         transport.upstream_response_ms = Some(0);
@@ -648,7 +616,7 @@ mod tests {
             *transport
         );
         route.observe_http_dispatch(None);
-        let transport = route.routing.as_ref().unwrap().transport.as_ref().unwrap();
+        let transport = observed_transport(&route);
         assert_eq!(transport.request_preparation_ms, None);
         assert_eq!(transport.request_preparation, None);
         assert_eq!(transport.upstream_response_ms, None);
@@ -703,7 +671,7 @@ mod tests {
         };
         route.observe_authorized_response(&upstream, 15);
         assert_eq!(route.account_token_generation, None);
-        let transport = route.routing.as_ref().unwrap().transport.as_ref().unwrap();
+        let transport = observed_transport(&route);
         assert_eq!(transport.upstream, UsageTransport::Websocket);
         assert_eq!(
             transport.response_format,
@@ -720,7 +688,7 @@ mod tests {
             .extensions_mut()
             .remove::<crate::runtime::siwc_socket::SocketDiagnostics>();
         route.observe_authorized_response(&upstream, 20);
-        let transport = route.routing.as_ref().unwrap().transport.as_ref().unwrap();
+        let transport = observed_transport(&route);
         assert_eq!(transport.upstream, UsageTransport::Http);
         assert_eq!(transport.connection_reused, None);
         assert_eq!(transport.response_headers_ms, Some(20));
@@ -730,8 +698,7 @@ mod tests {
     #[test]
     fn upstream_http_version_is_observed_and_never_carried_between_attempts() {
         fn version(route: &ExecutorRoute) -> Option<&str> {
-            let transport = route.routing.as_ref()?.transport.as_ref()?;
-            transport.http_version.as_deref()
+            observed_transport(route).http_version.as_deref()
         }
         let mut route = route();
         for (http_version, label) in [
@@ -748,30 +715,10 @@ mod tests {
             );
             route.observe_http_payload(&response);
             assert_eq!(version(&route), Some(label));
-            assert_eq!(
-                route
-                    .routing
-                    .as_ref()
-                    .unwrap()
-                    .transport
-                    .as_ref()
-                    .unwrap()
-                    .upstream_http_status,
-                Some(429)
-            );
+            assert_eq!(observed_transport(&route).upstream_http_status, Some(429));
             route.observe_websocket_dispatch(None);
             assert_eq!(version(&route), None);
-            assert_eq!(
-                route
-                    .routing
-                    .as_ref()
-                    .unwrap()
-                    .transport
-                    .as_ref()
-                    .unwrap()
-                    .upstream_http_status,
-                None
-            );
+            assert_eq!(observed_transport(&route).upstream_http_status, None);
         }
         route.observe_http_dispatch(None);
         assert_eq!(version(&route), None);
@@ -796,7 +743,7 @@ mod tests {
         route.observe_authorized_dispatch_failure(
             &crate::runtime::AuthorizedRequestError::Transport(error),
         );
-        let transport = route.routing.as_ref().unwrap().transport.as_ref().unwrap();
+        let transport = observed_transport(&route);
         assert_eq!(
             transport.failure_kind,
             Some(TransportFailureKind::Connection)
@@ -808,30 +755,13 @@ mod tests {
             &crate::runtime::AuthorizedRequestError::NotReplayable,
         );
         assert_eq!(
-            route
-                .routing
-                .as_ref()
-                .unwrap()
-                .transport
-                .as_ref()
-                .unwrap()
-                .failure_kind,
+            observed_transport(&route).failure_kind,
             Some(TransportFailureKind::Local)
         );
         route.observe_http_dispatch(None);
         route.observe_authorized_dispatch_failure(
             &crate::runtime::AuthorizedRequestError::HeadersTimeout,
         );
-        assert_eq!(
-            route
-                .routing
-                .as_ref()
-                .unwrap()
-                .transport
-                .as_ref()
-                .unwrap()
-                .failure_kind,
-            None
-        );
+        assert_eq!(observed_transport(&route).failure_kind, None);
     }
 }

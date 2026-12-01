@@ -9,7 +9,7 @@ use crate::local_pool::{
     store::{AccountRefreshFence, AppliedAccountRefresh, LocalPoolStore},
 };
 use zenith_relay_core::{
-    accounts::{AccountQuotaOutcome, accept_discovered_models, recover_model_discovery_state},
+    accounts::AccountQuotaOutcome,
     error_codes,
     providers::chatgpt::{
         ModelDiscoveryFailure, OAuthClientKind, QuotaRefreshOutcome, connector::observations,
@@ -98,53 +98,15 @@ pub(in crate::local_pool) fn apply_models_read(
     models: std::result::Result<Vec<String>, ModelDiscoveryFailure>,
 ) -> Result<AppliedAccountRefresh<bool>> {
     scope.apply(store, |account, latest| {
-        apply_model_discovery(account, client_kind, models);
+        observations::apply_model_catalog_read(
+            &mut account.account,
+            &mut account.discovered_models,
+            Some(&mut account.models),
+            client_kind,
+            models,
+        );
         account.effective_models() != latest.effective_models()
     })
-}
-
-pub(super) fn apply_model_discovery(
-    account: &mut LocalAccountRecord,
-    client_kind: OAuthClientKind,
-    result: std::result::Result<Vec<String>, ModelDiscoveryFailure>,
-) {
-    let models = match result {
-        Ok(models) => models,
-        Err(error) => {
-            apply_model_discovery_failure(account, error.code.management_code(), error.retryable);
-            return;
-        }
-    };
-    let state = &mut account.account;
-    if client_kind == OAuthClientKind::Siwc && models.is_empty() {
-        // A successful empty SIWC read clears the routing catalog, not the saved baseline.
-        account.discovered_models = Some(models);
-        recover_model_discovery_state(
-            &mut state.auth_state,
-            &mut state.health,
-            &mut state.last_error_code,
-        );
-    } else if accept_discovered_models(
-        &mut account.models,
-        &mut account.discovered_models,
-        &mut state.auth_state,
-        &mut state.health,
-        &mut state.last_error_code,
-        crate::local_pool::models::normalized_values(models),
-    ) {
-        account.normalize();
-    }
-}
-
-fn apply_model_discovery_failure(account: &mut LocalAccountRecord, code: &str, retryable: bool) {
-    let state = &mut account.account;
-    zenith_relay_core::accounts::apply_model_discovery_failure(
-        &mut state.auth_state,
-        &mut state.health,
-        &mut state.last_error_code,
-        code,
-        retryable,
-    );
 }
 
 #[derive(Clone, Copy)]
@@ -211,7 +173,9 @@ pub(in crate::local_pool) fn apply_read_error(
                 if !latest.account.auth_state.requires_fresh_login()
                     || code != error_codes::MODELS_PREPARE
                 {
-                    apply_model_discovery_failure(account, code, retryable);
+                    account
+                        .account
+                        .apply_model_discovery_failure(code, retryable);
                 }
             }
         }

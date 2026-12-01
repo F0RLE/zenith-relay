@@ -1,4 +1,5 @@
 use super::*;
+use zenith_relay_core::accounts::{AccountAuthorizationSnapshot, AccountLoginNotes};
 
 #[test]
 fn revealable_identity_prefers_email_and_falls_back_to_provider_account() {
@@ -107,12 +108,12 @@ async fn exporting_linked_route_keeps_shared_notes_and_only_its_own_tokens() {
         "owner-refresh",
         OAuthClientKind::ExcelBps,
     )
-    .replace_login_notes(
-        "notes@example.test".into(),
-        "+15550000123".into(),
-        password.clone(),
-        "GEZDGNBVGY3TQOJQ".into(),
-    )
+    .replace_login_notes(AccountLoginNotes {
+        email: Some("notes@example.test"),
+        phone: Some("+15550000123"),
+        password: Some(password.as_str()),
+        totp_secret: Some("GEZDGNBVGY3TQOJQ"),
+    })
     .unwrap();
     let route = grant(
         &route_id,
@@ -354,15 +355,18 @@ fn registered_account_projection_preserves_newer_tokens_and_reauth_state() {
         1,
     )
     .unwrap();
-    let authoritative = TokenSet::new(
-        "access-after",
-        Some("refresh-after".into()),
-        None,
-        Some(120_000),
-        200,
-        2,
-    )
-    .unwrap();
+    let authorization = AccountAuthorizationSnapshot {
+        tokens: TokenSet::new(
+            "access-after",
+            Some("refresh-after".into()),
+            None,
+            Some(120_000),
+            200,
+            2,
+        )
+        .unwrap(),
+        auth_state: AccountAuthState::Active,
+    };
     for (generation, updated_at_ms, auth_state) in [
         (2, 200, AccountAuthState::Active),
         (1, 101, AccountAuthState::Active),
@@ -382,14 +386,8 @@ fn registered_account_projection_preserves_newer_tokens_and_reauth_state() {
             .unwrap()
             .upsert_account(record.clone())
             .unwrap();
-        reconcile_registered_account_record(
-            &state,
-            &account_id,
-            &expected,
-            &authoritative,
-            AccountAuthState::Active,
-        )
-        .unwrap();
+        reconcile_registered_account_record(&state, &account_id, &expected, &authorization)
+            .unwrap();
         assert_eq!(state.store().unwrap().account(&account_id), Some(&record));
     }
     drop(state);
@@ -413,24 +411,20 @@ fn refreshed_authority_reconciliation_keeps_a_real_client_login_warning() {
         1,
     )
     .unwrap();
-    let authoritative = TokenSet::new(
-        "access-after",
-        Some("refresh-after".into()),
-        None,
-        Some(120_000),
-        2,
-        2,
-    )
-    .unwrap();
+    let authorization = AccountAuthorizationSnapshot {
+        tokens: TokenSet::new(
+            "access-after",
+            Some("refresh-after".into()),
+            None,
+            Some(120_000),
+            2,
+            2,
+        )
+        .unwrap(),
+        auth_state: AccountAuthState::Active,
+    };
 
-    reconcile_registered_account_record(
-        &state,
-        &account_id,
-        &attempted,
-        &authoritative,
-        AccountAuthState::Active,
-    )
-    .unwrap();
+    reconcile_registered_account_record(&state, &account_id, &attempted, &authorization).unwrap();
     let persisted = state
         .store()
         .unwrap()

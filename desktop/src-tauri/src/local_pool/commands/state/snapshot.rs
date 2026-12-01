@@ -177,11 +177,9 @@ fn project_local_runtime_state(
             .map(|equivalent_usage| equivalent_usage.unpriced_tokens)
             .sum(),
     );
-    let pool_routing = zenith_relay_core::protocol::pool_routing_summary(
-        inputs.gateway.pool_routing.as_ref(),
-        &source_summaries,
-        &account_summaries,
-    );
+    let pool_routing = inputs
+        .gateway
+        .pool_routing_for(&inputs.sources, &inputs.accounts);
     let projection = zenith_relay_core::protocol::PoolRotationProjection::new(
         &pool_routing,
         &source_summaries,

@@ -15,7 +15,6 @@ impl ImportRecord for Record {
         self.discovered = models;
     }
     fn preserve_host_settings(&mut self, previous: &Self) {
-        self.settings = previous.settings;
         self.recovery = previous.recovery;
     }
     fn normalize(&mut self) {}
@@ -65,12 +64,13 @@ impl ImportHost for Host {
         _: &StoredCodexCredentials,
         auth: AccountAuthMode,
         models: Vec<String>,
-        _: i32,
+        priority: i32,
         _: u64,
     ) -> Result<Record, Self::Error> {
         let mut value = record("headless");
         value.record.auth_mode = auth;
         value.record.in_pool = false;
+        value.settings.priority = priority;
         value.models = models;
         Ok(value)
     }
@@ -106,6 +106,15 @@ async fn import_preserves_existing_metadata_and_commits_after_both_probes() {
     previous.record.label = "Operator label".into();
     previous.record.enabled = false;
     previous.record.tags.insert("operator-tag".into());
+    previous.record.health = AccountHealthState::Degraded;
+    previous.record.last_error_code = Some("previous_probe_failed".into());
+    previous.record.quota.updated_at_ms = Some(9_000);
+    previous.record.subscription.plan_type = Some("plus".into());
+    previous.settings = AccountRouteSettings {
+        priority: -6,
+        weight: 9,
+        purchase_cost_micro_usd: Some(42_000_000),
+    };
     previous.models.push("configured-model".into());
     let host = Host {
         previous: Some(previous.clone()),
@@ -120,6 +129,14 @@ async fn import_preserves_existing_metadata_and_commits_after_both_probes() {
     assert_eq!(account.record.label, previous.record.label);
     assert_eq!(account.record.tags, previous.record.tags);
     assert!(!account.record.enabled);
+    assert_eq!(account.settings, previous.settings);
+    assert_eq!(account.record.health, previous.record.health);
+    assert_eq!(
+        account.record.last_error_code,
+        previous.record.last_error_code
+    );
+    assert_eq!(account.record.quota, previous.record.quota);
+    assert_eq!(account.record.subscription, previous.record.subscription);
     assert_eq!(account.models, previous.models);
     assert_eq!(account.discovered, Some(vec!["synthetic-model".into()]));
     assert_eq!(

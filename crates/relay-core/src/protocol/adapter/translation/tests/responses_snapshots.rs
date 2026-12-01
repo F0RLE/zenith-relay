@@ -162,31 +162,56 @@ fn responses_done_reasoning_remains_authoritative_in_all_foreign_streams() {
 }
 
 #[test]
-fn responses_without_reasoning_done_keep_the_terminal_ciphertext() {
+fn responses_terminal_only_ciphertext_is_valid_for_open_reasoning() {
+    let done_without_ciphertext = json!({"type":"reasoning","id":"rs_synthetic","summary":[]});
+    let mut done_with_null = done_without_ciphertext.clone();
+    done_with_null["encrypted_content"] = Value::Null;
     for client in [WireApi::Messages, WireApi::ChatCompletions, WireApi::Gemini] {
-        let reasoning = json!({"type":"reasoning","id":"rs_synthetic","summary":[],
-            "encrypted_content":"synthetic-terminal-cipher"});
-        let mut terminal = output(WireApi::Responses);
-        terminal["output"]
-            .as_array_mut()
-            .unwrap()
-            .insert(0, reasoning.clone());
-        let mut bridge = prepare(client, WireApi::Responses, &input(client), true)
-            .into_stream_bridge()
-            .unwrap();
-        for event in [
-            json!({"type":"response.output_item.added","output_index":0,"item":{
-                "type":"reasoning","id":"rs_synthetic","summary":[],"encrypted_content":"synthetic-incomplete-cipher"}}),
-            json!({"type":"response.output_item.added","output_index":1,"item":terminal["output"][1]}),
-            json!({"type":"response.completed","response":terminal}),
-        ] {
-            bridge.push(format!("data: {event}\n\n").as_bytes());
+        for done in [None, Some(&done_without_ciphertext), Some(&done_with_null)] {
+            let mut added = done_without_ciphertext.clone();
+            added["encrypted_content"] = json!("synthetic-incomplete-cipher");
+            let mut reasoning = done_without_ciphertext.clone();
+            reasoning["encrypted_content"] = json!("synthetic-terminal-cipher");
+            let mut terminal = output(WireApi::Responses);
+            terminal["output"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, reasoning.clone());
+            let mut bridge = prepare(client, WireApi::Responses, &input(client), true)
+                .into_stream_bridge()
+                .unwrap();
+            let events = std::iter::once(json!({
+                "type":"response.output_item.added","output_index":0,"item":added
+            }))
+            .chain(done.map(|item| {
+                json!({"type":"response.output_item.done","output_index":0,"item":item})
+            }))
+            .chain([
+                json!({"type":"response.output_item.added","output_index":1,"item":terminal["output"][1]}),
+                json!({"type":"response.completed","response":terminal}),
+            ]);
+            for event in events {
+                bridge.push(format!("data: {event}\n\n").as_bytes());
+            }
+            bridge.finish();
+            if done.is_none() {
+                let completed = bridge.completed().expect("terminal reasoning must survive");
+                assert_eq!(completed.continuation.native_turns[&1][0], reasoning);
+            } else {
+                assert!(bridge.completed().is_none());
+                let frames = String::from_utf8(
+                    std::iter::from_fn(|| bridge.pop_output())
+                        .flatten()
+                        .collect(),
+                )
+                .unwrap();
+                assert_adapter_stream_failure(
+                    client,
+                    &frames,
+                    "response.output_item.encrypted_content",
+                );
+            }
         }
-        bridge.finish();
-        let completed = bridge
-            .completed()
-            .expect("a missing done event must not promote incomplete state");
-        assert_eq!(completed.continuation.native_turns[&1][0], reasoning);
     }
 }
 

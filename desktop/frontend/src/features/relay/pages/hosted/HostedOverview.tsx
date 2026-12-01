@@ -54,8 +54,8 @@ export function HostedOverviewPanel({ value, hours, busy, error, onChange }: {
             : undefined}
           windows={windows}
           tokenSeries={[
-            { label: t("overview.tokenTrend.input"), color: "input", points: buckets.map(b => b.input_tokens === null ? null : Number(b.input_tokens)) },
-            { label: t("overview.tokenTrend.output"), color: "output", points: buckets.map(b => b.output_tokens === null ? null : Number(b.output_tokens)) },
+            { label: t("overview.tokenTrend.input"), tone: "input", values: buckets.map(b => b.input_tokens === null ? null : Number(b.input_tokens)) },
+            { label: t("overview.tokenTrend.output"), tone: "output", values: buckets.map(b => b.output_tokens === null ? null : Number(b.output_tokens)) },
           ]} />
         <OverviewChart icon={<Activity aria-hidden />} title={t("usage.requests")} summary={compact(value.requests)}
           seriesValues={buckets.map(b => Number(b.requests) || null)} windows={windows}

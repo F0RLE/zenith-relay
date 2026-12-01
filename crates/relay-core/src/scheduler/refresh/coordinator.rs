@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::btree_map::Entry;
 
 impl RefreshCoordinator {
     pub fn new(limits: RefreshLimits) -> Result<Self, &'static str> {
@@ -42,15 +43,10 @@ impl RefreshCoordinator {
         active: bool,
         due_now: bool,
     ) -> bool {
-        let key = RefreshKey { identity, kind };
-        if !self.entries.contains_key(&key) && self.entries.len() >= self.limits.max_entries {
+        let Some(entry) = self.register_entry(RefreshKey { identity, kind }, Some(origin), active)
+        else {
             return false;
-        }
-        let refresh_entry = self
-            .entries
-            .entry(key)
-            .or_insert_with(|| RefreshEntry::new(origin, active));
-        refresh_entry.active = active;
+        };
         let due = if due_now {
             Some(now_ms)
         } else {
@@ -59,8 +55,8 @@ impl RefreshCoordinator {
         };
         // Registration is reconciliation, not an observation dirty event.
         // Repeated startup/manual registrations join existing work.
-        if refresh_entry.in_flight.is_none() {
-            refresh_entry.schedule(due);
+        if entry.in_flight.is_none() {
+            entry.schedule(due);
         }
         true
     }
@@ -72,19 +68,32 @@ impl RefreshCoordinator {
         due_at_ms: u64,
         active: bool,
     ) -> bool {
-        let key = RefreshKey {
-            identity: identity.clone(),
-            kind,
-        };
-        if !self.entries.contains_key(&key)
-            && !self.register(identity, kind, due_at_ms, active, false)
-        {
+        let Some(entry) = self.register_entry(RefreshKey { identity, kind }, None, active) else {
             return false;
-        }
-        let refresh_entry = self.entries.get_mut(&key).expect("registered refresh");
-        refresh_entry.active = active;
-        refresh_entry.schedule(Some(due_at_ms));
+        };
+        entry.schedule(Some(due_at_ms));
         true
+    }
+
+    fn register_entry(
+        &mut self,
+        key: RefreshKey,
+        origin: Option<String>,
+        active: bool,
+    ) -> Option<&mut RefreshEntry> {
+        let has_capacity = self.entries.len() < self.limits.max_entries;
+        match self.entries.entry(key) {
+            Entry::Occupied(entry) => {
+                let entry = entry.into_mut();
+                entry.active = active;
+                Some(entry)
+            }
+            Entry::Vacant(entry) if has_capacity => {
+                let origin = origin.unwrap_or_else(|| entry.key().identity.member_id.clone());
+                Some(entry.insert(RefreshEntry::new(origin, active)))
+            }
+            Entry::Vacant(_) => None,
+        }
     }
 
     pub fn set_active(&mut self, identity: &RefreshIdentity, active: bool, now_ms: u64) -> bool {

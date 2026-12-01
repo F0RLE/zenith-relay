@@ -3,7 +3,7 @@ use super::wire::{
     CREDENTIAL_VERSION, MAX_EMAIL_BYTES, MAX_ID_BYTES, MAX_PLAN_BYTES, mask_email,
     validate_local_account_id, validate_optional, validate_token,
 };
-use crate::accounts::TokenMaterial;
+use crate::accounts::{AccountLoginNotes, TokenMaterial, TokenVersion};
 use crate::omit_blank;
 use crate::providers::chatgpt::connector::oauth::{OAuthClientKind, siwc::SiwcRegistration};
 use crate::providers::chatgpt::{AgentIdentityCredential, BasisPointsCapturedHeaders};
@@ -41,10 +41,7 @@ struct CredentialProfile {
     version: u32,
     oauth_client_kind: OAuthClientKind,
     local_account_id: String,
-    email: Option<String>,
-    phone: Option<String>,
-    password: Option<String>,
-    totp_secret: Option<String>,
+    login_notes: AccountLoginNotes<String>,
     provider_account_id: Option<String>,
     provider_user_id: Option<String>,
     organization_id: Option<String>,
@@ -143,10 +140,10 @@ impl StoredCodexCredentials {
                 version: CREDENTIAL_VERSION,
                 oauth_client_kind: OAuthClientKind::Codex,
                 local_account_id: local_account_id.to_string(),
-                email: omit_blank(email),
-                phone: None,
-                password: None,
-                totp_secret: None,
+                login_notes: AccountLoginNotes {
+                    email: omit_blank(email),
+                    ..Default::default()
+                },
                 provider_account_id: omit_blank(provider_account_id),
                 provider_user_id: omit_blank(provider_user_id),
                 organization_id: omit_blank(organization_id),
@@ -314,6 +311,10 @@ impl StoredCodexCredentials {
         self.generation
     }
 
+    pub fn token_version(&self) -> TokenVersion {
+        TokenVersion::known(self.generation, self.issued_at_ms)
+    }
+
     pub fn provider_account_id(&self) -> Option<&str> {
         self.profile.provider_account_id.as_deref()
     }
@@ -327,19 +328,19 @@ impl StoredCodexCredentials {
     }
 
     pub fn email(&self) -> Option<&str> {
-        self.profile.email.as_deref()
+        self.profile.login_notes.email.as_deref()
     }
 
     pub fn phone(&self) -> Option<&str> {
-        self.profile.phone.as_deref()
+        self.profile.login_notes.phone.as_deref()
     }
 
     pub fn password(&self) -> Option<&str> {
-        self.profile.password.as_deref()
+        self.profile.login_notes.password.as_deref()
     }
 
     pub fn totp_secret(&self) -> Option<&str> {
-        self.profile.totp_secret.as_deref()
+        self.profile.login_notes.totp_secret.as_deref()
     }
 
     pub fn plan_type(&self) -> Option<&str> {
@@ -366,11 +367,9 @@ impl fmt::Debug for StoredCodexCredentials {
         self.tokens.debug_fields(&mut debug);
         debug
             .field("issued_at_ms", &self.issued_at_ms)
-            .field("generation", &self.generation)
-            .field("email", &self.email().map(|_| "[redacted]"))
-            .field("phone", &self.phone().map(|_| "[redacted]"))
-            .field("password", &self.password().map(|_| "[redacted]"))
-            .field("totp_secret", &self.totp_secret().map(|_| "[redacted]"))
+            .field("generation", &self.generation);
+        profile.login_notes.debug_fields(&mut debug);
+        debug
             .field(
                 "provider_account_id",
                 &self.provider_account_id().map(|_| "[redacted]"),
@@ -450,8 +449,7 @@ impl StoredCodexCredentials {
     pub fn matches_refresh_grant(&self, other: &Self) -> bool {
         self.matches_account_binding(other)
             && self.siwc == other.siwc
-            && self.generation == other.generation
-            && self.issued_at_ms == other.issued_at_ms
+            && self.token_version() == other.token_version()
             && self.access_token() == other.access_token()
             && self.refresh_token() == other.refresh_token()
             && self.id_token() == other.id_token()

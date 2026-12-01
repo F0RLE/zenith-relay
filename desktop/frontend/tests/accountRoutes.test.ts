@@ -56,7 +56,7 @@ test("a saved method prefers a usable grant over an expired duplicate without hi
 
 const primary = { kind: "primary", availableBasisPoints: 7500, explicitlyFull: false, resetAtMs: 5000, windowMinutes: 300, observedAtMs: 1000 } as const;
 
-test("card clocks include inactive reader deadlines and separate speed-tier resets", () => {
+test("card clocks include inactive reader deadlines, speed-tier resets and quota limits", () => {
   const siwc = metadataAccount("siwc", "siwc");
   const excel = metadataAccount("excel", "excel_bps", {
     subscription: { planType: "plus", activeUntilMs: 1_500_000, status: "active", updatedAtMs: 200 },
@@ -65,8 +65,11 @@ test("card clocks include inactive reader deadlines and separate speed-tier rese
       supplemental: [{ id: "fast", label: "Fast", serviceTier: "fast", window: { ...primary, resetAtMs: 2000 } }],
     },
   });
-  expect(accountMetadataDeadlines([siwc, excel]).filter(time => time != null))
-    .toEqual([1_200_200, 5000, 1_500_000, 5000, 7000, 2000]);
+  const active = metadataAccount("active", "siwc", {
+    quotaLimitControls: [{ window: "week", basisPoints: 4_250, confirmedUntilMs: 1_204_000 }],
+  });
+  expect(accountMetadataDeadlines([siwc, excel, active]).filter(time => time != null))
+    .toEqual([1_200_200, 5000, 1_500_000, 5000, 7000, 2000, 1_204_000]);
   expect(accountMetadataDeadlines()).toEqual([]);
 });
 
@@ -187,6 +190,18 @@ describe("SIWC display metadata", () => {
     expect(accountQuotaSource(siwc, [siwc, codex, bps], 2000)).toBe(bps);
     bps.subscription.activeUntilMs = 1800;
     expect(accountQuotaSource(siwc, [siwc, codex, bps], 2000)).toBe(codex);
+  });
+
+  test("shows the server-selected reader while its limit control is confirmed", () => {
+    const siwc = metadataAccount("siwc", "siwc", {
+      quotaLimitSourceAccountId: "codex",
+      quotaLimitControls: [{ window: "five_hours", slot: "primary", basisPoints: 10_000, confirmedUntilMs: 2500 }],
+    });
+    const codex = metadataAccount("codex", "codex", { quota: { ...emptyQuota, primary } });
+    const bps = metadataAccount("bps", "excel_bps", { quota: { ...emptyQuota, primary } });
+    expect(accountCardMetadata(siwc, [siwc, codex, bps], 2000).quota).toBe(codex);
+    expect(accountCardMetadata(siwc, [siwc, codex, bps], 2500).quota).toBe(bps);
+    expect(accountCardMetadata(siwc, [siwc, bps], 2000).quota).toBe(bps);
   });
 
   test("uses only an explicitly grouped connection without mutating dispatch or quota evidence", () => {

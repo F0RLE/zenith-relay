@@ -1,6 +1,8 @@
 use super::{
     text_late_cases::at_status,
-    text_stream_fixture::{StreamWriter, delta, qualifier, qualify, response_event, usage},
+    text_stream_fixture::{
+        StreamWriter, delta, event as sse_event, qualifier, qualify, response_event, usage,
+    },
     websocket_fixture::handshake,
     *,
 };
@@ -218,7 +220,20 @@ async fn complete(socket: &mut Client, f: &Fixture, request: &Value) -> Uuid {
     writer.write(delta(1));
     let part = event(socket, "response.output_text.delta").await;
     assert_eq!(part["sequence_number"], 1);
-    writer.write(response_event("completed", 2, usage(6, 2, 2)));
+    let exact = "123456789012345678901234567890";
+    writer.write(sse_event(
+        "response.fixture.extra",
+        2,
+        json!({
+            "detail": exact.parse::<serde_json::Number>().unwrap(),
+            "stream_id": "supplier-lane",
+            "relay_request_id": "supplier-request",
+        }),
+    ));
+    let extra = event(socket, "response.fixture.extra").await;
+    assert_eq!(extra["detail"].to_string(), exact);
+    assert!(extra.get("relay_request_id").is_none());
+    writer.write(response_event("completed", 3, usage(6, 2, 2)));
     let done = event(socket, "response.completed").await;
     assert_eq!(done["response"]["id"], created["response"]["id"]);
     assert_eq!(relay_id(&done), relay_id(&created));

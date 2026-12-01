@@ -186,10 +186,12 @@ pub(super) fn assemble_parsed_item(
             .and_then(crate::providers::chatgpt::parse_subscription_timestamp_text),
         account_is_fedramp,
         tags,
-        email: email.map(RedactedValue::new),
-        phone: phone.map(RedactedValue::new),
-        password: password.map(RedactedValue::new),
-        totp_secret: totp_secret.map(RedactedValue::new),
+        login_notes: AccountLoginNotes {
+            email,
+            phone,
+            password,
+            totp_secret,
+        },
         secrets,
     };
     Ok(ParsedItem {

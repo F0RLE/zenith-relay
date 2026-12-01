@@ -19,7 +19,11 @@ async fn ordinary_and_compact_account_repair_exhaustion_keep_attempt_identity_an
         };
         let (upstream, state) = spawn_upstream(vec![
             Reply::Json(StatusCode::BAD_REQUEST, rejection(3)),
-            Reply::Json(StatusCode::BAD_REQUEST, rejection(4)),
+            Reply::JsonWithHeaders(
+                StatusCode::BAD_REQUEST,
+                rejection(4),
+                vec![("x-codex-turn-state", "synthetic-final-state")],
+            ),
         ])
         .await;
         let authority = ready_authority("synthetic-repair-account", "synthetic-access").await;
@@ -40,6 +44,7 @@ async fn ordinary_and_compact_account_repair_exhaustion_keep_attempt_identity_an
         let response = reqwest::Client::new()
             .post(format!("{}{endpoint}", gateway.base_url))
             .bearer_auth(LOCAL_KEY)
+            .header("x-codex-session-id", "synthetic-repair-session")
             .json(&json!({"model":MODEL, "stream":false, "input":[
                 {"type":"function_call", "name":"lookup", "arguments":"{}"},
                 {"type":"function_call_output", "output":"synthetic result"}
@@ -48,6 +53,12 @@ async fn ordinary_and_compact_account_repair_exhaustion_keep_attempt_identity_an
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{endpoint}");
+        let headers = response.headers();
+        assert_eq!(headers["x-codex-turn-state"], "synthetic-final-state");
+        let request_id = headers["x-zenith-relay-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
         let _ = response.bytes().await.unwrap();
         assert_eq!(
             gateway.runtime.as_ref().unwrap().candidate_runtime_order()[0].in_flight,
@@ -63,6 +74,7 @@ async fn ordinary_and_compact_account_repair_exhaustion_keep_attempt_identity_an
         drop(requests);
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 2, "{endpoint}");
+        assert_eq!(events[0].request_id, request_id);
         assert_eq!(events[0].request_id, events[1].request_id);
         assert_eq!(events[0].attempt, 1);
         assert_eq!(events[1].attempt, 2);

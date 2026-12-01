@@ -27,6 +27,7 @@ mod catalog;
 mod catalog_state;
 mod config;
 mod context;
+pub(crate) use catalog::CodexCatalog;
 #[cfg(test)]
 pub(crate) use context::sync_context_overrides;
 pub(crate) use context::sync_context_policy;
@@ -47,10 +48,7 @@ pub(super) use snapshot_binding::ManagedBindingSnapshot;
 pub(crate) use snapshot_credentials::validate_capture_mode as validate_snapshot_capture_mode;
 pub(super) use snapshot_credentials::validate_legacy_snapshot_auth;
 
-pub(crate) fn official_codex_ultra_models() -> std::collections::HashMap<String, serde_json::Value>
-{
-    catalog::bundled_codex_ultra_models()
-}
+pub(in crate::local_pool) use catalog::bundled_codex_ultra_models as official_codex_ultra_models;
 
 mod backup;
 mod bindings;
@@ -73,6 +71,7 @@ use backup::{
     rollback_account_backup, rollback_backup, serialize_account_backup, serialize_backup,
 };
 use bindings::managed_token;
+pub(super) use bindings::refresh_stopped_model_catalog;
 pub use bindings::{
     account_bindings, credential_kind, profile_bindings, sync_account_bindings,
     sync_local_gateway_binding,
@@ -81,25 +80,19 @@ pub(crate) use bindings::{
     active_managed_account_id, managed_account_token_update, refresh_managed_model_catalog,
 };
 use catalog_state::{
-    apply_model_catalog_change, backup_path, externally_changed_managed_model_catalog,
-    invalidate_models_cache, local_backup, managed_model_catalog_path,
-    reconcile_pending_catalog_state, remove_managed_model_catalog_if_unchanged,
-    rollback_model_catalog_change, valid_managed_model_catalog,
+    CatalogOwnership, apply_model_catalog_change, backup_path, invalidate_models_cache,
+    local_backup, managed_catalog_ownership, managed_model_catalog_path,
+    remove_managed_model_catalog_if_unchanged, rollback_model_catalog_change,
 };
 use config::*;
 #[cfg(test)]
 use gateway_attach::set_local_gateway_websockets_with_backend;
-pub use gateway_attach::{
-    attach_with_catalog, attach_with_catalog_and_websockets, restore,
-    set_local_gateway_websockets_with_previous,
-};
-pub(crate) use gateway_attach::{
-    attach_with_oauth_and_options, direct_source_model_catalog_with_capabilities,
-};
+pub(crate) use gateway_attach::{attach_gateway, direct_source_model_catalog_with_capabilities};
 #[cfg(test)]
 pub(crate) use gateway_attach::{
     direct_source_model_catalog, direct_source_model_catalog_with_manifest,
 };
+pub use gateway_attach::{restore, set_local_gateway_websockets_with_previous};
 pub use service_tier::sync_default_service_tier;
 #[cfg(test)]
 use switch_flow::{
@@ -271,7 +264,7 @@ pub(crate) struct BoundOAuthProfile<'a> {
 struct LocalAttachOptions<'a> {
     provider_id: &'a str,
     bound_oauth: Option<BoundOAuthProfile<'a>>,
-    catalog_json: Option<&'a str>,
+    catalog: Option<CodexCatalog>,
     supports_websockets: bool,
     rebase_newer_login: bool,
 }
@@ -281,7 +274,7 @@ impl<'a> Default for LocalAttachOptions<'a> {
         Self {
             provider_id: PROVIDER_ID,
             bound_oauth: None,
-            catalog_json: None,
+            catalog: None,
             supports_websockets: true,
             rebase_newer_login: false,
         }
@@ -305,9 +298,9 @@ impl fmt::Debug for ManagedAccountTokenUpdate {
     }
 }
 
-pub(crate) struct OAuthAttachOptions<'a> {
-    pub catalog_json: &'a str,
-    pub bound_oauth: BoundOAuthProfile<'a>,
+pub(crate) struct GatewayAttachOptions<'a> {
+    pub catalog: CodexCatalog,
+    pub bound_oauth: Option<BoundOAuthProfile<'a>>,
     pub supports_websockets: bool,
 }
 

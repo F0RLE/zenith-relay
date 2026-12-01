@@ -82,7 +82,7 @@ pub(super) fn validate(item: &Value, before: &Value, after: &Value) -> AdapterRe
 }
 
 /// Preserve observed optional metadata if a later projection omits it.
-pub(crate) fn retain(previous: &Value, terminal: &mut Value) -> AdapterResult<()> {
+pub(super) fn retain(previous: &Value, terminal: &mut Value) -> AdapterResult<()> {
     if previous.get("type").and_then(Value::as_str) != Some("web_search_call")
         || terminal.get("type").and_then(Value::as_str) != Some("web_search_call")
     {

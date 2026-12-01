@@ -1,5 +1,7 @@
 //! Size-limited JSON for local configuration and fixture records.
-use serde::Deserialize;
+use crate::json_size::BoundedJsonWriter;
+use serde::{Deserialize, Serialize};
+use std::io;
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 
@@ -27,6 +29,30 @@ pub fn from_slice_with_limit<'de, T: Deserialize<'de>, const LIMIT: usize>(
 
 pub fn from_str<'de, T: Deserialize<'de>>(input: &'de str) -> serde_json::Result<T> {
     from_slice(input.as_bytes())
+}
+
+/// Render JSON without growing the output beyond the caller's byte budget.
+pub fn to_string_with_limit(
+    value: &(impl Serialize + ?Sized),
+    max_bytes: usize,
+    pretty: bool,
+) -> serde_json::Result<String> {
+    String::from_utf8(to_vec_with_limit(value, max_bytes, pretty)?)
+        .map_err(|err| serde_json::Error::io(io::Error::new(io::ErrorKind::InvalidData, err)))
+}
+
+pub(crate) fn to_vec_with_limit(
+    value: &(impl Serialize + ?Sized),
+    max_bytes: usize,
+    pretty: bool,
+) -> serde_json::Result<Vec<u8>> {
+    let mut output = BoundedJsonWriter::with_sink(Vec::new(), max_bytes);
+    if pretty {
+        serde_json::to_writer_pretty(&mut output, value)?;
+    } else {
+        serde_json::to_writer(&mut output, value)?;
+    }
+    Ok(output.into_inner())
 }
 
 #[cfg(test)]
@@ -67,5 +93,24 @@ mod tests {
         let input = r#"{"value":"synthetic"}"#;
         assert_eq!(from_str::<Record<'_>>(input).unwrap().value, "synthetic");
         assert!(from_str::<Record<'_>>(r#"{"value":"synthetic","extra":1}"#).is_err());
+    }
+
+    #[test]
+    fn encoding_enforces_the_actual_format_and_utf8_byte_budget() {
+        let value = serde_json::json!({"synthetic": ["é", "\n"]});
+        for (pretty, expected) in [
+            (false, serde_json::to_string(&value).unwrap()),
+            (true, serde_json::to_string_pretty(&value).unwrap()),
+        ] {
+            assert_eq!(
+                to_string_with_limit(&value, expected.len(), pretty).unwrap(),
+                expected
+            );
+            assert!(
+                to_string_with_limit(&value, expected.len() - 1, pretty)
+                    .unwrap_err()
+                    .is_io()
+            );
+        }
     }
 }

@@ -25,8 +25,8 @@ use zenith_relay_core::{
             weekly_reset_mode, weekly_reset_window,
         },
     },
-    providers::chatgpt::CodexQuotaClient,
-    quota::{QuotaTransition, QuotaWindow, QuotaWindowKind},
+    providers::chatgpt::{CodexQuotaClient, SUBSCRIPTION_REFRESH_INTERVAL_MS},
+    quota::{QuotaSpendDeadline, QuotaTransition, QuotaWindow, QuotaWindowKind},
     scheduler::refresh::{RefreshIdentity, RefreshKind, recently_active},
 };
 
@@ -168,10 +168,15 @@ async fn evaluate_weekly_reserve(
     // Hold only the reset coordinator across redemption and verification.
     // Other quota jobs and all request execution remain independent.
     let _reset = state.reset_redemption_guard().await;
-    if state.weekly_reset_was_applied(&account.id, &fingerprint)?
-        || !weekly_reset_still_current(state, response, fence, member_fence)?
-    {
+    if state.weekly_reset_was_applied(&account.id, &fingerprint)? {
         return Ok(None);
+    }
+    {
+        let now_ms = current_time_ms();
+        let store = state.store()?;
+        if current_reserve_reader(state, &store, response, fence, member_fence, now_ms)?.is_none() {
+            return Ok(None);
+        }
     }
     let attempt = ResetAttempt::new(ResetOrigin::WeeklyReserve(&account.quota));
     let redeemed = consume_reset_credit_when(
@@ -180,21 +185,20 @@ async fn evaluate_weekly_reserve(
         Some(&fingerprint),
         &attempt,
         |expiry| async move {
-            if !weekly_reset_still_current(state, response, fence, member_fence)? {
-                return Ok(false);
-            }
             let now_ms = current_time_ms();
-            let subscription_deadline =
-                state
-                    .store()?
-                    .account(&fence.account_id)
-                    .and_then(|record| {
-                        zenith_relay_core::quota::QuotaSpendDeadline::from_subscription(
-                            &record.account.subscription,
-                            now_ms,
-                            zenith_relay_core::providers::chatgpt::SUBSCRIPTION_REFRESH_INTERVAL_MS,
-                        )
-                    });
+            let subscription_deadline = {
+                let store = state.store()?;
+                let Some(reader) =
+                    current_reserve_reader(state, &store, response, fence, member_fence, now_ms)?
+                else {
+                    return Ok(false);
+                };
+                QuotaSpendDeadline::from_subscription(
+                    &reader.account.subscription,
+                    now_ms,
+                    SUBSCRIPTION_REFRESH_INTERVAL_MS,
+                )
+            };
             let ordinary_capacity = state.gateway.runtime().await.and_then(|runtime| {
                 runtime.ordinary_quota_alternative_available(&member_fence.account_id, now_ms)
             });
@@ -260,51 +264,47 @@ fn current_weekly_reset_target<'a>(
     Some(ResetTarget { reader, selected })
 }
 
-fn weekly_reset_still_current(
+fn recheck_weekly_reset_target<'a>(
     state: &DesktopState,
+    store: &'a LocalPoolStore,
     response: &AccountQuotaRefreshResponse,
     fence: &AccountRefreshFence,
     member_fence: &AccountRefreshFence,
-) -> Result<bool> {
-    let now_ms = current_time_ms();
-    let store = state.store()?;
+) -> Result<Option<ResetTarget<'a, LocalAccountRecord>>> {
     store.ensure_account_refresh_current(fence)?;
     store.ensure_account_refresh_current(member_fence)?;
-    let credentials = linked_credential_facts(state, &store, [fence.account_id.as_str()])?;
-    Ok(weekly_reset_current(
-        &store,
-        response,
-        fence,
-        &member_fence.account_id,
-        &credentials,
-        now_ms,
-    ))
+    let reader_id = fence.account_id.as_str();
+    let credentials = linked_credential_facts(state, store, [reader_id])?;
+    let target = current_weekly_reset_target(store, response, reader_id, &credentials);
+    Ok(target.filter(|target| {
+        target.selected.account.id == member_fence.account_id
+            && !weekly_threshold::has_pending_confirmation(
+                store.automations(),
+                store.accounts(),
+                store.gateway(),
+                reader_id,
+            )
+    }))
 }
 
-fn weekly_reset_current(
-    store: &LocalPoolStore,
+fn current_reserve_reader<'a>(
+    state: &DesktopState,
+    store: &'a LocalPoolStore,
     response: &AccountQuotaRefreshResponse,
     fence: &AccountRefreshFence,
-    selected_id: &str,
-    credentials: &HashMap<String, Option<AccountCredentialFacts>>,
+    member_fence: &AccountRefreshFence,
     now_ms: u64,
-) -> bool {
+) -> Result<Option<&'a LocalAccountRecord>> {
     let Some(ResetTarget { reader, selected }) =
-        current_weekly_reset_target(store, response, &fence.account_id, credentials)
+        recheck_weekly_reset_target(state, store, response, fence, member_fence)?
     else {
-        return false;
+        return Ok(None);
     };
-    selected.account.id == selected_id
-        && !weekly_threshold::has_pending_confirmation(
-            store.automations(),
-            store.accounts(),
-            store.gateway(),
-            &fence.account_id,
-        )
-        && subscription_allows_reset(&reader.account.subscription, now_ms)
+    let eligible = subscription_allows_reset(&reader.account.subscription, now_ms)
         && fresh_weekly_exhaustion(response, now_ms).is_some()
         && weekly_reset_mode(&store.automations().tasks, reader, selected)
-            == Some(WeeklyResetMode::Reserve)
+            == Some(WeeklyResetMode::Reserve);
+    Ok(eligible.then_some(reader))
 }
 
 pub(super) fn schedule_weekly_reserve_checks(

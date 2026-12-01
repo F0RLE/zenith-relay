@@ -1,10 +1,11 @@
 use super::*;
 use crate::model_metadata::ModelMetadataCatalog;
 
-pub(crate) struct SourceProtocolSnapshot {
-    // Discovery evidence remains useful even if a saved binding is invalid.
-    pub(crate) config: SourceProtocolConfig,
-    pub(crate) bindings: Result<Vec<SourceProtocolBinding>>,
+/// Effective endpoint observations and bindings resolved from the same source.
+pub struct SourceProtocolSnapshot {
+    /// Discovery evidence remains available even when binding validation fails.
+    pub config: SourceProtocolConfig,
+    pub bindings: Result<Vec<SourceProtocolBinding>>,
 }
 
 impl ModelEndpointCapability {
@@ -409,6 +410,19 @@ pub trait SourceProtocolResolution {
     fn protocol_fallback(&self) -> WireApi;
     fn source_protocol_config(&self) -> &SourceProtocolConfig;
 
+    fn resolved_protocol_snapshot(
+        &self,
+        reference_catalog: Option<&ModelMetadataCatalog>,
+    ) -> SourceProtocolSnapshot {
+        self.source_protocol_config().resolve_snapshot(
+            self.protocol_base_url(),
+            self.protocol_models(),
+            self.stored_protocol_bindings(),
+            self.protocol_fallback(),
+            reference_catalog,
+        )
+    }
+
     fn resolved_protocol_bindings(
         &self,
     ) -> std::result::Result<Vec<SourceProtocolBinding>, String> {
@@ -419,14 +433,8 @@ pub trait SourceProtocolResolution {
         &self,
         reference_catalog: Option<&ModelMetadataCatalog>,
     ) -> std::result::Result<Vec<SourceProtocolBinding>, String> {
-        self.source_protocol_config()
-            .resolve_with_catalog(
-                self.protocol_base_url(),
-                self.protocol_models(),
-                self.stored_protocol_bindings(),
-                self.protocol_fallback(),
-                reference_catalog,
-            )
+        self.resolved_protocol_snapshot(reference_catalog)
+            .bindings
             .map_err(|error| error.to_string())
     }
 

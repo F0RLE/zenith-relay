@@ -5,9 +5,13 @@ use super::super::errors::{
     AttemptFailure, PreservedUpstreamError, RejectionBody, api_error, api_error_with_parameter,
     preserved_error_details,
 };
-use super::super::response::{emit_usage, populate_decoded_tokens};
+use super::super::response::{
+    emit_usage, populate_decoded_tokens, proxy_error_response, route_error_origin,
+};
+use super::super::turn_state::relay_account_response_header;
+use super::state::RetryState;
 use crate::protocol::message_threads::{NOT_FOUND, UNSUPPORTED};
-use crate::runtime::CandidateLease;
+use crate::runtime::{CandidateLease, ExecutorRoute};
 use crate::usage::UpstreamErrorDetails;
 use crate::{
     AdapterError, DefaultServiceTier, ErrorOrigin, GatewayRuntime, UsageEvent, UsageTransport,
@@ -34,6 +38,44 @@ pub(super) fn observe_upstream_rejection(
     let preserved = preserved_error_details(failure, &details);
     event.upstream_error = Some(details.with_response_headers(response_headers));
     preserved
+}
+
+pub(super) fn record_retry_selection(
+    runtime: &GatewayRuntime,
+    retry: &mut RetryState,
+    mut event: UsageEvent,
+    failure: AttemptFailure,
+    origin: ErrorOrigin,
+) {
+    if let Some(routing) = event.routing.as_mut() {
+        routing.attempt_outcome = Some(crate::AttemptOutcome::RetrySelection);
+    }
+    emit_usage(runtime, event);
+    retry.remember_failure(failure, origin);
+}
+
+pub(super) fn proxy_route_rejection(
+    route: &ExecutorRoute,
+    wire_status: StatusCode,
+    response_headers: &HeaderMap,
+    body: &[u8],
+    failure: &AttemptFailure,
+    request_id: &str,
+    client_headers: &HeaderMap,
+) -> Response<Body> {
+    let mut response = proxy_error_response(
+        wire_status,
+        response_headers,
+        body,
+        route_error_origin(route),
+        failure.category,
+        Some(request_id),
+        failure.downstream_retry_advice(),
+    );
+    if route.account_id.is_some() {
+        relay_account_response_header(client_headers, response_headers, &mut response);
+    }
+    response
 }
 
 /// A local rejection has no selected route, physical send, or token usage.

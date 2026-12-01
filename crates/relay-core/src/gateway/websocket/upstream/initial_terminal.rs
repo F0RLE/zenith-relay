@@ -125,12 +125,11 @@ fn settle_initial_rejection(
             Some(crate::AttemptOutcome::RetrySelection),
             Some(failure_state),
         );
-        if !cache_write_rejected
-            && scope.response_affinity_hit
-            && !scope.request.requires_affinity_owner
-            && !scope.lease.has_transient_retry()
-        {
-            scope.request.response_affinity_key = None;
+        if !cache_write_rejected {
+            scope
+                .request
+                .ownership
+                .release_failed_preference(scope.response_affinity_hit, scope.lease);
         }
         TerminalAction::Continue
     };

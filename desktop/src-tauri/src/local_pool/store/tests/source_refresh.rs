@@ -112,6 +112,19 @@ fn source_refresh_publishes_only_after_commit_and_keeps_neighbor_observations() 
     let applied = store.apply_source_refresh(&fence, apply).unwrap();
     assert_eq!(applied.previous_source, original);
     assert!(changes.has_changed().unwrap());
+    assert_eq!(
+        store
+            .source_at_refresh_endpoint(&fence, &original.base_url)
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict,
+    );
+    assert_eq!(
+        store
+            .source_at_refresh_endpoint(&fence, &applied.source.base_url)
+            .unwrap(),
+        &applied.source,
+    );
     assert_eq!(store.sources()[1].models.as_ptr(), neighbor_models);
     drop(store);
     drop(connection);

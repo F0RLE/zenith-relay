@@ -1,15 +1,18 @@
 use chrono::{SecondsFormat, Utc};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::panic::PanicHookInfo;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use super::super::*;
 use super::layout::{
-    ensure_area, ensure_layout, ensure_real_directory, prune_files, root_path, state,
+    ensure_area, ensure_layout, ensure_real_directory, regular_files, regular_files_with_prefix,
+    root_path, state,
 };
 use super::stage::read_latest_stage;
+
+type LogFile = ((String, u64), PathBuf);
 
 #[derive(Default)]
 pub(super) struct LogCursor {
@@ -106,7 +109,7 @@ impl LogCursor {
         line: &[u8],
         keep: usize,
         limit: u64,
-    ) -> std::io::Result<()> {
+    ) -> io::Result<()> {
         let date = Utc::now().format("%Y-%m-%d").to_string();
         let initialize = self.directory != directory || self.date != date || self.part == 0;
         if initialize {
@@ -114,8 +117,7 @@ impl LogCursor {
             // retention can delete the very event that was just appended.
             let part = log_files(directory, prefix)?
                 .into_iter()
-                .filter(|(day, _, _)| day == &date)
-                .map(|(_, part, _)| part)
+                .filter_map(|((day, part), _)| (day == date).then_some(part))
                 .max()
                 .unwrap_or(1);
             self.directory = directory.to_path_buf();
@@ -133,8 +135,8 @@ impl LogCursor {
                 Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
                     (metadata.len(), true)
                 }
-                Ok(_) => return Err(std::io::ErrorKind::InvalidInput.into()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (0, false),
+                Ok(_) => return Err(io::ErrorKind::InvalidInput.into()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (0, false),
                 Err(error) => return Err(error),
             };
             if size == 0 || size.saturating_add(line.len() as u64) <= limit {
@@ -150,23 +152,16 @@ impl LogCursor {
                 }
                 return Ok(());
             }
-            self.part = self
-                .part
-                .checked_add(1)
-                .ok_or(std::io::ErrorKind::InvalidData)?;
+            self.part = self.part.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
         }
     }
 }
 
-fn log_files(directory: &Path, prefix: &str) -> std::io::Result<Vec<(String, u64, PathBuf)>> {
+fn log_files(directory: &Path, prefix: &str) -> io::Result<Vec<LogFile>> {
     let mut files = Vec::new();
     let prefix = format!("{prefix}-");
-    for entry in fs::read_dir(directory)? {
+    for entry in regular_files(directory)? {
         let entry = entry?;
-        let kind = entry.file_type()?;
-        if !kind.is_file() || kind.is_symlink() {
-            continue;
-        }
         let name = entry.file_name();
         let Some(stem) = name
             .to_str()
@@ -190,20 +185,32 @@ fn log_files(directory: &Path, prefix: &str) -> std::io::Result<Vec<(String, u64
                 .filter(|part| *part > 1)
         };
         if let Some(part) = part {
-            files.push((day.to_string(), part, entry.path()));
+            files.push(((day.to_string(), part), entry.path()));
         }
     }
     Ok(files)
 }
 
-fn prune_logs(directory: &Path, prefix: &str, keep: usize) -> std::io::Result<()> {
-    let mut files = log_files(directory, prefix)?;
-    files.sort_by(|left, right| (&left.0, left.1).cmp(&(&right.0, right.1)));
-    let remove_count = files.len().saturating_sub(keep);
-    for (_, _, path) in files.into_iter().take(remove_count) {
-        fs::remove_file(path)?;
+fn excess_files<K: Ord>(
+    mut files: Vec<(K, PathBuf)>,
+    keep: usize,
+) -> impl Iterator<Item = PathBuf> {
+    let excess = files.len().saturating_sub(keep);
+    if excess > 0 {
+        files.sort_by(|(left, _), (right, _)| left.cmp(right));
     }
-    Ok(())
+    files.into_iter().take(excess).map(|(_, path)| path)
+}
+
+fn prune_logs(directory: &Path, prefix: &str, keep: usize) -> io::Result<()> {
+    excess_files(log_files(directory, prefix)?, keep).try_for_each(fs::remove_file)
+}
+
+fn prune_crash_reports(directory: &Path, keep: usize) {
+    let reports = regular_files_with_prefix(directory, "crash-").collect();
+    for path in excess_files(reports, keep) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 pub(in crate::diagnostics) fn write_panic_report(info: &PanicHookInfo<'_>) {
@@ -262,7 +269,7 @@ pub(in crate::diagnostics) fn write_panic_report(info: &PanicHookInfo<'_>) {
     if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(path) {
         let _ = file.write_all(report.as_bytes());
     }
-    prune_files(&directory, "crash-", MAX_RETAINED_CRASH_FILES);
+    prune_crash_reports(&directory, MAX_RETAINED_CRASH_FILES);
 }
 
 fn panic_payload(info: &PanicHookInfo<'_>) -> String {
@@ -278,6 +285,51 @@ fn panic_payload(info: &PanicHookInfo<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crash_pruning_keeps_newest_names_and_ignores_other_entries() {
+        let root = crate::diagnostics::tests::test_root("crash-pruning");
+        for name in ["crash-002.log", "crash-001.log", "other.log"] {
+            fs::write(root.join(name), b"synthetic").unwrap();
+        }
+        let matching_directory = root.join("crash-003.log");
+        fs::create_dir(&matching_directory).unwrap();
+        prune_crash_reports(&root, 1);
+        assert!(!root.join("crash-001.log").exists());
+        assert!(root.join("crash-002.log").is_file());
+        assert!(root.join("other.log").is_file());
+        assert!(matching_directory.is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn log_pruning_orders_days_and_leaves_non_log_entries() {
+        let root = crate::diagnostics::tests::test_root("log-pruning");
+        let oldest = "errors-2026-10-01-120.jsonl";
+        let retained = "errors-2026-10-02.jsonl";
+        let ignored = [
+            "errors-2026-02-30.jsonl",
+            "errors-2026-10-01-01.jsonl",
+            "operations-2026-10-01.jsonl",
+        ];
+        for name in [oldest, retained].into_iter().chain(ignored) {
+            fs::write(root.join(name), b"synthetic").unwrap();
+        }
+        let matching_directory = root.join("errors-2026-10-03.jsonl");
+        fs::create_dir(&matching_directory).unwrap();
+        prune_logs(&root, "errors", 1).unwrap();
+        assert!(!root.join(oldest).exists());
+        for name in [retained].into_iter().chain(ignored) {
+            assert!(root.join(name).is_file());
+        }
+        assert!(matching_directory.is_dir());
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            prune_logs(&root, "errors", 1).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        prune_crash_reports(&root, 1);
+    }
 
     #[test]
     fn rotation_retains_newest_events_past_99_parts_and_after_restart() {
@@ -296,11 +348,11 @@ mod tests {
                 .unwrap();
         }
         let mut files = log_files(&directory, "operations").unwrap();
-        files.sort_by_key(|(_, part, _)| *part);
+        files.sort_by_key(|((_, part), _)| *part);
         assert_eq!(files.len(), 14);
         let values: Vec<_> = files
             .iter()
-            .map(|(_, _, path)| fs::read_to_string(path).unwrap())
+            .map(|(_, path)| fs::read_to_string(path).unwrap())
             .collect();
         assert_eq!(
             values,

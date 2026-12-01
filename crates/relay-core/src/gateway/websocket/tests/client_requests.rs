@@ -114,7 +114,7 @@ async fn final_websocket_continuation_rejection_is_recorded_without_dispatch() {
             false,
         )
         .unwrap();
-    route.client_transport = crate::UsageTransport::Websocket;
+    route.attempt.client_transport = crate::UsageTransport::Websocket;
     let now = crate::unix_time_ms();
     runtime.bind_response_route_affinity(Some("resp_synthetic"), &route, now);
     let request = ClientRequest::parse(
@@ -373,7 +373,7 @@ async fn websocket_continuation_accepts_paired_history_from_an_earlier_route() {
         !admitted.contains_key("earlier"),
         "the opaque predecessor still pins its own route"
     );
-    current.client_transport = crate::UsageTransport::Websocket;
+    current.attempt.client_transport = crate::UsageTransport::Websocket;
     let prepared = runtime
         .prepare_route_authorization(&current, now)
         .await
@@ -423,8 +423,8 @@ fn websocket_frame_identity_keeps_root_affinity_and_child_context_separate() {
     assert!(first.prompt_affinity_key.is_some());
     assert_eq!(first.prompt_affinity_key, second.prompt_affinity_key);
     assert_ne!(first.client_context_id, second.client_context_id);
-    assert!(!first.requires_affinity_owner);
-    assert!(!second.requires_affinity_owner);
+    assert!(!first.ownership.requires_owner);
+    assert!(!second.ownership.requires_owner);
     let cached = parse("child-a", Some("explicit-cache"));
     assert_ne!(first.prompt_affinity_key, cached.prompt_affinity_key);
     assert!(
@@ -484,8 +484,8 @@ fn websocket_frame_identity_is_resolved_per_turn_without_claiming_response_owner
             body_only.prompt_affinity_key
         );
         assert_eq!(with_headers.client_context_id, body_only.client_context_id);
-        assert!(!with_headers.requires_affinity_owner);
-        assert!(with_headers.response_affinity_key.is_none());
+        assert!(!with_headers.ownership.requires_owner);
+        assert!(with_headers.ownership.affinity_key.is_none());
         contexts.push(with_headers.client_context_id);
     }
     assert_ne!(contexts[0], contexts[1]);
@@ -537,8 +537,8 @@ fn client_request_resolves_the_visible_model_before_upstream_serialization() {
     assert_eq!(request.requested_model, "relay/upstream-model");
     assert_eq!(request.resolved_model, "upstream-model");
     assert!(request.responses_lite);
-    assert!(request.response_affinity_key.is_some());
-    assert!(request.requires_affinity_owner);
+    assert!(request.ownership.affinity_key.is_some());
+    assert!(request.ownership.requires_owner);
     assert!(request.prompt_affinity_key.is_some());
     assert_eq!(payload["type"], "response.create");
     assert_eq!(payload["model"], "upstream-model");
@@ -855,8 +855,8 @@ fn websocket_native_replay_retains_owner_only_for_same_owner_reconnect() {
     for reconnect in [true, false] {
         let mut request = ClientRequest::parse(&runtime, &key, &HeaderMap::new(), body)
             .unwrap_or_else(|error| panic!("{}", error.message));
-        assert!(request.requires_affinity_owner);
-        let owner = request.response_affinity_key.clone().expect("known owner");
+        assert!(request.ownership.requires_owner);
+        let owner = request.ownership.affinity_key.clone().expect("known owner");
         let route = runtime
             .executor_route(
                 "source",
@@ -873,8 +873,9 @@ fn websocket_native_replay_retains_owner_only_for_same_owner_reconnect() {
         };
         assert!(repaired.unwrap_or_else(|error| panic!("{}", error.message)));
         assert!(!request.has_previous_response_id());
-        assert!(!request.requires_affinity_owner);
-        assert_eq!(request.response_affinity_key, reconnect.then_some(owner));
+        assert!(!request.ownership.requires_owner);
+        assert!(!request.ownership.has_unpaired_tool_output);
+        assert_eq!(request.ownership.affinity_key, reconnect.then_some(owner));
         let history = request.native_replay_request();
         assert_eq!(history["stream"], true);
         assert_eq!(history["input"][1]["content"][0]["text"], "first answer");
@@ -957,10 +958,10 @@ fn websocket_request_repairs_legacy_call_ids_and_recomputes_affinity() {
 
     let mut repairs = AttemptRepairs::default();
     let rejection = br#"{"error":{"message":"Missing required field: call_id"}}"#;
-    assert!(!request.has_unpaired_tool_output());
+    assert!(!request.ownership.has_unpaired_tool_output);
     assert!(request.repair_legacy_tool_links(&mut repairs, rejection));
-    assert!(!request.has_unpaired_tool_output());
-    assert!(!request.requires_affinity_owner);
+    assert!(!request.ownership.has_unpaired_tool_output);
+    assert!(!request.ownership.requires_owner);
 
     let route = runtime
         .executor_route(

@@ -141,13 +141,7 @@ impl SourceSummary {
                 endpoints: Cow::Borrowed(&self.protocol_config.capabilities),
             };
         }
-        let snapshot = self.protocol_config.resolve_snapshot(
-            &self.base_url,
-            &self.models,
-            &self.protocol_bindings,
-            self.wire_api,
-            None,
-        );
+        let snapshot = self.resolved_protocol_snapshot(None);
         SourceProtocolView {
             bindings: Cow::Owned(snapshot.bindings.unwrap_or_default()),
             endpoints: Cow::Owned(snapshot.config.capabilities),
@@ -195,13 +189,7 @@ impl SourceSummary {
         let models = source_record.protocol_models();
         let wire_api = source_record.protocol_fallback();
         let protocol_bindings = source_record.stored_protocol_bindings();
-        let snapshot = source_record.source_protocol_config().resolve_snapshot(
-            base_url,
-            models,
-            protocol_bindings,
-            wire_api,
-            reference_catalog,
-        );
+        let snapshot = source_record.resolved_protocol_snapshot(reference_catalog);
         Self {
             id: source_record.summary_id().to_string(),
             name: source_record.summary_name().to_string(),

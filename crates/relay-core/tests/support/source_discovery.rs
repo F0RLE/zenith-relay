@@ -191,6 +191,12 @@ async fn root_openai_discovery_retries_v1_after_404_and_returns_resolved_url() {
             .collect::<Vec<_>>(),
         ["/models", "/v1/models"]
     );
+    for request in requests.iter() {
+        assert_eq!(
+            request.authorization.as_deref(),
+            Some("Bearer upstream-test-key")
+        );
+    }
 }
 
 #[tokio::test]

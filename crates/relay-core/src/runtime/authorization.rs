@@ -54,10 +54,19 @@ impl<'a> DispatchUsage<'a> {
     }
 }
 
-impl<'a> AuthorizationDispatch<'a> {
-    fn tracked_usage(self) -> Option<(&'a crate::UsageEvent, std::time::Instant)> {
+impl AuthorizationDispatch<'_> {
+    fn tracked_attempt(
+        self,
+        token_generation: Option<u64>,
+    ) -> Option<(crate::UsageEvent, std::time::Instant)> {
         let usage = self.usage_event?;
-        Some((usage.event, usage.pending_since?))
+        let started = usage.pending_since?;
+        let mut event = usage.event.clone();
+        if let Some(budget) = self.budget {
+            event.attempt = u16::from(budget.dispatches());
+        }
+        event.account_token_generation = token_generation;
+        Some((event, started))
     }
 }
 
@@ -94,6 +103,44 @@ use reqwest::header::AUTHORIZATION;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracked_usage_uses_dispatch_count_not_transport_attempts() {
+        let mut template = crate::gateway::test_support::test_usage_event();
+        template.attempt = 7;
+        let budget = crate::scheduler::rotation::SharedRequestBudget::for_incoming_request(3);
+        assert_eq!(budget.start_wire_attempt(), Some(1));
+        assert_eq!(budget.start_wire_attempt(), Some(2));
+        budget.start_dispatch().unwrap();
+        let started = std::time::Instant::now();
+        let dispatch = AuthorizationDispatch {
+            client_version: None,
+            identity_policy: crate::runtime::AuthorizationIdentityPolicy::PreserveUpstream,
+            turn_scope: None,
+            budget: Some(&budget),
+            lease: None,
+            usage_event: Some(DispatchUsage::tracked(&template, started)),
+        };
+
+        let (event, event_started) = dispatch.tracked_attempt(Some(3)).unwrap();
+        assert_eq!(event.attempt, 1);
+        assert_eq!(event.account_token_generation, Some(3));
+        assert_eq!(event_started, started);
+
+        let standalone = AuthorizationDispatch {
+            budget: None,
+            ..dispatch
+        };
+        let (event, _) = standalone.tracked_attempt(None).unwrap();
+        assert_eq!(event.attempt, 7);
+        assert_eq!(event.account_token_generation, None);
+
+        let observed = AuthorizationDispatch {
+            usage_event: Some(DispatchUsage::observed(&template)),
+            ..dispatch
+        };
+        assert!(observed.tracked_attempt(Some(3)).is_none());
+    }
 
     #[test]
     fn agent_turn_state_identity_ignores_signature_timestamp_but_tracks_credentials() {

@@ -17,8 +17,15 @@ impl PoolScheduler {
         resources.siwc_without_plan.retain(|id| live_account(id));
         resources.spend_deadlines.retain(|id, _| live_account(id));
         resources
+            .quota_limits
+            .retain(|id, limits| live_account(id) && !limits.is_unlimited());
+        resources
             .quota_references
             .retain(|id, reference| id != &reference.source_account_id && live_account(id));
+        resources.linked_quota_limit_readers.retain(|id, readers| {
+            readers.retain(|reader| id != &reader.source_account_id);
+            live_account(id) && !readers.is_empty()
+        });
 
         let current = &mut self.account_resources;
         for id in current
@@ -34,7 +41,35 @@ impl PoolScheduler {
         let references_changed = self
             .candidates
             .replace_projection(&mut current.quota_references, resources.quota_references);
-        deadline_changed || references_changed
+        let evidence_changed = self.candidates.replace_projection(
+            &mut current.linked_quota_limit_readers,
+            resources.linked_quota_limit_readers,
+        );
+        let limits_changed = self
+            .candidates
+            .replace_projection(&mut current.quota_limits, resources.quota_limits);
+        deadline_changed || references_changed || evidence_changed || limits_changed
+    }
+
+    pub(crate) fn set_account_quota_limits(
+        &mut self,
+        account_id: &str,
+        limits: AccountQuotaLimits,
+    ) -> bool {
+        if self.account_candidate_for_update(account_id).is_none() {
+            return false;
+        }
+        let saved = &mut self.account_resources.quota_limits;
+        let previous = if limits.is_unlimited() {
+            saved.remove(account_id)
+        } else {
+            saved.insert(account_id.to_owned(), limits)
+        };
+        if previous.unwrap_or_default() == limits {
+            return false;
+        }
+        self.candidates.mark_for_rotation(account_id);
+        true
     }
 
     pub fn invalidate_quota_reference_source(&mut self, account_id: &str) -> bool {
@@ -47,7 +82,19 @@ impl PoolScheduler {
             self.candidates.mark_for_rotation(id);
             false
         });
-        references.len() != previous
+        let mut evidence_changed = false;
+        self.account_resources
+            .linked_quota_limit_readers
+            .retain(|id, readers| {
+                let previous = readers.len();
+                readers.retain(|reader| reader.source_account_id != account_id);
+                if readers.len() != previous {
+                    self.candidates.mark_for_rotation(id);
+                    evidence_changed = true;
+                }
+                !readers.is_empty()
+            });
+        references.len() != previous || evidence_changed
     }
 
     pub(crate) fn keep_unknown_quota_affinity(&mut self, candidate_id: &str) {
@@ -114,6 +161,7 @@ impl PoolScheduler {
 
     pub fn remove(&mut self, candidate_id: &str) -> Option<RuntimeCandidate> {
         self.account_resources.spend_deadlines.remove(candidate_id);
+        self.account_resources.quota_limits.remove(candidate_id);
         self.keep_unknown_quota_affinity.remove(candidate_id);
         self.account_resources
             .siwc_without_plan
@@ -121,6 +169,9 @@ impl PoolScheduler {
         self.forget_shared_rate_limits(candidate_id);
         self.invalidate_quota_reference_source(candidate_id);
         self.account_resources.quota_references.remove(candidate_id);
+        self.account_resources
+            .linked_quota_limit_readers
+            .remove(candidate_id);
         let existing = self.candidates.get(candidate_id).cloned()?;
         self.candidate_permission_revisions.remove(candidate_id);
         // The rotation engine retains old leases itself. Retire its identity now,

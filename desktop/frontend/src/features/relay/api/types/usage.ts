@@ -76,7 +76,7 @@ export type CacheAffinityMember = {
 export type CacheAffinityDiagnostics = {
   selection: "preferred" | "warm_alternative" | "other";
   reason: "retained" | "no_binding" | "routing_policy" | "response_owner" | "owner_unavailable" | "recovery_probe" | "parallel_load" | "quota_headroom" | "provider_credits" | "health";
-  ownerBlockReason?: "already_tried" | "not_allowed" | "owner_mismatch" | "disabled" | "draining" | "route_unavailable" | "model_unavailable" | "operation_unavailable" | "auth_required" | "auth_blocked" | "quota_exhausted" | "linked_quota_exhausted" | "rate_limited" | "circuit_open" | "recovery_busy" | "capacity_busy" | null;
+  ownerBlockReason?: "already_tried" | "not_allowed" | "owner_mismatch" | "disabled" | "draining" | "route_unavailable" | "model_unavailable" | "operation_unavailable" | "auth_required" | "auth_blocked" | "quota_exhausted" | "linked_quota_exhausted" | "account_quota_limit" | "rate_limited" | "circuit_open" | "recovery_busy" | "capacity_busy" | null;
   preferred: CacheAffinityMember | null;
   selected: CacheAffinityMember;
   bestQuotaRemainingBasisPoints: number | null;

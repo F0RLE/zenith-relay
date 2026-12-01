@@ -124,6 +124,7 @@ pub(super) fn account_record() -> LocalAccountRecord {
         image_pool_enabled: false,
         provider_family: Some("openai".into()),
         purchase_cost_micro_usd: None,
+        quota_limits: Default::default(),
         recovery: None,
         wire_api: WireApi::Responses,
         models: Vec::new(),

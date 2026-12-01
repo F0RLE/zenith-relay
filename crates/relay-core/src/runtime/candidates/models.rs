@@ -34,15 +34,10 @@ impl GatewayRuntime {
             plan.as_deref(),
             !account.images_only,
         );
-        let published_models = catalog.model_ids().collect::<Vec<_>>();
-        candidate.models = published_models
-            .iter()
-            .copied()
-            .map(str::to_owned)
-            .collect();
-        candidate.native_images = catalog.native_images;
-        // Publish both projections from the same inventory under the scheduler lock.
-        crate::poison::mutex(&self.model_state.registry).replace(account_id, published_models);
+        catalog.publish(
+            &mut candidate,
+            &mut crate::poison::mutex(&self.model_state.registry),
+        );
         drop(inventory);
         if changed {
             // Inventory changes revoke pending leases, including image sends.

@@ -9,12 +9,10 @@ import { Button, Dialog, OptionMenu, Tabs, ToggleSwitch } from "./Ui";
 import { toggle } from "../../../../../../shared/frontend/collectionHelpers";
 import type { PoolMember } from "../poolHelpers";
 import { groupModels, modelIdKey } from "../../../../../../shared/frontend/modelCatalog";
+import { modelSelectionPayload } from "../../../../../../shared/frontend/modelSelection";
 import { memberModelCatalog, orderModelIdsBySnapshot } from "../modelCatalogSnapshot";
 import { useRelayState } from "../state/RelayStateProvider";
-import {
-  modelSelectionForMember,
-  modelSelectionPayload,
-} from "./poolMemberEditorModel";
+import { modelSelectionForMember } from "./poolMemberEditorModel";
 
 export function PoolMemberEditor({ member, onClose }: { member: PoolMember; onClose: () => void }) {
   const { t } = useTranslation();

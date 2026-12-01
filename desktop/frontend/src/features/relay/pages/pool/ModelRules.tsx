@@ -12,7 +12,6 @@ import {
   toggleReasoningLevel,
 } from "./modelReasoningPolicy";
 import {
-  clearPendingModelEnabled,
   completeModelDisplayOrder,
   modelSignature,
   modelSpeedTiers,
@@ -20,23 +19,24 @@ import {
   modelShowsReasoningControl,
   normalizeReasoningSelection,
   pendingModelEnabled,
-  reconcilePendingModelEnabled,
   reorderModelGroups,
   supportedReasoningLevels,
 } from "./modelRulesModel";
 import { useRelayState } from "../../state/RelayStateProvider";
+import { clearPendingValues, reconcilePendingValues } from "../../state/pendingValues";
 import { PoolSpeedControl } from "./PoolSpeedControl";
 import { PoolContextControl, type ModelContextPolicy } from "./PoolContextControl";
 import { sameModelContextPolicy } from "./modelContextPolicy";
-import { usePointerDragListeners } from "../../hooks/usePointerDragListeners";
+import { usePointerDragListeners, type PointerDragPosition } from "../../hooks/usePointerDragListeners";
 
-type ModelDragState = {
+type ModelDragItem = {
   kind: "group" | "model";
   id: string;
-  pointerId: number;
-  clientX: number;
-  clientY: number;
 };
+
+type ModelPointerDrag = ModelDragItem & PointerDragPosition;
+
+const DEFAULT_CONTEXT = { mode: "short" } as const satisfies ModelContextPolicy;
 
 export function ModelRulesView() {
   const { t } = useTranslation();
@@ -60,38 +60,13 @@ export function ModelRulesView() {
   const catalogSignature = useMemo(() => modelSignature(models), [models]);
   useEffect(() => {
     setOrderedModels(models);
-  }, [catalogSignature]);
-  useEffect(() => {
-    setPendingEnabled((previousPendingEnabled) => reconcilePendingModelEnabled(previousPendingEnabled, models));
-  }, [catalogSignature]);
-  useEffect(() => {
-    setPendingContext((previous) => {
-      let changed = false;
-      const remaining = { ...previous };
-      for (const model of latestModelsRef.current) {
-        if (contextMutations.current.has(model.id)) continue;
-        const saved = model.contextPolicy ?? { mode: "short" as const };
-        if (remaining[model.id] !== undefined && sameModelContextPolicy(remaining[model.id], saved)) {
-          delete remaining[model.id];
-          changed = true;
-        }
-      }
-      return changed ? remaining : previous;
-    });
-  }, [catalogSignature]);
-  useEffect(() => {
-    setPendingSpeed((previousPendingSpeed) => {
-      let changed = false;
-      const remainingPendingTiers = { ...previousPendingSpeed };
-      for (const model of latestModelsRef.current) {
-        const savedTier = model.speedTier ?? "standard";
-        if (remainingPendingTiers[model.id] !== undefined && remainingPendingTiers[model.id] === savedTier) {
-          delete remainingPendingTiers[model.id];
-          changed = true;
-        }
-      }
-      return changed ? remainingPendingTiers : previousPendingSpeed;
-    });
+    setPendingEnabled((previous) => reconcilePendingValues(previous, models, model => model.enabled));
+    setPendingSpeed((previous) => reconcilePendingValues(previous, latestModelsRef.current, model => model.speedTier ?? "standard"));
+    setPendingContext((previous) => reconcilePendingValues(
+      previous, latestModelsRef.current,
+      model => contextMutations.current.has(model.id) ? undefined : model.contextPolicy ?? DEFAULT_CONTEXT,
+      { matches: sameModelContextPolicy },
+    ));
   }, [catalogSignature]);
   const modelGroups = useMemo(
     () => groupModelSummaries(orderedModels, runtime?.accounts ?? []),
@@ -111,7 +86,15 @@ export function ModelRulesView() {
       { backgroundRefresh: true, uiLock: false },
     ).then((ok) => {
       if (saved || ok) return;
-      setPendingEnabled((previousPendingEnabled) => clearPendingModelEnabled(previousPendingEnabled, model.id, enabled));
+      setPendingEnabled((previous) => clearPendingValues(previous, [model.id], enabled));
+    });
+  };
+  const setModelSpeed = (model: ModelSummary, nextTier: DefaultServiceTier) => {
+    setPendingSpeed((previous) => ({ ...previous, [model.id]: nextTier }));
+    void perform(`model-speed-${model.id}`, () => relayCommands.setModelServiceTier(model.id, nextTier),
+      "feedback.saved", { backgroundRefresh: true, uiLock: false },
+    ).then((ok) => {
+      if (!ok) setPendingSpeed((previous) => clearPendingValues(previous, [model.id], nextTier));
     });
   };
   const persistModelOrder = (orderedModelsToSave: ModelSummary[]) => perform(
@@ -162,33 +145,14 @@ export function ModelRulesView() {
       } finally {
         contextMutations.current.delete(model.id);
         if (!lastSaved) setContextReset((previous) => ({ ...previous, [model.id]: (previous[model.id] ?? 0) + 1 }));
-        const saved = latestModelsRef.current.find((item) => item.id === model.id)?.contextPolicy ?? { mode: "short" };
+        const saved = latestModelsRef.current.find((item) => item.id === model.id)?.contextPolicy ?? DEFAULT_CONTEXT;
         if (!lastSaved || sameModelContextPolicy(saved, submitted)) {
-          setPendingContext((previous) => {
-            if (!sameModelContextPolicy(previous[model.id], submitted)) return previous;
-            const remaining = { ...previous };
-            delete remaining[model.id];
-            return remaining;
-          });
+          setPendingContext((previous) => clearPendingValues(previous, [model.id], submitted, sameModelContextPolicy));
         }
       }
     })();
   };
-  const {
-    dragModelId,
-    dragGroupId,
-    dropModelId,
-    dropGroupId,
-    startPointerDrag,
-    startGroupDrag,
-    startModelDrag,
-    endGroupDrag,
-    hoverGroup,
-    dropGroup,
-    endModelDrag,
-    hoverModel,
-    dropModel,
-  } = useModelRuleDrag({ orderMutationRef: orderMutation, reorderModels, reorderGroups });
+  const { isDragging, dragRowProps } = useModelRuleDrag({ orderMutationRef: orderMutation, reorderModels, reorderGroups });
   const toggleGroup = (groupId: string) => {
     setCollapsedGroups((previousCollapsedGroups) => ({
       ...previousCollapsedGroups,
@@ -209,15 +173,9 @@ export function ModelRulesView() {
             const groupLabel = t(`modelGroups.${group.id}`, { defaultValue: group.label });
             return <tbody key={group.id} id={`model-group-${group.id}`}>
               <tr
-                className={`model-group-row${dragGroupId === group.id ? " model-dragging" : ""}`}
+                className={`model-group-row${isDragging("group", group.id) ? " model-dragging" : ""}`}
                 data-group-id={group.id}
-                data-drop-target={dropGroupId === group.id ? "true" : undefined}
-                draggable
-                onPointerDown={(event) => startPointerDrag(event, "group", group.id)}
-                onDragStart={(event) => startGroupDrag(event, group.id)}
-                onDragEnd={endGroupDrag}
-                onDragOver={(event) => { event.preventDefault(); hoverGroup(group.id); }}
-                onDrop={() => dropGroup(group.id)}
+                {...dragRowProps("group", group.id)}
               >
                 <th colSpan={2} scope="rowgroup">
                   <span className="model-group-content">
@@ -253,14 +211,8 @@ export function ModelRulesView() {
                   key={model.id}
                   data-model-id={model.id}
                   data-enabled={enabled ? "true" : "false"}
-                  data-drop-target={dropModelId === model.id ? "true" : undefined}
-                  className={dragModelId === model.id ? "model-dragging" : undefined}
-                  draggable
-                  onPointerDown={(event) => startPointerDrag(event, "model", model.id)}
-                  onDragStart={(event) => startModelDrag(event, model.id)}
-                  onDragEnd={endModelDrag}
-                  onDragOver={(event) => { event.preventDefault(); hoverModel(model.id); }}
-                  onDrop={() => dropModel(model.id)}
+                  className={isDragging("model", model.id) ? "model-dragging" : undefined}
+                  {...dragRowProps("model", model.id)}
                 >
                   <td data-column="model">
                     <button
@@ -268,7 +220,6 @@ export function ModelRulesView() {
                       type="button"
                       aria-label={t("models.dragModel", { model: displayName })}
                       data-relay-tooltip={t("models.dragModel", { model: displayName })}
-                      onPointerDown={(event) => startPointerDrag(event, "model", model.id)}
                     >
                       <GripVertical aria-hidden />
                     </button>
@@ -286,30 +237,16 @@ export function ModelRulesView() {
                       tiers={speedTiers}
                       disabled={false}
                       saving={pendingSpeed[model.id] !== undefined && pendingSpeed[model.id] !== model.speedTier}
-                      onChange={(nextTier) => {
-                        setPendingSpeed((previousPendingSpeed) => ({ ...previousPendingSpeed, [model.id]: nextTier }));
-                        void perform(`model-speed-${model.id}`, () => relayCommands.setModelServiceTier(model.id, nextTier),
-                        "feedback.saved",
-                        { backgroundRefresh: true, uiLock: false },
-                        ).then((ok) => {
-                          if (ok) return;
-                          setPendingSpeed((previousPendingSpeed) => {
-                            if (previousPendingSpeed[model.id] !== nextTier) return previousPendingSpeed;
-                            const remainingPendingTiers = { ...previousPendingSpeed };
-                            delete remainingPendingTiers[model.id];
-                            return remainingPendingTiers;
-                          });
-                        });
-                      }} /></div> : null}
+                      onChange={(nextTier) => setModelSpeed(model, nextTier)} /></div> : null}
                     {canEditContext ? <div className="model-rule-setting" data-setting="context">
                       <PoolContextControl
                       className="model-context-toggle"
-                      value={pendingContext[model.id] ?? model.contextPolicy ?? { mode: "short" }}
+                      value={pendingContext[model.id] ?? model.contextPolicy ?? DEFAULT_CONTEXT}
                       maximumTokens={(model.contextWindows ? model.contextWindows.maximumTokens : model.catalogContextLimit) ?? undefined}
                       defaultTokens={model.contextWindows?.defaultTokens ?? undefined}
                       resetRevision={contextReset[model.id] ?? 0}
                       disabled={false}
-                      saving={pendingContext[model.id] !== undefined && !sameModelContextPolicy(pendingContext[model.id], model.contextPolicy ?? { mode: "short" })}
+                      saving={pendingContext[model.id] !== undefined && !sameModelContextPolicy(pendingContext[model.id], model.contextPolicy ?? DEFAULT_CONTEXT)}
                       onChange={(nextPolicy) => setModelContext(model, nextPolicy)}
                     /></div> : null}
                     {hasReasoningModes ? <div className="model-rule-setting" data-setting="reasoning"><IconButton
@@ -346,106 +283,77 @@ function useModelRuleDrag({
   reorderModels: (sourceId: string, targetId: string) => void;
   reorderGroups: (sourceId: string, targetId: string) => void;
 }) {
-  const [dragModelId, setDragModelId] = useState<string | null>(null);
-  const [dragGroupId, setDragGroupId] = useState<string | null>(null);
-  const [dropModelId, setDropModelId] = useState<string | null>(null);
-  const [dropGroupId, setDropGroupId] = useState<string | null>(null);
-  const modelDragRef = useRef<ModelDragState | null>(null);
-  const clearModelDrag = () => {
-    modelDragRef.current = null;
-    setDragModelId(null);
-    setDragGroupId(null);
-    setDropModelId(null);
-    setDropGroupId(null);
+  const [drag, setDrag] = useState<(ModelDragItem & { pointerId?: number }) | null>(null);
+  const [dropId, setDropId] = useState<string | null>(null);
+  const pointerDragRef = useRef<ModelPointerDrag | null>(null);
+  const startDrag = (item: ModelDragItem, pointer: PointerDragPosition | null = null) => {
+    pointerDragRef.current = pointer && { ...item, ...pointer };
+    setDrag(pointer ? { ...item, pointerId: pointer.pointerId } : item);
+    setDropId(null);
   };
-  const updateModelDragAt = (clientX: number, clientY: number) => {
-    const drag = modelDragRef.current;
-    if (!drag) return;
-    const targetElement = document.elementFromPoint(clientX, clientY);
-    if (drag.kind === "group") {
-      const targetId = targetElement?.closest<HTMLElement>("[data-group-id]")?.dataset["groupId"] ?? null;
-      setDropGroupId(targetId && targetId !== drag.id ? targetId : null);
-      setDropModelId(null);
-      return;
-    }
-    const targetId = targetElement?.closest<HTMLElement>("[data-model-id]")?.dataset["modelId"] ?? null;
-    setDropModelId(targetId && targetId !== drag.id ? targetId : null);
-    setDropGroupId(null);
+  const clearDrag = () => {
+    pointerDragRef.current = null;
+    setDrag(null);
+    setDropId(null);
   };
-  const finishModelDragAt = (clientX: number, clientY: number) => {
-    const drag = modelDragRef.current;
-    if (!drag) return;
-    const targetElement = document.elementFromPoint(clientX, clientY);
-    if (drag.kind === "group") {
-      const targetId = targetElement?.closest<HTMLElement>("[data-group-id]")?.dataset["groupId"];
-      if (targetId && targetId !== drag.id) reorderGroups(drag.id, targetId);
-    } else {
-      const targetId = targetElement?.closest<HTMLElement>("[data-model-id]")?.dataset["modelId"];
-      if (targetId && targetId !== drag.id) reorderModels(drag.id, targetId);
+  const targetAt = (item: ModelDragItem, x: number, y: number) => {
+    const attribute = `data-${item.kind}-id`;
+    return document.elementFromPoint(x, y)?.closest(`[${attribute}]`)?.getAttribute(attribute) ?? null;
+  };
+  const hoverTarget = (item: ModelDragItem, targetId: string | null) => {
+    setDropId(targetId === item.id ? null : targetId);
+  };
+  const dropOnTarget = (item: ModelDragItem, targetId: string | null) => {
+    if (targetId && targetId !== item.id) {
+      const reorder = item.kind === "group" ? reorderGroups : reorderModels;
+      reorder(item.id, targetId);
     }
-    clearModelDrag();
+    clearDrag();
   };
   usePointerDragListeners({
-    dragRef: modelDragRef,
-    activeKey: dragModelId ? `model:${dragModelId}` : dragGroupId ? `group:${dragGroupId}` : null,
-    onMove: (_drag, clientX, clientY) => updateModelDragAt(clientX, clientY),
-    onDrop: (_drag, clientX, clientY) => finishModelDragAt(clientX, clientY),
-    onCancel: clearModelDrag,
-  });
-  const startPointerDrag = (event: React.PointerEvent<HTMLElement>, kind: ModelDragState["kind"], draggedItemId: string) => {
-    if (orderMutationRef.current) return;
-    const targetElement = event.target as HTMLElement;
-    if (event.button !== 0 || (targetElement.closest(".pool-speed-control, .pool-context-control, button, input, textarea, a") && !targetElement.closest(".model-rule-drag-handle, .model-group-drag-handle"))) return;
-    event.preventDefault();
-    modelDragRef.current = { kind, id: draggedItemId, pointerId: event.pointerId, clientX: event.clientX, clientY: event.clientY };
-    setDragModelId(kind === "model" ? draggedItemId : null);
-    setDragGroupId(kind === "group" ? draggedItemId : null);
-    setDropModelId(null);
-    setDropGroupId(null);
-  };
-  const startGroupDrag = (event: React.DragEvent<HTMLTableRowElement>, groupId: string) => {
-    if (orderMutationRef.current) {
-      event.preventDefault();
-      return;
-    }
-    event.dataTransfer.effectAllowed = "move";
-    event.dataTransfer.setData("text/plain", `group:${groupId}`);
-    setDragGroupId(groupId);
-    setDropGroupId(null);
-  };
-  const startModelDrag = (event: React.DragEvent<HTMLTableRowElement>, modelId: string) => {
-    // Interactive controls inside a draggable row must keep their normal
-    // click/focus behavior; the row itself is the drag surface.
-    if (orderMutationRef.current || (event.target as HTMLElement).closest(".pool-speed-control, .pool-context-control, button, input, textarea, a")) {
-      event.preventDefault();
-      return;
-    }
-    event.dataTransfer.effectAllowed = "move";
-    event.dataTransfer.setData("text/plain", `model:${modelId}`);
-    setDragModelId(modelId);
-    setDropModelId(null);
-  };
-  return {
-    dragModelId,
-    dragGroupId,
-    dropModelId,
-    dropGroupId,
-    startPointerDrag,
-    startGroupDrag,
-    startModelDrag,
-    endGroupDrag: () => { setDragGroupId(null); setDropGroupId(null); },
-    hoverGroup: (groupId: string) => setDropGroupId(dragGroupId && dragGroupId !== groupId ? groupId : null),
-    dropGroup: (groupId: string) => {
-      if (dragGroupId) reorderGroups(dragGroupId, groupId);
-      setDragGroupId(null);
-      setDropGroupId(null);
+    dragRef: pointerDragRef,
+    activeKey: drag?.pointerId === undefined ? null : `${drag.kind}:${drag.id}:${drag.pointerId}`,
+    onMove: (item, x, y) => {
+      if (item === pointerDragRef.current) hoverTarget(item, targetAt(item, x, y));
     },
-    endModelDrag: () => { setDragModelId(null); setDropModelId(null); },
-    hoverModel: (modelId: string) => setDropModelId(dragModelId && dragModelId !== modelId ? modelId : null),
-    dropModel: (modelId: string) => {
-      if (dragModelId) reorderModels(dragModelId, modelId);
-      setDragModelId(null);
-      setDropModelId(null);
+    onDrop: (item, x, y) => {
+      if (item === pointerDragRef.current) dropOnTarget(item, targetAt(item, x, y));
+    },
+    onCancel: (item) => { if (item === pointerDragRef.current) clearDrag(); },
+  });
+  const isDragControl = (target: EventTarget) => (target as Element)
+    .closest(".pool-speed-control, .pool-context-control, button, input, textarea, a");
+  return {
+    isDragging: (kind: ModelDragItem["kind"], id: string) => drag?.kind === kind && drag.id === id,
+    dragRowProps: (kind: ModelDragItem["kind"], id: string) => {
+      const rowDrag = drag?.kind === kind ? drag : null;
+      return {
+        "data-drop-target": rowDrag && dropId === id ? "true" : undefined,
+        draggable: true,
+        onPointerDown: (event: React.PointerEvent<HTMLTableRowElement>) => {
+          if (orderMutationRef.current || event.button !== 0) return;
+          const isHandle = (event.target as Element).closest(".model-rule-drag-handle, .model-group-drag-handle");
+          if (!isHandle && isDragControl(event.target)) return;
+          event.preventDefault();
+          const { pointerId, clientX, clientY } = event;
+          startDrag({ kind, id }, { pointerId, clientX, clientY });
+        },
+        onDragStart: (event: React.DragEvent<HTMLTableRowElement>) => {
+          if (orderMutationRef.current || (kind === "model" && isDragControl(event.target))) {
+            event.preventDefault();
+            return;
+          }
+          event.dataTransfer.effectAllowed = "move";
+          event.dataTransfer.setData("text/plain", `${kind}:${id}`);
+          startDrag({ kind, id });
+        },
+        onDragOver: (event: React.DragEvent<HTMLTableRowElement>) => {
+          event.preventDefault();
+          if (rowDrag) hoverTarget(rowDrag, id);
+        },
+        onDrop: () => { if (rowDrag) dropOnTarget(rowDrag, id); },
+        onDragEnd: () => { if (rowDrag?.id === id) clearDrag(); },
+      };
     },
   };
 }

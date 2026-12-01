@@ -325,8 +325,14 @@ fn managed_direct_source_catalog_does_not_restore_provider_ultra_default() {
     .unwrap()
     .expect("direct catalog");
 
-    let managed = catalog::build_managed_model_catalog(&home, None, None, &direct).unwrap();
-    let model = &serde_json::from_str::<Value>(&managed).unwrap()["models"][0];
+    let managed = catalog::build_managed_model_catalog(
+        &home,
+        None,
+        None,
+        CodexCatalog::from_fixture_json(&direct).unwrap(),
+    )
+    .unwrap();
+    let model = &managed[0];
 
     assert!(model.get("default_reasoning_level").is_none());
     assert_eq!(

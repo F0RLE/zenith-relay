@@ -131,7 +131,7 @@ export function ConnectionsPage({ onImport }: { onImport: () => void }) {
         />
       ) : null}
       {view === "trash" ? <AccountTrashView /> : null}
-      {view === "proxies" ? <ProxyStorageView revision={proxyRevision} diagnostics={proxyChecks} onImport={() => setDialog("proxyImport")} /> : null}
+      {view === "proxies" ? <ProxyStorageView revision={proxyRevision} diagnostics={proxyChecks} /> : null}
       {view === "automations" ? <AutomationsList onEdit={(task) => { setEditingAutomation(task); setDialog("automation"); }} /> : null}
 
       {dialog === "source" ? <SourceDialog source={editingSource} onClose={() => { setDialog(null); setEditingSource(null); }} /> : null}

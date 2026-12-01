@@ -310,22 +310,18 @@ fn gemini_continuations_keep_the_original_owner_caller_model_and_contents() {
         10
     ));
     let mut request = original.clone();
-    let state = gemini::prepare(&runtime, "key", &request, 10).unwrap();
-    assert!(state.requires_affinity_owner);
+    let mut state = gemini::prepare(&runtime, "key", &request, 10).unwrap();
+    assert!(state.requires_owner);
     assert_eq!(
         runtime
-            .response_affinity_candidate(state.response_affinity_key.as_deref().unwrap(), 10)
+            .response_affinity_candidate(state.affinity_key.as_deref().unwrap(), 10)
             .as_deref(),
         Some("source")
     );
-    assert!(!prepare_response_owner_change(
-        &runtime,
-        "key",
-        &mut request,
-        "model",
-        true,
-        10
-    ));
+    let owner = state.clone();
+    assert!(!state.release_for_handoff(&runtime, "key", &mut request, "model", 10));
+    assert_eq!(state, owner);
+    assert_eq!(request, original);
     assert!(gemini::prepare(&runtime, "another-key", &request, 10).is_err());
     for (field, value) in [
         ("model", json!("other-model")),
@@ -567,17 +563,12 @@ fn owner_change_releases_paired_history_without_rewriting_it() {
             {"type":output_kind, "call_id":"paired", "output":"synthetic result"}
         ]});
         let original = request.clone();
-        let state = prepare_response_continuation(&runtime, "key", &mut request, 10, None).unwrap();
-        assert!(state.response_affinity_key.is_some());
-        assert!(!state.requires_affinity_owner);
-        assert!(prepare_response_owner_change(
-            &runtime,
-            "key",
-            &mut request,
-            "model",
-            state.requires_affinity_owner,
-            10,
-        ));
+        let mut state =
+            prepare_response_continuation(&runtime, "key", &mut request, 10, None).unwrap();
+        assert!(state.affinity_key.is_some());
+        assert!(!state.requires_owner);
+        assert!(state.release_for_handoff(&runtime, "key", &mut request, "model", 10));
+        assert_eq!(state, ContinuationOwnership::default());
         assert_eq!(request, original);
     }
 }
@@ -594,14 +585,14 @@ fn owner_change_cannot_release_opaque_or_unpaired_state_even_with_a_soft_flag() 
             json!({"input":[{"type":"custom_tool_call_output", "call_id":"unpaired", "output":"result"}]}),
         ] {
             let original = request.clone();
-            assert!(!prepare_response_owner_change(
-                &runtime,
-                "key",
-                &mut request,
-                "model",
+            let owner = ContinuationOwnership {
                 requires_owner,
-                10,
-            ));
+                affinity_key: Some("synthetic-owner".into()),
+                has_unpaired_tool_output: has_unpaired_responses_output(&request),
+            };
+            let mut state = owner.clone();
+            assert!(!state.release_for_handoff(&runtime, "key", &mut request, "model", 10));
+            assert_eq!(state, owner);
             assert_eq!(request, original);
         }
     }
@@ -642,14 +633,11 @@ fn owner_change_materializes_native_tool_history_without_resetting_cache_policy(
             "tools":[{"type":"function", "name":"current_tool", "parameters":{"type":"object"}}]
         });
         let original = request.clone();
-        assert!(prepare_response_owner_change(
-            &runtime,
-            "key",
-            &mut request,
-            "model",
-            true,
-            11,
-        ));
+        let mut state =
+            prepare_response_continuation(&runtime, "key", &mut request, 11, None).unwrap();
+        assert!(state.requires_owner);
+        assert!(state.release_for_handoff(&runtime, "key", &mut request, "model", 11));
+        assert_eq!(state, ContinuationOwnership::default());
         let mut expected = original;
         expected
             .as_object_mut()
@@ -711,14 +699,14 @@ fn native_owner_change_keeps_unavailable_foreign_or_unpaired_history_bound() {
     cases.sort_by_key(|(_, _, now, _)| *now);
     for (key, model, now, mut request) in cases {
         let original = request.clone();
-        assert!(!prepare_response_owner_change(
-            &runtime,
-            key,
-            &mut request,
-            model,
-            true,
-            now
-        ));
+        let owner = ContinuationOwnership {
+            requires_owner: true,
+            affinity_key: Some("synthetic-owner".into()),
+            has_unpaired_tool_output: has_unpaired_responses_output(&request),
+        };
+        let mut state = owner.clone();
+        assert!(!state.release_for_handoff(&runtime, key, &mut request, model, now));
+        assert_eq!(state, owner);
         assert_eq!(request, original);
     }
 }
@@ -735,10 +723,10 @@ fn unpaired_outputs_require_their_own_shared_owner() {
         {"type":"function_call_output", "call_id":"current", "output":"new result"}
     ]});
     let state = prepare_response_continuation(&runtime, "key", &mut request, 10, None).unwrap();
-    assert!(state.requires_affinity_owner);
+    assert!(state.requires_owner);
     assert_eq!(
         runtime
-            .response_affinity_candidate(state.response_affinity_key.as_deref().unwrap(), 10)
+            .response_affinity_candidate(state.affinity_key.as_deref().unwrap(), 10)
             .as_deref(),
         Some("other-source")
     );
@@ -764,8 +752,8 @@ fn paired_results_prefer_the_first_known_route_but_never_override_the_predecesso
     let state = prepare_response_continuation(&runtime, "key", &mut request, 10, None).unwrap();
     assert_eq!(
         state,
-        ContinuationState {
-            response_affinity_key: runtime.tool_call_affinity_key("key", "first-known"),
+        ContinuationOwnership {
+            affinity_key: runtime.tool_call_affinity_key("key", "first-known"),
             ..Default::default()
         }
     );
@@ -779,9 +767,9 @@ fn paired_results_prefer_the_first_known_route_but_never_override_the_predecesso
     let state = prepare_response_continuation(&runtime, "key", &mut request, 10, None).unwrap();
     assert_eq!(
         state,
-        ContinuationState {
-            response_affinity_key: runtime.response_affinity_key(Some(predecessor)),
-            requires_affinity_owner: true,
+        ContinuationOwnership {
+            affinity_key: runtime.response_affinity_key(Some(predecessor)),
+            requires_owner: true,
             has_unpaired_tool_output: true,
         }
     );
@@ -803,7 +791,7 @@ fn tool_schema_examples_do_not_establish_or_require_ownership() {
     request["tools"][0]["parameters"]["examples"] = request["input"].clone();
     request["input"] = json!([{"role":"user", "content":"Inspect the provided example"}]);
     let state = prepare_response_continuation(&runtime, "key", &mut request, 10, None).unwrap();
-    assert!(!state.requires_affinity_owner);
+    assert!(!state.requires_owner);
 }
 
 #[test]
@@ -818,7 +806,7 @@ fn ownership_validation_checks_tool_outputs_beyond_sixteen_items() {
     assert!(
         !prepare_response_continuation(&runtime, "key", &mut complete, 10, None)
             .unwrap()
-            .requires_affinity_owner
+            .requires_owner
     );
     input.push(json!({"type":"function_call_output", "call_id":"unknown", "output":"value"}));
     let mut incomplete = json!({"input":input});

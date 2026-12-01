@@ -818,9 +818,57 @@ async fn concurrent_access_reads_share_one_discovery_and_publish_inventory() {
             .len(),
         2 + crate::account_image_models(OAuthClientKind::ExcelBps).count()
     );
-    assert!(runtime.basis_points_reasoning_available("account-1", "gpt-new", "max"));
-    assert!(!runtime.basis_points_reasoning_available("account-1", "gpt-new", "medium"));
-    assert!(runtime.basis_points_reasoning_available("unrelated-source", "gpt-new", "medium"));
+    let access = runtime.fresh_basis_points_access("account-1").unwrap();
+    assert!(Arc::ptr_eq(
+        &access,
+        &runtime.fresh_basis_points_access("account-1").unwrap(),
+    ));
+}
+
+#[tokio::test]
+async fn catalog_reasoning_uses_fresh_exact_model_access() {
+    let server = AccessServer::start(
+        json!([
+            {"id":"gpt-test","efforts":[{"value":"xhigh"}]},
+            {"id":"gpt-empty","efforts":[]},
+            {"id":"gpt-implicit"}
+        ]),
+        false,
+    )
+    .await;
+    let runtime = runtime(&server).await;
+    let key = runtime.authenticate_secret("local-secret").unwrap();
+    let supports = |model: &str, effort: &str| {
+        runtime
+            .client_catalog_routes(&key, model, WireApi::Responses, true, None)
+            .any(|route| route.reasoning(&runtime).supports(effort))
+    };
+
+    assert!(!supports("gpt-test", "max"));
+    runtime
+        .prepare_basis_points_authorization("account-1")
+        .await
+        .unwrap();
+    assert!(supports("gpt-test", "max"));
+    assert!(!supports("gpt-test", "medium"));
+    assert!(!supports("gpt-empty", "max"));
+    assert!(supports("gpt-implicit", "medium"));
+    assert!(!supports("gpt-missing", "max"));
+
+    let snapshot = runtime.basis_points_model_snapshot();
+    assert!(snapshot.model_available("account-1", " GPT-TEST "));
+    assert!(!snapshot.model_available("account-1", "gpt-test-other"));
+    assert!(snapshot.model_available("unrelated-source", "gpt-test"));
+
+    expire_access(&runtime);
+    assert!(!supports("gpt-test", "max"));
+    assert!(!supports("gpt-implicit", "medium"));
+    assert!(
+        !runtime
+            .basis_points_model_snapshot()
+            .model_available("account-1", "gpt-test")
+    );
+    assert_eq!(server.state.access_requests.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -908,8 +956,24 @@ async fn failed_refresh_hides_stale_access_preserves_inventory_and_respects_retr
         .prepare_basis_points_authorization("account-1")
         .await
         .unwrap();
-    expire_access(&runtime);
     let key = runtime.authenticate_secret("local-secret").unwrap();
+    let resolve = || {
+        runtime.resolve_visible_model(&key, "gpt-test", &[WireApi::Responses], current_time_ms())
+    };
+    assert_eq!(resolve().as_deref(), Some("gpt-test"));
+    assert_eq!(
+        runtime
+            .resolve_visible_account_model(&key, "gpt-test")
+            .as_deref(),
+        Some("gpt-test")
+    );
+    expire_access(&runtime);
+    assert!(resolve().is_none());
+    assert!(
+        runtime
+            .resolve_visible_account_model(&key, "gpt-test")
+            .is_none()
+    );
     assert!(runtime.visible_account_models(&key).is_empty());
     server.reply_with(StatusCode::TOO_MANY_REQUESTS, json!({"error":"synthetic"}));
     let reads = futures_util::future::join_all(

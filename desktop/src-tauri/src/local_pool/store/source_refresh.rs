@@ -76,6 +76,10 @@ impl SourceRefreshFence {
             0,
         )
     }
+
+    pub(crate) fn conflict() -> LocalPoolError {
+        LocalPoolError::new(ErrorCode::Conflict, "source changed during refresh")
+    }
 }
 impl SourceRefreshRevisions {
     pub(super) fn validate(&self, sources: &[ProviderSourceRecord]) -> Result<()> {
@@ -155,10 +159,7 @@ impl LocalPoolStore {
     }
     pub(crate) fn ensure_source_refresh_current(&self, fence: &SourceRefreshFence) -> Result<()> {
         if self.source_refresh_revisions.sources.get(&fence.source_id) != Some(&fence.revision) {
-            return Err(LocalPoolError::new(
-                ErrorCode::Conflict,
-                "source changed during refresh",
-            ));
+            return Err(SourceRefreshFence::conflict());
         }
         Ok(())
     }
@@ -170,6 +171,19 @@ impl LocalPoolStore {
         self.ensure_source_refresh_current(fence)?;
         self.source(&fence.source_id)
             .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "source not found"))
+    }
+
+    /// Catalog discovery can normalize the endpoint without advancing the revision.
+    pub(crate) fn source_at_refresh_endpoint(
+        &self,
+        fence: &SourceRefreshFence,
+        expected_base_url: &str,
+    ) -> Result<&ProviderSourceRecord> {
+        let source = self.source_at_refresh_fence(fence)?;
+        if source.base_url != expected_base_url {
+            return Err(SourceRefreshFence::conflict());
+        }
+        Ok(source)
     }
 
     pub(crate) fn invalidate_source_refresh(&mut self, source_id: &str) -> Result<()> {

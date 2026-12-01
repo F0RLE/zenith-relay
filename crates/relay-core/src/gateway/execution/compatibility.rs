@@ -1,9 +1,7 @@
 use crate::gateway::request::{ServiceTierPolicy, candidate_protocols, requested_reasoning_effort};
 use crate::protocol::message_threads::MessageThread;
 use crate::runtime::{AccountTransport, AuthenticatedKey, DefaultServiceTier, ExecutorRoute};
-use crate::{
-    AdapterError, AdapterRequestContext, CapabilityStatus, GatewayRuntime, ProtocolFeature, WireApi,
-};
+use crate::{AdapterError, AdapterRequestContext, GatewayRuntime, ProtocolFeature, WireApi};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
@@ -96,16 +94,17 @@ pub(in crate::gateway) fn incompatible_routes(
                 runtime.validate_continuation_route(&route, &key.id, request, now_ms)?;
                 runtime.validate_key_upstream_protocol(key, &route, request, now_ms)?;
             }
-            let capability = runtime
+            let projection = runtime
                 .model_capabilities(&route.source_model)
-                .for_route(route.route_capability.as_ref());
+                .project_route(route.route_capability.as_ref());
+            let capability = &projection.capabilities;
             route
                 .adapter
-                .validate_model_controls(client, request, &capability)?;
+                .validate_model_controls(client, request, capability)?;
             let selected = tier_policy.validate_route(&route)?;
             if route.account_transport == AccountTransport::ExcelBasisPoints
                 && let Some(error) =
-                    basis_points_route_error(request, stream, tier_policy, selected)
+                    basis_points_admission_error(request, tier_policy, selected, false)
             {
                 return Err(error);
             }
@@ -128,8 +127,6 @@ pub(in crate::gateway) fn incompatible_routes(
                 // Allowing parallel calls does not require the model to
                 // produce them. The adapter owns representation of this
                 // permission and enforcement of an explicit single-call limit.
-                let supported =
-                    capability.protocol_features_for_route(route.route_capability.as_ref());
                 if client == WireApi::Messages
                     && route.adapter.is_passthrough()
                     && capability.interleaved_system == Some(false)
@@ -144,7 +141,7 @@ pub(in crate::gateway) fn incompatible_routes(
                 }
                 if let Some(feature) = features
                     .iter()
-                    .find(|feature| supported.get(feature) == Some(&CapabilityStatus::Unsupported))
+                    .find(|&&feature| projection.is_unsupported(feature))
                 {
                     return Err(AdapterError::parameter_unsupported_for(match feature {
                         ProtocolFeature::Streaming => "stream",
@@ -200,7 +197,7 @@ pub(in crate::gateway) fn incompatible_routes(
                     response_scope: &route.candidate_id,
                     response_id_seed: "admission",
                 },
-                &capability,
+                capability,
             )?;
             if route.account_transport == AccountTransport::Siwc {
                 crate::providers::chatgpt::validate_siwc_client_request(prepared.upstream_body())?;
@@ -236,30 +233,9 @@ pub(in crate::gateway) fn incompatible_routes(
     (excluded, admitted, last_error)
 }
 
-pub(super) fn basis_points_route_error(
-    request: &Value,
-    _stream: bool,
-    tier_policy: &ServiceTierPolicy,
-    selected_tier: DefaultServiceTier,
-) -> Option<AdapterError> {
-    if tier_policy.rejects_basis_points_client_speed()
-        || selected_tier != DefaultServiceTier::Standard
-    {
-        return Some(AdapterError::parameter_unsupported_for("service_tier"));
-    }
-    super::basis_points::output_format_error(request)
-}
-
-/// Shared pre-dispatch rejection for a Basis Points account.
-///
-/// An unsupported account endpoint wins over a request the transport cannot
-/// carry. The Basis Points adapter translates the Responses Lite item-level
-/// tool catalog locally; callers keep that body normalization but do not
-/// forward the Lite transport header. Callers still decide whether to skip
-/// the candidate or stop the request.
+/// Reject an unsupported account endpoint before checking the request shape.
 pub(super) fn basis_points_admission_error(
     request: &Value,
-    stream: bool,
     tier_policy: &ServiceTierPolicy,
     selected_tier: DefaultServiceTier,
     rejected_endpoint: bool,
@@ -267,7 +243,12 @@ pub(super) fn basis_points_admission_error(
     if rejected_endpoint {
         return Some(AdapterError::parameter_unsupported_for("endpoint"));
     }
-    basis_points_route_error(request, stream, tier_policy, selected_tier)
+    if tier_policy.rejects_basis_points_client_speed()
+        || selected_tier != DefaultServiceTier::Standard
+    {
+        return Some(AdapterError::parameter_unsupported_for("service_tier"));
+    }
+    super::basis_points::output_format_error(request)
 }
 
 fn requested_features(request: &Value, stream: bool) -> Vec<ProtocolFeature> {
@@ -538,53 +519,42 @@ mod tests {
     #[test]
     fn basis_points_output_format_is_checked_before_admission() {
         let tier = ServiceTierPolicy::pool_owned(&json!({}));
-        for stream in [false, true] {
-            assert!(
-                basis_points_route_error(
-                    &json!({"text":{"format":{"type":"json_object"}}}),
-                    stream,
-                    &tier,
-                    DefaultServiceTier::Standard,
-                )
-                .is_none()
-            );
-        }
+        let check = |request: &Value| {
+            basis_points_admission_error(request, &tier, DefaultServiceTier::Standard, false)
+        };
+        assert!(check(&json!({"text":{"format":{"type":"json_object"}}})).is_none());
         let mut request = json!({"text":{"format":{
             "type":"json_schema","name":"command_review","strict":false,
             "schema":{"type":"object","properties":{"approved":{"type":"boolean"}},
                 "required":["approved"],"additionalProperties":false}
         }}});
-        for stream in [false, true] {
-            assert!(
-                basis_points_route_error(&request, stream, &tier, DefaultServiceTier::Standard)
-                    .is_none()
-            );
-        }
+        assert!(check(&request).is_none());
         request["relay_bps_output_validation"] = json!(false);
         assert_eq!(
-            basis_points_route_error(&request, false, &tier, DefaultServiceTier::Standard)
-                .and_then(|error| error.parameter()),
+            check(&request).and_then(|error| error.parameter()),
             Some("text.format")
         );
         request["relay_bps_output_validation"] = json!(true);
-        assert!(
-            basis_points_route_error(&request, false, &tier, DefaultServiceTier::Standard)
-                .is_none()
-        );
+        assert!(check(&request).is_none());
         request["text"]["format"]["strict"] = json!(true);
         assert_eq!(
-            basis_points_route_error(&request, false, &tier, DefaultServiceTier::Standard)
-                .and_then(|error| error.parameter()),
+            check(&request).and_then(|error| error.parameter()),
             Some("text.format.strict")
         );
-        assert!(
-            basis_points_route_error(
-                &json!({"text":{"format":{"type":"text"}}}),
-                false,
-                &tier,
-                DefaultServiceTier::Standard,
-            )
-            .is_none()
+        assert!(check(&json!({"text":{"format":{"type":"text"}}})).is_none());
+    }
+
+    #[test]
+    fn basis_points_checks_the_endpoint_before_speed_and_format() {
+        let request = json!({
+            "service_tier": "priority",
+            "text": {"format": {"type": "unsupported"}}
+        });
+        let tier = ServiceTierPolicy::pool_owned(&request);
+        assert_eq!(
+            basis_points_admission_error(&request, &tier, DefaultServiceTier::Fast, true)
+                .and_then(|error| error.parameter()),
+            Some("endpoint")
         );
     }
 
@@ -592,22 +562,22 @@ mod tests {
     fn basis_points_rejects_unverified_speed_but_keeps_images_and_tool_bridge_eligible() {
         let implicit = ServiceTierPolicy::pool_owned(&json!({}));
         assert!(
-            basis_points_route_error(
+            basis_points_admission_error(
                 &json!({"input": "hello"}),
-                false,
                 &implicit,
                 DefaultServiceTier::Standard,
+                false,
             )
             .is_none()
         );
         for tier in ["auto", "default", "standard"] {
             let ordinary = ServiceTierPolicy::pool_owned(&json!({"service_tier": tier}));
             assert!(
-                basis_points_route_error(
+                basis_points_admission_error(
                     &json!({"input": "hello"}),
-                    false,
                     &ordinary,
                     DefaultServiceTier::Standard,
+                    false,
                 )
                 .is_none(),
                 "{tier}"
@@ -616,40 +586,40 @@ mod tests {
 
         let explicit_speed = ServiceTierPolicy::pool_owned(&json!({"service_tier": "priority"}));
         assert_eq!(
-            basis_points_route_error(
+            basis_points_admission_error(
                 &json!({"input": "hello"}),
-                false,
                 &explicit_speed,
                 DefaultServiceTier::Standard,
+                false,
             )
             .and_then(|error| error.parameter()),
             Some("service_tier")
         );
         assert_eq!(
-            basis_points_route_error(
+            basis_points_admission_error(
                 &json!({"input": "hello"}),
-                false,
                 &implicit,
                 DefaultServiceTier::Fast,
+                false,
             )
             .and_then(|error| error.parameter()),
             Some("service_tier")
         );
-        assert!(basis_points_route_error(
+        assert!(basis_points_admission_error(
             &json!({
                 "input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]}]
             }),
-            false,
             &implicit,
             DefaultServiceTier::Standard,
+            false,
         )
         .is_none());
         assert!(
-            basis_points_route_error(
+            basis_points_admission_error(
                 &json!({"tools": [{"type": "function", "name": "lookup"}]}),
-                false,
                 &implicit,
                 DefaultServiceTier::Standard,
+                false,
             )
             .is_none()
         );

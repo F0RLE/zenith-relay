@@ -17,7 +17,7 @@ mod entry;
 
 pub use entry::{
     apply_codex_ultra_from_official_model, normalize_codex_catalog_priorities,
-    normalize_upstream_codex_catalog_entry, routed_codex_catalog_entry,
+    normalize_upstream_codex_catalog_entry, official_codex_ultra_rows, routed_codex_catalog_entry,
 };
 
 /// Publish a routed model's known maximum without borrowing Codex's defaults.

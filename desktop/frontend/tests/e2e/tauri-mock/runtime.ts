@@ -1,4 +1,4 @@
-import type { AccountSummary, PoolRotationView, PoolRoutingEdit, PoolRoutingPolicy, ProxyPoolEntry, SourceStats, SourceProtocolBinding, SourceProtocolConfig, ToolPolicy, UsageQuery, UsageTotals } from "../../../src/features/relay/api/types";
+import type { AccountQuotaLimitUpdate, AccountSummary, PoolRotationView, PoolRoutingEdit, PoolRoutingPolicy, ProxyPoolEntry, SourceStats, SourceProtocolBinding, SourceProtocolConfig, ToolPolicy, UsageQuery, UsageTotals } from "../../../src/features/relay/api/types";
 import type { MockOptions } from "./options";
 
 // Playwright serializes this function into a fresh browser context. Keep its
@@ -333,6 +333,22 @@ export function initializeTauriMock(input: MockOptions) {
           : [],
     };
     const localRuntime = { ...runtimeData, weeklyCapacityRevision: 0, gateway: { ...runtimeData.gateway, poolRotation: { preset: "recommended", memberOrder: [] } as PoolRotationView } };
+    if (input.accountQuotaLimitControls) {
+      for (const saved of localRuntime.accounts) {
+        const linked = saved.oauthClientKind === "siwc" && saved.routeGroupId
+          ? localRuntime.accounts.filter(reader => reader.routeGroupId === saved.routeGroupId && reader.authState.state === "active")
+          : [];
+        const reader = linked.find(item => item.oauthClientKind === "excel_bps")
+          ?? linked.find(item => item.oauthClientKind === "codex") ?? saved;
+        saved.quotaLimitControls = (["primary", "secondary"] as const).flatMap(slot => {
+          const reading = reader.quota[slot];
+          if (reading?.availableBasisPoints == null) return [];
+          const window = reading.windowMinutes === 300 ? "five_hours" : reading.windowMinutes === 10_080 ? "week" : null;
+          return window ? [{ slot, window, basisPoints: 10_000, confirmedUntilMs: quotaNowMs + 20 * 60_000 }] : [];
+        });
+        if (reader !== saved && saved.quotaLimitControls.length) saved.quotaLimitSourceAccountId = reader.id;
+      }
+    }
     const refreshRotationView = () => {
       const policy = localRuntime.gateway.poolRouting;
       const limited = policy.members.some((member) => member.maxConcurrency !== 0);
@@ -795,7 +811,6 @@ export function initializeTauriMock(input: MockOptions) {
             refreshGatewayModels(localRuntime);
             return null;
           }
-          case "test_local_source": return structuredClone(source);
           case "refresh_local_source_data":
             if (input.sourceRefreshError) throw { code: "upstream_error", message: "Source models unavailable" };
             return { sourceId: args.sourceId, status: "complete", addedModels: 0, removedModels: 0 };
@@ -868,6 +883,20 @@ export function initializeTauriMock(input: MockOptions) {
             if (target && request.allowedModels) target.allowedModels = request.allowedModels;
             if (target && request.excludedModels) target.excludedModels = request.excludedModels;
             refreshGatewayModels(localRuntime);
+            return null;
+          }
+          case "update_local_account_quota_limit": {
+            const { accountId, window, basisPoints, expectedBasisPoints, expectedQuotaSourceAccountId } = args.input as AccountQuotaLimitUpdate;
+            const target = localRuntime.accounts.find(item => item.id === accountId && !item.routeInactive);
+            const limit = target?.quotaLimitControls?.find(item => item.window === window);
+            if (!limit || limit.basisPoints !== expectedBasisPoints || input.accountQuotaLimitSaveError) {
+              throw { code: "conflict", message: "Account quota limit changed" };
+            }
+            if (basisPoints < 10_000 && (limit.basisPoints === 10_000 || expectedQuotaSourceAccountId !== undefined)
+                && expectedQuotaSourceAccountId !== target?.quotaLimitSourceAccountId) {
+              throw { code: "conflict", message: "Account quota source changed" };
+            }
+            limit.basisPoints = basisPoints;
             return null;
           }
           case "set_local_account_enabled": {

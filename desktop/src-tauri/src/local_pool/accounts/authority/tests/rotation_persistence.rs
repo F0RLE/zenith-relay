@@ -1,6 +1,6 @@
 use super::*;
 use crate::local_pool::accounts::oauth::OAuthClientKind;
-use zenith_relay_core::accounts::ReauthReason;
+use zenith_relay_core::accounts::{ReauthReason, TokenSet};
 
 #[derive(Clone, Copy)]
 enum Outage {
@@ -54,6 +54,50 @@ fn restore_storage(backend: &MemorySecrets) {
     backend.fail_primary_save.store(false, Ordering::SeqCst);
     backend.fail_save.store(false, Ordering::SeqCst);
     backend.fail_load.store(false, Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn persisted_tokens_keep_the_winning_version_even_after_a_clock_rollback() {
+    let root = temp_root("token-persistence-version");
+    let store = CredentialStore::new(Arc::new(MemorySecrets::default()));
+    let metadata = Arc::new(CaptureMetadata::default());
+    let persistence = credential_persistence(store.clone(), metadata.clone(), root.clone());
+    let current = TokenSet::new("committed-access", None, None, None, 100, 7).unwrap();
+    let initial = expired_credentials().with_token_set(&current).unwrap();
+    let account_id = initial.local_account_id();
+
+    for (generation, issued_at_ms, replace) in [
+        (6, 900, false),
+        (7, 99, false),
+        (7, 100, false),
+        (7, 101, true),
+        (8, 50, true),
+    ] {
+        store.save(&initial).unwrap();
+        let candidate = TokenSet::new(
+            "candidate-access",
+            None,
+            None,
+            None,
+            issued_at_ms,
+            generation,
+        )
+        .unwrap();
+        persistence.persist(account_id, &candidate).await.unwrap();
+        let expected = if replace { &candidate } else { &current };
+        let saved = store.require(account_id).unwrap().to_token_set().unwrap();
+        assert_eq!(saved.version(), expected.version());
+        assert_eq!(saved.access_token(), expected.access_token());
+        assert_eq!(
+            metadata.generations.lock().unwrap().last(),
+            Some(&(
+                account_id.to_owned(),
+                expected.generation(),
+                expected.issued_at_ms(),
+            ))
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

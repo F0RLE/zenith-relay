@@ -1,14 +1,15 @@
 use super::super::{
-    continuation::recover_stale_tool_history,
+    continuation::{ContinuationOwnership, recover_stale_tool_history},
     errors::ResponsesItemId,
     now_ms,
     request::{has_unpaired_responses_output, repair_legacy_responses_call_ids},
 };
+use crate::WireApi;
 use crate::protocol::{
     previous_response_id, remove_item_prefixed_message_ids, repair_call_prefixed_function_item_ids,
     repair_custom_tool_item_ids, repair_tool_search_item_ids,
 };
-use crate::runtime::{CandidateLease, GatewayRuntime};
+use crate::runtime::{AuthenticatedKey, CandidateLease, GatewayRuntime};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -23,7 +24,7 @@ pub(in crate::gateway) struct AttemptRepairs {
     pub(super) legacy_call_id: bool,
     pub(in crate::gateway) model_switch_reset: bool,
     pub(super) stale_tool_history: bool,
-    pub(in crate::gateway) quota_yield: bool,
+    pub(super) quota_yield_checked: bool,
     pub(super) encrypted_context: bool,
     /// Temporary binding for a cleanup retry when there is no response ID.
     pub(super) encrypted_context_repair_key: Option<String>,
@@ -35,21 +36,38 @@ pub(in crate::gateway) enum HistoryStream {
 }
 
 impl AttemptRepairs {
+    pub(in crate::gateway) fn try_quota_handoff(
+        &mut self,
+        runtime: &GatewayRuntime,
+        key: &AuthenticatedKey,
+        (model, protocols): (&str, &[WireApi]),
+        tried: &HashSet<String>,
+        owner: &mut ContinuationOwnership,
+        request: &mut Value,
+    ) {
+        // Do not reevaluate after retry or transport fallback, even if the
+        // first quota check did not move this request.
+        if !std::mem::replace(&mut self.quota_yield_checked, true)
+            && owner.quota_prefers_another_owner(runtime, key, model, protocols, tried)
+        {
+            owner.release_for_handoff(runtime, &key.id, request, model, now_ms());
+        }
+    }
+
     pub(in crate::gateway) fn repair_legacy_tool_links(
         &mut self,
         request: &mut Value,
         upstream_rejected_links: impl FnOnce() -> bool,
-        has_unpaired_tool_output: &mut bool,
-        requires_affinity_owner: &mut bool,
+        ownership: &mut ContinuationOwnership,
     ) -> bool {
         if !apply_once(&mut self.legacy_call_id, || {
             upstream_rejected_links() && repair_legacy_responses_call_ids(request)
         }) {
             return false;
         }
-        *has_unpaired_tool_output = has_unpaired_responses_output(request);
-        *requires_affinity_owner =
-            previous_response_id(request).is_some() || *has_unpaired_tool_output;
+        ownership.has_unpaired_tool_output = has_unpaired_responses_output(request);
+        ownership.requires_owner =
+            previous_response_id(request).is_some() || ownership.has_unpaired_tool_output;
         true
     }
 
@@ -167,28 +185,26 @@ mod tests {
             {"type":"function_call_output","output":"result"}
         ]});
         let mut request = legacy.clone();
-        let mut has_unpaired_tool_output = true;
-        let mut requires_affinity_owner = true;
-        assert!(!repairs.repair_legacy_tool_links(
-            &mut request,
-            || false,
-            &mut has_unpaired_tool_output,
-            &mut requires_affinity_owner,
-        ));
+        let expected_owner = ContinuationOwnership {
+            affinity_key: Some("response-owner".into()),
+            requires_owner: true,
+            has_unpaired_tool_output: true,
+        };
+        let mut ownership = expected_owner.clone();
+        assert!(!repairs.repair_legacy_tool_links(&mut request, || false, &mut ownership));
         assert_eq!(request, legacy);
-        assert!(has_unpaired_tool_output);
-        assert!(requires_affinity_owner);
+        assert_eq!(ownership, expected_owner);
 
-        assert!(repairs.repair_legacy_tool_links(
-            &mut request,
-            || true,
-            &mut has_unpaired_tool_output,
-            &mut requires_affinity_owner,
-        ));
+        assert!(repairs.repair_legacy_tool_links(&mut request, || true, &mut ownership));
         let call_id = request["input"][0]["call_id"].as_str().unwrap();
         assert_eq!(request["input"][1]["call_id"], call_id);
-        assert!(!has_unpaired_tool_output);
-        assert!(requires_affinity_owner);
+        assert_eq!(
+            ownership,
+            ContinuationOwnership {
+                has_unpaired_tool_output: false,
+                ..expected_owner
+            }
+        );
 
         let mut request = legacy.clone();
         let mut checked_again = false;
@@ -198,8 +214,7 @@ mod tests {
                 checked_again = true;
                 true
             },
-            &mut has_unpaired_tool_output,
-            &mut requires_affinity_owner,
+            &mut ownership,
         ));
         assert!(
             !checked_again,

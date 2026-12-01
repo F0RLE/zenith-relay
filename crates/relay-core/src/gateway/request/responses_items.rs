@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
@@ -22,6 +22,35 @@ pub(in crate::gateway) fn responses_item_has_ciphertext(item_value: Option<&Valu
         None | Some(Value::Null) => false,
         Some(_) => true,
     }
+}
+
+/// Remove the ciphertext and its bound Responses item ID together.
+pub(in crate::gateway) fn remove_reasoning_ciphertext(item: &mut Map<String, Value>) {
+    item.remove("encrypted_content");
+    item.remove("id");
+}
+
+/// Keep visible history without its ciphertext-bound identity. The caller
+/// decides when it is safe to discard the ciphertext.
+pub(in crate::gateway) fn keep_visible_reasoning(item: &mut Value) -> bool {
+    let Some(item) = item.as_object_mut() else {
+        return false;
+    };
+    let visible = ["summary", "content"].into_iter().any(|field| {
+        item.get(field)
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.trim().is_empty())
+                })
+            })
+    });
+    if visible {
+        remove_reasoning_ciphertext(item);
+    }
+    visible
 }
 
 /// Borrow the call and result IDs from one walk of the Responses envelopes.

@@ -49,6 +49,8 @@ export type {
 export type {
   TrashedAccountSummary,
   AccountSummary,
+  AccountQuotaLimitControl,
+  AccountQuotaLimitUpdate,
   AccountEconomics,
   RevealedAccountIdentity,
   AccountLoginDetails,

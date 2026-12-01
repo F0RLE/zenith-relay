@@ -99,7 +99,7 @@ pub(super) async fn dispatch_account_attempt(
         reasoning_effort,
         mut tool_use,
     } = prepared;
-    let response_affinity_key = continuation.response_affinity_key.as_deref();
+    let response_affinity_key = continuation.ownership.affinity_key.as_deref();
     let mut body_preparation = TextPreparation::new(preparation_started, &mut preparation);
     let (upstream_body, request_body, discovery_session, attachment_owner, bps_catalog) =
         match payload {

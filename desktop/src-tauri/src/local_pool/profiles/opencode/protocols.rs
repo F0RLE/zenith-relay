@@ -3,7 +3,6 @@ use super::*;
 mod merge;
 use merge::{existing_protocol, merge_groups, provider_with_models};
 use std::collections::BTreeMap;
-use zenith_relay_core::protocol::ModelProtocolRoute;
 
 pub(super) const GROUPS: [(WireApi, &str, &str); 4] = [
     (
@@ -57,19 +56,11 @@ pub(super) fn managed_model(value: &Value) -> bool {
     model_selection(value).is_some_and(|(provider, _)| managed_id(provider))
 }
 
-pub(super) fn supports_streaming(route: &ModelProtocolRoute) -> bool {
-    SourceAdapter::between(route.client_wire_api, route.upstream_wire_api).is_some()
-        && route
-            .features
-            .get(&zenith_relay_core::ProtocolFeature::Streaming)
-            != Some(&zenith_relay_core::CapabilityStatus::Unsupported)
-}
-
 fn supports(model: &ModelSummary, protocol: WireApi) -> bool {
     model
         .protocol_routes
         .iter()
-        .any(|route| route.client_wire_api == protocol && supports_streaming(route))
+        .any(|route| route.client_wire_api == protocol && route.supports_streaming())
 }
 
 /// The client protocol reaches the provider without a bridge.
@@ -77,7 +68,7 @@ fn native(model: &ModelSummary, protocol: WireApi) -> bool {
     model.protocol_routes.iter().any(|route| {
         route.client_wire_api == protocol
             && route.upstream_wire_api == protocol
-            && supports_streaming(route)
+            && route.supports_streaming()
     })
 }
 

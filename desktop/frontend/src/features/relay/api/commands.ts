@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import type { NativeMessages } from "../../../i18n/presentation";
 import type {
   TrashedAccountSummary,
+  AccountQuotaLimitUpdate,
   AccountExportInput,
   AccountExportResult,
   AccountLoginDetails,
@@ -141,7 +142,6 @@ export const relayCommands = {
   rotateSourceKey: (sourceId: string, apiKey: string) => invoke<void>("rotate_local_source_key", { sourceId, apiKey }),
   setSourceEnabled: (sourceId: string, enabled: boolean) => invoke<void>("set_local_source_enabled", { sourceId, enabled }),
   deleteSource: (sourceId: string) => invoke<void>("delete_local_source", { sourceId }),
-  testSource: (sourceId: string) => invoke("test_local_source", { sourceId }),
   checkSourceConnection: (sourceId: string) => invoke<SourceConnectionDiagnostics>("check_local_source_connection", { sourceId }),
   refreshSourceData: (sourceId: string, replaceManual = false) => invoke<SourceCatalogRefresh>("refresh_local_source_data", { sourceId, replaceManual }),
   localSourceStats: (sourceId: string, force = false) => invoke<SourceStats>("get_local_source_stats", { sourceId, force }),
@@ -158,6 +158,7 @@ export const relayCommands = {
   consumeResetCredit: (accountId: string) => invoke<ConsumeResetCreditResponse>("consume_local_reset_credit", { accountId }),
   updateAccount: (accountUpdate: Record<string, unknown>) => invoke<void>("update_local_account", { input: accountUpdate }),
   setAccountEnabled: (accountId: string, enabled: boolean) => invoke<void>("set_local_account_enabled", { accountId, enabled }),
+  setAccountQuotaLimit: (input: AccountQuotaLimitUpdate) => invoke<void>("update_local_account_quota_limit", { input }),
   selectAccountRoute: (accountId: string, connectionId: string, attach = false) => invoke<void>("select_local_account_route", { accountId, connectionId, attach }),
   linkAccountQuotaReader: (accountId: string, connectionId: string) => invoke<void>("select_local_account_route", { accountId, connectionId, attach: true, quotaOnly: true }),
   accountRouteCandidates: (accountId: string, clientKind: OAuthClientKind) => invoke<string[]>("local_account_route_candidates", { accountId, clientKind }),

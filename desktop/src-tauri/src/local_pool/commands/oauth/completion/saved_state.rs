@@ -1,10 +1,9 @@
 use crate::local_pool::{
-    accounts::credentials::StoredCodexCredentials,
     error::{ErrorCode, LocalPoolError, Result as LocalResult},
     models::LocalAccountRecord,
     state::DesktopState,
 };
-use zenith_relay_core::accounts::{AccountAuthState, TokenSet};
+use zenith_relay_core::accounts::AccountAuthorizationSnapshot;
 
 pub(in crate::local_pool::commands::oauth) fn current_accounts(
     state: &DesktopState,
@@ -12,25 +11,11 @@ pub(in crate::local_pool::commands::oauth) fn current_accounts(
     Ok(state.store()?.accounts().to_vec())
 }
 
-pub(in crate::local_pool::commands::oauth) fn next_completion_generation(
-    account: Option<&LocalAccountRecord>,
-    credentials: Option<&StoredCodexCredentials>,
-) -> u64 {
-    account
-        .map(|account_record| account_record.account.token_generation)
-        .into_iter()
-        .chain(credentials.map(StoredCodexCredentials::generation))
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1)
-}
-
 pub(in crate::local_pool::commands::oauth) fn reconcile_completion_authority(
     state: &DesktopState,
     account_id: &str,
     attempted_account: &LocalAccountRecord,
-    authoritative_tokens: &TokenSet,
-    authoritative_auth_state: AccountAuthState,
+    authorization: &AccountAuthorizationSnapshot,
 ) -> LocalResult<bool> {
     let mut store = state.store()?;
     let mut account_record = store
@@ -40,9 +25,9 @@ pub(in crate::local_pool::commands::oauth) fn reconcile_completion_authority(
     if !account_record.matches_rollback_snapshot(attempted_account) {
         return Ok(false);
     }
-    account_record.account.token_generation = authoritative_tokens.generation();
-    account_record.account.token_updated_at_ms = Some(authoritative_tokens.issued_at_ms());
-    account_record.account.auth_state = authoritative_auth_state;
+    account_record
+        .account
+        .apply_authorization_snapshot(authorization);
     store.upsert_account(account_record)?;
     Ok(true)
 }

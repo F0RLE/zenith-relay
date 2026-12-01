@@ -148,3 +148,13 @@ fn empty_native_catalog_keeps_its_existing_discovery_policy() {
         });
     }
 }
+
+#[test]
+fn blank_siwc_rows_are_not_a_confirmed_empty_catalog() {
+    with_store(|store, scope| {
+        let applied =
+            apply_models_read(store, scope, OAuthClientKind::Siwc, Ok(vec![" ".into()])).unwrap();
+        assert!(!applied.refresh_result);
+        assert_eq!(applied.account, scope.initial_account);
+    });
+}

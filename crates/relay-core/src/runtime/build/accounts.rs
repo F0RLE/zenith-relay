@@ -9,7 +9,8 @@ use crate::providers::chatgpt::{
     RuntimeChatGptAuth,
 };
 use crate::{
-    CandidateKind, Error, ModelRegistry, PoolScheduler, Result, RuntimeCandidate, WireApi,
+    CandidateKind, CandidateQuotaState, Error, ModelRegistry, PoolScheduler, Result,
+    RuntimeCandidate, WireApi,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -23,11 +24,12 @@ pub(super) fn build_accounts(
     registry: &mut ModelRegistry,
     scheduler: &mut PoolScheduler,
 ) -> Result<AccountRuntimeParts> {
-    if !accounts.is_empty() && account_auth.is_none() {
-        return Err(Error::Validation(
-            "OAuth accounts require token authority adapters".to_string(),
-        ));
+    if accounts.is_empty() {
+        return Ok(AccountRuntimeParts::default());
     }
+    let auth = account_auth.ok_or_else(|| {
+        Error::Validation("OAuth accounts require token authority adapters".to_string())
+    })?;
     let mut executors = BTreeMap::new();
     let mut passive_quotas = BTreeMap::new();
     let mut team_members = BTreeMap::<String, BTreeSet<String>>::new();
@@ -82,41 +84,26 @@ pub(super) fn build_accounts(
             !native_codex_images_only,
         );
         let images_only = catalog.images_only;
-        let published_models = catalog.model_ids().collect::<Vec<_>>();
-        let candidate = RuntimeCandidate {
-            id: account.id.clone(),
-            kind: CandidateKind::OAuthAccount,
-            source_id: account.source_id.clone(),
-            account_id: Some(account.id.clone()),
-            protocol: WireApi::Responses,
-            model_protocols: BTreeMap::new(),
+        let mut candidate = RuntimeCandidate {
             enabled: account.enabled,
             draining: account.draining,
             priority: account.priority,
             weight: account.weight,
-            models: published_models
-                .iter()
-                .copied()
-                .map(str::to_owned)
-                .collect(),
-            native_images: catalog.native_images,
             model_rules: model_rules(&account.allowed_models, &account.excluded_models),
             health: account.health,
-            quota: account.quota,
-            provider_credits_micro_units: account.quota_snapshot.available_credits_micro_units,
-            provider_credits_unlimited: account.quota_snapshot.provider_credits_unlimited,
-            provider_credits_observed_at_ms: account.quota_snapshot.provider_credits_observed_at_ms,
-            quota_updated_at_ms: account.quota_snapshot.quota_observed_at_ms(),
-            quota_reset_at_ms: account.quota_snapshot.limiting_reset_at_ms(),
-            cooldowns: BTreeMap::new(),
             last_used_at: account.last_used_at_ms,
-
-            secret_available: true,
+            ..RuntimeCandidate::configured(
+                CandidateKind::OAuthAccount,
+                account.id.clone(),
+                account.source_id.clone(),
+                WireApi::Responses,
+            )
         };
-        let auth = account_auth.ok_or_else(|| {
-            Error::Validation("OAuth accounts require token authority adapters".to_string())
-        })?;
-        registry.replace(candidate.id.clone(), published_models);
+        candidate.set_quota_state(CandidateQuotaState::from_classified_snapshot(
+            &account.quota_snapshot,
+            account.quota,
+        ));
+        catalog.publish(&mut candidate, registry);
         let candidate_id = candidate.id.clone();
         scheduler.upsert(candidate);
         if siwc {

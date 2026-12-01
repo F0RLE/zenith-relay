@@ -33,7 +33,7 @@ pub(in crate::gateway) fn prepare(
     local_key: &str,
     request: &Value,
     now_ms: u64,
-) -> Result<super::ContinuationState, ()> {
+) -> Result<super::ContinuationOwnership, ()> {
     super::prepare_native_reference(runtime, request_reference(local_key, request)?, now_ms)
 }
 

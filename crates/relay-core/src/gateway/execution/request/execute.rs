@@ -90,29 +90,14 @@ async fn execute_request_inner(context: RequestExecution) -> Response<Body> {
         if !budget.can_dispatch() {
             break;
         }
-        if !state.continuation.repairs.quota_yield {
-            state.continuation.repairs.quota_yield = true;
-            if let Some(affinity_key) = state.continuation.response_affinity_key.clone()
-                && runtime.automatic_response_owner_should_yield(
-                    &key,
-                    &affinity_key,
-                    &resolved_model,
-                    candidate_protocols(client_wire_api),
-                    &state.retry.tried,
-                    now_ms(),
-                )
-                && prepare_response_owner_change(
-                    &runtime,
-                    &key.id,
-                    &mut turn.request,
-                    &resolved_model,
-                    state.continuation.requires_affinity_owner,
-                    now_ms(),
-                )
-            {
-                state.continuation.clear_materialized();
-            }
-        }
+        state.continuation.repairs.try_quota_handoff(
+            &runtime,
+            &key,
+            (&resolved_model, candidate_protocols(client_wire_api)),
+            &state.retry.tried,
+            &mut state.continuation.ownership,
+            &mut turn.request,
+        );
         // Recovery can deliberately remove an unusable opaque response id.
         // Derive continuation semantics from the request that will actually be
         // sent on this attempt, rather than from its original payload.
@@ -125,7 +110,7 @@ async fn execute_request_inner(context: RequestExecution) -> Response<Body> {
         // release a replayable request's optional tool affinity. Otherwise
         // selection stops at its already-tried owner despite healthy routes.
         // Opaque response references and unpaired tool outputs stay pinned.
-        if !state.continuation.requires_affinity_owner
+        if !state.continuation.ownership.requires_owner
             && budget.retry_candidate_deadline().is_none()
             && state
                 .retry
@@ -133,7 +118,7 @@ async fn execute_request_inner(context: RequestExecution) -> Response<Body> {
                 .as_ref()
                 .is_some_and(|failure| failure_category_requires_cooldown(failure.category))
         {
-            state.continuation.response_affinity_key = None;
+            state.continuation.ownership.affinity_key = None;
         }
         let selection_started = runtime.diagnostics_enabled().then(Instant::now);
         let (mut incompatible, mut admitted, admission_error) =
@@ -177,7 +162,7 @@ async fn execute_request_inner(context: RequestExecution) -> Response<Body> {
                     candidate_protocols(client_wire_api),
                     &selection_exclusions,
                     (
-                        state.continuation.response_affinity_key.as_deref(),
+                        state.continuation.ownership.affinity_key.as_deref(),
                         turn.prompt_affinity_key.as_deref(),
                     ),
                     now_ms(),
@@ -294,7 +279,7 @@ async fn execute_request_inner(context: RequestExecution) -> Response<Body> {
             &resolved_model,
             now_ms(),
         ) {
-            state.continuation.clear_materialized();
+            state.continuation.ownership.clear_materialized();
             state.continuation.confirmed_response_missing = false;
             state.retry.tried.clear();
             return Box::pin(execute_request(RequestExecution {
@@ -342,24 +327,18 @@ async fn execute_request_inner(context: RequestExecution) -> Response<Body> {
     if let Some(error) = crate::gateway::errors::admission_error(&budget) {
         return error;
     }
-    let failure = AttemptFailure::after_exhausted_attempts(
-        state.retry.window_expired,
-        state.retry.last_failure,
-    );
-    finish_request_failure(RequestFailureInput {
-        runtime: &runtime,
-        budget: &budget,
-        route: AdmissionRoute {
+    finish_exhausted_request(
+        &runtime,
+        &budget,
+        AdmissionRoute {
             key: &key,
             model: &resolved_model,
             protocols: candidate_protocols(client_wire_api),
             tried: &HashSet::new(),
-            response_affinity: state.continuation.response_affinity_key.as_deref(),
+            response_affinity: state.continuation.ownership.affinity_key.as_deref(),
             operation: crate::scheduler::rotation::RotationOperation::Text,
         },
-        failure,
-        preserved: state.retry.last_preserved_upstream_error.as_ref(),
-        failure_origin: state.retry.last_failure_origin,
-        request_id: &turn.request_id,
-    })
+        &state.retry,
+        &turn.request_id,
+    )
 }

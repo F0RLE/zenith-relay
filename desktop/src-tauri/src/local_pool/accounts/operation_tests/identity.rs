@@ -4,13 +4,14 @@ use zenith_relay_core::providers::chatgpt::connector::import::{
 };
 
 #[test]
-fn reauthentication_preserves_only_existing_explicit_image_membership() {
+fn reimport_preserves_only_existing_explicit_image_membership() {
     for in_pool in [false, true] {
         for consent in [false, true] {
             let mut existing = account_record("account_existing");
             existing.account.in_pool = in_pool;
             existing.image_pool_enabled = consent;
             let mut updated = account_record("account_existing");
+            updated.image_pool_enabled = true;
             merge_existing_account(&mut updated, Some(&existing));
             assert_eq!(updated.image_pool_enabled, in_pool && consent);
             assert_eq!(updated.account.in_pool, in_pool);
@@ -20,6 +21,9 @@ fn reauthentication_preserves_only_existing_explicit_image_membership() {
 
 #[test]
 fn refresh_only_without_explicit_account_id_updates_after_exchange_identity() {
+    use crate::local_pool::models::SignInNetwork;
+    use zenith_relay_core::accounts::AccountProxyHint;
+
     let parsed = parse_import(r#"{"refresh_token":"refresh-rotated"}"#, None, &[]).unwrap();
     assert!(parsed.items[0].account_id.is_none());
     let mut existing = account_record("account_existing");
@@ -28,6 +32,13 @@ fn refresh_only_without_explicit_account_id_updates_after_exchange_identity() {
     existing.account.enabled = false;
     existing.account.in_pool = false;
     existing.priority = 9;
+    existing.weight = 4;
+    existing.purchase_cost_micro_usd = Some(36_000_000);
+    existing.allowed_models = vec!["gpt-test".into()];
+    existing.sign_in_network = Some(SignInNetwork {
+        from_file: false,
+        hint: AccountProxyHint::LastSignIn { country_code: None },
+    });
     existing.recovery = Some(serde_json::json!({ "reason": "recovery_required" }));
     existing.cooldowns.insert("gpt-test".into(), 900);
     existing.consecutive_failures = 2;
@@ -73,6 +84,10 @@ fn refresh_only_without_explicit_account_id_updates_after_exchange_identity() {
     assert!(!updated.account.enabled);
     assert!(!updated.account.in_pool);
     assert_eq!(updated.priority, 9);
+    assert_eq!(updated.weight, 4);
+    assert_eq!(updated.purchase_cost_micro_usd, Some(36_000_000));
+    assert_eq!(updated.allowed_models, existing.allowed_models);
+    assert_eq!(updated.sign_in_network, existing.sign_in_network);
     assert_eq!(updated.recovery, existing.recovery);
     assert!(updated.cooldowns.is_empty());
     assert_eq!(updated.consecutive_failures, 0);

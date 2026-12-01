@@ -166,7 +166,7 @@ fn catalog_monitoring_failure(code: &str) -> bool {
 /// Applies the common terminal state for a failed account model discovery.
 /// Callers retain ownership of their catalog storage and only share the account
 /// status transition.
-pub fn apply_model_discovery_failure(
+pub(super) fn apply_model_discovery_failure(
     auth_state: &mut AccountAuthState,
     health: &mut AccountHealthState,
     last_error_code: &mut Option<String>,
@@ -230,33 +230,8 @@ pub fn apply_model_discovery_failure(
     }
 }
 
-/// Applies one successful model-catalog read.
-///
-/// A nonempty read replaces the discovered list. Blank payloads preserve saved
-/// models; the current read is authoritative. Fill the configured baseline only
-/// while it is empty.
-pub fn accept_discovered_models(
-    models: &mut Vec<String>,
-    discovered_models: &mut Option<Vec<String>>,
-    auth_state: &mut AccountAuthState,
-    health: &mut AccountHealthState,
-    last_error_code: &mut Option<String>,
-    discovered: Vec<String>,
-) -> bool {
-    if discovered.is_empty() {
-        let configured = discovered_models.as_deref().unwrap_or(models);
-        return !configured.is_empty();
-    }
-    if models.is_empty() {
-        *models = discovered.clone();
-    }
-    *discovered_models = Some(discovered);
-    recover_model_discovery_state(auth_state, health, last_error_code);
-    true
-}
-
 /// Clears a stale model-discovery error after a successful catalog refresh.
-pub fn recover_model_discovery_state(
+pub(super) fn recover_model_discovery_state(
     auth_state: &mut AccountAuthState,
     health: &mut AccountHealthState,
     last_error_code: &mut Option<String>,

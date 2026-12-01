@@ -177,20 +177,17 @@ impl super::ClientRequest {
         // Validate the client field here; only the selected native account
         // transport may default an omitted Lite policy later.
         if responses_lite {
-            let request_object = request_body
-                .as_object_mut()
-                .expect("request object was validated before normalization");
-            if !crate::gateway::request::responses_lite_parallel_tool_calls_valid(request_object) {
-                return Err(GatewayFailure::invalid_request(
-                    "responses Lite requires parallel_tool_calls to be a boolean",
-                ));
-            }
+            crate::gateway::request::validate_responses_lite_parallel_tool_calls(
+                request_body.get("parallel_tool_calls"),
+                false,
+            )
+            .map_err(GatewayFailure::invalid_request)?;
         }
         let connection_affinity_key = request_body
             .get("previous_response_id")
             .and_then(Value::as_str)
             .and_then(|id| connection_responses?.transient_affinity(id));
-        let continuation = continuation::prepare_response_continuation(
+        let ownership = continuation::prepare_response_continuation(
             runtime,
             &key.id,
             &mut request_body,
@@ -230,9 +227,7 @@ impl super::ClientRequest {
             stream_id,
             responses_lite,
             service_tier_policy,
-            response_affinity_key: continuation.response_affinity_key,
-            requires_affinity_owner: continuation.requires_affinity_owner,
-            has_unpaired_tool_output: continuation.has_unpaired_tool_output,
+            ownership,
             prompt_affinity_key,
             client_context_id,
             background_kind,

@@ -7,7 +7,7 @@ const history = Array.from({ length: 120 }, (_, index) => ({
 }));
 
 const reads = (page: Page) => page.evaluate(() => (window as unknown as {
-  __TAURI_TEST_INVOKES__: Array<{ command: string; args: { includeReport?: boolean; input?: { page?: number; requestId?: string; includeEvents?: boolean; includeFilterOptions?: boolean; includeModels?: boolean; includePoolMembers?: boolean } } }>;
+  __TAURI_TEST_INVOKES__: Array<{ command: string; args: { includeReport?: boolean; input?: { page?: number; requestId?: string; modelQuery?: string; includeEvents?: boolean; includeFilterOptions?: boolean; includeModels?: boolean; includePoolMembers?: boolean } } }>;
 }).__TAURI_TEST_INVOKES__.filter(({ command }) => command === "get_local_usage_page").map(({ args }) => args));
 
 test("only the selected page is retained and other pages reload on navigation", async ({ page }) => {
@@ -61,20 +61,18 @@ test("totals accompany the selected page while history filter choices wait for e
   const choices = (await reads(page)).filter(({ input }) => input?.includeFilterOptions === true);
   expect(choices).toHaveLength(1);
   expect(choices[0]).toMatchObject({ includeReport: false, input: { includeEvents: false, includeModels: false, includePoolMembers: false } });
-  await page.keyboard.press("Escape");
-  await expect(page.locator(".usage-overview")).toBeVisible();
   const statistics = (await reads(page)).filter(({ includeReport }) => includeReport === true);
   expect(statistics).toHaveLength(1);
   expect(statistics[0]?.input?.includeFilterOptions).toBe(false);
-  await page.getByRole("tab", { name: "Models", exact: true }).click();
+  await page.getByRole("option", { name: "synthetic-lazy-119", exact: true }).click();
   await expect(page.locator(".usage-page")).toHaveAttribute("aria-busy", "false");
-  await expect(page.locator(".usage-models-table tbody tr")).toHaveCount(120);
-  await expect(page.locator(".usage-request-table")).toHaveCount(0);
-  const aggregate = (await reads(page)).at(-1)!;
-  expect(aggregate).toMatchObject({ includeReport: true, input: { includeEvents: false, includeModels: true, includePoolMembers: false, includeFilterOptions: false } });
+  await expect(page.locator('.usage-request-table tbody td[data-column="model"]')).toHaveText(["synthetic-lazy-119"]);
+  const filtered = (await reads(page)).findLast(({ includeReport }) => includeReport === true);
+  expect(filtered).toMatchObject({ includeReport: true, input: { modelQuery: "synthetic-lazy-119",
+    includeEvents: true, includeModels: false, includePoolMembers: false, includeFilterOptions: false } });
 });
 
-test("history changes invalidate cached pages without reading inactive or hidden views", async ({ page }) => {
+test("history changes invalidate cached pages without reading inactive or hidden usage", async ({ page }) => {
   await page.clock.install();
   await installTauriMock(page, { locale: "en", usageFilterHistory: history });
   await page.goto("/");

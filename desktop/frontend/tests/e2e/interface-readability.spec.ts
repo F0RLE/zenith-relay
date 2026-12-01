@@ -53,7 +53,7 @@ for (const { font, locale } of scenarios) {
       await expect(page.locator(".overview-analytics")).toHaveClass(/has-data/);
       await expect(page.locator(".overview-analytics")).toHaveAttribute("aria-busy", "false");
       const labels = page.locator([
-        ".overview-token-trend-legend > span", ".overview-token-trend-summary small",
+        ".overview-chart-legend > button", ".overview-token-trend-summary small",
         ".overview-token-trend-axis", ".overview-token-trend-rate-axis",
         ".overview-chart-y-axis", ".overview-chart-x-axis",
       ].join(", "));

@@ -8,12 +8,14 @@ use zenith_relay_core::protocol::ProxyMode;
 use zenith_relay_core::protocol::{
     AccountOperationalInput, AccountSummary, QuotaWindowUsage, account_operational_state,
 };
+use zenith_relay_core::quota::{AccountQuotaEvidence, LinkedAccountQuotaEvidence};
 use zenith_relay_core::{ApiEquivalentSummary, QUOTA_STALE_AFTER_MS};
 
 pub(super) struct LocalAccountSummaryContext<'a> {
     pub(super) settings: &'a GatewaySettings,
     pub(super) proxy_id: Option<String>,
     pub(super) credentials: Option<AccountCredentialFacts>,
+    pub(super) linked_quota_limit: Option<&'a LinkedAccountQuotaEvidence>,
     pub(super) common_proxy_available: bool,
     pub(super) api_equivalent: ApiEquivalentSummary,
     pub(super) quota_window_usage: Option<QuotaWindowUsage>,
@@ -31,6 +33,7 @@ pub(super) fn local_account_summary(
         settings,
         proxy_id,
         credentials,
+        linked_quota_limit,
         common_proxy_available,
         api_equivalent,
         quota_window_usage,
@@ -60,10 +63,22 @@ pub(super) fn local_account_summary(
         quota_stale_after_ms,
     ));
     let route_group = settings.account_route_group(&account_record.account.id);
+    let route_inactive =
+        route_group.is_some_and(|group| group.selected_account_id != account_record.account.id);
+    let quota_limit_controls = account_record.quota_limits.controls(
+        linked_quota_limit.map_or_else(
+            || AccountQuotaEvidence::from_snapshot(&account_record.account.quota),
+            |linked| linked.windows,
+        ),
+        !route_inactive
+            && account_record
+                .can_set_new_quota_limit(credentials.is_some_and(|facts| facts.plan_use_enabled)),
+        now_ms,
+        quota_stale_after_ms,
+    );
     AccountSummary {
         route_group_id: route_group.and_then(|group| group.account_ids.first().cloned()),
-        route_inactive: route_group
-            .is_some_and(|group| group.selected_account_id != account_record.account.id),
+        route_inactive,
         credit_balance_key: credentials
             .and_then(|facts| facts.credit_balance_key)
             .map(hex::encode),
@@ -123,6 +138,9 @@ pub(super) fn local_account_summary(
         purchase_cost_micro_usd: account_record.purchase_cost_micro_usd,
         subscription: account_record.account.subscription.clone(),
         quota: account_record.account.quota.clone(),
+        quota_limit_source_account_id: linked_quota_limit
+            .map(|linked| linked.source_account_id.clone()),
+        quota_limit_controls,
         secret_available,
         recovery_required: account_record.recovery.is_some(),
         proxy_mode,
@@ -252,6 +270,7 @@ mod tests {
                     settings: &settings,
                     proxy_id: None,
                     credentials: Some(facts),
+                    linked_quota_limit: None,
                     common_proxy_available: true,
                     api_equivalent: ApiEquivalentSummary {
                         micro_usd: 100,
@@ -299,6 +318,7 @@ mod tests {
                     settings: &GatewaySettings::default(),
                     proxy_id: None,
                     credentials: None,
+                    linked_quota_limit: None,
                     common_proxy_available: true,
                     api_equivalent: ApiEquivalentSummary {
                         micro_usd: 10,

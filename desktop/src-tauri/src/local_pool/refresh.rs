@@ -37,7 +37,7 @@ pub(crate) enum RefreshRead {
     },
     /// Only shared with current waiters; credentials never enter observation cache.
     Authorization(Box<PreparedAccountAuthorization>),
-    SourceModels(Box<sources::SourceModelRefresh>),
+    SourceModels(sources::SourceCatalogRefresh),
     SourceStats(zenith_relay_core::scheduler::refresh::SourceStatsObservation),
     Proxy(Box<super::accounts::proxy::check::ProxyCheckResult>),
 }

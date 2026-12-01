@@ -18,7 +18,7 @@ use std::{
 
 pub(crate) mod cli_output;
 mod collection;
-pub(crate) use collection::DebugSession;
+pub(crate) use collection::{DebugSession, is_debug_enabled};
 pub(crate) mod memory;
 mod persist;
 mod redact;
@@ -47,10 +47,6 @@ static STATE: OnceLock<DiagnosticState> = OnceLock::new();
 static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
 static CRASH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
-// Detailed operation breadcrumbs are opt-in. Errors and crash reports remain
-// enabled regardless of this flag so a normal installation stays quiet while
-// still retaining the information needed to diagnose a failure.
-static DEBUG_ENABLED: AtomicBool = AtomicBool::new(false);
 
 struct DiagnosticState {
     root: Mutex<PathBuf>,
@@ -113,7 +109,7 @@ pub(crate) use lifecycle::{initialize, install_panic_hook, shutdown};
 pub(crate) use record::{
     breadcrumb, hash_identifier, record_error, record_frontend_error, record_operation,
 };
-pub(crate) use settings::{is_debug_enabled, set_debug_enabled, settings};
+pub(crate) use settings::{set_debug_enabled, settings};
 
 #[tauri::command]
 pub async fn record_frontend_diagnostic(input: FrontendDiagnosticInput) -> Result<(), String> {

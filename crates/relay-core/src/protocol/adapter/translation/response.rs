@@ -1,6 +1,7 @@
 use super::*;
 use crate::protocol::token_counts::{
-    GeminiTokenFields, messages_total_input, output_reasoning_tokens, output_with_reasoning,
+    GeminiTokenFields, cache_write, messages_total_input, output_reasoning_tokens,
+    output_with_reasoning,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -101,7 +102,6 @@ pub(super) fn usage(protocol: WireApi, response_payload: &Value) -> Usage {
 
 pub(super) fn usage_from_counters(protocol: WireApi, usage_payload: &Value) -> Usage {
     let counter = |field_name: &str| usage_payload.get(field_name).and_then(Value::as_u64);
-    let pointer = |json_pointer: &str| usage_payload.pointer(json_pointer).and_then(Value::as_u64);
     match protocol {
         WireApi::GeminiInteractions => {
             let reasoning = counter("total_thought_tokens");
@@ -114,47 +114,51 @@ pub(super) fn usage_from_counters(protocol: WireApi, usage_payload: &Value) -> U
                 ..Usage::default()
             }
         }
-        WireApi::Responses => Usage {
-            input: counter("input_tokens"),
-            output: counter("output_tokens"),
-            total: counter("total_tokens"),
-            cached: pointer("/input_tokens_details/cached_tokens"),
-            reasoning: output_reasoning_tokens(usage_payload),
-            cache_write: pointer("/input_tokens_details/cache_write_tokens"),
-            cache_write_5m: pointer(
-                "/input_tokens_details/cache_creation/ephemeral_5m_input_tokens",
-            ),
-            cache_write_1h: pointer(
-                "/input_tokens_details/cache_creation/ephemeral_1h_input_tokens",
-            ),
-        },
-        WireApi::ChatCompletions => Usage {
-            input: counter("prompt_tokens"),
-            output: counter("completion_tokens"),
-            total: counter("total_tokens"),
-            cached: pointer("/prompt_tokens_details/cached_tokens")
-                .or_else(|| counter("prompt_cache_hit_tokens")),
-            reasoning: pointer("/completion_tokens_details/reasoning_tokens"),
-            cache_write: pointer("/prompt_tokens_details/cache_write_tokens"),
-            cache_write_5m: pointer(
-                "/prompt_tokens_details/cache_creation/ephemeral_5m_input_tokens",
-            ),
-            cache_write_1h: pointer(
-                "/prompt_tokens_details/cache_creation/ephemeral_1h_input_tokens",
-            ),
-        },
+        WireApi::Responses | WireApi::ChatCompletions => {
+            let chat = protocol == WireApi::ChatCompletions;
+            let (input, output, details_field) = if chat {
+                (
+                    "prompt_tokens",
+                    "completion_tokens",
+                    cache_write::CHAT_INPUT_DETAILS,
+                )
+            } else {
+                (
+                    "input_tokens",
+                    "output_tokens",
+                    cache_write::RESPONSES_INPUT_DETAILS,
+                )
+            };
+            let details = &usage_payload[details_field];
+            let cached = details["cached_tokens"].as_u64();
+            Usage {
+                input: counter(input),
+                output: counter(output),
+                total: counter("total_tokens"),
+                cached: if chat {
+                    cached.or_else(|| counter("prompt_cache_hit_tokens"))
+                } else {
+                    cached
+                },
+                reasoning: if chat {
+                    usage_payload
+                        .pointer("/completion_tokens_details/reasoning_tokens")
+                        .and_then(Value::as_u64)
+                } else {
+                    output_reasoning_tokens(usage_payload)
+                },
+                ..compatible_cache_writes(&cache_write::RESPONSES, details)
+            }
+        }
         WireApi::Messages => {
             let cached = counter("cache_read_input_tokens");
-            let cache_write = counter("cache_creation_input_tokens");
+            let writes = compatible_cache_writes(&cache_write::MESSAGES, usage_payload);
             Usage {
-                input: messages_total_input(counter("input_tokens"), cached, cache_write),
+                input: messages_total_input(counter("input_tokens"), cached, writes.cache_write),
                 output: counter("output_tokens"),
                 cached,
                 reasoning: output_reasoning_tokens(usage_payload),
-                cache_write,
-                cache_write_5m: pointer("/cache_creation/ephemeral_5m_input_tokens"),
-                cache_write_1h: pointer("/cache_creation/ephemeral_1h_input_tokens"),
-                total: None,
+                ..writes
             }
         }
         WireApi::Gemini => {
@@ -172,6 +176,18 @@ pub(super) fn usage_from_counters(protocol: WireApi, usage_payload: &Value) -> U
     }
 }
 
+fn compatible_cache_writes(layout: &cache_write::Layout, owner: &Value) -> Usage {
+    // The adapter preserves Messages lifetimes on converted responses as well.
+    let messages = &cache_write::MESSAGES;
+    let buckets = &owner[messages.buckets_field];
+    Usage {
+        cache_write: layout.total(owner),
+        cache_write_5m: buckets[messages.short.field].as_u64(),
+        cache_write_1h: buckets[messages.long.field].as_u64(),
+        ..Usage::default()
+    }
+}
+
 pub(super) fn usage_value(protocol: WireApi, usage: &Usage) -> Value {
     let mut usage_payload = Map::new();
     let (input, output, total, cached, reasoning) = match protocol {
@@ -186,14 +202,14 @@ pub(super) fn usage_value(protocol: WireApi, usage: &Usage) -> Value {
             "input_tokens",
             "output_tokens",
             "total_tokens",
-            "input_tokens_details",
+            cache_write::RESPONSES_INPUT_DETAILS,
             "output_tokens_details",
         ),
         WireApi::ChatCompletions => (
             "prompt_tokens",
             "completion_tokens",
             "total_tokens",
-            "prompt_tokens_details",
+            cache_write::CHAT_INPUT_DETAILS,
             "completion_tokens_details",
         ),
         WireApi::Messages => (
@@ -278,23 +294,24 @@ pub(super) fn usage_value(protocol: WireApi, usage: &Usage) -> Value {
         if let Some(count) = usage.cache_write {
             details.insert(
                 if protocol == WireApi::Messages {
-                    "cache_creation_input_tokens"
+                    cache_write::MESSAGES.total_field
                 } else {
-                    "cache_write_tokens"
+                    cache_write::RESPONSES.total_field
                 }
                 .into(),
                 count.into(),
             );
         }
-        let mut creation = Map::new();
-        if let Some(count) = usage.cache_write_5m {
-            creation.insert("ephemeral_5m_input_tokens".into(), count.into());
-        }
-        if let Some(count) = usage.cache_write_1h {
-            creation.insert("ephemeral_1h_input_tokens".into(), count.into());
-        }
+        let messages = &cache_write::MESSAGES;
+        let creation: Map<String, Value> = [
+            (messages.short.field, usage.cache_write_5m),
+            (messages.long.field, usage.cache_write_1h),
+        ]
+        .into_iter()
+        .filter_map(|(field, count)| Some((field.into(), count?.into())))
+        .collect();
         if !creation.is_empty() {
-            details.insert("cache_creation".into(), creation.into());
+            details.insert(messages.buckets_field.into(), creation.into());
         }
         if protocol == WireApi::Messages {
             usage_payload.extend(details);

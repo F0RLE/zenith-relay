@@ -19,7 +19,7 @@ pub use request::{
 };
 pub use stream::{
     HostedGeneration, HostedResponsesConnection, HostedStreamFrame, HostedStreamObservation,
-    HostedTerminalKind, HostedTextStream, hosted_response_event,
+    HostedTerminalKind, HostedTextStream,
 };
 
 pub const HOSTED_WEBSOCKET_COMPRESSION_THRESHOLD: usize =

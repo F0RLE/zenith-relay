@@ -1,72 +1,89 @@
 use super::super::error::{CredentialError, CredentialErrorCode};
 use super::StoredCodexCredentials;
 use crate::accounts::{
-    normalize_login_email, normalize_login_password, normalize_login_phone,
-    normalize_login_totp_secret,
+    AccountLoginNotes, ParsedImportItem, normalize_login_email, normalize_login_password,
+    normalize_login_phone, normalize_login_totp_secret,
 };
 
 impl StoredCodexCredentials {
+    pub fn login_notes(&self) -> AccountLoginNotes<&str> {
+        self.profile.login_notes.as_deref()
+    }
+
     pub fn apply_stored_login_material(
         mut self,
         phone: Option<String>,
         password: Option<String>,
         totp_secret: Option<String>,
     ) -> Self {
-        self.profile.phone = phone.and_then(|phone_value| normalize_login_phone(&phone_value));
-        self.profile.password =
-            password.and_then(|password_value| normalize_login_password(&password_value));
-        self.profile.totp_secret = totp_secret
-            .and_then(|totp_secret_value| normalize_login_totp_secret(&totp_secret_value));
+        let notes = &mut self.profile.login_notes;
+        notes.phone = phone.as_deref().and_then(normalize_login_phone);
+        notes.password = password.as_deref().and_then(normalize_login_password);
+        notes.totp_secret = totp_secret.as_deref().and_then(normalize_login_totp_secret);
         self
     }
 
     pub fn fill_missing_login_from(mut self, previous_login: &Self) -> Self {
-        let profile = &mut self.profile;
-        let previous = &previous_login.profile;
-        if profile.phone.is_none() {
-            profile.phone.clone_from(&previous.phone);
+        let notes = &mut self.profile.login_notes;
+        let previous = &previous_login.profile.login_notes;
+        if notes.phone.is_none() {
+            notes.phone.clone_from(&previous.phone);
         }
-        if profile.password.is_none() {
-            profile.password.clone_from(&previous.password);
+        if notes.password.is_none() {
+            notes.password.clone_from(&previous.password);
         }
-        if profile.totp_secret.is_none() {
-            profile.totp_secret.clone_from(&previous.totp_secret);
+        if notes.totp_secret.is_none() {
+            notes.totp_secret.clone_from(&previous.totp_secret);
         }
         self
     }
 
     pub fn inherit_login_notes_from(mut self, previous: &Self) -> Self {
-        let before = &previous.profile;
-        self.profile.email.clone_from(&before.email);
-        self.profile.phone.clone_from(&before.phone);
-        self.profile.password.clone_from(&before.password);
-        self.profile.totp_secret.clone_from(&before.totp_secret);
+        self.profile
+            .login_notes
+            .clone_from(&previous.profile.login_notes);
         self
     }
 
     pub fn replace_login_notes(
         mut self,
-        email: String,
-        phone: String,
-        password: String,
-        totp_secret: String,
+        notes: AccountLoginNotes<&str>,
     ) -> Result<Self, CredentialError> {
-        self.profile.email = required_note(&email, normalize_login_email)?;
-        self.profile.phone = required_note(&phone, normalize_login_phone)?;
-        self.profile.password = required_note(&password, normalize_login_password)?;
-        self.profile.totp_secret = required_note(&totp_secret, normalize_login_totp_secret)?;
+        self.profile.login_notes = validate_notes(notes)?;
         Ok(self)
+    }
+
+    /// Restore notes for an import whose grant the caller has already matched.
+    pub fn restore_imported_login_notes(
+        mut self,
+        item: &ParsedImportItem,
+    ) -> Result<Option<Self>, CredentialError> {
+        let Some(notes) = item.restorable_login_notes(self.login_notes()) else {
+            return Ok(None);
+        };
+        self.profile.login_notes = validate_notes(notes)?;
+        Ok(Some(self))
     }
 }
 
+fn validate_notes(
+    notes: AccountLoginNotes<&str>,
+) -> Result<AccountLoginNotes<String>, CredentialError> {
+    Ok(AccountLoginNotes {
+        email: required_note(notes.email, normalize_login_email)?,
+        phone: required_note(notes.phone, normalize_login_phone)?,
+        password: required_note(notes.password, normalize_login_password)?,
+        totp_secret: required_note(notes.totp_secret, normalize_login_totp_secret)?,
+    })
+}
+
 fn required_note(
-    note_text: &str,
+    note_text: Option<&str>,
     normalize: fn(&str) -> Option<String>,
 ) -> Result<Option<String>, CredentialError> {
-    let trimmed = note_text.trim();
-    if trimmed.is_empty() {
+    let Some(trimmed) = note_text.map(str::trim).filter(|text| !text.is_empty()) else {
         return Ok(None);
-    }
+    };
     normalize(trimmed).map(Some).ok_or_else(|| {
         CredentialError::new(
             CredentialErrorCode::InvalidSecret,
