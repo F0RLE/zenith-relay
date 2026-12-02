@@ -311,8 +311,10 @@ native_setup_update() {
     ); then
         fail 'The installer changes the deployment tools. Finish owner setup with the original release.'
     fi
-    rollout_settle && rollout_read && rollout_healthy "$active" ||
+    if ! (rollout_settle && rollout_read && rollout_healthy "$active"); then
         fail 'Resume the existing installation before updating.'
+    fi
+    rollout_read
     if [[ ${saved_plan[1]} != "$current" && $ref != "$current" ]]; then
         fail 'Run --update with the already selected release to finish the interrupted update.'
     fi
