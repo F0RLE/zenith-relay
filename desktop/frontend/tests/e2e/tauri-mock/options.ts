@@ -62,6 +62,7 @@ export type AccountMockOptions = {
   exhaustedQuotaWindow?: "primary" | "secondary";
   quotaAvailable?: boolean;
   resetCreditsAvailable?: number;
+  wakeOutcome?: "confirmed" | "unconfirmed";
   providerCredits?: number;
   providerCreditsUnlimited?: boolean;
   resetCreditsError?: string;

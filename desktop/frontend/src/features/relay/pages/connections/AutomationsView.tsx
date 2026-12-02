@@ -88,10 +88,13 @@ export function AutomationsList({ onEdit }: { onEdit: (task: WakeTask) => void }
               && !resolveAutomationModel(availableAutomationModels(runtime.gateway, targetAccounts, task.accountSelector.kind), model);
             const ruleHint = [
               task.enabled ? "" : `${t("common.disabled")}.`,
-              lastResult ? `${t(`wake.${lastResult.outcome}`, { defaultValue: t("common.unknown") })}.` : "",
               actionHint,
               triggerType.requiresModel && !modelUnavailable ? `${t("common.model")}: ${model || t("automations.lightest")}` : "",
             ].filter(Boolean).join(" ");
+            const eventHint = lastResult ? [
+              t(`wake.${lastResult.outcome}`, { defaultValue: t("common.unknown") }),
+              lastResult.modelId ? `${t("common.model")}: ${lastResult.modelId}` : "",
+            ].filter(Boolean).join(". ") : undefined;
             const selector = task.accountSelector;
             const scope = selector.kind === "all_eligible" ? t("automations.allEligible")
               : selector.kind === "tags" ? t("automations.matchingTags")
@@ -101,7 +104,7 @@ export function AutomationsList({ onEdit }: { onEdit: (task: WakeTask) => void }
               <tr className="automation-row" role="row" key={task.id}>
                 <td className="automation-rule-cell" role="cell">
                   <div className="automation-identity" data-relay-tooltip={ruleHint} tabIndex={0}>
-                    <span className="automation-rule-icon" data-status={status}>
+                    <span className="automation-rule-icon" data-status={status} data-relay-tooltip={task.enabled ? eventHint : undefined}>
                       <RuleIcon trigger={task.trigger.kind} status={status} />
                     </span>
                     <div>
@@ -115,7 +118,7 @@ export function AutomationsList({ onEdit }: { onEdit: (task: WakeTask) => void }
                 <td className="automation-scope-cell" role="cell"><span>{scope}</span></td>
                 <td className="automation-time-cell" role="cell">
                   {lastResult
-                    ? <time dateTime={new Date(lastResult.completedAtMs).toISOString()}>{time.format(lastResult.completedAtMs)}</time>
+                    ? <time tabIndex={0} data-relay-tooltip={eventHint} dateTime={new Date(lastResult.completedAtMs).toISOString()}>{time.format(lastResult.completedAtMs)}</time>
                     : "—"}
                 </td>
                 <td className="automation-controls-cell" role="cell">

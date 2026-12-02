@@ -3,7 +3,8 @@ import { installTauriMock } from "../tauri-mock";
 import { viewports, expectTopLevelEmptyCentered } from "./fixtures";
 for (const [theme, width, height] of [["dark", 1440, 900], ["light", 840, 560]] as const) {
   test(`automation rules fit their workspace (${theme}, ${width})`, async ({ page }) => {
-    await installTauriMock(page, { locale: "ru", mode: "local", theme, populated: true });
+    const unconfirmed = theme === "dark";
+    await installTauriMock(page, { locale: "ru", mode: "local", theme, populated: true, wakeOutcome: unconfirmed ? "unconfirmed" : "confirmed" });
     await page.setViewportSize({ width, height });
     await page.goto("/");
     await page.getByRole("button", { name: "Подключения", exact: true }).click();
@@ -11,7 +12,7 @@ for (const [theme, width, height] of [["dark", 1440, 900], ["light", 840, 560]] 
     const table = page.getByRole("table", { name: "Автоматизация" });
     const countdown = table.getByRole("row").filter({ hasText: "Запустить отсчёт квоты" });
     const icon = countdown.locator(".automation-rule-icon");
-    await expect(icon).toHaveAttribute("data-status", "ready");
+    await expect(icon).toHaveAttribute("data-status", unconfirmed ? "warning" : "ready");
     await expect(countdown.locator("time")).toBeVisible();
     await expect(countdown.locator(".automation-time-cell")).toHaveText(/^\d.+\d$/);
     await expect(table.getByText("Подтверждено", { exact: true })).toHaveCount(0);
@@ -26,11 +27,15 @@ for (const [theme, width, height] of [["dark", 1440, 900], ["light", 840, 560]] 
     await page.screenshot({ path: `output/playwright/automation-rules-ru-${theme}-${width}x${height}.png` });
     await icon.hover();
     const hint = page.getByRole("tooltip");
-    await expect(hint).toContainText("Отсчёт запущен");
-    await expect(hint).toContainText("После восстановления основной квоты");
-    await expect(hint).toContainText("Модель:");
+    const outcome = unconfirmed ? "Запрос выполнен, но запуск отсчёта не подтверждён" : "Отсчёт запущен";
+    await expect(hint).toHaveText(`${outcome}. Модель: gpt-5.4-mini`);
     await expect(hint).toHaveCSS("opacity", "1");
     await page.screenshot({ path: `output/playwright/automation-rule-hint-ru-${theme}-${width}x${height}.png` });
+    await countdown.locator("strong").hover();
+    await expect(hint).toContainText("После восстановления основной квоты");
+    await expect(hint).not.toContainText("gpt-5.4-mini");
+    await countdown.locator("time").hover();
+    await expect(hint).toHaveText(`${outcome}. Модель: gpt-5.4-mini`);
     await countdown.getByRole("checkbox").uncheck();
     await expect(icon).toHaveAttribute("data-status", "disabled");
   });

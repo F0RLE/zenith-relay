@@ -334,7 +334,7 @@ export function initializeTauriMock(input: MockOptions) {
       sources: populated ? sources : [],
       accounts: populated ? accounts : [],
       automations: populated ? [automation] : [],
-      wakeHistory: populated ? [{ taskId: automation.id, accountId: account.id, windowKind: "primary", modelId: "gpt-5.4-mini", outcome: "confirmed", startedAtMs: Date.now() - 120_000, completedAtMs: Date.now() - 118_000, errorCode: null }] : [],
+      wakeHistory: populated ? [{ taskId: automation.id, accountId: account.id, windowKind: "primary", modelId: "gpt-5.4-mini", outcome: input.wakeOutcome ?? "confirmed", startedAtMs: Date.now() - 120_000, completedAtMs: Date.now() - 118_000, errorCode: null }] : [],
       warnings: input.catalogRefreshWarning === "failed"
         ? ["model_catalog_refresh_failed:gateway_unavailable"]
         : input.catalogRefreshWarning === "deferred"

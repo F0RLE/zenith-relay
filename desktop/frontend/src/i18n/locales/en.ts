@@ -1629,7 +1629,7 @@ export const en = {
   },
   wake: {
     confirmed: "Countdown started",
-    unconfirmed: "Could not verify the countdown",
+    unconfirmed: "Request succeeded, but the countdown was not confirmed",
     skipped_already_started: "Skipped: already started",
     skipped_duplicate: "Skipped: duplicate cycle",
     skipped_ineligible: "Skipped: ineligible",

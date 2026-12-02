@@ -1629,7 +1629,7 @@ export const ru = {
   },
   wake: {
     confirmed: "Отсчёт запущен",
-    unconfirmed: "Не удалось проверить запуск отсчёта",
+    unconfirmed: "Запрос выполнен, но запуск отсчёта не подтверждён",
     skipped_already_started: "Пропущено: отсчёт уже начался",
     skipped_duplicate: "Пропущено: повтор цикла",
     skipped_ineligible: "Пропущено: не подходит",
