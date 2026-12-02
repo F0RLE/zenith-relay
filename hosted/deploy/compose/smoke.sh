@@ -18,7 +18,7 @@ compose() { docker compose --env-file .relay/compose.env -f compose.yaml --profi
 cleanup() {
     local status=$?
     if ((status)) && [[ -f $fixture/setup.log ]]; then
-        sed -E '/^[0-9a-f]{64}$/d' "$fixture/setup.log"
+        setup_log "$fixture/setup.log"
     fi
     if [[ -n $observer_pid ]]; then
         rm -f -- "$fixture/observe"
@@ -123,10 +123,10 @@ before=$(installation_id)
 [[ $before =~ ^[a-f0-9-]{36}$ ]]
 
 # The installer opens setup only after the trusted HTTPS probe and closes it on interruption.
-# Its one-use code stays in the disposable file, never in the job log.
+# Its one-use link stays in the disposable file, never in the job log.
 CURL_CA_BUNDLE="$cert" bash install.sh > setup.log 2>&1 &
 installer_pid=$!
-await_setup_code "$fixture/setup.log"
+await_setup_link "$fixture/setup.log"
 [[ $(status "$origin/setup/owner") == 200 ]]
 [[ $(status -X POST -H "Origin: $origin" "$origin/api/hosted/v1/setup/start") == 403 ]]
 compose exec -T edge test ! -e /run/relay-code

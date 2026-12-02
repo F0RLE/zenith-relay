@@ -29,9 +29,9 @@ for managed HTTPS. Pick one installer per VPS:
 | Docker Compose | Linux x86-64 or ARM64, local Docker Engine with the Compose plugin, Bash, GNU coreutils, curl and flock | `relay-hosted-compose-linux-amd64` or `relay-hosted-compose-linux-arm64` |
 | Without Docker | Ubuntu Server 24.04 LTS x86-64, systemd, sudo and the Ubuntu `universe` repository | `relay-hosted-ubuntu-24.04-amd64` |
 
-Both install the site and a dedicated PostgreSQL database, then use a one-use
-local code and a passkey to open `/admin`. Public registration, payments and
-inference start closed.
+Both install the site and a dedicated PostgreSQL database, then print a private
+setup link. Open it, create and verify a passkey, and continue to `/admin`.
+Public registration, payments and inference start closed.
 
 ### Docker Compose
 
@@ -47,8 +47,9 @@ bash ./install.sh
 
 Enter the domain. The installer loads the bundled Relay image, pulls the
 PostgreSQL 16 image if needed, starts Relay and Caddy, and waits for trusted
-HTTPS before displaying the owner setup link and code. Open the link and
-create and verify the passkey within three minutes. Use
+HTTPS before displaying the owner setup link. Keep the installer open and
+finish setup in the browser within three minutes. Do not share the link.
+Run the same installer to get a new link if it expires. Use
 `--domain relay.example.com` to skip the prompt or `--start-only` to start
 the stack without opening owner setup.
 
@@ -86,16 +87,16 @@ sudo bash ./relay-hosted.run
 Enter the domain. Relay checks DNS and port conflicts, prepares a dedicated
 PostgreSQL database and roles, then starts the website, vault worker and HTTPS
 edge. If DNS is not ready, correct the A/AAAA records and recheck in the same
-terminal. Open the printed HTTPS setup page, enter the local code, create and
-confirm the passkey. The browser enters `/admin` without a second sign-in.
-Setup closes on success or after three minutes. No email, identity provider or
-provider API key is required. Add sources and configure tariffs in the panel.
+terminal. Open the private HTTPS link it prints, then create and verify the
+passkey. The browser enters `/admin` without a second sign-in. Keep the
+installer open until setup finishes. If the link expires, request a new one
+in the installer. Add sources and configure tariffs in the panel.
 
 - **Existing HTTPS proxy:** run with `--advanced` and choose `existing`, or
   pass `--existing-proxy`. Point your domain's existing TLS virtual host to
   `http://127.0.0.1:1440`, preserving `Host`. Disable caching, request replay
   and credential logging for Relay. The installer verifies the actual HTTPS
-  route before displaying a setup code; it does not edit or restart your proxy.
+  route before displaying a setup link; it does not edit or restart your proxy.
 - **Existing PostgreSQL (16+):** use `--postgres-dir /root/relay-db`. Provide a
   private directory (`0700`) with four root-only URL files: `migrator.url`,
   `runtime.url`, `setup.url`, `vault.url`. Use separate login roles on one

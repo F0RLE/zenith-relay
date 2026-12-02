@@ -73,7 +73,12 @@ pg() { python3 "$templates/db.py" "$@"; }
 exec 9>/run/relay-hosted-install.lock
 flock -n 9 || fail 'Another Relay installer is running.'
 temp=
-trap 'if [[ -n $temp ]]; then rm -rf -- "$temp"; fi' EXIT
+setup_running=false
+cleanup() {
+    if $setup_running; then systemctl stop "$setup_unit" >/dev/null 2>&1 || true; fi
+    if [[ -n $temp ]]; then rm -rf -- "$temp"; fi
+}
+trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
@@ -361,21 +366,21 @@ while true; do
     owner=$(owner_state)
     [[ $owner != claimed ]] || break
     [[ $owner == unclaimed ]] || fail 'The owner state is unavailable.'
+    setup_running=true
     systemctl start "$setup_unit"
-    if wait_for 15 code_ready && "${https[@]}" "https://$domain/setup/owner"; then
-        say "Open https://$domain/setup/owner and enter this one-use code:"
-        say "$code"
+    if wait_for 15 code_ready && "${https[@]}" "https://$domain/setup/owner" &&
+        "${https[@]}" "https://$domain/admin/login?setup=owner"; then
+        printf 'Open this private link to finish setup in your browser (3 minutes):\nhttps://%s/admin/login?setup=owner#owner-setup=%s\n' "$domain" "$code"
         unset code
-        say 'Create and verify the passkey in the browser within 3 minutes.'
+        say 'Keep this installer open until the admin panel opens.'
         while systemctl is-active --quiet "$setup_unit"; do sleep 1; done
     else
-        # Do not print a code until the configured HTTPS origin reaches the temporary listener.
-        systemctl stop "$setup_unit"
         fail 'Owner setup is unavailable. See journalctl -u relay-hosted-setup and rerun the installer.'
     fi
+    setup_running=false
     owner=$(owner_state)
     [[ $owner != claimed ]] || break
-    ask 'The code expired or setup was interrupted. Press Enter for a new code:' reply
+    ask 'The link expired or setup was interrupted. Press Enter for a new link:' reply
 done
 : > "$config/install-complete"
 sync -f "$config"

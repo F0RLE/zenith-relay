@@ -2,21 +2,36 @@
 # Disposable Linux CI fixtures use the same owner cookie before and after the switch.
 # shellcheck disable=SC2154
 
-await_setup_code() {
+setup_log() {
+    sed -E '/^[a-f0-9]{64}$/d; s/(#owner-setup=)[a-f0-9]{64}/\1[redacted]/g' "$1"
+}
+
+setup_code_from_link() {
+    local prefix="$origin/admin/login?setup=owner#owner-setup=" line
+    while IFS= read -r line; do
+        if [[ $line == "$prefix"* && ${line#"$prefix"} =~ ^[a-f0-9]{64}$ ]]; then
+            printf '%s\n' "${line#"$prefix"}"
+            return
+        fi
+    done < "$1"
+    return 1
+}
+
+await_setup_link() {
     local log=$1
     for ((i=0; i<150; i++)); do
-        if grep -qxE '[a-f0-9]{64}' "$log"; then return 0; fi
+        if setup_code_from_link "$log" >/dev/null; then return 0; fi
         kill -0 "$installer_pid" || return 1
         sleep 1
     done
-    echo 'First-owner setup did not issue a code.' >&2
+    echo 'First-owner setup did not issue a private link.' >&2
     return 1
 }
 
 finish_setup() {
     local log=$1
-    await_setup_code "$log"
-    grep -xE '[a-f0-9]{64}' "$log" > "$fixture/setup.code"
+    await_setup_link "$log"
+    setup_code_from_link "$log" > "$fixture/setup.code"
     openssl s_client -servername "$domain" -connect 127.0.0.1:443 </dev/null 2>/dev/null |
         openssl x509 -out "$fixture/leaf.crt"
     NO_PROXY="${NO_PROXY:-},$domain" bun "$repo/hosted/web/tests/installer-owner.mjs" \

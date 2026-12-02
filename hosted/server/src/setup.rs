@@ -335,10 +335,14 @@ where
         .method_not_allowed_fallback(http::wrong_method)
         .with_state(s.clone())
         .layer(middleware::from_fn(http::response_headers));
-    eprintln!(
-        "Open {origin}{page} and enter the code from {}",
-        file.path().display()
-    );
+    if sign_in {
+        eprintln!("Owner setup listener ready.");
+    } else {
+        eprintln!(
+            "Open {origin}{page} and enter the code from {}",
+            file.path().display()
+        );
+    }
     let (stop, signal) = oneshot::channel::<()>();
     let server = axum::serve(listener, app).with_graceful_shutdown(async {
         let _ = signal.await;

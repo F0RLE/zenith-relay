@@ -24,7 +24,7 @@ cleanup() {
         wait "$installer_pid" 2>/dev/null || true
     fi
     if ((result)); then
-        if [[ -f $fixture/setup.log ]]; then sed -E '/^[0-9a-f]{64}$/d' "$fixture/setup.log"; fi
+        if [[ -f $fixture/setup.log ]]; then setup_log "$fixture/setup.log"; fi
         sudo journalctl --no-pager -n 40 -u relay-hosted-edge.service \
             -u 'relay-hosted-web@*.service' -u 'relay-hosted-transfers@*.service' || true
     fi

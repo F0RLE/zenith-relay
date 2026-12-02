@@ -1209,9 +1209,12 @@ These options do not change customer or Desktop authentication.
 **First owner.** Provision the installation owner through an explicit server-local
 setup operation, not the first public registration. A short-lived, one-use setup
 authorization binds the installation, setup session, and first credential
-registration. Do not put it in URLs, logs, or committed configuration. Verify the
-WebAuthn registration before atomically consuming setup authorization and creating
-the owner/credential binding. Concurrent setup, failure, or restart must not create
+registration. Installers print a private HTTPS link after verifying the public
+route. Put the authorization only in the link fragment, never in the HTTP URL,
+logs or configuration. The browser removes it from the address before rendering
+and sends it only as a same-origin setup bearer. Only the temporary setup process
+can accept it. Verify the new passkey before atomically creating the owner/credential
+binding. Concurrent setup, failure, or restart must not create
 another owner or reopen completed setup. A passkey proves identity, not authority:
 server-side owner/admin roles authorize every management action; workspace ownership
 does not grant installation-wide administration.

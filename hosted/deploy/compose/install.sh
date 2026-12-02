@@ -463,6 +463,7 @@ fi
 
 get_setup_code() {
     "${https[@]}" "https://$domain/setup/owner" || return 1
+    "${https[@]}" "https://$domain/admin/login?setup=owner" || return 1
     # shellcheck disable=SC2016
     code=$(owner_compose exec -T setup /bin/sh -ec \
         'set -- /run/relay-code/relay-setup-*; test "$#" = 1 && test -f "$1" && cat "$1"' 2>/dev/null) ||
@@ -479,11 +480,11 @@ case $owner in
         setup_running=true
         owner_compose up -d --no-deps setup
         wait_for 15 get_setup_code || fail 'Owner setup is not reachable. Check the setup service logs.'
-        printf 'Open https://%s/setup/owner and enter this one-use code:\n%s\n' "$domain" "$code"
+        printf 'Open this private link to finish setup in your browser (3 minutes):\nhttps://%s/admin/login?setup=owner#owner-setup=%s\n' "$domain" "$code"
         unset code
-        echo 'Create and verify the passkey within 3 minutes.'
+        echo 'Keep this installer open until the admin panel opens.'
         while [[ -n $(owner_compose ps --status running -q setup) ]]; do sleep 1; done
-        [[ $(db_owner) == claimed ]] || fail 'Owner setup closed. Rerun the installer for a new code.' ;;
+        [[ $(db_owner) == claimed ]] || fail 'Owner setup closed. Rerun the installer for a new link.' ;;
     *) fail 'The owner state is unavailable.' ;;
 esac
 echo "Relay is ready: https://$domain/admin"
