@@ -67,3 +67,20 @@ test("changing sign-in method keeps the setting without borrowing the other meth
   const excel = updateConnections(siwc, { type: "selectPreviewMethod", id: first.id, method: "excel_bps" });
   expect(previewQuotaControls(excel[0]!, now)).toContainEqual({ slot: "secondary", id: "week", remaining: 5_800, limit: 4_250 });
 });
+
+test("a fresh quota window keeps the saved cap", () => {
+  const saved = setLimit([fixture()], "week", 5_500)[0]!;
+  const quota = saved.account!.quota;
+  const previous = quota.secondary!;
+  const rollover = previous.resetAtMs!;
+  const refreshed = {
+    ...saved,
+    account: { ...saved.account!, quota: { ...quota, secondary: {
+      ...previous, windowStartMs: rollover, observedAtMs: rollover,
+      resetAtMs: rollover + 7 * 24 * 60 * 60_000, availableBasisPoints: 10_000,
+    } } },
+  };
+  expect(previewQuotaControls(refreshed, rollover)).toContainEqual(
+    { slot: "secondary", id: "week", remaining: 10_000, limit: 5_500 },
+  );
+});

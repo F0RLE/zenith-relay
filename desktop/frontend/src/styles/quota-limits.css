@@ -1,3 +1,5 @@
+@import "../../../../shared/frontend/styles/quota-limit-caption.css";
+
 .quota-limit-hit {
   position: relative;
   display: flow-root;
@@ -42,32 +44,20 @@
 }
 
 .quota-limit-input[aria-disabled="true"] { cursor: progress; }
-.quota-cap-label { display: none; }
 .quota-cap-label[data-reached] { color: var(--relay-warning); }
 
 .quota-meter.is-adjustable:is(:hover, :has(.quota-limit-input:focus-visible), [data-editing]) {
   --quota-gauge-opacity: 0;
   --quota-input-opacity: 1;
-  --quota-cap-display: inline;
-  --quota-reset-display: none;
-}
-
-.quota-meter.is-adjustable[data-limited] {
-  --quota-cap-display: inline;
-  --quota-reset-display: none;
 }
 
 .quota-limit-hit > .quota-track { opacity: var(--quota-gauge-opacity, 1); }
 .quota-limit-hit > .quota-limit-input { opacity: var(--quota-input-opacity, 0); }
-.quota-limit-caption > .quota-cap-label { display: var(--quota-cap-display, none); }
-.quota-limit-caption > .quota-reset-label { display: var(--quota-reset-display, inline); }
 
 @media (hover: none), (pointer: coarse) {
   .quota-meter.is-adjustable {
     --quota-gauge-opacity: 0;
     --quota-input-opacity: 1;
-    --quota-cap-display: inline;
-    --quota-reset-display: none;
   }
   .quota-limit-hit {
     min-height: 44px;

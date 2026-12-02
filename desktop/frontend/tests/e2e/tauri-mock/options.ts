@@ -42,6 +42,7 @@ export type AccountMockOptions = {
   accountPlanType?: AccountSummary["subscription"]["planType"];
   accountQuotaMissing?: boolean;
   accountQuotaLimitControls?: boolean;
+  accountQuotaLimits?: Partial<Record<"five_hours" | "week", number>>;
   accountQuotaLimitSaveError?: boolean;
   accountCalibrationMissing?: boolean;
   accountCalibrationMixed?: boolean;

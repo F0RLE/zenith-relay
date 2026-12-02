@@ -353,7 +353,7 @@ export function initializeTauriMock(input: MockOptions) {
           const reading = reader.quota[slot];
           if (reading?.availableBasisPoints == null) return [];
           const window = reading.windowMinutes === 300 ? "five_hours" : reading.windowMinutes === 10_080 ? "week" : null;
-          return window ? [{ slot, window, basisPoints: 10_000, confirmedUntilMs: quotaNowMs + 20 * 60_000 }] : [];
+          return window ? [{ slot, window, basisPoints: input.accountQuotaLimits?.[window] ?? 10_000, confirmedUntilMs: quotaNowMs + 20 * 60_000 }] : [];
         });
         if (reader !== saved && saved.quotaLimitControls.length) saved.quotaLimitSourceAccountId = reader.id;
       }

@@ -98,7 +98,7 @@ export function AccountQuotaPanel({ account, quotaSource, nowMs, quotaWaiting, o
     const reference = !ownQuota
       ? accountMetadataPresentation(quotaSource, "quota", nowMs, t, i18n.language)
       : null;
-    return <QuotaStack key={`${account.id}:${quotaSource.id}`} snapshot={quota} nowMs={nowMs} concise hint={reference?.hint} stale={reference?.stale ?? false} limits={limits} />;
+    return <QuotaStack key={`${account.id}:${quotaSource.id}:${account.quotaLimitSourceAccountId ?? ""}`} snapshot={quota} nowMs={nowMs} concise hint={reference?.hint} stale={reference?.stale ?? false} limits={limits} />;
   }
 
   if (mode === "local" && status === "not_available" && account.oauthClientKind === "siwc" && !quotaWaiting

@@ -606,6 +606,7 @@
   "account.quotasNotReceivedYet": "Quotas not received yet",
   "accountQuota.label": "Usage limit: {window}",
   "accountQuota.cap": "Up to {percent}",
+  "accountQuota.reset": "Resets in {time}",
   "accountQuota.noLimit": "{percent} · No Relay limit",
   "accountQuota.reached": "{percent} · Limit reached",
   "account.limitsNotReported": "Limits not reported",

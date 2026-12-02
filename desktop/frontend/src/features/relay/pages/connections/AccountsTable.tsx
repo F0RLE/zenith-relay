@@ -26,6 +26,7 @@ import {
   type AccountQuotaRefreshReport,
 } from "../../accountQuotaRefresh";
 import { useRelativeTimeClock } from "../../hooks/useRelativeTimeClock";
+import { QuotaEditOrder, useQuotaEditOrder } from "../../hooks/useQuotaEditOrder";
 import {
   ActionMenu,
   ActionMenuItem,
@@ -441,6 +442,8 @@ function AccountQuotaReport({ report, onClose }: { report: { succeeded: number; 
   );
 }
 
+const accountRowKey = ({ account }: AccountPlanRow) => account.id;
+
 function AccountList({
   rows,
   planCounts,
@@ -468,11 +471,13 @@ function AccountList({
 }) {
   const { t } = useTranslation();
   const unknownPlan = t("common.unknown");
+  const { displayItems, holdOrder } = useQuotaEditOrder(rows, accountRowKey);
   return (
+    <QuotaEditOrder.Provider value={holdOrder}>
     <div className="account-list" role="list" aria-label={t("connections.accounts")}>
-      {rows.map(({ account, plan, planType }, index) => (
+      {displayItems.map(({ account, plan, planType }, index) => (
         <Fragment key={account.id}>
-          {planCounts && plan.id !== rows[index - 1]?.plan.id ? (
+          {planCounts && plan.id !== displayItems[index - 1]?.plan.id ? (
             <div className="account-plan-group-heading" role="presentation">
               <AccountPlanBadge planType={planType} unknown={unknownPlan} />
               <span>{t("accounts.groupCount", { count: planCounts.get(plan.id)?.count ?? 0 })}</span>
@@ -493,5 +498,6 @@ function AccountList({
         </Fragment>
       ))}
     </div>
+    </QuotaEditOrder.Provider>
   );
 }

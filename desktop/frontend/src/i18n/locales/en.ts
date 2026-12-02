@@ -1618,6 +1618,7 @@ export const en = {
     minutes_other: "{{count}} minutes",
     notReported: "Not reported",
     reset: "Resets {{value}}",
+    awaitingRefresh: "Awaiting refresh",
     remainingPercent: "{{value}}% left",
   },
   timeShort: {

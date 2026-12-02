@@ -264,9 +264,9 @@ Codex. Confirmed BPS exhaustion pauses SIWC; BPS errors don't sign it out.
 **Refresh** rereads the linked quota. Hover or focus for the source and
 freshness. Credits age separately and remain visible until a complete read.
 
-Drag the **5 hours** or **Weekly** bar to set a limit for the selected sign-in,
-including SIWC with linked quota. **100%** removes it. An active limit blocks
-new requests if the reading expires.
+Drag, scroll or use the arrow keys on **5 hours** or **Weekly** to set a limit
+in 1% steps. **100%** removes it; a quota reset keeps it. A capped account needs
+a fresh quota reading to accept requests.
 
 BPS cards also show token expiry (hover for date; `—` if unknown).
 A refresh token may renew access; a revoked session needs sign-in.

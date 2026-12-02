@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { quotaLimitPresentation } from "../../../../../../../shared/frontend/quotaFormatting";
-import { createQuotaLimitEditor } from "../../../../../../../shared/frontend/quotaLimitEditor";
+import { createQuotaLimitEditor, quotaLimitThumb } from "../../../../../../../shared/frontend/quotaLimitEditor";
+import { QuotaEditOrder } from "../../hooks/useQuotaEditOrder";
 
 export type QuotaLimitPresentation = {
   caption: string;
@@ -12,15 +13,17 @@ export type QuotaLimitPresentation = {
   input: ReactNode;
 };
 
-export function QuotaLimitSlider({ basisPoints, fresh, remaining, label, save, children }: {
+export function QuotaLimitSlider({ basisPoints, fresh, remaining, label, resetDescription, save, children }: {
   basisPoints: number;
   fresh: boolean;
   remaining: number | null;
   label: string;
+  resetDescription: string;
   save: (value: number) => Promise<boolean>;
   children: (presentation: QuotaLimitPresentation) => ReactNode;
 }) {
   const { t, i18n } = useTranslation();
+  const holdOrder = useContext(QuotaEditOrder);
   const pending = useRef(false);
   const [draft, setDraft] = useState<number | null>(null);
   const [editor] = useState(() => createQuotaLimitEditor(setDraft));
@@ -48,9 +51,9 @@ export function QuotaLimitSlider({ basisPoints, fresh, remaining, label, save, c
     limited,
     reached,
     editing,
-    input: <input className="quota-limit-input" type="range" value={value}
-      aria-label={t("quota.capLabel", { window: label })} aria-valuetext={description}
+    input: <input className="quota-limit-input" type="range" value={quotaLimitThumb(value)}
+      aria-label={t("quota.capLabel", { window: label })} aria-valuetext={description} aria-description={resetDescription}
       aria-disabled={saving !== null || undefined}
-      {...editor.rangeProps(basisPoints, commit, () => pending.current)} />,
+      {...editor.rangeProps({ limit: basisPoints, save: commit, isSaving: () => pending.current, holdOrder })} />,
   });
 }

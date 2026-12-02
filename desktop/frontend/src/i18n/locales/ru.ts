@@ -1618,6 +1618,7 @@ export const ru = {
     minutes_other: "{{count}} минуты",
     notReported: "Нет данных",
     reset: "Сброс: {{value}}",
+    awaitingRefresh: "Ожидает обновления",
     remainingPercent: "Осталось {{value}}%",
   },
   timeShort: {

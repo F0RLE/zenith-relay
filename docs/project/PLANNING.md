@@ -1914,7 +1914,9 @@ retention remain unchanged. Both modes expose the backend's displayed member
 order and preserve saved request shares and concurrency limits.
 
 Desktop stores optional spend caps per sign-in connection for the standard
-5-hour and 7-day quota windows. A cap has a 10-basis-point step; 100% removes it.
+5-hour and 7-day quota windows. Storage accepts 10-basis-point increments; the
+slider edits whole percentages without rewriting existing caps. The reset
+countdown and cap share a caption. Only setting 100% removes the cap.
 Window duration, not slot order, identifies the counter. If selected SIWC has
 no own quota, its cap uses fresh per-window observations from the same linked
 Excel/BPS or Codex connection shown on the card. The cap stays on SIWC, not on

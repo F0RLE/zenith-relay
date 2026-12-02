@@ -606,6 +606,7 @@
   "account.quotasNotReceivedYet": "尚未获取配额",
   "accountQuota.label": "使用上限：{window}",
   "accountQuota.cap": "最高 {percent}",
+  "accountQuota.reset": "{time}后重置",
   "accountQuota.noLimit": "{percent} · 无 Relay 上限",
   "accountQuota.reached": "{percent} · 已达上限",
   "account.limitsNotReported": "未提供限额",

@@ -38,7 +38,7 @@ export function OwnerAccountBody({ account, nowMs, valuesVisible = true, quotaCo
           data-relay-tooltip={expired ? t("account.expiredWindowHint") : undefined} tabIndex={expired ? 0 : undefined}>
           <span>{label}</span><strong>{percent == null ? "—" : `${percent}%`}</strong>
           {control && onQuotaLimit
-            ? <OwnerQuotaLimit control={control} label={label} time={time} track={track} save={limit => onQuotaLimit(control.id, limit)} />
+            ? <OwnerQuotaLimit key={`${account?.route}:${control.id}`} control={control} label={label} time={time} track={track} save={limit => onQuotaLimit(control.id, limit)} />
             : <><small>{time}</small><div className="owner-quota-hit">{track}</div></>}
         </div>;
       }) : <div className="owner-quota-empty" role="status" data-state={account?.quotaStatus ?? "pending"}>{t(statusLabels[account?.quotaStatus ?? "pending"])}</div>}

@@ -6,6 +6,7 @@ import { requireCompleteSourceCatalog } from "../../hooks/sourceRefresh";
 import type { AccountSummary, CandidateRuntimeSnapshot, DefaultServiceTier } from "../../api/types";
 import { refreshAllAccountQuotas } from "../../accountQuotaRefresh";
 import { useRelativeTimeClock } from "../../hooks/useRelativeTimeClock";
+import { QuotaEditOrder, useQuotaEditOrder } from "../../hooks/useQuotaEditOrder";
 import { accountMetadataDeadlines } from "../../accountRoutes";
 import { PoolMemberEditor } from "../../components/PoolMemberEditor";
 import { Button, EmptyState, IconButton, useConfirm } from "../../components/Ui";
@@ -78,6 +79,7 @@ export function PoolMembersView({ onAdd, onRoutingPolicy, onReauthenticate, supp
     () => orderedPoolMembers(poolMembers, memberOrder),
     [poolMembers, memberOrder],
   );
+  const { displayItems, holdOrder } = useQuotaEditOrder(members, poolMemberKey);
   const selectedMembers = members.filter((member) => selectedIds.includes(poolMemberKey(member)));
   const allSelected = members.length > 0 && selectedMembers.length === members.length;
   useEffect(() => {
@@ -312,8 +314,9 @@ export function PoolMembersView({ onAdd, onRoutingPolicy, onReauthenticate, supp
         </div>}
       </div>
     </div>
+    <QuotaEditOrder.Provider value={holdOrder}>
     <div className="pool-member-list" role="list" aria-label={t("pool.members")}>
-      {members.map((member) => {
+      {displayItems.map((member) => {
         const memberId = poolMemberKey(member);
         const runtimeState = runtimeByMember.get(member.id);
         const isCurrent = activeRequestCount(runtimeState) > 0;
@@ -339,6 +342,7 @@ export function PoolMembersView({ onAdd, onRoutingPolicy, onReauthenticate, supp
         />;
       })}
     </div>
+    </QuotaEditOrder.Provider>
     {selected ? <PoolMemberEditor key={`${selected.kind}:${selected.id}`} member={selected} onClose={() => setSelectedId(null)} /> : null}
     {errorDetails ? <AccountErrorDialog account={errorDetails} onClose={() => setErrorDetails(null)} /> : null}
   </>;

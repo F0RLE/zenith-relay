@@ -1,3 +1,5 @@
+@import "../../../../../shared/frontend/styles/quota-limit-caption.css";
+
 /* Desktop AccountCard anatomy, using Hosted palette and accessible controls. */
 .hosted-app .owner-resource-grid { display: grid; grid-template-columns: repeat(var(--owner-card-columns, 1), minmax(0, 340px)); justify-content: start; gap: 10px; margin-top: 16px; align-items: stretch; }
 .hosted-app .owner-resource-grid.owner-pool-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); }
@@ -72,13 +74,7 @@
 .hosted-app .owner-quota-track { width: 100%; height: 4px; border-radius: 3px; background: var(--border); overflow: hidden; }
 .hosted-app .owner-quota-track > span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
 .owner-quota-adjustment { width: 100%; min-width: 0; user-select: none; }
-.owner-quota-caption { display: flex; align-items: center; justify-content: center; gap: var(--space-1); }
-.owner-quota-caption > small { white-space: nowrap; }
-.owner-quota-time { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.owner-quota-cap { display: var(--quota-cap-display, none); flex: none; }
-.hosted-app .owner-quota-cap[data-reached] { color: var(--warning); }
-.owner-quota-adjustment[data-limited] { --quota-cap-display: inline; }
-.owner-quota-cap::before { content: "·"; margin-inline-end: var(--space-1); }
+.hosted-app .owner-quota-adjustment .quota-cap-label[data-reached] { color: var(--warning); }
 .owner-quota-hit { display: grid; align-items: center; position: relative; width: 100%; min-height: 22px; }
 .owner-quota-adjustment .owner-quota-track { opacity: var(--quota-track-opacity, 1); }
 .hosted-app .owner-quota-hit input.owner-quota-range {
@@ -98,14 +94,13 @@
 }
 .hosted-app .owner-quota-hit input.owner-quota-range:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .owner-quota-meter:hover .owner-quota-adjustment,
-.owner-quota-adjustment:is([data-dragging], :has(.owner-quota-range:focus-visible)) {
-  --quota-cap-display: inline;
+.owner-quota-adjustment:is([data-editing], :has(.owner-quota-range:focus-visible)) {
   --quota-range-opacity: 1;
   --quota-track-opacity: 0;
 }
 @media (hover: none), (pointer: coarse) {
   .owner-quota-hit { min-height: 44px; }
-  .owner-quota-adjustment { --quota-cap-display: inline; --quota-range-opacity: 1; --quota-track-opacity: 0; }
+  .owner-quota-adjustment { --quota-range-opacity: 1; --quota-track-opacity: 0; }
 }
 .hosted-app .owner-quota-meter[data-level="low"] strong { color: var(--warning); }
 .hosted-app .owner-quota-meter[data-level="low"] .owner-quota-track > span { background: var(--warning); }

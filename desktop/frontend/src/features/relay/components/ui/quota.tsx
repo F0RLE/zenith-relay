@@ -18,13 +18,15 @@ export function QuotaMeter({ window, kind, label, nowMs, concise = false, limit 
   const resolvedLabel = label ?? quotaWindowLabel(window, windowKind, t);
   const remaining = window?.availableBasisPoints ?? null;
   const percent = remaining === null ? null : Math.round(remaining / 100);
-  const reset = window?.resetAtMs
-    ? nowMs == null
-      ? new Intl.DateTimeFormat(i18n.language, { dateStyle: "short", timeStyle: "short" }).format(new Date(window.resetAtMs))
-      : formatDetailedRemainingTime(window.resetAtMs, nowMs, t)
-    : t("common.unknown");
   const unavailable = window ? t("common.unknown") : t("quota.notReported");
-  const resetLabel = percent === null ? unavailable : concise ? reset : t("quota.reset", { value: reset });
+  const deadline = window?.resetAtMs;
+  const hasReset = deadline != null && deadline > 0 && deadline <= 8.64e15;
+  const expired = hasReset && nowMs != null && deadline <= nowMs;
+  const reset = !hasReset ? unavailable : expired ? t("quota.awaitingRefresh") : nowMs == null
+    ? new Intl.DateTimeFormat(i18n.language, { dateStyle: "short", timeStyle: "short" }).format(new Date(deadline))
+    : formatDetailedRemainingTime(deadline, nowMs, t);
+  const resetDescription = expired ? reset : t("quota.reset", { value: reset });
+  const resetLabel = concise || !hasReset ? reset : resetDescription;
   const remainingLabel = percent === null ? "-" : concise ? `${percent}%` : t("quota.remainingPercent", { value: percent });
   const level = percent === null ? undefined : percent <= 5 ? "critical" : percent <= 20 ? "low" : "normal";
   const track = <div className="quota-track" aria-label={`${resolvedLabel}: ${percent === null ? unavailable : remainingLabel}`}>
@@ -32,11 +34,12 @@ export function QuotaMeter({ window, kind, label, nowMs, concise = false, limit 
   </div>;
 
   function render(edit?: QuotaLimitPresentation) {
-    return <div className={`quota-meter${percent === null ? " unavailable" : ""}${edit ? " is-adjustable" : ""}`}
-      data-level={level} data-editing={edit?.editing || undefined} data-limited={edit?.limited || undefined}>
+    return <div className={`quota-meter${percent === null ? " unavailable" : ""}${edit ? " is-adjustable quota-limit-control" : ""}`}
+      data-level={level} data-editing={edit?.editing || undefined}>
       <div className="quota-meter-heading">
         <span>{resolvedLabel}</span>
-        {edit ? <small className="quota-limit-caption" data-relay-tooltip={edit.limited ? `${edit.description} · ${resetLabel}` : undefined}>
+        {edit ? <small className="quota-limit-caption" aria-hidden="true" data-limited={edit.limited || undefined}
+          data-has-reset={hasReset || undefined} data-relay-tooltip={edit.limited ? `${edit.description} · ${resetDescription}` : undefined}>
           <span className="quota-reset-label">{resetLabel}</span>
           <span className="quota-cap-label" data-reached={edit.reached || undefined}>{edit.caption}</span>
         </small> : <small>{resetLabel}</small>}
@@ -46,8 +49,8 @@ export function QuotaMeter({ window, kind, label, nowMs, concise = false, limit 
     </div>;
   }
 
-  return limit ? <QuotaLimitSlider basisPoints={limit.control.basisPoints} fresh={limit.fresh}
-    remaining={remaining} label={resolvedLabel} save={limit.save}>{render}</QuotaLimitSlider> : render();
+  return limit ? <QuotaLimitSlider key={limit.control.window} basisPoints={limit.control.basisPoints} fresh={limit.fresh}
+    remaining={remaining} label={resolvedLabel} resetDescription={resetDescription} save={limit.save}>{render}</QuotaLimitSlider> : render();
 }
 
 export function QuotaStack({ snapshot, nowMs, concise = false, hint, stale = false, limits = [] }: {

@@ -23,6 +23,7 @@ test("drag a quota bar, then restore 100% without changing the reported quota", 
   const saved = await week.inputValue();
   expect(Number(saved)).toBeGreaterThan(5_000);
   expect(Number(saved)).toBeLessThan(8_000);
+  expect(Number(saved) % 100).toBe(0);
   await expect(card.getByRole("meter", { name: /Неделя/ })).toHaveAttribute("aria-valuenow", "58");
   await expect(hours).toHaveValue("10000");
   await expect(card.getByRole("button", { name: "Убрать из пула" })).toHaveAttribute("aria-pressed", "true");
@@ -38,8 +39,8 @@ test("drag a quota bar, then restore 100% without changing the reported quota", 
   await expect(week).toHaveValue("0");
   await expect(week).toHaveAttribute("aria-valuetext", /Лимит достигнут/);
   await week.press("ArrowRight");
-  await expect(week).toHaveValue("10");
-  await expect(week).toHaveAttribute("aria-valuetext", /0,1/);
+  await expect(week).toHaveValue("100");
+  await expect(week).toHaveAttribute("aria-valuetext", /1\s*%/);
   const poolBox = (await week.boundingBox())!;
   const poolY = poolBox.y + poolBox.height / 2;
   await page.mouse.move(poolBox.x + 3, poolY);
@@ -50,6 +51,41 @@ test("drag a quota bar, then restore 100% without changing the reported quota", 
   await expect(week).toHaveAttribute("aria-valuetext", /Без лимита/);
   await expect(hours).toHaveValue("10000");
   expect(requests).toEqual([]);
+});
+
+test("the wheel works only over the bar and a saved cap shares one line with the reset time", async ({ page }) => {
+  await page.goto("/admin/connections");
+  const card = page.getByRole("article", { name: "Code account", exact: true });
+  const week = card.getByRole("slider", { name: "Лимит расхода: Неделя" });
+  await card.getByRole("heading").hover();
+  await page.mouse.wheel(0, 120);
+  await expect(week).toHaveValue("10000");
+  await week.scrollIntoViewIfNeeded();
+  await week.hover();
+  await page.mouse.wheel(0, 120);
+  await expect(week).toHaveValue("9900");
+  const adjustment = week.locator("../..");
+  await expect(adjustment).not.toHaveAttribute("data-editing", "true");
+  await expect(week).toHaveValue("9900");
+  await expect(week).toHaveAttribute("aria-description", /^Сброс через /);
+  await page.mouse.move(0, 0);
+  const caption = adjustment.locator(".quota-limit-caption");
+  const phase = (at: number) => caption.evaluate((node, time) => {
+    for (const animation of node.getAnimations({ subtree: true })) {
+      animation.pause();
+      animation.currentTime = time;
+    }
+  }, at);
+  await phase(1000);
+  const box = await caption.boundingBox();
+  const time = caption.locator(".quota-reset-label");
+  const cap = caption.locator(".quota-cap-label");
+  await expect(cap).toHaveCSS("visibility", "visible");
+  await expect(time).toHaveCSS("visibility", "hidden");
+  await phase(4500);
+  await expect(time).toHaveCSS("visibility", "visible");
+  await expect(cap).toHaveCSS("visibility", "hidden");
+  expect(await caption.boundingBox()).toEqual(box);
 });
 
 test("cancelled pointer and keyboard edits leave the saved limit unchanged", async ({ page }) => {

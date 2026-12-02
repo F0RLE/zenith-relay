@@ -606,6 +606,7 @@
   "account.quotasNotReceivedYet": "Квоты ещё не получены",
   "accountQuota.label": "Лимит расхода: {window}",
   "accountQuota.cap": "До {percent}",
+  "accountQuota.reset": "Сброс через {time}",
   "accountQuota.noLimit": "{percent} · Без лимита Relay",
   "accountQuota.reached": "{percent} · Лимит достигнут",
   "account.limitsNotReported": "Лимиты не сообщены",
