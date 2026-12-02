@@ -42,6 +42,49 @@ async fn runtime(siwc: &AccessServer, native: &AccessServer) -> Arc<GatewayRunti
 }
 
 #[tokio::test]
+async fn account_wake_sends_one_short_generation_to_the_selected_siwc_connection() {
+    let siwc = AccessServer::start(json!([]), false).await;
+    let native = AccessServer::start(json!([]), false).await;
+    siwc.state.stream_generations.store(true, Ordering::SeqCst);
+    *crate::poison::mutex(&siwc.state.generation_body) = json!({
+        "id":"synthetic-wake", "status":"completed", "model":"gpt-test", "output":[{
+            "type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]
+        }],
+        "usage":{"input_tokens":4, "output_tokens":1, "total_tokens":5},
+    });
+    let runtime = runtime(&siwc, &native).await;
+    let response = crate::gateway::execute_account_wake(
+        runtime,
+        crate::gateway::AccountWakeRequest {
+            local_key_id: "system-gateway-key".into(),
+            account_id: "synthetic-account-0".into(),
+            model_id: "gpt-test".into(),
+            output_token_cap: 8,
+        },
+    )
+    .await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["usage"]["output_tokens"],
+        1
+    );
+    let bodies = crate::poison::mutex(&siwc.state.generation_bodies);
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(
+        bodies[0]["input"],
+        json!([{"role":"user","content":"Say OK."}])
+    );
+    assert_eq!(bodies[0]["store"], false);
+    assert!(bodies[0].get("max_output_tokens").is_none());
+    assert!(bodies[0].get("tools").is_none());
+    assert_eq!(native.state.generation_requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn siwc_uses_websocket_upstream_for_both_client_modes_and_preserves_tool_history() {
     for (stream, debug) in [(false, false), (true, false), (false, true), (true, true)] {
         let siwc = AccessServer::start(json!([]), false).await;

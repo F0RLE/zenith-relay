@@ -67,44 +67,45 @@ impl SharedRequestBudget {
         allow_fallback: bool,
         window_ms: u64,
     ) {
-        if !self.can_dispatch() || self.is_image_generation() {
-            return;
-        }
-        let now = Instant::now();
-        let request_id = self.request_id();
-        let quota_due = self.repeated_tpm_not_before();
-        let mut retained = crate::poison::mutex(&self.retry_candidate);
-        let previous = retained.as_ref().filter(|candidate| {
-            candidate.candidate_id == candidate_id
-                && candidate.model == model
-                && candidate.permission_revision == permission_revision
-        });
-        let failures = previous.map_or(1, |candidate| candidate.failures.saturating_add(1));
-        let deadline = previous.map_or_else(
-            || now + Duration::from_millis(window_ms.min(30_000)),
-            |candidate| candidate.deadline,
-        );
-        let jitter = RandomState::new().hash_one((request_id.0, candidate_id, failures)) % 251;
-        let delay_ms = 1_000_u64
-            .saturating_mul(1_u64 << failures.saturating_sub(1).min(5))
-            .min(30_000)
-            .saturating_add(jitter);
-        let not_before = now + Duration::from_millis(delay_ms);
-        // Give the confirmed owner its retry after the quota pause; expiration of
-        // the ordinary preference must not force an account switch during it.
-        let deadline = quota_due.map_or(deadline, |due| {
-            deadline.max(due + Duration::from_millis(window_ms.min(30_000)))
-        });
-        *retained = Some(RetryCandidate {
-            candidate_id: candidate_id.into(),
-            model: model.into(),
-            permission_revision,
-            token_revision,
-            not_before: quota_due.map_or(not_before, |due| due.max(not_before)),
-            deadline,
-            allow_fallback,
-            active: true,
-            failures,
+        self.with_budget(|budget| {
+            if !budget.can_dispatch() || budget.image_generation {
+                return;
+            }
+            let now = Instant::now();
+            let quota_due = budget.repeated_tpm_not_before();
+            let mut retained = crate::poison::mutex(&self.retry_candidate);
+            let previous = retained.as_ref().filter(|candidate| {
+                candidate.candidate_id == candidate_id
+                    && candidate.model == model
+                    && candidate.permission_revision == permission_revision
+            });
+            let failures = previous.map_or(1, |candidate| candidate.failures.saturating_add(1));
+            let window = Duration::from_millis(window_ms.min(30_000));
+            let deadline = previous.map_or(now + window, |candidate| candidate.deadline);
+            let jitter =
+                RandomState::new().hash_one((budget.request_id().0, candidate_id, failures)) % 251;
+            let delay_ms = (1_000_u64 << failures.saturating_sub(1).min(5)).min(30_000) + jitter;
+            let not_before = now + Duration::from_millis(delay_ms);
+            // A repeated TPM pause preserves the owner's recovery window after the pause.
+            let not_before = quota_due.map_or(not_before, |due| due.max(not_before));
+            let deadline = quota_due.map_or(deadline, |due| deadline.max(due + window));
+            if !allow_fallback && not_before >= deadline {
+                // No pool event can shorten request-local pacing or make another owner valid.
+                *retained = None;
+                budget.replay_stopped = true;
+                return;
+            }
+            *retained = Some(RetryCandidate {
+                candidate_id: candidate_id.into(),
+                model: model.into(),
+                permission_revision,
+                token_revision,
+                not_before,
+                deadline,
+                allow_fallback,
+                active: true,
+                failures,
+            });
         });
     }
 }
@@ -159,6 +160,24 @@ mod tests {
             prefer(&started, true);
             assert!(started.retry_candidate().is_none());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn owner_only_overload_stops_as_soon_as_the_next_backoff_cannot_fit() {
+        let budget = SharedRequestBudget::for_incoming_request(8);
+        for seconds in [6, 8, 9] {
+            assert!(budget.start_dispatch().is_some());
+            prefer(&budget, false);
+            assert!(budget.retry_candidate().is_some());
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            budget.finish_candidate_retry();
+        }
+        // Seven seconds remain in the original window; the fourth refusal needs at least eight.
+        assert!(budget.start_dispatch().is_some());
+        prefer(&budget, false);
+        assert!(budget.retry_candidate().is_none());
+        assert!(budget.clone().start_dispatch().is_none());
+        assert_eq!(budget.dispatches(), 4);
     }
 
     #[tokio::test]

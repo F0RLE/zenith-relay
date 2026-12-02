@@ -139,6 +139,8 @@ It neither refunds physical dispatches nor materializes opaque history merely
 to escape a temporary rejection. On expiry or invalidation, portable routes
 resume ordinary selection; SIWC requires an explicit structured transient code
 and cannot gain a cross-account fallback from this temporary-error policy.
+If the next owner-only backoff reaches or exceeds that deadline, Relay returns
+the provider refusal immediately.
 Quota, authentication, partial output and uncertain
 execution keep their separate recovery contracts.
 An incompatible alternative route does not disable persistent recovery while
@@ -291,6 +293,8 @@ fallback ranking excludes earlier physical members against the same fixed snapsh
 it is not a prediction of future requests. The walk stops after 256 ranks and
 reports whether it is complete. Two pending snapshots bound the queue; dropped
 snapshots are counted in the next summary. IDs and model names are hashed.
+`trace` groups the rows of one decision; `rotationRequestTag` links decisions
+for the same logical request without reusing request counters across restarts.
 Disabling Debug stops capture and invalidates pending records, including across
 off/on toggles. This uses the existing operation-log retention without a separate
 setting, renderer panel, polling or provider calls.

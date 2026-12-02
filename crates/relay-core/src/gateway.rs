@@ -111,7 +111,7 @@ pub async fn execute_account_wake(
     };
     let request = json!({
         "model": model_id,
-        "input": "Reply briefly.",
+        "input": "Say OK.",
         "stream": false,
         "store": false,
         "max_output_tokens": request.output_token_cap,

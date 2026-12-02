@@ -105,6 +105,34 @@ use std::sync::Arc;
 
 pub type UsageCallback = Arc<dyn Fn(UsageEvent) + Send + Sync>;
 
+pub(crate) fn emit_callback(callback: &UsageCallback, mut event: UsageEvent) {
+    event.normalize_client_cancellation();
+    let local_failure = event.error_origin() == Some(ErrorOrigin::Relay);
+    if !event.success
+        && event.error_category.as_deref() != Some(crate::error_codes::CLIENT_CANCELLED)
+        && let Some(transport) = event.routing.as_mut().and_then(|r| r.transport.as_mut())
+        && transport.failure_kind.is_none()
+    {
+        transport.failure_kind = if local_failure {
+            Some(TransportFailureKind::Local)
+        } else if event.upstream_error.is_some()
+            || transport
+                .upstream_http_status
+                .is_some_and(|status| status >= 400)
+        {
+            Some(TransportFailureKind::Upstream)
+        } else {
+            None
+        };
+    }
+    if event.success
+        && let Some(routing) = event.routing.as_mut()
+    {
+        routing.attempt_outcome = Some(crate::AttemptOutcome::Completed);
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(event)));
+}
+
 /// A provider-neutral monetary value attached to measured token usage.
 ///
 /// The OpenAI catalog is one way to produce this value; the estimate does not

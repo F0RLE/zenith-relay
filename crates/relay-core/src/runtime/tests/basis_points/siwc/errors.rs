@@ -206,6 +206,52 @@ async fn siwc_quota_without_structured_proof_never_replays() {
 }
 
 #[tokio::test]
+async fn siwc_returns_overload_without_a_wait_or_fallback_when_no_retry_fits() {
+    for stream in [false, true] {
+        let siwc = AccessServer::start(json!([]), false).await;
+        let backup = AccessServer::start(json!([]), false).await;
+        *crate::poison::mutex(&siwc.state.generation_body) = json!({
+            "id":"synthetic-overload", "status":"failed",
+            "error":{"code":"server_is_overloaded","message":"Synthetic overload"}
+        });
+        let mut runtime = runtime(&siwc, &backup).await;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let settings = Arc::get_mut(&mut runtime).unwrap();
+        settings.diagnostics_enabled = || true;
+        settings.usage = Arc::new(move |event| crate::poison::mutex(&captured).push(event));
+        runtime.set_route_recovery_enabled(true);
+        runtime.set_route_recovery_window_ms(1_000);
+        let (base, task) = recovery::gateway(runtime).await;
+        let response = retry_admission::bounded_client()
+            .post(format!("{base}/v1/responses"))
+            .bearer_auth("local-secret")
+            .json(&json!({"model":"gpt-test","input":"Synthetic input","stream":stream}))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"]["code"], "server_is_overloaded");
+        assert_eq!(siwc.state.generation_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(backup.state.generation_requests.load(Ordering::SeqCst), 0);
+        let events = crate::poison::mutex(&events);
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert!(!event.is_request_completion());
+        assert_eq!(event.error_category.as_deref(), Some("upstream_overloaded"));
+        let routing = event.routing.as_ref().unwrap();
+        assert_eq!(
+            routing.attempt_outcome,
+            Some(crate::AttemptOutcome::ReturnedFailure)
+        );
+        assert!(routing.request_timing.as_ref().unwrap().waiting.is_none());
+        task.abort();
+    }
+}
+
+#[tokio::test]
 async fn siwc_duplicate_sse_discriminators_never_replay() {
     for client_stream in [false, true] {
         for error in [

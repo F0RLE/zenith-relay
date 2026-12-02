@@ -8,6 +8,7 @@ mod usage;
 pub(in crate::gateway) use failure::UpstreamBodyFailure;
 pub(in crate::gateway) use pending_usage::PendingUsageObservation;
 
+pub(super) use crate::usage::emit_callback;
 #[cfg(test)]
 pub(super) use completion::completed_upstream_response;
 pub(in crate::gateway) use completion::{
@@ -24,9 +25,9 @@ pub(super) use http::{
     proxy_sse_response, route_error_origin, upstream_body_error_response,
 };
 pub(super) use usage::{
-    UsageAttempt, apply_json_response_usage, apply_stream_usage, apply_usage, emit_callback,
-    emit_repair, emit_usage, find_usage, has_generated_tokens, populate_decoded_tokens,
-    populate_tokens, response_id, response_service_tier, usage_event,
+    UsageAttempt, apply_json_response_usage, apply_stream_usage, apply_usage, emit_repair,
+    emit_usage, find_usage, has_generated_tokens, populate_decoded_tokens, populate_tokens,
+    response_id, response_service_tier, usage_event,
 };
 
 #[cfg(test)]

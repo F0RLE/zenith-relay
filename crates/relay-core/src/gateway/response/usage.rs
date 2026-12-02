@@ -189,39 +189,7 @@ pub(in crate::gateway) fn emit_usage(runtime: &GatewayRuntime, mut event: UsageE
         event.quota_snapshot = Some(snapshot);
     }
     runtime.observe_request_usage(&mut event);
-    emit_callback(&runtime.usage, event);
-}
-
-pub(in crate::gateway) fn emit_callback(callback: &crate::UsageCallback, event: UsageEvent) {
-    let mut event = event;
-    event.normalize_client_cancellation();
-    let local_failure = event.error_origin() == Some(crate::ErrorOrigin::Relay);
-    if !event.success
-        && event.error_category.as_deref() != Some(crate::error_codes::CLIENT_CANCELLED)
-        && let Some(transport) = event
-            .routing
-            .as_mut()
-            .and_then(|routing| routing.transport.as_mut())
-        && transport.failure_kind.is_none()
-    {
-        transport.failure_kind = if local_failure {
-            Some(crate::usage::TransportFailureKind::Local)
-        } else if event.upstream_error.is_some()
-            || transport
-                .upstream_http_status
-                .is_some_and(|status| status >= 400)
-        {
-            Some(crate::usage::TransportFailureKind::Upstream)
-        } else {
-            None
-        };
-    }
-    if let Some(routing) = event.routing.as_mut()
-        && event.success
-    {
-        routing.attempt_outcome = Some(crate::AttemptOutcome::Completed);
-    }
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(event)));
+    crate::usage::emit_callback(&runtime.usage, event);
 }
 
 pub(in crate::gateway) fn apply_stream_usage(

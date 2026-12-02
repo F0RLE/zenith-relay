@@ -158,6 +158,7 @@ async fn disabling_persistent_bps_rate_limit_wait_finishes_with_429_and_final_ti
         let events = Arc::new(std::sync::Mutex::new(Vec::<crate::UsageEvent>::new()));
         let captured = events.clone();
         let mut runtime = retry_admission::pool_runtime(&server, 1, false).await;
+        runtime.diagnostics_enabled = || true;
         runtime.usage = Arc::new(move |event| crate::poison::mutex(&captured).push(event));
         runtime.max_retry_candidates.store(8, Ordering::SeqCst);
         runtime.set_route_recovery_window_ms(1_000);
@@ -204,6 +205,10 @@ async fn disabling_persistent_bps_rate_limit_wait_finishes_with_429_and_final_ti
         assert!(final_event.is_request_completion());
         assert_eq!(final_event.http_status, 429);
         let routing = final_event.routing.as_ref().unwrap();
+        assert_eq!(
+            routing.transport.as_ref().unwrap().failure_kind,
+            Some(crate::usage::TransportFailureKind::Upstream)
+        );
         assert_eq!(
             routing.attempt_outcome,
             Some(crate::AttemptOutcome::ReturnedFailure)

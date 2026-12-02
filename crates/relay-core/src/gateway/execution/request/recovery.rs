@@ -1,4 +1,4 @@
-use super::super::rejection::reject_adapter_attempt;
+use super::super::rejection::{record_retry_selection, reject_adapter_attempt};
 use super::super::state::AttemptState;
 use super::prelude::*;
 use crate::gateway::errors::current_failure_state;
@@ -191,34 +191,30 @@ impl BodyRecovery<'_> {
         }
 
         apply_failure_state(&mut event, buffered_state.unwrap_or_else(settle));
-        let request_terminal = failure_category_is_request_terminal(failure.category);
-        let is_terminal = || {
-            request_terminal
-                || (transport_forbids_fallback(route.account_transport, failure.status, &failure)
-                    && !lease.has_transient_retry())
-                || failure.execution.certainty != ExecutionCertainty::NotSent
-        };
-        let stream_terminal = streaming.then(is_terminal);
-        if (request_terminal || stream_terminal.is_some())
-            && let Some(routing) = event.routing.as_mut()
+        if failure.execution.certainty == ExecutionCertainty::NotSent
+            && !failure_category_is_request_terminal(failure.category)
+            && (!transport_forbids_fallback(route.account_transport, failure.status, &failure)
+                || lease.has_transient_retry())
         {
-            routing.attempt_outcome = Some(if stream_terminal == Some(false) {
-                crate::AttemptOutcome::RetrySelection
-            } else {
-                crate::AttemptOutcome::ReturnedFailure
-            });
+            record_retry_selection(runtime, retry, event, failure, selected_error_origin);
+            return None;
+        }
+        if let Some(routing) = event.routing.as_mut() {
+            routing.attempt_outcome = Some(
+                if failure.execution.certainty == ExecutionCertainty::Unknown {
+                    crate::AttemptOutcome::ExecutionUncertain
+                } else {
+                    crate::AttemptOutcome::ReturnedFailure
+                },
+            );
         }
         emit_usage(runtime, event);
-        if stream_terminal.unwrap_or_else(is_terminal) {
-            return Some(attempt_error_response(
-                failure,
-                retry.last_preserved_upstream_error.as_ref(),
-                selected_error_origin,
-                request_id,
-            ));
-        }
-        retry.remember_failure(failure, selected_error_origin);
-        None
+        Some(attempt_error_response(
+            failure,
+            retry.last_preserved_upstream_error.as_ref(),
+            selected_error_origin,
+            request_id,
+        ))
     }
 }
 

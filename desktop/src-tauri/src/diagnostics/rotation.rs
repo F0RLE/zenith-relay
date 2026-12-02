@@ -64,7 +64,7 @@ fn emit_capture(
     skipped: u64,
     mut emit: impl FnMut(&str, &str, &str) -> bool,
 ) {
-    let request = hash_identifier(&capture.request_id().to_string());
+    let request_id = capture.request_id();
     let model = hash_identifier(capture.model());
     let operation = match capture.operation() {
         RotationOperation::Text => "text",
@@ -83,7 +83,6 @@ fn emit_capture(
     );
     let header = serde_json::json!({
         "observedAtMs": trace.observed_at_ms,
-        "request": request,
         "model": model,
         "operation": operation,
         "mode": trace.mode,
@@ -97,7 +96,11 @@ fn emit_capture(
         "stages": trace.stages,
         "skippedSnapshots": skipped,
     });
-    if !emit(&trace_id, "rotation_decision", &header.to_string()) {
+    if !emit(
+        &trace_id,
+        "rotation_decision",
+        &decision_row(request_id, header),
+    ) {
         return;
     }
     for candidate in &trace.candidates {
@@ -112,6 +115,14 @@ fn emit_capture(
         "rotation_complete",
         &serde_json::json!({ "candidateCount": trace.candidates.len() }).to_string(),
     );
+}
+
+fn decision_row(request_id: u64, mut fields: serde_json::Value) -> String {
+    // Budget IDs restart with the process; operation logs outlive it.
+    static RUN: OnceLock<uuid::Uuid> = OnceLock::new();
+    let run = RUN.get_or_init(uuid::Uuid::new_v4);
+    fields["rotationRequestTag"] = hash_identifier(&format!("{run}:{request_id}")).into();
+    fields.to_string()
 }
 
 fn redact_trace(trace: &mut zenith_relay_core::RotationDecisionTrace) {
@@ -141,6 +152,23 @@ fn write_row(epoch: u64, trace: &str, message: &str, row: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decisions_for_one_request_remain_linkable_after_log_redaction() {
+        let logged = |id, reserved| {
+            let row = decision_row(
+                id,
+                serde_json::json!({ "reserved": reserved, "request": "synthetic private body" }),
+            );
+            serde_json::from_str::<serde_json::Value>(&super::super::safe_detail(&row)).unwrap()
+        };
+        let first = logged(41, true);
+        let tag = first["rotationRequestTag"].as_str().unwrap();
+        assert!(tag.starts_with("id_"));
+        assert_eq!(tag, logged(41, false)["rotationRequestTag"]);
+        assert_ne!(tag, logged(42, true)["rotationRequestTag"]);
+        assert_eq!(first["request"], super::super::REDACTED);
+    }
 
     #[test]
     fn every_identity_is_redacted_and_candidate_rows_survive_existing_log_bounds() {

@@ -243,6 +243,9 @@ impl GatewayRuntime {
             // The preceding provider rejection remains on its physical attempt,
             // not on the logical client-disconnection result.
             event.upstream_error = None;
+            if projection_only && let Some(transport) = routing.transport.as_mut() {
+                transport.failure_kind = None;
+            }
         }
         event.normalize_client_cancellation();
         apply_timing(
@@ -261,7 +264,7 @@ impl GatewayRuntime {
         }
         // Cancellation is not a health/quota vote. An already recorded send is
         // updated only through its logical projection; a pending send is new.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.usage)(event)));
+        crate::usage::emit_callback(&self.usage, event);
     }
 }
 
@@ -431,6 +434,12 @@ mod tests {
             rejected.http_status = 429;
             rejected.routing.as_mut().unwrap().attempt_outcome =
                 Some(AttemptOutcome::RetrySelection);
+            rejected.routing.as_mut().unwrap().transport = Some(
+                serde_json::from_value(serde_json::json!({
+                    "upstream":"http", "mode":"native", "failureKind":"upstream"
+                }))
+                .unwrap(),
+            );
             let scope = runtime.track_request_usage(
                 &rejected.request_id,
                 &SharedRequestBudget::for_incoming_request(3),
@@ -457,6 +466,13 @@ mod tests {
             assert_eq!(events[1].output_tokens, (!second_send).then_some(0));
             assert_eq!(events[1].http_status, 499);
             assert_eq!(events[1].error_origin(), Some(crate::ErrorOrigin::Relay));
+            let failure_kind =
+                |event: &UsageEvent| event.routing.as_ref()?.transport.as_ref()?.failure_kind;
+            assert_eq!(
+                failure_kind(&events[0]),
+                Some(crate::usage::TransportFailureKind::Upstream)
+            );
+            assert_eq!(failure_kind(&events[1]), None);
             assert_eq!(
                 events[1].error_category.as_deref(),
                 Some("client_cancelled")
