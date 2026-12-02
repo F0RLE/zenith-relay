@@ -10,9 +10,6 @@
 .hosted-app .owner-confirmation-dialog { inline-size: min(25rem, calc(100% - 24px)); }
 .owner-confirmation-dialog .owner-code-field { width: 100%; }
 .owner-confirmation-dialog p[role="alert"] { margin: 0; color: var(--error); }
-.owner-login-panel { display: grid; justify-items: start; gap: 16px; width: min(100%, 27.5rem); min-width: 0; }
-.owner-login-panel > p, .owner-login-panel p[role="alert"] { margin: 0; }
-.owner-login-panel p[role="alert"] { color: var(--error); }
 .owner-totp-settings { width: 100%; min-width: 0; display: grid; gap: 8px; padding-block-start: 12px; border-block-start: 1px solid var(--border); }
 .owner-totp-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
 .owner-totp-heading > h3 { margin: 0; font-size: 14px; font-weight: 550; }

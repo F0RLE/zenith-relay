@@ -1,21 +1,23 @@
+import { useState } from "react";
 import type { ReactNode } from "react";
-import { LanguageSwitcher } from "../../components/LanguageSwitcher";
+import { HeaderLanguageSwitcher } from "../../components/HeaderLanguageSwitcher";
 import { SiteHomeLink, SiteMark, SiteWordmark, useSiteTitle } from "../../components/SiteBrand";
 import { useTheme } from "../../components/useTheme";
 import { useLocale } from "../../i18n/LocaleProvider";
 
-export function EntryFrame({ title, children, workspace, standalone }: {
-  title?: string; children: ReactNode; workspace?: boolean; standalone?: boolean;
+export function EntryFrame({ title, children, workspace, standalone, className }: {
+  title?: string; children: ReactNode; workspace?: boolean; standalone?: boolean; className?: string;
 }) {
   const { theme } = useTheme();
+  const [languageOpen, setLanguageOpen] = useState(false);
   useSiteTitle(title);
-  return <div className={workspace ? "relay-app landing hosted-entry hosted-app hosted-report-entry" : "relay-app landing hosted-entry"}
+  return <div className={`relay-app landing hosted-entry${workspace ? " hosted-app hosted-report-entry" : ""}${className ? ` ${className}` : ""}`}
     data-theme={theme} style={{ colorScheme: theme }}>
-    <header className="hosted-entry-header">
+    <header className="landing-header landing-header-inner hosted-entry-header">
       {standalone
         ? <span className="landing-brand"><SiteMark className="landing-mark" /><SiteWordmark /></span>
         : <SiteHomeLink className="landing-brand" markClass="landing-mark" />}
-      <LanguageSwitcher />
+      <HeaderLanguageSwitcher align="end" open={languageOpen} onOpenChange={setLanguageOpen} />
     </header>
     <main className="integration-unavailable hosted-entry-content" tabIndex={-1}>{children}</main>
   </div>;

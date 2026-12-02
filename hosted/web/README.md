@@ -160,8 +160,7 @@ To add a language:
 1. Add `src/i18n/messages/<locale>.json` with the English dictionary's keys and
    matching placeholders. Components use semantic `t("common.save")` keys.
 2. Register its code, name, short label, direction, week start and dynamic import
-   in `src/i18n/registry.ts`. A flag in `LanguageFlag.tsx` is optional; the short
-   label is the fallback.
+   in `src/i18n/registry.ts`.
 3. Run dictionary/unit checks and inspect long labels, dates, mobile layout,
    keyboard controls and text direction before enabling it.
 

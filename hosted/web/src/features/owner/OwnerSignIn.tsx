@@ -2,11 +2,17 @@ import { useEffect, useRef, useState } from "react";
 import { cancelOwnerCode, OwnerApiError, readOwnerOverview, signInOwner, supportsOwnerPasskey, verifyOwnerCode } from "../../api/ownerSession";
 import { beginOwnerIdentity, finishOwnerIdentity, ownerMethodLabel, readOwnerMethods, type OwnerMethod } from "../../api/ownerIdentity";
 import { ownerSignInDestination } from "../../api/ownerUsage";
+import { CircleAlert, KeyRound } from "../../components/Icons";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
 import { EntryFrame } from "../public/EntryFrame";
 import { completeOwnerCode, OwnerCodeField } from "./OwnerCodeField";
+import googleMark from "../public/google-sign-in.svg";
+import telegramMark from "../public/telegram-sign-in.svg";
 
+import "./owner-sign-in.css";
+
+const providerMarks = { google: googleMark, telegram: telegramMark };
 export function OwnerSignIn() {
   const { t } = useLocale();
   const supported = supportsOwnerPasskey();
@@ -107,30 +113,40 @@ export function OwnerSignIn() {
   }
 
   const title = t(reauth ? "ownerConfirmation.signInAgain" : "owner.login");
-  return <EntryFrame title={title}><section className="owner-login-panel" aria-labelledby="owner-login-title" aria-busy={busy || stage === "return"}>
-    <h1 id="owner-login-title">{title}</h1>
-    {stage === "return" ? <p role="status">{t("ownerIdentity.finishing")}</p> : stage === "code" ? <>
-      <p>{t("ownerTotp.loginHint")}</p>
-      <form className="owner-code-form" onSubmit={event => { event.preventDefault(); void act(); }}>
+  const hint = stage === "return" ? "ownerIdentity.finishing" : stage === "code" ? "ownerTotp.loginHint"
+    : !supported && !methods.length ? "owner.passkeyUnsupported"
+    : securityChanged ? "ownerTotp.signInAgain" : undefined;
+  const feedback = error && <p className="owner-login-feedback" role="alert">
+    <CircleAlert aria-hidden="true" /><span>{t(error)}</span>
+  </p>;
+  return <EntryFrame title={title} className="owner-sign-in">
+    <section className="owner-login-panel" aria-labelledby="owner-login-title" aria-busy={busy || stage === "return"}>
+      <h1 id="owner-login-title">{title}</h1>
+      {hint && <p className="owner-login-hint" role={stage === "return" ? "status" : undefined}>{t(hint)}</p>}
+      {stage === "code" && <form className="owner-login-form" onSubmit={event => { event.preventDefault(); void act(); }}>
         <OwnerCodeField label={t("ownerTotp.code")} code={code} setCode={setCode} field={field}
           busy={busy} invalid={error === "ownerTotp.invalid"} complete />
-        {error && <p role="alert">{t(error)}</p>}
-        <div className="owner-code-actions">
+        {feedback}
+        <div className="owner-login-actions">
           <button className="key-button key-primary" type="submit" disabled={busy || !completeOwnerCode(code)}>{t("ownerTotp.verify")}</button>
           <button className="key-button key-secondary" type="button" disabled={busy} onClick={() => void act(true)}>{t("ownerTotp.back")}</button>
         </div>
-      </form>
-    </> : <>
-      <p>{t(securityChanged ? "ownerTotp.signInAgain" : methods.length ? "ownerIdentity.choose"
-        : supported ? "owner.loginHint" : "owner.passkeyUnsupported")}</p>
-      {error && <p role="alert">{t(error)}</p>}
-      <div className="owner-code-actions">
-        {supported && <button ref={passkey} className="key-button key-primary" disabled={busy}
-          onClick={() => void act()}>{t("owner.signInPasskey")}</button>}
-        {methods.map(method => <button key={method} type="button" className="key-button key-secondary" disabled={busy}
-          onClick={() => void act(false, method)}>{t("ownerIdentity.continue", { provider: ownerMethodLabel(method) })}</button>)}
+      </form>}
+      {stage === "passkey" && <div className="owner-login-actions">
+        {supported && <button ref={passkey} type="button" className="key-button key-primary" disabled={busy}
+          onClick={() => void act()}>
+          <KeyRound aria-hidden="true" /><span>{t("owner.signInPasskey")}</span>
+        </button>}
+        {feedback}
+        {methods.length > 0 && <div className="owner-login-alternatives">
+          {methods.map(method => <button key={method} type="button" className="key-button key-secondary" disabled={busy}
+            onClick={() => void act(false, method)}>
+            <img src={providerMarks[method]} alt="" width="18" height="18" />
+            <span>{t("ownerIdentity.continue", { provider: ownerMethodLabel(method) })}</span>
+          </button>)}
+        </div>}
         {reauth && !busy && <a className="key-button key-secondary" href={destination.current}>{t("common.cancel")}</a>}
-      </div>
-    </>}
-  </section></EntryFrame>;
+      </div>}
+    </section>
+  </EntryFrame>;
 }

@@ -1,14 +1,16 @@
 // Called only by the disposable PostgreSQL bootstrap test with the built site.
+import { join } from "node:path";
 import { chromium, expect } from "@playwright/test";
 
 const origin = process.argv[2];
 if (!/^http:\/\/localhost:\d+$/.test(origin)) throw new Error("Expected the isolated test origin");
 const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
 try {
-  const page = await browser.newPage();
+  const page = await browser.newPage({ colorScheme: "dark" });
   const config = "/api/hosted/v1/public/config";
   const activity = "/api/hosted/v1/public/activity";
   const errors = [], external = [];
+  const meta = { api_version: "1", request_id: "aec1d95e-748c-4c09-9d76-844ed9471235" };
   let activityReads = 0;
   page.on("pageerror", e => errors.push(e.message));
   page.on("request", r => {
@@ -47,10 +49,13 @@ try {
   await expect(footer.getByRole("link", { name: "Policies and support" })).toHaveAttribute("href", "/legal");
   await page.evaluate(() => document.fonts.ready);
   const initialViewport = page.viewportSize();
-  for (const [width, height] of [[2553, 1354], [1440, 900], [390, 844], [320, 568]]) {
+  const viewports = [[2553, 1354], [1440, 900], [390, 844], [320, 568]];
+  const landingHeaders = new Map();
+  for (const [width, height] of viewports) {
     await page.setViewportSize({ width, height });
     const header = await page.locator(".landing-header").boundingBox();
     const hero = await page.locator(".landing-hero").boundingBox();
+    landingHeaders.set(width, header);
     const top = await page.locator("#top").boundingBox();
     const prices = await pricing.boundingBox();
     const connectionBox = await connection.boundingBox();
@@ -132,6 +137,85 @@ try {
     await expect(page.getByRole("button", { name: "Sign in with a passkey" })).toBeVisible();
   }
   for (const reply of [
+  const entryHeader = page.locator(".hosted-entry-header");
+  const language = entryHeader.getByRole("combobox");
+  const rail = entryHeader.locator(".language-roller-rail");
+  const ownerSignIn = page.getByRole("region", { name: "Owner sign-in", exact: true });
+  const ownerTitle = ownerSignIn.getByRole("heading", { name: "Owner sign-in", level: 1 });
+  const signIn = ownerSignIn.getByRole("button", { name: "Sign in with a passkey", exact: true });
+  await expect(ownerTitle).toHaveCSS("text-align", "center");
+  await expect(ownerSignIn.locator("p")).toHaveCount(0);
+  await expect(entryHeader.locator(".landing-brand")).toHaveText("Fixture Site");
+  for (const [width, height] of viewports) {
+    await page.setViewportSize({ width, height });
+    const header = landingHeaders.get(width);
+    expect(await entryHeader.boundingBox()).toEqual(header);
+    const panel = await ownerSignIn.boundingBox();
+    await expect(ownerTitle).toBeInViewport({ ratio: 1 });
+    const heading = await ownerTitle.boundingBox();
+    const action = await signIn.boundingBox();
+    expect(heading.height).toBeGreaterThan(24);
+    expect(heading.y + heading.height).toBeLessThan(action.y);
+    expect(panel.x + panel.width / 2).toBeCloseTo(width / 2);
+    expect(panel.y + panel.height / 2).toBeCloseTo((header.y + header.height + height) / 2);
+    expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBe(height);
+    await expect(language).toHaveText("EN");
+    await language.press("Enter");
+    await expect(rail.getByRole("listbox")).toBeVisible();
+    const box = await rail.boundingBox();
+    expect(box.x + box.width).toBe(header.x + header.width);
+    expect(box.x).toBeGreaterThanOrEqual(header.x);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+    await page.keyboard.press("Tab");
+    await expect(signIn).toBeFocused();
+    await expect(rail).toHaveAttribute("inert", "");
+  }
+  await language.press("Home");
+  await page.keyboard.press("Enter");
+  await expect(page.locator("html")).toHaveAttribute("lang", "ru");
+  const shots = process.env.RELAY_TEST_OWNER_SCREENSHOT_DIR;
+  if (shots) await page.emulateMedia({ colorScheme: "light" });
+  await page.reload();
+  await expect(language).toHaveText("RU");
+  if (shots) {
+    await expect(page.locator(".hosted-entry")).toHaveAttribute("data-theme", "light");
+    await page.screenshot({ path: join(shots, "owner-sign-in-320.png"), animations: "disabled" });
+    await language.click();
+    await page.mouse.move(0, 0);
+    await page.screenshot({ path: join(shots, "owner-entry-header-320.png"), animations: "disabled" });
+    await page.setViewportSize({ width: 2553, height: 1354 });
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.reload();
+    await expect(language).toHaveText("RU");
+    await expect(page.locator(".hosted-entry")).toHaveAttribute("data-theme", "dark");
+    await page.screenshot({ path: join(shots, "owner-entry-header-wide.png"), animations: "disabled" });
+  }
+  await language.press("Enter");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Enter");
+  await expect(page.locator("html")).toHaveAttribute("lang", "en");
+  await page.setViewportSize({ width: 320, height: 240 });
+  await page.route(origin + "/api/hosted/v1/auth/admin/identity/finish", route => route.fulfill({
+    json: { data: { destination: "/admin/overview", second_factor_required: true }, meta },
+  }), { times: 1 });
+  await page.route(origin + "/api/hosted/v1/auth/admin/second-factor/verify", route => route.fulfill({
+    status: 400, json: { error: { code: "owner_totp_invalid" } },
+  }), { times: 1 });
+  await page.goto(origin + "/admin/login?identity=finish");
+  const code = ownerSignIn.getByLabel("Authenticator code", { exact: true });
+  await expect(code).toBeFocused();
+  await code.fill("000000");
+  await ownerSignIn.getByRole("button", { name: "Verify and sign in" }).click();
+  await expect(ownerSignIn.getByRole("alert")).toHaveText("That code didn’t work. Try a new code.");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await expect(ownerSignIn.getByText("Enter an unused code from your authenticator app.")).toBeInViewport({ ratio: 1 });
+  await code.press("Tab");
+  const back = ownerSignIn.getByRole("button", { name: "Back to sign-in" });
+  await expect(back).toBeFocused();
+  await expect(back).toBeInViewport({ ratio: 1 });
+
+  await page.setViewportSize(initialViewport);
     { status: 503 }, { contentType: "text/html", body: "<html></html>" },
     { json: { data: {}, meta: { api_version: "2" } } },
   ]) {
@@ -149,7 +233,6 @@ try {
     body.data.landing_activity = true;
     await route.fulfill({ json: body });
   });
-  const meta = { api_version: "1", request_id: "aec1d95e-748c-4c09-9d76-844ed9471235" };
   let sample = "low";
   await page.route(origin + activity, route => route.fulfill(sample === "unavailable"
     ? { status: 503, json: {} } : { json: { data: { level: sample }, meta } }));

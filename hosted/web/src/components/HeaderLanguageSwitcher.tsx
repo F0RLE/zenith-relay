@@ -9,8 +9,9 @@ import "./header-language-switcher.css";
 
 const wrap = (index: number) => ((index % locales.length) + locales.length) % locales.length;
 
-/** A draft language replaces the two neighboring utilities until explicitly chosen. */
-export function HeaderLanguageSwitcher({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+export function HeaderLanguageSwitcher({ open, onOpenChange, align = "center" }: {
+  open: boolean; onOpenChange: (open: boolean) => void; align?: "center" | "end";
+}) {
   const { locale, t, selected, id, root, trigger, list, show, close, choose, openWithKey, matchKey } = useLanguagePicker(open, onOpenChange);
   const rail = useRef<HTMLDivElement>(null);
   const wheel = useRef(0);
@@ -60,7 +61,7 @@ export function HeaderLanguageSwitcher({ open, onOpenChange }: { open: boolean; 
     return () => element?.removeEventListener("wheel", scroll);
   }, [open]);
 
-  return <div ref={root} className="language-switcher language-roller" data-open={open || undefined}>
+  return <div ref={root} className="language-switcher language-roller" data-align={align} data-open={open || undefined}>
     <button ref={trigger} type="button" role="combobox" className="language-roller-trigger" aria-label={`${t("language.label")}: ${current.label}`}
       aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? id : undefined} aria-hidden={open || undefined} tabIndex={open ? -1 : 0}
       onClick={() => showAt()} onKeyDown={event => openWithKey(event, showAt)}>
@@ -69,7 +70,14 @@ export function HeaderLanguageSwitcher({ open, onOpenChange }: { open: boolean; 
     <div ref={rail} className="language-roller-rail" aria-hidden={!open || undefined} inert={!open}
       onKeyDown={event => {
         if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close("trigger"); return; }
-        if (event.key === "Tab") { event.preventDefault(); close(event.shiftKey ? "previous" : "next"); return; }
+        if (event.key === "Tab") {
+          // Workspace companions are inert until the rail closes.
+          if (align === "center") {
+            event.preventDefault();
+            close(event.shiftKey ? "previous" : "next");
+          }
+          return;
+        }
         if (["Enter", " "].includes(event.key)) {
           if (event.target instanceof HTMLElement && event.target.closest(".language-roller-step")) return;
           event.preventDefault(); chooseSlot(cursor); return;

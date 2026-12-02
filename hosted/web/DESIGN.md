@@ -225,7 +225,6 @@ rounded:
   control: "8px"
   hero: "16px"
   hero-mobile: "12px"
-  flag: "2px"
   panel: "16px"
   table: "12px"
   fieldset: "12px"
@@ -452,7 +451,7 @@ The hierarchy is warm, restrained and sentence-based. Landing display and headin
 - **Body:** frontmatter `body` for connection compatibility notes.
 - **Label:** frontmatter `label`; header controls use 12px on phones. The brand is 27px / 650 / `-.035em`, reducing to 24px at 700px and 21px at 360px.
 
-Hosted uses fixed operating sizes: page heading 28px / 36px, reducing to 24px / 32px at 639px; common panel headings 16px; action labels 13px; visible navigation labels 13px / 450, selected at 600; dialog headings 18px / 26px, reducing to 16px on phones. Navigation buttons declare 12px in `workspace-theme.css`, but their direct label spans retain explicit 13px from structural `shell.css`; the token records the visible label. Entry headings stay 48px / 1.1, reducing to 36px at 700px.
+Hosted uses fixed operating sizes: page heading 28px / 36px, reducing to 24px / 32px at 639px; common panel headings 16px; action labels 13px; visible navigation labels 13px / 450, selected at 600; dialog headings 18px / 26px, reducing to 16px on phones. Navigation buttons declare 12px in `workspace-theme.css`, but their direct label spans retain explicit 13px from structural `shell.css`; the token records the visible label. Entry headings use 48px / 1.1, reducing to 36px at 700px. Owner sign-in uses the workspace heading sizes above its centered actions.
 
 The final content layer defines deliberate data and supporting roles, not a blanket increase of every label:
 - **Overview metrics:** 28px / 32px / 550 with `-.025em` tracking, reducing to 26px / 28px at viewport max-width 639px; labels are 12px / 16px. Chart summaries stay 23px / 550, reducing to 20px.
@@ -488,8 +487,8 @@ motion preserves the fill without movement. Decorative glyphs are hidden from
 assistive technology, while a standalone labelled glyph has `role="img"`.
 Use semantic `data-icon` values in checks instead of third-party class names.
 
-The landing shares these functional icons. The Relay mark, woven illustrations,
-chart geometry and language flags keep their own artwork, grids and semantics;
+The landing shares these functional icons. The Relay mark, woven illustrations
+and chart geometry keep their own artwork, grids and semantics;
 they are not rescaled as interface icons. Desktop and backend remain unchanged.
 
 ## Layout
@@ -662,14 +661,13 @@ interactive controls; browser `title` bubbles are not a second tooltip style.
 Large surfaces and information panels are flat. Overview uses an open inline summary; Usage retains one quiet surface and internal seams. Request-detail metrics and token columns remain open. Charts, history and control groups retain their useful boundaries. Public and Hosted controls are flat, with hierarchy carried by their fill and edge. Overlays have a separate diffuse shadow. Shared web tokens no longer define the old hard-keycap material, and Hosted overrides inherited structural control styles rather than canonizing them.
 
 ### Shadow Vocabulary
-- **Public controls:** no shadow on header or landing actions. The hero retains cream-on-pine emphasis through colour, not elevation. Language codes expand left in the public header; the supporting entry page retains its separate flag popup.
-- **Flag edge:** `0 0 0 1px light-dark(#202b2920, #ffffff20)` keeps the small flag readable.
+- **Public controls:** no shadow on header or landing actions. The hero retains cream-on-pine emphasis through colour, not elevation. Language controls stay inline.
 - **Hosted controls:** no shadow on ordinary actions, utility icons or resource-row buttons. Secondary fill mixes 4% accent into surface; its edge mixes 18% accent into the seam token. Tabs and sidebar rows remain flat.
 - **Hosted overlay lift:** `0 16px 48px light-dark(#142d2029, #00000070)` for dialogs, notifications and option lists.
 
-**The Soft Control Rule.** Keep information panels and public/Hosted actions flat; reserve diffuse lift for overlays, with no hard keycap edge on press. Landing language choices stay inline, without a panel or shadow; only the supporting entry language picker opens below its trigger.
+**The Soft Control Rule.** Keep information panels and public/Hosted actions flat; reserve diffuse lift for overlays, with no hard keycap edge on press.
 
-**The Pine Menu Rule.** Hosted filter option lists use the launcher's pine field and a persistent cream selected row. The open trigger matches the panel; pointer/keyboard activity uses fill rather than outlines and never replaces the selection. Closed triggers keep the same border on hover and focus; keyboard focus uses a quiet tinted fill, not an outer ring. System high contrast retains its native focus indicator. `workspace-menus.css`, imported after `workspace-content.css`, owns this shared treatment across customer and owner filters. Panels use shadow without an outer border, 12px corners and 6px padding; rows use 8px corners, 40px minimum height and 44px on phones or coarse pointers. Keep existing dismissal, positioning, typeahead and filtering behavior, disable menu motion for reduced-motion users and retain system colors in high contrast. The language popup shares the pine surface, padding, radii and overlay lift through `components/language-switcher.css`; its flag-only trigger stays borderless with an accent-soft open state and an explicit keyboard focus indicator.
+**The Pine Menu Rule.** Hosted filter option lists use the launcher's pine field and a persistent cream selected row. The open trigger matches the panel; pointer/keyboard activity uses fill rather than outlines and never replaces the selection. Closed triggers keep the same border on hover and focus; keyboard focus uses a quiet tinted fill, not an outer ring. System high contrast retains its native focus indicator. `workspace-menus.css`, imported after `workspace-content.css`, owns this shared treatment across customer and owner filters. Panels use shadow without an outer border, 12px corners and 6px padding; rows use 8px corners, 40px minimum height and 44px on phones or coarse pointers. Keep existing dismissal, positioning, typeahead and filtering behavior, disable menu motion for reduced-motion users and retain system colors in high contrast.
 
 **The Compact Summary Rule.** Overview keeps totals within their charts, with no separate counter strip, metrics card or analytics heading beneath its shared title/filter header. Usage groups its headline numbers in a shared surface, with token and speed details in its lower row; request-detail metrics and token columns remain open rather than recreating nested Desktop panels.
 
@@ -684,7 +682,7 @@ Reduced motion changes state without spatial movement. Engines without View Tran
 
 ## Shapes
 
-Controls have gently rounded 8px corners; the clipped hero uses 16px, reducing to 12px on phones. Flags use 2px corners. Public language choices have 8px corners without an enclosing panel; the entry language popup retains 12px corners with 8px option cells. One-pixel seams structure price and connection rows without cards. The recurring mark and three-bundle weave are exact SVG paths, with the bundles crossing above the centered Relay label.
+Controls have gently rounded 8px corners; the clipped hero uses 16px, reducing to 12px on phones. Landing language choices have 8px corners without an enclosing panel. The workspace and entry language rail uses 12px corners with 8px cells. One-pixel seams structure price and connection rows without cards. The recurring mark and three-bundle weave are exact SVG paths, with the bundles crossing above the centered Relay label.
 
 Hosted panels, joined summaries and overlays use 16px; tables, option lists, form fieldsets and settings control bodies use 12px; status badges use 6px. Joined summary cells share their parent's outside corners rather than becoming separate cards. Request-detail metrics, outer settings sections and request-token groups remain square/open (`0` radius, transparent background, no enclosing border). Do not reapply panel rounding to these open structures. `src/components/RelayMark.tsx` owns the shared vector identity for landing, sidebar and entry.
 
@@ -705,16 +703,16 @@ Hosted panels, joined summaries and overlays use 16px; tables, option lists, for
 ### Navigation
 Compact sticky navigation keeps the Relay wordmark opposite language, theme and cabinet controls. Header actions use 8px gaps, reducing to 6px at 360px. Phone controls are at least 44px high; icon and language triggers are 44px wide. Plain section and footer links underline on hover and keyboard focus, with 5px underline offset.
 
-The public header uses monochrome language codes (EN, RU, ZH) on the trigger and in the strip that opens to its left. Preserve the theme, cabinet link, logo and their positions. Clamp the strip to free space before the trigger, leaving 12px after the logo; overflow scrolls horizontally with the mouse wheel, trackpad or touch. Fade only overflow edges, retain 40px targets (44px on phones/coarse pointers), and keep the full native language names for assistive technology. Use the central locale registry, retain selection/persistence and keyboard arrows, Home/End, typeahead, Enter, Escape and Tab. Reduced motion disables the reveal; forced colors preserve selection/focus without masks. Supporting entry and workspace language controls are unchanged.
+The landing header uses monochrome language codes (EN, RU, ZH) on the trigger and in the strip that opens to its left. Preserve the theme, cabinet link, logo and their positions. Clamp the strip to free space before the trigger, leaving 12px after the logo; overflow scrolls horizontally with the mouse wheel, trackpad or touch. Fade only overflow edges, retain 40px targets (44px on phones/coarse pointers), and keep the full native language names for assistive technology. Use the central locale registry, retain selection/persistence and keyboard arrows, Home/End, typeahead, Enter, Escape and Tab. Reduced motion disables the reveal; forced colors preserve selection/focus without masks.
 
-The public header's `.landing.landing-home .landing-header :is(a, button, select):not([data-pointer-focus="true"]):focus-visible` suppresses decorative outlines. Existing filled control states and underlined links retain keyboard feedback. Entry's native language select suppresses pointer focus with `data-pointer-focus="true"`. In forced colors the header selector uses 1px `Highlight`, 2px offset. Keep the skip link and accessible icon labels.
+The landing header uses filled control states and underlined links for keyboard feedback instead of normal-mode outlines. In forced colors it uses 1px `Highlight`, 2px offset. Keep the skip link and accessible icon labels.
 
 ### Workspace Navigation and Focus
 Customer navigation groups Overview, API keys, Usage, Models and Status at the top. Both workspaces put Profile at the bottom of the same accessible section navigation and keep current-browser sign-out inside Profile. The navigation region scrolls on short windows. The customer header starts its utility group with Balance, before notifications, language and theme.
 
 The logo links to the landing page in every layout. The phone drawer has separate menu and close controls. Language codes (EN, RU, ZH) sit immediately before the theme icon. English is the default and fallback; all three dictionaries cover visible copy, tooltips and accessible names. Desktop headings reserve utility space. At 360px the mobile header uses 4px gaps and 12px side padding without reducing 44px targets. Navigation rows are flat with 8px corners: pale green at rest, cream selection with dark-pine ink and a translucent cream hover. The shared mark and 25px / 650 wordmark use cream on pine. Tabs use a quiet 38px minimum height (44px on phones) and a soft-accent active fill.
 
-Hosted controls generally use fills, control borders, link underlines or active chart/history markers for keyboard focus. The sidebar logo and edge grip use local outlines. Destructive controls preserve their error palette, and selection marks use their existing border. Forced colors retain system focus and sidebar colors, visible control borders and no control shadows. Entry uses underlined focus feedback without a normal-mode ring and excludes native pointer-focused language selects.
+Hosted controls generally use fills, control borders, link underlines or active chart/history markers for keyboard focus. The sidebar logo and edge grip use local outlines. Destructive controls preserve their error palette, and selection marks use their existing border. Forced colors retain system focus and sidebar colors, visible control borders and no control shadows.
 
 ### Hosted Fields, Panels and Status
 Option triggers (including pagination) and request disclosures use the shared trailing chevron inset, `--control-chevron-inset: 12px`. Sort buttons fill their column headers and keep a gap between the label and arrow.
@@ -737,7 +735,7 @@ Dialogs, notifications and option lists share the originating page's colors/type
 
 Published service notices appear in a non-blocking popover anchored to the bell, capped at 384px with 12px viewport insets. An unread count and icon-only read action appear only while unread. The close control receives initial focus, and marking read returns focus to it before removing the read action. Messages show a bare 20px icon, a 13px title and body, and a timestamp. Header controls are 36px square on desktop and 44px on phones. An empty feed shows one line of localized copy. Request accounting stays in Usage and its request receipt.
 
-Empty states align left with a 640px maximum reading width. Signed-out/not-found states use the shared Relay mark, a left-aligned branded column up to 720px, 40px padding (24px on phones), 24px gaps and explicit return actions. The independent `.hosted-entry` screen remains unchanged. Demo/fictional-data captions are omitted throughout the Hosted scaffold, including dialogs and notifications. Actual errors and unavailable server/session capabilities stay explicit; dev-only fixtures and in-memory behavior remain unchanged.
+Empty states align left with a 640px maximum reading width. Signed-out/not-found states use the shared Relay mark, a left-aligned branded column up to 720px, 40px padding (24px on phones), 24px gaps and explicit return actions. The standalone entry header shares the landing's centered 1328px frame and responsive gutters. Demo/fictional-data captions are omitted throughout the Hosted scaffold, including dialogs and notifications. Actual errors and unavailable server/session capabilities stay explicit; dev-only fixtures and in-memory behavior remain unchanged.
 
 Reduced motion disables subtree transitions/animations, returns scroll behavior to auto, and removes press transforms.
 
@@ -753,9 +751,7 @@ The technical disclosure uses a top seam, no enclosing box and no boxed icon. It
 Diagnostics is a 40px square icon action, increasing to 44px on phones, with its accessible action name and custom tooltip intact. Request-ID copy is 28px square on desktop and 44px square on phones. Keep export, copy, disclosure, tooltips and status accessibility functional; component specimens are not substitutes for those behaviors.
 
 ### Language Picker
-Entry keeps the compact flag-only trigger: 24px × 16px SVG flags, hidden but accessible option names, and RU / EN / zh-CN choices. Its custom menu is used at `(min-width: 701px) and (hover: hover) and (pointer: fine)`; otherwise keep the native select. Use the shared portaled `OptionMenu` positioning: the popup sits 6px below the trigger, clamps to the viewport and never expands across the header row. Keep the two alternate locales in one horizontal row, excluding the current locale, with 40px square option cells, 2px gap and a translucent cream active fill on pine. Preserve left/right arrows, typeahead, Enter, Escape and Tab, native touch selection, reduced motion and forced-color focus. The popup must not move or cover adjacent header controls.
-
-Hosted uses `HeaderLanguageSwitcher`: clicking the code replaces the bell/language/theme slots with previous, centered candidate and next. The bell and theme become hidden and inert without changing the header or marking a notification read. The inline rail uses a soft accent and 12px corners; only the centered code is visible at rest. Native language names remain accessible. Arrow, wheel and keyboard navigation preview without scrolling or committing. Activate the center to commit; Escape, outside dismissal and blur discard. Tab and Shift+Tab return to the normal utility order. Locale changes preserve drafts, filters, ISO dates, numeric values and user-supplied names. Keep 40px targets on desktop and 44px on phones/coarse pointers.
+Hosted workspaces and entry use `HeaderLanguageSwitcher`: clicking the code reveals previous, centered candidate and next. Workspace neighbors become hidden and inert without changing the header or marking a notification read. On entry screens the single code sits at the right edge and the rail opens inward in reserved space, clear of the brand. Native language names remain accessible. Arrows, wheel and keyboard navigation preview without committing. Activate the center to commit; Escape, outside dismissal and blur discard. Tab and Shift+Tab follow the page's control order. Locale changes preserve drafts, filters, ISO dates, numeric values and user-supplied names. Keep 40px targets on desktop and 44px on phones/coarse pointers.
 
 The rail opens with a 280ms clip reveal and closes in 180ms. Preview moves stable unwrapped slots over 240ms; only the centered candidate is exposed as an option. Closing makes the rail inert immediately and reopening restores the committed locale. Reduced motion removes animated clipping and translation; forced colors keep the system-highlight selection and arrows.
 

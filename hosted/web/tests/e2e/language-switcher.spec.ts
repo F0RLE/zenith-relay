@@ -9,9 +9,7 @@ async function expectKeyboardFocus(control: Locator, restingBackground: string) 
   expect(await control.evaluate(element => element.matches(":focus-visible"))).toBe(true);
 }
 
-const desktopMenuQuery = "(min-width: 701px) and (hover: hover) and (pointer: fine)";
 const picker = (page: Page) => page.locator(".language-switcher").getByRole("combobox");
-const isDesktopMenu = (page: Page) => page.evaluate(query => matchMedia(query).matches, desktopMenuQuery);
 
 async function chooseLanguage(page: Page, code: string, label: string) {
   if (await page.locator("html").getAttribute("lang") === code) return;
@@ -23,11 +21,9 @@ async function chooseLanguage(page: Page, code: string, label: string) {
     }
     await expect(candidate).toHaveAttribute("aria-label", label);
     await candidate.click();
-  } else if (await page.locator(".landing-language-switcher").count() || await isDesktopMenu(page)) {
+  } else {
     await picker(page).click();
     await page.getByRole("option", { name: label, exact: true }).click();
-  } else {
-    await picker(page).selectOption(code);
   }
   await expect(page.locator("html")).toHaveAttribute("lang", code);
 }
@@ -189,23 +185,11 @@ test("inline languages remain usable during resize and scroll on narrow headers"
   expect(await list.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
 });
 
-test("language menu works without storage and on the unavailable screen", async ({ page }) => {
+test("entry language picker works without storage", async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(window, "localStorage", { get() { throw new DOMException("Denied", "SecurityError"); } });
   });
   await page.goto("/login");
-  if (await isDesktopMenu(page)) {
-    await picker(page).click();
-    const menu = page.getByRole("listbox");
-    await expect(menu).toBeVisible();
-    const triggerBox = (await picker(page).boundingBox())!;
-    expect((await menu.boundingBox())!.y).toBeGreaterThanOrEqual(triggerBox.y + triggerBox.height + 6);
-    expect(await menu.evaluate(element => {
-      const rect = element.getBoundingClientRect();
-      return rect.left >= 0 && rect.right <= innerWidth;
-    })).toBe(true);
-    await page.keyboard.press("Escape");
-  }
   await chooseLanguage(page, "en", "English");
   await expect(page.locator(".integration-unavailable")).toBeVisible();
   await expect(page.locator(".relay-shell")).toHaveCount(0);
@@ -221,7 +205,7 @@ test("inline language selection works without storage", async ({ page }) => {
   await chooseLanguage(page, "ru", "Русский");
 });
 
-test("inline flags retain reduced-motion, forced-color and zoom behavior", async ({ page }) => {
+test("inline language choices retain reduced-motion, forced-color and zoom behavior", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto("/");
   await picker(page).click();
@@ -243,7 +227,7 @@ test("inline flags retain reduced-motion, forced-color and zoom behavior", async
   await expect(picker(page)).toBeFocused();
 });
 
-test("touch can scroll the inline flags without selecting them", async ({ page, context }) => {
+test("touch can scroll inline language choices without selecting them", async ({ page, context }) => {
   await page.setViewportSize({ width: 320, height: 740 });
   await page.goto("/");
   await picker(page).click();
@@ -263,18 +247,28 @@ test("touch can scroll the inline flags without selecting them", async ({ page, 
   await session.detach();
 });
 
-test("native language picker hides the pointer ring but keeps keyboard focus", async ({ page }, testInfo) => {
-  await page.setViewportSize({ width: 320, height: 740 });
+test("entry language picker follows keyboard order and discards an unconfirmed preview", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto("/login");
   const control = picker(page);
+  const brand = page.locator(".hosted-entry-header .landing-brand");
+  const home = page.locator(".hosted-entry-content .key-primary");
+  const list = page.getByRole("listbox");
   const restingBackground = await control.evaluate(element => getComputedStyle(element).backgroundColor);
-  await control.click();
-  await expect(control).toHaveCSS("outline-style", "none");
-  await page.keyboard.press("Escape");
+  await brand.focus();
   await page.keyboard.press("Tab");
-  await page.keyboard.press("Shift+Tab");
   await expectKeyboardFocus(control, restingBackground);
-  await page.screenshot({ path: testInfo.outputPath("language-keyboard-focus.png") });
+  await control.press("Enter");
+  await expect(list).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(list.getByRole("option")).toHaveAccessibleName("简体中文");
+  await page.keyboard.press("Tab");
+  await expect(home).toBeFocused();
+  await expect(control).toHaveText("RU");
+  await control.press("Enter");
+  await page.keyboard.press("Shift+Tab");
+  await expect(brand).toBeFocused();
+  await expect(list).toBeHidden();
 });
 
 test("language picker retains an explicit keyboard indicator in high contrast", async ({ page }) => {
@@ -346,56 +340,40 @@ test("Hosted language code sits beside theme, preserves locale and fits both wor
   }
 });
 
-test("entry language popup leaves header controls in place and clickable", async ({ page }) => {
+test("entry language rail opens inward without moving the landing-aligned header", async ({ page }) => {
   await page.goto("/");
-  test.skip(!await isDesktopMenu(page), "Native picker does not overlay the custom header.");
-  for (const path of ["/login"]) {
-    await page.goto(path);
-    await expect(picker(page)).toBeVisible();
-    const controls = page.locator(".landing-header :is(a, button, select):visible, .hosted-tools :is(button, select):visible, .hosted-entry-header :is(a, button, select):visible");
-    await page.evaluate(() => document.fonts.ready);
-    const before = await controls.evaluateAll(elements => elements.map(element => element.getBoundingClientRect().toJSON()));
-    await picker(page).click();
-    const menu = page.locator(".language-menu");
-    await expect(menu).toBeVisible();
-    expect(await controls.evaluateAll(elements => elements.map(element => element.getBoundingClientRect().toJSON()))).toEqual(before);
-    expect(await controls.evaluateAll(elements => {
-      const menu = document.querySelector(".language-menu")!.getBoundingClientRect();
-      return elements.every(element => {
-        const box = element.getBoundingClientRect();
-        const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
-        const overlaps = box.left < menu.right && box.right > menu.left && box.top < menu.bottom && box.bottom > menu.top;
-        return !overlaps && !!hit && element.contains(hit);
-      });
-    })).toBe(true);
-    await expect(picker(page)).toHaveCSS("border-top-color", "rgba(0, 0, 0, 0)");
-    await expect(picker(page)).toHaveCSS("outline-style", "none");
-    const theme = page.locator(".landing-header .key-icon, .hosted-tools > .icon-button").last();
-    if (await theme.isVisible()) {
-      const original = await page.locator(".relay-app").getAttribute("data-theme");
-      await theme.click();
-      await expect(page.locator(".relay-app")).toHaveAttribute("data-theme", original === "light" ? "dark" : "light");
-    } else await page.keyboard.press("Escape");
-    await expect(menu).toHaveCount(0);
-  }
+  await page.evaluate(() => document.fonts.ready);
+  const landing = (await page.locator(".landing-header").boundingBox())!;
+  await page.goto("/login");
+  await page.evaluate(() => document.fonts.ready);
+  const header = page.locator(".hosted-entry-header");
+  const brand = header.locator(".landing-brand");
+  const before = (await brand.boundingBox())!;
+  const control = (await picker(page).boundingBox())!;
+  await expect(header.locator(".language-flag, select")).toHaveCount(0);
+  expect(await header.boundingBox()).toEqual(landing);
+  await picker(page).click();
+  const rail = header.locator(".language-roller-rail");
+  await expect(rail.getByRole("listbox")).toBeVisible();
+  const opened = (await rail.boundingBox())!;
+  expect(opened.y).toBe(control.y);
+  expect(opened.x + opened.width).toBe(landing.x + landing.width);
+  expect(opened.x).toBeGreaterThan(before.x + before.width);
+  expect(await brand.boundingBox()).toEqual(before);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(page.viewportSize()!.width);
+  await page.locator(".hosted-entry-content h1").click();
+  await expect(rail).toHaveAttribute("inert", "");
 });
 
-test("entry flag menu retains reduced-motion and high-contrast behavior", async ({ page }) => {
-  await page.goto("/");
-  test.skip(!await isDesktopMenu(page), "Touch and narrow screens use the native picker.");
-  for (const path of ["/login"]) {
-    await page.goto(path);
-    await page.emulateMedia({ reducedMotion: "reduce", forcedColors: "none" });
-    await picker(page).click();
-    await expect(picker(page)).toHaveCSS("transition-duration", "0s");
-    for (const option of await page.locator(".language-menu").getByRole("option").all()) await expect(option).toHaveCSS("transition-duration", "0s");
-    await page.keyboard.press("Escape");
-    await page.emulateMedia({ forcedColors: "active" });
-    await picker(page).press("Space");
-    await expect(page.locator(".language-menu")).toHaveCSS("border-top-width", "1px");
-    await expect(page.locator(".language-menu")).toHaveCSS("box-shadow", "none");
-    await expect(page.locator('.language-menu [data-active="true"]')).toHaveCSS("outline-style", "solid");
-    await page.keyboard.press("Escape");
-    await expect(picker(page)).toBeFocused();
-  }
+test("entry language rail retains reduced-motion and high-contrast behavior", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce", forcedColors: "active" });
+  await page.goto("/login");
+  await picker(page).press("Space");
+  await expect(page.locator(".language-roller-rail")).toHaveCSS("clip-path", "none");
+  const active = page.getByRole("option");
+  await expect(active).toHaveCSS("transition-duration", "0s");
+  await expect(active).toHaveCSS("outline-style", "solid");
+  await page.keyboard.press("Escape");
+  await expect(picker(page)).toBeFocused();
+  await expect(picker(page)).toHaveCSS("outline-width", "1px");
 });
