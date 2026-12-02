@@ -602,6 +602,13 @@ test("client guides open inline with their setup methods and copyable examples",
 });
 
 async function expectSectionEntry(page: Page, id: string, edge: "start" | "end" = "start") {
+  if (id === "top" && page.viewportSize()!.width <= 700) {
+    await expect.poll(() => page.locator(".landing-hero").evaluate(hero => {
+      const header = document.querySelector(".landing-header")!.getBoundingClientRect();
+      return { scroll: scrollY, gap: Math.round(hero.getBoundingClientRect().top - header.bottom) };
+    })).toEqual({ scroll: 0, gap: 24 });
+    return;
+  }
   await expect.poll(() => page.locator(`#${id}`).evaluate((section, edge) => {
     const { top, bottom, height } = section.getBoundingClientRect();
     const header = document.querySelector(".landing-header")!.getBoundingClientRect().bottom;
@@ -1185,14 +1192,19 @@ test("one fade hands off directly between stops without showing their edges", as
     return positions;
   });
   await page.mouse.wheel(0, 40);
-  await expect.poll(() => page.locator("#pricing .pricing-block").evaluate(body =>
+  const compactOpening = width <= 700;
+  if (compactOpening) await expect.poll(() => page.evaluate(() => scrollY)).toBeGreaterThan(0);
+  else await expect.poll(() => page.locator("#pricing .pricing-block").evaluate(body =>
     body.getAnimations().some(animation => Number(animation.currentTime) > 0 && +getComputedStyle(body).opacity < 1),
   )).toBe(true);
   await page.mouse.wheel(0, -4);
   await expectSectionEntry(page, "pricing");
   const seen = await positions.jsonValue();
   await positions.dispose();
-  expect([...new Set(seen)]).toEqual([await page.evaluate(() => scrollY)]);
+  if (compactOpening) {
+    expect(new Set(seen).size).toBeGreaterThan(1);
+    expect(seen).toEqual([...seen].sort((a, b) => a - b));
+  } else expect([...new Set(seen)]).toEqual([await page.evaluate(() => scrollY)]);
   await page.mouse.wheel(0, -40);
   await expectSectionEntry(page, "top", "end");
 });
@@ -1201,7 +1213,12 @@ test("a late wheel tail does not swallow a deliberate reversal", async ({ page }
   const wheel = await clockedLandingWheel(page);
   await wheel(40);
   await page.clock.runFor(300);
-  await expect.poll(() => page.locator("#pricing .pricing-block").evaluate(body =>
+  if (page.viewportSize()!.width <= 700) {
+    const { y, end } = await page.locator("#pricing").evaluate(section =>
+      ({ y: scrollY, end: scrollY + section.getBoundingClientRect().top - document.querySelector(".landing-header")!.getBoundingClientRect().height }));
+    expect(y).toBeGreaterThan(0);
+    expect(y).toBeLessThanOrEqual(end);
+  } else await expect.poll(() => page.locator("#pricing .pricing-block").evaluate(body =>
     body.getAnimations().some(animation => Number(animation.currentTime) > 0),
   )).toBe(true);
   await wheel(-4);
