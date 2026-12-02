@@ -12,7 +12,7 @@ const errors: Partial<Record<string, MessageKey>> = {
   revision_conflict: "customer.scopeChanged",
 };
 
-export function IdentityQualification({ csrf, view, onChange }: { csrf: string; view: View; onChange: () => void }) {
+export function IdentityQualification({ csrf, view, onChange }: { csrf: string; view: View; onChange: (mode: View["mode"]) => void }) {
   const { t } = useLocale();
   const [input, setInput] = useState("");
   const [error, setError] = useState<MessageKey>();
@@ -31,7 +31,7 @@ export function IdentityQualification({ csrf, view, onChange }: { csrf: string; 
     flight.current = true; setBusy(true); setError(undefined);
     try {
       await changeCustomerAccess(csrf, operation.current ??= crypto.randomUUID(), view.revision, ids, pause);
-      onChange();
+      onChange(pause ? "maintenance" : "qualification");
     } catch (err) {
       if (err instanceof OwnerConfirmationCancelled) return;
       if (err instanceof ControlError && err.status === 401) location.replace(ownerLoginHref(location));

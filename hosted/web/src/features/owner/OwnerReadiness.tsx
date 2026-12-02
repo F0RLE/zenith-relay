@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { readReadiness } from "../../api/ownerReadiness";
 import { ownerLoginHref } from "../../api/ownerUsage";
 import { useLocale } from "../../i18n/LocaleProvider";
@@ -26,12 +26,14 @@ const actions = {
   recovery: ["/admin/operations", "operations.title"],
 } as const;
 
-export function OwnerReadiness({ csrf }: { csrf: string }) {
+export function OwnerReadiness({ csrf, onModeChange }: { csrf: string; onModeChange: (mode: keyof typeof modes) => void }) {
   const { locale, t } = useLocale();
   const [revision, setRevision] = useState(0);
   const refreshRef = useRef<HTMLButtonElement>(null);
   const read = useCallback((signal: AbortSignal) => readReadiness(signal), [revision]);
   const { data, error } = useReportRead(read, ownerLoginHref(location));
+  const mode = data?.mode;
+  useEffect(() => { if (mode) onModeChange(mode); }, [mode, onModeChange]);
   const loading = !data && !error;
   const refresh = () => setRevision(n => n + 1);
   const time = (ms: number) => new Date(ms).toISOString();
@@ -50,7 +52,8 @@ export function OwnerReadiness({ csrf }: { csrf: string }) {
           <span className="operation-state" role="status">{t(modes[data.mode])}</span>
           <p className="operation-meta">{t(data.mode === "setup" ? "owner.closedMode"
             : data.mode === "qualification" ? "customer.restricted" : "customer.paused")}</p>
-          <IdentityQualification csrf={csrf} view={data} onChange={() => {
+          <IdentityQualification csrf={csrf} view={data} onChange={next => {
+            onModeChange(next);
             refreshRef.current?.focus();
             refresh();
           }} />

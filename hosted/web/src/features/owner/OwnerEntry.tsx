@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import type { ComponentProps } from "react";
 import { OwnerApiError, readOwnerOverview, signOutOwner } from "../../api/ownerSession";
 import { ownerLoginHref } from "../../api/ownerUsage";
@@ -6,14 +6,15 @@ import { useSiteTitle } from "../../components/SiteBrand";
 import { useTheme } from "../../components/useTheme";
 import { HostedShell } from "../app/HostedShell";
 import type { HostedNavItem } from "../app/HostedShell";
-import { legacyOwnerModelsPath, ownerAccountPages, ownerCustomerCabinetLink, ownerMainPages, ownerPoolModelsPath,
-  ownerProfilePath, ownerReportPageAt, readinessPage } from "../app/routes";
+import { legacyOwnerModelsPath, ownerAccountPages, ownerCustomerCabinetLink, ownerPoolModelsPath, ownerPoolPath,
+  ownerPoolTabAt, ownerProfilePath, ownerServicePages, ownerWorkspaceMainPages, ownerWorkspacePageAt } from "../app/routes";
 import { useReloadOnPageRestore } from "../app/useReloadOnPageRestore";
 import { PendingSessionEntry } from "../public/EntryFrame";
 import { OwnerReports, ownerReportTitles } from "./OwnerReports";
 import { OwnerProfile } from "./OwnerProfile";
-import { OwnerSignIn } from "./OwnerSignIn";
 import { OwnerConfirmationDialog } from "./OwnerConfirmationDialog";
+import { OwnerSessionActivity } from "./OwnerSessionActivity";
+import { ownerConnectionsTabAt, ownerConnectionsTabUrl } from "./OwnerConnectionsHeader";
 import { SavedConnections } from "./SavedConnections";
 import { ServiceNotices } from "./ServiceNotices";
 import { PaymentMethods } from "./PaymentMethods";
@@ -26,16 +27,11 @@ const QualifiedPool = lazy(() => import("./QualifiedPool").then(module => ({ def
 const OwnerPasskeys = lazy(() => import("./OwnerPasskeys").then(module => ({ default: module.OwnerPasskeys })));
 const OwnerCustomerCase = lazy(() => import("./OwnerCustomerCase").then(module => ({ default: module.OwnerCustomerCase })));
 const OwnerReferrals = lazy(() => import("./OwnerReferrals").then(module => ({ default: module.OwnerReferrals })));
-const destinations = [...ownerMainPages, { id: "payment-methods", name: "paymentBuilder.title" }] as const;
-export function ownerPage(path: string) {
-  return ownerReportPageAt(path) ?? (path === "/admin/login" ? "login" : path === "/admin/payments" ? "payments"
-    : path === legacyOwnerModelsPath ? "pools"
-    : path === "/admin/referrals" ? "referrals"
-    : path === ownerProfilePath ? "profile"
-    : path === readinessPage ? "readiness"
-    : path === "/admin/operations" ? "operations"
-    : /^\/admin\/customers\/[^/]+$/.test(path) ? "customer"
-    : destinations.find(p => path === `/admin/${p.id}`)?.id);
+type Session = Awaited<ReturnType<typeof readOwnerOverview>>;
+type WorkspacePage = NonNullable<ReturnType<typeof ownerWorkspacePageAt>>;
+
+function canonicalOwnerUrl(url: URL) {
+  return url.pathname === legacyOwnerModelsPath ? new URL(ownerPoolModelsPath, url) : url;
 }
 
 function OwnerShell({ title, ...props }: Omit<ComponentProps<typeof HostedShell>, "appearance" | "serverWorkspace"> & { title: string }) {
@@ -44,16 +40,29 @@ function OwnerShell({ title, ...props }: Omit<ComponentProps<typeof HostedShell>
   return <HostedShell {...props} appearance={appearance} serverWorkspace="owner" />;
 }
 
-export function OwnerEntry({ page }: { page: NonNullable<ReturnType<typeof ownerPage>> }) {
+export function OwnerEntry({ initialPage }: { initialPage: WorkspacePage }) {
   const { t } = useLocale();
-  const login = page === "login";
-  const [session, setSession] = useState<Awaited<ReturnType<typeof readOwnerOverview>>>();
+  const [{ page, url }, setRoute] = useState(() => ({ page: initialPage, url: new URL(location.href) }));
+  const [session, setSession] = useState<Session>();
   const [unavailable, setUnavailable] = useState(false);
   const [reload, setReload] = useState(0);
+  const updateMode = useCallback((mode: Session["mode"]) => {
+    setSession(current => current && current.mode !== mode ? { ...current, mode } : current);
+  }, []);
   useReloadOnPageRestore();
   useEffect(() => {
-    if (login) return;
-    if (location.pathname === legacyOwnerModelsPath) history.replaceState(history.state, "", ownerPoolModelsPath);
+    function restoreRoute() {
+      const next = canonicalOwnerUrl(new URL(location.href));
+      const page = ownerWorkspacePageAt(next.pathname);
+      if (!page) return;
+      if (next.href !== location.href) history.replaceState(history.state, "", next);
+      setRoute(current => current.url.href === next.href ? current : { page, url: next });
+    }
+    restoreRoute();
+    window.addEventListener("popstate", restoreRoute);
+    return () => window.removeEventListener("popstate", restoreRoute);
+  }, []);
+  useEffect(() => {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 10000);
     let active = true;
@@ -63,61 +72,66 @@ export function OwnerEntry({ page }: { page: NonNullable<ReturnType<typeof owner
       else setUnavailable(true);
     }).finally(() => window.clearTimeout(timer));
     return () => { active = false; controller.abort(); window.clearTimeout(timer); };
-  }, [login, reload]);
+  }, [reload]);
 
-  if (login) return <OwnerSignIn />;
+  function navigate(destination: URL) {
+    const next = canonicalOwnerUrl(destination);
+    const page = ownerWorkspacePageAt(next.pathname);
+    if (next.origin !== location.origin || !page) return false;
+    if (next.href !== location.href) {
+      history.pushState(null, "", next);
+      setRoute({ page, url: next });
+    }
+    return true;
+  }
+
   const usage = page === "usage" || page === "request" || page === "customer";
   const operations = page === "operations" || page === "readiness";
   const report = page === "usage" || page === "request" || page === "overview" ? page : undefined;
-  const title = t(report ? ownerReportTitles[report] : page === "payments" ? "refund.title" : page === "referrals" ? "referral.ownerTitle"
-    : page === "customer" ? "access.case" : page === "readiness" ? "readiness.title" : page === "operations" ? "operations.title"
-      : page === "profile" ? "nav.profile" : (destinations.find(item => item.id === page)?.name ?? "nav.overview"));
+  const servicePage = ownerServicePages.find(item => item.id === page);
+  const title = t(report ? ownerReportTitles[report] : page === "customer" ? "access.case" : page === "profile" ? "nav.profile"
+    : servicePage?.name ?? ownerWorkspaceMainPages.find(item => item.id === page)?.name ?? "nav.overview");
   if (!session) return <PendingSessionEntry title={title}
     workspace={usage || operations || page === "overview" || page === "pools" || page === "notifications" || page === "payment-methods" || page === "profile"}
     failed={unavailable} retry={() => { setUnavailable(false); setReload(n => n + 1); }} />;
-  const navigation = destinations.map(({ id, name }): HostedNavItem => ({ id, name, href: `/admin/${id}`,
-    current: id === page ? "page" : (id === "usage" && usage)
-      || (id === "overview" && (operations || page === "payments" || page === "referrals")) ? "location" : undefined }));
+  const navigation = ownerWorkspaceMainPages.map(({ id, name }): HostedNavItem => ({ id, name, href: `/admin/${id}`,
+    current: id === page ? "page" : id === "usage" && usage ? "location" : undefined }));
   const accountNavigation = ownerAccountPages.map((item): HostedNavItem => ({
-    ...item, href: ownerProfilePath, current: item.id === page ? "page" : undefined,
+    ...item, href: ownerProfilePath, current: item.id === page ? "page" : servicePage ? "location" : undefined,
   }));
+  const loading = <p role="status">{t("common.loading")}</p>;
   return <OwnerShell title={title} page={page} navigation={navigation} accountNavigation={[...accountNavigation, ownerCustomerCabinetLink]}
-    separatePageHeading={page === "usage" || page === "request"}>
-      <OwnerConfirmationDialog />
+    onNavigate={navigate} overlays={<OwnerSessionActivity csrf={session.csrf} initialWindow={session.sessionWindow} />}>
+      <OwnerConfirmationDialog key={url.pathname + url.search} />
       {!report && page !== "connections" && page !== "pools" && page !== "profile" && <header className="page-heading"><h1>{title}</h1></header>}
-      {report && <OwnerReports page={report}
-        serviceNotice={session.mode === "setup" ? t("owner.closedMode") : session.mode === "maintenance" ? t("customer.paused") : undefined}
-        serviceLinks={report === "overview" && <>
-        {session.mode === "setup" && <a href={ownerProfilePath}>{t("ownerTotp.security")}</a>}
-        <a href={readinessPage}>{t("readiness.title")}</a>
-        <a href="/admin/operations">{t("operations.title")}</a>
-        <a href="/admin/payments">{t("refund.title")}</a>
-        <a href="/admin/referrals">{t("referral.ownerTitle")}</a>
-      </>} />}
-      {page === "profile" && <OwnerProfile signOut={async () => {
+      {report && <OwnerReports page={report} navigate={navigate}
+        serviceNotice={session.mode === "setup" ? t("owner.closedMode") : session.mode === "maintenance" ? t("customer.paused") : undefined} />}
+      {page === "profile" && <OwnerProfile showServicePages signOut={async () => {
         try { await signOutOwner(session.csrf); }
         catch (err) { if (!(err instanceof OwnerApiError && err.status === 401)) throw err; }
         setSession(undefined);
         location.replace("/admin/login");
       }}>
-        <Suspense fallback={<p role="status">{t("unavailable.connecting")}</p>}>
+        <Suspense fallback={loading}>
           <OwnerPasskeys key={session.csrf} csrf={session.csrf} setup={session.mode === "setup"} />
         </Suspense>
       </OwnerProfile>}
-      {page === "connections" && <SavedConnections session={session} />}
-      {page === "pools" && <Suspense fallback={<p role="status">{t("unavailable.connecting")}</p>}>
-        <QualifiedPool session={session} />
+      {page === "connections" && <SavedConnections session={session} tab={ownerConnectionsTabAt(url.search)}
+        onTabChange={next => navigate(ownerConnectionsTabUrl(url, next))} />}
+      {page === "pools" && <Suspense fallback={loading}>
+        <QualifiedPool session={session} tab={ownerPoolTabAt(url)}
+          onTabChange={next => navigate(new URL(next === "models" ? ownerPoolModelsPath : ownerPoolPath, url))} />
       </Suspense>}
-      {session && page === "notifications" && <ServiceNotices session={session} />}
-      {session && page === "payment-methods" && <PaymentMethods session={session} />}
-      {session && page === "payments" && <PaymentRefunds session={session} />}
-      {page === "referrals" && <Suspense fallback={<p role="status">{t("unavailable.connecting")}</p>}>
+      {page === "notifications" && <ServiceNotices session={session} />}
+      {page === "payment-methods" && <PaymentMethods session={session} />}
+      {page === "payments" && <PaymentRefunds key={url.search} session={session} />}
+      {page === "referrals" && <Suspense fallback={loading}>
         <OwnerReferrals csrf={session.csrf} /></Suspense>}
-      {session && page === "customer" && <Suspense fallback={<p role="status">{t("unavailable.connecting")}</p>}>
-        <OwnerCustomerCase csrf={session.csrf} /></Suspense>}
-      {page === "operations" && <Suspense fallback={<p role="status">{t("unavailable.connecting")}</p>}>
+      {page === "customer" && <Suspense fallback={loading}>
+        <OwnerCustomerCase key={url.pathname} csrf={session.csrf} /></Suspense>}
+      {page === "operations" && <Suspense fallback={loading}>
         <OwnerOperations session={session} /></Suspense>}
-      {page === "readiness" && <Suspense fallback={<p role="status">{t("unavailable.connecting")}</p>}>
-        <OwnerReadiness csrf={session.csrf} /></Suspense>}
+      {page === "readiness" && <Suspense fallback={loading}>
+        <OwnerReadiness csrf={session.csrf} onModeChange={updateMode} /></Suspense>}
   </OwnerShell>;
 }

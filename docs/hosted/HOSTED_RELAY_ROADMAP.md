@@ -944,7 +944,7 @@ treating web sign-in as synchronization.
   filters and exact window after an expired or missing session.
 - **H15.08 — Web lifecycle:** implement SC-01/06/07/08 setup, readiness, guarded transitions and change/closure confirmations; do not duplicate service administration in Desktop.
   [Service readiness](../../hosted/server/README.md#service-readiness-and-maintenance)
-  is reachable from Overview and Operations. Owner-confirmed maintenance
+  is reachable from Profile and Operations. Owner-confirmed maintenance
   fences new work and preserves the preceding test scope for existing history
   through its original expiry. Scheduled offer changes use H07.07; public
   opening and closure remain open.

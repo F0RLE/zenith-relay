@@ -1,5 +1,6 @@
 import { expect } from "@playwright/test";
 import { join } from "node:path";
+import { checkOwnerNavigation } from "./owner-navigation-flow.mjs";
 
 export async function virtualOwnerKey(page, existingSession) {
   const cdp = existingSession ?? await page.context().newCDPSession(page);
@@ -73,13 +74,17 @@ export async function checkOwnerSession(origin, owner, foreign) {
   const login = (page, status) => signInOwner(page, origin, status);
   await foreign.goto(origin + "/admin/overview");
   await login(foreign, 401);
-  await expect(foreign.getByRole("alert")).toBeVisible();
+  await expect(foreign.getByRole("alert")).toHaveText("Sign-in wasn’t confirmed. Try again.");
+  await expect(foreign.getByRole("button", { name: "Sign in with a passkey" })).toBeEnabled();
   expect((await foreign.context().request.get(read)).status()).toBe(401);
 
   await owner.setViewportSize({ width: 320, height: 740 });
   await owner.goto(origin + "/admin");
   await expect(owner).toHaveURL(origin + "/admin/login");
-  await expect(owner.getByRole("button", { name: "Sign in with a passkey" })).toBeInViewport();
+  const passkeyButton = owner.getByRole("button", { name: "Sign in with a passkey" });
+  await expect(passkeyButton).toBeInViewport({ ratio: 1 });
+  expect(await passkeyButton.evaluate(button => button.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
+  expect(await owner.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   const shots = process.env.RELAY_TEST_OWNER_SCREENSHOT_DIR;
   if (shots) await owner.screenshot({ path: join(shots, "owner-login.png") });
   const start = await request.post(options, opts);
@@ -138,7 +143,9 @@ export async function checkOwnerSession(origin, owner, foreign) {
   await owner.goto(origin + "/admin");
   await expect(owner).toHaveURL(origin + "/admin/overview");
   const projection = (await (await request.get(read)).json()).data;
-  expect(Object.keys(projection).sort()).toEqual(["connection_methods", "csrf_token", "service_mode"]);
+  expect(Object.keys(projection).sort()).toEqual(["connection_methods", "csrf_token", "service_mode", "session_window"]);
+  expect(projection.session_window.idle_remaining_ms).toBeGreaterThan(0);
+  expect(projection.session_window.absolute_remaining_ms).toBeLessThanOrEqual(8 * 60 * 60_000);
   expect(projection.connection_methods).toEqual([]);
   expect(projection.service_mode).toBe("setup");
   for (const headers of [{ Origin: origin }, { Origin: origin, "X-Relay-CSRF": "0".repeat(64) },
@@ -148,10 +155,8 @@ export async function checkOwnerSession(origin, owner, foreign) {
   expect((await request.get(read)).status()).toBe(200);
   expect((await request.post(origin + "/v1/responses", opts)).status()).toBe(404);
   expect((await request.post(api + "payments", opts)).status()).toBe(401);
-  const profileLink = owner.locator(".sidebar-account-nav").getByRole("link", { name: "Profile", exact: true });
-  await profileLink.click();
-  await expect(owner).toHaveURL(origin + profile);
-  await expect(profileLink).toHaveAttribute("aria-current", "page");
+  await checkOwnerNavigation(owner, origin, shots);
+  await expect(owner.locator('#hosted-sidebar a[href="/admin/profile"]')).toHaveAttribute("aria-current", "page");
   const exit = owner.getByRole("main").getByRole("button", { name: "Sign out", exact: true });
   const dialog = owner.getByRole("dialog", { name: "Sign out of your account?", exact: true });
   const confirm = dialog.getByRole("button", { name: "Sign out", exact: true });

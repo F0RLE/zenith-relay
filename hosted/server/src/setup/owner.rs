@@ -82,6 +82,7 @@ impl Target {
                          AND NOT has_function_privilege('relay_hosted.bind_first_owner_for_install(uuid,bigint,text,uuid,bytea,jsonb,bigint,bytea)','EXECUTE')
                          AND NOT has_function_privilege('relay_hosted.complete_first_owner_login(text,bytea,bytea)','EXECUTE')
                          AND NOT has_function_privilege('relay_hosted.read_admin_overview(text,bytea)','EXECUTE')
+                          AND NOT has_function_privilege('relay_hosted.owner_session_window(text,bytea,boolean)','EXECUTE')
                          AND NOT has_function_privilege('relay_hosted.post_verified_payment(uuid,text,text,text,bigint)','EXECUTE')
                          AND NOT has_schema_privilege('relay_hosted','CREATE')",
                     )

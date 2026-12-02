@@ -20,6 +20,23 @@
   font-size: 14px;
   line-height: 1.5;
 }
+.owner-profile-links { list-style: none; padding: 0; margin: 0; }
+.owner-profile-links li + li { border-block-start: 1px solid var(--border); }
+.owner-profile-links a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-block-size: 44px;
+  padding: var(--space-2);
+  border-radius: 8px;
+  color: var(--text);
+  font-size: 14px;
+  text-decoration: none;
+}
+.owner-profile-links a:is(:hover, :focus-visible) { color: var(--accent); background: var(--accent-soft); }
+.owner-profile-links a:focus-visible span { text-decoration: underline; text-underline-offset: 3px; }
+.owner-profile-links svg { inline-size: 16px; block-size: 16px; flex: none; color: var(--muted); }
 .owner-profile-exit {
   border-block-start: 1px solid var(--border);
   padding-block-start: var(--space-2);

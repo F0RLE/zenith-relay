@@ -15,7 +15,7 @@ selection, warm-neutral work canvas, charcoal dark surfaces; the same geometric 
 hard keycaps. Information panels use thin seams, not stacked decorative shadows.
 Functional icons share the authored 20-unit grid in `Icons.tsx`, a 1.5px
 non-scaling outline and 14/16/18/20px role-based sizes. Models use one semantic
-symbol in navigation and statistics. Logo, flags and chart artwork stay separate.
+symbol in navigation and statistics. Logo and chart artwork stay separate.
 
 STORY: Move between models, keys, requests and balance without losing
 information or existing state. The owner workspace uses the same vocabulary.
@@ -117,9 +117,9 @@ counts explicit. On phones, use compact two-column rows with reachable details a
 single-row pager controls, not squeezed desktop columns or tall repeated labels.
 
 FIRST VIEWPORT: Pine sidebar with a clear cream selected row; utility controls separate
-from page actions. A thin rule separates other customer page headers from the content.
-When utilities stack above the heading, only the utility bar has a rule. On phones,
-the sidebar becomes the existing accessible drawer.
+from page actions. A thin rule separates every workspace header from its content.
+On phones, the rule stays below the full header and the sidebar becomes the existing
+accessible drawer.
 
 FINISH: Inspect representative pages and all reachable controls in light/dark,
 wide/narrow viewports; retain safe empty states and desktop separation. Run

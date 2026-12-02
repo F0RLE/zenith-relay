@@ -281,13 +281,15 @@ paths:
       responses:
         "204": {description: No pending sign-in retained for this cookie.}
         "403": {$ref: "#/components/responses/Error"}
-  /admin/overview:
-    get:
-      operationId: ownerOverview
+  /auth/admin/activity:
+    post:
+      operationId: markOwnerActivity
+      description: Renew the idle window for interactive owner activity, at most once per minute per session. Does not extend the absolute deadline or recent verification.
       security: [{adminSession: []}]
+      parameters: [{$ref: "#/components/parameters/Origin"}, {$ref: "#/components/parameters/Csrf"}]
       responses:
         "200":
-          description: Authorized closed-installation projection; CSRF is scoped to this session and is not a bearer.
+          description: Current session deadlines, including if the write was coalesced.
           content:
             application/json:
               schema:
@@ -297,10 +299,33 @@ paths:
                       data:
                         type: object
                         additionalProperties: false
-                        required: [service_mode, csrf_token, connection_methods]
+                        required: [session_window]
+                        properties:
+                          session_window: {$ref: "#/components/schemas/OwnerSessionWindow"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /admin/overview:
+    get:
+      operationId: ownerOverview
+      security: [{adminSession: []}]
+      responses:
+        "200":
+          description: Read-only closed-installation projection; does not renew the idle window. CSRF is scoped to this session and is not a bearer.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/Envelope"}
+                  - properties:
+                      data:
+                        type: object
+                        additionalProperties: false
+                        required: [service_mode, csrf_token, connection_methods, session_window]
                         properties:
                           service_mode: {$ref: "#/components/schemas/PrivateMode"}
                           csrf_token: {$ref: "#/components/schemas/Csrf"}
+                          session_window: {$ref: "#/components/schemas/OwnerSessionWindow"}
                           connection_methods: {type: array, maxItems: 1, items: {const: api_key}, description: Configured direct intake methods; an empty list does not disable separately paired Desktop operations.}
                           web_model_checks: {const: true, description: "Present when local HTTPS model checks are enabled."}
         "401": {$ref: "#/components/responses/Error"}
@@ -4613,6 +4638,14 @@ components:
         - {type: string, format: uuid}
     Csrf: {type: string, pattern: "^[a-f0-9]{64}$"}
     PrivateMode: {type: string, enum: [setup, qualification, maintenance]}
+    OwnerSessionWindow:
+      description: The session expires at the earlier of the two deadlines. Values are relative to server time.
+      type: object
+      additionalProperties: false
+      required: [idle_remaining_ms, absolute_remaining_ms]
+      properties:
+        idle_remaining_ms: {type: integer, minimum: 1, maximum: 1200000}
+        absolute_remaining_ms: {type: integer, minimum: 1, maximum: 28800000}
     Revision: {type: string, pattern: "^[1-9][0-9]{0,18}$"}
     ServiceReadiness:
       type: object

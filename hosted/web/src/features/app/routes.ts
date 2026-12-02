@@ -39,7 +39,15 @@ export const ownerMainPages = [
 
 export const ownerAccountPages = [{ id: "profile", name: "nav.profile" }] as const;
 export const ownerPages = [...ownerMainPages, ...ownerAccountPages] as const;
+export const ownerWorkspaceMainPages = [...ownerMainPages, { id: "payment-methods", name: "paymentBuilder.title" }] as const;
 export const ownerProfilePath = "/admin/profile";
+export const readinessPage = "/admin/operations/setup";
+export const ownerServicePages = [
+  { id: "readiness", name: "readiness.title", href: readinessPage },
+  { id: "operations", name: "operations.title", href: "/admin/operations" },
+  { id: "payments", name: "refund.title", href: "/admin/payments" },
+  { id: "referrals", name: "referral.ownerTitle", href: "/admin/referrals" },
+] as const;
 export const ownerConnectionsPath = "/admin/connections";
 export const ownerConnectionsTabs = [
   ["accounts", "connections.accounts"],
@@ -65,6 +73,15 @@ export function ownerReportPageAt(path: string) {
   if (path === ownerUsagePath) return "usage";
   if (path.startsWith(ownerRequestPrefix) && /^[^/]+$/.test(path.slice(ownerRequestPrefix.length))) return "request";
 }
+
+export function ownerWorkspacePageAt(path: string) {
+  return ownerReportPageAt(path) ?? (path === legacyOwnerModelsPath ? "pools"
+    : path === ownerProfilePath ? "profile"
+    : /^\/admin\/customers\/[^/]+$/.test(path) ? "customer"
+    : ownerServicePages.find(item => item.href === path)?.id
+      ?? ownerWorkspaceMainPages.find(item => path === `/admin/${item.id}`)?.id);
+}
+
 export type OwnerReportPage = NonNullable<ReturnType<typeof ownerReportPageAt>>;
 export const ownerPoolTabs = [["members", "pool.members"], ["models", "nav.models"]] as const;
 export type OwnerPoolTab = (typeof ownerPoolTabs)[number][0];
@@ -129,4 +146,3 @@ export function hostedPageUrl(area: HostedArea, page: HostedPage, current: URL, 
   if (profile && profileSection) url.hash = profileSection;
   return url;
 }
-export const readinessPage = "/admin/operations/setup";

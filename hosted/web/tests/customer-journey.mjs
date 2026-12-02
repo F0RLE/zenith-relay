@@ -10,6 +10,7 @@ import { checkServiceNotices } from "./service-notices.mjs";
 import { checkCheckout } from "./checkout-flow.mjs";
 import { checkRefunds } from "./refund-flow.mjs";
 import { checkQualificationConfirmation } from "./qualification-confirmation.mjs";
+import { openOwnerSection } from "./owner-navigation-flow.mjs";
 import { checkCustomerSessions } from "./account-sessions-flow.mjs";
 import { checkCustomerTotp } from "./customer-totp-flow.mjs";
 import { checkCustomerAccess } from "./customer-access-flow.mjs";
@@ -156,6 +157,7 @@ async function checkReferralOwner(owner, origin) {
   await save.click();
   await expect(methods.locator("dd")).toHaveText("Disable");
   await owner.getByRole("link", { name: "Overview", exact: true }).click();
+  await openOwnerSection(owner, "Profile");
   await expect(owner.getByRole("link", { name: "Referral program", exact: true })).toHaveAttribute("href", path);
 }
 
@@ -497,6 +499,8 @@ export async function checkCustomerJourney({ browser, owner, origin, issuer, exc
     await pause.click();
     await owner.getByRole("button", { name: "Confirm pause", exact: true }).click();
     await expect(owner.getByText("New requests and top-ups are paused.", { exact: true })).toBeVisible();
+    await openOwnerSection(owner, "Overview");
+    await expect(owner.locator(".owner-overview-notice")).toHaveText("New requests and top-ups are paused.");
 
     if (funded) {
       const bob = await account(b);

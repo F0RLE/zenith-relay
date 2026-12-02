@@ -1,6 +1,7 @@
 // Called only by the disposable PostgreSQL bootstrap test with the built site.
 import { join } from "node:path";
 import { chromium, expect } from "@playwright/test";
+import { checkOwnerSessionActivity } from "./owner-session-activity.mjs";
 
 const origin = process.argv[2];
 if (!/^http:\/\/localhost:\d+$/.test(origin)) throw new Error("Expected the isolated test origin");
@@ -9,8 +10,8 @@ try {
   const page = await browser.newPage({ colorScheme: "dark" });
   const config = "/api/hosted/v1/public/config";
   const activity = "/api/hosted/v1/public/activity";
-  const errors = [], external = [];
   const meta = { api_version: "1", request_id: "aec1d95e-748c-4c09-9d76-844ed9471235" };
+  const errors = [], external = [];
   let activityReads = 0;
   page.on("pageerror", e => errors.push(e.message));
   page.on("request", r => {
@@ -54,8 +55,8 @@ try {
   for (const [width, height] of viewports) {
     await page.setViewportSize({ width, height });
     const header = await page.locator(".landing-header").boundingBox();
-    const hero = await page.locator(".landing-hero").boundingBox();
     landingHeaders.set(width, header);
+    const hero = await page.locator(".landing-hero").boundingBox();
     const top = await page.locator("#top").boundingBox();
     const prices = await pricing.boundingBox();
     const connectionBox = await connection.boundingBox();
@@ -136,7 +137,6 @@ try {
     await expect(page).toHaveURL(origin + "/admin/login");
     await expect(page.getByRole("button", { name: "Sign in with a passkey" })).toBeVisible();
   }
-  for (const reply of [
   const entryHeader = page.locator(".hosted-entry-header");
   const language = entryHeader.getByRole("combobox");
   const rail = entryHeader.locator(".language-roller-rail");
@@ -216,6 +216,7 @@ try {
   await expect(back).toBeInViewport({ ratio: 1 });
 
   await page.setViewportSize(initialViewport);
+  for (const reply of [
     { status: 503 }, { contentType: "text/html", body: "<html></html>" },
     { json: { data: {}, meta: { api_version: "2" } } },
   ]) {
@@ -255,6 +256,8 @@ try {
   expect(activityReads).toBe(pausedReads);
   expect(errors).toEqual([]);
   expect(external).toEqual([]);
+  const owner = await browser.newPage({ colorScheme: "dark", reducedMotion: "reduce" });
+  await checkOwnerSessionActivity(owner, origin, shots);
 } finally {
   await browser.close();
 }

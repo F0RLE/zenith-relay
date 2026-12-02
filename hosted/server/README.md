@@ -882,7 +882,7 @@ until those objects, including retained object versions, expire.
 
 To capture one compatible recovery point:
 
-1. From **Admin → Overview → Service readiness**, enter [maintenance](#service-readiness-and-maintenance).
+1. From **Admin → Profile → Service readiness**, enter [maintenance](#service-readiness-and-maintenance).
    Drain accepted work, preserve pending deliveries, and stop Relay workers
    and operator changes to the vault and configuration through the restore point.
    Keep PostgreSQL and the archiver running. Identify a completed base backup
@@ -1147,8 +1147,14 @@ evidence and journal entries. Absent observations mean unavailable detail.
 
 The `__Host-relay_admin` and `__Host-relay_admin_attempt` cookies use `Path=/`,
 Secure, HttpOnly, SameSite=Strict and no Domain. Sessions expire after 20 idle
-minutes or eight hours total; at most 16 are retained for the owner. Logout
-requires exact Origin and the current overview's `X-Relay-CSRF` value. It
+minutes or eight hours total; at most 16 are retained for the owner. Clicking,
+scrolling or typing in the visible workspace renews the idle window through
+`POST /api/hosted/v1/auth/admin/activity` (exact Origin and CSRF). PostgreSQL
+records at most one renewal per minute per session. Reads and background refreshes
+do not renew it. The workspace offers **Stay signed in** two minutes before idle
+expiry. A renewal does not change the eight-hour limit or the recent verification.
+
+Logout requires exact Origin and the current overview's `X-Relay-CSRF` value. It
 cancels the browser's unfinished provider proof and deletes the session before
 clearing cookies. Standalone `serve` invalidates sessions on restart.
 Installer-managed slots share a private browser session key; logout, expiration,
@@ -1157,7 +1163,7 @@ move between slots, and the retiring slot cannot issue a new session.
 
 ### Owner operations
 
-**Overview → Operations** reads the last saved passes of the projection
+**Profile → Operations** reads the last saved passes of the projection
 cleanup jobs and the `serve-text` request reconciler. A reconciliation pass
 becomes stale after 20 seconds; a cleanup pass after 90 seconds. A successful
 pass is not proof that all holds are closed or that inference is ready.
@@ -1176,7 +1182,7 @@ reconciliation pass.
 
 #### Temporary diagnostics
 
-In **Overview → Operations → Temporary diagnostics**, enter one in-progress
+In **Profile → Operations → Temporary diagnostics**, enter one in-progress
 request ID from **Usage** or `X-Request-Id`, choose a reason and set the duration.
 Start requires [owner confirmation](#owner-confirmation) for that request,
 reason, duration and current limits. Stop uses the owner session and CSRF.
@@ -1755,7 +1761,7 @@ in tests.
 In **Balance → Payment history**, a tester can request part or all of a
 credited sandbox top-up in whole USD cents, excluding the processing fee.
 Each payment has at most one open request. The request does not affect the wallet.
-In **Admin → Overview → Refunds** (`/admin/payments`), approve or decline the
+In **Admin → Profile → Refunds** (`/admin/payments`), approve or decline the
 case with [owner confirmation](#owner-confirmation). Approval reserves the amount only
 if both the payment's remaining refundable credit and the wallet cover it.
 Balances separate inference and refund reserves.

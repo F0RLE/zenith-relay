@@ -10,6 +10,14 @@ export function ownerConnectionsTabAt(search: string): OwnerConnectionsTab {
   return ownerConnectionsTabs.find(([id]) => id === raw)?.[0] ?? "accounts";
 }
 
+export function ownerConnectionsTabUrl(current: URL, tab: OwnerConnectionsTab): URL {
+  if (tab === ownerConnectionsTabAt(current.search)) return current;
+  const url = new URL(current);
+  if (tab === "accounts") url.searchParams.delete("tab");
+  else url.searchParams.set("tab", tab);
+  return url;
+}
+
 export function useOwnerConnectionsTab(active = true) {
   const [tab, setTab] = useState(() => ownerConnectionsTabAt(location.search));
   useEffect(() => {
@@ -21,11 +29,8 @@ export function useOwnerConnectionsTab(active = true) {
   }, [active]);
   function select(next: OwnerConnectionsTab) {
     const url = new URL(location.href);
-    if (next !== ownerConnectionsTabAt(url.search)) {
-      if (next === "accounts") url.searchParams.delete("tab");
-      else url.searchParams.set("tab", next);
-      history.pushState(history.state, "", url);
-    }
+    const target = ownerConnectionsTabUrl(url, next);
+    if (target.href !== url.href) history.pushState(history.state, "", target);
     setTab(next);
   }
   return [tab, select] as const;

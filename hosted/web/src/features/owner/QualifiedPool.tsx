@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import type { readOwnerOverview } from "../../api/ownerSession";
 import { Plus } from "../../components/Icons";
 import { useLocale } from "../../i18n/LocaleProvider";
-import { ownerPoolModelsPath, ownerPoolPath, ownerPoolTabAt, ownerPoolTabs, type OwnerPoolTab } from "../app/routes";
+import { ownerPoolTabs, type OwnerPoolTab } from "../app/routes";
 import { inventoryForPool } from "./livePool";
 import { LiveMemberEditor } from "./LiveMemberEditor";
 import { LivePoolRotation } from "./LivePoolRotation";
@@ -15,11 +15,12 @@ import { useOwnerRules } from "./useOwnerRules";
 import "./live-pool.css";
 
 type Session = Awaited<ReturnType<typeof readOwnerOverview>>;
-export function QualifiedPool({ session }: { session: Session }) {
+export function QualifiedPool({ session, tab, onTabChange }: {
+  session: Session; tab: OwnerPoolTab; onTabChange: (tab: OwnerPoolTab) => void;
+}) {
   const { t } = useLocale();
   const root = useRef<HTMLDivElement>(null);
   const { rows, publications, apply, applyPublication, priceActions, blocked, busy, clearError, feedback, refresh } = useOwnerRules(session.csrf);
-  const [tab, setTab] = useState(() => ownerPoolTabAt(location));
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<string>();
   const [rotationOpen, setRotationOpen] = useState(false);
@@ -34,15 +35,9 @@ export function QualifiedPool({ session }: { session: Session }) {
       refresh();
     },
   });
-  useEffect(() => {
-    const restore = () => setTab(ownerPoolTabAt(location));
-    window.addEventListener("popstate", restore);
-    return () => window.removeEventListener("popstate", restore);
-  }, []);
   function select(next: OwnerPoolTab) {
     if (busy || tab === next) return;
-    history.pushState(history.state, "", next === "models" ? ownerPoolModelsPath : ownerPoolPath);
-    setTab(next); clearError();
+    onTabChange(next); clearError();
   }
   return <div ref={root} className="live-pool">
     <OwnerSectionHeader title="nav.pool" group="pool.poolSection" tabs={ownerPoolTabs} tab={tab} select={select}

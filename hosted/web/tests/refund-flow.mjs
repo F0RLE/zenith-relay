@@ -1,6 +1,7 @@
 import { expect } from "@playwright/test";
 import { join } from "node:path";
 import { recentOwnerConfirmation, signInOwner } from "./owner-session.mjs";
+import { openOwnerSection } from "./owner-navigation-flow.mjs";
 
 export async function checkRefunds({ a, b, owner, ownerRead, origin, api, acctA, acctB, issue, wait }, original) {
   const customer = a.context().request, peer = b.context().request, admin = owner.context().request;
@@ -82,10 +83,16 @@ export async function checkRefunds({ a, b, owner, ownerRead, origin, api, acctA,
   await owner.setViewportSize({ width: capture ? 1040 : 320, height: 760 });
   await owner.emulateMedia({ colorScheme: capture ? "dark" : "light" });
   await owner.goto(origin + "/admin/overview");
+  await openOwnerSection(owner, "Profile");
   await owner.getByRole("link", { name: "Refunds", exact: true }).click();
   await expect(owner).toHaveURL(origin + "/admin/payments");
   const row = details(original.id).first();
   await expect(row).toHaveText(/Refund requested/);
+  await row.getByRole("link", { name: original.id, exact: true }).click();
+  await expect(owner).toHaveURL(origin + "/admin/payments?payment_id=" + original.id);
+  await expect(row).toHaveText(/Refund requested/);
+  await owner.goBack();
+  await expect(owner).toHaveURL(origin + "/admin/payments");
   await expect(owner.getByRole("navigation").getByRole("link", { name: "Refunds", exact: true })).toHaveCount(0);
   const openReview = () => row.getByRole("button", { name: "Approve", exact: true }).click();
   if (capture) {

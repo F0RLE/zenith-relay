@@ -10,7 +10,7 @@ import { useLocale } from "../../i18n/LocaleProvider";
 import type { OwnerConnectionsTab } from "../app/routes";
 import { ApiSourceIntake } from "./ApiSourceIntake";
 import { ConnectionControls } from "./ConnectionControls";
-import { OwnerConnectionsHeader, useOwnerConnectionsTab } from "./OwnerConnectionsHeader";
+import { OwnerConnectionsHeader } from "./OwnerConnectionsHeader";
 import { ConnectionModels } from "./ConnectionModels";
 import { ConnectionTrashCard, ConnectionTrashToolbar } from "./ConnectionTrash";
 import { DesktopSourceCopy } from "./DesktopSourceCopy";
@@ -30,10 +30,11 @@ const filters = [["all", "connections.allStates"], ["pool", "connections.inPool"
   ["paused", "connections.paused"], ["revoked", "connections.credentialRevoked"]] as const;
 type Overlay = { section: "desktop" | "account-file" } | { section: "models" | "purchase"; id: string };
 
-export function SavedConnections({ session }: { session: Session }) {
+export function SavedConnections({ session, tab, onTabChange }: {
+  session: Session; tab: OwnerConnectionsTab; onTabChange: (tab: OwnerConnectionsTab) => void;
+}) {
   const { t, locale } = useLocale();
   const root = useRef<HTMLDivElement>(null);
-  const [tab, selectTab] = useOwnerConnectionsTab();
   const proxies = tab === "proxies";
   const view: ConnectionView | undefined = tab === "accounts" || tab === "automations" ? undefined : tab;
   const [query, setQuery] = useState("");
@@ -103,7 +104,7 @@ export function SavedConnections({ session }: { session: Session }) {
     <Cable aria-hidden="true" />{t("connections.desktop")}
   </button>;
   return <div ref={root} className="saved-connections">
-    <OwnerConnectionsHeader tab={tab} select={selectTab}
+    <OwnerConnectionsHeader tab={tab} select={onTabChange}
       accountActions={{ unavailable: "provider-accounts-unavailable", inspect: () => setOverlay({ section: "account-file" }) }}
       apiActions={<>{desktopAction}{canAddApiSource && <ApiSourceIntake csrf={session.csrf} onSaved={onSourceSaved} />}</>}
       action={proxies && desktopAction} />

@@ -5,10 +5,6 @@
 .hosted-app .owner-usage-controls .relay-tabs button { min-height:44px; }
 .owner-usage-filter-trigger svg { width:16px; height:16px; flex:none; }
 .owner-overview :is(.owner-model-limit, .owner-overview-notice) { margin:0 0 12px; color:var(--secondary); font-size:13px; }
-.owner-service-links { border-block-start:1px solid var(--border); padding-block-start:12px; margin-block-start:20px; }
-.owner-service-links h2 { margin:0; color:var(--text); font-size:16px; font-weight:600; }
-.owner-service-links > div { display:flex; flex-wrap:wrap; gap:0 20px; }
-.owner-service-links a { display:inline-flex; align-items:center; min-height:44px; color:var(--accent); font-size:13px; text-underline-offset:3px; }
 .owner-usage-controls, .owner-filter-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
 .owner-usage-controls > .relay-tabs { margin-inline-end:auto; }
 .owner-usage :is(.icon-button, .owner-usage-filter-trigger) { min-height:44px; }

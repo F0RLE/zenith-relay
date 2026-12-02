@@ -756,8 +756,7 @@ async fn owner_projections_preserve_session_schema_and_restore_checks() {
         serde_json::json!({"enabled": true, "available": false})
     );
 
-    let refreshed = last_seen().await.unwrap();
-    assert_ne!(refreshed, before_reads);
+    assert_eq!(last_seen().await.unwrap(), before_reads);
 
     let post = |path: &str, body: &str| {
         client
@@ -819,7 +818,16 @@ async fn owner_projections_preserve_session_schema_and_restore_checks() {
             let response = get(path, Some(cookie)).send().await.unwrap();
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
         }
-        assert_eq!(last_seen().await.unwrap(), refreshed);
+        let renew = client
+            .post(format!("{origin}/api/hosted/v1/auth/admin/activity"))
+            .header(header::ORIGIN, origin)
+            .header(header::COOKIE, cookie)
+            .header("x-relay-csrf", csrf)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(renew.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(last_seen().await.unwrap(), before_reads);
     }
     for (path, code) in [
         ("overview/usage?hours=12", "invalid_filter"),
@@ -849,5 +857,89 @@ async fn owner_projections_preserve_session_schema_and_restore_checks() {
             StatusCode::UNAUTHORIZED,
             "{path}"
         );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn owner_activity_renews_only_the_idle_window() {
+    let f = owner_fixture(Default::default()).await;
+    let url = format!("{}/api/hosted/v1/auth/admin/activity", f.origin);
+    let post = || f.client.post(&url);
+    let authenticated = || {
+        post()
+            .header(header::ORIGIN, &f.origin)
+            .header(header::COOKIE, &f.cookie)
+            .header("x-relay-csrf", &f.csrf)
+    };
+    let snapshot = || {
+        sqlx::query_as::<_, (String, String, String)>(
+            "SELECT last_seen_at::text,expires_at::text,
+                relay_hosted.owner_recent_proof_until(s,NULL,now())::text
+             FROM relay_hosted.admin_sessions s WHERE verifier=$1",
+        )
+        .bind(f.tag.as_ref())
+        .fetch_one(&f.boot)
+    };
+    let set_age = |idle_seconds: i32, remaining_seconds: i32| {
+        sqlx::query(
+            "UPDATE relay_hosted.admin_sessions SET created_at=now()-interval '7 hours',
+                last_seen_at=now()-$2::integer*interval '1 second',
+                expires_at=now()+$3::integer*interval '1 second'
+             WHERE verifier=$1",
+        )
+        .bind(f.tag.as_ref())
+        .bind(idle_seconds)
+        .bind(remaining_seconds)
+        .execute(&f.boot)
+    };
+    set_age(19 * 60, 3600).await.unwrap();
+    let before = snapshot().await.unwrap();
+
+    for (request, status) in [
+        (post(), StatusCode::UNAUTHORIZED),
+        (
+            post()
+                .header(header::COOKIE, &f.cookie)
+                .header(header::ORIGIN, &f.origin),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            post()
+                .header(header::COOKIE, &f.cookie)
+                .header("x-relay-csrf", &f.csrf)
+                .header(header::ORIGIN, "https://other.invalid"),
+            StatusCode::FORBIDDEN,
+        ),
+        (f.client.get(&url), StatusCode::METHOD_NOT_ALLOWED),
+    ] {
+        assert_eq!(request.send().await.unwrap().status(), status);
+    }
+    assert_eq!(snapshot().await.unwrap(), before);
+
+    let response = authenticated().send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    let body = response.json::<Value>().await.unwrap();
+    let window = &body["data"]["session_window"];
+    assert!((1_140_000..=1_200_000).contains(&window["idle_remaining_ms"].as_u64().unwrap()));
+    assert!((3_540_000..=3_600_000).contains(&window["absolute_remaining_ms"].as_u64().unwrap()));
+    let after = snapshot().await.unwrap();
+    assert_ne!(after.0, before.0);
+    assert_eq!((&after.1, &after.2), (&before.1, &before.2));
+    assert_eq!(
+        authenticated().send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(snapshot().await.unwrap(), after);
+
+    for (idle_seconds, remaining_seconds) in [(20 * 60, 3600), (19 * 60, -1)] {
+        set_age(idle_seconds, remaining_seconds).await.unwrap();
+        let expired = snapshot().await.unwrap();
+        assert_eq!(
+            authenticated().send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(snapshot().await.unwrap(), expired);
     }
 }

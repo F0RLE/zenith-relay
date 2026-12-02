@@ -282,7 +282,7 @@ pub async fn check_runtime(pool: &PgPool, origin: &str) -> Result<(), &'static s
                 AND has_function_privilege(oid,'EXECUTE')) OR
             EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'relay_hosted'::regnamespace
                 AND proname IN ('owner_login_context','owner_verifier','complete_owner_passkey_login','complete_first_owner_login','read_admin_overview','owner_usage_overview','end_admin_session',
-                    'owner_session_active','owner_action_context','issue_owner_action',
+                     'owner_session_active','owner_session_window','owner_action_context','issue_owner_action',
                     'owner_totp_settings','claim_owner_totp_check','finish_owner_totp_login','change_owner_totp',
                     'owner_identity_login_context','owner_identity_links_for_session','complete_owner_identity_login','change_owner_identity_link',
                     'owner_request_page','owner_request_detail','prune_request_diagnostics',

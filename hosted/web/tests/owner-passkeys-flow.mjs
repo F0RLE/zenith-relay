@@ -1,6 +1,7 @@
 import { expect } from "@playwright/test";
 import { join } from "node:path";
 import { setWorkspaceLanguage } from "./customer-shell.mjs";
+import { openOwnerSection } from "./owner-navigation-flow.mjs";
 import { signInOwner, signOutFromProfile, virtualOwnerKey } from "./owner-session.mjs";
 
 export async function checkOwnerPasskeys(browser, origin, backup, originalKey) {
@@ -28,8 +29,9 @@ export async function checkOwnerPasskeys(browser, origin, backup, originalKey) {
   await signInOwner(backup, origin, 200, "/admin/profile");
   await expect(backup.getByRole("heading", { name: "Profile", exact: true })).toBeVisible();
   await backup.goto(overview);
-  await backup.getByRole("main").getByRole("link", { name: "Owner security", exact: true }).click();
+  await openOwnerSection(backup, "Profile");
   await expect(backup).toHaveURL(profile);
+  await expect(backup.getByRole("heading", { name: "Owner security", exact: true })).toBeVisible();
   const initial = (await snapshot(backup, list)).passkeys;
   expect(initial).toHaveLength(1);
   expect(Object.keys(initial[0]).sort()).toEqual(["created_ms", "current", "id", "label"]);

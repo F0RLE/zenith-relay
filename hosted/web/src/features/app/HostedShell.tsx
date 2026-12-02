@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import { Activity, ArrowUpRight, Bell, Cable, CircleHelp, CreditCard, KeyRound, Layers2, LayoutDashboard, Menu, Models, Radio, Shield, UserRound, Wallet, X } from "../../components/Icons";
 import { HeaderLanguageSwitcher } from "../../components/HeaderLanguageSwitcher";
 import { HostedTooltips } from "../../components/HostedTooltips";
@@ -47,17 +47,17 @@ function savedCollapse(key: string | undefined) {
 }
 
 export function HostedShell({ page, section, navigation, accountNavigation = [], appearance,
-  serverWorkspace, separatePageHeading = serverWorkspace === "customer",
-  beforeLanguage, onOpenLanguage, children, overlays }: {
+  serverWorkspace,
+  beforeLanguage, onOpenLanguage, onNavigate, children, overlays }: {
   page: string;
   section?: string | undefined;
   navigation: readonly HostedNavItem[];
   accountNavigation?: readonly HostedNavItem[];
   appearance: ReturnType<typeof useTheme>;
   serverWorkspace?: "customer" | "owner";
-  separatePageHeading?: boolean;
   beforeLanguage?: (languageOpen: boolean) => ReactNode;
   onOpenLanguage?: () => void;
+  onNavigate?: ((url: URL) => boolean) | undefined;
   children: ReactNode;
   overlays?: ReactNode;
 }) {
@@ -74,6 +74,8 @@ export function HostedShell({ page, section, navigation, accountNavigation = [],
   const shell = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const main = useRef<HTMLElement>(null);
+  const previousPage = useRef(page);
+  const clientNavigation = onNavigate !== undefined;
   useEffect(() => {
     const media = matchMedia(compactSidebar);
     const resize = () => setCompact(media.matches);
@@ -82,11 +84,14 @@ export function HostedShell({ page, section, navigation, accountNavigation = [],
     return () => media.removeEventListener("change", resize);
   }, []);
   useLayoutEffect(() => {
+    const pageChanged = previousPage.current !== page;
+    previousPage.current = page;
     const target = section && document.getElementById(section);
     const pane = content.current;
     const body = main.current;
     if (!target || !pane || !body?.contains(target)) {
       pane?.scrollTo(0, 0);
+      if (pageChanged && clientNavigation && !pane?.inert) body?.focus({ preventScroll: true });
       return;
     }
     const reveal = () => target.scrollIntoView({ block: "start" });
@@ -104,7 +109,7 @@ export function HostedShell({ page, section, navigation, accountNavigation = [],
     for (const type of interactions) pane.addEventListener(type, release, { capture: true, passive: true });
     observer.observe(body);
     return release;
-  }, [page, section]);
+  }, [page, section, clientNavigation]);
   useEffect(() => { setLanguageOpen(false); setMenu(false); }, [page, section, setMenu]);
 
   function toggleSidebar() {
@@ -113,6 +118,17 @@ export function HostedShell({ page, section, navigation, accountNavigation = [],
     if (preferenceKey) {
       try { sessionStorage.setItem(preferenceKey, String(next)); } catch { /* Storage is optional. */ }
     }
+  }
+
+  function followLink(event: MouseEvent<HTMLDivElement>) {
+    if (!onNavigate || event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
+    if (!(link instanceof HTMLAnchorElement) || (link.target && link.target !== "_self") ||
+      link.hasAttribute("download") || link.getAttribute("href")?.startsWith("#")) return;
+    const url = new URL(link.href);
+    if (url.origin !== location.origin || !onNavigate(url)) return;
+    event.preventDefault();
+    if (menu) setMenu(false);
   }
 
   function navItem(item: HostedNavItem) {
@@ -129,7 +145,7 @@ export function HostedShell({ page, section, navigation, accountNavigation = [],
   }
 
   return <div className={`relay-app hosted-app${serverOwner ? " hosted-entry" : ""}`} data-theme={theme}
-    data-workspace={serverWorkspace} style={{ colorScheme: theme }} lang={locale}>
+    data-workspace={serverWorkspace} style={{ colorScheme: theme }} lang={locale} onClick={onNavigate ? followLink : undefined}>
     <HostedTooltips />
     <a className="skip-link" href="#hosted-content" inert={drawer}>{t("shell.skipToContent")}</a>
     <div ref={shell} className={`relay-shell${rail ? " sidebar-collapsed" : ""}`} data-mode="hosted" data-page={page}>
@@ -155,7 +171,7 @@ export function HostedShell({ page, section, navigation, accountNavigation = [],
           <button type="button" className="icon-button" data-theme-toggle data-language-companion inert={languageOpen} aria-hidden={languageOpen || undefined} aria-label={t(theme === "light" ? "theme.dark" : "theme.light")} data-relay-tooltip={t(theme === "light" ? "theme.dark" : "theme.light")} onClick={toggleTheme}><ThemeIcon theme={theme} /></button>
         </header>
         <main ref={main} className={`relay-page${serverOwner ? " hosted-entry-content hosted-owner-page" : ""}`}
-          data-page-heading-divider={separatePageHeading || undefined} id="hosted-content" tabIndex={-1}>{children}</main>
+          id="hosted-content" tabIndex={-1}>{children}</main>
       </div>
     </div>
     {overlays}

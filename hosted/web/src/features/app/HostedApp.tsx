@@ -19,7 +19,7 @@ import { UsagePage } from "../usage/UsagePage";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { RequestRecord } from "../usage/model";
 import type { HostedSnapshot } from "./data";
-import { customerAccountPages, customerMainPages, customerOwnerLink, customerPages, hostedPageUrl, legacyOwnerModelsPath, ownerAccountPages, ownerCustomerCabinetLink, ownerMainPages, ownerPages, ownerPoolModelsPath, ownerPoolPath, readHostedRoute } from "./routes";
+import { customerAccountPages, customerMainPages, customerOwnerLink, customerPages, hostedPageUrl, legacyOwnerModelsPath, ownerAccountPages, ownerCustomerCabinetLink, ownerMainPages, ownerPages, ownerPoolModelsPath, ownerPoolPath, ownerReportPageAt, readHostedRoute } from "./routes";
 import type { CustomerProfileSection, HostedPage, OwnerPage, OwnerPoolTab } from "./routes";
 import { KeysPage } from "../keys/KeysPage";
 import { OwnerWorkspace } from "../owner/OwnerWorkspace";
@@ -154,10 +154,14 @@ export function HostedApp({ snapshot, catalogController, modelsPreview, statusPr
   else if (showOwnerLink) accountNavigation.push(customerOwnerLink);
   const unavailable = (Heading: "h2" | "h3") => <div className="hosted-empty"><Heading>{t("shell.hostedApiIsNotConnected")}</Heading><p>{t("shell.unavailableDetails")}</p></div>;
   return <HostedShell key={area} appearance={appearance} page={page} section={route.profileSection}
-    separatePageHeading={!owner || page === "usage" || page === "request"}
     {...(owner && { serverWorkspace: "owner" as const })}
     navigation={(owner ? ownerMainPages : customerMainPages).map(navItem)}
     accountNavigation={accountNavigation}
+    onNavigate={owner ? url => {
+      if (!ownerReportPageAt(url.pathname)) return false;
+      visit(url);
+      return true;
+    } : undefined}
     onOpenLanguage={() => setPanel(current => current === "notifications" ? null : current)}
     beforeLanguage={languageOpen => !owner && <>
       <BalanceShortcut balance={balance} onSelect={() => navigate("profile", "balance")} />

@@ -42,7 +42,18 @@ export function isServiceMode(v: unknown): v is "setup" | "maintenance" | "quali
   return v === "setup" || v === "maintenance" || v === "qualification";
 }
 
+export type OwnerSessionWindow = { idleUntil: number; absoluteUntil: number };
+
+function sessionWindow(value: unknown, requestedAt: number): OwnerSessionWindow {
+  const duration = (v: unknown, max: number): v is number => typeof v === "number" && Number.isInteger(v) && v > 0 && v <= max;
+  if (!record(value) || !duration(value.idle_remaining_ms, 1_200_000) || !duration(value.absolute_remaining_ms, 28_800_000))
+    throw new Error("Invalid owner session window");
+  // A slow response or suspended tab must not move the estimated cutoff later.
+  return { idleUntil: requestedAt + value.idle_remaining_ms, absoluteUntil: requestedAt + value.absolute_remaining_ms };
+}
+
 export async function readOwnerOverview(signal: AbortSignal) {
+  const requestedAt = Date.now();
   const data = await request("admin/overview", { signal });
   const methods = data.connection_methods;
   if (!isServiceMode(data.service_mode) || typeof data.csrf_token !== "string" || !/^[a-f0-9]{64}$/.test(data.csrf_token)
@@ -52,7 +63,13 @@ export async function readOwnerOverview(signal: AbortSignal) {
   }
   const connectionMethods: "api_key"[] = methods.length === 1 ? ["api_key"] : [];
   return { mode: data.service_mode, csrf: data.csrf_token, connectionMethods,
-    webModelChecks: data.web_model_checks === true } as const;
+    webModelChecks: data.web_model_checks === true, sessionWindow: sessionWindow(data.session_window, requestedAt) } as const;
+}
+
+export async function markOwnerActivity(csrf: string, signal: AbortSignal) {
+  const requestedAt = Date.now();
+  const data = await request("auth/admin/activity", { method: "POST", headers: { "X-Relay-CSRF": csrf }, signal });
+  return sessionWindow(data.session_window, requestedAt);
 }
 
 export async function changeCustomerAccess(csrf: string, operation: string, revision: string, ids: string[], pause: boolean) {

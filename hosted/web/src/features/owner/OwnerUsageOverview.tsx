@@ -1,4 +1,4 @@
-import { useCallback, useState, type ReactNode } from "react";
+import { useCallback, useState } from "react";
 import type { OwnerOverviewFilter } from "../../api/ownerOverview";
 import { ownerUsageHref } from "../../api/ownerUsage";
 import { useLocale } from "../../i18n/LocaleProvider";
@@ -6,8 +6,8 @@ import { OverviewScreen } from "../overview/OverviewScreen";
 import { localInterval, useReportRead } from "../usage/ReportTools";
 import type { OwnerReportReads } from "./OwnerReports";
 
-export function OwnerUsageOverview({ serviceNotice, serviceLinks, load }: {
-  serviceNotice?: string | undefined; serviceLinks?: ReactNode; load: OwnerReportReads["overview"];
+export function OwnerUsageOverview({ serviceNotice, load }: {
+  serviceNotice?: string | undefined; load: OwnerReportReads["overview"];
 }) {
   const { t, locale } = useLocale();
   const [filter, setFilter] = useState<OwnerOverviewFilter>({ hours: 24 });
@@ -26,10 +26,5 @@ export function OwnerUsageOverview({ serviceNotice, serviceLinks, load }: {
     beforeCharts={<>
       {serviceNotice && <p className="owner-overview-notice">{serviceNotice}</p>}
       {data?.moreModels && <p className="owner-model-limit">{t("report.modelListLimited", { count: data.models.length })}</p>}
-    </>}>
-    {serviceLinks && <section className="owner-service-links" aria-labelledby="owner-service-links-title">
-      <h2 id="owner-service-links-title">{t("ownerUsage.serviceSettings")}</h2>
-      <div>{serviceLinks}</div>
-    </section>}
-  </OverviewScreen>;
+    </>} />;
 }

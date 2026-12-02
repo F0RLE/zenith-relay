@@ -5,16 +5,18 @@ import { ownerSignInDestination } from "../../api/ownerUsage";
 import { CircleAlert, KeyRound } from "../../components/Icons";
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageKey } from "../../i18n/types";
+import { useReloadOnPageRestore } from "../app/useReloadOnPageRestore";
 import { EntryFrame } from "../public/EntryFrame";
-import { completeOwnerCode, OwnerCodeField } from "./OwnerCodeField";
 import googleMark from "../public/google-sign-in.svg";
 import telegramMark from "../public/telegram-sign-in.svg";
-
+import { completeOwnerCode, OwnerCodeField } from "./OwnerCodeField";
 import "./owner-sign-in.css";
 
 const providerMarks = { google: googleMark, telegram: telegramMark };
+
 export function OwnerSignIn() {
   const { t } = useLocale();
+  useReloadOnPageRestore();
   const supported = supportsOwnerPasskey();
   const [identityReturn] = useState(new URLSearchParams(location.search).get("identity"));
   const [reauth] = useState(new URLSearchParams(location.search).get("reauth") === "passkey");

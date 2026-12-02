@@ -285,13 +285,13 @@ to see how the tabs connect.
 
 | Owner tab | What the owner can do | What changes |
 | --- | --- | --- |
-| Overview `/admin/overview` (WS-13) | Choose 24h/7d/30d/All time; drill into Usage, readiness or an outstanding case. | Platform charts, including **posted customer charges**. Reading never restarts, tests or opens the service. |
+| Overview `/admin/overview` (WS-13) | Choose 24h/7d/30d/All time; open a chart interval in Usage. | Platform charts, including **posted customer charges**. Reading never restarts, tests or opens the service. |
 | Connections `/admin/connections` (WS-14) | Add/reauthenticate Accounts; edit an API's purchase rates, default markup and per-model selling prices; import/bind Proxies; park, trash or restore. Open the membership action or pair Desktop when needed. | Protected inventory and pricing drafts. Saving an API does not admit it to the pool or publish an offer. |
 | Pool `/admin/pools` (WS-15) | Participants: add from inventory, edit member rules, pause/resume, remove, configure rotation, see active model/member. | Acknowledged membership or policy revision. A live highlight is observed work, never the predicted next member. |
 | Pool → Models `/admin/pools?tab=models` (WS-16) | Find and reorder models; edit a model's tariff, templates and supply policy. | Keep the published tariff visible and separate from drafts and purchase costs. |
 | Usage `/admin/usage` (WS-20) | Filter platform history/errors, inspect the request and its attempts, or follow an exact support reference to a guarded case. | What executed, what was charged, what remains unresolved. No replay, prompt viewer or editable charge. |
 | Notifications `/admin/notifications` (WS-10) | Create/edit/discard a draft; review audience, confirm publication, then check delivery. | One in-app notice per eligible recipient/revision. Saving a draft or reopening the tab sends nothing. |
-| Profile `/admin/profile` (WS-22) | Manage passkeys, linked sign-in methods and 2FA, or confirm sign-out. | Sign-out ends the session in the current browser. |
+| Profile `/admin/profile` (WS-22) | Manage owner security or sign out. Service management links to readiness, operations, refunds and referrals. | Sign-out ends the session in the current browser. |
 
 **Outside the sidebars:** WS-01/02 handle public entry and customer sign-in;
 WS-10 is the customer's bell. WS-09 remains
@@ -668,7 +668,7 @@ Use the architecture's [owner navigation](HOSTED_RELAY_ARCHITECTURE.md#owner-bro
 and [permission boundaries](HOSTED_RELAY_ARCHITECTURE.md#owner-and-customer-permissions).
 
 **First installation:** provision the owner on the host → sign in with a passkey
-→ follow Overview's readiness link → configure customer entry, funding and recovery
+→ open Profile → Service readiness → configure customer entry, funding and recovery
 → add a connection → admit the member → review and publish a qualified offer
 → inspect the effective catalog. Return to readiness for the separately authorized
 funded qualification and explicit opening. Saving an offer does not open the
@@ -720,7 +720,7 @@ evidence. Do not display production-ready from a percentage-complete progress ba
 ### WS-13 — Owner overview
 
 **Header:** Overview, model and period controls, refresh and the exact UTC range
-on the title. Open Errors in Usage. Keep service management links below the report.
+on the title. Open Errors in Usage and service management in Profile.
 
 **Order:** show a setup blocker or actionable incident only when applicable, then
 the rolling-period charts, including **posted customer charges**. No permanent
@@ -990,7 +990,7 @@ to target the previous customer after a delayed response.
 
 ### WS-19 — Owner payments and money actions
 
-**Entry:** Overview links to the bounded list of refunds/payments needing action,
+**Entry:** Profile → Refunds opens the bounded list of refunds/payments needing action,
 including when no inference request exists. An exact payment reference or a
 customer case opens its detail directly. No permanent Payments sidebar or
 all-customer banking dashboard. The case shows normalized

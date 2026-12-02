@@ -54,7 +54,7 @@ export async function checkOwnerOverview({ owner, customer, origin, api }) {
     await expect(report.locator("h1")).toHaveAttribute("data-relay-tooltip", /UTC/);
     await expect(report.locator('a[href*="tab=errors"]')).toHaveCount(0);
     await expect(owner.locator(".hosted-tools .hosted-balance")).toHaveCount(0);
-    await expect(report.locator('.owner-service-links a[href="/admin/operations"]')).toBeVisible();
+    await expect(report.locator('a[href^="/admin/operations"], a[href="/admin/payments"], a[href="/admin/referrals"]')).toHaveCount(0);
     if (process.env.RELAY_TEST_HISTORY_UI_CAPTURE)
       await owner.screenshot({ path: join(process.env.RELAY_TEST_HISTORY_UI_CAPTURE, `owner-overview-${width}-${locale}-${theme}.png`), fullPage: true });
   }

@@ -1,6 +1,7 @@
 import { expect } from "@playwright/test";
 import { join } from "node:path";
 import { recentOwnerConfirmation, signInOwner } from "./owner-session.mjs";
+import { openOwnerSection } from "./owner-navigation-flow.mjs";
 
 export async function checkQualificationConfirmation({ browser, owner, customer, origin, issuer, candidates, beforeApproval, thorough }) {
   const api = origin + "/api/hosted/v1/";
@@ -59,6 +60,7 @@ export async function checkQualificationConfirmation({ browser, owner, customer,
     } finally { await second.close(); }
   }
   await owner.goto(origin + "/admin/overview");
+  await openOwnerSection(owner, "Profile");
   await owner.getByRole("link", { name: "Service readiness" }).click();
   await expect(owner).toHaveURL(origin + "/admin/operations/setup");
   const openItems = owner.getByRole("region", { name: "Launch checklist" }).getByRole("listitem");
@@ -122,4 +124,6 @@ export async function checkQualificationConfirmation({ browser, owner, customer,
   expect((await post(path, { ...approved, candidate_ids: [...candidates].reverse() })).status()).toBe(200);
   expect((await post(path, { ...approved, candidate_ids: candidates.slice(0, 1) })).status()).toBe(409);
   expect((await post(path, request)).status()).toBe(409);
+  await openOwnerSection(owner, "Overview");
+  await expect(owner.locator(".owner-overview-notice")).toHaveCount(0);
 }

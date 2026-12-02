@@ -183,7 +183,7 @@ pub(super) async fn advance(
     let Some((ctx, step)) = pending else {
         return expired();
     };
-    if let Err(response) = projection::required(projection::refresh_mode(&s, &tag).await) {
+    if let Err(response) = projection::required(projection::read_mode(&s, &tag).await) {
         return response.into_response();
     }
     match step {

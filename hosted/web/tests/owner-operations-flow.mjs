@@ -1,5 +1,6 @@
 import { expect } from "@playwright/test";
 import { join } from "node:path";
+import { openOwnerSection } from "./owner-navigation-flow.mjs";
 
 export async function checkOwnerOperations({ owner, a, b, origin, api, issue, wait }) {
   const status = api + "admin/operations/status", events = api + "admin/operations/events";
@@ -14,6 +15,7 @@ export async function checkOwnerOperations({ owner, a, b, origin, api, issue, wa
   await wait("operations-failed");
   await owner.setViewportSize({ width: 1120, height: 760 });
   await owner.goto(origin + "/admin/overview");
+  await openOwnerSection(owner, "Profile");
   await owner.getByRole("link", { name: "Operations", exact: true }).click();
   await expect(owner).toHaveURL(origin + "/admin/operations");
   const page = owner.locator(".owner-operations");

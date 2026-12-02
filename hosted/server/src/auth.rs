@@ -222,6 +222,7 @@ pub(crate) fn routes() -> Router<App> {
             post(signin::cancel),
         )
         .route("/api/hosted/v1/auth/admin/logout", post(logout))
+        .route("/api/hosted/v1/auth/admin/activity", post(session_activity))
         .route("/api/hosted/v1/admin/overview", get(overview))
         .route("/api/hosted/v1/admin/passkeys", get(passkeys::list))
         .route(
@@ -517,30 +518,44 @@ async fn access<'a>(
         Err(CookieError::Missing) => return Ok(None),
         Err(CookieError::Unconfigured) => return Err(()),
     };
-    let mode = projection::refresh_mode(s, &cookie.session_tag())
+    let mode = projection::read_mode(s, &cookie.session_tag())
         .await
         .map_err(|_| ())?;
     Ok(mode.map(|mode| (cookie, mode)))
 }
 
 async fn overview(State(s): State<App>, headers: HeaderMap) -> Response {
-    match access(&s, &headers).await {
-        Ok(Some((cookie, mode))) => {
-            let methods: &[&str] = if cookie.admin.source_intake_enabled {
-                &["api_key"]
-            } else {
-                &[]
-            };
-            let mut data = serde_json::json!({
-                "service_mode": mode, "csrf_token": cookie.csrf_token(), "connection_methods": methods
-            });
-            if cookie.admin.web_model_checks {
-                data["web_model_checks"] = true.into();
-            }
-            http::success(data)
-        }
-        Ok(None) => denied(),
-        Err(()) => unavailable(),
+    let cookie = match OwnerCookie::read(&s, &headers) {
+        Ok(cookie) => cookie,
+        Err(CookieError::Missing) => return denied(),
+        Err(CookieError::Unconfigured) => return unavailable(),
+    };
+    let mut data = match projection::required(
+        projection::session_window(&s, &cookie.session_tag(), false).await,
+    ) {
+        Ok(data) => data,
+        Err(e) => return e.into_response(),
+    };
+    data["csrf_token"] = cookie.csrf_token().into();
+    data["connection_methods"] = if cookie.admin.source_intake_enabled {
+        serde_json::json!(["api_key"])
+    } else {
+        serde_json::json!([])
+    };
+    if cookie.admin.web_model_checks {
+        data["web_model_checks"] = true.into();
+    }
+    http::success(data)
+}
+
+async fn session_activity(State(s): State<App>, headers: HeaderMap) -> Response {
+    let tag = match owner_mutation(&s, &headers) {
+        Ok(tag) => tag,
+        Err(e) => return e.response(),
+    };
+    match projection::required(projection::session_window(&s, &tag, true).await) {
+        Ok(data) => http::success(serde_json::json!({"session_window": data["session_window"]})),
+        Err(e) => e.into_response(),
     }
 }
 

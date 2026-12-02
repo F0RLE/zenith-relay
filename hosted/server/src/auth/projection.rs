@@ -53,7 +53,7 @@ impl<'a> OwnerProjection<'a> {
     }
 }
 
-pub(super) async fn refresh_mode(
+pub(super) async fn read_mode(
     state: &http::StateData,
     tag: &hmac::Tag,
 ) -> sqlx::Result<Option<String>> {
@@ -62,6 +62,20 @@ pub(super) async fn refresh_mode(
         tag,
         db::current_installation_query!(closed "relay_hosted.read_admin_overview($1,$4)"),
         std::convert::identity,
+    )
+    .await
+}
+
+pub(super) async fn session_window(
+    state: &http::StateData,
+    tag: &hmac::Tag,
+    activity: bool,
+) -> sqlx::Result<Option<Value>> {
+    scalar(
+        state,
+        tag,
+        db::current_installation_query!(closed "relay_hosted.owner_session_window($1,$4,$5)"),
+        |q| q.bind(activity),
     )
     .await
 }

@@ -77,7 +77,8 @@ try {
           : route.fulfill({ status: 404 });
       }
       if (url.pathname === "/api/hosted/v1/admin/overview") {
-        return route.fulfill({ json: { meta, data: { service_mode: "setup", csrf_token: "0".repeat(64), connection_methods: [] } } });
+        return route.fulfill({ json: { meta, data: { service_mode: "setup", csrf_token: "0".repeat(64), connection_methods: [],
+          session_window: { idle_remaining_ms: 1_200_000, absolute_remaining_ms: 28_800_000 } } } });
       }
       if (url.pathname === "/api/hosted/v1/account") {
         if (session !== "signed-in") return route.fulfill({ status: 401, json: { error: { code: "unauthorized" } } });

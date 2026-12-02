@@ -755,21 +755,25 @@ use this table instead of introducing competing route names.
 | Destination | Target browser route | Responsibility |
 | --- | --- | --- |
 | Owner sign-in | `/admin/login` | Passkey, or a linked Google/Telegram account with an authenticator code; no public admin registration |
-| Overview | `/admin/overview` | Rolling statistics, posted customer charges and a link for an actionable setup, service or money issue |
+| Overview | `/admin/overview` | Rolling statistics, posted customer charges and a notice in setup or maintenance |
 | Connections | `/admin/connections` | Accounts, API providers, proxies and trash; save inventory or start an explicit admission |
 | Pool | `/admin/pools`, `/admin/pools?tab=models` | Participants: membership, current work and rotation. Models: catalog order, tariffs, templates, publication and source policy. Legacy `/admin/models` opens the Models tab. |
 | Usage | `/admin/usage`, `/admin/usage/requests/{request_id}` | Filterable request list, nested attempts and safe observed timeline |
 | Notifications | `/admin/notifications` | Owner drafts and confirms in-app service notices; publication is separate from saving or delivery |
-| Profile | `/admin/profile` | Owner passkeys, linked sign-in methods, authenticator and sign-out from the current browser |
+| Payment methods | `/admin/payment-methods` | Configure, review and publish checkout methods |
+| Profile | `/admin/profile` | Owner security, sign-out, and entry to service management |
 | Access (context) | `/admin/access` | Connections → Paired devices; authorized support case → restrict/revoke its affected key. No global key-issuance console |
 | Customer case (context) | `/admin/customers/{workspace_id}` | From request detail, an exact workspace filter in Usage, or a refund case. Inspect, suspend, reinstate or close that workspace; no directory or impersonation |
-| Payment case (context) | `/admin/payments` | Overview → refunds or payments needing attention, or exact payment reference from support. Reconcile, review a refund or record an audited adjustment |
-| Operations / setup (context) | `/admin/operations`, `/admin/operations/setup` | Overview → service mode/readiness, incident or recovery task; reachable even when there are no requests |
+| Payment case (context) | `/admin/payments` | Profile → Refunds, or an exact payment reference from support. Reconcile, review a refund or record an audited adjustment |
+| Operations / setup (context) | `/admin/operations`, `/admin/operations/setup` | Profile → Operations or Service readiness |
+| Referral program (context) | `/admin/referrals` | Profile → Referral program. Configure the program and review payouts |
 | Settings (context) | `/admin/settings` | Setup step → corresponding configuration. No general preferences dashboard |
 | Audit (context) | `/admin/audit` | From the changed object, operation or incident; inspect attributable history, never edit it |
 
-Primary navigation stays Overview, Connections, Pool, Models, Usage, Notifications.
-Profile sits at the bottom of the sidebar.
+Primary navigation is Overview, Connections, Pool, Usage, Notifications and
+Payment methods. Profile sits at the bottom of the sidebar. Owner links share
+one workspace and browser history; direct URLs still pass through the server
+page gate, and every control request checks owner authority.
 Other rows are protected task destinations for the paid service (e.g. setup,
 refund review or access recovery), not extra sidebar pages to scaffold now.
 Tabs/sheets use validated browser state and opaque authorized IDs; they do not
@@ -2478,10 +2482,10 @@ audit obligations; those domains retain their own minimal required evidence, not
 an indefinite duplicate diagnostic payload. Cleanup and restore reapply the same
 cutoffs. Session metadata expiry cannot erase the required start/stop audit trail.
 
-Initial session limits: customer sessions expire after 7 days absolute or 24 hours
-idle; administrator sessions after 12 hours absolute or 30 minutes idle. Sensitive
-owner actions require verification within 5 minutes. Revoke sessions/keys on
-security recovery and enforce limits server-side; provider policy may be stricter.
+Initial customer session design: 7 days absolute or 24 hours idle. Administrator
+session limits and recent proof follow the [owner session policy](../../hosted/server/README.md#owner-confirmation).
+Revoke sessions/keys on security recovery and enforce limits server-side; provider
+policy may be stricter.
 Idempotency claims retain canonical digests, not bodies, for at least 7 days after
 terminal settlement and longer while execution/reconciliation remains open.
 

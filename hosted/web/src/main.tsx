@@ -4,12 +4,13 @@ import { ControlError } from "./api/control";
 import { readCustomer } from "./api/customer";
 import { fetchPublicConfig, type ClosedSite } from "./api/publicConfig";
 import { OwnerSetup, readSetupEntry } from "./features/setup/OwnerSetup";
-import { OwnerEntry, ownerPage } from "./features/owner/OwnerEntry";
+import { OwnerEntry } from "./features/owner/OwnerEntry";
+import { OwnerSignIn } from "./features/owner/OwnerSignIn";
 import { PublicPage } from "./features/public/PublicPage";
 import { CustomerEntry } from "./features/public/CustomerEntry";
 import { EntryFrame } from "./features/public/EntryFrame";
 import { PublicCustomerAccess } from "./features/public/PublicCustomerAccess";
-import { customerPageAt } from "./features/app/routes";
+import { customerPageAt, ownerWorkspacePageAt } from "./features/app/routes";
 import { useCabinetNavigation } from "./features/app/useCabinetNavigation";
 import { LandingPage } from "./features/landing/LandingPage";
 import { SiteBrandProvider } from "./components/SiteBrand";
@@ -96,8 +97,9 @@ function ServerEntry() {
 
 function ServerPage({ site }: { site: ClosedSite }) {
   const { pathname, ready, restorePosition, onCabinetClick } = useCabinetNavigation(prepareCustomer);
-  const owner = ownerPage(pathname);
-  if (owner) return <OwnerEntry page={owner} />;
+  if (pathname === "/admin/login") return <OwnerSignIn />;
+  const owner = ownerWorkspacePageAt(pathname);
+  if (owner) return <OwnerEntry initialPage={owner} />;
   const login = pathname === "/login";
   const customerPage = customerPageAt(new URL(location.href));
   if (site.loginMethods && (customerPage || login))
