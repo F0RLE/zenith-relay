@@ -70,9 +70,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential libssl-dev pkg-config shellcheck
       - name: Check installer scripts
         run: |
-          for script in hosted/deploy/{installer,compose}/*.sh; do bash -n "$script"; done
-          for script in hosted/deploy/rolling/*.sh; do bash -n "$script"; done
-          shellcheck -x hosted/deploy/{installer,compose,rolling}/*.sh
+          scripts=(hosted/deploy/{installer,compose,rolling}/*.sh hosted/deploy/staging-update.sh)
+          for script in "${scripts[@]}"; do bash -n "$script"; done
+          shellcheck -x "${scripts[@]}"
           python3 hosted/deploy/installer/test_checks.py
           bun test ./scripts/build/hosted-bundle.test.mjs ./scripts/build/hosted-installer.test.mjs
       - name: Exercise switching with the Ubuntu Caddy package

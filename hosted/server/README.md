@@ -193,6 +193,29 @@ again. Relay retains the current and prior releases, plus the Compose image
 used by the edge. Allow RAM and PostgreSQL connections for both slots during
 an update. Rollback changes code and assets, not the database.
 
+### Promote a development build to staging
+
+For a native Ubuntu staging install, keep one PR open to `main`. Push
+your branch and wait for Build, Release context, CodeQL and Build Hosted
+installers to pass. No merge is needed for each test. The local operator needs
+Bun, an authenticated `gh`, and an SSH alias with a verified host key and
+existing noninteractive `sudo` access to the staging installation. Configure
+the checkout once from the repository root:
+
+```sh
+git config --local relay.stagingHost relay-staging
+git config --local relay.stagingDomain relay-stage.example.com
+bun run hosted:staging
+bun run hosted:staging --apply
+```
+
+The first command with Bun previews the selected run. `--apply` verifies and
+ships that exact CI artifact over SSH, checks the installed domain, and uses the
+normal rolling updater. Uncommitted files are not deployed. SSH keys stay on the
+operator's machine. If the updater reports a schema or layout mismatch, use the
+[upgrade procedure](#check-an-upgrade) or [deployment-tool maintenance](#maintain-the-proxy-and-installation-tools)
+instead. Keep production on a separate release path from `main`.
+
 ### Maintain the proxy and installation tools
 
 For Caddy, installer/Compose files, systemd units or layout changes, use the
