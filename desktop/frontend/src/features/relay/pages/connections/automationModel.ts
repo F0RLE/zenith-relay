@@ -1,7 +1,4 @@
-import type { TFunction } from "i18next";
-import { automationDefaultNames } from "../../../../i18n/automationNames";
-import type { AccountSummary, RuntimeSnapshot, WakeTask } from "../../api/types";
-import { defaultWakeInput } from "../../api/commands";
+import type { AccountSummary, RuntimeSnapshot, WakeAutomationInput, WakeTask } from "../../api/types";
 import { selectAutomationTargetModels } from "../../../../../../../shared/frontend/automationModels";
 import { modelIdKey, uniqueModelIds } from "../../../../../../../shared/frontend/modelCatalog";
 import { orderModelIdsBySnapshot } from "../../modelCatalogSnapshot";
@@ -11,27 +8,12 @@ export type AutomationSelectorKind = WakeTask["accountSelector"]["kind"];
 export type AutomationTriggerKind = WakeTask["trigger"]["kind"];
 
 export const automationTypes = [
-  { triggerKind: "quota_full", nameKey: "automations.defaultName", conditionKey: "automations.primaryRecovery", requiresModel: true },
-  { triggerKind: "weekly", nameKey: "automations.weeklyDefaultName", conditionKey: "automations.weeklyReset", requiresModel: false },
+  { triggerKind: "quota_full", labelKey: "automations.countdownAction", hintKey: "automations.countdownHint", requiresModel: true },
+  { triggerKind: "weekly", labelKey: "automations.weeklyResetAction", hintKey: "automations.weeklyResetHint", requiresModel: false },
 ] as const;
 
 export function automationType(triggerKind: AutomationTriggerKind) {
   return automationTypes.find((type) => type.triggerKind === triggerKind) ?? automationTypes[0];
-}
-
-const defaultNames = new Set<string>(Object.values(automationDefaultNames).flatMap(Object.values));
-
-export function customAutomationName(automationName?: string): string | null {
-  return automationName === undefined || defaultNames.has(automationName.trim()) ? null : automationName;
-}
-
-export function defaultAutomationName(triggerKind: AutomationTriggerKind, t: TFunction): string {
-  return t(automationType(triggerKind).nameKey);
-}
-
-export function automationDisplayName(task: Pick<WakeTask, "name" | "trigger">, t: TFunction): string {
-  // Older weekly rules persisted the countdown's default name as well.
-  return customAutomationName(task.name) ?? defaultAutomationName(task.trigger.kind, t);
 }
 
 export function eligibleAutomationAccounts(accounts: readonly AccountSummary[]) {
@@ -79,29 +61,27 @@ export function automationAccountSelectionValid(
 }
 
 export function resolveAutomationModel(availableModels: readonly string[], requestedModel: string) {
-  if (requestedModel.trim()) {
-    return availableModels.find((model) => modelIdKey(model) === modelIdKey(requestedModel)) ?? "";
-  }
-  return availableModels[0] ?? "";
+  return availableModels.find((model) => modelIdKey(model) === modelIdKey(requestedModel)) ?? "";
 }
 
-export function automationFormValid(
-  automationName: string,
-  accountsValid: boolean,
-  requiresModel: boolean,
-  selectedModel: string,
+export function lightestAutomationModelAvailable(
+  gateway: RuntimeSnapshot["gateway"],
+  targets: readonly AccountSummary[],
+  selector: AutomationSelectorKind,
 ) {
-  return Boolean(automationName.trim() && accountsValid && (!requiresModel || selectedModel));
+  const pool = new Set(automationPoolModels(gateway).map(modelIdKey));
+  const hasModel = (target: AccountSummary) => automationTargetModels([target], "all_eligible")
+    .some((model) => pool.has(modelIdKey(model)));
+  return selector === "account_ids" ? targets.length > 0 && targets.every(hasModel) : targets.some(hasModel);
 }
 
 export type AutomationSubmission = {
   operationId: string;
-  base: Omit<WakeTask, "id" | "createdAtMs" | "updatedAtMs">;
+  base: WakeAutomationInput;
 };
 
 export function buildAutomationSubmission(input: {
   task: WakeTask | null;
-  automationName: string;
   triggerKind: AutomationTriggerKind;
   selectorKind: AutomationSelectorKind;
   accountIds: readonly string[];
@@ -110,7 +90,6 @@ export function buildAutomationSubmission(input: {
 }): AutomationSubmission {
   const {
     task,
-    automationName,
     triggerKind,
     selectorKind,
     accountIds,
@@ -120,23 +99,19 @@ export function buildAutomationSubmission(input: {
   const accountSelector = selectorKind === "account_ids"
     ? { kind: selectorKind, values: [...accountIds] }
     : { kind: "all_eligible" as const };
-  const modelPolicy = weeklyReset
+  const modelPolicy = weeklyReset || !selectedModel
     ? { kind: "lightest_supported" as const }
     : { kind: "explicit" as const, value: selectedModel };
-  const base = {
-    ...defaultWakeInput(automationName),
-    enabled: task?.enabled ?? true,
-    accountSelector,
-    windowKinds: weeklyReset ? ["secondary" as const] : ["primary" as const],
-    modelPolicy,
-    trigger: { kind: triggerKind },
-    weeklyResetRemainingBasisPoints: weeklyReset ? input.weeklyResetRemainingBasisPoints ?? null : null,
-    executionPolicy: "automatic" as const,
-    jitterSeconds: task?.jitterSeconds ?? 0,
-    maxAttemptsPerCycle: task?.maxAttemptsPerCycle ?? 1,
-  };
   return {
     operationId: task ? `automation-update-${task.id}` : "automation-create",
-    base,
+    base: {
+      enabled: task?.enabled ?? true,
+      accountSelector,
+      modelPolicy,
+      trigger: { kind: triggerKind },
+      weeklyResetRemainingBasisPoints: weeklyReset ? input.weeklyResetRemainingBasisPoints ?? null : null,
+      jitterSeconds: task?.jitterSeconds ?? 0,
+      maxAttemptsPerCycle: task?.maxAttemptsPerCycle ?? 1,
+    },
   };
 }

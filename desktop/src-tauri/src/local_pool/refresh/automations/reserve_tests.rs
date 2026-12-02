@@ -39,7 +39,6 @@ pub(super) fn exhausted_response(state: &DesktopState) -> AccountQuotaRefreshRes
     let mut records = store.automations().clone();
     records.tasks.push(WakeTask {
         id: "synthetic-weekly".into(),
-        name: "Synthetic weekly reserve".into(),
         enabled: true,
         account_selector: AccountSelector::AllEligible,
         window_kinds: [QuotaWindowKind::Secondary].into(),

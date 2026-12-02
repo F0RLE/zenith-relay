@@ -1,4 +1,8 @@
 use crate::local_pool::{
+    accounts::{
+        pool_resources::linked_credential_facts,
+        wake::{wake_member, wake_quota_reader},
+    },
     error::{CommandError, ErrorCode, LocalPoolError, Result},
     models::LocalAccountRecord,
     state::{DesktopState, WakeTaskEdit},
@@ -20,7 +24,6 @@ type CommandResult<T> = std::result::Result<T, CommandError>;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WakeAutomationInput {
-    name: String,
     #[serde(default = "enabled_by_default")]
     enabled: bool,
     account_selector: AccountSelector,
@@ -151,7 +154,6 @@ fn build_task(
     let is_weekly_reset = input.trigger == WakeTrigger::Weekly;
     let task = WakeTask {
         id,
-        name: input.name.trim().to_string(),
         enabled: input.enabled,
         account_selector: input.account_selector,
         window_kinds: BTreeSet::from([if is_weekly_reset {
@@ -241,7 +243,7 @@ fn schedule_countdown_refresh(task: &WakeTask, state: &DesktopState) -> Result<(
     // owner, instead of waiting for the next routine read or spending quota
     // from a stale saved snapshot. Provider backoff remains authoritative.
     let now_ms = current_time_ms();
-    let readers: Vec<_> = {
+    let readers: BTreeSet<_> = {
         let store = state.store()?;
         if task.trigger == WakeTrigger::Weekly {
             use crate::local_pool::accounts::pool_resources::weekly_reset_targets;
@@ -253,10 +255,29 @@ fn schedule_countdown_refresh(task: &WakeTask, state: &DesktopState) -> Result<(
                 .map(|target| target.reader.account.id.clone())
                 .collect()
         } else {
-            selected_automation_accounts(task, &store)?
+            let members: Vec<_> = selected_automation_accounts(task, &store)?
                 .into_iter()
-                .filter(|account| account.recovery.is_none() && account.account.is_wake_eligible())
-                .map(|account| account.account.id.clone())
+                .filter(|record| {
+                    store
+                        .gateway()
+                        .account_route_is_selected(&record.account.id)
+                })
+                .filter_map(|record| wake_member(&store, &record.account.id))
+                .collect();
+            let credentials = linked_credential_facts(
+                state,
+                &store,
+                members
+                    .iter()
+                    .map(|member| member.account.id.as_str())
+                    .filter(|id| store.gateway().account_route_group(id).is_some()),
+            )?;
+            members
+                .into_iter()
+                .filter_map(|member| {
+                    wake_quota_reader(&store, member, &credentials, now_ms)
+                        .map(|reader| reader.account.id.clone())
+                })
                 .collect()
         }
     };

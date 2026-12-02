@@ -1,16 +1,49 @@
 .connection-identity { min-width: 0; display: grid; gap: 5px; }
 .connection-identity strong { font-size: 13px; font-weight: 650; overflow-wrap: anywhere; }
 .connection-identity small { color: var(--relay-muted); font-size: 11px; overflow-wrap: anywhere; }
-.automation-list { display: grid; gap: 12px; margin-top: 16px; }
-.automation-card { min-width: 0; padding: 20px; border: 1px solid var(--relay-border); border-radius: 10px; background: var(--relay-surface); }
-.automation-card > header { display: flex; align-items: center; gap: 14px; }
-.automation-card > header > .connection-identity { flex: 1; }
-.automation-card .row-actions { gap: 6px; }
-.automation-details { display: grid; grid-template-columns: 1.4fr 1fr 1fr; gap: 24px; margin: 18px 0 0; padding-top: 18px; border-top: 1px solid var(--relay-border); }
-.automation-details > div { min-width: 0; display: grid; align-content: start; gap: 6px; }
-.automation-details dt { color: var(--relay-muted); font-size: 11px; }
-.automation-details dd { margin: 0; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
-.automation-details small { display: block; margin-top: 4px; color: var(--relay-muted); font-size: 11px; }
+.automation-list { container: automation-rules / inline-size; width: min(100%, 1120px); }
+.automation-list > .relay-table-wrap { border-radius: 10px; box-shadow: none; }
+.automation-table { table-layout: fixed; white-space: normal; }
+.automation-table :is(th, td) { padding-inline: 16px; }
+.automation-table th:nth-child(2) { width: 23%; }
+.automation-table th:nth-child(3) { width: 22%; }
+.automation-table th:last-child { width: 138px; }
+.automation-table td { padding-block: 12px; }
+.automation-identity { display: grid; grid-template-columns: 34px minmax(0, 1fr); align-items: center; gap: 12px; }
+.automation-identity:focus-visible { border-radius: 8px; outline: 2px solid var(--relay-accent); outline-offset: 3px; }
+.automation-identity strong { display: block; line-height: 1.4; overflow-wrap: anywhere; }
+.automation-table .automation-rule-warning { margin-top: 3px; color: var(--relay-error); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
+.automation-rule-icon { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 8px; color: var(--relay-accent-hover); background: var(--relay-accent-soft); }
+.automation-rule-icon[data-status="disabled"] { color: var(--relay-muted); background: var(--relay-subtle); }
+.automation-rule-icon[data-status="warning"] { color: var(--relay-warning); background: var(--relay-warning-soft); }
+.automation-rule-icon[data-status="error"] { color: var(--relay-error); background: var(--relay-error-soft); }
+.automation-rule-icon svg, .automation-action-picker svg { width: 16px; height: 16px; flex: none; }
+.automation-scope-cell { overflow-wrap: anywhere; }
+.automation-time-cell { color: var(--relay-muted); font-variant-numeric: tabular-nums; }
+.automation-controls-cell .row-actions { align-items: center; gap: 4px; }
+.automation-controls-cell .relay-switch { flex: none; margin-inline-end: 5px; }
+.automation-controls-cell :is(.relay-icon-button, .relay-action-menu > summary) { width: 30px; height: 30px; min-height: 30px; border-color: transparent; background: transparent; }
+.automation-controls-cell :is(.relay-icon-button:hover, .relay-action-menu > summary:hover, .relay-action-menu[open] > summary) { background: var(--relay-bg); }
+
+@container automation-rules (max-width: 630px) {
+  .automation-table, .automation-table tbody { display: block; }
+  .automation-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .automation-table tr.automation-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(112px, auto);
+    grid-template-areas: "rule controls" "scope time";
+    align-items: start;
+    gap: 8px 12px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--relay-border);
+  }
+  .automation-table tr.automation-row:last-child { border: 0; }
+  .automation-table tr.automation-row td { min-width: 0; padding: 0; border: 0; }
+  .automation-rule-cell { grid-area: rule; }
+  .automation-scope-cell { grid-area: scope; margin-inline-start: 46px; color: var(--relay-secondary); font-size: 12px; }
+  .automation-controls-cell { grid-area: controls; }
+  .automation-table .automation-time-cell { grid-area: time; justify-self: end; max-width: 150px; text-align: end; font-size: 12px; }
+}
 
 .relay-dialog.connection-dialog { width: min(660px, 100%); }
 .connection-dialog .relay-form { gap: 20px; }
@@ -44,16 +77,47 @@
 .source-edit-dialog .source-price-group > summary span { font-size: 11px; font-variant-numeric: tabular-nums; }
 .source-edit-dialog .source-price-row { border: 0; border-radius: 8px; }
 
-.relay-dialog.automation-dialog { width: min(660px, 100%); }
-.automation-trigger-note { color: var(--relay-muted); font-size: 12px; line-height: 1.5; }
-.automation-target-grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 16px; }
-.automation-target-grid > :only-child { grid-column: 1 / -1; }
-.automation-account-picker { max-height: 136px; overflow: auto; border: 0 !important; border-radius: 0 !important; padding: 0 !important; }
-.automation-account-picker > legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.automation-account-picker .scope-grid { gap: 0; grid-template-columns: minmax(0, 1fr); }
-.automation-account-picker .scope-grid label { min-width: 0; padding: 9px 0; border-bottom: 1px solid var(--relay-border); }
-.automation-account-picker .scope-grid span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.automation-validation { margin: -4px 0 0; color: var(--relay-error); font-size: 12px; line-height: 1.5; }
+.relay-dialog.automation-dialog { width: min(580px, 100%); }
+.automation-dialog > .relay-dialog-body { padding-block: 12px 18px; scrollbar-gutter: auto; }
+.automation-dialog > footer { min-height: 60px; padding-block: 12px; border-top: 1px solid var(--relay-border); }
+.automation-form { display: grid; gap: 16px; }
+.automation-action-picker, .automation-account-picker { min-width: 0; margin: 0; border: 0; padding: 0; }
+.automation-action-picker > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 4px; border-radius: 10px; background: var(--relay-subtle); }
+.automation-action-picker label {
+  position: relative;
+  display: flex;
+  min-height: 38px;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  color: var(--relay-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  cursor: pointer;
+}
+.automation-action-picker label:hover { background: var(--relay-bg); }
+.automation-action-picker label:has(input:checked) { background: var(--relay-accent-soft); color: var(--relay-accent-hover); }
+.automation-action-picker label:has(input:focus-visible) { outline: 2px solid var(--relay-accent); outline-offset: -2px; }
+.automation-target-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.automation-threshold-field { grid-column: -2 / -1; }
+.automation-dialog .relay-option-trigger { min-height: 40px; padding-inline: 12px; background: var(--relay-dialog-field-background); }
+.automation-dialog .relay-option-trigger:is(:hover, [aria-expanded="true"]):not(:disabled) { background: var(--relay-field-focus-background); }
+.automation-dialog .relay-option-trigger:focus-visible { outline: 2px solid var(--relay-accent); outline-offset: -2px; }
+.automation-account-picker .scope-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  max-height: 110px;
+  overflow: auto;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--relay-subtle);
+}
+.automation-account-picker .scope-grid label { min-width: 0; min-height: 32px; padding: 4px 8px; border-radius: 6px; font-size: 12px; cursor: pointer; }
+.automation-account-picker .scope-grid label:hover { background: var(--relay-surface); }
+.automation-account-picker .scope-grid label:has(input:checked) { background: var(--relay-accent-soft); }
+.automation-validation { margin: 0; color: var(--relay-error); font-size: 12px; line-height: 1.5; }
 
 .proxy-storage { display: grid; gap: 16px; }
 .proxy-storage > .proxy-controls { margin: 0; }
@@ -113,11 +177,6 @@
 .proxy-assignment-summary strong { font-size: 24px; font-variant-numeric: tabular-nums; }
 
 @media (max-width: 620px) {
-  .automation-card { padding: 16px; }
-  .automation-card > header { flex-wrap: wrap; gap: 12px; }
-  .automation-card .row-actions { width: 100%; }
-  .automation-details { grid-template-columns: minmax(0, 1fr); gap: 16px; }
-  .automation-target-grid { grid-template-columns: minmax(0, 1fr); }
   .dialog-selection-count { width: 100%; }
   .proxy-assignment-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .source-edit-dialog .source-identity-grid { grid-template-columns: minmax(0, 1fr); }
@@ -132,7 +191,14 @@
   .proxy-storage-toolbar .connection-command-actions { justify-content: flex-start; }
 }
 
+@media (max-width: 480px) {
+  .automation-target-grid, .automation-account-picker .scope-grid { grid-template-columns: minmax(0, 1fr); }
+  .automation-action-picker label { gap: 6px; padding-inline: 8px; }
+}
+
 @media (max-height: 650px) {
   .connection-dialog .relay-form { gap: 12px; }
-  .automation-account-picker { max-height: 88px; }
+  .automation-dialog > .relay-dialog-body { padding-block: 10px 14px; }
+  .automation-form { gap: 10px; }
+  .automation-account-picker .scope-grid { max-height: 76px; }
 }

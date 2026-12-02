@@ -1,19 +1,40 @@
 import { expect, test } from "../../bun-playwright";
 import { installTauriMock } from "../tauri-mock";
 import { viewports, expectTopLevelEmptyCentered } from "./fixtures";
-
-
-
-
-test("automation list fits the standard window without horizontal scrolling", async ({ page }) => {
-  await installTauriMock(page, { locale: "ru", mode: "local", theme: "dark", populated: true });
-  await page.setViewportSize({ width: 1160, height: 760 });
-  await page.goto("/");
-  await page.getByRole("button", { name: "Подключения", exact: true }).click();
-  await page.getByRole("tab", { name: "Автоматизация" }).click();
-  const table = page.locator(".automation-list");
-  expect(await table.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
-});
+for (const [theme, width, height] of [["dark", 1440, 900], ["light", 840, 560]] as const) {
+  test(`automation rules fit their workspace (${theme}, ${width})`, async ({ page }) => {
+    await installTauriMock(page, { locale: "ru", mode: "local", theme, populated: true });
+    await page.setViewportSize({ width, height });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Подключения", exact: true }).click();
+    await page.getByRole("tab", { name: "Автоматизация" }).click();
+    const table = page.getByRole("table", { name: "Автоматизация" });
+    const countdown = table.getByRole("row").filter({ hasText: "Запустить отсчёт квоты" });
+    const icon = countdown.locator(".automation-rule-icon");
+    await expect(icon).toHaveAttribute("data-status", "ready");
+    await expect(countdown.locator("time")).toBeVisible();
+    await expect(countdown.locator(".automation-time-cell")).toHaveText(/^\d.+\d$/);
+    await expect(table.getByText("Подтверждено", { exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: "Добавить автоматизацию" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByText("Сбросить недельную квоту", { exact: true }).click();
+    await dialog.getByRole("button", { name: "Сохранить", exact: true }).click();
+    const weekly = table.getByRole("row").filter({ hasText: "Сбросить недельную квоту" });
+    await expect(weekly).toBeVisible();
+    await expect(weekly.locator(".automation-time-cell")).toHaveText("—");
+    expect(await table.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+    await page.screenshot({ path: `output/playwright/automation-rules-ru-${theme}-${width}x${height}.png` });
+    await icon.hover();
+    const hint = page.getByRole("tooltip");
+    await expect(hint).toContainText("Отсчёт запущен");
+    await expect(hint).toContainText("После восстановления основной квоты");
+    await expect(hint).toContainText("Модель:");
+    await expect(hint).toHaveCSS("opacity", "1");
+    await page.screenshot({ path: `output/playwright/automation-rule-hint-ru-${theme}-${width}x${height}.png` });
+    await countdown.getByRole("checkbox").uncheck();
+    await expect(icon).toHaveAttribute("data-status", "disabled");
+  });
+}
 
 for (const theme of ["dark", "light"] as const) {
 for (const width of [840, 420]) {
@@ -49,8 +70,9 @@ test(`weekly quota reset confirmation stays concise (${theme}, ${width})`, async
 }
 }
 
-test("automation editor fits the compact window without hidden controls", async ({ page }) => {
-  await installTauriMock(page, { locale: "ru", mode: "local", theme: "dark", populated: true, accountCount: 3 });
+for (const theme of ["dark", "light"] as const) {
+test(`automation editor fits the compact window without hidden controls (${theme})`, async ({ page }) => {
+  await installTauriMock(page, { locale: "ru", mode: "local", theme, populated: true, accountCount: 3 });
   await page.setViewportSize({ width: 840, height: 560 });
   await page.goto("/");
   await page.getByRole("button", { name: "Подключения", exact: true }).click();
@@ -58,47 +80,64 @@ test("automation editor fits the compact window without hidden controls", async 
   await page.getByRole("button", { name: "Добавить автоматизацию" }).click();
 
   const dialog = page.getByRole("dialog", { name: "Добавить автоматизацию" });
-  await expect(dialog.getByText("После восстановления основной квоты", { exact: true })).toBeVisible();
+  const expectFits = async () => {
+    const geometry = await dialog.evaluate((element) => {
+      const { left, right, top, bottom } = element.getBoundingClientRect();
+      const body = element.querySelector(".relay-dialog-body")!;
+      const footer = element.querySelector("footer")!.getBoundingClientRect();
+      return {
+        outsideWindow: left < 0 || right > innerWidth || top < 36 || bottom > innerHeight,
+        horizontalOverflow: element.scrollWidth - element.clientWidth,
+        bodyOverflow: body.scrollHeight - body.clientHeight,
+        footerObscured: footer.top < body.getBoundingClientRect().bottom || footer.bottom > innerHeight,
+      };
+    });
+    expect(geometry).toEqual({ outsideWindow: false, horizontalOverflow: 0, bodyOverflow: 0, footerObscured: false });
+  };
+  const countdownHint = "После восстановления основной квоты Relay отправит короткий запрос.";
+  await expect(dialog.getByText(countdownHint, { exact: true })).toHaveCount(0);
   await expect(dialog.getByText("Цель", { exact: true })).toHaveCount(0);
   await expect(dialog.getByText("Выполнение", { exact: true })).toHaveCount(0);
-  await expect(dialog.getByText("Самая лёгкая поддерживаемая", { exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Модель: Лёгкая модель из пула" })).toBeVisible();
   await dialog.getByRole("button", { name: /^Модель:/ }).click();
   await expect(page.locator('[role="option"][data-value="gpt-5.4"]')).toBeVisible();
   await expect(page.locator('[role="option"][data-value="gpt-5.4-mini"]')).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(dialog.getByRole("button", { name: "Автоматически" })).toHaveCount(0);
   await expect(dialog.getByRole("button", { name: "Вручную" })).toHaveCount(0);
-  expect(await dialog.evaluate((element) => {
-    const rect = element.getBoundingClientRect();
-    const body = element.querySelector(".relay-dialog-body");
-    const execution = element.querySelector("footer");
-    const bodyRect = body?.getBoundingClientRect();
-    const executionRect = execution?.getBoundingClientRect();
-    return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 36 && rect.bottom <= innerHeight
-      && element.scrollWidth <= element.clientWidth
-      && Boolean(body && body.scrollHeight <= body.clientHeight)
-      && Boolean(bodyRect && executionRect && executionRect.top >= bodyRect.bottom && executionRect.bottom <= innerHeight);
-  })).toBe(true);
-  await page.screenshot({ path: "output/playwright/automation-dialog-ru-dark-840x560.png" });
+  await expectFits();
+  await page.screenshot({ path: `output/playwright/automation-dialog-ru-${theme}-840x560.png` });
+  await dialog.getByText("Запустить отсчёт квоты", { exact: true }).hover();
+  const hint = page.getByRole("tooltip");
+  await expect(hint).toHaveText(countdownHint);
+  await expect(hint).toHaveAttribute("data-instant", "false");
+  await expect(hint).toHaveCSS("opacity", "1");
+  await dialog.getByText("Сбросить недельную квоту", { exact: true }).hover();
+  await expect(hint).toContainText("сохранённый сброс");
+  await expect(hint).toHaveCSS("opacity", "1");
+  await expect(dialog.getByRole("radio", { name: "Запустить отсчёт квоты", exact: true })).toBeChecked();
+  await expectFits();
+  await page.screenshot({ path: `output/playwright/automation-action-hint-ru-${theme}-840x560.png` });
 
   await dialog.getByRole("button", { name: /^Аккаунты:/ }).click();
   await page.locator('[role="option"][data-value="account_ids"]').click();
+  await expectFits();
   await dialog.getByLabel("Personal Plus").check();
   await dialog.getByLabel("Backup account").check();
-  await expect(dialog.getByRole("button", { name: "Модель: gpt-5.4-mini" })).toBeVisible();
-  expect(await dialog.evaluate((element) => {
-    const rect = element.getBoundingClientRect();
-    const body = element.querySelector(".relay-dialog-body");
-    const execution = element.querySelector("footer");
-    const bodyRect = body?.getBoundingClientRect();
-    const executionRect = execution?.getBoundingClientRect();
-    return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 36 && rect.bottom <= innerHeight
-      && element.scrollWidth <= element.clientWidth
-      && Boolean(body && body.scrollHeight <= body.clientHeight)
-      && Boolean(bodyRect && executionRect && executionRect.top >= bodyRect.bottom && executionRect.bottom <= innerHeight);
-  })).toBe(true);
-  await page.screenshot({ path: "output/playwright/automation-dialog-selected-ru-dark-840x560.png" });
+  await dialog.getByRole("button", { name: /^Модель:/ }).click();
+  await expect(page.getByRole("option", { name: "gpt-5.4", exact: true })).toHaveCount(0);
+  await page.getByRole("option", { name: "gpt-5.4-mini", exact: true }).click();
+  await expectFits();
+  await page.screenshot({ path: `output/playwright/automation-dialog-selected-ru-${theme}-840x560.png` });
+
+  await dialog.getByText("Сбросить недельную квоту", { exact: true }).click();
+  await dialog.getByRole("button", { name: /^Когда сбрасывать:/ }).click();
+  await page.locator('[role="option"][data-value="threshold"]').click();
+  await expect(dialog.getByRole("spinbutton")).toBeVisible();
+  await expectFits();
+  await page.screenshot({ path: `output/playwright/automation-dialog-weekly-ru-${theme}-840x560.png` });
 });
+}
 
 test("ru compact disclosure labels stay readable", async ({ page }) => {
   await installTauriMock(page, { locale: "ru", mode: "local", theme: "dark", populated: true });

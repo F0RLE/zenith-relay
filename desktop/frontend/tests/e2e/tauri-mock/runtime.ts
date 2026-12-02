@@ -1,4 +1,4 @@
-import type { AccountQuotaLimitUpdate, AccountSummary, PoolRotationView, PoolRoutingEdit, PoolRoutingPolicy, ProxyPoolEntry, SourceStats, SourceProtocolBinding, SourceProtocolConfig, ToolPolicy, UsageQuery, UsageTotals } from "../../../src/features/relay/api/types";
+import type { AccountQuotaLimitUpdate, AccountSummary, PoolRotationView, PoolRoutingEdit, PoolRoutingPolicy, ProxyPoolEntry, SourceStats, SourceProtocolBinding, SourceProtocolConfig, ToolPolicy, UsageQuery, UsageTotals, WakeAutomationInput, WakeTask } from "../../../src/features/relay/api/types";
 import type { MockOptions } from "./options";
 
 // Playwright serializes this function into a fresh browser context. Keep its
@@ -264,9 +264,18 @@ export function initializeTauriMock(input: MockOptions) {
       "glm-5.2": { catalogProvider: "zai", catalogFamily: "glm", catalogName: "GLM 5.2" },
       ...input.modelMetadata,
     };
-    const automation = {
+    let automationSequence = 0;
+    function automationSettings(settings: WakeAutomationInput): Omit<WakeTask, "id" | "createdAtMs" | "updatedAtMs"> {
+      const weekly = settings.trigger.kind === "weekly";
+      return {
+        ...settings,
+        windowKinds: [weekly ? "secondary" : "primary"],
+        modelPolicy: weekly ? { kind: "lightest_supported" } : settings.modelPolicy,
+        executionPolicy: "automatic",
+      };
+    }
+    const automation: WakeTask = {
       id: "wake_synthetic",
-      name: "Start quota countdown",
       enabled: true,
       accountSelector: { kind: "all_eligible" },
       windowKinds: ["primary"],
@@ -1363,10 +1372,26 @@ export function initializeTauriMock(input: MockOptions) {
             refreshGatewayModels(localRuntime);
             return null;
           }
-          case "create_quota_wake_automation": Object.assign(automation, args.input); localRuntime.automations = [automation]; return null;
-          case "update_quota_wake_automation": Object.assign(automation, args.input); return null;
-          case "set_quota_wake_automation_enabled": automation.enabled = Boolean(args.enabled); return null;
-          case "delete_quota_wake_automation": localRuntime.automations = []; return null;
+          case "create_quota_wake_automation": {
+            const now = Date.now();
+            localRuntime.automations.push({
+              ...automationSettings(args.input as WakeAutomationInput),
+              id: `wake_created_${++automationSequence}`, createdAtMs: now, updatedAtMs: now,
+            });
+            return null;
+          }
+          case "update_quota_wake_automation":
+          case "set_quota_wake_automation_enabled": {
+            const task = localRuntime.automations.find((entry) => entry.id === args.taskId);
+            if (!task) throw { code: "not_found", message: "Synthetic automation not found" };
+            Object.assign(task, command === "update_quota_wake_automation"
+              ? automationSettings(args.input as WakeAutomationInput)
+              : { enabled: Boolean(args.enabled) }, { updatedAtMs: Date.now() });
+            return null;
+          }
+          case "delete_quota_wake_automation":
+            localRuntime.automations = localRuntime.automations.filter((entry) => entry.id !== args.taskId);
+            return null;
           case "launch_managed_codex_profile":
             if (input.codexWebsocketsFailure === "restart") throw { code: "io", message: "Synthetic ChatGPT restart failure" };
             return null;

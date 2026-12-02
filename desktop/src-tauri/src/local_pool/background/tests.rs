@@ -58,19 +58,31 @@ fn codex_policy_uses_capability_windows_and_lightest_allowed_model() {
 }
 
 #[test]
-fn verification_uses_only_normalized_before_and_after_windows() {
-    let permit = wake_permit(full_window(Some(10_000), 100));
+fn verification_requires_a_new_observation_from_the_bound_reader() {
+    let baseline = full_window(Some(10_000), 100);
     let mut response = quota_response(full_window(Some(20_000), 200));
+    response.account.account.id = "quota-reader".into();
     assert_eq!(
-        verification_from_refresh(&permit, &response),
+        verification_from_refresh("quota-reader", &baseline, 150, &response),
         WakeVerificationOutcome::ConfirmedCountdownAdvanced
+    );
+    for (id, after_ms) in [("account-1", 150), ("quota-reader", 201)] {
+        assert_eq!(
+            verification_from_refresh(id, &baseline, after_ms, &response),
+            WakeVerificationOutcome::Unconfirmed
+        );
+    }
+    response.account.account.quota.primary = Some(full_window(Some(10_100), 200));
+    assert_eq!(
+        verification_from_refresh("quota-reader", &baseline, 150, &response),
+        WakeVerificationOutcome::Unconfirmed
     );
     response.quota = AccountQuotaOutcome::Failed {
         code: "quota_transport".into(),
         retryable: true,
     };
     assert_eq!(
-        verification_from_refresh(&permit, &response),
+        verification_from_refresh("quota-reader", &baseline, 150, &response),
         WakeVerificationOutcome::Unconfirmed
     );
 }
@@ -141,7 +153,7 @@ pub(super) fn account_record() -> LocalAccountRecord {
     }
 }
 
-fn full_window(reset_at_ms: Option<u64>, observed_at_ms: u64) -> QuotaWindow {
+pub(super) fn full_window(reset_at_ms: Option<u64>, observed_at_ms: u64) -> QuotaWindow {
     QuotaWindow {
         kind: QuotaWindowKind::Primary,
         provider_cycle_id: None,
@@ -178,6 +190,7 @@ fn wake_permit(baseline: QuotaWindow) -> WakePermit {
             output_token_cap: 8,
         },
         verification: WakeVerificationMetadata {
+            quota_reader_account_id: None,
             window_kind: QuotaWindowKind::Primary,
             baseline_window: Some(baseline),
             verify_after_ms: 1,

@@ -53,7 +53,7 @@ import type {
   SourceStats,
   StoredProxyAssignmentResult,
   UsageExportRow,
-  WakeTask,
+  WakeAutomationInput,
 } from "./types";
 import { sanitizeFeedbackError } from "../state/feedback";
 import { createUsagePageReader } from "./usagePage";
@@ -235,8 +235,8 @@ export const relayCommands = {
     invoke<void>("set_local_codex_text_models", { input: { enabled, expectedEnabled, riskAccepted } }),
   setCodexWebsockets: (enabled: boolean) => invoke<void>("set_local_codex_websockets", { input: { enabled } }),
 
-  createAutomation: (automationInput: Record<string, unknown>) => invoke<void>("create_quota_wake_automation", { input: automationInput }),
-  updateAutomation: (taskId: string, automationInput: Record<string, unknown>) => invoke<void>("update_quota_wake_automation", { taskId, input: automationInput }),
+  createAutomation: (input: WakeAutomationInput) => invoke<void>("create_quota_wake_automation", { input }),
+  updateAutomation: (taskId: string, input: WakeAutomationInput) => invoke<void>("update_quota_wake_automation", { taskId, input }),
   setAutomationEnabled: (taskId: string, enabled: boolean) => invoke<void>("set_quota_wake_automation_enabled", { taskId, enabled }),
   deleteAutomation: (taskId: string) => invoke<void>("delete_quota_wake_automation", { taskId }),
 
@@ -278,16 +278,3 @@ export const relayCommands = {
   exportRequestDiagnostics: (requestId: string) => invoke<string | null>("export_request_diagnostics", { requestId }),
 
 };
-
-export function defaultWakeInput(taskName: string): Omit<WakeTask, "id" | "createdAtMs" | "updatedAtMs" | "trigger"> {
-  return {
-    name: taskName,
-    enabled: true,
-    accountSelector: { kind: "all_eligible" },
-    windowKinds: ["primary"],
-    modelPolicy: { kind: "lightest_supported" },
-    executionPolicy: "automatic",
-    jitterSeconds: 0,
-    maxAttemptsPerCycle: 1,
-  };
-}

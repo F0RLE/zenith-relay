@@ -232,6 +232,27 @@ mod tests {
     }
 
     #[test]
+    fn starting_an_idle_full_quota_preserves_the_cycle_until_its_running_timer_expires() {
+        let mut idle_input = input(QuotaWindowKind::Primary, 100.0, 1_000);
+        idle_input.reset = Some(ResetTime::RelativeSeconds(0));
+        let idle = QuotaWindow::normalize(idle_input, None).unwrap();
+        let running =
+            QuotaWindow::normalize(input(QuotaWindowKind::Primary, 100.0, 2_000), Some(&idle))
+                .unwrap();
+        assert_eq!(
+            idle.full_transition_fingerprint,
+            running.full_transition_fingerprint
+        );
+        assert!(running.full_transition_from(Some(&idle)).is_none());
+
+        let deadline = running.reset_at_ms.unwrap();
+        let mut next_input = input(QuotaWindowKind::Primary, 100.0, deadline + 1_000);
+        next_input.reset = Some(ResetTime::RelativeSeconds(0));
+        let next = QuotaWindow::normalize(next_input, Some(&running)).unwrap();
+        assert!(next.full_transition_from(Some(&running)).is_some());
+    }
+
+    #[test]
     fn full_quota_respects_an_explicit_provider_cycle_change() {
         let mut previous_input = input(QuotaWindowKind::Primary, 100.0, 1_000);
         previous_input.provider_cycle_id = Some("provider-cycle-1".into());

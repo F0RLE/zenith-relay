@@ -174,13 +174,14 @@ fn full_cycle_changed(
     {
         return true;
     }
-    // Relative reset values may drift between reads, and a wake itself may
-    // advance the deadline. Neither is another cycle before the old deadline.
+    // Starting an idle timer is the same cycle. Expiring a running timer
+    // can produce either a new deadline or an idle window with zero seconds.
     previous
         .reset_at_ms
+        .filter(|reset| *reset > previous.observed_at_ms)
         .zip(reset_at_ms)
         .is_some_and(|(previous_reset, current_reset)| {
-            input.observed_at_ms >= previous_reset && current_reset > input.observed_at_ms
+            input.observed_at_ms >= previous_reset && current_reset >= input.observed_at_ms
         })
 }
 

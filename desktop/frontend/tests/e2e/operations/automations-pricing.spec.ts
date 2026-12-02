@@ -1,6 +1,11 @@
-import { expect, test } from "../../bun-playwright";
+import { expect, test, type Page } from "../../bun-playwright";
 import { installTauriMock } from "../tauri-mock";
-import { chooseOption } from "./helpers";
+
+function lastAutomationArgs(page: Page, command: string) {
+  return page.evaluate((target) => (window as unknown as {
+    __TAURI_TEST_INVOKES__: Array<{ command: string; args: { taskId?: string; enabled?: boolean; input?: Record<string, unknown> } }>;
+  }).__TAURI_TEST_INVOKES__.findLast((call) => call.command === target)?.args, command);
+}
 
 test("automation editor only saves executable local configurations", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true, accountCount: 3 });
@@ -27,16 +32,19 @@ test("automation editor only saves executable local configurations", async ({ pa
   await expect(dialog.getByRole("button", { name: "Manual" })).toHaveCount(0);
   await save.click();
 
-  const call = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: { input?: Record<string, unknown> } }> }).__TAURI_TEST_INVOKES__.findLast((item) => item.command === "update_quota_wake_automation"));
-  expect(call?.args.input).toMatchObject({
+  const args = await lastAutomationArgs(page, "update_quota_wake_automation");
+  expect(args?.input).toEqual({
+    enabled: true,
     accountSelector: { kind: "account_ids", values: ["account_synthetic", "account_synthetic_3"] },
-    windowKinds: ["primary"],
     modelPolicy: { kind: "explicit", value: "gpt-5.4-mini" },
-    executionPolicy: "automatic",
+    trigger: { kind: "quota_full" },
+    weeklyResetRemainingBasisPoints: null,
+    jitterSeconds: 0,
+    maxAttemptsPerCycle: 1,
   });
 });
 
-test("weekly automation is automatic and targets the secondary quota window", async ({ page }) => {
+test("changing a rule to weekly reset sends only editable settings", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true });
   await page.goto("/");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
@@ -44,84 +52,120 @@ test("weekly automation is automatic and targets the secondary quota window", as
   await page.getByRole("button", { name: "Edit" }).click();
 
   const dialog = page.getByRole("dialog", { name: "Edit automation" });
-  await chooseOption(page, dialog, "Automation type", "weekly");
-  await expect(dialog.getByLabel("Name", { exact: true })).toHaveValue("");
-  await expect(dialog.getByText("When weekly quota is exhausted", { exact: true })).toBeVisible();
+  await dialog.getByText("Reset weekly quota", { exact: true }).click();
+  await expect(dialog.getByRole("textbox")).toHaveCount(0);
   await expect(dialog.getByText("Automatic", { exact: true })).toHaveCount(0);
   await expect(dialog.getByRole("group", { name: "Run" })).toHaveCount(0);
   await expect(dialog.getByRole("button", { name: /^Model:/ })).toHaveCount(0);
   await dialog.getByRole("button", { name: "Save", exact: true }).click();
 
-  const call = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: { input?: Record<string, unknown> } }> }).__TAURI_TEST_INVOKES__.findLast((item) => item.command === "update_quota_wake_automation"));
-  expect(call?.args.input).toMatchObject({
-    name: "Reset weekly quota",
+  const args = await lastAutomationArgs(page, "update_quota_wake_automation");
+  expect(args?.input).toEqual({
+    enabled: true,
+    accountSelector: { kind: "all_eligible" },
     trigger: { kind: "weekly" },
-    windowKinds: ["secondary"],
     modelPolicy: { kind: "lightest_supported" },
-    executionPolicy: "automatic",
+    weeklyResetRemainingBasisPoints: null,
+    jitterSeconds: 0,
+    maxAttemptsPerCycle: 1,
   });
-  await expect(page.locator(".automation-card header strong")).toHaveText("Reset weekly quota");
+  await expect(page.getByRole("table", { name: "Automations" }).getByText("Reset weekly quota", { exact: true })).toBeVisible();
 });
 
-test("automation type controls its fields and default name while custom names are optional", async ({ page }) => {
+test("automation rule keeps an unavailable model warning visible without hovering", async ({ page }) => {
+  await installTauriMock(page, {
+    mode: "local", locale: "en", populated: true,
+    automation: { modelPolicy: { kind: "explicit", value: "missing-model" } },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  await page.getByRole("tab", { name: "Automations" }).click();
+  const table = page.getByRole("table", { name: "Automations" });
+  await expect(table.getByText("missing-model · unavailable", { exact: true })).toBeVisible();
+});
+
+test("automation uses the action label and keeps its identity and enabled state after edits", async ({ page }) => {
   await installTauriMock(page, { mode: "local", locale: "en", populated: true });
   await page.goto("/");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   await page.getByRole("tab", { name: "Automations" }).click();
   await page.getByRole("button", { name: "Add automation", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Add automation" });
-  const name = dialog.getByLabel("Name", { exact: true });
-  await expect(name).toHaveValue("");
-  await expect(dialog.getByRole("button", { name: "Automation type: Start quota countdown", exact: true })).toBeVisible();
-  await chooseOption(page, dialog, "Automation type", "weekly");
+  await expect(dialog.getByRole("textbox")).toHaveCount(0);
+  await expect(dialog.getByRole("radio", { name: "Start quota countdown", exact: true })).toBeChecked();
+  await dialog.getByRole("radio", { name: "Start quota countdown", exact: true }).press("ArrowRight");
+  const weeklyAction = dialog.getByRole("radio", { name: "Reset weekly quota", exact: true });
+  await expect(weeklyAction).toBeChecked();
+  await expect(weeklyAction).toHaveAccessibleDescription(/saved reset credit/);
   await expect(dialog.getByRole("button", { name: /^Model:/ })).toHaveCount(0);
-  await expect(name).toHaveValue("");
-  await chooseOption(page, dialog, "Automation type", "quota_full");
+  await dialog.getByText("Start quota countdown", { exact: true }).click();
   await expect(dialog.getByRole("button", { name: /^Model:/ })).toBeVisible();
-  await name.fill("Work accounts");
-  await chooseOption(page, dialog, "Automation type", "weekly");
-  await expect(name).toHaveValue("Work accounts");
+  await dialog.getByText("Reset weekly quota", { exact: true }).click();
   await dialog.getByRole("button", { name: "Save", exact: true }).click();
-  await expect(page.locator(".automation-card header strong")).toHaveText("Work accounts");
-  await expect(page.locator(".automation-card header .connection-identity small")).toHaveText("Reset weekly quota");
+  const created = await lastAutomationArgs(page, "create_quota_wake_automation");
+  expect(created?.input).toMatchObject({ trigger: { kind: "weekly" } });
+  expect(created?.input).not.toHaveProperty("name");
+
+  const table = page.getByRole("table", { name: "Automations" });
+  const row = table.getByRole("row").filter({ hasText: "Reset weekly quota" });
+  const label = row.getByText("Reset weekly quota", { exact: true });
+  await label.hover();
+  await expect(page.getByRole("tooltip")).toContainText("saved reset credit");
   await expect(page.getByPlaceholder("Search", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Refresh", exact: true })).toHaveCount(0);
-  const enabled = page.locator(".automation-card").getByRole("checkbox", { name: "Enabled", exact: true });
+  const enabled = row.getByRole("checkbox", { name: "Enabled · Reset weekly quota", exact: true });
   await enabled.uncheck();
   await expect(enabled).not.toBeChecked();
-  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(enabled).toHaveAttribute("aria-busy", "false");
+  expect(await lastAutomationArgs(page, "set_quota_wake_automation_enabled")).toMatchObject({
+    taskId: "wake_created_1", enabled: false,
+  });
+  await row.getByRole("button", { name: "Edit", exact: true }).click();
   const editor = page.getByRole("dialog", { name: "Edit automation" });
-  await chooseOption(page, editor, "Automation type", "quota_full");
-  await expect(editor.getByLabel("Name", { exact: true })).toHaveValue("Work accounts");
-  await editor.getByLabel("Name", { exact: true }).fill("   ");
+  await editor.getByText("Start quota countdown", { exact: true }).click();
+  await expect(editor.getByRole("textbox")).toHaveCount(0);
   await editor.getByRole("button", { name: "Save", exact: true }).click();
-  await expect(page.locator(".automation-card header strong")).toHaveText("Start quota countdown");
+  const updated = await lastAutomationArgs(page, "update_quota_wake_automation");
+  expect(updated).toMatchObject({
+    taskId: "wake_created_1", input: { enabled: false, trigger: { kind: "quota_full" } },
+  });
+  expect(updated?.input).not.toHaveProperty("name");
+  const countdownRows = table.getByText("Start quota countdown", { exact: true });
+  await expect(countdownRows).toHaveCount(2);
+  const toggles = table.getByRole("checkbox", { name: "Enabled · Start quota countdown", exact: true });
+  await expect(toggles.first()).toBeChecked();
+  await expect(toggles.last()).not.toBeChecked();
 });
 
 for (const mode of ["local"] as const) {
-  test(`automation cards and editor stay consistent without a toolbar in ${mode} mode`, async ({ page }) => {
+  test(`automation rules and editor stay consistent without a toolbar in ${mode} mode`, async ({ page }) => {
     await installTauriMock(page, {
       mode, locale: "ru", populated: true,
-      automation: { name: "Start quota countdown", trigger: { kind: "weekly" }, windowKinds: ["secondary"] },
+      automation: { trigger: { kind: "weekly" }, windowKinds: ["secondary"] },
     });
     await page.goto("/");
     await page.getByRole("button", { name: "Подключения", exact: true }).click();
     await page.getByRole("tab", { name: "Источники API", exact: true }).click();
     await page.getByPlaceholder("Поиск", { exact: true }).fill("no matching source");
     await page.getByRole("tab", { name: "Автоматизация", exact: true }).click();
-    await expect(page.locator(".automation-card header strong")).toHaveText("Сбросить недельную квоту");
-    await expect(page.locator(".automation-card")).toContainText("При исчерпании недельной квоты");
+    const table = page.getByRole("table", { name: "Автоматизация" });
+    const rule = table.getByText("Сбросить недельную квоту", { exact: true });
+    await expect(rule).toBeVisible();
+    await rule.hover();
+    await expect(page.getByRole("tooltip")).toHaveText("При исчерпании недельной квоты Relay может использовать сохранённый сброс.");
+    await expect(table.getByText("Подтверждено", { exact: true })).toHaveCount(0);
     await expect(page.getByPlaceholder("Поиск", { exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Обновить", exact: true })).toHaveCount(0);
-    await expect(page.locator(".automation-card")).toHaveCount(1);
+    await expect(table.locator("tbody").getByRole("row")).toHaveCount(1);
     await page.getByRole("button", { name: "Изменить", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Изменить автоматизацию" });
-    await expect(dialog.getByLabel("Название", { exact: true })).toHaveValue("");
-    await expect(dialog.getByRole("button", { name: "Тип автоматизации: Сбросить недельную квоту", exact: true })).toBeVisible();
+    await expect(dialog.getByRole("textbox")).toHaveCount(0);
+    await expect(dialog.getByRole("radio", { name: "Сбросить недельную квоту", exact: true })).toBeChecked();
     await dialog.getByRole("button", { name: "Сохранить", exact: true }).click();
-    const saved = await page.evaluate(() => (window as unknown as { __TAURI_TEST_INVOKES__: Array<{ command: string; args: { input?: { name?: string } } }> }).__TAURI_TEST_INVOKES__.findLast((item) => item.command === "update_quota_wake_automation"));
-    expect(saved?.args.input?.name).toBe("Reset weekly quota");
-    await expect(page.locator(".automation-card header strong")).toHaveText("Сбросить недельную квоту");
+    const saved = await lastAutomationArgs(page, "update_quota_wake_automation");
+    expect(saved?.input).toMatchObject({ trigger: { kind: "weekly" } });
+    expect(saved?.input).not.toHaveProperty("name");
+    await expect(table.getByText("Сбросить недельную квоту", { exact: true })).toBeVisible();
   });
 }
 

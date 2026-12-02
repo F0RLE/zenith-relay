@@ -384,16 +384,14 @@ and enter the remaining weekly percentage. This option is off by default.
 up-to-date weekly quota data and the date of the next reset. If the result is
 unclear, Relay waits for confirmation that the quota recovered. Once a threshold
 reset is confirmed, Relay won't repeat it before the original weekly reset date.
-Save the rule and enable its switch; its card shows the result.
-After saving or enabling it, Relay checks current quota. An already-full window
-is considered without waiting for another transition to 100% or repeating a wake
-in the same cycle.
+Enable the rule to check quota, including windows that are already full.
+Relay starts the countdown with a short request to the selected account.
+For SIWC, a linked Excel or Codex connection checks quota. See the rule list
+for the result.
 If the selected model is no longer available for the accounts, edit the rule
 and choose another. Relay keeps your selection without replacing it automatically.
 
-Starting the countdown sends a request and may use quota. A reset requires
-support from the provider. Automations use your subscription allowance and run
-automatically while Relay runs.
+Automations use your subscription allowance and run while Relay runs.
 
 ### Saved account recovery
 

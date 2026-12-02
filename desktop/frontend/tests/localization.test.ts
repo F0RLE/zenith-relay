@@ -18,7 +18,7 @@ describe("scalable Desktop localization", () => {
       expect(existsSync(new URL(`../../../docs/help/${locale.helpLocale}/README.md`, import.meta.url))).toBe(true);
       expect(validateTranslations(locale.code, await loadTranslations(locale.code), english, true).missing).toEqual([]);
     }
-    const files = readdirSync(join(import.meta.dir, "../src/i18n/locales")).filter(file => file !== "legacyAutomationNames.json");
+    const files = readdirSync(join(import.meta.dir, "../src/i18n/locales"));
     expect(files.sort()).toEqual(locales.map(locale => `${locale.code}.${locale.format}`).sort());
   });
 

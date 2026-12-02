@@ -443,7 +443,7 @@ for (const theme of ["light", "dark"] as const) {
       await page.getByRole("dialog").getByRole("button", { name: "Готово", exact: true }).click();
       await page.getByRole("tab", { name: "Автоматизация", exact: true }).click();
       await expect(page.locator(".connections-toolbar")).toHaveCount(0);
-      expect(await page.locator(".connection-list-wrap").evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+      expect(await page.getByRole("table", { name: "Автоматизация" }).evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
       await expect(page.getByRole("button", { name: "Запустить готовые проверки" })).toHaveCount(0);
       await expect(page.locator(".automation-list").getByRole("button", { name: "Проверить" })).toHaveCount(0);
       await capture("automations");
@@ -452,8 +452,7 @@ for (const theme of ["light", "dark"] as const) {
       await expect(page.getByRole("dialog").getByRole("button", { name: /^(Автоматически|Вручную)$/ })).toHaveCount(0);
       await capture("automation-editor");
       await page.getByRole("dialog").screenshot({ path: `output/playwright/automation-type-dialog-${theme}-${viewport.width}.png`, animations: "disabled" });
-      await page.getByRole("dialog").getByRole("button", { name: /^Тип автоматизации:/ }).click();
-      await page.getByRole("option", { name: "Сбросить недельную квоту", exact: true }).click();
+      await page.getByRole("dialog").getByText("Сбросить недельную квоту", { exact: true }).click();
       await expectDialogFits(page);
       await expect(page.getByRole("dialog").getByRole("button", { name: /^Модель:/ })).toHaveCount(0);
       await capture("automation-weekly-editor");

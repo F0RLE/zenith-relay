@@ -1607,13 +1607,13 @@ origins do not participate.
   backoff remains in force; no per-card polling or inferred refill.
 - Shared credit totals count one provider ledger once, using its newest valid
   observation, not emails or the newest unrelated header timestamp.
-- Saving or enabling a countdown automation schedules its selected eligible
-  accounts through the shared quota refresh owner, retaining provider backoff.
-  Successful reads recover already-full primary windows with their persisted
-  cycle identity. A still-full window gets a new cycle only with a changed provider
-  cycle or a new reset after the previous deadline; relative drift creates none.
-  Canceled unclaimed reservations release their identity, while claimed work
-  retains same-cycle replay protection. Failed reads do not start countdowns.
+- Countdown rules read fresh primary quota through the shared refresh owner.
+  SIWC uses its linked Excel/Codex reader, which may be outside the pool.
+  Relay sends `Say OK.` without history or tools only to the selected pool
+  member, then verifies the result against a fresh read from the same reader.
+  A generation reply alone or a drifting reset timestamp does not confirm a
+  countdown. A full idle window keeps its cycle identity when its timer starts.
+  Preflight cancellations before dispatch can be reconsidered on a fresh read.
 - Service profiles own endpoint roots and supported statistics readers. An
   unsupported billing reader does not probe unrelated APIs or block inference.
 - Native model discovery has a bounded timeout and one paced transient-read

@@ -302,7 +302,6 @@ fn linked_reset_budget_follows_current_rule_and_full_ledger_freshness() {
     };
     let mut wake_tasks = [WakeTask {
         id: "synthetic-linked-reset".into(),
-        name: "Synthetic reset".into(),
         enabled: true,
         account_selector: AccountSelector::AccountIds([records[0].account.id.clone()].into()),
         window_kinds: [QuotaWindowKind::Secondary].into(),

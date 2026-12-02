@@ -33,7 +33,7 @@ const settings = [
     open: async (page: Page) => { await page.getByRole("button", { name: "Settings", exact: true }).click(); },
   },
   {
-    label: "Enabled", command: "set_quota_wake_automation_enabled",
+    label: "Enabled · Start quota countdown", command: "set_quota_wake_automation_enabled",
     open: async (page: Page) => {
       await page.getByRole("button", { name: "Connections", exact: true }).click();
       await page.getByRole("tab", { name: "Automations", exact: true }).click();

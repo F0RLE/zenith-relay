@@ -8,7 +8,7 @@ use zenith_relay_core::{
     accounts::AccountRecord,
     automations::{
         WakeAdapterPolicy, WakeAutomationState, WakeCompletion, WakeCoordinator, WakeDecision,
-        WakeOutcome, WakePermit, WakeTask,
+        WakeOutcome, WakePermit, WakeQuotaObservation, WakeTask,
     },
     quota::QuotaTransition,
 };
@@ -19,6 +19,7 @@ pub(in crate::local_pool) struct WakeTaskEdit {
 }
 
 impl DesktopState {
+    #[cfg(test)]
     pub(crate) fn evaluate_wake_transition(
         &self,
         task: &WakeTask,
@@ -27,12 +28,28 @@ impl DesktopState {
         policy: &WakeAdapterPolicy,
         now_ms: u64,
     ) -> Result<WakeDecision> {
+        self.evaluate_wake_quota(task, account, account, transition, policy, now_ms)
+    }
+
+    pub(crate) fn evaluate_wake_quota(
+        &self,
+        task: &WakeTask,
+        account: &AccountRecord,
+        reader: &AccountRecord,
+        transition: &QuotaTransition,
+        policy: &WakeAdapterPolicy,
+        now_ms: u64,
+    ) -> Result<WakeDecision> {
         let decision = self.update_wake(|coordinator| {
-            coordinator.evaluate(
+            coordinator.evaluate_with_quota(
                 task,
                 account,
-                transition,
-                account.last_used_at_ms,
+                WakeQuotaObservation {
+                    reader_account_id: &reader.id,
+                    window: reader.quota.window(transition.window_kind),
+                    transition,
+                    last_natural_use_at_ms: account.last_used_at_ms.max(reader.last_used_at_ms),
+                },
                 policy,
                 now_ms,
             )

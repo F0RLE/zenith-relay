@@ -12,7 +12,7 @@ test("weekly thresholds accept whole percentages and treat blank as exhausted", 
 
 test("threshold is absent by default and cleared on a non-weekly rule", () => {
   const input = {
-    task: null, automationName: "Synthetic weekly reset", triggerKind: "weekly" as const,
+    task: null, triggerKind: "weekly" as const,
     selectorKind: "all_eligible" as const, accountIds: [], selectedModel: "",
   };
   expect(buildAutomationSubmission(input).base.weeklyResetRemainingBasisPoints).toBeNull();

@@ -825,6 +825,8 @@ async fn account_wake_is_pinned_to_its_account_and_reuses_runtime_execution() {
     assert_eq!(requests[0].originator.as_deref(), Some(CODEX_ORIGINATOR));
     assert!(requests[0].responses_lite.is_none());
     assert_eq!(requests[0].body["model"], MODEL);
+    assert_eq!(requests[0].body["input"], "Say OK.");
+    assert!(requests[0].body.get("tools").is_none());
     assert_eq!(requests[0].body["stream"], false);
     assert_eq!(requests[0].body["store"], false);
     assert_eq!(requests[0].body["max_output_tokens"], 8);

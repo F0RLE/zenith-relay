@@ -72,7 +72,6 @@ fn wake_task(id: &str, account_ids: &[&str]) -> WakeTask {
     WakeTask {
         weekly_reset_remaining_basis_points: None,
         id: id.into(),
-        name: id.into(),
         enabled: true,
         account_selector: AccountSelector::AccountIds(
             account_ids.iter().map(|id| (*id).to_string()).collect(),

@@ -8,6 +8,7 @@ use crate::local_pool::{
         },
         refresh_observations::AccountRefreshScope,
         reset_credits::{ResetAttempt, ResetOrigin, consume_reset_credit_when},
+        wake::{fresh_full_primary, wake_member, wake_quota_reader},
     },
     background::codex_wake_policy,
     error::{ErrorCode, LocalPoolError, Result},
@@ -19,7 +20,7 @@ use crate::local_pool::{
 use std::collections::HashMap;
 use zenith_relay_core::{
     automations::{
-        reset_policy,
+        WakeTrigger, reset_policy,
         reset_resources::{
             ResetTarget, WeeklyResetMode, fresh_weekly_reset_window, subscription_allows_reset,
             weekly_reset_mode, weekly_reset_window,
@@ -38,74 +39,103 @@ pub(super) fn evaluate_updated_transitions(
     state: &DesktopState,
     response: &AccountQuotaRefreshResponse,
 ) -> Result<()> {
-    let transitions = quota_full_candidates(response);
-    if transitions.is_empty() {
+    evaluate_wake_observation(state, response, |store, reader| {
+        linked_credential_facts(state, store, [reader])
+    })
+}
+
+fn evaluate_wake_observation(
+    state: &DesktopState,
+    response: &AccountQuotaRefreshResponse,
+    credentials_for_group: impl FnOnce(
+        &LocalPoolStore,
+        &str,
+    ) -> Result<HashMap<String, Option<AccountCredentialFacts>>>,
+) -> Result<()> {
+    let now_ms = current_time_ms();
+    let Some(transition) = primary_full_transition(response, now_ms) else {
         return Ok(());
-    }
+    };
+    let reader_id = response.account.account.id.as_str();
+    let (member, reader, tasks) = {
+        let store = state.store()?;
+        let Some(member) = wake_member(&store, reader_id) else {
+            return Ok(());
+        };
+        let tasks: Vec<_> = store
+            .automations()
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.enabled
+                    && task.trigger == WakeTrigger::QuotaFull
+                    && task.account_selector.matches(&member.account)
+            })
+            .cloned()
+            .collect();
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        let credentials = if store.gateway().account_route_group(reader_id).is_some() {
+            credentials_for_group(&store, reader_id)?
+        } else {
+            HashMap::new()
+        };
+        let Some(reader) =
+            wake_quota_reader(&store, member, &credentials, now_ms).filter(|reader| {
+                reader.account.id == reader_id
+                    && reader.account.quota == response.account.account.quota
+            })
+        else {
+            return Ok(());
+        };
+        (member.clone(), reader.account.clone(), tasks)
+    };
     let capabilities = CodexQuotaClient::new()
         .map_err(|failure| LocalPoolError::new(ErrorCode::InvalidState, failure.code))?
         .capabilities();
-    let policy = codex_wake_policy(&response.account, &capabilities);
-    let tasks = {
-        let store = state.store()?;
-        if store
-            .account(&response.account.account.id)
-            .is_none_or(|latest| latest.account.quota != response.account.account.quota)
-        {
-            return Ok(());
-        }
-        store.automations().tasks.clone()
-    };
-    let now_ms = current_time_ms();
-    for transition in &transitions {
-        for task in &tasks {
-            state.evaluate_wake_transition(
-                task,
-                &response.account.account,
-                transition,
-                &policy,
-                now_ms,
-            )?;
-        }
+    let policy = codex_wake_policy(&member, &capabilities);
+    for task in &tasks {
+        state.evaluate_wake_quota(task, &member.account, &reader, &transition, &policy, now_ms)?;
     }
     Ok(())
 }
 
-fn quota_full_candidates(response: &AccountQuotaRefreshResponse) -> Vec<QuotaTransition> {
+fn primary_full_transition(
+    response: &AccountQuotaRefreshResponse,
+    now_ms: u64,
+) -> Option<QuotaTransition> {
     let AccountQuotaOutcome::Updated { transitions, .. } = &response.quota else {
-        return Vec::new();
+        return None;
     };
-    let mut transitions = transitions.clone();
-    if !transitions
-        .iter()
-        .any(|transition| transition.window_kind == QuotaWindowKind::Primary)
-        && let Some(window) = response
-            .account
-            .account
-            .quota
-            .primary
-            .as_ref()
-            .filter(|window| window.kind == QuotaWindowKind::Primary && window.is_fully_available())
-    {
-        // A rule can be enabled after the quota became full, or Relay can
-        // miss the edge while stopped. Reuse the persisted cycle identity:
-        // repeated reads/restarts must never create another wake request.
-        if let Some(fingerprint) = window
-            .full_transition_fingerprint
-            .as_ref()
-            .filter(|fingerprint| !fingerprint.trim().is_empty())
-        {
-            transitions.push(QuotaTransition {
+    let window = fresh_full_primary(&response.account.account, now_ms)?;
+    let fingerprint = window
+        .full_transition_fingerprint
+        .as_ref()
+        .filter(|fingerprint| !fingerprint.trim().is_empty())?;
+    // A newly enabled rule can recover an idle window without a new edge.
+    Some(
+        transitions
+            .iter()
+            .find(|transition| {
+                transition.window_kind == QuotaWindowKind::Primary
+                    && &transition.fingerprint == fingerprint
+            })
+            .cloned()
+            .unwrap_or_else(|| QuotaTransition {
                 window_kind: QuotaWindowKind::Primary,
                 fingerprint: fingerprint.clone(),
                 transitioned_at_ms: window
-                    .window_start_ms
-                    .filter(|start| *start <= window.observed_at_ms)
+                    .reset_at_ms
+                    .filter(|reset| *reset <= window.observed_at_ms)
+                    .or_else(|| {
+                        window
+                            .window_start_ms
+                            .filter(|start| *start <= window.observed_at_ms)
+                    })
                     .unwrap_or(window.observed_at_ms),
-            });
-        }
-    }
-    transitions
+            }),
+    )
 }
 
 pub(super) async fn evaluate_weekly_exhaustions(
@@ -398,33 +428,65 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn countdown_recovers_a_full_primary_window_without_a_new_transition() {
+    async fn countdown_recovers_one_cycle_for_the_selected_member_not_its_reader() {
+        use crate::local_pool::{
+            accounts::pool_resources::tests::native_facts, models::AccountRouteGroup,
+        };
+        use zenith_relay_core::providers::chatgpt::OAuthClientKind;
+
         let state = state();
-        let mut account = account();
-        account.account.in_pool = true;
-        account.account.quota.primary = Some(QuotaWindow {
+        let observed_at_ms = current_time_ms() - 10_000;
+        let mut member = account();
+        member.account.in_pool = true;
+        member.oauth_client_kind = Some(OAuthClientKind::Siwc);
+        member.account.last_used_at_ms = Some(observed_at_ms - 60_000);
+        let member_id = member.account.id.clone();
+        let mut reader = account();
+        reader.oauth_client_kind = Some(OAuthClientKind::ExcelBps);
+        let reader_id = reader.account.id.clone();
+        reader.account.quota.primary = Some(QuotaWindow {
             kind: QuotaWindowKind::Primary,
             provider_cycle_id: None,
-            window_start_ms: None,
+            window_start_ms: Some(observed_at_ms - 18_000_000),
             available_basis_points: Some(10_000),
             explicitly_full: Some(true),
-            reset_at_ms: None,
+            reset_at_ms: Some(observed_at_ms),
             window_minutes: Some(300),
-            observed_at_ms: current_time_ms(),
+            observed_at_ms,
             full_transition_fingerprint: Some("full-before-automation".into()),
             exhaustion_transition_fingerprint: None,
         });
-        state
-            .store()
-            .unwrap()
-            .upsert_account(account.clone())
-            .unwrap();
+        let mut alternate = account();
+        alternate.oauth_client_kind = Some(OAuthClientKind::Codex);
+        alternate.account.quota = reader.account.quota.clone();
+        let alternate_id = alternate.account.id.clone();
+        let mut credentials = native_facts(&[member.clone(), reader.clone(), alternate.clone()]);
+        for record in [&member, &reader] {
+            credentials
+                .get_mut(&record.account.id)
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .oauth_client_kind = record.oauth_client_kind.unwrap();
+        }
+        {
+            let mut store = state.store().unwrap();
+            store.upsert_account(member).unwrap();
+            store.upsert_account(reader.clone()).unwrap();
+            store.upsert_account(alternate.clone()).unwrap();
+            let mut gateway = store.gateway().clone();
+            gateway.account_routes.push(AccountRouteGroup {
+                account_ids: vec![member_id.clone(), reader_id.clone(), alternate_id],
+                selected_account_id: member_id.clone(),
+                notes_account_id: None,
+            });
+            store.replace_gateway(gateway).unwrap();
+        }
         let mut records = state.store().unwrap().automations().clone();
         records.tasks.push(WakeTask {
             id: "wake_recovery".into(),
-            name: "Synthetic countdown".into(),
             enabled: true,
-            account_selector: AccountSelector::AllEligible,
+            account_selector: AccountSelector::AccountIds([member_id.clone()].into()),
             window_kinds: [QuotaWindowKind::Primary].into(),
             model_policy: WakeModelPolicy::Explicit("gpt-test".into()),
             trigger: WakeTrigger::QuotaFull,
@@ -438,20 +500,50 @@ mod tests {
         });
         state.store().unwrap().replace_automations(records).unwrap();
         let response = AccountQuotaRefreshResponse {
-            account,
+            account: reader,
             quota: AccountQuotaOutcome::Updated {
                 transitions: Vec::new(),
                 exhaustion_transitions: Vec::new(),
             },
         };
 
-        evaluate_updated_transitions(&state, &response).unwrap();
+        let evaluate = |response: &AccountQuotaRefreshResponse| {
+            evaluate_wake_observation(&state, response, |_, _| Ok(credentials.clone())).unwrap();
+        };
+        evaluate(&AccountQuotaRefreshResponse {
+            account: alternate,
+            quota: response.quota.clone(),
+        });
+        assert!(state.next_automatic_wake_due().unwrap().is_none());
+        evaluate(&response);
         assert!(state.next_automatic_wake_due().unwrap().is_some());
-        evaluate_updated_transitions(&state, &response).unwrap();
+        evaluate(&response);
         let permits = state
             .claim_due_automatic_wakes(current_time_ms(), 10)
             .unwrap();
         assert_eq!(permits.len(), 1);
+        assert_eq!(permits[0].request.account_id, member_id);
+        assert_eq!(
+            permits[0].verification.reader_id(&permits[0].account_id),
+            reader_id
+        );
+        assert!(!response.account.account.in_pool);
+
+        // A successful minimal response can still leave rounded quota at 100%.
+        let mut verified = response.clone();
+        let window = verified.account.account.quota.primary.as_mut().unwrap();
+        window.observed_at_ms = current_time_ms();
+        window.window_start_ms = Some(window.observed_at_ms - 5_000);
+        window.reset_at_ms = Some(window.observed_at_ms + 18_000_000 - 5_000);
+        {
+            let mut store = state.store().unwrap();
+            let mut member = store.account(&member_id).unwrap().clone();
+            member.account.last_used_at_ms = window.window_start_ms;
+            store.upsert_account(member).unwrap();
+            store.upsert_account(verified.account.clone()).unwrap();
+        }
+        evaluate(&verified);
+        assert!(state.is_wake_permit_active(&permits[0]).unwrap());
         state
             .complete_wake(
                 permits.into_iter().next().unwrap(),
@@ -465,7 +557,7 @@ mod tests {
                 },
             )
             .unwrap();
-        evaluate_updated_transitions(&state, &response).unwrap();
+        evaluate(&verified);
         assert!(state.next_automatic_wake_due().unwrap().is_none());
         cleanup(state).await;
     }
@@ -491,30 +583,38 @@ mod tests {
             full_transition_fingerprint: Some("stable-cycle".into()),
             exhaustion_transition_fingerprint: None,
         });
-        let candidates = quota_full_candidates(&response);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].fingerprint, "stable-cycle");
-        assert_eq!(candidates[0].transitioned_at_ms, 100);
+        let candidate = primary_full_transition(&response, 200).unwrap();
+        assert_eq!(candidate.fingerprint, "stable-cycle");
+        assert_eq!(candidate.transitioned_at_ms, 100);
 
         response.quota = AccountQuotaOutcome::Updated {
             transitions: vec![QuotaTransition {
                 window_kind: QuotaWindowKind::Primary,
-                fingerprint: "provider-edge".into(),
-                transitioned_at_ms: 150,
+                fingerprint: "stable-cycle".into(),
+                transitioned_at_ms: 200,
             }],
             exhaustion_transitions: Vec::new(),
         };
         assert_eq!(
-            quota_full_candidates(&response)[0].fingerprint,
-            "provider-edge"
+            primary_full_transition(&response, 200)
+                .unwrap()
+                .transitioned_at_ms,
+            200
+        );
+        assert!(
+            primary_full_transition(
+                &response,
+                201 + zenith_relay_core::scheduler::QUOTA_STALE_AFTER_MS,
+            )
+            .is_none()
         );
         response.quota = AccountQuotaOutcome::Failed {
             code: "quota_transport".into(),
             retryable: true,
         };
-        assert!(quota_full_candidates(&response).is_empty());
+        assert!(primary_full_transition(&response, 200).is_none());
         response.quota = AccountQuotaOutcome::Skipped;
-        assert!(quota_full_candidates(&response).is_empty());
+        assert!(primary_full_transition(&response, 200).is_none());
         response.quota = AccountQuotaOutcome::Updated {
             transitions: Vec::new(),
             exhaustion_transitions: Vec::new(),
@@ -522,7 +622,7 @@ mod tests {
         let window = response.account.account.quota.primary.as_mut().unwrap();
         window.available_basis_points = Some(9_000);
         window.explicitly_full = Some(false);
-        assert!(quota_full_candidates(&response).is_empty());
+        assert!(primary_full_transition(&response, 200).is_none());
     }
 
     #[test]

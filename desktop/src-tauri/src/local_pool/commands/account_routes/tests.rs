@@ -619,7 +619,6 @@ fn automation(selector: AccountSelector) -> WakeTask {
     WakeTask {
         weekly_reset_remaining_basis_points: None,
         id: "wake_synthetic".into(),
-        name: "Synthetic wake".into(),
         enabled: true,
         account_selector: selector,
         window_kinds: [QuotaWindowKind::Primary].into(),

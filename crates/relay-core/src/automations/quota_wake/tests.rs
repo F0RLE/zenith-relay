@@ -70,7 +70,6 @@ fn task(max_attempts: u8, jitter_seconds: u32) -> WakeTask {
     WakeTask {
         weekly_reset_remaining_basis_points: None,
         id: "task-1".into(),
-        name: "Primary wake".into(),
         enabled: true,
         account_selector: AccountSelector::AllEligible,
         window_kinds: [QuotaWindowKind::Primary].into(),
@@ -83,6 +82,24 @@ fn task(max_attempts: u8, jitter_seconds: u32) -> WakeTask {
         created_at_ms: 1,
         updated_at_ms: 1,
     }
+}
+
+#[test]
+fn saved_rule_with_legacy_name_loads_and_round_trips_without_it() {
+    let mut rule = task(2, 60);
+    rule.enabled = false;
+    rule.account_selector = AccountSelector::AccountIds(["account-1".into()].into());
+    rule.trigger = WakeTrigger::Weekly;
+    rule.window_kinds = [QuotaWindowKind::Secondary].into();
+    rule.weekly_reset_remaining_basis_points = Some(2_000);
+    let saved = serde_json::to_value(&rule).unwrap();
+    let mut legacy = saved.clone();
+    legacy["name"] = serde_json::json!("Custom weekly reset");
+
+    let loaded: WakeTask = serde_json::from_value(legacy).unwrap();
+    assert_eq!(loaded, rule);
+    assert_eq!(loaded.validate(), Ok(()));
+    assert_eq!(serde_json::to_value(loaded).unwrap(), saved);
 }
 
 fn transition() -> QuotaTransition {
@@ -292,6 +309,37 @@ fn verification_confirms_only_consumption_or_advanced_countdown() {
         verify_wake_countdown(Some(&before), Some(&wrong_kind)),
         WakeVerificationOutcome::Unconfirmed
     );
+    for reset in [None, Some(75), Some(100)] {
+        let mut idle = before.clone();
+        idle.reset_at_ms = reset;
+        assert_eq!(
+            verify_wake_countdown(Some(&idle), Some(&advanced)),
+            WakeVerificationOutcome::ConfirmedCountdownAdvanced
+        );
+    }
+    let mut drifted = before.clone();
+    drifted.observed_at_ms += 5_000;
+    drifted.reset_at_ms = Some(15_000);
+    assert_eq!(
+        verify_wake_countdown(Some(&before), Some(&drifted)),
+        WakeVerificationOutcome::Unconfirmed
+    );
+}
+
+#[test]
+fn first_preflight_skip_releases_the_unsent_cycle() {
+    let task = task(1, 0);
+    let mut coordinator = WakeCoordinator::new(8, 8).unwrap();
+    schedule(&mut coordinator, &task, 110);
+    let permit = coordinator.claim_due_automatic(110, 1).pop().unwrap();
+    assert!(coordinator.complete(permit, completion(WakeCompletionOutcome::Skipped, 120)));
+    assert!(coordinator.pending().is_empty());
+    assert_eq!(
+        coordinator.state().history().back().unwrap().outcome,
+        WakeOutcome::SkippedIneligible
+    );
+    schedule(&mut coordinator, &task, 130);
+    assert_eq!(coordinator.claim_due_automatic(130, 1)[0].attempt, 1);
 }
 
 #[test]

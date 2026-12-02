@@ -76,7 +76,6 @@ pub enum WakeExecutionPolicy {
 #[serde(rename_all = "camelCase")]
 pub struct WakeTask {
     pub id: String,
-    pub name: String,
     pub enabled: bool,
     pub account_selector: AccountSelector,
     pub window_kinds: BTreeSet<QuotaWindowKind>,
@@ -97,9 +96,6 @@ impl WakeTask {
     pub fn validate(&self) -> Result<(), WakeTaskValidationError> {
         if !is_safe_id(&self.id) {
             return Err(WakeTaskValidationError::InvalidId);
-        }
-        if self.name.trim().is_empty() {
-            return Err(WakeTaskValidationError::InvalidName);
         }
         if self.fallback_schedule.is_some()
             || !matches!(self.trigger, WakeTrigger::QuotaFull | WakeTrigger::Weekly)
@@ -140,7 +136,6 @@ impl WakeTask {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WakeTaskValidationError {
     InvalidId,
-    InvalidName,
     UnsupportedSchedule,
     InvalidAccountSelector,
     InvalidWindowSelection,

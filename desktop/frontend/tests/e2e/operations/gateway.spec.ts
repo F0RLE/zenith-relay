@@ -221,12 +221,15 @@ test("local commands are reachable from the operational UI", async ({ page }) =>
   await automation.getByLabel("Personal Plus").check();
   await chooseOption(page, automation, "Model", "gpt-5.4-mini");
   await automation.getByRole("button", { name: "Save" }).click();
-  const automationRow = page.getByRole("listitem").filter({ hasText: "Start quota countdown" });
+  const automationRow = page.getByRole("table", { name: "Automations" })
+    .getByRole("row").filter({ hasText: "Start quota countdown" });
   await expect(automationRow).toContainText("Personal Plus");
   await expect(page.getByRole("columnheader", { name: "Quota" })).toHaveCount(0);
-  await expect(automationRow).toContainText("After primary quota recovery");
+  await expect(automationRow).not.toContainText("Relay sends a short request");
   await expect(automationRow).not.toContainText("Secondary");
-  await expect(automationRow).toContainText("gpt-5.4-mini");
+  await automationRow.getByText("Start quota countdown", { exact: true }).hover();
+  await expect(page.getByRole("tooltip")).toContainText("Relay sends a short request after the primary quota recovers.");
+  await expect(page.getByRole("tooltip")).toContainText("gpt-5.4-mini");
   await expect(automationRow.getByRole("button", { name: "Test" })).toHaveCount(0);
 
   await page.getByRole("button", { name: "Pool", exact: true }).click();

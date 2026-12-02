@@ -82,6 +82,7 @@ export type {
   CandidateRuntimeSnapshot,
   RuntimeActivitySnapshot,
   RuntimeActivityState,
+  WakeAutomationInput,
   WakeTask,
   WakeHistory,
 } from "./types/activity";

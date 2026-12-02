@@ -68,7 +68,6 @@ export type RuntimeActivityState = {
 
 export type WakeTask = {
   id: string;
-  name: string;
   enabled: boolean;
   accountSelector: { kind: "all_eligible" } | { kind: "account_ids" | "tags"; values: string[] };
   windowKinds: Array<"primary" | "secondary">;
@@ -81,6 +80,10 @@ export type WakeTask = {
   createdAtMs: number;
   updatedAtMs: number;
 };
+
+export type WakeAutomationInput = Pick<WakeTask,
+  "enabled" | "accountSelector" | "modelPolicy" | "trigger" | "weeklyResetRemainingBasisPoints" | "jitterSeconds" | "maxAttemptsPerCycle"
+>;
 
 export type WakeHistory = {
   taskId: string;

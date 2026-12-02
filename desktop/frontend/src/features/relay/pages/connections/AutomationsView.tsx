@@ -1,36 +1,38 @@
-import { useState } from "react";
-import { Pencil, Trash2 } from "lucide-react";
+import { useId, useMemo, useState } from "react";
+import { CircleAlert, Pencil, RotateCcw, Timer, Trash2, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { automationDefaultNames } from "../../../../i18n/automationNames";
 import { relayCommands } from "../../api/commands";
-import type { WakeTask } from "../../api/types";
+import type { WakeHistory, WakeTask } from "../../api/types";
 import { ActionMenu, ActionMenuItem, Button, Dialog, EmptyState, IconButton, OptionMenu, ToggleSwitch, useConfirm } from "../../components/Ui";
 import { useRelayState } from "../../state/RelayStateProvider";
 import { usePendingFlag } from "../../state/usePendingFlag";
 import {
   automationAccountSelectionValid,
-  automationDisplayName,
-  automationFormValid,
   automationType,
   automationTypes,
   availableAutomationModels,
   buildAutomationSubmission,
-  customAutomationName,
-  defaultAutomationName,
   eligibleAutomationAccounts,
+  lightestAutomationModelAvailable,
   resolveAutomationModel,
   selectedAutomationAccounts,
   weeklyResetThresholdBasisPoints,
 } from "./automationModel";
 
-function AutomationEnabledControl({ task }: { task: WakeTask }) {
+function RuleIcon({ trigger, status }: { trigger: WakeTask["trigger"]["kind"]; status?: "ready" | "disabled" | "warning" | "error" }) {
+  const Icon = status === "error" ? CircleAlert : status === "warning" ? TriangleAlert
+    : trigger === "weekly" ? RotateCcw : Timer;
+  return <Icon aria-hidden />;
+}
+
+function AutomationEnabledControl({ task, actionLabel }: { task: WakeTask; actionLabel: string }) {
   const { t } = useTranslation();
   const { perform } = useRelayState();
   const pending = usePendingFlag(task.enabled);
   return <ToggleSwitch
     checked={pending.checked}
     disabled={pending.saving}
-    label={t("common.enabled")}
+    label={`${t("common.enabled")} · ${actionLabel}`}
     aria-busy={pending.checked !== task.enabled}
     onChange={(enabled) => pending.select(enabled, () => perform(
       `automation-${task.id}`,
@@ -42,37 +44,83 @@ function AutomationEnabledControl({ task }: { task: WakeTask }) {
 }
 
 export function AutomationsList({ onEdit }: { onEdit: (task: WakeTask) => void }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { runtime, perform } = useRelayState();
   const confirm = useConfirm();
-  if (!runtime?.automations.length) {
-    return <EmptyState title={t("automations.emptyTitle")} description={t("automations.emptyDescription")} />;
+  const time = useMemo(() => new Intl.DateTimeFormat(i18n.resolvedLanguage, {
+    dateStyle: "short", timeStyle: "short",
+  }), [i18n.resolvedLanguage]);
+  if (!runtime?.automations.length) return <EmptyState title={t("automations.emptyTitle")} />;
+
+  const lastResults = new Map<string, WakeHistory>();
+  for (const event of runtime.wakeHistory) {
+    if ((lastResults.get(event.taskId)?.completedAtMs ?? 0) <= event.completedAtMs) lastResults.set(event.taskId, event);
   }
+  const accountsById = new Map(runtime.accounts.map((account) => [account.id, account.label]));
+  const poolAccounts = eligibleAutomationAccounts(runtime.accounts);
   return (
-    <div className="automation-list connection-list-wrap" role="list">
-          {runtime.automations.map((task) => {
+    <div className="automation-list">
+      <div className="relay-table-wrap">
+        <table className="relay-table automation-table" aria-label={t("connections.automations")} role="table">
+          <thead role="rowgroup"><tr role="row">
+            <th role="columnheader" scope="col">{t("automations.rule")}</th>
+            <th role="columnheader" scope="col">{t("automations.accountSelection")}</th>
+            <th role="columnheader" scope="col">{t("automations.lastEvent")}</th>
+            <th role="columnheader" scope="col"><span className="sr-only">{t("common.actions")}</span></th>
+          </tr></thead>
+          <tbody role="rowgroup">{runtime.automations.map((task) => {
             const triggerType = automationType(task.trigger.kind);
-            const automationName = automationDisplayName(task, t);
-            const triggerTypeName = t(triggerType.nameKey);
-            const history = runtime.wakeHistory.filter((wakeEvent) => wakeEvent.taskId === task.id);
-            const lastWakeEvent = history[history.length - 1];
-            const poolAccounts = eligibleAutomationAccounts(runtime.accounts);
+            const actionLabel = t(triggerType.labelKey);
+            const lastResult = triggerType.requiresModel ? lastResults.get(task.id) : undefined;
+            const status = !task.enabled ? "disabled" : lastResult?.outcome === "failed" ? "error"
+              : lastResult?.outcome === "unconfirmed" ? "warning" : "ready";
+            const actionHint = task.trigger.kind === "weekly"
+              ? task.weeklyResetRemainingBasisPoints == null
+                ? t("automations.weeklyReserveHint")
+                : t("automations.weeklyThresholdCondition", { percent: task.weeklyResetRemainingBasisPoints / 100 })
+              : t(triggerType.hintKey);
             const targetAccounts = task.accountSelector.kind === "account_ids"
               ? selectedAutomationAccounts(poolAccounts, task.accountSelector.values)
               : poolAccounts;
-            const availableModels = availableAutomationModels(runtime.gateway, targetAccounts, task.accountSelector.kind);
+            const model = task.modelPolicy.kind === "explicit" ? task.modelPolicy.value : "";
             const modelUnavailable = triggerType.requiresModel
-              && task.modelPolicy.kind === "explicit"
-              && !resolveAutomationModel(availableModels, task.modelPolicy.value);
+              && Boolean(model)
+              && !resolveAutomationModel(availableAutomationModels(runtime.gateway, targetAccounts, task.accountSelector.kind), model);
+            const ruleHint = [
+              task.enabled ? "" : `${t("common.disabled")}.`,
+              lastResult ? `${t(`wake.${lastResult.outcome}`, { defaultValue: t("common.unknown") })}.` : "",
+              actionHint,
+              triggerType.requiresModel && !modelUnavailable ? `${t("common.model")}: ${model || t("automations.lightest")}` : "",
+            ].filter(Boolean).join(" ");
+            const selector = task.accountSelector;
+            const scope = selector.kind === "all_eligible" ? t("automations.allEligible")
+              : selector.kind === "tags" ? t("automations.matchingTags")
+                : selector.values.length === 1 ? accountsById.get(selector.values[0] ?? "") ?? t("accounts.importUnknownAccount")
+                  : t("pool.selectionCount", { count: selector.values.length });
             return (
-              <article className="automation-card" role="listitem" key={task.id}>
-                <header>
-                  <AutomationEnabledControl task={task} />
-                  <div className="connection-identity">
-              <strong>{automationName}</strong>
-                    {automationName !== triggerTypeName ? <small>{triggerTypeName}</small> : null}
+              <tr className="automation-row" role="row" key={task.id}>
+                <td className="automation-rule-cell" role="cell">
+                  <div className="automation-identity" data-relay-tooltip={ruleHint} tabIndex={0}>
+                    <span className="automation-rule-icon" data-status={status}>
+                      <RuleIcon trigger={task.trigger.kind} status={status} />
+                    </span>
+                    <div>
+                      <strong>{actionLabel}</strong>
+                      {modelUnavailable ? <small className="automation-rule-warning">
+                        {t("automations.unavailableModel", { model })}
+                      </small> : null}
+                    </div>
                   </div>
+                </td>
+                <td className="automation-scope-cell" role="cell"><span>{scope}</span></td>
+                <td className="automation-time-cell" role="cell">
+                  {lastResult
+                    ? <time dateTime={new Date(lastResult.completedAtMs).toISOString()}>{time.format(lastResult.completedAtMs)}</time>
+                    : "—"}
+                </td>
+                <td className="automation-controls-cell" role="cell">
                   <div className="row-actions">
+                    <AutomationEnabledControl task={task} actionLabel={actionLabel} />
                     <IconButton label={t("common.edit")} icon={<Pencil aria-hidden />} onClick={() => onEdit(task)} />
                     <ActionMenu>
                       <ActionMenuItem
@@ -89,36 +137,12 @@ export function AutomationsList({ onEdit }: { onEdit: (task: WakeTask) => void }
                       </ActionMenuItem>
                     </ActionMenu>
                   </div>
-                </header>
-                <dl className="automation-details">
-                  <div>
-                    <dt>{t("automations.condition")}</dt>
-                    <dd>
-                      {task.trigger.kind === "weekly" && task.weeklyResetRemainingBasisPoints != null
-                        ? t("automations.weeklyThresholdCondition", { percent: task.weeklyResetRemainingBasisPoints / 100 })
-                        : t(triggerType.conditionKey)}
-                      {triggerType.requiresModel ? <small>{task.modelPolicy.kind === "explicit" ? task.modelPolicy.value : t("automations.lightest")}</small> : null}
-                      {modelUnavailable ? <small className="automation-validation">{t("automations.selectedModelUnavailable")}</small> : null}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>{t("connections.accounts")}</dt>
-                    <dd>
-                      {task.accountSelector.kind === "all_eligible"
-                        ? t("automations.allEligible")
-                        : task.accountSelector.kind === "account_ids"
-                          ? task.accountSelector.values.map((accountId) => runtime.accounts.find((account) => account.id === accountId)?.label ?? t("accounts.importUnknownAccount")).join(", ")
-                          : task.accountSelector.values.join(", ")}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>{t("automations.lastResult")}</dt>
-                    <dd>{lastWakeEvent ? t(`wake.${lastWakeEvent.outcome}`, { defaultValue: lastWakeEvent.outcome }) : t("common.never")}</dd>
-                  </div>
-                </dl>
-              </article>
+                </td>
+              </tr>
             );
-          })}
+          })}</tbody>
+        </table>
+      </div>
     </div>
   );
 }
@@ -126,9 +150,9 @@ export function AutomationsList({ onEdit }: { onEdit: (task: WakeTask) => void }
 export function AutomationDialog({ task, onClose }: { task: WakeTask | null; onClose: () => void }) {
   const { t } = useTranslation();
   const { mode, runtime, perform, busy } = useRelayState();
-  const [customName, setCustomName] = useState(() => customAutomationName(task?.name));
+  const actionFieldId = useId();
+  const thresholdHelpId = useId();
   const [triggerKind, setTriggerKind] = useState<WakeTask["trigger"]["kind"]>(task?.trigger.kind ?? "quota_full");
-  const automationName = customName?.trim() || defaultAutomationName(triggerKind, t);
   const [selectorKind, setSelectorKind] = useState<WakeTask["accountSelector"]["kind"]>(task?.accountSelector.kind ?? "all_eligible");
   const [accountIds, setAccountIds] = useState<string[]>(task?.accountSelector.kind === "account_ids" ? task.accountSelector.values : []);
   const [modelId, setModelId] = useState(task?.modelPolicy.kind === "explicit" ? task.modelPolicy.value : "");
@@ -138,35 +162,38 @@ export function AutomationDialog({ task, onClose }: { task: WakeTask | null; onC
   const accounts = runtime?.accounts ?? [];
   const poolAccounts = eligibleAutomationAccounts(accounts);
   const selectedAccounts = selectedAutomationAccounts(poolAccounts, accountIds);
-  const triggerType = automationType(triggerKind);
+  const weekly = triggerKind === "weekly";
   const targetAccounts = selectorKind === "account_ids" ? selectedAccounts : selectorKind === "all_eligible" ? poolAccounts : [];
-  const availableModels = runtime ? availableAutomationModels(runtime.gateway, targetAccounts, selectorKind) : [];
+  const availableModels = runtime && !weekly ? availableAutomationModels(runtime.gateway, targetAccounts, selectorKind) : [];
+  const lightestAvailable = !weekly && runtime
+    ? lightestAutomationModelAvailable(runtime.gateway, targetAccounts, selectorKind)
+    : false;
   const toggleAccount = (accountId: string) => setAccountIds((previousAccountIds) => previousAccountIds.includes(accountId)
     ? previousAccountIds.filter((selectedId) => selectedId !== accountId)
     : [...previousAccountIds, accountId]);
   const accountSelectionValid = automationAccountSelectionValid(selectorKind, poolAccounts, accountIds, selectedAccounts);
   const selectedModel = resolveAutomationModel(availableModels, modelId);
-  const modelUnavailable = Boolean(modelId.trim() && !selectedModel);
-  const valid = automationFormValid(automationName, accountSelectionValid, triggerType.requiresModel, selectedModel)
-    && (triggerKind !== "weekly" || !weeklyThresholdEnabled || weeklyThreshold != null);
+  const modelUnavailable = Boolean(modelId && !selectedModel);
+  const modelValid = modelId ? Boolean(selectedModel) : lightestAvailable;
+  const valid = accountSelectionValid && (weekly
+    ? !weeklyThresholdEnabled || weeklyThreshold != null
+    : modelValid);
   const selectorOptions = [
     { value: "all_eligible", label: t("automations.allEligible") },
     { value: "account_ids", label: t("automations.selectedAccounts") },
     ...(selectorKind === "tags" ? [{ value: "tags", label: t("automations.matchingTags") }] : []),
   ];
-  const typeOptions = automationTypes
-    .filter((option) => mode === "local" || option.triggerKind === triggerKind)
-    .map((option) => ({ value: option.triggerKind, label: t(option.nameKey) }));
+  const actions = automationTypes.filter((option) => mode === "local" || option.triggerKind === triggerKind);
   const modelOptions = [
+    ...(lightestAvailable ? [{ value: "", label: t("automations.lightest") }] : []),
     ...(modelUnavailable ? [{ value: modelId, label: t("automations.unavailableModel", { model: modelId }) }] : []),
     ...availableModels.map((model) => ({ value: model, label: model })),
   ];
-  if (!modelOptions.length) modelOptions.push({ value: "", label: t("automations.noPoolModels") });
+  if (!modelId && !lightestAvailable) modelOptions.unshift({ value: "", label: t("automations.noPoolModels") });
   const save = async () => {
     if (!valid) return;
-    const storedName = customName?.trim() || (triggerKind === "weekly" ? automationDefaultNames.en.weeklyDefaultName : automationDefaultNames.en.defaultName);
     const submission = buildAutomationSubmission({
-      task, automationName: storedName, triggerKind, selectorKind, accountIds, selectedModel,
+      task, triggerKind, selectorKind, accountIds, selectedModel,
       weeklyResetRemainingBasisPoints: weeklyThresholdEnabled ? weeklyThreshold : null,
     });
     const ok = await perform(
@@ -181,8 +208,7 @@ export function AutomationDialog({ task, onClose }: { task: WakeTask | null; onC
   };
   return (
     <Dialog
-      wide
-      className="connection-dialog automation-dialog"
+      className="automation-dialog"
       title={task ? t("automations.edit") : t("automations.add")}
       onClose={onClose}
       footer={(
@@ -199,25 +225,30 @@ export function AutomationDialog({ task, onClose }: { task: WakeTask | null; onC
         </>
       )}
     >
-    <div className="relay-form automation-form">
-      <div className="relay-field">
-        <span>{t("automations.type")}</span>
-        <OptionMenu
-          className="field-option-menu"
-          label={t("automations.type")}
-          value={triggerKind}
-          onChange={(triggerKindValue) => setTriggerKind(triggerKindValue as WakeTask["trigger"]["kind"])}
-          options={typeOptions}
-        />
-        <small className="automation-trigger-note">{triggerKind === "weekly" && weeklyThresholdEnabled
-          ? weeklyThreshold != null
-            ? t("automations.weeklyThresholdCondition", { percent: weeklyThreshold / 100 })
-            : t("automations.weeklyThreshold")
-          : t(triggerType.conditionKey)}</small>
-      </div>
-      <div className="automation-target-grid">
-        {triggerKind === "weekly" ? <>
+      <div className="automation-form">
+        <fieldset className="automation-action-picker">
+          <legend className="sr-only">{t("automations.type")}</legend>
+          <div>
+            {actions.map((action) => <label key={action.triggerKind} data-relay-tooltip={t(action.hintKey)}>
+              <input type="radio" className="sr-only" name={actionFieldId} checked={triggerKind === action.triggerKind}
+                onChange={() => setTriggerKind(action.triggerKind)} />
+              <RuleIcon trigger={action.triggerKind} />
+              <span>{t(action.labelKey)}</span>
+            </label>)}
+          </div>
+        </fieldset>
+        <div className="automation-target-grid">
           <div className="relay-field">
+            <span>{t("automations.accountSelection")}</span>
+            <OptionMenu
+              className="field-option-menu"
+              label={t("automations.accountSelection")}
+              value={selectorKind}
+              onChange={(value) => setSelectorKind(value as WakeTask["accountSelector"]["kind"])}
+              options={selectorOptions}
+            />
+          </div>
+          {weekly ? <div className="relay-field">
             <span>{t("automations.weeklyTiming")}</span>
             <OptionMenu className="field-option-menu" label={t("automations.weeklyTiming")}
               value={weeklyThresholdEnabled ? "threshold" : "reserve"}
@@ -226,75 +257,36 @@ export function AutomationDialog({ task, onClose }: { task: WakeTask | null; onC
                 { value: "reserve", label: t("automations.weeklyReserve") },
                 { value: "threshold", label: t("automations.weeklyThreshold") },
               ]} />
-          </div>
-          {weeklyThresholdEnabled ? <label className="relay-field">
+          </div> : <div className="relay-field">
+            <span>{t("common.model")}</span>
+            <OptionMenu className="field-option-menu" label={t("common.model")}
+              value={modelUnavailable ? modelId : selectedModel} onChange={setModelId}
+              options={modelOptions} disabled={!lightestAvailable && !availableModels.length} />
+          </div>}
+          {weekly && weeklyThresholdEnabled ? <label className="relay-field automation-threshold-field"
+            data-relay-tooltip={t("automations.weeklyThresholdHelp")}>
             <span>{t("automations.weeklyRemainingPercent")}</span>
             <input type="number" min={0} max={100} step={1} inputMode="numeric"
-              value={weeklyThresholdPercent}
-              onChange={(event) => setWeeklyThresholdPercent(event.target.value)}
-              aria-invalid={weeklyThreshold == null}
-              aria-describedby="weekly-reset-threshold-help" />
-            <small id="weekly-reset-threshold-help">{t("automations.weeklyThresholdHelp")}</small>
-            {weeklyThreshold == null ? <small role="alert">{t("automations.weeklyThresholdInvalid")}</small> : null}
+              value={weeklyThresholdPercent} onChange={(event) => setWeeklyThresholdPercent(event.target.value)}
+              aria-invalid={weeklyThreshold == null} aria-describedby={weeklyThreshold == null ? thresholdHelpId : undefined} />
+            {weeklyThreshold == null ? <small id={thresholdHelpId} role="alert" className="automation-validation">{t("automations.weeklyThresholdInvalid")}</small> : null}
           </label> : null}
-        </> : null}
-        <div className="relay-field">
-          <span>{t("automations.accountSelection")}</span>
-          <OptionMenu
-            className="field-option-menu"
-            label={t("automations.accountSelection")}
-            value={selectorKind}
-            onChange={(selectorKindValue) => setSelectorKind(selectorKindValue as WakeTask["accountSelector"]["kind"])}
-            options={selectorOptions}
-          />
         </div>
-        {triggerType.requiresModel ? (
-          <div className="relay-field">
-            <span>{t("common.model")}</span>
-            <OptionMenu
-              className="field-option-menu"
-              label={t("common.model")}
-              value={modelUnavailable ? modelId : selectedModel}
-              onChange={setModelId}
-              options={modelOptions}
-              disabled={!availableModels.length}
-            />
-          </div>
-        ) : null}
-      </div>
-      {selectorKind === "account_ids" ? (
-        <fieldset className="automation-account-picker">
-          <legend>{t("automations.selectedAccounts")}</legend>
-          <div className="scope-grid">
-            {poolAccounts.map((account) => (
-              <label key={account.id}>
+        {selectorKind === "account_ids" ? (
+          <fieldset className="automation-account-picker">
+            <legend className="sr-only">{t("automations.selectedAccounts")}</legend>
+            <div className="scope-grid">
+              {poolAccounts.map((account) => <label key={account.id}>
                 <input type="checkbox" checked={accountIds.includes(account.id)} onChange={() => toggleAccount(account.id)} />
                 <span>{account.label}</span>
-              </label>
-            ))}
-          </div>
-        </fieldset>
-      ) : null}
-      {selectorKind === "tags" ? (
-        <>
-          <label className="relay-field">
-            <span>{t("automations.tags")}</span>
-            <input value={task?.accountSelector.kind === "tags" ? task.accountSelector.values.join(", ") : ""} readOnly />
-          </label>
-          <p role="alert" className="automation-validation">{t("automations.legacyTags")}</p>
-        </>
-      ) : null}
-      <label className="relay-field">
-        <span>{t("common.name")}</span>
-        <input
-          value={customName ?? ""}
-          placeholder={t("automations.optionalName")}
-          onChange={(event) => setCustomName(event.target.value)}
-        />
-      </label>
-      {!accountSelectionValid ? <p role="alert" className="automation-validation">{t("automations.accountsRequired")}</p> : null}
-      {triggerType.requiresModel && accountSelectionValid && !selectedModel ? <p role="alert" className="automation-validation">{t(modelUnavailable ? "automations.selectedModelUnavailable" : "automations.modelUnavailable")}</p> : null}
-    </div>
+              </label>)}
+            </div>
+          </fieldset>
+        ) : null}
+        {selectorKind === "tags" ? <p role="alert" className="automation-validation">{t("automations.legacyTags")}</p> : null}
+        {!accountSelectionValid && selectorKind !== "tags" ? <p role="alert" className="automation-validation">{t("automations.accountsRequired")}</p> : null}
+        {!weekly && accountSelectionValid && !modelValid ? <p role="alert" className="automation-validation">{t(modelUnavailable ? "automations.selectedModelUnavailable" : "automations.modelUnavailable")}</p> : null}
+      </div>
     </Dialog>
   );
 }

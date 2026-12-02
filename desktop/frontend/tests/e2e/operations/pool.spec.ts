@@ -708,7 +708,10 @@ test("source and automation rows keep rare actions in consistent menus", async (
 
   await page.getByRole("tab", { name: "Automations" }).click();
   actions = page.locator(".automation-list .row-actions");
-  expect(await actions.locator(":scope > *").evaluateAll((items) => items.map((item) => item.tagName === "DETAILS" ? item.querySelector("summary")?.getAttribute("aria-label") : item.getAttribute("aria-label")))).toEqual(["Edit", "Actions"]);
+  await expect(actions.getByRole("checkbox", { name: "Enabled · Start quota countdown", exact: true })).toBeChecked();
+  expect(await actions.locator(":scope > button, :scope > details > summary").evaluateAll(
+    (items) => items.map((item) => item.getAttribute("aria-label")),
+  )).toEqual(["Edit", "Actions"]);
   await actions.locator("summary").click();
   await expect(page.getByRole("menuitem")).toHaveText("Delete");
 });

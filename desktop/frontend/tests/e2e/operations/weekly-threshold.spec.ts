@@ -11,17 +11,18 @@ for (const locale of ["en", "ru"] as const) {
     await page.getByRole("tab", { name: locale === "en" ? "Automations" : "Автоматизация" }).click();
     await page.getByRole("button", { name: locale === "en" ? "Edit" : "Изменить", exact: true }).click();
     const dialog = page.getByRole("dialog");
-    await chooseOption(page, dialog, locale === "en" ? "Automation type" : "Тип автоматизации", "weekly");
+    await dialog.getByText(locale === "en" ? "Reset weekly quota" : "Сбросить недельную квоту", { exact: true }).click();
     const timing = locale === "en" ? "Reset timing" : "Когда сбрасывать";
     await expect(dialog.getByRole("spinbutton")).toHaveCount(0);
     await chooseOption(page, dialog, timing, "threshold");
     const threshold = dialog.getByRole("spinbutton");
+    await threshold.hover();
+    await expect(page.getByRole("tooltip")).toContainText(locale === "en" ? "0 or blank" : "0 или пустое поле");
     const save = dialog.getByRole("button", { name: locale === "en" ? "Save" : "Сохранить", exact: true });
     await threshold.fill("101");
     await expect(save).toBeDisabled();
     await threshold.fill("20");
     await expect(save).toBeEnabled();
-    await expect(dialog.locator(".automation-trigger-note")).toContainText("20%");
     expect(await dialog.evaluate((element) => {
       const rect = element.getBoundingClientRect();
       return rect.left >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight
@@ -35,6 +36,10 @@ for (const locale of ["en", "ru"] as const) {
     expect(call?.args.input).toMatchObject({
       trigger: { kind: "weekly" }, weeklyResetRemainingBasisPoints: 2_000,
     });
+    const table = page.getByRole("table");
+    await expect(table.getByText(/20%/)).toHaveCount(0);
+    await table.locator(".automation-identity").hover();
+    await expect(page.getByRole("tooltip")).toContainText("20%");
   });
 }
 

@@ -606,12 +606,12 @@ fn editing_a_wake_task_commits_the_rule_and_its_canceled_cycle_together() {
              WHEN NEW.key = 'automations'
              BEGIN INSERT INTO synthetic_wake_writes VALUES (1); END;
              CREATE TRIGGER reject_wake_edit BEFORE UPDATE ON app_state
-             WHEN NEW.key = 'automations' AND json_extract(NEW.value_json, '$.tasks[0].name') = 'edited'
+             WHEN NEW.key = 'automations' AND json_extract(NEW.value_json, '$.tasks[0].jitterSeconds') = 30
              BEGIN SELECT RAISE(ABORT, 'synthetic wake edit failure'); END;",
         )
         .unwrap();
     let edit = |_: &LocalPoolStore, tasks: &mut Vec<WakeTask>| {
-        tasks[0].name = "edited".into();
+        tasks[0].jitter_seconds = 30;
         Ok(Some(WakeTaskEdit {
             saved_task: Some(tasks[0].clone()),
             cancel_pending_for: Some(task.id.clone()),
@@ -639,7 +639,8 @@ fn editing_a_wake_task_commits_the_rule_and_its_canceled_cycle_together() {
     {
         let store = reopened.store().unwrap();
         let records = store.automations();
-        assert_eq!(records.tasks[0].name, "edited");
+        assert_eq!(records.tasks[0].jitter_seconds, 30);
+        assert_eq!(records.tasks[0].id, task.id);
         assert_eq!(records.tasks[1], other);
         let history = records.state.history();
         assert_eq!(history.len(), 1);

@@ -10,7 +10,6 @@ use zenith_relay_core::{
 
 fn input(model_policy: WakeModelPolicy) -> WakeAutomationInput {
     WakeAutomationInput {
-        name: "  Primary wake  ".into(),
         enabled: true,
         account_selector: AccountSelector::AllEligible,
         model_policy,
@@ -22,15 +21,13 @@ fn input(model_policy: WakeModelPolicy) -> WakeAutomationInput {
 }
 
 #[test]
-fn command_input_cannot_define_a_prompt_or_unsupported_schedule() {
-    let task = build_task(
-        "wake_test".into(),
-        input(WakeModelPolicy::Explicit(" gpt-test ".into())),
-        10,
-        20,
-    )
+fn command_input_without_a_name_builds_a_countdown_rule() {
+    let input = serde_json::from_value(serde_json::json!({
+        "accountSelector": { "kind": "all_eligible" },
+        "modelPolicy": { "kind": "explicit", "value": " gpt-test " }
+    }))
     .unwrap();
-    assert_eq!(task.name, "Primary wake");
+    let task = build_task("wake_test".into(), input, 10, 20).unwrap();
     assert_eq!(task.trigger, WakeTrigger::QuotaFull);
     assert_eq!(task.fallback_schedule, None);
     assert_eq!(
@@ -41,7 +38,9 @@ fn command_input_cannot_define_a_prompt_or_unsupported_schedule() {
         task.model_policy,
         WakeModelPolicy::Explicit("gpt-test".into())
     );
-    assert!(!serde_json::to_string(&task).unwrap().contains("prompt"));
+    let saved = serde_json::to_value(task).unwrap();
+    assert!(saved.get("name").is_none());
+    assert!(saved.get("prompt").is_none());
 }
 
 #[test]
@@ -74,14 +73,13 @@ fn legacy_manual_input_creates_an_automatic_task() {
 
 #[test]
 fn weekly_threshold_is_validated_in_rust_and_absent_by_default() {
-    let legacy: WakeAutomationInput = serde_json::from_value(serde_json::json!({
-        "name": "Weekly reset",
+    let unset: WakeAutomationInput = serde_json::from_value(serde_json::json!({
         "accountSelector": { "kind": "all_eligible" },
         "modelPolicy": { "kind": "lightest_supported" },
         "trigger": { "kind": "weekly" }
     }))
     .unwrap();
-    assert_eq!(legacy.weekly_reset_remaining_basis_points, None);
+    assert_eq!(unset.weekly_reset_remaining_basis_points, None);
     for threshold in [0, 1, 2_000, 10_000, 10_001] {
         let mut candidate = input(WakeModelPolicy::LightestSupported);
         candidate.trigger = WakeTrigger::Weekly;
