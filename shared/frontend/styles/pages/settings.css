@@ -3,6 +3,10 @@
   min-height: 100%;
 }
 
+.settings-page > .relay-page-header.relay-workspace-header {
+  margin-block-end: 4px;
+}
+
 .settings-groups {
   width: 100%;
   max-width: 1040px;
