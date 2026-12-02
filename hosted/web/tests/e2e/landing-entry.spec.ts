@@ -1235,6 +1235,31 @@ test("a short touch swipe advances from the hero to prices and then connection",
   await expect(page.getByRole("contentinfo")).toBeInViewport({ ratio: .99 });
 });
 
+test("a fast touch scroll inside the guide stops at its start until the next swipe", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== "mobile-light");
+  await page.setViewportSize({ width: 390, height: 568 });
+  await compactPriceStop(page);
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+  await page.goto("/?client=codex");
+  await expectSectionEntry(page, "connection");
+  const start = await page.evaluate(() => scrollY);
+  await page.evaluate(top => window.scrollTo({ top, behavior: "instant" }), start + 55);
+  await expect.poll(() => page.evaluate(() => scrollY)).toBe(start + 55);
+  const swipeDown = async () => {
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 90, y: 220 }] });
+    for (const y of [250, 320, 385, 465])
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: 90, y }] });
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  };
+  await swipeDown();
+  await expectSectionEntry(page, "connection");
+  await page.waitForTimeout(450); // Let compositor momentum finish after lift-off.
+  expect(Math.abs(await page.evaluate(() => scrollY) - start)).toBeLessThanOrEqual(2);
+  await swipeDown();
+  await expectSectionEntry(page, "pricing", "end");
+});
+
 test("reduced motion keeps the stops without a scroll or fade animation", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.route("**/public/models", route => route.fulfill({ json: publicPrices([]) }));

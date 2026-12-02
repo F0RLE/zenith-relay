@@ -30,6 +30,7 @@ export function useTheme() {
     return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   });
   const current = useRef(theme);
+  const [chromeTheme, setChromeTheme] = useState(theme);
   const generation = useRef(0);
   const stopTransition = useRef<(() => void) | null>(null);
   const fadeTimer = useRef<number | undefined>(undefined);
@@ -65,8 +66,11 @@ export function useTheme() {
       root.removeAttribute("data-theme-transition");
       if (!reducedMotion) {
         root.setAttribute("data-theme-fade", "");
-        fadeTimer.current = window.setTimeout(() => root.removeAttribute("data-theme-fade"), 200);
-      }
+        fadeTimer.current = window.setTimeout(() => {
+          root.removeAttribute("data-theme-fade");
+          setChromeTheme(next);
+        }, 200);
+      } else setChromeTheme(next);
       apply();
     };
     if (reducedMotion || !document.startViewTransition) { fallback(); return; }
@@ -75,7 +79,6 @@ export function useTheme() {
     const { innerWidth: width, innerHeight: height } = window;
     const x = Math.max(0, Math.min(width, box ? box.left + box.width / 2 : width / 2));
     const y = Math.max(0, Math.min(height, box ? box.top + box.height / 2 : height / 2));
-    const radius = Math.hypot(Math.max(x, width - x), Math.max(y, height - y)) + 1;
     root.setAttribute("data-theme-transition", "capture");
     try {
       const input = new AbortController();
@@ -93,14 +96,18 @@ export function useTheme() {
       }
       stopTransition.current = stop;
       const options = { capture: true, passive: true, signal: input.signal };
-      for (const event of ["pointerdown", "wheel", "keydown"]) {
+      // Cancel for input, not passive scroll anchoring or a mobile toolbar resize.
+      for (const event of ["pointerdown", "touchmove", "wheel", "keydown"]) {
         window.addEventListener(event, stop, options);
       }
-      const scrollStart = window.scrollY;
-      window.addEventListener("scroll", () => { if (window.scrollY !== scrollStart) stop(); }, options);
       void active.ready.then(() => {
         if (generation.current !== token || input.signal.aborted) return;
-        animation = root.animate({ clipPath: [revealClip(width, height, x, y, 0), revealClip(width, height, x, y, radius)] }, {
+        // The captured root can extend below the visible mobile viewport.
+        const group = getComputedStyle(root, "::view-transition-group(root)");
+        const w = Math.max(width, parseFloat(group.width) || 0);
+        const h = Math.max(height, parseFloat(group.height) || 0);
+        const radius = Math.hypot(Math.max(x, w - x), Math.max(y, h - y)) + 1;
+        animation = root.animate({ clipPath: [revealClip(w, h, x, y, 0), revealClip(w, h, x, y, radius)] }, {
           // Keep the finished mask until the browser removes the old snapshot.
           duration: 450, easing: "cubic-bezier(.35, .12, .22, 1)", fill: "both", pseudoElement: "::view-transition-old(root)",
         });
@@ -110,10 +117,11 @@ export function useTheme() {
         input.abort();
         animation?.cancel();
         if (generation.current !== token) return;
+        setChromeTheme(next);
         root.removeAttribute("data-theme-transition");
         stopTransition.current = null;
       });
     } catch { fallback(); }
   }
-  return { theme, toggleTheme };
+  return { theme, chromeTheme, toggleTheme };
 }

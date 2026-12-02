@@ -11,6 +11,6 @@ export function PublicFooter() {
       <a href={docsHref()}>{t("public.guide")}</a>
       <a href="/legal">{t("public.legal")}</a>
     </nav>
-    <a className="landing-top-link" href="#top">{t("landing.top")}<ArrowUp aria-hidden="true" /></a>
+    <a className="landing-top-link" href="#top" aria-label={t("landing.top")}><span>{t("landing.top")}</span><ArrowUp aria-hidden="true" /></a>
   </footer>;
 }

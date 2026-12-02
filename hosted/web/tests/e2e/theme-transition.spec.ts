@@ -59,6 +59,8 @@ test("theme reveal starts at the button and covers the viewport in both directio
   for (const route of routes) {
     await page.goto(route);
     for (let step = 0; step < 2; step++) {
+      const tint = page.locator("meta[name='theme-color']");
+      const oldTint = route === "/" ? await tint.getAttribute("content") : null;
       // Measure at the click, after Playwright's actionability and layout waits.
       await toggle(page).evaluate(button => {
         button.addEventListener("click", () => {
@@ -71,6 +73,7 @@ test("theme reveal starts at the button and covers the viewport in both directio
         x: number; y: number; width: number; height: number;
       });
       await revealing(page);
+      if (oldTint) await expect(tint).toHaveAttribute("content", oldTint);
       const effect = await page.evaluate(() => {
         const animation = document.getAnimations().find(animation => (animation.effect as KeyframeEffect | null)?.pseudoElement === "::view-transition-old(root)")!;
         const effect = animation.effect as KeyframeEffect;
@@ -89,19 +92,24 @@ test("theme reveal starts at the button and covers the viewport in both directio
       const viewport = page.viewportSize()!;
       expect(radius).toBeGreaterThan(Math.hypot(Math.max(box.x + box.width / 2, viewport.width - box.x - box.width / 2), Math.max(box.y + box.height / 2, viewport.height - box.y - box.height / 2)) - 1);
       await settled(page);
+      if (oldTint) {
+        await expect(tint).not.toHaveAttribute("content", oldTint);
+        await expect(tint).toHaveAttribute("content", await page.locator("html").evaluate(el => getComputedStyle(el).backgroundColor));
+      }
     }
   }
 });
 
 test("the running reveal paints both palettes without flashing back", async ({ page }, testInfo) => {
-  test.skip(testInfo.project.name !== "desktop-dark", "Sample real Chromium compositor frames once");
+  test.skip(!["desktop-dark", "mobile-light"].includes(testInfo.project.name), "Sample desktop and phone compositor frames");
   await page.emulateMedia({ reducedMotion: "no-preference" });
+  await holdReveal(page);
   await page.goto("/?client=claude");
   await expect(page.locator("#connection h2")).toBeInViewport();
   await page.evaluate(() => document.fonts.ready);
   const { x, y, width, height } = (await toggle(page).boundingBox())!;
   const viewport = page.viewportSize()!;
-  const points = [[x + width / 2, 12], [12, viewport.height - 32]] as const;
+  const points = [[x + width / 2, 12], [12, viewport.height - 2]] as const;
   const color = () => shell(page).evaluate(element => getComputedStyle(element).backgroundColor);
   const cdp = await page.context().newCDPSession(page);
   const frames: string[] = [];
@@ -111,7 +119,8 @@ test("the running reveal paints both palettes without flashing back", async ({ p
   });
 
   try {
-    for (const next of ["light", "dark"]) {
+    for (let step = 0; step < 2; step++) {
+      const next = await shell(page).getAttribute("data-theme") === "dark" ? "light" : "dark";
       frames.length = 0;
       const before = await color();
       await cdp.send("Page.startScreencast", { format: "png", maxWidth: 512, maxHeight: 512 });
@@ -119,6 +128,10 @@ test("the running reveal paints both palettes without flashing back", async ({ p
       // Hit the sticky button without locator auto-scroll, which can cancel the reveal.
       await page.mouse.click(x + width / 2, y + height / 2);
       await expect(shell(page)).toHaveAttribute("data-theme", next);
+      await revealing(page);
+      await page.screenshot(); // Flush the held intermediate compositor frame before releasing it.
+      await page.evaluate(() => document.getAnimations().find(animation =>
+        (animation.effect as KeyframeEffect | null)?.pseudoElement === "::view-transition-old(root)")!.play());
       await settled(page);
       await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
       await cdp.send("Page.stopScreencast");

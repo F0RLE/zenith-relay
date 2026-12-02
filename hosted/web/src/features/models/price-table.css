@@ -23,6 +23,25 @@
     .pricing-section .price-table:has(.price-row:nth-child(5 of .price-row)) .price-row :is(th, td) { height: 44px; padding-block: 0; }
   }
 }
+
+/* On the landing the two rates share one set of column headings, even
+   when the model name and its savings occupy their own line. */
+@container price-sheet (max-width: 560px) {
+  .landing-home .price-table {
+    thead { position: static; display: block; width: auto; height: auto; overflow: visible; clip-path: none; }
+    thead tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); align-items: end; }
+    thead th:not(.price-heading) { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
+    thead .price-heading { padding: var(--space-2) 0; text-align: center; font-size: 12px; }
+    tbody .price-row { align-items: center; row-gap: 0; padding-block: var(--space-2); }
+    .price-row:first-child { border-block-start: 0; }
+    tbody .price-row > :is(.price-retail, .price-official) { text-align: center; }
+    .price-rate-label { display: none; }
+    .price-official > a { align-content: center; }
+    .price-image-rate, .price-breakdown-trigger { text-align: center; }
+    &[data-comparison="false"] thead tr { grid-template-columns: 1fr; }
+    &[data-comparison="false"] .price-pair { margin-inline: auto; }
+  }
+}
 .price-table tbody :where(.price-official, .price-retail) { padding-inline: var(--space-1); }
 .price-table .price-official { color: var(--secondary); text-align: center; }
 .price-table .price-retail { font-weight: 550; }

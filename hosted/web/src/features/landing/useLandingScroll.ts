@@ -39,6 +39,7 @@ export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, sign
     let fades: Animation[] = [];
     let wheel: { last: number; direction: Direction; distance: number; turn: Turn | undefined; handled: boolean } | undefined;
     let finger: { x: number; y: number; mode: "undecided" | "native" | "held"; turn?: Turn; distance: number } | undefined;
+    let reading: { stop: Stop; direction: Direction } | undefined;
 
     function resetMotion() {
       cancelAnimationFrame(frame);
@@ -50,6 +51,7 @@ export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, sign
     function reset() {
       resetMotion();
       wheel = finger = undefined;
+      reading = undefined;
     }
 
     const viewportHeight = () => visualViewport?.height ?? document.documentElement.clientHeight;
@@ -162,6 +164,18 @@ export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, sign
     const zoomed = () => (visualViewport?.scale ?? 1) > 1;
     const dialogOpen = () => root.querySelector("dialog[open]") !== null;
 
+    // Keep native touch momentum inside the current reading stop, even after lift-off.
+    window.addEventListener("scroll", () => {
+      if (!reading) return;
+      const { stop, direction } = reading;
+      const limit = direction > 0 ? readingEnd(stop) : edge(stop, 1);
+      if ((scrollY - limit) * direction > edgeTolerance)
+        window.scrollTo({ top: Math.round(limit), behavior: "instant" });
+    }, passive);
+    for (const event of ["pointerdown", "keydown", "wheel", "focusin"]) {
+      window.addEventListener(event, () => { reading = undefined; }, { ...passive, capture: true });
+    }
+
     root.addEventListener("mousedown", event => {
       if (event.button !== 1 || (event.target instanceof Element && event.target.closest("a[href]"))) return;
       event.preventDefault();
@@ -214,6 +228,7 @@ export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, sign
     }, active);
 
     root.addEventListener("touchstart", event => {
+      reading = undefined;
       if (event.touches.length !== 1 || zoomed() || dialogOpen()) {
         finger = undefined;
         return;
@@ -227,15 +242,20 @@ export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, sign
       const touch = event.touches[0]!;
       const dy = finger.y - touch.clientY;
       if (finger.mode === "undecided") {
-        if (event.defaultPrevented || !event.cancelable || Math.abs(dy) <= Math.abs(finger.x - touch.clientX)) {
+        if (event.defaultPrevented || Math.abs(dy) <= Math.abs(finger.x - touch.clientX)) {
           finger.mode = "native";
           return;
         }
-        const turn = frame ? undefined : nextTurn(dy > 0 ? 1 : -1);
+        const direction = dy > 0 ? 1 : -1;
+        const turn = frame ? undefined : nextTurn(direction);
         if (!frame && !turn) {
+          const stop = stops.find(stop => scrollY >= edge(stop, 1) - edgeTolerance &&
+            scrollY <= readingEnd(stop) + edgeTolerance);
+          if (stop && stop !== stops.at(direction > 0 ? -1 : 0)) reading = { stop, direction };
           finger.mode = "native";
           return;
         }
+        if (!event.cancelable) { finger.mode = "native"; return; }
         finger.mode = "held";
         if (turn) finger.turn = turn;
       }
@@ -276,7 +296,13 @@ export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, sign
       turn.to.section.focus({ preventScroll: true });
       turnPage(turn);
     }, active);
-    for (const event of ["hashchange", "blur", "resize"]) window.addEventListener(event, reset, passive);
+    for (const event of ["hashchange", "blur"]) window.addEventListener(event, reset, passive);
+    let width = innerWidth;
+    window.addEventListener("resize", () => {
+      // Mobile browser bars resize the viewport during native momentum.
+      if (innerWidth !== width || !(finger || reading)) reset();
+      width = innerWidth;
+    }, passive);
     window.addEventListener("focusin", event => {
       const target = event.target;
       if (!(target instanceof Element) || header.contains(target)) return;

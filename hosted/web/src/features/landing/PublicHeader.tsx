@@ -6,7 +6,7 @@ import type { useTheme } from "../../components/useTheme";
 import { useLocale } from "../../i18n/LocaleProvider";
 import { PublicAccessButton, type PublicAccessAction } from "../public/PublicCustomerAccess";
 
-export function PublicHeader({ theme, toggleTheme, action, inert, context }: ReturnType<typeof useTheme> & {
+export function PublicHeader({ theme, toggleTheme, action, inert, context }: Pick<ReturnType<typeof useTheme>, "theme" | "toggleTheme"> & {
   action: PublicAccessAction | undefined; inert?: boolean; context?: string | undefined;
 }) {
   const { t } = useLocale();

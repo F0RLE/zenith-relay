@@ -29,7 +29,7 @@ export function LandingPage({ site, action, signIn, onCabinetClick, restorePosit
   site?: ClosedSite; action?: PublicAccessAction | undefined; signIn?: PublicSignIn | undefined;
   onCabinetClick: MouseEventHandler<HTMLDivElement>; restorePosition: LandingPosition | undefined;
 }) {
-  const { theme, toggleTheme } = useTheme();
+  const { theme, chromeTheme, toggleTheme } = useTheme();
   const { t } = useLocale();
   const { displayName: name } = useSiteBrand();
   useSiteTitle();
@@ -44,6 +44,13 @@ export function LandingPage({ site, action, signIn, onCabinetClick, restorePosit
   const signInTitle = useRef<HTMLHeadingElement>(null);
   const wasSigningIn = useRef(false);
   useLandingScroll(landing, signingIn);
+  useLayoutEffect(() => {
+    const tint = document.createElement("meta");
+    tint.name = "theme-color";
+    tint.content = getComputedStyle(document.documentElement).backgroundColor;
+    document.head.append(tint);
+    return () => tint.remove();
+  }, [chromeTheme]);
   useLayoutEffect(() => {
     if (signingIn) {
       if (!wasSigningIn.current) window.scrollTo({ top: 0, behavior: "instant" });
@@ -100,7 +107,7 @@ export function LandingPage({ site, action, signIn, onCabinetClick, restorePosit
     return stop;
   }, [restorePosition]);
   return <div ref={landing} className="relay-app landing landing-home" data-sign-in={signingIn || undefined}
-    data-theme={theme} style={{ colorScheme: theme }} onClick={onCabinetClick}>
+    data-theme={theme} data-chrome-theme={chromeTheme} style={{ colorScheme: theme }} onClick={onCabinetClick}>
     <a className="skip-link" href="#main-content" inert={hideNavigation} aria-hidden={hideNavigation || undefined}>{t("landing.skip")}</a>
     <PublicHeader theme={theme} toggleTheme={toggleTheme} action={headerAction} inert={hideNavigation} />
     <main id="main-content" className="landing-main" tabIndex={-1}>
