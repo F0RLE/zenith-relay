@@ -10,7 +10,7 @@ setup_code_from_link() {
     local prefix="$origin/admin/login?setup=owner#owner-setup=" line
     while IFS= read -r line; do
         if [[ $line == "$prefix"* && ${line#"$prefix"} =~ ^[a-f0-9]{64}$ ]]; then
-            printf '%s\n' "${line#"$prefix"}"
+            printf '%s' "${line#"$prefix"}"
             return
         fi
     done < "$1"
