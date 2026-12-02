@@ -9,7 +9,6 @@
 }
 
 .integrations-page > .relay-workspace-header {
-  border-bottom: 1px solid var(--relay-border);
   margin-bottom: 24px;
 }
 

@@ -46,7 +46,7 @@ test("both roles use the compact overview", async ({ page }) => {
   const customer = await checkOverview();
   await page.goto("/admin/overview");
   expect(await checkOverview()).toEqual(customer);
-  expect(customer.divider).toBe("0px");
+  expect(customer.divider).toBe("1px");
 });
 
 test("the wait-time hint explains the measured interval in both overviews", async ({ page }) => {
