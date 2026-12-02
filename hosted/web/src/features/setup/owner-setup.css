@@ -1,0 +1,34 @@
+.owner-enrollment {
+  display: grid;
+  justify-self: center;
+  gap: var(--space-4);
+  width: min(100%, 480px);
+  padding: clamp(20px, 4vw, 32px);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+}
+.hosted-entry-content .owner-enrollment h1 {
+  color: var(--text);
+  font-size: clamp(24px, 4vw, 32px);
+  line-height: 1.2;
+  letter-spacing: -.025em;
+  text-wrap: balance;
+}
+.hosted-entry-content .owner-enrollment p { font-size: 16px; line-height: 1.5; }
+.owner-enrollment [role="alert"] { color: var(--error); }
+.owner-enrollment-steps {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+  margin: var(--space-1) 0;
+  padding: 0;
+  list-style: none;
+  color: var(--secondary);
+  font-size: 13px;
+}
+.owner-enrollment-steps li { padding-block-end: var(--space-2); border-bottom: 2px solid var(--border); }
+.owner-enrollment-steps [aria-current="step"] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.owner-enrollment .owner-setup-form { width: 100%; }
+.owner-enrollment .key-button { width: 100%; min-height: 44px; white-space: normal; }
+.owner-enrollment .entry-account-link { justify-self: start; padding-block: 10px; }

@@ -3,7 +3,7 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import { ControlError } from "./api/control";
 import { readCustomer } from "./api/customer";
 import { fetchPublicConfig, type ClosedSite } from "./api/publicConfig";
-import { OwnerSetup } from "./features/setup/OwnerSetup";
+import { OwnerSetup, readSetupEntry } from "./features/setup/OwnerSetup";
 import { OwnerEntry, ownerPage } from "./features/owner/OwnerEntry";
 import { PublicPage } from "./features/public/PublicPage";
 import { CustomerEntry } from "./features/public/CustomerEntry";
@@ -16,6 +16,8 @@ import { SiteBrandProvider } from "./components/SiteBrand";
 import { LocaleProvider, useLocale } from "./i18n/LocaleProvider";
 import "./styles.css";
 import "./features/app/entry.css";
+
+const initialSetup = import.meta.env.DEV ? undefined : readSetupEntry();
 
 const Preview = import.meta.env.DEV
   ? lazy(async () => ({ default: (await preparePreview()).ready ?? UnavailablePage }))
@@ -65,6 +67,16 @@ function PreviewEntry() {
 function ServerEntry() {
   const { t } = useLocale();
   const [site, setSite] = useState<ClosedSite | "loading" | null>("loading");
+  const [{ setup, generation }, setSetup] = useState({ setup: initialSetup, generation: 0 });
+  useEffect(() => {
+    const openLink = () => {
+      const next = readSetupEntry();
+      if (next?.mode === "installer" && next.takeToken)
+        setSetup(current => ({ setup: next, generation: current.generation + 1 }));
+    };
+    window.addEventListener("hashchange", openLink);
+    return () => window.removeEventListener("hashchange", openLink);
+  }, []);
   useEffect(() => {
     const controller = new AbortController();
     let mounted = true;
@@ -76,9 +88,8 @@ function ServerEntry() {
     return () => { mounted = false; window.clearTimeout(timer); controller.abort(); };
   }, []);
   if (site === "loading") return <main className="integration-unavailable" aria-busy="true" role="status">{t("unavailable.connecting")}</main>;
-  const setup = location.pathname === "/setup/owner" || location.pathname === "/setup/recovery";
   return <SiteBrandProvider brand={site ?? { displayName: "API" }}>
-    {setup ? <OwnerSetup recovery={location.pathname === "/setup/recovery"} />
+    {setup ? <OwnerSetup key={generation} entry={setup} />
       : site ? <ServerPage site={site} /> : <UnavailablePage />}
   </SiteBrandProvider>;
 }

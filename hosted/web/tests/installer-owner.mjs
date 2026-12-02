@@ -15,12 +15,27 @@ const browser = await chromium.launch({
   args: [`--ignore-certificate-errors-spki-list=${pin}`],
 });
 const path = `${origin}/api/hosted/v1/auth/admin/sign-in/first-owner`;
+const setupPage = `${origin}/admin/login?setup=owner`;
+const token = readFixture(file);
+if (!/^[a-f0-9]{64}$/.test(token)) throw new Error("Invalid installer authorization fixture");
+const link = `${setupPage}#owner-setup=${token}`;
 try {
   const page = await browser.newPage();
   await virtualOwnerKey(page);
-  let signInPrompts = 0;
+  // Cancel one native prompt; retry must use the outstanding challenge, not spend the link again.
+  await page.addInitScript(() => {
+    const create = navigator.credentials.create.bind(navigator.credentials);
+    let first = true;
+    navigator.credentials.create = options => {
+      if (!first) return create(options);
+      first = false;
+      return Promise.reject(new DOMException("Cancelled fixture prompt", "NotAllowedError"));
+    };
+  });
+  let signInPrompts = 0, starts = 0;
   page.on("request", request => {
     if (request.url().endsWith("/sign-in/options")) signInPrompts++;
+    if (request.url().endsWith("/setup/start")) starts++;
   });
   let proof;
   await page.route(path, async route => {
@@ -31,14 +46,32 @@ try {
   const anonymous = await request.newContext({ ignoreHTTPSErrors: true }); // Dedicated loopback fixture.
   const bare = await anonymous.post(path, { headers: { Origin: origin } });
   expect(bare.status()).toBe(401);
-  await page.goto(`${origin}/setup/owner`);
-  await page.getByLabel("Local setup code").fill(readFixture(file));
+  const start = `${origin}/api/hosted/v1/setup/start`;
+  const foreignStart = await anonymous.post(start, {
+    headers: { Origin: "https://other.example", Authorization: `Bearer ${token}` }, data: {},
+  });
+  expect(foreignStart.status()).toBe(403);
+  await page.goto(setupPage);
+  await expect(page.getByRole("link", { name: "Sign in to admin" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Create passkey" })).toHaveCount(0);
+  expect(starts).toBe(0);
+  await page.goto(link);
+  await expect(page).toHaveURL(setupPage);
+  await expect(page.getByLabel("Local setup code")).toHaveCount(0);
+  expect(starts).toBe(0);
+  await page.getByRole("button", { name: "Create passkey" }).click();
+  await expect(page.getByRole("alert")).toHaveText("The passkey wasn't confirmed. Try again.");
+  const reused = await anonymous.post(start, {
+    headers: { Origin: origin, Authorization: `Bearer ${token}` }, data: {},
+  });
+  expect(reused.status()).toBe(403);
   await page.getByRole("button", { name: "Create passkey" }).click();
   const exchange = page.waitForResponse(path);
   await page.getByRole("button", { name: "Verify passkey" }).click();
   expect((await exchange).status()).toBe(200);
   await expect(page).toHaveURL(`${origin}/admin/overview`);
   expect(signInPrompts).toBe(0);
+  expect(starts).toBe(1);
   const cookies = await page.context().cookies();
   expect(cookies.map(({ name }) => name)).toContain("__Host-relay_admin");
   expect(cookies.map(({ name }) => name)).not.toContain("__Host-relay_first_owner");
@@ -46,6 +79,13 @@ try {
   expect(replay.status()).toBe(401);
   const foreign = await anonymous.post(path, { headers: { Origin: "https://other.example", Cookie: proof } });
   expect(foreign.status()).toBe(403);
+  const stale = await browser.newPage();
+  await stale.goto(link);
+  await expect(stale).toHaveURL(setupPage);
+  await stale.getByRole("button", { name: "Create passkey" }).click();
+  await expect(stale.getByRole("alert")).toContainText("This link expired or was used.");
+  await expect(stale.getByRole("link", { name: "Sign in to admin" })).toBeVisible();
+  await stale.close();
   if (output) {
     const session = cookies.find(({ name }) => name === "__Host-relay_admin");
     expect(session.httpOnly && session.secure && session.sameSite === "Strict").toBe(true);
