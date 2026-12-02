@@ -1,0 +1,61 @@
+.hosted-app .usage-filters {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(120px, 1.2fr) auto;
+  gap: 8px;
+  align-items: stretch;
+  margin-bottom: 20px;
+}
+.hosted-app .usage-filters .usage-filter-search { padding-inline: var(--control-chevron-inset); }
+.hosted-app .usage-filters .usage-filter-trigger { display: inline-flex; justify-content: center; gap: 6px; padding-inline: 10px; }
+.hosted-app .usage-filter-count { min-inline-size: 1ch; font-size: 12px; font-variant-numeric: tabular-nums; }
+
+.hosted-app .usage-extra-filters:popover-open {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  display: grid;
+  gap: 12px;
+  width: min(280px, calc(100% - 24px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 14px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--overlay-lift);
+}
+.hosted-app .usage-extra-filters:popover-open:not([data-positioned]) { visibility: hidden; }
+.hosted-app .usage-extra-filters > .usage-extra-field { display: grid; gap: 4px; min-width: 0; color: var(--secondary); font-size: 12px; }
+.hosted-app .usage-filter-reset { display: inline-flex; align-items: center; justify-self: start; gap: 6px; font-size: 13px; }
+.hosted-app .usage-filter-reset svg { width: 14px; height: 14px; }
+
+@media (forced-colors: active) {
+  .hosted-app .usage-extra-filters:popover-open { outline: 1px solid CanvasText; }
+}
+@container relay-page (max-width: 820px) {
+  .hosted-app .usage-filters { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .hosted-app .usage-filter-search { grid-column: 1 / -2; }
+}
+@container relay-page (max-width: 560px) {
+  .hosted-app .usage-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 639px) {
+  .hosted-app .usage-filters {
+    grid-template-columns: minmax(100px, 1fr) minmax(0, 1fr) auto;
+    margin-block-end: var(--space-4);
+  }
+  .hosted-app .usage-filters > .usage-filter-search { grid-column: auto; padding-inline: var(--space-2); }
+  .hosted-app .usage-filters > .option-menu > .option-trigger { padding-inline: var(--space-2); gap: var(--space-1); }
+  .hosted-app .usage-filters .usage-filter-trigger { padding-inline: var(--space-2); white-space: nowrap; }
+  .hosted-app .usage-filter-count:empty { display: none; }
+  .hosted-app .usage-extra-filters:popover-open {
+    width: min(360px, calc(100% - 2 * var(--space-4)));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .hosted-app .usage-filter-reset { grid-column: 1 / -1; }
+  .hosted-app .usage-page > .usage-overview { margin-block: var(--space-4); }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .hosted-app .usage-filter-reset { min-height: 44px; }
+}

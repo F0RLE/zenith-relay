@@ -1,23 +1,16 @@
 use super::super::sanitization::sha256_hex;
 use super::super::*;
-use super::jwt::{chatgpt_token_identity_key, token_identity_seed};
+use super::jwt::chatgpt_token_identity_key;
 
 pub(super) struct ImportIdentityInput<'a> {
     pub(super) ordinal: usize,
     pub(super) source_file: Option<&'a str>,
-    pub(super) use_api_key: bool,
-    pub(super) use_agent_identity: bool,
-    pub(super) auth_mode: &'a ImportAuthMode,
-    pub(super) api_key: Option<&'a str>,
-    pub(super) access_token: Option<&'a str>,
-    pub(super) refresh_token: Option<&'a str>,
-    pub(super) id_token: Option<&'a str>,
-    pub(super) agent_private_key: Option<&'a str>,
+    pub(super) auth_mode: ImportAuthMode,
+    pub(super) secrets: &'a ImportSecretMaterial,
     pub(super) account_id: Option<&'a str>,
     pub(super) chatgpt_user_id: Option<&'a str>,
     pub(super) email: Option<&'a str>,
     pub(super) base_url: Option<&'a str>,
-    pub(super) oauth_client_kind: OAuthClientKind,
 }
 
 pub(super) struct ImportIdentity {
@@ -31,33 +24,45 @@ pub(super) fn stable_import_identity(
     let ImportIdentityInput {
         ordinal,
         source_file,
-        use_api_key,
-        use_agent_identity,
         auth_mode,
-        api_key,
-        access_token,
-        refresh_token,
-        id_token,
-        agent_private_key,
+        secrets,
         account_id,
         chatgpt_user_id,
         email,
         base_url,
-        oauth_client_kind,
     } = input;
-    let identity_seed = if use_api_key {
+    let use_api_key = auth_mode == ImportAuthMode::ApiKey;
+    let scope_key = |key: String| {
+        if use_api_key {
+            key
+        } else {
+            secrets
+                .oauth_client_kind()
+                .unwrap_or_default()
+                .scope_identity_key(&key)
+        }
+    };
+    let known_key = if use_api_key {
         account_id
             .map(|account_id| format!("account:{}", account_id.to_ascii_lowercase()))
             .or_else(|| email.map(|email| format!("email:{}", email.trim().to_ascii_lowercase())))
+            .map(|seed| {
+                sha256_hex(
+                    &format!("api:{}:{seed}", base_url.unwrap_or("default")),
+                    None,
+                    None,
+                )
+            })
     } else {
-        token_identity_seed(account_id, chatgpt_user_id, email)
+        chatgpt_token_identity_key(account_id, chatgpt_user_id, email)
     };
-    let credential_fingerprint = if use_api_key {
-        api_key
-    } else if use_agent_identity {
-        agent_private_key
-    } else {
-        refresh_token.or(access_token).or(id_token)
+    let credential_fingerprint = match auth_mode {
+        ImportAuthMode::ApiKey => secrets.api_key(),
+        ImportAuthMode::AgentIdentity => secrets.agent_private_key(),
+        _ => secrets
+            .refresh_token()
+            .or(secrets.access_token())
+            .or(secrets.id_token()),
     }
     .ok_or_else(|| {
         ImportIssue::new(
@@ -65,53 +70,28 @@ pub(super) fn stable_import_identity(
             "import item has no supported credential",
         )
     })?;
-    let identity_key = if !use_api_key {
-        chatgpt_token_identity_key(account_id, chatgpt_user_id, email).unwrap_or_else(|| {
-            sha256_hex(
-                "token-without-identity",
-                Some(credential_fingerprint),
-                base_url,
-            )
-        })
-    } else if let Some(identity_seed) = identity_seed.as_deref() {
-        sha256_hex(
-            &format!("api:{}:{identity_seed}", base_url.unwrap_or("default")),
-            None,
-            None,
+    let (identity_key, item_key) = if let Some(key) = known_key {
+        let key = scope_key(key);
+        (key.clone(), key)
+    } else {
+        let tag = if use_api_key {
+            "api-key-without-identity"
+        } else {
+            "token-without-identity"
+        };
+        (
+            scope_key(sha256_hex(tag, Some(credential_fingerprint), base_url)),
+            scope_key(sha256_hex(
+                &format!(
+                    "{}:{}:{}",
+                    source_file.unwrap_or("pasted"),
+                    ordinal,
+                    auth_mode.as_str()
+                ),
+                None,
+                None,
+            )),
         )
-    } else {
-        sha256_hex(
-            "api-key-without-identity",
-            Some(credential_fingerprint),
-            base_url,
-        )
-    };
-    let item_seed = identity_seed
-        .map(|identity_seed| {
-            if use_api_key {
-                format!("api:{}:{identity_seed}", base_url.unwrap_or("default"))
-            } else {
-                format!("account:{identity_seed}")
-            }
-        })
-        .unwrap_or_else(|| {
-            format!(
-                "{}:{}:{}",
-                source_file.unwrap_or("pasted"),
-                ordinal,
-                auth_mode.as_str()
-            )
-        });
-    let identity_key = if use_api_key {
-        identity_key
-    } else {
-        oauth_client_kind.scope_identity_key(&identity_key)
-    };
-    let item_key = sha256_hex(&item_seed, None, None);
-    let item_key = if use_api_key {
-        item_key
-    } else {
-        oauth_client_kind.scope_identity_key(&item_key)
     };
     let item_id = format!("import_{}", &item_key[..16]);
     Ok(ImportIdentity {

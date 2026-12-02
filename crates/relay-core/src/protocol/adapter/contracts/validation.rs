@@ -1,13 +1,13 @@
 //! Reject Responses controls that a bridged provider cannot represent.
 
-use super::{AdapterError, AdapterResult, request_tool_catalog};
+use super::{AdapterError, AdapterResult, ResponsesInput, request_tool_catalog};
 use crate::WireApi;
 use serde_json::Value;
 
 /// Responses context management cannot be translated into another protocol.
 /// Inspect only the control field and input item types, never text or nested
 /// tool payloads.
-fn validate_bridge_compaction(request: &Value) -> AdapterResult<()> {
+fn validate_bridge_compaction(request: &Value, input: ResponsesInput<'_>) -> AdapterResult<()> {
     let is_compaction = super::super::compaction::is_compaction_item;
     let configured = request
         .get("context_management")
@@ -17,13 +17,10 @@ fn validate_bridge_compaction(request: &Value) -> AdapterResult<()> {
             Value::Object(object_fields) => !object_fields.is_empty(),
             _ => true,
         });
-    let history = request
-        .get("input")
-        .is_some_and(|request_input| match request_input {
-            Value::Array(items) => items.iter().any(is_compaction),
-            Value::Object(_) => is_compaction(request_input),
-            _ => false,
-        });
+    let history = match input {
+        ResponsesInput::Other(value) => is_compaction(value),
+        _ => input.items().any(is_compaction),
+    };
     if configured || history {
         return Err(
             AdapterError::compaction_unsupported().with_parameter(if configured {
@@ -38,9 +35,10 @@ fn validate_bridge_compaction(request: &Value) -> AdapterResult<()> {
 
 pub(in crate::protocol::adapter) fn validate_responses_bridge_request(
     request: &Value,
+    input: ResponsesInput<'_>,
     upstream: WireApi,
-) -> AdapterResult<()> {
-    validate_bridge_compaction(request)?;
+) -> AdapterResult<Vec<Value>> {
+    validate_bridge_compaction(request, input)?;
     let request_object = request
         .as_object()
         .ok_or_else(AdapterError::invalid_request)?;
@@ -94,7 +92,7 @@ pub(in crate::protocol::adapter) fn validate_responses_bridge_request(
         .unwrap_or("request");
         return Err(AdapterError::parameter_unsupported_for(parameter));
     }
-    validate_responses_transport_controls(request)?;
+    validate_responses_transport_controls(request, input)?;
     for field_name in ["stream", "parallel_tool_calls"] {
         if request_object
             .get(field_name)
@@ -192,15 +190,17 @@ pub(in crate::protocol::adapter) fn validate_responses_bridge_request(
     {
         return Err(AdapterError::parameter_unsupported_for("reasoning"));
     }
-    if let Some(tools) = request_tool_catalog(request_object)? {
-        for tool in &tools {
-            validate_bridge_tool(tool)?;
-        }
+    let tools = request_tool_catalog(request_object.get("tools"), input)?.unwrap_or_default();
+    for tool in &tools {
+        validate_bridge_tool(tool)?;
     }
-    Ok(())
+    Ok(tools)
 }
 
-fn validate_responses_transport_controls(request: &Value) -> AdapterResult<()> {
+fn validate_responses_transport_controls(
+    request: &Value,
+    input: ResponsesInput<'_>,
+) -> AdapterResult<()> {
     // The cache key is consumed by Relay affinity. Client metadata is tracing
     // information for the receiving server, not model input or provider metadata.
     if let Some(metadata) = request
@@ -249,17 +249,11 @@ fn validate_responses_transport_controls(request: &Value) -> AdapterResult<()> {
     {
         return Err(AdapterError::parameter_unsupported_for("reasoning.summary"));
     }
-    if request
-        .get("input")
-        .and_then(Value::as_array)
-        .is_some_and(|input_items| {
-            input_items.iter().any(|input_item| {
-                input_item
-                    .get("encrypted_content")
-                    .is_some_and(|encrypted_content| !encrypted_content.is_null())
-            })
-        })
-    {
+    if input.items().any(|input_item| {
+        input_item
+            .get("encrypted_content")
+            .is_some_and(|encrypted_content| !encrypted_content.is_null())
+    }) {
         return Err(AdapterError::parameter_unsupported_for(
             "input.encrypted_content",
         ));

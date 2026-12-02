@@ -1,9 +1,10 @@
 use super::{
-    AccountModelsClient, MAX_BASIS_POINTS_ACCESS_BYTES, MAX_MODELS_RESPONSE_BYTES,
-    ModelDiscoveryFailure, ModelDiscoveryFailureCode,
+    AccountModelsClient, MAX_BASIS_POINTS_ACCESS_BYTES, ModelDiscoveryFailure,
+    ModelDiscoveryFailureCode,
 };
 use crate::{
     Error,
+    catalog::MAX_MODEL_CATALOG_BYTES,
     scheduler::refresh::http::{HttpClass, HttpSendError},
     transport::collect_limited,
 };
@@ -37,11 +38,9 @@ impl AccountModelsClient {
                     continue;
                 }
                 Err(error) => {
-                    return Err(ModelDiscoveryFailure::retryable(if error.is_timeout() {
-                        ModelDiscoveryFailureCode::Timeout
-                    } else {
-                        ModelDiscoveryFailureCode::Transport
-                    }));
+                    return Err(ModelDiscoveryFailure::retryable(
+                        ModelDiscoveryFailureCode::transport(error.is_timeout()),
+                    ));
                 }
             };
             let status = response.status();
@@ -52,7 +51,7 @@ impl AccountModelsClient {
                 if basis_points {
                     MAX_BASIS_POINTS_ACCESS_BYTES
                 } else {
-                    MAX_MODELS_RESPONSE_BYTES
+                    MAX_MODEL_CATALOG_BYTES
                 },
             )
             .await;
@@ -68,17 +67,12 @@ impl AccountModelsClient {
                     tokio::time::sleep(TRANSPORT_RETRY_DELAY).await;
                 }
                 Err(error) => {
-                    let mut failure = match error {
-                        Error::UpstreamBodyTooLarge => {
-                            ModelDiscoveryFailure::new(ModelDiscoveryFailureCode::ResponseTooLarge)
-                        }
-                        Error::Upstream(error) if error.is_timeout() => {
-                            ModelDiscoveryFailure::retryable(ModelDiscoveryFailureCode::Timeout)
-                        }
-                        _ => ModelDiscoveryFailure::retryable(ModelDiscoveryFailureCode::Transport),
-                    };
-                    failure.retry_after_ms = retry_after_ms;
-                    return Err(failure);
+                    let code = ModelDiscoveryFailureCode::from_body_error(&error);
+                    return Err(ModelDiscoveryFailure {
+                        retryable: code != ModelDiscoveryFailureCode::ResponseTooLarge,
+                        retry_after_ms,
+                        ..ModelDiscoveryFailure::new(code)
+                    });
                 }
             }
         }

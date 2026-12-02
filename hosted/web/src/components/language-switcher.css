@@ -1,0 +1,23 @@
+.language-switcher { --language-control-size: 40px; position: relative; display: inline-flex; justify-self: start; flex-shrink: 0; }
+.language-switcher .language-code { font-size: 12px; font-weight: 650; line-height: 1; }
+.landing .language-switcher .key-button.language-trigger { position: relative; display: inline-flex; align-items: center; justify-content: center; width: var(--language-control-size); min-width: var(--language-control-size); height: var(--language-control-size); min-height: var(--language-control-size); padding: 0; border: 1px solid transparent; border-radius: var(--radius-control); background: transparent; color: var(--secondary); box-shadow: none; cursor: pointer; transition: background-color 160ms ease; }
+.landing .language-switcher .key-button.language-trigger[aria-expanded="true"] { transform: none; border-color: transparent; background: var(--accent-soft, var(--subtle)); color: var(--accent); }
+.landing .language-switcher .key-button:focus-visible { background: var(--accent-soft, var(--subtle)); }
+@media (hover: hover) and (pointer: fine) {
+  .landing .language-switcher .key-button:not([aria-expanded="true"]):hover { background: var(--accent-soft, var(--subtle)); border-color: transparent; }
+}
+@media (max-width: 700px) {
+  .landing .language-switcher { --language-control-size: 44px; }
+}
+@media (max-width: 639px) {
+  .hosted-app .language-switcher { --language-control-size: 44px; }
+}
+@media (pointer: coarse) {
+  .language-switcher { --language-control-size: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .landing .language-switcher .key-button.language-trigger { transition: none; }
+}
+@media (forced-colors: active) {
+  .landing .language-switcher .key-button.language-trigger { border-color: ButtonText; }
+}

@@ -14,6 +14,9 @@ use std::sync::Arc;
 
 pub(crate) use crate::unix_time_ms as now_ms;
 pub(crate) use errors::{basis_points_transport_rejected, failure_category_affects_account_state};
+#[cfg(any(debug_assertions, test))]
+pub(crate) use request::siwc_probe_contexts;
+pub(crate) use streaming::NativeReplayCapture;
 
 mod auth;
 mod catalog;
@@ -21,15 +24,17 @@ mod compaction;
 mod continuation;
 mod errors;
 mod execution;
+pub mod hosted;
 mod images;
-mod messages;
+mod protocol_http;
 mod request;
 mod request_body;
 mod response;
 mod streaming;
+mod terminal;
 mod token_count;
 mod turn_state;
-mod websocket;
+pub(crate) mod websocket;
 
 /// Read-only cache accounting; report categories individually, separate from RSS.
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -106,7 +111,7 @@ pub async fn execute_account_wake(
     };
     let request = json!({
         "model": model_id,
-        "input": "Reply briefly.",
+        "input": "Say OK.",
         "stream": false,
         "store": false,
         "max_output_tokens": request.output_token_cap,
@@ -137,21 +142,15 @@ pub fn network_router(runtime: Arc<GatewayRuntime>, key_id: &'static str) -> Rou
         move |mut request: axum::extract::Request, next: axum::middleware::Next| {
             let runtime = runtime.clone();
             async move {
-                let key = runtime
-                    .authenticate(request.headers().get(axum::http::header::AUTHORIZATION))
-                    .or_else(|| {
-                        ["x-api-key", "x-goog-api-key"]
-                            .into_iter()
-                            .find_map(|header| {
-                                request
-                                    .headers()
-                                    .get(header)
-                                    .and_then(|value| value.to_str().ok())
-                                    .and_then(|secret| runtime.authenticate_secret(secret))
-                            })
-                    });
+                let protocol = network_request_protocol(
+                    request.method(),
+                    request.uri().path(),
+                    request.headers(),
+                );
+                let key = auth::authenticate_client(&runtime, request.headers(), protocol);
                 if !key.is_some_and(|key| key.id == key_id) {
-                    return auth::unauthorized();
+                    return protocol_http::native_error_response(protocol, auth::unauthorized())
+                        .await;
                 }
                 request.headers_mut().insert(
                     axum::http::header::HOST,
@@ -161,6 +160,28 @@ pub fn network_router(runtime: Arc<GatewayRuntime>, key_id: &'static str) -> Rou
             }
         },
     ))
+}
+
+fn network_request_protocol(
+    method: &axum::http::Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> crate::WireApi {
+    use crate::WireApi;
+    match path {
+        "/v1/messages" | "/v1/messages/count_tokens" => WireApi::Messages,
+        "/v1/interactions" | "/v1beta/interactions" => WireApi::GeminiInteractions,
+        "/v1beta/models" => WireApi::Gemini,
+        path if path.starts_with("/v1beta/models/")
+            || path.starts_with("/v1/models/") && *method == axum::http::Method::POST =>
+        {
+            WireApi::Gemini
+        }
+        path if path == "/v1/models" || path.starts_with("/v1/models/") => {
+            catalog::catalog_protocol(headers).unwrap_or(WireApi::Responses)
+        }
+        _ => WireApi::Responses,
+    }
 }
 
 #[cfg(test)]
@@ -217,6 +238,25 @@ mod network_access_tests {
                     }
                 );
             }
+            for path in ["/v1/interactions", "/v1beta/interactions"] {
+                // Valid auth must reach the request validator, not an upstream.
+                let rejection = client
+                    .post(format!("http://{address}{path}"))
+                    .header("host", "192.168.1.10")
+                    .header("x-goog-api-key", "synthetic-key")
+                    .json(&json!({"agent":"synthetic","input":"Hi"}))
+                    .send()
+                    .await
+                    .unwrap();
+                let (status, code) = if principal == "lan" {
+                    (StatusCode::BAD_REQUEST, "invalid_request")
+                } else {
+                    (StatusCode::UNAUTHORIZED, "authentication")
+                };
+                assert_eq!(rejection.status(), status);
+                let body: serde_json::Value = rejection.json().await.unwrap();
+                assert_eq!(body["error"]["code"], code);
+            }
             let missing = client
                 .get(format!("http://{address}/v1/models"))
                 .header("host", "192.168.1.10")
@@ -246,6 +286,7 @@ pub fn router(runtime: Arc<GatewayRuntime>) -> Router {
         .route("/v1/messages", post(messages))
         .route("/v1/messages/count_tokens", post(token_count::messages))
         .route("/v1beta/interactions", post(request::interactions))
+        .route("/v1/interactions", post(request::interactions))
         .route("/v1beta/models", get(catalog::gemini_models))
         .route(
             "/v1beta/models/{*model_action}",
@@ -280,7 +321,7 @@ async fn method_not_allowed() -> Response<Body> {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    pub(crate) fn basis_points_stream(body: &[u8]) -> Vec<u8> {
+    pub(crate) fn basis_points_stream(body: &serde_json::Value) -> Vec<u8> {
         super::execution::basis_points::synthetic_stream(body).expect("synthetic test response")
     }
     use crate::runtime::DefaultServiceTier;
@@ -295,6 +336,7 @@ pub(crate) mod test_support {
             candidate_id: Some("source".into()),
             account_id: None,
             account_token_generation: None,
+            account_token_revision: None,
             client_context_id: None,
             routing: None,
             requested_model: Some("model".into()),

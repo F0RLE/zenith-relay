@@ -1,9 +1,8 @@
 # Zenith Relay
 
-Relay connects an installed ChatGPT application, Claude Desktop, OpenCode,
-or another API client to your accounts and API sources. Use one source directly or build a
-pool that chooses an available connection for each request. Conversations
-and work with the model stay in your chosen application.
+Keep chatting in ChatGPT, Claude Desktop, OpenCode, or your usual API client.
+Relay connects it to one of your accounts or API sources. To have Relay choose
+an available connection for each request, group your sources in a pool.
 
 [Quick start](#quick-start) | [How Relay works](#how-relay-works) |
 [Overview](#1-overview) | [Connections](#2-connections) | [Pool](#3-pool) |
@@ -12,19 +11,18 @@ and work with the model stay in your chosen application.
 
 ## Quick start
 
-Install your client and have your account or provider API key ready.
+Install the client you want to use. You’ll need an account or a provider API key.
 
 ### Connect an application through the pool
 
 1. Select **Computer** mode.
 2. Add at least one connection:
    - account: **Connections → Accounts → Sign in**, choose **ChatGPT (SIWC)**
-     or **Excel / Basis Points** for text, then **Open sign-in window**;
+     or **Excel / Basis Points** for text, then **Open sign-in page** (or **Open sign-in window**);
    - API: **Connections → Sources → Add source**, select the service
      and enter its key.
-3. Open **Pool → Members → Add**. Select the saved connection and add it.
-   Skip this step if the connection is already a pool member.
-   Its card should appear in **Members**.
+3. Open **Pool → Members → Add**. Select the saved connection and add it if it
+   isn't already listed in **Members**.
 4. In **Pool → Model Rules**, check that the model you need is enabled.
    If it is missing, refresh the connection and check your access with
    the provider.
@@ -38,23 +36,8 @@ Install your client and have your account or provider API key ready.
 7. Select a model in the application and send a short request.
    Open **Usage → Requests** in Relay to see its result and selected member.
 
-Use **SIWC** or **Excel / BPS** for text and **Add to pool for images** for Codex.
-Experimental Codex text access requires **Settings → Pool data → Text models
-through Codex sign-in**. Read the warning and wait 10 seconds to confirm.
-Cancellation leaves settings intact; reopening restarts the countdown.
-The setting covers existing and future manually added Codex members.
-Disabling needs no confirmation and preserves accounts/images; degraded-route
-blocking is separate. This experimental route is not official OpenAI API access:
-errors, restrictions and lower availability/quality are possible. Requested
-model names do not prove actual model identity; Relay cannot guarantee it.
-
-The client badge selects the route. **Connect** reuses a matching saved connection
-or opens sign-in; ambiguous matches stop the switch. Each method keeps its own
-authorization and quota. Switching preserves sign-ins, **Notes** and
-weight/concurrency, but clears image-only opt-in. Finish active requests first
-and fix incompatible automation models: rules follow the selected route.
-Codex/BPS can use saved Notes for email/password/authenticator 2FA on all three
-OSes; new accounts, missing Notes and SIWC stay manual. See [Account sign-in](#account-sign-in).
+See [account sign-in and switching routes](#account-sign-in) or
+[image requests](#image-requests).
 
 Quick Setup saves mode, connection and client settings. Launch the client separately.
 Skip or repeat it via **Help → Repeat quick setup**. Claude Desktop needs Computer mode.
@@ -62,8 +45,8 @@ Skip or repeat it via **Help → Repeat quick setup**. Claude Desktop needs Comp
 ### Work without the pool
 
 - **Codex:** **Launch in ChatGPT** switches accounts using native credentials. SIWC/BPS use the pool only.
-- **API:** add a source in **Connections → Sources**, then **Launch** it
-  with your application.
+- **API:** add a source in **Connections → Sources**, then choose your
+  application via **… → Launch** on the card.
 
 Direct requests bypass rotation and the **Usage** log. Return to the pool
 through **Pool → Connect** in **Computer** mode.
@@ -85,11 +68,30 @@ A pooled request follows this path:
 | Mode | When to choose it |
 | --- | --- |
 | **Computer** | The pool and its API run on this computer. The usual starting point. |
-| **Relay Hosted** | In development. |
+| **Relay Hosted** | View saved connections and copy a compatible API source to a paired server. |
 
 In **Computer**, closing the window keeps Relay in the tray; quitting stops
 the local API and automations. Changing modes keeps the local API running and
 credentials on this device.
+
+Create an invitation in **Admin → Connections → Desktop → Paired devices**.
+Paste it into **Relay Hosted → Settings → Review server**. Check the address
+and installation ID, approve the code in the same invitation, then select
+**Check access** in Desktop Settings. Invitations last five minutes; access
+lasts 24 hours. **Forget on this computer** removes the local pairing.
+**Revoke access** on the server ends the grant immediately.
+
+For HTTPS servers, open **Copy API sources to the server** under Connections.
+Choose up to eight Responses sources and check the destination and routes.
+Paste the review text into **Admin → Connections → Desktop → Desktop source copy**.
+Approve each desired source with your passkey. Within ten minutes of approval,
+choose **Check server result** and **Copy to server** on that row in Desktop.
+
+The copy includes the source's assigned proxy and its authentication, or keeps
+the route direct. **Shared proxy** marks sources that keep the same proxy on the
+server. Your local connection is unchanged. The new connection is
+saved outside the server pool. If the result is unclear, check the same operation
+before clearing its local review.
 
 ### Install on macOS
 
@@ -117,14 +119,23 @@ weekly allowance from your requests. **All models** of the selected subscription
 is the default. Each account counts once; Plus and Pro are estimated separately.
 The model menu lists each name once. A selected model uses observations for that
 model only; mixed-model intervals remain in **All models**. Subscription and model
-menus appear only when there are alternatives; hover or focus a point for its date,
-amount and estimate range when available. Subscription comparisons use measured quota consumption.
+menus appear only when there are alternatives. Subscription comparisons use measured quota consumption.
 
 Measurements require at least 5% paired weekly consumption and fully priced usage.
-Collection runs in the background without provider requests. Linked Codex/BPS/SIWC
-routes count once; only Codex/BPS establish subscription quota.
-Prefer the last 24 hours; expire after 72 hours or reset. History lasts 30 days.
-Missing data makes gaps; resets and plan/price changes are separate events.
+Collection runs in the background without provider requests. Codex/BPS connections
+in the same workspace count once. To include SIWC requests in the estimate,
+link Excel or Codex for the same account and workspace as a quota reader.
+If you also use the subscription directly, turn on **Usage outside Relay** in
+the account menu under **Connections**. Relay keeps the percentage and reset time
+but skips dollar estimates for that subscription. Turn it off when requests go
+through Relay only; measurements start fresh.
+The amount above the chart uses current prices and prefers measurements from the
+last 24 hours. It expires 72 hours after the measurement started or at reset,
+whichever comes first. One line connects daily estimates in Week or Month and
+hourly estimates in Today. Periods without measurements have no points.
+Hover or focus a point for the measurement time, amount at the prices then
+(up to six decimal places), and range when available. A dash above the chart
+does not hide history.
 External use and delayed quota updates can bias estimates.
 
 **Today** covers 24 hours including the current hour; **Week**, 7 days;
@@ -137,8 +148,7 @@ enabled accounts/API sources; **Models**, the pool's published models.
 | **Token usage** | Input includes instructions/history/tools and cache reads/writes; output includes reported reasoning. Left axis: tokens; right: cache-hit %. |
 | **API equiv. used** | Estimated cost at API prices. Coverage depends on available prices. |
 | **Requests** | Requests per interval, including errors; individual outcomes are in **Usage**. |
-| **Generation speed** | Output tokens/s after the first token, excluding reported reasoning and initial waiting. |
-| **E2E speed** | Output tokens / full duration including initial waiting. |
+| **Performance** | **Generation speed**: output tokens/s after the first token, excluding reported reasoning. **Including wait time**: output tokens/s over the whole request. Click a label to toggle its line. |
 
 Purple dashes show **Cache hit rate**, the cached share of input. Headers summarize
 the period; speed is total tokens/time. Hover or focus for exact values.
@@ -157,57 +167,61 @@ the last value, marked stale.
 Save accounts, API sources, and proxies, and configure automations here.
 Account behavior settings are under **Access → Accounts**.
 
-<!-- relay:topic:sign-in -->
-
 ### Account sign-in
 
 Open **Connections → Accounts → Sign in** and choose a method:
 
-- **Codex** — switch the account used by the installed Codex client, manually or
-  through account automations. The client then uses that account directly.
-- **Excel / Basis Points (BPS)** — use the account in Relay's pool. Relay translates
-  requests and client tools into the Excel/BPS transport and returns the results
-  in the client's format.
-- **ChatGPT (SIWC)** — experimental pool access through the public Responses API,
-  with the user's permission to use their ChatGPT plan. It uses the protocol
-  directly, without the Excel/BPS tool bridge. SIWC is the more experimental
-  Relay integration; a shorter protocol path does not imply greater stability.
+<!-- relay:topic:sign-in -->
 
-Codex also supports linked SIWC quota display and explicit image-only pool
-membership. Text pool access requires separate consent in Settings. BPS and SIWC
-require manual pool admission and access checks for their own authorization.
+- **ChatGPT (SIWC)** is the standard sign-in method for the pool. Allow access to your ChatGPT plan when you sign in.
+- **Excel / Basis Points** lets you send requests through Excel and see the account's quota.
+- **Codex** lets you switch accounts in Codex. You may need a mobile number to sign in. SIWC and Excel don't normally require one.
 
-1. Select **Open sign-in window**.
-2. Sign in. Relay saves the account and closes the dialog.
+Under **Sign in to see quota** on the SIWC card, choose **Excel** or **Codex** and sign in to the same account.
+
+<!-- relay:topic-end:sign-in -->
+
+For Codex, see [image requests](#image-requests). BPS and SIWC require manual
+pool admission and access checks for their own authorization.
+
+1. In **Connections**, select the sign-in method. On Windows select **Open sign-in
+   page**. Right-click a field in Notes or on the sign-in page to edit text
+   without hiding the form. On macOS or Linux select **Open sign-in window**.
+2. Sign in: Relay saves the account and closes the dialog.
 3. Add the account to **Pool** manually when needed.
 
-Every method has **Copy sign-in link** for browser recovery on the same computer.
-Each Relay sign-in window starts with a fresh private browser session. Cookies
-and website storage are not reused on the next opening. Saved accounts, Notes
-and Relay settings are kept. An external browser manages its own session.
+To switch routes, finish active requests, select the client badge, and click
+**Connect**. Relay finds a matching saved connection or opens sign-in. Ambiguous
+matches stop the switch. Each method keeps its own authorization and quota.
+Switching preserves sign-ins, **Notes**, weight and concurrency but clears the
+image-only opt-in. Check automation model compatibility: rules follow the
+selected route. Codex/BPS can use saved **Notes** on all three OSes; new accounts,
+missing **Notes**, and SIWC require manual sign-in.
 
-**Notes** saves email, phone, password and 2FA with the account. A new-account
-draft survives folding, clears on cancellation, and does not autofill login forms.
+**Sign in with a proxy** uses the only compatible HTTP proxy or offers a choice.
+Right-click repeats the previous choice if available. Relay opens sign-in in a
+fresh private session. **Copy sign-in link** lets you continue in a browser on
+the same computer with its own session and proxy settings.
 
-The password/2FA **Copy** button copies the whole value without revealing it.
-For selected text, use **Ctrl+C** (**Cmd+C** on macOS) or the context menu.
+Copy the email, password or current 2FA code from **Notes**. Relay remembers
+whether Notes is expanded and saves them with the account. Switching methods,
+opening the form or choosing a proxy keeps the draft. Cancel clears it.
 
 For an existing **Excel / Basis Points** account, right-click **Sign-in required**
 to use saved email/password and optional authenticator 2FA. Left-click stays manual.
 This works on Windows, macOS and Linux with a fresh private session and the account's proxy.
 CAPTCHA, additional checks, consent, unfamiliar forms, errors or a 45-second limit
-reveal the window for manual continuation. **Open sign-in window** does so at any
-time. Email/SMS codes and social sign-in remain manual. Relay validates account
+leave the same page available for manual continuation. On Windows select
+**Sign in manually** to stop autofill; on macOS or Linux select
+**Open sign-in window**. Email/SMS codes and social sign-in remain manual. Relay validates account
 identity before saving; adding a route never reuses another client's grant.
 
-For SIWC, authorize plan usage during sign-in. Codex/BPS counters do not confirm SIWC limits.
 If SIWC confirms exhausted quota before generation, Relay cools that connection
 and selects the next eligible pool member. Once generation starts or execution
 is uncertain, the request is not replayed.
-Use the same account and method when signing in again.
+After changing your email, choose **Sign in again** on the original account card.
+Use the same method and workspace.
 The close button or Escape cancels sign-in before saving.
-
-<!-- relay:topic-end:sign-in -->
 
 ### Import, export, and account state
 
@@ -219,20 +233,40 @@ importing Codex, use **Add to pool for images** on its account card if wanted
 (**Add to pool** when text access is enabled).
 Free plans can be imported and added to the pool; actual access and quotas are
 determined by the provider, not the plan label.
-After a partial failure, you can retry only the failed records.
+Invalid records stay in the preview but cannot be imported. **Change source**
+discards the preview without importing. After a partial failure, retry only the failed records.
 
-Zenith preserves all three sign-in methods. SIWC supports only Zenith;
-sign in again after import before use. Existing SIWC connections are not
-overwritten. Do not run copied refresh tokens on two devices.
-BPS supports Zenith and Sub2API.
+Sub2API account exports also work with the API's `data` wrapper. From a 9Router
+JSON database export, Relay reads only Codex OAuth connections. If a CLIProxyAPI
+file has SIWC selected, sign in with ChatGPT (SIWC) in Relay.
 
-Cards show plan, quota, resets and state. **Refresh** requests current quota data
-from the provider. Linked Codex/BPS can supply missing SIWC displays and fresh
-rotation ranking. SIWC access depends on its authorization and own limits.
-Hover/focus shows source/time; amber means stale. Refresh reads
-that source without extra polling. Credits and quota have independent freshness
-windows. Rotation uses fresh credit observations;
-the last balance stays visible until a complete poll.
+In **Export**, check the sign-in methods to transfer. Zenith JSON includes
+their sign-in data and shared **Notes**: email, phone, password, and 2FA secret.
+The preview groups those methods and marks the one selected in the file.
+Unverified associations are saved as separate connections; link them in
+**Connections**. When reimporting a matching connection, **Fill in notes**
+only fills empty fields.
+
+Choose **Protect file with a password → Download .age**. Share the password
+separately. To import, drop the `.age` file into Desktop and enter its password.
+
+Excel / BPS transfers the session data present in the file and also supports
+Sub2API. For SIWC, use Zenith and sign in again on the new device. To include
+a separate note in a Zenith file, open **Package description**. Keep the file
+private and do not use the same refresh token on two devices.
+
+When signing in again, a hint below **Notes** can show a previous proxy
+sign-in or a country from a proxy check. It does not change the route.
+
+Cards and plan filters use the selected or a linked sign-in's plan. If SIWC
+has no quota readings, Relay shows fresh Excel/BPS quota or falls back to
+Codex. Confirmed BPS exhaustion pauses SIWC; BPS errors don't sign it out.
+**Refresh** rereads the linked quota. Hover or focus for the source and
+freshness. Credits age separately and remain visible until a complete read.
+
+Drag, scroll or use the arrow keys on **5 hours** or **Weekly** to set a limit
+in 1% steps. **100%** removes it; a quota reset keeps it. A capped account needs
+a fresh quota reading to accept requests.
 
 BPS cards also show token expiry (hover for date; `—` if unknown).
 A refresh token may renew access; a revoked session needs sign-in.
@@ -246,7 +280,10 @@ data stays, pool participation and background tasks stop. **Trash → Restore**
 returns it disabled and outside the pool; enable and add it separately.
 Right-click **Delete → Delete permanently** (or use the action below a Trash
 card), then confirm to irreversibly remove the account and sign-in data.
-Exports contain sign-in data: protect them like passwords, never attach them to reports.
+**Include account proxies** (Zenith or CLIProxyAPI) saves the addresses and
+credentials for the selected connections. CLIProxyAPI exports one Codex connection
+per file. On import, choose the file proxies (HTTP(S) with a port) or Relay’s
+settings. File proxies only apply to new accounts; existing routes stay unchanged.
 
 ### Account timezones
 
@@ -264,9 +301,11 @@ Dates, ordinary text, system timezone, and API-source requests stay unchanged.
 
 ### Proxies
 
-Proxies are optional. In **Connections → Proxies → Import**, add one address
-per line, then assign a proxy in the account's settings. You can also select
-a sign-in proxy using the lock in the sign-in dialog.
+In **Connections → Proxies → Import**, paste one address per line. Assign a
+proxy in the account settings or use the lock in the sign-in dialog.
+Use **⋯ → Export** for one proxy, or the toolbar for all or selected proxies.
+Download a `.txt` file or copy the list. Both include credentials in plain
+text and omit assignments. Paste the list into **Import** to use it again.
 
 **Test proxy** shows country/city and HTTPS-check time.
 Hover over the location for exit IP, timezone, and the saved check date.
@@ -297,12 +336,12 @@ when pool policy permits it; otherwise they remain unavailable.
 
 ### API sources
 
-1. Open **Connections → Sources → Add source**.
+1. Open **Connections → Sources** and select **+**.
 2. Select the service or **Custom API**, and enter a name, address, and provider
    key. **Get API key** opens the selected service's console.
 3. Save the source and check the discovered models. If the catalog did not
    load, check the address, key, and error on the card.
-4. Add the source to **Pool** or select **Launch** for a direct connection.
+4. Add the source to **Pool** or select **… → Launch** on the card for a direct connection.
 
 A preset fills in the address and request format. Obtain a key and check model
 access with your provider. For **Custom API**, use its specified address and format.
@@ -327,16 +366,32 @@ listed in the add-source dialog.
 In **Connections → Automations → Add automation**, choose an action, pool
 accounts, and a model if required. Actions can start a countdown after
 the primary quota recovers or request a reset when weekly quota is exhausted.
-Save the rule and enable its switch; its card shows the result.
-After saving or enabling it, Relay checks current quota. An already-full window
-is considered without waiting for another transition to 100% or repeating a wake
-in the same cycle.
+Automatic weekly resets are reserve capacity: Relay first uses fresh ordinary
+quota on other compatible pool accounts. Unknown capacity defers redemption.
+Reserve mode requires 0% remaining on the account's own seven-day window.
+An exhausted five-hour window alone does not spend a reset credit.
+An available reset nearing expiration may restore an exhausted week before the
+next quota check; an imminent natural weekly recovery takes precedence. Relay
+verifies recovery before another automatic reset. Manual reset remains available.
+A fresh subscription ending before natural weekly recovery can also release
+the reserve while its matching automatic reset rule is enabled.
+For linked connections, one native reader checks and redeems resets for the
+selected pool member. That reader can remain outside the pool.
+For an explicit quota threshold, choose **Reset timing → At a quota threshold**
+and enter the remaining weekly percentage. This option is off by default.
+0 or blank means exhausted only; a full quota never triggers a reset, even at
+100%. Primary and model-specific limits do not trigger it. Both modes need
+up-to-date weekly quota data and the date of the next reset. If the result is
+unclear, Relay waits for confirmation that the quota recovered. Once a threshold
+reset is confirmed, Relay won't repeat it before the original weekly reset date.
+Enable the rule to check quota, including windows that are already full.
+Relay starts the countdown with a short request to the selected account.
+For SIWC, a linked Excel or Codex connection checks quota. See the rule list
+for the result.
 If the selected model is no longer available for the accounts, edit the rule
 and choose another. Relay keeps your selection without replacing it automatically.
 
-Starting the countdown sends a request and may use quota. A reset requires
-support from the provider. Automations use your subscription allowance and run
-automatically while Relay runs.
+Automations use your subscription allowance and run while Relay runs.
 
 ### Saved account recovery
 
@@ -344,7 +399,7 @@ Saved personal-server settings now open **Computer**. Server credentials and
 inactive local recovery records are preserved. Stop the old server's use of an
 account before choosing **Recover local account**. Recovery uses the local copy;
 the account stays disabled and outside the pool until you explicitly enable it.
-**Relay Hosted** is a separate service in development. To share this computer's
+**Relay Hosted** pairs with a separate installation. To share this computer's
 pool, enable **Access → Local API → Allow local network access**.
 
 ## 3. Pool
@@ -354,8 +409,6 @@ pool, enable **Access → Local API → Allow local network access**.
 **Members** contains SIWC connections with plan-use consent, eligible BPS connections, and
 API sources added to the pool. In **Connections**, use **Add to pool** on a
 saved account or the bulk action; addition is immediate without an account-kind warning.
-Cards show which members are in rotation, waiting for quota, disabled,
-or unavailable. **Next candidate** previews the choice for the current pool state.
 
 Select members with the button on each card, or use the checkbox above the cards
 to select the entire pool. The same toolbar then offers refresh, enable, disable
@@ -367,12 +420,9 @@ failure, selection is retained and cards show the persisted state.
 
 <!-- relay:topic:pool-rotation -->
 
-Cards follow the scheduler's current preference, left-to-right then down, without
-highlighting. Ready candidates come before waits, unavailable and disabled
-members; timed waits use retry order. If model/protocol routes disagree, the
-remaining cards use fresh limiting quota, then usable provider credits in automatic
-mode, or saved order otherwise. Selection accounts for model, load and session
-ownership. The view reflects current rotation state; ongoing requests retain their member.
+Cards run left-to-right, then down: active, ready, waiting, unavailable and disabled.
+**Next candidate** previews a new request only when routes agree. Selection depends
+on model, protocol, load and session ownership.
 
 In **Pool rotation settings**, **How pool rotation works** opens this Help
 without closing your settings.
@@ -380,13 +430,37 @@ without closing your settings.
 #### Modes
 
 - **Automatic:** balances load, fresh quota/credits and request shares.
-  Quota-based switching needs a lead of at least 5 percentage points, or 10
-  for the primary prompt-cache connection while its quota is fresh and positive.
+  New independent requests prefer ready SIWC members marked “Plan not provided.”
+  A plan from a linked Excel or Codex connection counts.
+  A warm chat stays on its primary connection while fresh remaining quota is
+  above 10%, even if another member has more. At 10% or below, quota-based
+  switching needs an alternative with at least 10 percentage points more.
+  For SIWC with a linked quota estimate, the threshold is 2%;
+  the replacement still needs a 10-point lead. A missing or stale estimate does
+  not move the chat. The same rule protects a warm backup while the primary is
+  quota- or rate-limited.
+  Other quota comparisons keep the 5-point margin.
   Availability and concurrency limits still apply.
+  Speed affects selection after 20 measured successful requests per member and
+  route within ten minutes.
+  Next in priority is the nearest at-risk subscription group:
+  up to 3 days remaining, over 3 through 6, and subsequent three-day bands.
+  Relay skips a group of near-empty SIWC members only if the selected replacement
+  has at least 10 percentage points more quota than each of them.
+  Within the group, load and bounded request shares distribute work fairly.
+  Fresh reset counts add urgency only while the matching weekly reset rule is
+  enabled. Fresh dates determine group order; resets change shares within a group.
+  Existing cache-affinity rules stay intact; stale dates provide no boost.
+  Actual usage still depends on demand.
+- **Expiring first:** new independent requests prefer the eligible subscription
+  with the earliest fresh expiry date, including within the same three-day band.
+  Existing conversations keep their warm connection and quota safeguards. When
+  expiry dates are unavailable, Relay uses normal adaptive selection.
 - **Round robin:** independent requests cycle through available members in
   saved order. **Use custom request shares** enables weighted distribution.
 - **Primary & reserve:** the first compatible available member handles requests;
   later members are reserves when earlier ones are unavailable or full.
+  Reserve API requests may spend their balance.
 
 Reorder members by dragging or using the arrows. All modes skip incompatible
 models, unavailable members, and members at their concurrency limit.
@@ -396,24 +470,19 @@ protocol-owned conversations and different route availability affect distributio
 **Unlimited** (0) removes Relay's additional limit; provider limits still apply.
 Changes save automatically.
 
-#### Presets
-
-Three buttons apply a ready-made setup in one click:
-
-- **Recommended:** automatic selection by load and available resources.
-- **Even distribution:** independent requests cycle in the saved order.
-- **Accounts → API:** primary/reserve routing with accounts before API sources.
-  The order inside each group is preserved. Reserve API requests may spend
-  their balance.
-
-Presets reset shares to 1 and extra limits to 0. Strategy-only changes keep
-both. Manual overrides show **Custom**.
+Changing strategies preserves member order, request shares and concurrency limits.
 Switching strategies does not restart applications or the gateway, interrupt
 active requests, clear cooldowns, or move an opaque continuation to another account.
 
 <!-- relay:topic-end:pool-rotation -->
 
 ### Failures and retries
+
+With **Wait for route recovery** enabled, temporary throttling or model-capacity
+refusals first wait for the same member, using provider cooldowns and increasing
+retry delays. This preference lasts up to 30 seconds within the request's remaining
+send and wait limits. After that, normal route and continuation rules apply;
+SIWC temporary failures do not authorize switching to another account.
 
 The pool may select another member after a refusal before generation.
 A started or uncertain request is not automatically replayed on another account.
@@ -456,6 +525,9 @@ use actual tier/input size; missing prices show `—`, without Standard fallback
 
 Relay prefers the provider's price, then the reference catalog; a manual
 price is a fallback. Cache fields set read and write prices.
+Account cards combine lifetime usage across linked Codex, Excel/BPS and SIWC
+connections, with amounts by sign-in method below the total. Switching methods
+or signing in again preserves their retained usage; pool totals count it once.
 **Purchase cost, USD** estimates lifetime payback. **Weekly remaining** uses shared
 workload calibration, not cash; linked routes count once. Hover for details.
 Catalog updates revalue recent measurements in the background without consuming
@@ -465,6 +537,7 @@ quota. Missing or expired evidence shows `—`.
 Use **Configuration preset** to save settings or import them with a preview
 of changes. A preset contains pool, model, and price rules; it does not include
 accounts, keys, quota, or request history.
+The preset checks proxy bindings without transferring them; a different route stops the import.
 
 ## 4. Access
 
@@ -513,6 +586,16 @@ address needs updating.
 becomes available again. The client can cancel the wait.
 This does not fix a wrong key, an invalid format, or a response already started.
 
+**New OpenAI models:** use enabled IDs from `/v1/models`, not just names from
+public announcements. Some models support Chat Completions for text but require
+a Responses upstream for tools. Keep **Request format** on **Automatic**, or select
+a compatible Responses route; changing format does not grant model access or
+missing capabilities. See the [migration requirements](../../../.agents/skills/relay-protocol-adapters/references/contracts.md#openai-model-migrations).
+
+SIWC automatically omits client output-token caps, which its preview API does not
+support. The provider sets the response bound, so answers may exceed the requested
+cap and use more quota. Other routes retain their existing limit handling.
+
 **Paths for manual setup**
 
 | Format | Path from the server root |
@@ -522,18 +605,72 @@ This does not fix a wrong key, an invalid format, or a response already started.
 | Chat Completions | `/v1/chat/completions` |
 | Anthropic Messages | `/v1/messages` |
 | Gemini | `/v1beta/models/{model}:generateContent` |
-| Gemini Interactions, native API sources only | `/v1beta/interactions` |
+| Gemini Interactions | `/v1beta/interactions` |
 
 Streaming Gemini uses `/v1beta/models/{model}:streamGenerateContent?alt=sse`.
 
-Interactions needs an explicit API source (e.g. `/v1beta/interactions`), not just
-Gemini support. Use the server root without `/v1`; `stream: true` enables SSE.
-Continuation requires the original local key, model and source; unknown IDs fail.
-This native endpoint provides no foreign conversion, account login, agents,
-background execution or retrieval. Tools and images depend on the member/format;
-unsupported conversions fail. Realtime and audio/video conversion are unavailable.
+For Interactions, use the server root without `/v1`; `stream: true` enables SSE.
+Relay converts between Interactions and the other four generation formats.
+Native forwarding requires a source configured for Interactions, not just
+GenerateContent. `previous_interaction_id` needs the original key, model and
+route; `store: false` does not save continuation state. Provider-hosted tools
+stay native. Agents, background runs and retrieval are unavailable.
+
+**Anthropic Message Threads (Desktop)**
+
+Use a native Messages route that supports Message Threads. On both turns, send
+the following request to your local API with its key:
+
+```http
+POST /v1/messages?beta=true
+Authorization: Bearer YOUR_LOCAL_KEY
+Content-Type: application/json
+anthropic-version: 2026-10-21
+anthropic-beta: message-threads-2026-08-12
+```
+
+Create a thread with the current history. Send `system` and `tools` here if needed.
+
+```json
+{
+  "model": "YOUR_MODEL_ID",
+  "max_tokens": 256,
+  "thread": {"type": "create"},
+  "messages": [{"role": "user", "content": "Reply with OK."}]
+}
+```
+
+Continue from the last reply's `id` (in SSE, wait for `message_stop`). Send only the new messages;
+omit `system` and `tools`. Keep the same key and fixed fields, including `model`,
+the `anthropic-beta` set, and top-level `cache_control`.
+
+```json
+{
+  "model": "YOUR_MODEL_ID",
+  "max_tokens": 256,
+  "thread": {"type": "continue", "previous_message_id": "PREVIOUS_MESSAGE_ID"},
+  "messages": [{"role": "user", "content": "What did you just say?"}]
+}
+```
+
+Relay keeps the route binding in memory for up to five minutes. On
+`404 thread_not_found`, create a new thread with the full client-side history,
+without old `cache_control` breakpoints in messages. Smaller requests do not
+guarantee cache hits or lower charges.
 
 ### Applications
+
+**Request format** sets the format Relay uses to send requests to the model provider.
+Each application has its own setting.
+**Automatic** keeps native-first routing. A manual choice uses only compatible
+pool routes; unavailable formats are not offered, and requests do not silently
+fall back to another format. Use the model's native protocol when the client
+supports it. Conversion can resend history and see fewer provider cache hits.
+Rotation still distributes work among eligible members.
+Saving does not restart the client. Retained continuations keep their route;
+new requests without retained ownership use the new setting. If prompted,
+reconnect the application to the pool to replace its old shared connection.
+Direct provider connections, image generation, and HTTP/WebSocket are separate.
 
 In **Access → Applications**, select a client, choose its **Application path**
 with the folder button or enter an absolute path, then **Save**. Use the desktop
@@ -541,6 +678,11 @@ with the folder button or enter an absolute path, then **Save**. Use the desktop
 configuration folders are invalid. Clear and save to restore automatic discovery.
 Saving only stores the local path; it neither connects nor launches the client.
 Paths stay out of pool presets.
+
+Under the path, **Connection** lets you select a saved connection for the app
+regardless of how you sign in. **As usual** keeps the app's network settings.
+Fully close the app and open it from Relay to apply a change; local pool access
+stays direct. ChatGPT and Claude Desktop need a connection without a password.
 
 Launch priority: saved path → `OPENCODE_BIN` / `CLAUDE_DESKTOP_BIN` → discovery.
 Fix or clear an invalid override; Relay never silently substitutes an installation.
@@ -610,16 +752,20 @@ converted return an error. `Claude-3p/configLibrary` is the profile directory,
 not an executable path. Do not share its Relay profile: it contains a pool key.
 
 Use [Recovery](#6-recovery) to undo attachment. Newer manual selections and
-edited profiles are preserved. If a recovery record was lost, reconnect can
-reclaim an exactly matching Relay profile, but cannot recover an unknown previous
-selection; restore then leaves that selection unset.
+edited profiles are preserved. You can edit client settings outside Relay:
+background refresh skips external profile edits, and explicit reconnect preserves
+unrelated preferences. A renamed profile or a deleted previous selection does not
+block recovery. If a recovery record was lost, reconnect verifies the current
+gateway and model identities; it cannot recover an unknown previous selection,
+so restore leaves that selection unset.
 
 #### OpenCode
 
-Connect through **Pool → Connect → OpenCode** or **Launch** on an individual
-API source. Additional OpenCode settings under **Access** currently show
-**In development**. This does not prevent connecting the client.
-Use **Recovery** to restore its saved configuration.
+Use OpenCode 2.x. Choose **Pool → Connect → OpenCode** for the pool, or
+**… → Launch** on an API source to use it directly. If you already connected
+OpenCode with an older Relay build, reconnect once. Relay replaces its own
+entries and keeps your other providers. Manage the saved config in
+[Recovery](#6-recovery).
 
 ### Accounts
 
@@ -632,31 +778,29 @@ ID such as `degrade2`. Dated versions of the same model are accepted.
 
 ## 5. Usage
 
-Filter local pool requests by period, status, model or member; open a row in
-**Sends** or **Errors**. **24 hours** is a rolling period. Pages hold up to 50
-records. **More filters** adds protocol, transport, error category and request ID;
-its **Reset** clears only that group.
+Filter the list by period, status, model or pool member. Choose **Failed** to
+see errors. **More filters** adds protocol, transport, error category and request
+ID. **24 hours** is a rolling period. Pages hold up to 50 records.
 
-Details show status, timing, cost, tokens, tools and copyable provider errors.
-**Technical details** adds IDs, route, transport and requested/sent/provider-declared
-model names. A provider-declared name is not independent identity verification.
+Details show the outcome, timing, cost and tokens. **Input from cache** is the
+share of input tokens the provider reported as cached for that send. No valid
+pair of counts means no percentage. **Tokens and cost** lists each component
+and its API-price equivalent. **Request parameters and IDs** includes the protocol,
+connection choice, model differences and copyable IDs. If the provider reports
+cache storage, its default and the writes for each duration appear there separately.
 `≈` marks an API-price estimate; `—` marks missing data, distinct from zero.
 
-**Sends** counts calls, retries and tool lookups; **Client requests** counts final
-outcomes once. Timings start with the client request. Cache tokens are included in
+The list includes retries and tool lookups; **Client requests** counts each final
+outcome once. Timings start with the client request. Cache tokens are included in
 input, reasoning in output. Logs exclude request/response text and secrets.
 
-**Cache retention (estimate)** starts at the latest observed read/write for the
-same chat, connection and upstream model. Misses do not renew it; expiry does not
-prove eviction. Unknown TTL remains unknown; mixed TTLs belong to separate prefixes.
-Use the route's observed retention, not another service's advertised TTL.
+Cache reads and writes are different; paid writes can cost more than ordinary
+input. Compare total cost, not only hit rate. HTTP versus WebSocket alone does
+not determine cache reuse. Keep earlier instructions, tools and history unchanged
+and append new turns; transport-specific route requirements still apply.
 
-**Technical details → Context** compares JSON bytes, including instructions,
-history and tools; cache hits still occupy context. BPS can add unobserved context.
-[BPS catalog lookup](../../project/BASIS_POINTS.md) describes on-demand schemas.
-Structural differences alone do not establish a cache-miss cause.
-
-**Save diagnostics** exports redacted JSON locally. TTFT comparisons use recorded
+**Save diagnostics** exports redacted JSON locally, including recorded routing,
+context comparisons and transport timings. TTFT comparisons use recorded
 single-send requests on the same route, grouped by effective reasoning. They show
 sample counts, median, p95 when sufficient, input/cache sizes and missing data.
 
@@ -667,17 +811,31 @@ seconds; unset, zero or invalid disables it. Bodies, BPS and native WS are exclu
 disables the account. Check the client outcome before retrying; increase the limit
 or disable it for slow sources.
 
+For a longer image-only header wait, also set
+`ZENITH_RELAY_IMAGE_HEADERS_TIMEOUT_SECONDS` to 1–1800 seconds. It extends the
+enabled general limit for image generation/edits and Responses requests that
+allow the native image-generation tool; a shorter or invalid value keeps the
+general limit. It does not enable a timeout by itself or limit an active stream.
+
 ### Image requests
 
-Select Codex in **Connections → Accounts → Add to pool for images**, or its
-**Images only** row in **Pool → Add member**. Sign-in alone does not add it.
-Relay must run, not the Codex application. This image route does not serve text;
-Codex text access requires the separate opt-in in Settings.
+Use an image-capable API source or select Codex in **Connections → Accounts →
+Add to pool for images**, or its **Images only** row in **Pool → Add member**.
+Sign-in alone does not add it. Relay must run, not the Codex application.
+Codex text access has a [separate setting](#text-models-through-codex-sign-in).
 
 Use `/v1/images/generations` or `/v1/images/edits`, the local API key and an
 image model from `/v1/models`. Native ChatGPT/Codex uses no extra text-model
-call; Excel/BPS and subscription-sharing connections are unsupported. Provider
-access and limits, not plan names, decide availability.
+call; Excel/BPS and subscription-sharing connections are unsupported. The
+provider determines access and limits. Relay hides image models for known Free
+Codex plans, not for unknown plans. If no other models are available, the
+connection can't be added to the pool; existing members can still be removed.
+The provider restriction appears in the API response, not on the card.
+
+A full main Codex quota does not prove unlimited images. Image-only connections
+show no weekly remaining-value forecast from other accounts' text usage. Actual
+image usage, API-equivalent cost and payback remain visible; enabling Codex text
+access restores a text forecast, not an image allowance.
 
 Edits accept JSON image URLs/data URLs or multipart files and masks; limit:
 128 MiB. `stream: true` returns partial/completed base64 images; nonstreaming
@@ -702,8 +860,15 @@ but shared connection settings can affect them too. Model selections change when
 the route changes. Credentials come from the file or standard OS
 keyring; an unavailable store requires recovery. Explicit restore returns the saved
 sign-in; automatic attachment undo preserves newer manual sign-ins.
+If the connection changes during capture, finish editing and create the snapshot
+again. An unused fallback file does not replace the selected keyring sign-in.
 
-**OpenCode** keeps one snapshot, consumed on restoration.
+**OpenCode** keeps one snapshot, consumed after successful restoration. Restore
+works after connection edits outside Relay and keeps newer preferences and other
+providers. A missing config is recreated from the snapshot. Invalid files leave
+the snapshot available for recovery. If Relay detects a file change during
+restoration, it reports a conflict and keeps the recovery data; finish editing
+and retry.
 
 **Claude Desktop** keeps one original recovery point. Restoration works with
 the API stopped. For an attached profile, Relay validates files, closes Desktop
@@ -738,6 +903,18 @@ without debug mode; detailed operations require it.
 after safely restoring client settings. If recovery is not possible,
 the deletion does not proceed. For an ordinary connection error, try the
 checks below first; a reset is not reauthentication.
+
+### Text models through Codex sign-in
+
+In **Settings → Pool data → Text models through Codex sign-in**, read the warning
+and wait 10 seconds to confirm. Canceling leaves settings intact; reopening
+restarts the countdown. This applies to current and future Codex members added
+manually. Turn it off immediately without removing accounts or image access.
+Blocking degraded routes is a separate setting.
+
+This experimental route is not official OpenAI API access. Errors, restrictions,
+and lower availability or quality are possible. The requested model name does
+not confirm which model served the request.
 
 ## 8. Errors
 
@@ -797,17 +974,22 @@ such as 429, explains why. More retries do not replenish quota.
 | Code or message | Cause | Action |
 | --- | --- | --- |
 | `upstream_quota_exhausted`, `insufficient_quota`, `quota_exhausted` · 429 | The provider confirmed exhausted quota, credits, or a spending cap. | For accounts, wait for the quota window or use an available reset. For APIs, check wallet and key spending limits in the provider dashboard. Add a compatible reserve; refreshing statistics does not replenish quota. |
-| `upstream_rate_limited`, `rate_limit_exceeded` · 429 | Provider request, concurrency or tokens-per-minute (TPM) limit; the message may say `Request too large`. | Respect the stated delay; reduce simultaneous tasks or request tokens. That wording alone does not prove context overflow or a terminal 413. Avoid immediate retry loops. |
+| `upstream_rate_limited`, `rate_limit_exceeded` · 429 | The provider limited request frequency, simultaneous requests, or tokens per minute (TPM). | Wait for the stated delay before retrying. Send fewer requests at once or shorten the request. On a 429, `Request too large` alone does not mean the context is full or the provider returned a 413. |
 | `upstream_turn_rate_limited`, `turn_rate_limit_exceeded` · 429 | The current conversation turn reached a rate limit. | Wait for the stated delay before continuing. This error alone does not require another login or account; Relay does not rotate the pool or pause the whole account. |
+| `upstream_session_budget_exceeded`, `budget_reached` · 400 | The provider reports that this session's budget is reached. | Start a new session or adjust its budget. Relay ends the request without retrying, rotating or pausing the account. |
 | `upstream_usage_not_included`, `usage_not_included` · 403 | The plan does not include this capability. | Choose an entitled model or connection. A normal quota reset does not grant a new capability. |
 | `upstream_siwc_not_eligible`, `subscription_sharing_user_not_eligible` · 403 | SIWC is unavailable for this user, workspace or policy. | Check SIWC eligibility and plan-use permission. Relay does not rotate accounts for this refusal. |
 | `upstream_unauthorized` · `invalid_api_key` from a provider | The provider rejected authentication. | Update an external API key in **Connections**, then refresh models. BPS with a saved refresh token renews access before the next request; the failed generation is not repeated automatically. Follow the account's recovery hint and sign in again when refresh is no longer possible. Changing the pool key does not fix provider authorization. |
 | `upstream_account_disabled`, `account_deactivated` · 403 | An account, workspace, or project is disabled. | Check its provider dashboard and restore access through that provider. Use another permitted member while it is unavailable. |
 | `upstream_account_verification_required`, `account_verification_required` | The provider requires account verification. | Complete it on the provider website, then refresh sign-in and account data. See [BPS sign-in requirements](#account-sign-in). |
-| `upstream_forbidden`, `permission_denied` · 403 | The account or key lacks permission for the operation. | Check project, key, and model permissions. Reading a model list does not prove inference access. |
+| `upstream_forbidden`, `permission_denied` · 403 | The account or key lacks permission for this operation. | Check project, key, and model permissions with the provider. You may be able to list a model without having permission to send it requests. |
+| `upstream_invalid_workspace`, `invalid_workspace_selected` · 403 | The selected upstream workspace is invalid. | Select a valid workspace or sign in again. Relay ends this request without rotating accounts or applying a cooldown. |
+| `upstream_access_program_invalid`, `invalid_access_program`, `unsupported_access_program` · 400 | The selected access program cannot be used with this model. | Choose a supported model/program combination. Relay does not downgrade the requested mode or rotate accounts. |
+| `upstream_access_program_not_enabled`, `access_program_not_enabled` · 403 | The selected access program is not enabled. | Check program availability for the selected account and model. This request refusal does not invalidate the account or apply a cooldown. |
 | `upstream_region_unsupported`, `unsupported_country_region_territory` | The provider does not serve the connection's region. | Check the provider's supported regions and permitted network configuration. Use a connection available in your region. |
 | `upstream_edge_challenge`, `edge_security_challenge` | Edge security, including Cloudflare 1010, blocked API access. | Check the API address, proxy and provider access. Signing in again does not resolve this block. |
 | `upstream_model_not_found` · provider `model_not_found` | This provider does not expose the requested model ID. | Refresh this source's models and verify key access. Remove an obsolete permission or select an actual available ID. |
+| `upstream_protocol_unavailable` | No compatible route uses this application's selected upstream protocol. | Choose Automatic in Access → Applications or enable a compatible route. Relay does not silently change the selected format. |
 | `upstream_route_degraded`, `route_degraded` | The ChatGPT response reports a different model or an internal downgrade id such as `degrade2`. | With Reject model substitution enabled under Access → Accounts, Relay rejects it in JSON, SSE (including response.created) and WebSocket. A pre-generation refusal can rotate; generated or delivered output is never replayed. Dated snapshots of the same model are allowed. The account pauses briefly. This checks reported identity, not quality. |
 | `upstream_model_unavailable`, `model_not_available` · 403/503 | The model is temporarily unavailable, including Basis Points `Model access has changed`. | The route pauses this model on the member. BPS `basispoints_model_access_changed` and `model_not_allowed` pause its canonical model and aliases for 30 minutes. The failed request ends without another account or a transport change. This is not exhausted quota. |
 | `upstream_model_unsupported`, `model_not_supported` | The selected provider path does not support this model. | Refresh the source catalog and verify the model ID, API address, key permissions, and provider support. Relay will use another compatible member when one is available. |
@@ -857,6 +1039,7 @@ such as 429, explains why. More retries do not replenish quota.
 
 | Code or message | Cause | Action |
 | --- | --- | --- |
+| `siwc_websocket_required` | SIWC text generation requires an upstream WebSocket route. | Update Relay and check that the SIWC endpoint and assigned proxy support WebSockets. HTTP clients can still connect to Relay; the upstream text route requires WebSocket. Image endpoints keep their existing transport. |
 | `upstream_transport_connect`, `upstream_transport_request`, `upstream_transport` | The provider connection could not be established or executed. | Check the API address, DNS, internet, certificate, and assigned proxy, then test the connection. Do not disable TLS verification to bypass an error. |
 | `upstream_transport_timeout`, `upstream_request_timeout`, `request_timeout`, `upstream_gateway_timeout`, `gateway_timeout` · 408 / 504 | A timeout expired; local WebSocket also waits for initial `response.create`. | Check latency, proxy, and service health. Reconnect a stuck client and retry after a pause. |
 | `upstream_transport_body`, `upstream_body`, `upstream_error` | Request/response body transfer failed. | Check network/proxy stability. After output starts, retry is the client's decision; Relay does not combine answers from different members. |
@@ -868,14 +1051,14 @@ such as 429, explains why. More retries do not replenish quota.
 | `upstream_stream`, `stream_error`, `upstream_terminal` | A provider error event ended the stream. | Follow the embedded provider code in request details. Initial HTTP 200 does not prove successful completion. |
 | `http_headers_timeout` · 504 | The optional Relay native HTTP deadline expired before response headers; upstream execution may have started. | Check the client outcome before manually resending. Increase or unset `ZENITH_RELAY_HTTP_HEADERS_TIMEOUT_SECONDS` for slow sources. No automatic replay or account penalty occurs. |
 | `http_send_start_timeout` · 504 | HTTP/3 startup exceeded 10 seconds, not a generation timeout. | Check connectivity and the client outcome before resending. Later requests temporarily use TCP; no automatic replay or account penalty. To disable HTTP/3, restart with `ZENITH_RELAY_HTTP3=0`. |
-| `stream_invalid` | Invalid stream event. | Report the request ID and `relay_stream_parser` diagnostics from request details: category, position and frame sizes, without content. For missing diagnostics, reproduce on the current build. |
+| `stream_invalid` | Invalid stream event. | Share the request ID and the `relay_stream_parser` entry from the diagnostic export. |
 | `stream_incomplete`, `upstream_websocket_closed`, `upstream_websocket` | The connection ended before completion. | Check network and proxy timeouts. Retry the unfinished step from the client; a partial answer is not a completed answer. |
 | `stream_first_output_timeout`, `stream_idle_timeout`, `websocket_idle_timeout`, `stream_semantic_timeout` | Legacy/external timeout; current Relay does not time out active generation. | Update Relay, check provider/proxy limits, or cancel a stuck request in the client. |
 | `stream_event_too_large` | A WebSocket frame exceeded Relay's 64 MiB frame limit. | Shorten that turn or use HTTP streaming. For a small request, verify the API and report its error ID. |
 | `upstream_websocket_unsupported`, `websocket_not_supported` | The provider cannot use WebSocket. | Use HTTP streaming. If automatic fallback fails, disable **Access → Applications → ChatGPT → WebSocket for ChatGPT** and reconnect the client. |
 | `upstream_websocket_slow_handshake`, `websocket_slow_handshake` | The optional initial WebSocket connection took too long; no generation was sent over it. | Relay can use HTTP before sending the request, without penalizing the account. If this repeats, check connection and proxy latency. |
 | `upstream_websocket_handshake_rejected`, `websocket_handshake_rejected` | The upstream relay's internal WS connection returned 403, not an account-authentication failure. | Check endpoint/proxy permissions. No automatic replay or HTTP downgrade. |
-| `upstream_websocket_connection_limit`, `websocket_connection_limit_reached` | Too many provider connections. | Close unused connections, reduce concurrent tasks, and wait for the stated pause. |
+| `upstream_websocket_connection_limit`, `websocket_connection_limit_reached` | The WebSocket reached its lifetime limit. | Open a new connection. Do not resend an interrupted request if its outcome is unknown. |
 | `client_cancelled`, `upstream_cancelled` | The client or provider cancelled the request. | Nothing is needed for intentional cancellation. Otherwise check application/connection closure and retry the unfinished request. |
 | `response_incomplete` | The answer ended incomplete, for example at an output limit. | Inspect the finish reason. Increase a supported output limit, reduce the task, or request continuation with retained history. |
 
@@ -902,7 +1085,6 @@ such as 429, explains why. More retries do not replenish quota.
 
 | Code or message | Cause | Action |
 | --- | --- | --- |
-| `basis_points_free_account_unsupported` | A historical local Free-plan restriction, removed from current sign-in, import, and pool execution. | Refresh account data or recreate an old import preview. Actual provider access and quota checks still apply. |
 | `quota_unauthorized`, `models_unauthorized`, `models_invalid_access_token`, `subscription_unauthorized`, `subscription_access_token_invalid` | Monitoring authentication was rejected. | Refresh account sign-in and check its data again. |
 | `models_forbidden` | The model-list request returned HTTP 403; this alone does not prove an account block. | Verify model access separately. Initial sign-in and refresh preserve this error without blocking an otherwise healthy account. |
 | `pool_models_unavailable` | The pool has no available ChatGPT-compatible models. | Check enabled members and model rules, refresh model access, then reconnect. |
@@ -911,6 +1093,7 @@ such as 429, explains why. More retries do not replenish quota.
 | `quota_timeout`, `models_timeout` | A quota or model-list check timed out while connecting or reading the response. | Check internet and the configured account or common proxy, then refresh. A timeout does not prove that the account is blocked; saved values remain until a successful check. |
 | `quota_transport`, `models_transport`, `subscription_transport`, `quota_probe_failed` | A monitoring request failed to complete because of a connection error. | Check internet and the configured proxy, then refresh. The last recorded quota or model list may remain visible until a successful check. |
 | `quota_upstream`, `models_upstream`, `subscription_upstream`, `quota_http_status`, `models_http_status`, `subscription_http_status` | The monitoring service failed or returned an unexpected status. | Inspect the status. Retry transient failures later; correct access/request problems for 4xx. This does not prove zero quota. |
+| `models_endpoint_not_found` | The model-catalog endpoint returned HTTP 404. | Check the endpoint and proxy, update Relay, then refresh models. The saved catalog and existing account access remain available. |
 | `quota_invalid_response`, `quota_invalid_percentage`, `models_invalid_response`, `subscription_invalid_response` | Monitoring data is invalid. | Check for proxy/login pages replacing API responses. Update Relay and report a persistent code without the raw response body. |
 | `quota_response_too_large`, `models_response_too_large`, `subscription_response_too_large` | Monitoring response size exceeded the limit. | Verify API and proxy configuration. A repeat on the correct connection needs provider/Relay compatibility investigation. |
 | `models_invalid_account_id`, `subscription_account_id_invalid`, `subscription_account_missing` | The check cannot find the account. | Select the correct workspace and repeat sign-in/import. |
@@ -980,7 +1163,7 @@ such as 429, explains why. More retries do not replenish quota.
 | Code or message | Cause | Action |
 | --- | --- | --- |
 | `profile_restore_blocked` | The profile changed during the operation or automatic rollback would replace a newer sign-in. | Let ChatGPT finish writing and retry the explicit connection. Relay saves a new manual sign-in as the next restore point; if the error repeats, inspect the profile under **Recovery**. |
-| `recovery_required`, `cleanup_incomplete` | Recovery or cleanup from an earlier operation is unfinished. | Open **Recovery** and operation diagnostics. Preserve backups and finish recovery before repeating. A full data reset is not the first remedy. |
+| `recovery_required`, `cleanup_incomplete` | Recovery or cleanup did not finish. | Open **Recovery** and check the operation diagnostics. Keep your backups, finish recovery, then try again. Don't start with a full data reset. |
 | `account_rotation_recovery_required` | Account token rotation cannot safely resume; the request was not sent. | Sign in to that account again. Preserve its data instead of resetting Relay. |
 | `account_credential_store_unavailable` | Protected account credentials could not be read before dispatch. | Check access to the operating system credential store, then retry. Do not delete account data to work around a temporary storage failure. |
 | `snapshot_missing`, `snapshot_io` | A required snapshot is missing or unreadable. | Check environment, backup existence, and folder access. Reconfigure the client if the backup is lost; do not replace it with an empty file. |

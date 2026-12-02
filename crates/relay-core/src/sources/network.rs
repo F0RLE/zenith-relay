@@ -117,13 +117,8 @@ pub async fn check_source_connection(
     source: &ProviderSource,
     bindings: &[SourceProtocolBinding],
 ) -> Result<SourceConnectionDiagnostics> {
-    source.validate()?;
-    let bindings = super::runtime_source_protocol_bindings(
-        bindings.to_vec(),
-        source.wire_api,
-        &source.models,
-    )?;
-    let connector = SourceConnector::new(source, &bindings)?;
+    let connector = SourceConnector::from_configured_bindings(source, bindings)?;
+    let bindings = connector.protocol_bindings();
     let binding = bindings
         .iter()
         .find(|binding| binding.wire_api == source.wire_api)
@@ -139,10 +134,11 @@ pub async fn check_source_connection(
         let (response, _permit) = management_http_gate()
             .send(
                 &client,
-                client
-                    .get(connector.models_endpoint_for_binding(binding).clone())
-                    .headers(headers.clone())
-                    .header(authorization_name.clone(), authorization.clone()),
+                connector.model_catalog_request(
+                    &client,
+                    binding,
+                    connector.models_endpoint_for_binding(binding).clone(),
+                ),
                 HttpClass::Ordinary,
             )
             .await

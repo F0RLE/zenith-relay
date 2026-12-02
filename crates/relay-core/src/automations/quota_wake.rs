@@ -57,9 +57,24 @@ pub struct WakeExecutionRequest {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WakeVerificationMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_reader_account_id: Option<String>,
     pub window_kind: QuotaWindowKind,
     pub baseline_window: Option<QuotaWindow>,
     pub verify_after_ms: u64,
+}
+
+impl WakeVerificationMetadata {
+    pub fn reader_id<'a>(&'a self, member_id: &'a str) -> &'a str {
+        self.quota_reader_account_id.as_deref().unwrap_or(member_id)
+    }
+}
+
+pub struct WakeQuotaObservation<'a> {
+    pub reader_account_id: &'a str,
+    pub window: Option<&'a QuotaWindow>,
+    pub transition: &'a crate::quota::QuotaTransition,
+    pub last_natural_use_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,11 +102,14 @@ pub fn verify_wake_countdown(
     if !after.is_fully_available() {
         return WakeVerificationOutcome::ConfirmedQuotaConsumed;
     }
-    if matches!(
-        (before.reset_at_ms, after.reset_at_ms),
-        (Some(before_reset), Some(after_reset))
-            if after_reset > before_reset && after_reset > after.observed_at_ms
-    ) {
+    let before_reset = before.reset_at_ms.unwrap_or_default();
+    let after_reset = after.reset_at_ms.unwrap_or_default();
+    let before_remaining = before_reset.saturating_sub(before.observed_at_ms);
+    let after_remaining = after_reset.saturating_sub(after.observed_at_ms);
+    // A relative reset timestamp can advance just because the read ran later.
+    if after_reset.saturating_sub(before_reset) > 1_000
+        && after_remaining.saturating_sub(before_remaining) > 1_000
+    {
         return WakeVerificationOutcome::ConfirmedCountdownAdvanced;
     }
     WakeVerificationOutcome::Unconfirmed
@@ -234,6 +252,7 @@ pub struct WakePermit {
 pub enum WakeCompletionOutcome {
     Confirmed,
     Unconfirmed,
+    Skipped,
     Failed,
 }
 

@@ -1,32 +1,12 @@
 //! Bounded, caller-scoped soft prefix hints. No prompts or hashes are persisted
 //! here, and a hint never retrieves history or authorizes opaque continuation.
+use crate::json_fingerprint::Sha256Writer;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
-use std::io::{self, Write};
 use std::sync::OnceLock;
 
 const MAX_PREFIX_BYTES: usize = 64 * 1024;
 const MIN_USER_TEXT_BYTES: usize = 32;
 static SALT: OnceLock<Option<[u8; 32]>> = OnceLock::new();
-
-struct BoundedHash {
-    hash: Sha256,
-    bytes: usize,
-}
-
-impl Write for BoundedHash {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_PREFIX_BYTES.saturating_sub(self.bytes) {
-            return Err(io::Error::other("soft affinity prefix limit"));
-        }
-        self.hash.update(bytes);
-        self.bytes += bytes.len();
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 pub(in crate::gateway) fn history_affinity_fingerprint(
     local_key: &str,
@@ -97,17 +77,14 @@ pub(in crate::gateway) fn history_affinity_fingerprint(
     if text_bytes < MIN_USER_TEXT_BYTES {
         return None;
     }
-    let mut writer = BoundedHash {
-        hash: Sha256::new(),
-        bytes: 0,
-    };
-    writer.hash.update(salt);
+    let mut writer = Sha256Writer::new(MAX_PREFIX_BYTES);
+    writer.update_prefix(salt);
     serde_json::to_writer(
         &mut writer,
         &("soft-prefix-v1", local_key, instructions, user),
     )
     .ok()?;
-    Some(format!("prefix_{}", hex::encode(writer.hash.finalize())))
+    Some(format!("prefix_{}", hex::encode(writer.finish().0)))
 }
 
 #[cfg(test)]

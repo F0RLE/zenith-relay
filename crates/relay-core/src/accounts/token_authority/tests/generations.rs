@@ -11,12 +11,19 @@ async fn usage_observation_keeps_the_current_slot_fenced_without_waiting_for_ref
         )
         .unwrap();
     let entry = { lock(&authority.slots).get("account").cloned().unwrap() };
+    let revision = entry.snapshot();
     let busy = entry.lock().await;
-    assert_eq!(authority.with_usage_observation("account", 2, |_| ()), None);
-    drop(busy);
-    assert_eq!(authority.with_usage_observation("account", 1, |_| ()), None);
     assert_eq!(
-        authority.with_usage_observation("account", 2, |state| {
+        authority.with_usage_observation("account", 2, &revision, |_| ()),
+        None
+    );
+    drop(busy);
+    assert_eq!(
+        authority.with_usage_observation("account", 1, &revision, |_| ()),
+        None
+    );
+    assert_eq!(
+        authority.with_usage_observation("account", 2, &revision, |state| {
             assert!(entry.try_lock().is_none());
             assert!(entry.revision.try_write().is_err());
             state
@@ -26,7 +33,10 @@ async fn usage_observation_keeps_the_current_slot_fenced_without_waiting_for_ref
     assert!(entry.try_lock().is_some());
     assert!(entry.revision.try_write().is_ok());
     assert!(authority.remove("account"));
-    assert_eq!(authority.with_usage_observation("account", 2, |_| ()), None);
+    assert_eq!(
+        authority.with_usage_observation("account", 2, &revision, |_| ()),
+        None
+    );
 }
 
 #[tokio::test]
@@ -94,7 +104,8 @@ async fn conditional_registration_never_replaces_a_newer_refresh_generation() {
         .await
         .unwrap();
 
-    let stale = TokenSet::new("old-access", Some("old-refresh".into()), None, None, 1, 1).unwrap();
+    let stale =
+        TokenSet::new("old-access", Some("old-refresh".into()), None, None, 100, 1).unwrap();
     assert!(
         !authority
             .register_if_not_stale("account", stale, AccountAuthState::Active)
@@ -111,13 +122,13 @@ async fn conditional_registration_never_replaces_a_newer_refresh_generation() {
         Some("newest-refresh".into()),
         None,
         None,
-        3,
+        1,
         3,
     )
     .unwrap();
     assert!(
         authority
-            .register_if_not_stale("account", newest, AccountAuthState::Active)
+            .register_if_not_stale("account", newest.clone(), AccountAuthState::Active)
             .await
             .unwrap()
     );
@@ -125,10 +136,18 @@ async fn conditional_registration_never_replaces_a_newer_refresh_generation() {
         authority.tokens("account").await.unwrap().access_token(),
         "newest-access"
     );
+    let auth_state = AccountAuthState::RequiresReauth(ReauthReason::InvalidGrant);
+    assert!(
+        authority
+            .register_if_not_stale("account", newest, auth_state)
+            .await
+            .unwrap()
+    );
+    assert_eq!(authority.auth_state("account").await, Some(auth_state));
 }
 
 #[tokio::test]
-async fn conditional_rollback_never_replaces_a_newer_token_generation() {
+async fn conditional_rollback_never_replaces_or_removes_a_newer_login() {
     let authority = TokenAuthority::new(1).unwrap();
     let attempted = TokenSet::new(
         "attempted-access",
@@ -174,38 +193,6 @@ async fn conditional_rollback_never_replaces_a_newer_token_generation() {
             .await
             .unwrap()
     );
-    assert_eq!(
-        authority.tokens("account").await.unwrap().access_token(),
-        "newer-access"
-    );
-}
-
-#[tokio::test]
-async fn conditional_remove_never_evicts_a_reused_account_slot() {
-    let authority = TokenAuthority::new(1).unwrap();
-    let attempted = TokenSet::new(
-        "attempted-access",
-        Some("attempted-refresh".into()),
-        None,
-        Some(20_000),
-        20,
-        2,
-    )
-    .unwrap();
-    let newer = TokenSet::new(
-        "newer-access",
-        Some("newer-refresh".into()),
-        None,
-        Some(30_000),
-        30,
-        3,
-    )
-    .unwrap();
-    authority
-        .register("account", newer, AccountAuthState::Active)
-        .await
-        .unwrap();
-
     assert!(
         !authority
             .remove_if_current("account", &attempted, AccountAuthState::Active)
@@ -217,6 +204,44 @@ async fn conditional_remove_never_evicts_a_reused_account_slot() {
         authority.tokens("account").await.unwrap().access_token(),
         "newer-access"
     );
+}
+
+#[tokio::test]
+async fn restoring_or_removing_a_current_slot_fences_its_dispatch_revision() {
+    let authority = TokenAuthority::new(1).unwrap();
+    let attempted = TokenSet::access_only("attempted-access", None, 2).unwrap();
+    let previous = TokenSet::access_only("previous-access", None, 1).unwrap();
+    authority
+        .register("account", attempted.clone(), AccountAuthState::Active)
+        .await
+        .unwrap();
+    let slot = authority.registered_slot("account").unwrap();
+    let attempted_revision = slot.snapshot();
+    assert!(
+        authority
+            .replace_if_current(
+                "account",
+                &attempted,
+                AccountAuthState::Active,
+                previous.clone(),
+                AccountAuthState::DegradedAccessOnly,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(attempted_revision.guard().is_none());
+    let restored = authority.authorization_snapshot("account").await.unwrap();
+    assert_eq!(restored.tokens, previous);
+    assert_eq!(restored.auth_state, AccountAuthState::DegradedAccessOnly);
+    let restored_revision = slot.snapshot();
+    assert!(
+        authority
+            .remove_if_current("account", &previous, restored.auth_state)
+            .await
+            .unwrap()
+    );
+    assert!(restored_revision.guard().is_none());
+    assert!(authority.is_empty());
 }
 
 #[tokio::test]

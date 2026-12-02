@@ -1,0 +1,413 @@
+.customer-profile {
+  container: customer-profile / inline-size;
+  display: grid;
+  gap: var(--space-6);
+}
+
+.customer-profile-settings {
+  display: grid;
+  align-items: start;
+  gap: var(--space-6);
+}
+
+@container customer-profile (min-width: 44rem) {
+  .customer-profile-settings:has(#security) {
+    --profile-paired-inset: var(--space-4);
+    grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+  }
+}
+
+@container customer-profile (min-width: 54rem) {
+  .customer-profile-settings:has(#security) { --profile-paired-inset: var(--space-5); }
+}
+
+.customer-profile-section {
+  position: relative;
+  display: grid;
+  min-inline-size: 0;
+  gap: var(--space-3);
+  scroll-margin-block-start: var(--space-4);
+}
+
+.relay-app.hosted-app .relay-page .customer-profile-section:not(#security):focus-visible {
+  border-radius: var(--panel-radius);
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.hosted-app .customer-profile .billing-layout { margin-block-end: 0; }
+.customer-profile-note { margin: 0; color: var(--secondary); font-size: 14px; line-height: 1.5; }
+
+:is(#referrals, #security).customer-profile-section { container: profile-setting / inline-size; }
+
+.profile-referral-panel, .profile-security-panel {
+  --profile-setting-inset: var(--profile-paired-inset, var(--space-5));
+  padding: var(--profile-setting-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--panel-radius);
+  background: var(--surface);
+}
+
+.profile-referral-panel {
+  display: grid;
+  gap: var(--space-4);
+  min-inline-size: 0;
+}
+.profile-security-panel, .profile-security-factor { display: grid; min-inline-size: 0; gap: var(--space-2); }
+
+.customer-login-methods {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.customer-login-methods > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  min-block-size: 44px;
+  gap: var(--space-2);
+}
+.customer-login-methods .button { min-block-size: 44px; }
+
+.profile-referral-heading h3 { margin: 0; font-size: 16px; font-weight: 550; }
+.profile-referral-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-block-size: 32px;
+}
+.profile-referral-sharing, .profile-referral-share-link { display: grid; gap: var(--space-3); min-inline-size: 0; }
+.profile-referral-sharing { padding-block-start: var(--space-4); border-block-start: 1px solid var(--border); }
+.profile-referral-share-link { gap: var(--space-2); }
+.profile-referral-rate { display: flex; align-items: center; gap: var(--space-1); }
+.profile-referral-rate > strong { font-size: 13px; font-weight: 550; white-space: nowrap; }
+.profile-referral-caption {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+  color: var(--secondary);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.profile-referral-progress { display: grid; gap: var(--space-2); font-variant-numeric: tabular-nums; }
+.profile-referral-progress .profile-referral-caption { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+.profile-referral-progress strong { color: var(--text); font-weight: 550; }
+.profile-referral-progress progress {
+  appearance: none;
+  inline-size: 100%; min-inline-size: 0;
+  block-size: var(--space-2);
+  border: 0;
+  border-radius: var(--space-1);
+  overflow: hidden;
+  background: var(--border);
+  accent-color: var(--accent);
+}
+.profile-referral-progress progress::-webkit-progress-bar { background: var(--border); }
+.profile-referral-progress progress::-webkit-progress-value { background: var(--accent); }
+.profile-referral-progress progress::-moz-progress-bar { background: var(--accent); }
+.hosted-app .profile-referral-help.icon-button {
+  flex: 0 0 auto;
+  inline-size: 28px;
+  min-block-size: 28px;
+  block-size: 28px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+.hosted-app .profile-referral-help.icon-button .relay-icon { inline-size: 16px; block-size: 16px; }
+.hosted-app .profile-referral-help.icon-button:is([aria-expanded="true"], :focus-visible) {
+  background: var(--accent-soft); color: var(--accent);
+}
+.hosted-app .profile-referral-help-panel {
+  max-inline-size: min(21rem, calc(100vw - var(--space-4)));
+  pointer-events: auto;
+}
+.profile-referral-help-panel .hosted-tooltip-content {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.profile-referral-help-panel .hosted-tooltip-heading { font-size: 14px; }
+.profile-referral-context { display: block; margin-block-start: var(--space-1); }
+@media (hover: hover) and (pointer: fine) {
+  .hosted-app .profile-referral-help.icon-button:hover {
+    border-color: transparent; background: var(--accent-soft); color: var(--accent);
+  }
+}
+.profile-link {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  row-gap: var(--space-2);
+  min-inline-size: 0;
+}
+.profile-link::before {
+  content: "";
+  grid-area: 1 / 1 / 2 / -1;
+  border: 1px solid var(--control-edge);
+  border-radius: var(--radius-control);
+  background: var(--subtle);
+  pointer-events: none;
+}
+.profile-link:has(> input:focus-visible)::before { border-color: var(--muted); }
+.hosted-app .profile-link input[readonly] {
+  grid-area: 1 / 1;
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 44px;
+  padding-inline: var(--space-3);
+  border: 0;
+  background: transparent;
+  color: var(--secondary);
+  font-size: 14px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+}
+.hosted-app .profile-link input[readonly]:focus { color: var(--text); text-overflow: clip; }
+.profile-link .copy-control { display: contents; }
+.hosted-app .profile-link .copy-icon-button {
+  grid-area: 1 / 2;
+  inline-size: 44px;
+  block-size: 44px;
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+}
+.profile-link .form-note { grid-column: 1 / -1; margin: 0; }
+.profile-inline { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.profile-inline .button { min-block-size: 44px; white-space: normal; }
+.profile-referral-ledger, .profile-referral-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--space-4);
+}
+.profile-referral-stats, .profile-referral-reward { margin: 0; min-inline-size: 0; }
+.profile-referral-reward, .profile-referral-stats > div { display: grid; gap: var(--space-1); }
+:is(.profile-referral-stats, .profile-referral-reward) dt {
+  color: var(--secondary);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+:is(.profile-referral-stats, .profile-referral-reward) dd {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.profile-referral-reward dd { font-size: 28px; line-height: 1.12; letter-spacing: -.025em; }
+.profile-referral-actions, .profile-referral-form { display: grid; gap: var(--space-2); min-inline-size: 0; }
+.profile-referral-form { gap: var(--space-4); }
+.profile-referral-buttons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
+.hosted-app .profile-referral-buttons .button {
+  min-block-size: 44px;
+  padding-inline: var(--space-2);
+  white-space: normal;
+  background: var(--subtle);
+}
+@media (forced-colors: none) {
+  .relay-app.hosted-app .profile-referral-buttons .button { border-color: transparent; }
+}
+.hosted-app .profile-referral-buttons .button:disabled { color: var(--muted); opacity: 1; cursor: not-allowed; }
+.profile-referral-availability { margin: 0; color: var(--secondary); font-size: 12px; text-align: end; }
+.profile-referral-success {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--accent);
+  font-size: 13px;
+}
+.relay-app .profile-referral-success .relay-icon { inline-size: 16px; block-size: 16px; }
+.profile-segmented {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-1);
+  padding: var(--space-1);
+  background: var(--subtle);
+  border-radius: var(--control-radius, 8px);
+}
+.profile-segmented > button {
+  min-block-size: 40px;
+  padding: var(--space-2);
+  border: 0;
+  border-radius: var(--control-radius, 8px);
+  background: transparent;
+  font-size: 13px;
+  font-weight: 550;
+}
+.profile-segmented > button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+@media (hover: hover) and (pointer: fine) {
+  .profile-segmented > button[aria-pressed="false"]:not(:disabled):hover { background: var(--surface); }
+  .hosted-app .profile-referral-buttons .button:not(:disabled):hover {
+    background: color-mix(in srgb, var(--text) 6%, var(--surface));
+  }
+}
+:is(.profile-segmented > button, .profile-referral-buttons .button, .profile-referral-form-actions .button):focus-visible {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.profile-referral-fields, .profile-referral-field { display: grid; min-inline-size: 0; }
+.hosted-app .profile-referral-dialog { inline-size: min(27rem, calc(100% - 24px)); }
+.hosted-app .profile-referral-dialog :is(.dialog-header, .dialog-body) { padding-inline: var(--space-4); }
+.profile-referral-dialog .dialog-header h2 {
+  color: var(--text);
+  font-size: 18px;
+  font-weight: 550;
+  letter-spacing: normal;
+  text-transform: none;
+}
+.profile-referral-fields { gap: var(--space-3); }
+.profile-referral-field { align-content: end; gap: var(--space-1); }
+.profile-referral-field > :is(label, span) { color: var(--secondary); font-size: 13px; }
+.hosted-app .profile-referral-field :is(input, .option-trigger) { inline-size: 100%; min-inline-size: 0; }
+.profile-referral-input { position: relative; }
+.relay-app.hosted-app .profile-referral-input input:focus-visible { border-color: var(--muted); }
+.hosted-app .profile-referral-input input { padding-inline-end: 5rem; }
+.profile-referral-input .text-button {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: var(--space-2);
+  min-inline-size: 44px;
+  padding-inline: var(--space-1);
+  color: var(--accent);
+  font-size: 13px;
+}
+.profile-referral-form-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); }
+.hosted-app .profile-referral-form-actions .button { min-block-size: 44px; white-space: normal; }
+.profile-referral-form-actions .profile-referral-cancel {
+  min-block-size: 44px;
+  padding-inline: var(--space-2);
+  color: var(--secondary);
+  font-size: 13px;
+}
+.relay-app.hosted-app .profile-referral-form-actions .primary-button:focus-visible:not(:disabled) {
+  background: var(--accent);
+}
+.hosted-app .profile-referral-form-actions .primary-button:disabled {
+  opacity: 1;
+  background: color-mix(in srgb, var(--text) 8%, var(--surface));
+  color: var(--muted);
+  border-color: transparent;
+}
+.profile-referral-history { font-size: 13px; }
+.profile-referral-history summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-block-size: 40px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--text);
+}
+.profile-referral-history summary::-webkit-details-marker { display: none; }
+.profile-referral-history summary:is(:hover, :focus-visible) { color: var(--accent); }
+.profile-referral-history-heading {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-1) var(--space-3);
+  min-inline-size: 0;
+  padding-block: var(--space-2);
+}
+.profile-referral-history-reserved, .profile-referral-history time { color: var(--secondary); font-size: 12px; }
+.profile-referral-history summary .relay-icon { flex: none; inline-size: 14px; block-size: 14px; }
+.profile-referral-history[open] summary .relay-icon { transform: rotate(180deg); }
+.profile-referral-history ul { display: grid; gap: var(--space-3); list-style: none; margin: 0; padding: var(--space-2) 0 0; }
+.profile-referral-history li { display: grid; grid-template-columns: minmax(0, 1fr) fit-content(45%); align-items: baseline; gap: var(--space-2); }
+.profile-referral-history li > div { display: grid; gap: var(--space-1); }
+.profile-referral-history strong { text-align: end; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+.profile-error { margin: 0; color: var(--error); font-size: 14px; }
+
+.customer-totp-form, .customer-totp-field { display: grid; gap: var(--space-2); min-inline-size: 0; }
+.customer-totp-form { justify-items: start; gap: 12px; }
+.customer-totp-field { inline-size: min(100%, 24rem); }
+.customer-totp-field-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; column-gap: var(--space-2); }
+.customer-totp-field-heading label { font-size: 14px; }
+.customer-totp-hint { color: var(--secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+.customer-totp-form input { min-block-size: 44px; min-inline-size: 0; font-size: 16px; font-variant-numeric: tabular-nums; }
+.customer-totp-form .profile-text-button { color: var(--accent); background: transparent; border-color: transparent; text-align: start; padding-inline: 0; }
+.request-dialog.customer-totp-dialog { inline-size: min(27rem, calc(100% - 24px)); }
+.hosted-app .customer-totp-dialog .dialog-header { min-block-size: auto; padding-block-end: var(--space-2); border-block-end: 0; }
+.hosted-app .customer-totp-dialog .dialog-body { padding-block-start: var(--space-1); gap: var(--space-4); }
+.customer-totp-dialog .customer-totp-field { inline-size: 100%; }
+.customer-totp-setup { display: grid; gap: var(--space-4); }
+.customer-totp-methods { border-radius: var(--panel-radius); }
+.customer-totp-methods > button, .customer-totp-next { min-block-size: 44px; }
+.customer-totp-qr {
+  display: grid;
+  place-items: center;
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--panel-radius);
+  background: white;
+}
+.customer-totp-qr > svg {
+  inline-size: min(100%, 15.5rem);
+  block-size: auto;
+  aspect-ratio: 1;
+}
+.customer-totp-copy {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-2);
+  max-inline-size: 100%;
+}
+.customer-totp-copy code { font-size: 13px; overflow-wrap: anywhere; }
+.customer-totp-copy .copy-control { display: contents; }
+.customer-totp-copy :is(.copy-fallback, .form-note) { grid-column: 1 / -1; min-inline-size: 0; }
+.customer-totp-copy .copy-fallback textarea { inline-size: 100%; }
+.customer-totp-copy .copy-icon-button { inline-size: 44px; block-size: 44px; }
+.customer-totp-key { padding-inline: var(--space-2); background: var(--subtle); border-radius: var(--space-2); }
+.profile-recovery { font-size: 13px; }
+.profile-recovery p { margin: var(--space-1) 0; color: var(--secondary); }
+.landing .customer-totp-form .profile-error { color: var(--error); }
+
+@media (min-width: 28rem) {
+  .profile-referral-fields[data-payout="true"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@container profile-setting (max-width: 24rem) {
+  .profile-referral-panel, .profile-security-panel {
+    --profile-setting-inset: var(--profile-paired-inset, var(--space-4));
+  }
+  .hosted-app .profile-referral-form-actions .button { padding-inline: var(--space-3); }
+  .profile-referral-ledger, .profile-referral-stats { gap: var(--space-3); }
+}
+
+@container profile-setting (max-width: 20rem) {
+  .profile-referral-ledger, .profile-referral-stats { gap: var(--space-2); }
+  .profile-referral-stats dt, .profile-referral-caption { font-size: 12px; }
+  .profile-referral-reward dd { font-size: 26px; }
+}
+
+@media (max-width: 639px) {
+  .hosted-app .relay-shell[data-page="profile"] .relay-content { scroll-padding-block-start: 68px; }
+  .hosted-app .profile-link input[readonly], .hosted-app .profile-referral-field input { font-size: 16px; }
+}
+
+@media (max-width: 639px), (pointer: coarse) {
+  .hosted-app .profile-referral-help.icon-button { inline-size: 44px; min-block-size: 44px; }
+  .hosted-app :is(.profile-referral-history summary, .profile-referral-heading, .profile-segmented > button) { min-block-size: 44px; }
+}
+
+@media (forced-colors: active) {
+  .profile-referral-progress progress { appearance: auto; }
+  .profile-segmented > button[aria-pressed="true"]:not(:disabled) {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+  }
+}

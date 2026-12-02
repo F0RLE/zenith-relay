@@ -1,3 +1,4 @@
+use crate::protocol::response_events::{ResponsesDeltaKind, has_nonempty_string_delta};
 use serde_json::Value;
 
 /// Recognizes opaque Responses compaction checkpoints. Forward the item intact;
@@ -50,6 +51,71 @@ pub(in crate::gateway) fn has_generation_evidence(
 ) -> bool {
     has_semantic_output(event_payload, event_type)
         || crate::gateway::response::has_generated_tokens(event_payload)
+        || crate::protocol::response_models::has_executed_fallback(event_payload)
+        || event_type == Some("content_block_delta")
+            && event_payload["delta"]["type"] == "signature_delta"
+            && nonempty_string(&event_payload["delta"], "signature")
+        || interactions_snapshot_has_output(event_payload)
+        || matches!(
+            event_payload.get("event_type").and_then(Value::as_str),
+            Some("step.delta" | "content.delta")
+        ) && matches!(
+            event_payload.pointer("/delta/type").and_then(Value::as_str),
+            Some("thought_signature")
+        ) && nonempty_string(&event_payload["delta"], "signature")
+}
+
+pub(super) fn interactions_output_delta(payload: &Value, kind: &str) -> bool {
+    match kind {
+        "step.start" => interactions_step_has_output(&payload["step"]),
+        "content.start" => interactions_step_has_output(&payload["content"]),
+        "step.delta" | "content.delta" => {
+            let delta = &payload["delta"];
+            interactions_content_has_output(delta)
+                || nonempty_string(delta, "arguments")
+                || (delta["type"] == "function_call"
+                    && ["id", "name"]
+                        .into_iter()
+                        .any(|field| nonempty_string(delta, field)))
+                || interactions_content_has_output(&delta["content"])
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn interactions_snapshot_has_output(payload: &Value) -> bool {
+    use crate::protocol::interactions::{output, resource};
+    output(resource(payload))
+        .and_then(Value::as_array)
+        .is_some_and(|steps| steps.iter().any(interactions_step_has_output))
+}
+
+fn interactions_step_has_output(step: &Value) -> bool {
+    match step.get("type").and_then(Value::as_str) {
+        Some("model_output" | "thought") => ["content", "summary"].into_iter().any(|field| {
+            step[field]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(interactions_content_has_output))
+        }),
+        Some("function_call") => nonempty_string(step, "id") && nonempty_string(step, "name"),
+        // Any initiated provider tool is execution evidence, even if Relay
+        // cannot translate its result to the client.
+        Some(kind) if kind.ends_with("_call") => nonempty_string(step, "id"),
+        _ => interactions_content_has_output(step),
+    }
+}
+
+fn interactions_content_has_output(part: &Value) -> bool {
+    ["text", "data", "uri"]
+        .into_iter()
+        .any(|field| nonempty_string(part, field))
+}
+
+fn nonempty_string(value: &Value, key: &str) -> bool {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.is_empty())
 }
 
 /// Known lifecycle and compaction frames are safe to buffer while selecting a
@@ -75,11 +141,10 @@ pub(in crate::gateway) fn has_output_delta(
     event_payload: &Value,
     event_type: Option<&str>,
 ) -> bool {
-    if event_type.is_some_and(is_responses_output_delta_type)
-        && event_payload
-            .get("delta")
-            .and_then(Value::as_str)
-            .is_some_and(|delta| !delta.is_empty())
+    if event_type
+        .and_then(ResponsesDeltaKind::from_event_type)
+        .is_some()
+        && has_nonempty_string_delta(event_payload)
     {
         return true;
     }
@@ -94,6 +159,18 @@ pub(in crate::gateway) fn has_output_delta(
         })
     {
         return true;
+    }
+    if event_type == Some("content_block_start") {
+        let block = &event_payload["content_block"];
+        return match block["type"].as_str() {
+            Some("text") => nonempty_string(block, "text"),
+            Some("thinking") => nonempty_string(block, "thinking"),
+            Some("redacted_thinking") => nonempty_string(block, "data"),
+            Some("tool_use" | "server_tool_use") => {
+                nonempty_string(block, "id") && nonempty_string(block, "name")
+            }
+            _ => false,
+        };
     }
     if event_type == Some("response.output_item.added")
         && event_payload
@@ -110,22 +187,6 @@ pub(in crate::gateway) fn has_output_delta(
             .get("candidates")
             .and_then(Value::as_array)
             .is_some_and(|candidates| candidates.iter().any(gemini_candidate_has_output_delta))
-}
-
-/// Responses delta names that carry generated output. The full parser and the
-/// fast SSE path share this list so a new event cannot be handled by only one.
-pub(in crate::gateway) fn is_responses_output_delta_type(event_type: &str) -> bool {
-    matches!(
-        event_type,
-        "response.output_text.delta"
-            | "response.reasoning_text.delta"
-            | "response.reasoning_summary_text.delta"
-            | "response.refusal.delta"
-            | "response.function_call_arguments.delta"
-            | "response.custom_tool_call_input.delta"
-            | "response.mcp_call_arguments.delta"
-            | "response.code_interpreter_call_code.delta"
-    )
 }
 
 /// Detects the upstream's silent pre-output abort precisely enough for a safe

@@ -127,26 +127,10 @@ impl QuotaWindow {
         previous_window: Option<&Self>,
     ) -> Option<QuotaTransition> {
         let previous_window = previous_window?;
-        (previous_window.kind == self.kind
-            && !previous_window.is_exhausted()
-            && self.is_exhausted())
-        .then(|| QuotaTransition {
-            window_kind: self.kind,
-            fingerprint: self
-                .exhaustion_transition_fingerprint
-                .clone()
-                .unwrap_or_else(|| {
-                    cycle_fingerprint(
-                        true,
-                        self.kind,
-                        self.reset_at_ms,
-                        self.window_minutes,
-                        self.provider_cycle_id.as_deref(),
-                        self.observed_at_ms,
-                    )
-                }),
-            transitioned_at_ms: self.observed_at_ms,
-        })
+        if previous_window.kind != self.kind || previous_window.is_exhausted() {
+            return None;
+        }
+        self.exhaustion_transition()
     }
 
     /// Returns the stable exhaustion identity for the current window. This is
@@ -190,13 +174,14 @@ fn full_cycle_changed(
     {
         return true;
     }
-    // Relative reset values may drift between reads, and a wake itself may
-    // advance the deadline. Neither is another cycle before the old deadline.
+    // Starting an idle timer is the same cycle. Expiring a running timer
+    // can produce either a new deadline or an idle window with zero seconds.
     previous
         .reset_at_ms
+        .filter(|reset| *reset > previous.observed_at_ms)
         .zip(reset_at_ms)
         .is_some_and(|(previous_reset, current_reset)| {
-            input.observed_at_ms >= previous_reset && current_reset > input.observed_at_ms
+            input.observed_at_ms >= previous_reset && current_reset >= input.observed_at_ms
         })
 }
 
@@ -204,7 +189,13 @@ fn percent_to_basis_points(percent: f64) -> Result<u16, QuotaNormalizationError>
     if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
         return Err(QuotaNormalizationError::InvalidPercentage);
     }
-    Ok((percent * 100.0).round() as u16)
+    let rounded = (percent * 100.0).round() as u16;
+    // Exhausted and exactly full are evidence, not rounding artifacts.
+    Ok(if percent > 0.0 && percent < 100.0 {
+        rounded.clamp(1, 9_999)
+    } else {
+        rounded
+    })
 }
 
 fn cycle_fingerprint(

@@ -1,10 +1,69 @@
 //! Eligibility, normalized load, recovery arbitration and weighted selection.
 
 use super::*;
+use std::cmp::Reverse;
 
 mod cache_affinity;
+mod decision;
+
+const ROTATION_CREDIT_HORIZON_ROUNDS: i64 = 32;
+const SIWC_LINKED_QUOTA_LOW_WATER_BASIS_POINTS: u64 = 200;
+
+#[derive(Clone, Copy)]
+struct WeightRound {
+    total: i64,
+    limit: i64,
+}
+
+impl WeightRound {
+    fn new(group: &[ReadyCandidate]) -> Self {
+        let total = group.iter().fold(0_i64, |sum, member| {
+            sum.saturating_add(i64::from(member.weight))
+        });
+        Self {
+            total,
+            limit: total.saturating_mul(ROTATION_CREDIT_HORIZON_ROUNDS),
+        }
+    }
+
+    fn bound(self, credit: i64) -> i64 {
+        credit.clamp(-self.limit, self.limit)
+    }
+
+    fn score(self, credit: i64, weight: u32) -> i64 {
+        self.bound(credit).saturating_add(i64::from(weight))
+    }
+}
+
+pub(super) struct RankedCandidates {
+    ready: Vec<ReadyCandidate>,
+    pub(super) group: Vec<ReadyCandidate>,
+    pub(super) selected: Option<ReadyCandidate>,
+    pub(super) ordinary_alternatives: bool,
+    cold_priority: Option<RotationSelectionReason>,
+}
 
 impl RotationEngine {
+    fn request_candidates<'a>(
+        &'a self,
+        request: &'a RotationRequest,
+    ) -> impl Iterator<Item = &'a str> {
+        let owner = request.owner.as_deref();
+        let allowed = if owner.is_none() {
+            request.allowed_candidates.as_ref()
+        } else {
+            None
+        };
+        let all = (owner.is_none() && allowed.is_none()).then_some(&self.candidates);
+        owner
+            .into_iter()
+            .chain(allowed.into_iter().flatten().map(String::as_str))
+            .chain(
+                all.into_iter()
+                    .flat_map(|candidates| candidates.keys().map(String::as_str)),
+            )
+    }
+
     pub fn candidate_availability(
         &self,
         request: &RotationRequest,
@@ -39,33 +98,123 @@ impl RotationEngine {
             })
     }
 
+    pub(in crate::scheduler) fn active_linked_quota_wait(
+        &self,
+        candidate_id: &str,
+        now_ms: u64,
+    ) -> Option<&crate::CandidateQuotaReference> {
+        let candidate = &self.candidates.get(candidate_id)?.candidate;
+        candidate.linked_quota_wait_until(now_ms, self.quota_stale_after_ms)?;
+        candidate.quota_reference.as_ref()
+    }
+
     /// Returns the earliest provider/local deadline that can make this
     /// request eligible.  Capacity has no timer and therefore returns `None`;
     /// callers should wake it from the lease/configuration notification.
     pub fn next_wakeup(&self, request: &RotationRequest, now_ms: u64) -> Option<u64> {
-        self.candidates
-            .keys()
-            .filter_map(|candidate_id| {
-                match self.candidate_availability(request, candidate_id, now_ms) {
-                    CandidateAvailability::WaitUntil { at_ms, .. } => Some(at_ms),
-                    _ => None,
-                }
+        self.request_availability(request, now_ms)
+            .filter_map(|(_, availability)| match availability {
+                CandidateAvailability::WaitUntil { at_ms, .. } => Some(at_ms),
+                _ => None,
             })
             .min()
     }
 
+    pub(in crate::scheduler) fn request_availability<'a>(
+        &'a self,
+        request: &'a RotationRequest,
+        now_ms: u64,
+    ) -> impl Iterator<Item = (&'a str, CandidateAvailability)> + 'a {
+        self.request_candidates(request)
+            .map(move |id| (id, self.candidate_availability(request, id, now_ms)))
+    }
+
     pub fn select(&self, request: &RotationRequest, now_ms: u64) -> Option<RotationSelection> {
-        let (ready_candidates, _) = self.selection_candidates(request, now_ms);
-        let selection_group = self.selection_group(&ready_candidates, request, now_ms);
-        let selected_candidate = self.choose_for_request(request, &selection_group)?;
-        let reason = self.selection_reason(request, &ready_candidates, &selected_candidate, now_ms);
+        let rank = self.rank_candidates(request, now_ms);
+        let selected = rank.selected?;
+        let reason =
+            self.selection_reason(request, &rank.ready, &selected, rank.cold_priority, now_ms);
         Some(RotationSelection {
-            candidate_id: selected_candidate.id.clone(),
-            priority: selected_candidate.priority,
-            recovery: selected_candidate.recovery,
-            eligible_candidates: u32::try_from(ready_candidates.len()).unwrap_or(u32::MAX),
+            candidate_id: selected.id,
+            priority: selected.priority,
+            recovery: selected.recovery,
+            eligible_candidates: u32::try_from(rank.ready.len()).unwrap_or(u32::MAX),
             reason,
         })
+    }
+
+    pub(super) fn rank_candidates(
+        &self,
+        request: &RotationRequest,
+        now_ms: u64,
+    ) -> RankedCandidates {
+        let ready = self.ready_candidates(request, now_ms);
+        self.rank_candidates_observed(ready, request, now_ms, |_, _| {})
+    }
+
+    fn rank_candidates_observed(
+        &self,
+        mut ready: Vec<ReadyCandidate>,
+        request: &RotationRequest,
+        now_ms: u64,
+        mut observe: impl FnMut(RotationDecisionStageKind, &[ReadyCandidate]),
+    ) -> RankedCandidates {
+        observe(RotationDecisionStageKind::PhysicalMember, &ready);
+        let ordinary_alternatives = self.apply_recovery_budget(&mut ready);
+        observe(RotationDecisionStageKind::RecoveryBudget, &ready);
+        let (group, cold_priority) =
+            self.selection_group_observed(&ready, request, now_ms, observe);
+        let selected = self.choose_for_request(request, &group);
+        RankedCandidates {
+            ready,
+            group,
+            selected,
+            ordinary_alternatives,
+            cold_priority,
+        }
+    }
+
+    /// Choose among authorized metered routes whose comparable whole-request
+    /// bounds were verified by the host. Price never admits a route or moves an owner.
+    pub fn reserve_priced(
+        &mut self,
+        request: &RotationRequest,
+        bounds: &BTreeMap<String, u64>,
+        now_ms: u64,
+    ) -> Result<RotationLease, AdmissionError> {
+        let mut scoped = request.clone().with_allowed_candidates(
+            bounds
+                .keys()
+                .filter(|id| {
+                    request
+                        .allowed_candidates
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(*id))
+                })
+                .cloned()
+                .collect(),
+        );
+        if self.mode == RotationMode::Automatic && scoped.owner.is_none() {
+            let (ready, _) = self.selection_candidates(&scoped, now_ms);
+            if ready.iter().any(|candidate| !candidate.recovery) {
+                let stable = self.soft_health_group(
+                    ready
+                        .into_iter()
+                        .filter(|candidate| !candidate.recovery)
+                        .collect(),
+                );
+                let cheapest = stable.iter().map(|candidate| bounds[&candidate.id]).min();
+                scoped.allowed_candidates = Some(
+                    stable
+                        .into_iter()
+                        .filter_map(|candidate| {
+                            (Some(bounds[&candidate.id]) == cheapest).then_some(candidate.id)
+                        })
+                        .collect(),
+                );
+            }
+        }
+        self.reserve(&scoped, now_ms)
     }
 
     fn selection_reason(
@@ -73,6 +222,7 @@ impl RotationEngine {
         request: &RotationRequest,
         ready_candidates: &[ReadyCandidate],
         selected: &ReadyCandidate,
+        cold_priority: Option<RotationSelectionReason>,
         now_ms: u64,
     ) -> RotationSelectionReason {
         if request.owner.is_some() {
@@ -87,13 +237,20 @@ impl RotationEngine {
         if matches!(self.mode, RotationMode::Failover | RotationMode::RoundRobin) {
             return RotationSelectionReason::ManualPriority;
         }
-        if self.mode != RotationMode::Automatic {
+        if !self.mode.is_adaptive() {
             return RotationSelectionReason::WeightedRotation;
         }
 
-        // Only automatic selection compares resource headroom. Resolve its
+        // Only adaptive selection compares resource headroom. Resolve its
         // explanation after selection, without scanning balances for owners,
         // recovery requests or manual/round-robin routing.
+        if let Some(reason) = cold_priority {
+            return if Self::warm_candidate(selected, request) {
+                RotationSelectionReason::WeightedRotation
+            } else {
+                reason
+            };
+        }
         let least_loaded = self.cache_aware_load_group(ready_candidates, request);
         if least_loaded.len() < ready_candidates.len() {
             return RotationSelectionReason::LeastLoaded;
@@ -103,9 +260,12 @@ impl RotationEngine {
             .filter_map(|candidate| self.fresh_quota_remaining(&candidate.id, now_ms))
             .max();
         if best_quota.is_some_and(|best| {
-            least_loaded
-                .iter()
-                .any(|candidate| !self.within_quota_band(request, &candidate.id, best, now_ms))
+            // A winner outside the ordinary band was retained by chat affinity,
+            // not by superior headroom, even if quota also removed a third route.
+            Self::in_ordinary_quota_band(self.fresh_quota_remaining(&selected.id, now_ms), best)
+                && least_loaded
+                    .iter()
+                    .any(|candidate| !self.within_quota_band(request, &candidate.id, best, now_ms))
         }) {
             return RotationSelectionReason::QuotaHeadroom;
         }
@@ -128,23 +288,25 @@ impl RotationEngine {
         request: &RotationRequest,
         now_ms: u64,
     ) -> (Vec<ReadyCandidate>, bool) {
-        let ready_candidates = self.ready_candidates(request, now_ms);
-        let ordinary_alternatives = ready_candidates.iter().any(|candidate| !candidate.recovery);
-        let recovery_allowed = self.recovery_in_flight < self.recovery_policy.max_in_flight
-            && (!ordinary_alternatives || self.recovery_credits > 0);
-        let eligible_candidates = ready_candidates
-            .into_iter()
-            .filter(|candidate| !candidate.recovery || recovery_allowed)
-            .collect::<Vec<_>>();
-        (eligible_candidates, ordinary_alternatives)
+        let mut ready = self.ready_candidates(request, now_ms);
+        let ordinary_alternatives = self.apply_recovery_budget(&mut ready);
+        (ready, ordinary_alternatives)
     }
 
-    pub(super) fn choose_for_request(
+    fn apply_recovery_budget(&self, ready: &mut Vec<ReadyCandidate>) -> bool {
+        let ordinary_alternatives = ready.iter().any(|candidate| !candidate.recovery);
+        if ordinary_alternatives && self.recovery_credits == 0 {
+            ready.retain(|candidate| !candidate.recovery);
+        }
+        ordinary_alternatives
+    }
+
+    fn choose_for_request(
         &self,
         request: &RotationRequest,
         candidate_group: &[ReadyCandidate],
     ) -> Option<ReadyCandidate> {
-        if self.mode == RotationMode::Automatic && request.owner.is_none() {
+        if self.mode.is_adaptive() && request.owner.is_none() {
             if let Some(preferred) = candidate_group.iter().find(|candidate| {
                 !candidate.recovery && request.preferred.as_deref() == Some(&candidate.id)
             }) {
@@ -160,14 +322,14 @@ impl RotationEngine {
             }
         }
         if self.mode == RotationMode::RoundRobin {
-            return self.choose_round_robin(&request.route_key, candidate_group);
+            return self.choose_round_robin(request, candidate_group);
         }
         self.choose_weighted(&request.route_key, candidate_group)
     }
 
     fn choose_round_robin(
         &self,
-        route_key: &str,
+        request: &RotationRequest,
         candidates: &[ReadyCandidate],
     ) -> Option<ReadyCandidate> {
         let mut ordered_candidates = candidates.iter().collect::<Vec<_>>();
@@ -175,25 +337,46 @@ impl RotationEngine {
             right
                 .priority
                 .cmp(&left.priority)
-                .then_with(|| left.id.cmp(&right.id))
+                .then_with(|| left.capacity_key.cmp(&right.capacity_key))
         });
         if ordered_candidates.is_empty() {
             return None;
         }
 
-        let previous_cursor = self.round_robin_cursor.get(route_key).map(|cursor| {
+        let route_cursor = self.round_robin_cursor.get(&request.route_key);
+        let previous_cursor = route_cursor.map(|cursor| {
+            if let Some(last) = ordered_candidates
+                .iter()
+                .find(|candidate| candidate.capacity_key == cursor.capacity_key)
+            {
+                return (last.priority, last.capacity_key.as_str());
+            }
+            // Disjoint access scopes share the route but not their last eligible turn.
+            if let Some(allowed) = &request.allowed_candidates
+                && let Some((_, member)) = allowed
+                    .iter()
+                    .filter_map(|id| {
+                        let member = self.candidate(id)?;
+                        member.supports(request).ok()?;
+                        Some((cursor.last_turn.get(&member.capacity_key)?, member))
+                    })
+                    .max_by_key(|(turn, _)| *turn)
+            {
+                return (member.priority, member.capacity_key.as_str());
+            }
             let priority = self
                 .candidates
                 .values()
                 .find(|runtime| runtime.candidate.capacity_key == cursor.capacity_key)
                 .map_or(cursor.priority, |runtime| runtime.candidate.priority);
-            (priority, cursor.candidate_id.as_str())
+            (priority, cursor.capacity_key.as_str())
         });
         let next_index = previous_cursor
-            .and_then(|(priority, candidate_id)| {
+            .and_then(|(priority, capacity_key)| {
                 ordered_candidates.iter().position(|candidate| {
                     candidate.priority < priority
-                        || (candidate.priority == priority && candidate.id.as_str() > candidate_id)
+                        || (candidate.priority == priority
+                            && candidate.capacity_key.as_str() > capacity_key)
                 })
             })
             .unwrap_or(0);
@@ -203,6 +386,11 @@ impl RotationEngine {
     }
 
     pub(crate) fn fresh_quota_remaining(&self, candidate_id: &str, now_ms: u64) -> Option<u64> {
+        self.fresh_quota_observation(candidate_id, now_ms)
+            .filter(|remaining| *remaining > 0)
+    }
+
+    pub(crate) fn fresh_quota_observation(&self, candidate_id: &str, now_ms: u64) -> Option<u64> {
         let runtime = self.candidates.get(candidate_id)?;
         if runtime.candidate.quota == QuotaState::Unknown {
             return runtime
@@ -210,7 +398,7 @@ impl RotationEngine {
                 .quota_reference
                 .as_ref()
                 .and_then(|reference| {
-                    reference.fresh_remaining(now_ms, self.quota_stale_after_ms)
+                    reference.fresh_observation(now_ms, self.quota_stale_after_ms)
                 });
         }
         if runtime.candidate.quota != QuotaState::Available {
@@ -247,15 +435,87 @@ impl RotationEngine {
             .filter(|credits| *credits > 0)
     }
 
-    fn quota_switch_margin(&self, request: &RotationRequest, candidate_id: &str) -> u64 {
-        if self.mode == RotationMode::Automatic
+    fn is_primary_soft_preference(&self, request: &RotationRequest, candidate_id: &str) -> bool {
+        self.mode.is_adaptive()
             && request.owner.is_none()
             && request.preferred.as_deref() == Some(candidate_id)
-        {
-            CACHE_AFFINITY_QUOTA_SWITCH_MARGIN_BASIS_POINTS
+    }
+
+    fn quota_switch_margin(&self, request: &RotationRequest, candidate_id: &str) -> u64 {
+        if self.is_primary_soft_preference(request, candidate_id) {
+            MATERIAL_QUOTA_LEAD_BASIS_POINTS
         } else {
             QUOTA_SWITCH_MARGIN_BASIS_POINTS
         }
+    }
+
+    fn warm_quota_low_water(&self, candidate_id: &str) -> u64 {
+        match self
+            .candidates
+            .get(candidate_id)
+            .map(|runtime| &runtime.candidate)
+        {
+            Some(candidate) if candidate.quota == QuotaState::Unknown => {
+                if candidate.keep_unknown_quota_affinity {
+                    SIWC_LINKED_QUOTA_LOW_WATER_BASIS_POINTS
+                } else if candidate.quota_reference.is_some() {
+                    0
+                } else {
+                    CACHE_AFFINITY_QUOTA_LOW_WATER_BASIS_POINTS
+                }
+            }
+            _ => CACHE_AFFINITY_QUOTA_LOW_WATER_BASIS_POINTS,
+        }
+    }
+
+    fn uses_linked_siwc_quota(&self, candidate_id: &str) -> bool {
+        self.candidate(candidate_id).is_some_and(|candidate| {
+            candidate.keep_unknown_quota_affinity && candidate.quota == QuotaState::Unknown
+        })
+    }
+
+    /// A linked zero is measured; a missing SIWC estimate is not exhaustion.
+    fn quota_lead_over_warm_member(&self, owner_id: &str, other: u64, now_ms: u64) -> bool {
+        match self.fresh_quota_observation(owner_id, now_ms) {
+            Some(remaining) => {
+                remaining <= self.warm_quota_low_water(owner_id)
+                    && other.saturating_sub(remaining) >= MATERIAL_QUOTA_LEAD_BASIS_POINTS
+            }
+            None => !self.uses_linked_siwc_quota(owner_id),
+        }
+    }
+
+    fn in_ordinary_quota_band(remaining: Option<u64>, best: u64) -> bool {
+        remaining.is_some_and(|value| best.saturating_sub(value) < QUOTA_SWITCH_MARGIN_BASIS_POINTS)
+    }
+
+    fn protects_warm_quota(
+        &self,
+        request: &RotationRequest,
+        candidate_id: &str,
+        now_ms: u64,
+    ) -> bool {
+        if self.is_primary_soft_preference(request, candidate_id) {
+            return true;
+        }
+        // A spare that served this chat can stay warm on an indirect estimate
+        // while its original owner waits for quota. Load allowance stays primary-only.
+        request.operation == RotationOperation::Text
+            && request.owner.is_none()
+            && request.warm_fallbacks.iter().any(|id| id == candidate_id)
+            && self.uses_linked_siwc_quota(candidate_id)
+            && request.preferred.as_deref().is_some_and(|owner| {
+                matches!(
+                    self.candidate_availability(request, owner, now_ms),
+                    CandidateAvailability::Blocked(CandidateBlockReason::QuotaExhausted)
+                        | CandidateAvailability::WaitUntil {
+                            reason: CandidateBlockReason::RateLimited
+                                | CandidateBlockReason::QuotaExhausted
+                                | CandidateBlockReason::LinkedQuotaExhausted,
+                            ..
+                        }
+                )
+            })
     }
 
     fn within_quota_band(
@@ -265,10 +525,9 @@ impl RotationEngine {
         best: u64,
         now_ms: u64,
     ) -> bool {
-        self.fresh_quota_remaining(candidate_id, now_ms)
-            .is_some_and(|remaining| {
-                best.saturating_sub(remaining) < self.quota_switch_margin(request, candidate_id)
-            })
+        Self::in_ordinary_quota_band(self.fresh_quota_remaining(candidate_id, now_ms), best)
+            || (self.protects_warm_quota(request, candidate_id, now_ms)
+                && !self.quota_lead_over_warm_member(candidate_id, best, now_ms))
     }
 
     /// Follow a successful resource rebalance, not a temporary load spillover.
@@ -280,20 +539,13 @@ impl RotationEngine {
         owner_id: &str,
         now_ms: u64,
     ) -> bool {
-        if self.mode != RotationMode::Automatic {
+        if !self.mode.is_adaptive() {
             return false;
         }
-        match (
-            self.fresh_quota_remaining(candidate_id, now_ms),
-            self.fresh_quota_remaining(owner_id, now_ms),
-        ) {
-            (Some(remaining), Some(owner_remaining)) => {
-                remaining.saturating_sub(owner_remaining)
-                    >= CACHE_AFFINITY_QUOTA_SWITCH_MARGIN_BASIS_POINTS
-            }
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => match (
+        match self.fresh_quota_remaining(candidate_id, now_ms) {
+            Some(remaining) => self.quota_lead_over_warm_member(owner_id, remaining, now_ms),
+            None if self.fresh_quota_remaining(owner_id, now_ms).is_some() => false,
+            None => match (
                 self.fresh_provider_credits(candidate_id, now_ms),
                 self.fresh_provider_credits(owner_id, now_ms),
             ) {
@@ -365,12 +617,24 @@ impl RotationEngine {
         candidates
     }
 
+    #[cfg(test)]
     pub(super) fn selection_group(
         &self,
         ready: &[ReadyCandidate],
         request: &RotationRequest,
         now_ms: u64,
     ) -> Vec<ReadyCandidate> {
+        self.selection_group_observed(ready, request, now_ms, |_, _| {})
+            .0
+    }
+
+    fn selection_group_observed(
+        &self,
+        ready: &[ReadyCandidate],
+        request: &RotationRequest,
+        now_ms: u64,
+        mut observe: impl FnMut(RotationDecisionStageKind, &[ReadyCandidate]),
+    ) -> (Vec<ReadyCandidate>, Option<RotationSelectionReason>) {
         // Exploration is arbitrated across the runtime, not separately for
         // each priority/model. A lower-priority due source must not starve.
         let recovery = ready
@@ -378,30 +642,155 @@ impl RotationEngine {
             .filter(|candidate| candidate.recovery)
             .min_by_key(|candidate| (candidate.due_at_ms, &candidate.id));
         if let Some(candidate) = recovery.filter(|_| self.mode != RotationMode::Failover) {
-            return vec![candidate.clone()];
+            let group = vec![candidate.clone()];
+            observe(RotationDecisionStageKind::Recovery, &group);
+            return (group, None);
         }
         match self.mode {
-            RotationMode::Failover => ready
-                .iter()
-                .min_by(|left, right| {
-                    right
-                        .priority
-                        .cmp(&left.priority)
-                        .then_with(|| left.id.cmp(&right.id))
-                })
-                .cloned()
-                .into_iter()
-                .collect(),
-            RotationMode::RoundRobin | RotationMode::WeightedRoundRobin => ready.to_vec(),
-            RotationMode::Automatic => {
-                // Independent work uses the least-loaded physical members.
-                // A warm owner may stay within the bounded load margin;
-                // resource and health checks apply equally to that owner.
-                let candidates = self.cache_aware_load_group(ready, request);
-                let candidates = self.resource_group(candidates, request, now_ms);
-                self.soft_health_group(candidates)
+            RotationMode::Failover => {
+                let group = ready
+                    .iter()
+                    .min_by(|left, right| {
+                        right
+                            .priority
+                            .cmp(&left.priority)
+                            .then_with(|| left.id.cmp(&right.id))
+                    })
+                    .cloned()
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                observe(RotationDecisionStageKind::ManualOrder, &group);
+                (group, None)
+            }
+            RotationMode::RoundRobin | RotationMode::WeightedRoundRobin => (ready.to_vec(), None),
+            RotationMode::Automatic | RotationMode::SubscriptionExpiry => {
+                // Independent work may prefer an unreported SIWC plan before
+                // comparing expiry, load, or headroom. Ready warm routes keep
+                // the existing cache policy, including response-owner probes.
+                let prioritized = (self.mode == RotationMode::Automatic
+                    && Self::independent_request(ready, request)
+                    && ready.iter().any(|candidate| candidate.siwc_plan_unreported)
+                    && ready
+                        .iter()
+                        .any(|candidate| !candidate.siwc_plan_unreported))
+                .then(|| {
+                    ready
+                        .iter()
+                        .filter(|candidate| candidate.siwc_plan_unreported)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                });
+                let plan_priority = prioritized.as_ref().map(|group| {
+                    observe(RotationDecisionStageKind::SubscriptionPlan, group);
+                    RotationSelectionReason::SubscriptionPlan
+                });
+                let ready = prioritized.as_deref().unwrap_or(ready);
+                let load_group = self.cache_aware_load_group(ready, request);
+                let resource_group = self.resource_group(load_group.clone(), request, now_ms);
+                let candidates = self.soft_health_group(resource_group.clone());
+                // If ordinary ranking removes all warm routes, compare resource
+                // headroom against the actual expiry replacements. An unrelated
+                // distant quota leader cannot justify a weaker cold replacement.
+                let expiry_ready = Self::independent_request(&candidates, request).then(|| {
+                    self.soft_health_group(
+                        ready
+                            .iter()
+                            .filter(|candidate| !Self::warm_candidate(candidate, request))
+                            .cloned()
+                            .collect(),
+                    )
+                });
+                if let Some(mut healthy) = expiry_ready
+                    && let Some(mut group) = self.expiry_priority_group(&healthy, now_ms)
+                {
+                    let mut headroom = self.cold_expiry_headroom(&healthy, &group, now_ms);
+                    let mut ranked_by_expiry = true;
+                    if let Some(retained) = &headroom {
+                        let dated = self.expiry_priority_group(retained, now_ms);
+                        ranked_by_expiry = retained.len() > 1 && dated.is_some();
+                        group = dated.unwrap_or_else(|| retained.clone());
+                    }
+                    let reconsidered = self
+                        .soft_health_group(load_group.clone())
+                        .into_iter()
+                        .filter(|candidate| {
+                            Self::warm_candidate(candidate, request)
+                                && !resource_group
+                                    .iter()
+                                    .any(|member| member.id == candidate.id)
+                        })
+                        .collect::<Vec<_>>();
+                    // Only resource-rejected warm routes can be reconsidered;
+                    // availability, global load and health exclusions still hold.
+                    healthy.extend(reconsidered.iter().cloned());
+                    group.extend(reconsidered.iter().cloned());
+                    if !Self::independent_request(ready, request) {
+                        for (stage, retained) in [
+                            (RotationDecisionStageKind::ParallelLoad, &load_group),
+                            (RotationDecisionStageKind::Health, &reconsidered),
+                        ] {
+                            // Keep provisional resource exclusions out of the
+                            // trace: the actual expiry comparison happens below.
+                            // Cold replacements still use expiry before load.
+                            let remaining = ready
+                                .iter()
+                                .filter(|candidate| {
+                                    !Self::warm_candidate(candidate, request)
+                                        || retained.iter().any(|member| member.id == candidate.id)
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            observe(stage, &remaining);
+                        }
+                    }
+                    observe(RotationDecisionStageKind::Health, &healthy);
+                    if let Some(retained) = &mut headroom {
+                        retained.extend(reconsidered.iter().cloned());
+                        observe(RotationDecisionStageKind::ResourceHeadroom, retained);
+                    }
+                    if ranked_by_expiry {
+                        observe(RotationDecisionStageKind::SubscriptionExpiry, &group);
+                    }
+                    let mut candidates = self.cache_aware_load_group(&group, request);
+                    observe(RotationDecisionStageKind::ParallelLoad, &candidates);
+                    if !reconsidered.is_empty() || !ranked_by_expiry {
+                        candidates = self.resource_group(candidates, request, now_ms);
+                        observe(RotationDecisionStageKind::ResourceHeadroom, &candidates);
+                        candidates = self.soft_health_group(candidates);
+                        observe(RotationDecisionStageKind::Health, &candidates);
+                    }
+                    if ranked_by_expiry && Self::independent_request(&candidates, request) {
+                        for candidate in &mut candidates {
+                            candidate.weight = candidate
+                                .weight
+                                .saturating_mul(self.expiry_weight(&candidate.id, now_ms));
+                        }
+                    }
+                    let reason = if ranked_by_expiry {
+                        RotationSelectionReason::SubscriptionExpiry
+                    } else {
+                        RotationSelectionReason::QuotaHeadroom
+                    };
+                    return (candidates, plan_priority.or(Some(reason)));
+                }
+                observe(RotationDecisionStageKind::ParallelLoad, &load_group);
+                observe(RotationDecisionStageKind::ResourceHeadroom, &resource_group);
+                observe(RotationDecisionStageKind::Health, &candidates);
+                (candidates, plan_priority)
             }
         }
+    }
+
+    fn independent_request(ready: &[ReadyCandidate], request: &RotationRequest) -> bool {
+        request.owner.is_none()
+            && !ready
+                .iter()
+                .any(|candidate| Self::warm_candidate(candidate, request))
+    }
+
+    fn warm_candidate(candidate: &ReadyCandidate, request: &RotationRequest) -> bool {
+        request.preferred.as_deref() == Some(candidate.id.as_str())
+            || request.warm_fallbacks.contains(&candidate.id)
     }
 
     fn resource_group(
@@ -415,8 +804,21 @@ impl RotationEngine {
             .filter_map(|candidate| self.fresh_quota_remaining(&candidate.id, now_ms))
             .max();
         if let Some(best_quota) = best_quota {
+            let rebalance_owner = request
+                .preferred
+                .iter()
+                .chain(&request.warm_fallbacks)
+                .map(String::as_str)
+                .find(|id| {
+                    candidates.iter().any(|candidate| candidate.id == *id)
+                        && self.protects_warm_quota(request, id, now_ms)
+                })
+                .filter(|id| !self.within_quota_band(request, id, best_quota, now_ms));
             candidates.retain(|candidate| {
                 self.within_quota_band(request, &candidate.id, best_quota, now_ms)
+                    && rebalance_owner.is_none_or(|owner| {
+                        self.has_material_resource_lead(&candidate.id, owner, now_ms)
+                    })
             });
         } else if let Some(best_credits) = candidates
             .iter()
@@ -434,6 +836,96 @@ impl RotationEngine {
             });
         }
         candidates
+    }
+
+    fn expiry_weight(&self, candidate_id: &str, now_ms: u64) -> u32 {
+        self.candidates
+            .get(candidate_id)
+            .and_then(|runtime| runtime.candidate.spend_deadline)
+            .zip(self.fresh_quota_remaining(candidate_id, now_ms))
+            .map_or(1, |(deadline, remaining)| {
+                deadline.rotation_weight(remaining, now_ms)
+            })
+    }
+
+    fn expiry_priority_group(
+        &self,
+        candidates: &[ReadyCandidate],
+        now_ms: u64,
+    ) -> Option<Vec<ReadyCandidate>> {
+        let group = |candidate: &ReadyCandidate| self.expiry_priority_key(&candidate.id, now_ms);
+        let first = candidates.iter().filter_map(group).min()?;
+        Some(
+            candidates
+                .iter()
+                .filter(|candidate| group(candidate) == Some(first))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// Only an indirect, near-empty estimate can lose expiry priority.
+    /// Compare against this request's healthy cold replacements, not global pool capacity.
+    fn cold_expiry_headroom(
+        &self,
+        healthy: &[ReadyCandidate],
+        nearest: &[ReadyCandidate],
+        now_ms: u64,
+    ) -> Option<Vec<ReadyCandidate>> {
+        if self.mode != RotationMode::Automatic || healthy.len() < 2 {
+            return None;
+        }
+        let low_estimate = |candidate: &ReadyCandidate| {
+            if !self.uses_linked_siwc_quota(&candidate.id) {
+                return None;
+            }
+            self.fresh_quota_observation(&candidate.id, now_ms)
+                .filter(|remaining| *remaining <= SIWC_LINKED_QUOTA_LOW_WATER_BASIS_POINTS)
+        };
+        let lowest = nearest.iter().filter_map(low_estimate).min()?;
+        let best = healthy
+            .iter()
+            .filter_map(|candidate| self.fresh_quota_remaining(&candidate.id, now_ms))
+            .max()?;
+        let enough_lead = |low| best.saturating_sub(low) >= MATERIAL_QUOTA_LEAD_BASIS_POINTS;
+        if !enough_lead(lowest) {
+            return None;
+        }
+        // Leaving the whole nearest band requires the actual replacement to
+        // improve on every displaced member, not just share a pool with one that can.
+        let replacement_floor = nearest.iter().try_fold(0, |floor, candidate| {
+            let low = low_estimate(candidate).filter(|&low| enough_lead(low))?;
+            Some(floor.max(low + MATERIAL_QUOTA_LEAD_BASIS_POINTS))
+        });
+        Some(
+            healthy
+                .iter()
+                .filter(|candidate| match replacement_floor {
+                    Some(floor) => self
+                        .fresh_quota_remaining(&candidate.id, now_ms)
+                        .is_some_and(|remaining| remaining >= floor),
+                    None => !low_estimate(candidate).is_some_and(enough_lead),
+                })
+                .cloned()
+                .collect(),
+        )
+    }
+
+    pub(crate) fn expiry_priority_key(&self, candidate_id: &str, now_ms: u64) -> Option<u64> {
+        // Date groups order independent work even when spending pressure is
+        // neutral. Reset inventory changes shares within a group, not its rank.
+        let deadline = self
+            .candidates
+            .get(candidate_id)?
+            .candidate
+            .spend_deadline?;
+        self.fresh_quota_remaining(candidate_id, now_ms)?;
+        let band = deadline.expiry_group(now_ms)?;
+        Some(if self.mode == RotationMode::SubscriptionExpiry {
+            deadline.expires_at_ms
+        } else {
+            band
+        })
     }
 
     fn soft_health_group(&self, mut candidates: Vec<ReadyCandidate>) -> Vec<ReadyCandidate> {
@@ -485,14 +977,21 @@ impl RotationEngine {
                 return CandidateAvailability::Blocked(CandidateBlockReason::AuthBlocked);
             }
         }
-        let mut earliest_wait = None;
+        if runtime
+            .candidate
+            .quota_limit_blocks(now_ms, self.quota_stale_after_ms)
+        {
+            return CandidateAvailability::Blocked(CandidateBlockReason::AccountQuotaLimit);
+        }
+        let mut earliest_wait = runtime
+            .candidate
+            .linked_quota_wait_until(now_ms, self.quota_stale_after_ms)
+            .map(|until| (until, CandidateBlockReason::LinkedQuotaExhausted));
         match runtime.candidate.quota {
             QuotaState::CreditFallback { .. }
-                if crate::quota::observation_is_fresh(
-                    runtime.candidate.provider_credits_observed_at_ms,
-                    now_ms,
-                    self.quota_stale_after_ms,
-                ) => {}
+                if self
+                    .fresh_provider_credits(&runtime.candidate.id, now_ms)
+                    .is_some() => {}
             QuotaState::Exhausted {
                 reset_at_ms: Some(reset_at_ms),
             }
@@ -520,12 +1019,12 @@ impl RotationEngine {
                 earliest_wait = Some((not_before_ms, CandidateBlockReason::RateLimited));
             }
         }
-        let circuit_state = self
+        let circuit = self
             .circuits
-            .get(&(runtime.candidate.id.clone(), route_key.to_owned()))
-            .cloned()
-            .unwrap_or_default();
-        if let Some(not_before_ms) = circuit_state.not_before_ms.filter(|at| *at > now_ms)
+            .get(&(runtime.candidate.id.clone(), route_key.to_owned()));
+        if let Some(not_before_ms) = circuit
+            .and_then(|state| state.not_before_ms)
+            .filter(|at| *at > now_ms)
             && earliest_wait
                 .is_none_or(|(previous_deadline_ms, _)| not_before_ms > previous_deadline_ms)
         {
@@ -534,43 +1033,29 @@ impl RotationEngine {
         if let Some((at_ms, reason)) = earliest_wait {
             return CandidateAvailability::WaitUntil { at_ms, reason };
         }
-        if self.leases.len() >= self.max_in_flight as usize {
-            return CandidateAvailability::Busy(CandidateBlockReason::CapacityBusy);
-        }
-        let capacity_limit = self
-            .capacity_limits
-            .get(&runtime.candidate.capacity_key)
-            .copied()
-            .unwrap_or_default();
-        if capacity_limit > 0
-            && self.capacity_in_flight(&runtime.candidate.capacity_key) >= capacity_limit
+        if self.runtime_capacity_full()
+            || self.physical_capacity_full(&runtime.candidate.capacity_key)
         {
             return CandidateAvailability::Busy(CandidateBlockReason::CapacityBusy);
         }
-        match circuit_state.state {
-            CircuitState::Closed => {}
+        let recovery = match circuit.map(|state| state.state).unwrap_or_default() {
+            CircuitState::Closed => false,
             CircuitState::Degraded | CircuitState::Open => {
-                if circuit_state.half_open_lease.is_some() {
+                if circuit.is_some_and(|state| state.half_open_lease.is_some())
+                    || self.recovery_in_flight >= self.recovery_policy.max_in_flight
+                {
                     return CandidateAvailability::Busy(CandidateBlockReason::RecoveryBusy);
                 }
-                if runtime.in_flight > 0
-                    && runtime.candidate.max_concurrency > 0
-                    && runtime.in_flight >= runtime.candidate.max_concurrency
-                {
-                    return CandidateAvailability::Busy(CandidateBlockReason::CapacityBusy);
-                }
-                return CandidateAvailability::Ready { recovery: true };
+                true
             }
             CircuitState::HalfOpen => {
                 return CandidateAvailability::Busy(CandidateBlockReason::RecoveryBusy);
             }
-        }
-        if runtime.candidate.max_concurrency > 0
-            && runtime.in_flight >= runtime.candidate.max_concurrency
-        {
+        };
+        if runtime.route_capacity_full() {
             return CandidateAvailability::Busy(CandidateBlockReason::CapacityBusy);
         }
-        CandidateAvailability::Ready { recovery: false }
+        CandidateAvailability::Ready { recovery }
     }
 
     pub(super) fn ready_candidates(
@@ -578,69 +1063,85 @@ impl RotationEngine {
         request: &RotationRequest,
         now_ms: u64,
     ) -> Vec<ReadyCandidate> {
-        self.candidates
-            .values()
-            .filter_map(|runtime| {
-                let CandidateAvailability::Ready { recovery } =
-                    self.candidate_availability(request, &runtime.candidate.id, now_ms)
-                else {
-                    return None;
-                };
-                let due_at_ms = self
-                    .circuits
-                    .get(&(runtime.candidate.id.clone(), request.route_key.clone()))
-                    .and_then(|circuit| circuit.not_before_ms);
-                Some(ReadyCandidate {
-                    id: runtime.candidate.id.clone(),
-                    capacity_key: runtime.candidate.capacity_key.clone(),
-                    in_flight: self.capacity_in_flight(&runtime.candidate.capacity_key),
-                    effective_capacity: self
-                        .capacity_limits
-                        .get(&runtime.candidate.capacity_key)
-                        .copied()
-                        .filter(|limit| *limit > 0)
-                        .unwrap_or(self.max_in_flight)
-                        .min(self.max_in_flight),
-                    priority: runtime.candidate.priority,
-                    weight: if self.mode == RotationMode::RoundRobin {
-                        1
-                    } else {
-                        runtime.candidate.weight
-                    },
-                    recovery,
-                    due_at_ms,
-                    failure_score_milli: self
-                        .health
-                        .get(&(runtime.candidate.id.clone(), request.route_key.clone()))
-                        .map_or(0, |health| self.decayed_failure_score(health, now_ms)),
-                    first_output_latency_ms: self
-                        .health
-                        .get(&(runtime.candidate.id.clone(), request.route_key.clone()))
-                        .filter(|health| {
-                            health.latency_observed_at_ms.is_some_and(|observed_at_ms| {
-                                observed_at_ms <= now_ms
-                                    && now_ms - observed_at_ms <= HEALTH_HALF_LIFE_MS
-                            })
-                        })
-                        .and_then(|health| health.first_output_latency_ms),
-                })
-            })
-            // Aliases of a verified physical member carry one vote/weight.
-            // Selection is stable among its compatible routes.
-            .fold(
-                BTreeMap::<String, ReadyCandidate>::new(),
-                |mut physical_members, candidate| {
-                    physical_members
-                        .entry(candidate.capacity_key.clone())
-                        .or_insert(candidate);
-                    physical_members
-                },
-            )
-            .into_values()
-            .collect()
+        self.collect_ready_members(
+            self.request_availability(request, now_ms),
+            &request.route_key,
+            now_ms,
+        )
     }
 
-    pub(super) fn choose_weighted(
+    fn collect_ready_members<'a>(
+        &self,
+        availability: impl Iterator<Item = (&'a str, CandidateAvailability)>,
+        route_key: &str,
+        now_ms: u64,
+    ) -> Vec<ReadyCandidate> {
+        let mut members = BTreeMap::new();
+        for (id, availability) in availability {
+            let CandidateAvailability::Ready { recovery } = availability else {
+                continue;
+            };
+            let Some(candidate) = self.candidate(id) else {
+                continue;
+            };
+            // The first compatible route represents the physical member.
+            members
+                .entry(candidate.capacity_key.as_str())
+                .or_insert_with(|| self.ready_member(candidate, route_key, recovery, now_ms));
+        }
+        members.into_values().collect()
+    }
+
+    fn ready_member(
+        &self,
+        candidate: &RotationCandidate,
+        route_key: &str,
+        recovery: bool,
+        now_ms: u64,
+    ) -> ReadyCandidate {
+        let key = (candidate.id.clone(), route_key.to_owned());
+        let health = self.health.get(&key);
+        ReadyCandidate {
+            id: candidate.id.clone(),
+            capacity_key: candidate.capacity_key.clone(),
+            in_flight: self.capacity_in_flight(&candidate.capacity_key),
+            effective_capacity: self.effective_capacity(&candidate.capacity_key),
+            priority: candidate.priority,
+            weight: if self.mode == RotationMode::RoundRobin {
+                1
+            } else {
+                candidate.weight
+            },
+            recovery,
+            siwc_plan_unreported: candidate.siwc_plan_unreported,
+            due_at_ms: self
+                .circuits
+                .get(&key)
+                .and_then(|circuit| circuit.not_before_ms),
+            failure_score_milli: health
+                .map_or(0, |health| self.decayed_failure_score(health, now_ms)),
+            first_output_latency_ms: health
+                .filter(|health| {
+                    health.latency_window.has_sufficient_measurements(now_ms)
+                        && health.latency_observed_at_ms.is_some_and(|observed_at_ms| {
+                            observed_at_ms <= now_ms
+                                && now_ms - observed_at_ms <= HEALTH_HALF_LIFE_MS
+                        })
+                })
+                .and_then(|health| health.first_output_latency_ms),
+        }
+    }
+
+    fn rotation_score(&self, route_key: &str, member: &ReadyCandidate, round: WeightRound) -> i64 {
+        let credit = self
+            .rotation_credit
+            .get(&(route_key.to_owned(), member.capacity_key.clone()))
+            .copied()
+            .unwrap_or_default();
+        round.score(credit, member.weight)
+    }
+
+    fn choose_weighted(
         &self,
         route_key: &str,
         candidates: &[ReadyCandidate],
@@ -656,33 +1157,20 @@ impl RotationEngine {
                 })
                 .cloned();
         }
+        let round = WeightRound::new(candidates);
         candidates
             .iter()
-            .max_by(|left, right| {
-                let left_rotation_credit = self
-                    .rotation_credit
-                    .get(&(route_key.to_owned(), left.capacity_key.clone()))
-                    .copied()
-                    .unwrap_or_default()
-                    .saturating_add(i64::from(left.weight));
-                let right_rotation_credit = self
-                    .rotation_credit
-                    .get(&(route_key.to_owned(), right.capacity_key.clone()))
-                    .copied()
-                    .unwrap_or_default()
-                    .saturating_add(i64::from(right.weight));
-                left_rotation_credit
-                    .cmp(&right_rotation_credit)
-                    .then_with(|| {
-                        if self.mode == RotationMode::WeightedRoundRobin {
-                            left.priority.cmp(&right.priority)
-                        } else {
-                            std::cmp::Ordering::Equal
-                        }
-                    })
-                    // `max_by` wins the right-hand value on equality. Reverse the
-                    // id order so the lexicographically smallest id is stable.
-                    .then_with(|| right.id.cmp(&left.id))
+            .max_by_key(|&member| {
+                let priority = if self.mode == RotationMode::WeightedRoundRobin {
+                    member.priority
+                } else {
+                    0
+                };
+                (
+                    self.rotation_score(route_key, member, round),
+                    priority,
+                    Reverse(member.id.as_str()),
+                )
             })
             .cloned()
     }
@@ -700,45 +1188,34 @@ impl RotationEngine {
                     .iter()
                     .find(|candidate| candidate.id == selected_candidate_id)
             {
-                self.round_robin_cursor.insert(
-                    route_key.to_owned(),
-                    RoundRobinCursor {
-                        capacity_key: candidate.capacity_key.clone(),
-                        candidate_id: candidate.id.clone(),
-                        priority: candidate.priority,
-                    },
-                );
+                let cursor = self
+                    .round_robin_cursor
+                    .entry(route_key.to_owned())
+                    .or_default();
+                cursor.capacity_key.clone_from(&candidate.capacity_key);
+                cursor.priority = candidate.priority;
+                cursor
+                    .last_turn
+                    .insert(candidate.capacity_key.clone(), self.next_lease_id);
             }
             return;
         }
-        let eligible_capacity_keys: BTreeSet<_> = candidates
-            .iter()
-            .map(|candidate| &candidate.capacity_key)
-            .collect();
-        self.rotation_credit.retain(|(route, capacity), _| {
-            route != route_key || eligible_capacity_keys.contains(capacity)
-        });
-        let total_weight = candidates
-            .iter()
-            .map(|candidate| i64::from(candidate.weight))
-            .sum::<i64>();
+        // A forced turn has no competing shares. Freeze credit for members
+        // outside this request; configuration changes retire obsolete entries.
+        if candidates.len() < 2 {
+            return;
+        }
+        let round = WeightRound::new(candidates);
         for candidate in candidates {
             let credit_key = (route_key.to_owned(), candidate.capacity_key.clone());
             let candidate_credit = self.rotation_credit.entry(credit_key).or_default();
-            *candidate_credit = candidate_credit.saturating_add(i64::from(candidate.weight));
-        }
-        let Some(selected_candidate) = candidates
-            .iter()
-            .find(|candidate| candidate.id == selected_candidate_id)
-        else {
-            return;
-        };
-        let credit_key = (
-            route_key.to_owned(),
-            selected_candidate.capacity_key.clone(),
-        );
-        if let Some(candidate_credit) = self.rotation_credit.get_mut(&credit_key) {
-            *candidate_credit = candidate_credit.saturating_sub(total_weight);
+            let score = round.score(*candidate_credit, candidate.weight);
+            let next_credit = if candidate.id == selected_candidate_id {
+                score.saturating_sub(round.total)
+            } else {
+                score
+            };
+            *candidate_credit = round.bound(next_credit);
         }
     }
 }

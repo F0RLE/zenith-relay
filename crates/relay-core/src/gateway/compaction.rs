@@ -1,6 +1,7 @@
-use super::errors::AttemptFailure;
+use super::errors::{AttemptFailure, RejectionBody, classify_route_rejection};
 use super::request::codex_client_version;
-use super::streaming::{NativeReplayCapture, TerminalOutcome, parse_sse_event};
+use super::streaming::{NativeReplayCapture, parse_sse_event};
+use super::terminal::TerminalOutcome;
 use crate::GatewayRuntime;
 use crate::error_codes;
 use crate::protocol::{ensure_compaction_trigger, sse_event_end};
@@ -35,7 +36,7 @@ pub(super) fn missing_legacy_endpoint(status: StatusCode, response_body: &[u8]) 
     }
 }
 
-fn request_body(request_json: &Value) -> Result<Vec<u8>, AttemptFailure> {
+fn request_body(request_json: &Value) -> Result<Vec<u8>, Box<AttemptFailure>> {
     let mut request_json = request_json.clone();
     let input_items = request_json
         .get_mut("input")
@@ -55,19 +56,19 @@ fn request_body(request_json: &Value) -> Result<Vec<u8>, AttemptFailure> {
     Ok(bytes)
 }
 
-fn invalid_stream() -> AttemptFailure {
-    AttemptFailure::classified_with_hint(
+fn invalid_stream() -> Box<AttemptFailure> {
+    Box::new(AttemptFailure::classified_with_hint(
         StatusCode::BAD_GATEWAY,
         error_codes::COMPACTION_RESPONSE_INVALID,
         Default::default(),
-    )
+    ))
 }
 
-fn compact_output(mut bytes: &[u8]) -> Result<Vec<u8>, AttemptFailure> {
+fn compact_output(mut bytes: &[u8]) -> Result<Vec<u8>, Box<AttemptFailure>> {
     let mut completed_response = None;
     let mut capture = NativeReplayCapture::default();
     while let Some(end) = sse_event_end(bytes) {
-        let event = parse_sse_event(&bytes[..end]);
+        let mut event = parse_sse_event(&bytes[..end]);
         bytes = &bytes[end..];
         if event.has_data && !event.valid {
             return Err(invalid_stream());
@@ -84,17 +85,16 @@ fn compact_output(mut bytes: &[u8]) -> Result<Vec<u8>, AttemptFailure> {
             event.outcome,
             Some(TerminalOutcome::Failure | TerminalOutcome::Incomplete)
         ) {
-            return Err(AttemptFailure::classified_with_hint(
+            return Err(Box::new(AttemptFailure::classified_with_hint(
                 event.error_status.unwrap_or(StatusCode::BAD_GATEWAY),
                 event
                     .error_category
                     .unwrap_or(error_codes::COMPACTION_RESPONSE_INVALID),
                 event.cooldown_hint,
-            ));
+            )));
         }
-        if let Some(event_response) = event
-            .response
-            .filter(|_| event.outcome == Some(TerminalOutcome::Success))
+        if event.outcome == Some(TerminalOutcome::Success)
+            && let Some(event_response) = event.take_response()
         {
             if completed_response.is_some() {
                 return Err(invalid_stream());
@@ -120,12 +120,14 @@ fn compact_output(mut bytes: &[u8]) -> Result<Vec<u8>, AttemptFailure> {
             .finish(Some(compact_response), None)
             .ok_or_else(invalid_stream)?;
     }
-    compaction_document(&compact_response)
+    encode_compaction_document(compact_response)
 }
 
 /// Codex compact response. Retained tail items stay in `output`; exactly one
 /// encrypted compaction checkpoint is required.
-pub(super) fn compaction_document(compaction_response: &Value) -> Result<Vec<u8>, AttemptFailure> {
+pub(super) fn validate_compaction_output(
+    compaction_response: &Value,
+) -> Result<(), Box<AttemptFailure>> {
     if compaction_response
         .get("status")
         .is_some_and(|status_value| status_value != "completed")
@@ -137,25 +139,38 @@ pub(super) fn compaction_document(compaction_response: &Value) -> Result<Vec<u8>
         .and_then(Value::as_array)
         .filter(|output_items| !output_items.is_empty())
         .ok_or_else(invalid_stream)?;
-    let compaction_items = response_items
-        .iter()
-        .filter(|output_item| output_item.get("type").and_then(Value::as_str) == Some("compaction"))
-        .collect::<Vec<_>>();
-    if compaction_items.len() != 1
-        || compaction_items[0]
+    let mut checkpoints = response_items.iter().filter(|output_item| {
+        output_item.get("type").and_then(Value::as_str) == Some("compaction")
+    });
+    let checkpoint = checkpoints.next().ok_or_else(invalid_stream)?;
+    if checkpoints.next().is_some()
+        || checkpoint
             .get("encrypted_content")
             .and_then(Value::as_str)
             .is_none_or(str::is_empty)
     {
         return Err(invalid_stream());
     }
-    let mut compaction_json = json!({"object": "response.compaction", "output": response_items});
-    for key in ["id", "created_at", "usage"] {
-        if let Some(metadata_value) = compaction_response.get(key) {
-            compaction_json[key] = metadata_value.clone();
+    Ok(())
+}
+
+pub(super) fn compaction_document(
+    mut compaction_response: Value,
+) -> Result<Value, Box<AttemptFailure>> {
+    validate_compaction_output(&compaction_response)?;
+    let mut compaction_json = json!({"object": "response.compaction"});
+    for key in ["output", "id", "created_at", "usage"] {
+        if let Some(value) = compaction_response.get_mut(key) {
+            compaction_json[key] = value.take();
         }
     }
-    serde_json::to_vec(&compaction_json).map_err(|_| invalid_stream())
+    Ok(compaction_json)
+}
+
+pub(super) fn encode_compaction_document(
+    compaction_response: Value,
+) -> Result<Vec<u8>, Box<AttemptFailure>> {
+    serde_json::to_vec(&compaction_document(compaction_response)?).map_err(|_| invalid_stream())
 }
 
 /// Makes a non-account `/v1/responses/compact` body an ordinary Responses
@@ -190,13 +205,16 @@ pub(super) async fn execute(
     lease: &crate::runtime::CandidateLease,
 ) -> Result<(HeaderMap, Vec<u8>), Box<(AttemptFailure, HeaderMap)>> {
     let request_body =
-        request_body(client_request).map_err(|failure| Box::new((failure, HeaderMap::new())))?;
+        request_body(client_request).map_err(|failure| Box::new((*failure, HeaderMap::new())))?;
+    let url = route
+        .account_request_url()
+        .map_err(|error| Box::new((AttemptFailure::authorized_request(error), HeaderMap::new())))?;
     let upstream = runtime
         .send_authorized_request(
             &route.candidate_id,
             runtime
                 .request_client(&route.candidate_id)
-                .post(route.upstream_url.clone())
+                .post(url)
                 .headers(headers.clone())
                 .header(CONTENT_TYPE, "application/json")
                 .header(ACCEPT, "text/event-stream")
@@ -213,19 +231,20 @@ pub(super) async fn execute(
         .await
         .map_err(|error| Box::new((AttemptFailure::authorized_request(error), HeaderMap::new())))?;
     route.account_token_generation = upstream.account_token_generation;
+    route.account_token_revision = upstream.authorization_incarnation.token_revision().cloned();
     let upstream_response = upstream.response;
     let status = upstream_response.status();
     let mut headers = upstream_response.headers().clone();
     let response_bytes = crate::transport::collect(upstream_response)
         .await
-        .map_err(|_| Box::new((invalid_stream(), headers.clone())))?;
+        .map_err(|_| Box::new((*invalid_stream(), headers.clone())))?;
     if !status.is_success() {
-        let mut failure = AttemptFailure::status_with_body(status, Some(&response_bytes));
-        super::errors::apply_degraded_route_policy(runtime, &mut failure);
+        let body = RejectionBody::new(&response_bytes);
+        let failure = classify_route_rejection(runtime, status, &body, &headers);
         return Err(Box::new((failure, headers)));
     }
     let compacted_body =
-        compact_output(&response_bytes).map_err(|failure| Box::new((failure, headers.clone())))?;
+        compact_output(&response_bytes).map_err(|failure| Box::new((*failure, headers.clone())))?;
     for header_name in [
         "content-length",
         "content-encoding",
@@ -266,13 +285,44 @@ mod tests {
             "usage": {"input_tokens": 12, "output_tokens": 3},
             "output": [{"type": "compaction", "encrypted_content": "zenith-relay-compact-v1:test"}]
         });
-        let encoded = compaction_document(&completed).ok().unwrap();
+        let encoded = encode_compaction_document(completed).ok().unwrap();
         let response_json: Value = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(response_json["object"], "response.compaction");
         assert_eq!(response_json["id"], "resp_compact");
         assert_eq!(response_json["usage"]["input_tokens"], 12);
         assert_eq!(response_json["output"][0]["type"], "compaction");
-        assert!(compaction_document(&json!({"status": "incomplete", "output": []})).is_err());
+        assert!(compaction_document(json!({"status": "incomplete", "output": []})).is_err());
+    }
+
+    #[test]
+    fn native_compaction_preserves_format_and_ordered_configuration_items() {
+        let request = json!({"model":"synthetic-model", "input":[
+            {"type":"configuration_update","configuration":{"synthetic_extension":true}},
+            {"role":"user","content":"Synthetic retained context"}
+        ], "text":{"format":{"type":"json_schema","name":"synthetic_output","strict":true,
+            "schema":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}}},
+            "tools":[{"type":"function","name":"synthetic_lookup","parameters":{"type":"object","properties":{}}}],
+            "tool_choice":"none", "reasoning":{"effort":"high"}});
+        let encoded: Value = serde_json::from_slice(&request_body(&request).ok().unwrap()).unwrap();
+        assert_eq!(
+            &encoded["input"].as_array().unwrap()[..2],
+            request["input"].as_array().unwrap()
+        );
+        for field in ["text", "tools", "tool_choice", "reasoning"] {
+            assert_eq!(
+                encoded[field], request[field],
+                "native {field} is not a local-summary option"
+            );
+        }
+        let mut routed = request.as_object().unwrap().clone();
+        assert!(prepare_routed_compaction_request(&mut routed));
+        for field in ["text", "tools", "tool_choice", "reasoning"] {
+            assert_eq!(routed[field], request[field]);
+        }
+        assert_eq!(
+            &routed["input"].as_array().unwrap()[..2],
+            request["input"].as_array().unwrap()
+        );
     }
 
     #[test]

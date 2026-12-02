@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod edits;
+pub use edits::{PoolRoutingEdit, RotationPreset};
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PoolRoutingMode {
@@ -9,12 +12,18 @@ pub enum PoolRoutingMode {
     Smart,
     #[default]
     Automatic,
-    /// Legacy equal-cycling alias; priority failover must be explicit.
-    InOrder,
+    SubscriptionExpiry,
+    #[serde(alias = "in_order")]
     RoundRobin,
     /// Opt into saved request shares without changing equal-cycling imports.
     WeightedRoundRobin,
     Failover,
+}
+
+impl PoolRoutingMode {
+    pub fn is_adaptive(self) -> bool {
+        matches!(self, Self::Automatic | Self::SubscriptionExpiry)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -112,7 +121,9 @@ impl PoolRoutingPolicy {
             || (self.version < 3
                 && matches!(
                     self.mode,
-                    PoolRoutingMode::WeightedRoundRobin | PoolRoutingMode::Failover
+                    PoolRoutingMode::WeightedRoundRobin
+                        | PoolRoutingMode::Failover
+                        | PoolRoutingMode::SubscriptionExpiry
                 ))
         {
             return Err("unsupported pool routing policy version");
@@ -142,22 +153,22 @@ impl PoolRoutingPolicy {
     /// Reconcile inventory, never transient health: disabled and exhausted
     /// members keep their position, while new members append exactly once.
     pub fn reconcile(&self, members: Vec<PoolRoutingMember>) -> Self {
-        let known: BTreeSet<_> = members.iter().map(|m| (m.kind, m.id.as_str())).collect();
         let mut reconciled_policy = self.clone();
+        reconciled_policy.reconcile_inventory(members);
         reconciled_policy
-            .members
+    }
+
+    fn reconcile_inventory(&mut self, mut inventory: Vec<PoolRoutingMember>) {
+        let known: BTreeSet<_> = inventory.iter().map(|m| (m.kind, m.id.as_str())).collect();
+        self.members
             .retain(|m| known.contains(&(m.kind, m.id.as_str())));
-        let existing: BTreeSet<_> = reconciled_policy
+        let existing: BTreeSet<_> = self
             .members
             .iter()
-            .map(|m| (m.kind, m.id.clone()))
+            .map(|m| (m.kind, m.id.as_str()))
             .collect();
-        reconciled_policy.members.extend(
-            members
-                .into_iter()
-                .filter(|m| !existing.contains(&(m.kind, m.id.clone()))),
-        );
-        reconciled_policy
+        inventory.retain(|m| !existing.contains(&(m.kind, m.id.as_str())));
+        self.members.append(&mut inventory);
     }
 }
 
@@ -189,7 +200,8 @@ pub fn resolve_pool_routing(
         .collect();
     let mut policy = saved.cloned().unwrap_or_default();
     policy.upgrade_legacy_format();
-    policy.reconcile(members)
+    policy.reconcile_inventory(members);
+    policy
 }
 
 impl PoolRoutingPolicy {
@@ -200,13 +212,8 @@ impl PoolRoutingPolicy {
     pub(crate) fn upgrade_legacy_format(&mut self) {
         let supported = matches!(
             (self.version, self.mode),
-            (
-                1,
-                PoolRoutingMode::Smart | PoolRoutingMode::InOrder | PoolRoutingMode::RoundRobin
-            ) | (
-                2,
-                PoolRoutingMode::Automatic | PoolRoutingMode::InOrder | PoolRoutingMode::RoundRobin
-            )
+            (1, PoolRoutingMode::Smart | PoolRoutingMode::RoundRobin)
+                | (2, PoolRoutingMode::Automatic | PoolRoutingMode::RoundRobin)
         );
         if supported {
             self.version = 3;

@@ -4,8 +4,10 @@ use super::presentation::{
     LOOKUP_TOOL, diagnostics, loaded_names, loaded_schema_bytes, uses_discovery,
 };
 use super::response::{invalid_tool_output, parse_transport_envelope, validate_tool_completion};
+use crate::json_size::serialized_bytes;
 use crate::protocol::AdapterError;
-use crate::usage::ToolUseDiagnostics;
+use crate::runtime::siwc_socket::CatalogReplay;
+use crate::usage::{RequestContextSize, ToolUseDiagnostics};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +18,7 @@ pub(in crate::gateway::execution) use execution::{DiscoveryExecution, resolve};
 const MAX_LOOKUP_ROUNDS: u8 = 8;
 const MAX_LOOKUP_TOOLS: usize = 8;
 const MAX_CONTINUATION_BYTES: usize = 4 * 1024 * 1024;
+pub(in crate::gateway) const MAX_DISCOVERY_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 fn local_lookup_envelope(item: &Value) -> Option<Map<String, Value>> {
     let fields = item.as_object()?;
@@ -63,11 +66,17 @@ pub(in crate::gateway::execution) fn capture_prepared_context(
     upstream: &Value,
     tool_use: &mut ToolUseDiagnostics,
 ) {
-    tool_use.capture_upstream_context(upstream);
+    capture_bps_context(upstream, tool_use);
     if let Some(catalog) = tool_use.basis_points_catalog.as_mut() {
         catalog.relay_tool_instruction_bytes =
             super::prepare::prepared_tool_instructions(original, upstream)
-                .map(|text| crate::tool_policy::serialized_bytes(&text));
+                .map(|text| serialized_bytes(&text));
+    }
+}
+
+fn capture_bps_context(upstream: &Value, tool_use: &mut ToolUseDiagnostics) {
+    if tool_use.client_context.is_some() {
+        tool_use.upstream_context = Some(RequestContextSize::capture_bps_upstream(upstream));
     }
 }
 
@@ -117,19 +126,25 @@ impl DiscoverySession {
         // Catalog presentation is stable across turn-local restrictions. Keep
         // lookup/preload authority restricted without switching presentation
         // modes merely because the current turn permits fewer tools.
-        let tools = selected_tools(request, &tools);
-        if tools.is_empty() {
+        let root_preloads = super::presentation::root_preload_names(&tools, request);
+        let permitted = selected_tools(request, &tools);
+        if permitted.is_empty() {
             return Ok(None);
         }
-        let loaded = loaded_names(&tools.iter().collect::<Vec<_>>(), request);
-        let rendered_schema_bytes =
-            diagnostics_enabled.then(|| loaded_schema_bytes(&tools, &loaded));
+        let loaded = super::presentation::permitted_loaded_names(
+            &permitted,
+            request,
+            root_preloads.as_ref(),
+        );
+        let rendered_schema_bytes = diagnostics_enabled.then(|| {
+            super::presentation::visible_schema_bytes(&tools, &loaded, root_preloads.as_ref())
+        });
         let call_ids = super::history::replay_call_ids(request)
             .map(|id| id.into_owned())
             .collect();
         Ok(Some(Self {
             model: request["model"].as_str().unwrap_or_default().to_string(),
-            tools,
+            tools: permitted,
             loaded,
             rendered_schema_bytes,
             lookup_contracts: BTreeMap::new(),
@@ -175,7 +190,10 @@ impl DiscoverySession {
                 ));
             self.loaded.extend(tools.iter().map(|tool| tool.key()));
             if let Some(bytes) = self.rendered_schema_bytes.as_mut() {
-                *bytes = loaded_schema_bytes(&self.tools, &self.loaded);
+                *bytes += tools
+                    .iter()
+                    .map(|tool| tool.schema_bytes(false))
+                    .sum::<u64>();
             }
         }
         Ok(())
@@ -190,7 +208,7 @@ impl DiscoverySession {
         if self.is_native() {
             return;
         }
-        runtime.basis_points_catalog_store.remember(
+        runtime.basis_points_catalog().remember(
             local_key_id,
             &self.model,
             response,
@@ -310,7 +328,7 @@ impl DiscoverySession {
                     continue;
                 }
                 if self.loaded.contains(&name) {
-                    // These current contracts are already rendered after history.
+                    // These permitted contracts are already visible.
                     // Reuse that visible source, not a fabricated lookup call ID.
                     reused.push(json!({"name":name,"source":"loaded_tool_contracts"}));
                     continue;
@@ -318,7 +336,7 @@ impl DiscoverySession {
                 lookup_contracts.insert(name.clone(), call_id.to_string());
                 if let Some(bytes) = rendered_schema_bytes.as_mut() {
                     *bytes += super::schema::parameter_schema(tool)
-                        .map(crate::tool_policy::serialized_bytes)
+                        .map(serialized_bytes)
                         .unwrap_or(0);
                 }
                 let mut contract = Value::Object((*tool.spec).clone());
@@ -399,13 +417,34 @@ impl DiscoverySession {
         Ok(true)
     }
 
-    pub(in crate::gateway) fn finish(&self, response: &mut Value) {
+    #[cfg(test)]
+    fn finish(&self, response: &mut Value) {
+        self.finish_preserving_native_call(response, None);
+    }
+
+    pub(in crate::gateway) fn finish_preserving_native_call(
+        &self,
+        response: &mut Value,
+        released_index: Option<usize>,
+    ) {
         let completed = response["status"] == "completed";
+        if completed
+            && let Some(replay) = self.siwc_catalog()
+            && response["output"]
+                .as_array()
+                .is_some_and(|items| !items.iter().any(native::is_lookup))
+        {
+            replay.confirm(response, &self.prior_messages);
+        }
         if let Some(items) = response.get_mut("output").and_then(Value::as_array_mut) {
+            let mut index = 0;
             items.retain(|item| {
+                let released = released_index == Some(index);
+                index += 1;
                 if self.is_native() {
                     return !native::is_lookup(item)
                         && (completed
+                            || released
                             || !matches!(
                                 item["type"].as_str(),
                                 Some("function_call" | "custom_tool_call")
@@ -419,6 +458,27 @@ impl DiscoverySession {
 
     pub(in crate::gateway) fn is_native(&self) -> bool {
         self.native.is_some()
+    }
+
+    pub(in crate::gateway) fn capture_continuation_context(
+        &self,
+        upstream: &Value,
+        tool_use: &mut ToolUseDiagnostics,
+    ) {
+        if self.is_native() {
+            native::capture_wire_catalog(tool_use, upstream);
+            tool_use.capture_upstream_context(upstream);
+        } else {
+            capture_bps_context(upstream, tool_use);
+        }
+    }
+
+    pub(in crate::gateway) fn siwc_catalog(&self) -> Option<&CatalogReplay> {
+        self.native.as_ref().map(|native| &native.replay)
+    }
+
+    pub(in crate::gateway) fn retained_native_prefix_len(&self) -> usize {
+        self.prior_messages.len()
     }
 
     pub(in crate::gateway) fn record(&self, tool_use: &mut ToolUseDiagnostics) {

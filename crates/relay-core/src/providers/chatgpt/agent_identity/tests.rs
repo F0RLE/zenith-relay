@@ -1,5 +1,4 @@
 use super::*;
-use crypto_box::aead::OsRng;
 use ring::rand::SystemRandom;
 use ring::signature::Ed25519KeyPair;
 use serde_json::Value;
@@ -124,21 +123,22 @@ fn generated_public_key_uses_openssh_ed25519_wire_format() {
 
 #[test]
 fn decrypts_encrypted_task_registration_response() {
-    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-    let private_key = general_purpose::STANDARD.encode(key.as_ref());
-    let signing = parse_key(&private_key).unwrap();
-    let encrypted = curve_secret_key(&signing)
-        .public_key()
-        .seal(&mut OsRng, b"task-encrypted")
-        .unwrap();
+    let private_key = "MC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g";
+    // Sealed by crypto_box 0.9.1 for the synthetic key above.
+    let encrypted =
+        "TAbwaXD8N6Q13YM6DiH4wwoWzbzf8zSKAr6bmv3nLRHJpPsFdXC/eDOLURyHL0c20FNqbPp2GzZv7x+XqPo=";
     let credential =
-        AgentIdentityCredential::unregistered(private_key, "runtime-test".into()).unwrap();
+        AgentIdentityCredential::unregistered(private_key.into(), "runtime-test".into()).unwrap();
 
     assert_eq!(
-        credential
-            .decrypt_task_id(&general_purpose::STANDARD.encode(encrypted))
-            .unwrap(),
+        credential.decrypt_task_id(encrypted).unwrap(),
         "task-encrypted"
+    );
+    let mut damaged = general_purpose::STANDARD.decode(encrypted).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        credential.decrypt_task_id(&general_purpose::STANDARD.encode(damaged)),
+        Err(AgentIdentityError::InvalidEncryptedTask)
     );
 }
 

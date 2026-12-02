@@ -9,35 +9,30 @@ mod prepare;
 mod selection;
 mod success;
 
-use super::super::continuation::{
-    RESPONSE_CONTINUATION_UNAVAILABLE_CODE, RESPONSE_CONTINUATION_UNAVAILABLE_MESSAGE,
-    clear_materialized_continuation, prepare_response_continuation, prepare_response_owner_change,
-    previous_response_id,
-};
-use super::super::errors::{AttemptFailure, PreservedUpstreamError, api_error};
+use super::super::continuation::prepare_response_continuation;
 use super::super::now_ms;
 use super::super::request::{
     AccountEndpoint, RequestToolPolicy, ServiceTierPolicy, client_request_identity, request_id,
 };
-use super::AttemptRepairs;
-use super::CandidateRetryContext;
-use super::request::adapter_error_response;
-use super::{
-    RequestFailureInput, detach_encrypted_context_repair_owner, finish_request_failure,
-    release_encrypted_context_repair_owner,
+use super::super::response::{UsageAttempt, attach_request_id, usage_event};
+use super::CandidateRecovery;
+use super::finish_exhausted_request;
+use super::preparation::{PreparationError, invalid_request_response};
+use super::rejection::{RejectedRequest, adapter_error_response};
+use super::state::AttemptState;
+use crate::protocol::previous_response_id;
+use crate::runtime::{
+    AdmissionRoute, AuthenticatedKey, CandidateLease, ExecutorRoute, RouteAttemptContext,
 };
-use crate::runtime::AuthenticatedKey;
 use crate::scheduler::rotation::{RotationOperation, SharedRequestBudget};
-use crate::{GatewayRuntime, WireApi};
+use crate::{ErrorOrigin, GatewayRuntime, UsageEvent, WireApi};
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use dispatch::{
     AccountDispatch, AccountDispatchInput, DispatchedAccountAttempt, dispatch_account_attempt,
 };
 use failure::{AccountStatusFailure, AccountStatusFailureInput, handle_account_status_failure};
-use prepare::{
-    AccountPrepare, AccountPrepareInput, PreparedAccountAttempt, prepare_account_attempt,
-};
+use prepare::{AccountPrepareInput, prepare_account_attempt};
 use selection::{AccountSelectionMiss, AccountSelectionMissInput, handle_account_selection_miss};
 use serde_json::Value;
 use std::sync::Arc;
@@ -62,9 +57,41 @@ pub(in crate::gateway) struct AccountExecution {
     pub(in crate::gateway) request_origin: Option<&'static str>,
 }
 
+struct ReturnedAccountAttempt<'a> {
+    status: StatusCode,
+    bytes: Vec<u8>,
+    endpoint: AccountEndpoint,
+    runtime: &'a GatewayRuntime,
+    lease: &'a CandidateLease,
+    route: &'a ExecutorRoute,
+    request_id: &'a str,
+    local_key_id: &'a str,
+    response_headers: &'a HeaderMap,
+    client_headers: &'a HeaderMap,
+    selected_error_origin: ErrorOrigin,
+    event: UsageEvent,
+}
+
 pub(in crate::gateway) async fn execute_account_endpoint(
     context: AccountExecution,
 ) -> Response<Body> {
+    let request_id = request_id();
+    let budget =
+        SharedRequestBudget::for_incoming_request(context.runtime.request_dispatch_budget());
+    let scope = context.runtime.track_request_usage(&request_id, &budget);
+    let mut response = execute_account_endpoint_inner(context, request_id.clone(), budget).await;
+    attach_request_id(&mut response, &request_id);
+    // Account-only endpoints collect upstream bodies before returning a response.
+    scope.finish(response.status().as_u16(), false);
+    response
+}
+
+async fn execute_account_endpoint_inner(
+    context: AccountExecution,
+    request_id: String,
+    budget: SharedRequestBudget,
+) -> Response<Body> {
+    let started = std::time::Instant::now();
     let AccountExecution {
         runtime,
         key,
@@ -82,7 +109,7 @@ pub(in crate::gateway) async fn execute_account_endpoint(
         .agent_message_context(&key.id)
         .restore_request(&mut request)
     {
-        return adapter_error_response(error, None);
+        return adapter_error_response(error, Some(&request_id));
     }
     let mut service_tier_policy = ServiceTierPolicy::pool_owned(&request);
     service_tier_policy.capture_pool_default(
@@ -90,13 +117,27 @@ pub(in crate::gateway) async fn execute_account_endpoint(
         &resolved_model,
         &runtime.account_service_tiers(&key, &resolved_model),
     );
-    let request_id = request_id();
     if let Some(origin) = request_origin {
         runtime.mark_request_origin(&request_id, origin);
     }
-    let mut tool_policy = RequestToolPolicy::new(&runtime, &request);
+    let mut tool_policy = if endpoint == AccountEndpoint::Compact {
+        RequestToolPolicy::for_responses(&runtime, &request)
+    } else {
+        RequestToolPolicy::new(&runtime, &request)
+    };
     let client_identity = client_request_identity(&client_headers, &request);
     let client_context_id = client_identity.context_id;
+    let rejection = RejectedRequest {
+        request_id: &request_id,
+        attempt: 0,
+        local_key_id: &key.id,
+        requested_model: &requested_model,
+        resolved_model: Some(&resolved_model),
+        client_context_id: client_context_id.as_deref(),
+        wire_api: WireApi::Responses,
+        transport: crate::UsageTransport::Http,
+        service_tier: service_tier_policy.selected_tier(),
+    };
     let prompt_affinity_key = runtime.prompt_affinity_key(
         &key.id,
         &resolved_model,
@@ -106,27 +147,35 @@ pub(in crate::gateway) async fn execute_account_endpoint(
     let continuation =
         match prepare_response_continuation(&runtime, &key.id, &mut request, now_ms(), None) {
             Ok(continuation) => continuation,
-            Err(()) => {
-                return api_error(
-                    StatusCode::CONFLICT,
-                    RESPONSE_CONTINUATION_UNAVAILABLE_MESSAGE,
-                    RESPONSE_CONTINUATION_UNAVAILABLE_CODE,
-                );
-            }
+            Err(()) => return rejection.respond_continuation(&runtime, started),
         };
-    let mut response_affinity_key = continuation.response_affinity_key;
-    let mut requires_affinity_owner = continuation.requires_affinity_owner;
-    let mut has_unpaired_tool_output = continuation.has_unpaired_tool_output;
+    let mut state = AttemptState::from_prepared(continuation);
+    // Account-only endpoints cannot manufacture another provider protocol.
+    // Retained response/tool ownership may still keep an already-started chain.
+    if !key.upstream_protocol.allows(WireApi::Responses)
+        && !runtime
+            .configured_executor_routes_unfiltered(
+                &key,
+                &resolved_model,
+                &[WireApi::Responses],
+                false,
+            )
+            .iter()
+            .any(|route| {
+                route.account_id.is_some()
+                    && runtime
+                        .validate_continuation_route(route, &key.id, &request, now_ms())
+                        .is_ok()
+                    && runtime.has_retained_continuation_route(route, &key.id, &request, now_ms())
+            })
+    {
+        return adapter_error_response(
+            crate::AdapterError::upstream_protocol_unavailable(),
+            Some(&request_id),
+        );
+    }
     let account_only_exclusions = runtime.api_source_candidate_ids();
-    let mut tried = account_only_exclusions.clone();
-    let mut preparation_exclusions = std::collections::HashSet::new();
-    let budget = SharedRequestBudget::for_incoming_request(runtime.request_dispatch_budget());
-    let mut repairs = AttemptRepairs::default();
-    let mut last_failure: Option<AttemptFailure> = None;
-    let mut last_adapter_error = None;
-    let mut last_preserved_upstream_error: Option<PreservedUpstreamError> = None;
-    let mut last_failure_origin = crate::ErrorOrigin::Relay;
-    let mut retry_window_expired = false;
+    state.retry.tried = account_only_exclusions.clone();
     let operation = if endpoint == AccountEndpoint::Compact {
         RotationOperation::Compaction
     } else {
@@ -143,49 +192,29 @@ pub(in crate::gateway) async fn execute_account_endpoint(
         if !budget.can_dispatch() {
             break;
         }
-        // Wake checks one named account. Compact and search can leave that
-        // account once, before selection, when ordinary admission prefers
-        // another physical member and the saved history can be resent.
-        if !repairs.quota_yield {
-            repairs.quota_yield = true;
-            if endpoint != AccountEndpoint::Wake
-                && let Some(affinity_key) = response_affinity_key.clone()
-                && runtime.automatic_response_owner_should_yield(
-                    &key,
-                    &affinity_key,
-                    &resolved_model,
-                    &[WireApi::Responses],
-                    &tried,
-                    now_ms(),
-                )
-                && prepare_response_owner_change(
-                    &runtime,
-                    &key.id,
-                    &mut request,
-                    &resolved_model,
-                    requires_affinity_owner,
-                    now_ms(),
-                )
-            {
-                clear_materialized_continuation(
-                    &mut response_affinity_key,
-                    &mut requires_affinity_owner,
-                    &mut has_unpaired_tool_output,
-                );
-            }
+        // Wake always checks one named account.
+        if endpoint != AccountEndpoint::Wake {
+            state.continuation.repairs.try_quota_handoff(
+                &runtime,
+                &key,
+                (&resolved_model, &[WireApi::Responses]),
+                &state.retry.tried,
+                &mut state.continuation.ownership,
+                &mut request,
+            );
         }
         // A model-switch or stale-tool recovery can remove the opaque
         // continuation id. Retry policy must then use the repaired request,
         // not the continuation state captured before the loop.
-        let has_previous_response_id = request_has_previous_response_id(&request);
+        let has_previous_response_id = previous_response_id(&request).is_some();
         // Account-only client endpoints share the API's live route-recovery
         // policy; internal wake requests remain ineligible.
         let retry_until_available = runtime.route_recovery_enabled();
         let wait_for_candidate_availability =
             wait_for_candidate_availability && retry_until_available;
         let mut retry_exclusions = account_only_exclusions.clone();
-        retry_exclusions.extend(preparation_exclusions.iter().cloned());
-        let mut selection_exclusions = tried.clone();
+        retry_exclusions.extend(state.retry.preparation_exclusions.iter().cloned());
+        let mut selection_exclusions = state.retry.tried.clone();
         selection_exclusions.extend(retry_exclusions.iter().cloned());
         let Some((selected_candidate, lease)) = runtime
             .select_and_reserve_operation_with_budget(
@@ -194,7 +223,7 @@ pub(in crate::gateway) async fn execute_account_endpoint(
                 &[WireApi::Responses],
                 &selection_exclusions,
                 (
-                    response_affinity_key.as_deref(),
+                    state.continuation.ownership.affinity_key.as_deref(),
                     prompt_affinity_key.as_deref(),
                 ),
                 now_ms(),
@@ -203,35 +232,23 @@ pub(in crate::gateway) async fn execute_account_endpoint(
             )
             .await
         else {
-            release_encrypted_context_repair_owner(
-                &mut repairs,
-                &mut response_affinity_key,
-                &mut requires_affinity_owner,
-                &runtime,
-            );
+            state.continuation.release_repair_owner(&runtime);
+            let has_preparation_error = state.retry.last_adapter_error.is_some()
+                || !state.retry.preparation_exclusions.is_empty();
             match handle_account_selection_miss(AccountSelectionMissInput {
-                budget: &budget,
-                runtime: &runtime,
-                key: &key,
                 request: &mut request,
-                resolved_model: &resolved_model,
-                response_affinity_key: &mut response_affinity_key,
-                requires_affinity_owner: &mut requires_affinity_owner,
+                state: &mut state,
                 has_previous_response_id,
-                has_unpaired_tool_output,
-                repairs: &mut repairs,
-                tried: &mut tried,
-                retry_context: &CandidateRetryContext {
+                recovery: CandidateRecovery {
                     runtime: &runtime,
                     key: &key,
                     resolved_model: &resolved_model,
                     protocols: &[WireApi::Responses],
                     operation,
                     exclusions: &retry_exclusions,
+                    budget: &budget,
                 },
-                last_failure: &last_failure,
-                has_preparation_error: last_adapter_error.is_some()
-                    || !preparation_exclusions.is_empty(),
+                has_preparation_error,
                 wait_for_candidate_availability,
             })
             .await
@@ -240,18 +257,17 @@ pub(in crate::gateway) async fn execute_account_endpoint(
                 AccountSelectionMiss::Stop {
                     retry_window_expired: expired,
                 } => {
-                    retry_window_expired = expired;
+                    state.retry.window_expired = expired;
                     break;
                 }
                 AccountSelectionMiss::Respond(response) => return response,
             }
         };
-        detach_encrypted_context_repair_owner(
-            &repairs,
-            &mut response_affinity_key,
-            &mut requires_affinity_owner,
-        );
-        tried.insert(selected_candidate.candidate_id.clone());
+        state.continuation.detach_repair_owner();
+        state
+            .retry
+            .tried
+            .insert(selected_candidate.candidate_id.clone());
         let response_affinity_hit = selected_candidate.response_affinity_hit;
         let preparation_started = runtime.diagnostics_enabled().then(std::time::Instant::now);
         let prepared_attempt = match prepare_account_attempt(AccountPrepareInput {
@@ -265,67 +281,41 @@ pub(in crate::gateway) async fn execute_account_endpoint(
             service_tier_policy: &service_tier_policy,
             tool_policy: &mut tool_policy,
             candidate_id: &selected_candidate.candidate_id,
-            half_open_probe: selected_candidate.half_open_probe,
-            diagnostics: selected_candidate.diagnostics,
-            client_context_id: &client_context_id,
-            request_id: &request_id,
-            last_failure: &mut last_failure,
-            last_adapter_error: &mut last_adapter_error,
+            attempt: RouteAttemptContext::selected(
+                selected_candidate.half_open_probe,
+                selected_candidate.diagnostics,
+                crate::UsageTransport::Http,
+                client_context_id.as_deref(),
+            ),
+            retry: &mut state.retry,
         }) {
-            AccountPrepare::Continue => {
-                preparation_exclusions.insert(selected_candidate.candidate_id.clone());
-                release_encrypted_context_repair_owner(
-                    &mut repairs,
-                    &mut response_affinity_key,
-                    &mut requires_affinity_owner,
-                    &runtime,
-                );
+            Ok(prepared) => *prepared,
+            Err(PreparationError::NextCandidate) => {
+                state
+                    .retry
+                    .preparation_exclusions
+                    .insert(selected_candidate.candidate_id.clone());
+                state.continuation.release_repair_owner(&runtime);
                 continue;
             }
-            AccountPrepare::Respond(response) => {
-                release_encrypted_context_repair_owner(
-                    &mut repairs,
-                    &mut response_affinity_key,
-                    &mut requires_affinity_owner,
-                    &runtime,
-                );
-                return response;
+            Err(PreparationError::Reject(error)) => {
+                state.retry.last_adapter_error = Some(error);
+                break;
             }
-            AccountPrepare::Ready(prepared) => *prepared,
+            Err(PreparationError::InvalidRequest(message)) => {
+                state.continuation.release_repair_owner(&runtime);
+                return invalid_request_response(message);
+            }
         };
-        let PreparedAccountAttempt {
-            preparation,
-            bps_catalog,
-            route,
-            basis_points_route,
-            route_responses_lite,
-            selected_error_origin,
-            upstream_url,
-            upstream_body,
-            request_body,
-            reasoning_effort,
-            tool_use,
-        } = prepared_attempt;
-
         let dispatches_before = budget.dispatches();
-        let dispatched_attempt = match dispatch_account_attempt(AccountDispatchInput {
+        let dispatch = dispatch_account_attempt(AccountDispatchInput {
             preparation_started,
-            preparation,
-            bps_catalog,
+            prepared: prepared_attempt,
             runtime: &runtime,
             key: &key,
             lease: &lease,
             budget: &budget,
-            route,
             endpoint,
-            basis_points_route,
-            route_responses_lite,
-            selected_error_origin,
-            upstream_url,
-            upstream_body,
-            request_body,
-            reasoning_effort,
-            tool_use,
             request_id: &request_id,
             original_request: &request,
             requested_model: &requested_model,
@@ -333,33 +323,26 @@ pub(in crate::gateway) async fn execute_account_endpoint(
             client_headers: &client_headers,
             operation,
             account_only_exclusions: &account_only_exclusions,
-            response_affinity_key: response_affinity_key.as_deref(),
-            last_failure: &mut last_failure,
-            last_failure_origin: &mut last_failure_origin,
+            continuation: &state.continuation,
+            retry: &mut state.retry,
         })
-        .await
-        {
+        .await;
+        state.retry.attempt = u16::from(budget.dispatches());
+        let dispatched_attempt = match dispatch {
             AccountDispatch::Continue => {
                 // A failed preflight cannot spend the generation budget or
                 // vote on model health, but it must not spin recovery either.
                 if budget.dispatches() == dispatches_before {
-                    preparation_exclusions.insert(selected_candidate.candidate_id.clone());
+                    state
+                        .retry
+                        .preparation_exclusions
+                        .insert(selected_candidate.candidate_id.clone());
                 }
-                release_encrypted_context_repair_owner(
-                    &mut repairs,
-                    &mut response_affinity_key,
-                    &mut requires_affinity_owner,
-                    &runtime,
-                );
+                state.continuation.release_repair_owner(&runtime);
                 continue;
             }
             AccountDispatch::Respond(response) => {
-                release_encrypted_context_repair_owner(
-                    &mut repairs,
-                    &mut response_affinity_key,
-                    &mut requires_affinity_owner,
-                    &runtime,
-                );
+                state.continuation.release_repair_owner(&runtime);
                 return response;
             }
             AccountDispatch::Ready(dispatched) => *dispatched,
@@ -375,112 +358,90 @@ pub(in crate::gateway) async fn execute_account_endpoint(
             reasoning_effort,
             tool_use,
             selected_error_origin,
-            basis_points_route,
         } = dispatched_attempt;
+        let mut event = usage_event(
+            UsageAttempt {
+                request_id: &request_id,
+                attempt,
+                local_key_id: &key.id,
+                route: &route,
+                reasoning_effort: Some(&reasoning_effort),
+                requested_model: &requested_model,
+                tool_use,
+            },
+            status.is_success(),
+            status.as_u16(),
+            None,
+            started.elapsed().as_millis() as u64,
+        );
+        // A returned body is not a completed generation until validated.
+        if let Some(routing) = event.routing.as_mut() {
+            routing.attempt_outcome = Some(crate::AttemptOutcome::ReturnedFailure);
+        }
+        let response = ReturnedAccountAttempt {
+            status,
+            bytes,
+            endpoint,
+            runtime: &runtime,
+            lease: &lease,
+            route: &route,
+            request_id: &request_id,
+            local_key_id: &key.id,
+            response_headers: &response_headers,
+            client_headers: &client_headers,
+            selected_error_origin,
+            event,
+        };
         if !status.is_success() {
             match handle_account_status_failure(AccountStatusFailureInput {
-                status,
-                bytes,
-                endpoint,
-                response_headers: &response_headers,
-                runtime: &runtime,
-                lease: &lease,
-                route: &route,
-                attempt,
-                request_id: &request_id,
-                key: &key,
-                reasoning_effort: &reasoning_effort,
-                requested_model: &requested_model,
-                tool_use: &tool_use,
-                started,
+                response,
                 request: &mut request,
                 resolved_model: &resolved_model,
-                client_headers: &client_headers,
-                selected_error_origin,
                 response_affinity_hit,
                 has_previous_response_id,
-                prompt_affinity_key: &prompt_affinity_key,
-                tried: &mut tried,
-                has_unpaired_tool_output: &mut has_unpaired_tool_output,
-                requires_affinity_owner: &mut requires_affinity_owner,
-                response_affinity_key: &mut response_affinity_key,
-                repairs: &mut repairs,
-                last_failure: &mut last_failure,
-                last_failure_origin: &mut last_failure_origin,
-                last_preserved_upstream_error: &mut last_preserved_upstream_error,
+                state: &mut state,
             }) {
                 AccountStatusFailure::Continue => continue,
                 AccountStatusFailure::Respond(response) => {
-                    release_encrypted_context_repair_owner(
-                        &mut repairs,
-                        &mut response_affinity_key,
-                        &mut requires_affinity_owner,
-                        &runtime,
-                    );
+                    state.continuation.release_repair_owner(&runtime);
                     return response;
                 }
             }
         }
         let response = complete_account_response(AccountSuccessInput {
+            response,
             bps_catalog,
-            endpoint,
-            status,
-            bytes,
-            response_headers: &response_headers,
-            runtime: &runtime,
-            lease: &lease,
-            route: &route,
-            attempt,
-            request_id: &request_id,
-            key: &key,
-            reasoning_effort: &reasoning_effort,
-            requested_model: &requested_model,
-            tool_use,
-            started,
             request: &request,
-            client_headers: &client_headers,
-            selected_error_origin,
-            basis_points_route,
-            prompt_affinity_key: &prompt_affinity_key,
+            prompt_affinity_key: prompt_affinity_key.as_deref(),
         });
-        release_encrypted_context_repair_owner(
-            &mut repairs,
-            &mut response_affinity_key,
-            &mut requires_affinity_owner,
-            &runtime,
-        );
+        state.continuation.release_repair_owner(&runtime);
         return response;
     }
 
-    release_encrypted_context_repair_owner(
-        &mut repairs,
-        &mut response_affinity_key,
-        &mut requires_affinity_owner,
-        &runtime,
-    );
+    state.continuation.release_repair_owner(&runtime);
 
     if let Some(error) = crate::gateway::errors::admission_error(&budget) {
         return error;
     }
-    if let Some(error) = last_adapter_error {
-        return adapter_error_response(error, Some(&request_id));
+    if let Some(error) = state.retry.last_adapter_error {
+        return RejectedRequest {
+            attempt: u16::from(budget.dispatches()),
+            ..rejection
+        }
+        .respond_adapter(&runtime, error, started);
     }
-    let failure = AttemptFailure::after_exhausted_attempts(retry_window_expired, last_failure);
-    finish_request_failure(RequestFailureInput {
-        runtime: &runtime,
-        key: &key,
-        resolved_model: &resolved_model,
-        protocols: &[WireApi::Responses],
-        operation,
-        exclusions: &account_only_exclusions,
-        response_affinity_key: response_affinity_key.as_deref(),
-        failure,
-        preserved: last_preserved_upstream_error.as_ref(),
-        failure_origin: last_failure_origin,
-        request_id: &request_id,
-    })
-}
-
-fn request_has_previous_response_id(request: &Value) -> bool {
-    previous_response_id(request).is_some()
+    finish_exhausted_request(
+        &runtime,
+        &budget,
+        AdmissionRoute {
+            key: &key,
+            model: &resolved_model,
+            protocols: &[WireApi::Responses],
+            tried: &account_only_exclusions,
+            response_affinity: state.continuation.ownership.affinity_key.as_deref(),
+            operation,
+        },
+        &state.retry,
+        &request_id,
+    )
 }

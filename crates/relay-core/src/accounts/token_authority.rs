@@ -12,11 +12,12 @@ mod revision;
 
 pub use failure::{
     TokenAuthorityError, TokenPersistenceFailure, TokenRefreshFailure, TokenRefreshFailureKind,
+    TokenRefreshStage,
 };
 use revision::DispatchRevisionState;
 pub use revision::{TokenDispatchRevision, TokenDispatchRevisionGuard};
 
-pub use set::{TOKEN_REFRESH_SKEW_MS, TokenRefresh, TokenSet, access_token_is_usable};
+pub use set::{TokenRefresh, TokenSet};
 
 pub trait TokenRefreshAdapter: Send + Sync {
     fn refresh<'a>(
@@ -105,6 +106,14 @@ pub struct PreparedToken {
     pub(crate) dispatch_revision: TokenDispatchRevision,
 }
 
+/// Preparation failures carry the credential revision that produced them.
+/// Callers may update runtime health only while that revision is current.
+#[derive(Debug)]
+pub(crate) struct TokenPreparationFailure {
+    pub(crate) error: TokenAuthorityError,
+    pub(crate) revision: Option<TokenDispatchRevision>,
+}
+
 impl PreparedToken {
     /// Identifies the exact credential incarnation used by an upstream request.
     pub fn dispatch_revision(&self) -> &TokenDispatchRevision {
@@ -112,11 +121,18 @@ impl PreparedToken {
     }
 }
 
+/// A point-in-time read of one registration, not a dispatch permit.
+pub struct AccountAuthorizationSnapshot {
+    pub tokens: TokenSet,
+    pub auth_state: AccountAuthState,
+}
+
 struct TokenSlot {
     tokens: TokenSet,
     auth_state: AccountAuthState,
-    persistence_pending: bool,
+    token_persistence_pending: bool,
     auth_state_persistence_pending: bool,
+    refresh_deferred_until_ms: Option<u64>,
 }
 
 struct TokenSlotEntry {
@@ -155,6 +171,14 @@ impl TokenSlotEntry {
             expected_revision,
         }
     }
+
+    fn prepared(&self, slot: &TokenSlot, status: PrepareStatus) -> PreparedToken {
+        PreparedToken {
+            status,
+            tokens: slot.tokens.clone(),
+            dispatch_revision: self.snapshot(),
+        }
+    }
 }
 
 impl Deref for TokenSlotEntry {
@@ -170,8 +194,9 @@ impl TokenSlot {
         Self {
             tokens,
             auth_state,
-            persistence_pending: false,
+            token_persistence_pending: false,
             auth_state_persistence_pending: false,
+            refresh_deferred_until_ms: None,
         }
     }
 }
@@ -230,6 +255,10 @@ impl TokenAuthority {
         Ok(PreparedTokenSlot::Inserted)
     }
 
+    fn registered_slot(&self, account_id: &str) -> Option<Arc<TokenSlotEntry>> {
+        lock(&self.slots).get(account_id).cloned()
+    }
+
     fn current_slots<'a>(
         &'a self,
         account_id: &str,
@@ -254,30 +283,7 @@ impl TokenAuthority {
     }
 }
 
-async fn persist_auth_state(
-    account_id: &str,
-    slot: &mut TokenSlot,
-    persistence: Option<&dyn TokenPersistenceAdapter>,
-    revision: &TokenDispatchRevision,
-) -> Result<(), TokenAuthorityError> {
-    let Some(persistence) = persistence else {
-        return Ok(());
-    };
-    slot.auth_state_persistence_pending = true;
-    persistence
-        .persist_auth_state_fenced(account_id, slot.auth_state, revision)
-        .await
-        .map_err(|failure| TokenAuthorityError::PersistenceFailed(failure.code))?;
-    slot.auth_state_persistence_pending = false;
-    Ok(())
-}
-
-fn token_set_is_newer(existing_tokens: &TokenSet, candidate_tokens: &TokenSet) -> bool {
-    existing_tokens.generation() > candidate_tokens.generation()
-        || (existing_tokens.generation() == candidate_tokens.generation()
-            && existing_tokens.issued_at_ms() > candidate_tokens.issued_at_ms())
-}
-
+mod persistence;
 mod prepare;
 mod registry;
 mod set;

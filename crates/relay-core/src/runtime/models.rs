@@ -5,35 +5,9 @@
 use super::*;
 use crate::DefaultServiceTier;
 
-/// Model identity and editable model policy share an owner, not a lock.
-/// Keep the existing lock granularity and shared visibility handle: active
-/// candidate leases must observe policy changes without replacing the runtime.
-pub(super) struct RuntimeModelState {
-    pub(super) registry: Mutex<ModelRegistry>,
-    pub(super) hidden_models: Arc<RwLock<BTreeSet<String>>>,
-    pub(super) reasoning_allowed_levels: Mutex<BTreeMap<String, Vec<String>>>,
-    pub(super) context_policies: Mutex<BTreeMap<String, ModelContextPolicy>>,
-    pub(super) service_tier_overrides: Mutex<BTreeMap<String, DefaultServiceTier>>,
-    pub(super) display_order: Mutex<Vec<String>>,
-}
-
-impl RuntimeModelState {
-    pub(super) fn new(
-        registry: ModelRegistry,
-        hidden_models: BTreeSet<String>,
-        reasoning_allowed_levels: BTreeMap<String, Vec<String>>,
-        context_policies: BTreeMap<String, ModelContextPolicy>,
-    ) -> Self {
-        Self {
-            registry: Mutex::new(registry),
-            hidden_models: Arc::new(RwLock::new(hidden_models)),
-            reasoning_allowed_levels: Mutex::new(reasoning_allowed_levels),
-            context_policies: Mutex::new(context_policies),
-            service_tier_overrides: Mutex::new(BTreeMap::new()),
-            display_order: Mutex::new(Vec::new()),
-        }
-    }
-}
+mod policy;
+mod visibility;
+pub(super) use policy::RuntimeModelState;
 
 impl GatewayRuntime {
     /// Resolve Desktop's reserved client namespace against configured model
@@ -74,14 +48,23 @@ impl GatewayRuntime {
         resolved.map(std::borrow::Cow::Owned)
     }
 
-    pub fn set_model_context_policies(
-        &self,
-        policies: std::collections::BTreeMap<String, crate::ModelContextPolicy>,
-    ) -> crate::Result<()> {
-        let policies = crate::normalize_model_context_policies(policies)
-            .map_err(|message| crate::Error::Validation(message.to_string()))?;
-        *crate::poison::mutex(&self.model_state.context_policies) = policies;
-        Ok(())
+    /// Resolve Desktop aliases before callers lock the scheduler, then try
+    /// the literal ID before its Codex decoding.
+    fn requested_model_ids<'a>(
+        &'a self,
+        key: &'a AuthenticatedKey,
+        requested: &'a str,
+    ) -> impl Iterator<Item = String> + 'a {
+        self.desktop_requested_model(key, requested)
+            .into_iter()
+            .flat_map(move |requested| {
+                let literal = self.resolve_model(key, requested.as_ref());
+                let decoded = std::iter::once(requested).filter_map(move |requested| {
+                    let model = decode_codex_model_alias(requested.as_ref())?;
+                    self.resolve_model(key, &model)
+                });
+                literal.into_iter().chain(decoded)
+            })
     }
 
     pub(crate) fn apply_model_context(
@@ -138,39 +121,41 @@ impl GatewayRuntime {
             }
             None => requested_model_id,
         };
-        if self.degraded_route_blocked(scoped_model_id) {
-            return None;
-        }
-        (key.model_rules.allows(scoped_model_id) && self.model_enabled(scoped_model_id))
+        self.catalog_model_allowed(key, scoped_model_id)
             .then(|| scoped_model_id.to_string())
+    }
+
+    fn catalog_model_allowed(&self, key: &AuthenticatedKey, model: &str) -> bool {
+        !self.degraded_route_blocked(model)
+            && key.model_rules.allows(model)
+            && self.model_enabled(model)
     }
 
     pub(super) fn model_enabled(&self, model: &str) -> bool {
         !crate::poison::read(&self.model_state.hidden_models).contains(&crate::model_id_key(model))
     }
 
-    /// Apply global visibility without replacing the scheduler or interrupting
-    /// attempts that have already started upstream.
-    pub fn set_hidden_models(&self, models: Vec<String>) {
-        let hidden = models
-            .iter()
-            .map(|model| crate::model_id_key(model))
-            .filter(|model| !model.is_empty())
-            .collect();
-        *crate::poison::write(&self.model_state.hidden_models) = hidden;
-        self.candidate_availability.notify_waiters();
-        self.admission_changed.notify_waiters();
-    }
-
-    pub(crate) fn resolve_visible_model(
+    /// Catalog filtering applies to new conversations, not to a continuation
+    /// whose exact route is still retained. Scope and model permissions remain
+    /// authoritative, and admission still validates availability and features.
+    pub(crate) fn resolve_retained_continuation_model(
         &self,
         key: &AuthenticatedKey,
         model: &str,
         allowed_protocols: &[WireApi],
+        request: &Value,
         now_ms: u64,
     ) -> Option<String> {
-        let visible = self.visible_models(key, allowed_protocols, now_ms);
-        self.resolve_from_visible(key, model, &visible)
+        let resolved = self.resolve_configured_model(key, model, allowed_protocols)?;
+        self.configured_executor_routes_unfiltered(key, &resolved, allowed_protocols, false)
+            .iter()
+            .any(|route| {
+                self.has_retained_continuation_route(route, &key.id, request, now_ms)
+                    && self
+                        .validate_continuation_route(route, &key.id, request, now_ms)
+                        .is_ok()
+            })
+            .then_some(resolved)
     }
 
     /// Resolves a model that belongs to at least one configured route even
@@ -183,27 +168,27 @@ impl GatewayRuntime {
         model: &str,
         allowed_protocols: &[WireApi],
     ) -> Option<String> {
-        let desktop_model = self.desktop_requested_model(key, model)?;
-        let model = desktop_model.as_ref();
-        let scope = key.scope_snapshot();
-        let scheduler = self.lock_scheduler();
-        let resolve = |candidate: &str| {
-            let resolved = self.resolve_model(key, candidate)?;
-            scheduler
-                .candidates()
-                .any(|candidate| candidate.is_configured(&resolved, allowed_protocols, &scope))
-                .then_some(resolved)
-        };
-        resolve(model)
-            .or_else(|| decode_codex_model_alias(model).and_then(|model_id| resolve(&model_id)))
+        self.inspect_configured_model(key, model, allowed_protocols, |_, _, model| model)
     }
 
-    pub(crate) fn resolve_visible_account_model(
+    /// Resolve and inspect route configuration against the same scheduler view.
+    /// The callback must not re-lock the scheduler or read credential state.
+    pub(super) fn inspect_configured_model<T>(
         &self,
         key: &AuthenticatedKey,
-        model: &str,
-    ) -> Option<String> {
-        self.resolve_from_visible(key, model, &self.visible_account_models(key))
+        requested: &str,
+        allowed_protocols: &[WireApi],
+        inspect: impl FnOnce(&PoolScheduler, CandidateScope, Option<String>) -> T,
+    ) -> T {
+        let mut models = self.requested_model_ids(key, requested);
+        let scope = key.scope_snapshot();
+        let scheduler = self.lock_scheduler();
+        let model = models.find(|model| {
+            scheduler
+                .candidates()
+                .any(|candidate| candidate.is_configured(model, allowed_protocols, &scope))
+        });
+        inspect(&scheduler, scope, model)
     }
 
     pub(crate) fn resolve_configured_account_model(
@@ -211,74 +196,14 @@ impl GatewayRuntime {
         key: &AuthenticatedKey,
         model: &str,
     ) -> Option<String> {
-        let desktop_model = self.desktop_requested_model(key, model)?;
-        let model = desktop_model.as_ref();
-        let resolve = |candidate: &str| {
-            let resolved = self.resolve_model(key, candidate)?;
-            (!self
-                .codex_model_chatgpt_account_ids_for_resolved(key, &resolved)
-                .is_empty())
-            .then_some(resolved)
-        };
-        resolve(model)
-            .or_else(|| decode_codex_model_alias(model).and_then(|model_id| resolve(&model_id)))
-    }
-
-    fn resolve_from_visible(
-        &self,
-        key: &AuthenticatedKey,
-        requested: &str,
-        visible: &[String],
-    ) -> Option<String> {
-        let desktop_model = self.desktop_requested_model(key, requested)?;
-        let requested = desktop_model.as_ref();
-        let resolve = |candidate: &str| {
-            let resolved = self.resolve_model(key, candidate)?;
-            visible
-                .iter()
-                .filter_map(|visible_model_id| self.resolve_model(key, visible_model_id))
-                .any(|visible_model_id| visible_model_id.eq_ignore_ascii_case(&resolved))
-                .then_some(resolved)
-        };
-        resolve(requested)
-            .or_else(|| decode_codex_model_alias(requested).and_then(|model_id| resolve(&model_id)))
-    }
-
-    pub(crate) fn visible_models(
-        &self,
-        key: &AuthenticatedKey,
-        allowed_protocols: &[WireApi],
-        now_ms: u64,
-    ) -> Vec<String> {
+        let mut models = self.requested_model_ids(key, model);
         let scope = key.scope_snapshot();
-        let basis_points_models = self.basis_points_model_snapshot();
         let scheduler = self.lock_scheduler();
-        let mut models = crate::poison::mutex(&self.model_state.registry)
-            .visible_models(&scheduler, &scope, allowed_protocols, now_ms)
-            .into_iter()
-            .filter(|model| {
-                !self.degraded_route_blocked(model)
-                    && key.model_rules.allows(model)
-                    && self.model_enabled(model)
-                    && scheduler.candidates().any(|candidate| {
-                        candidate.is_catalog_visible(model, allowed_protocols, &scope)
-                            && basis_points_models.model_available(&candidate.id, model)
-                    })
-            })
-            .collect::<Vec<_>>();
-        let order = crate::poison::mutex(&self.model_state.display_order);
-        let catalog = self.model_metadata_catalog.as_ref().map_or_else(
-            || Arc::new(crate::model_metadata::ModelMetadataCatalog::empty()),
-            |catalog| catalog.snapshot(),
-        );
-        models = catalog.merge_display_order(models.iter(), &order);
-        models
-            .into_iter()
-            .map(|model| match key.model_prefix.as_deref() {
-                Some(prefix) => format!("{prefix}/{model}"),
-                None => model,
-            })
-            .collect()
+        models.find(|model| {
+            self.configured_model_accounts(&scheduler, &scope, model)
+                .next()
+                .is_some()
+        })
     }
 
     pub(crate) async fn codex_models_routes(
@@ -286,10 +211,14 @@ impl GatewayRuntime {
         key: &AuthenticatedKey,
         now_ms: u64,
     ) -> Vec<(String, Url)> {
+        if !key.upstream_protocol.allows(WireApi::Responses) {
+            return Vec::new();
+        }
         let scope = key.scope_snapshot();
         let routes = {
             let scheduler = self.lock_scheduler();
-            self.chatgpt_accounts
+            self.account_state
+                .executors
                 .values()
                 .filter_map(|account| {
                     let candidate = scheduler.candidate(&account.id)?;
@@ -329,22 +258,22 @@ impl GatewayRuntime {
         };
         let mut ranked = Vec::with_capacity(routes.len());
         for (account_id, url, visible_models) in routes {
-            let Some(account) = self.chatgpt_accounts.get(&account_id) else {
+            let Some(account) = self.account_state.executors.get(&account_id) else {
                 continue;
             };
-            let auth_state = account.token_authority.auth_state(&account_id).await;
-            let tokens = account.token_authority.tokens(&account_id).await;
-            let can_prepare =
-                auth_state.is_none_or(|auth_state| !auth_state.requires_fresh_login());
-            let token_rank = match tokens {
-                Some(tokens)
-                    if can_prepare && tokens.is_access_usable(now_ms, account.refresh_skew_ms) =>
-                {
-                    2_u8
-                }
-                Some(tokens) if can_prepare && tokens.refresh_token().is_some() => 1_u8,
-                _ => 0_u8,
-            };
+            let token_rank = account
+                .token_authority
+                .with_current_authorization(&account_id, |tokens, auth_state| {
+                    if auth_state.requires_fresh_login() {
+                        0
+                    } else if tokens.is_access_usable(now_ms, account.refresh_skew_ms) {
+                        2
+                    } else {
+                        u8::from(tokens.refresh_token().is_some())
+                    }
+                })
+                .await
+                .unwrap_or(0);
             ranked.push((account_id, url, visible_models, token_rank));
         }
         ranked.sort_by(|left, right| {
@@ -379,31 +308,21 @@ impl GatewayRuntime {
     }
 
     pub(crate) fn model_supported_service_tiers(&self, model: &str) -> Vec<DefaultServiceTier> {
-        let tiers = crate::catalog::model_service_tiers(
-            model,
-            &self.model_capabilities(model).service_tiers,
-        );
-        // Standard is unconditional in service_tiers_for_routes. If reference
-        // metadata advertises no optional tier, resolving every executor route
-        // cannot change this result (including for an empty/offline pool).
-        if tiers
-            .iter()
-            .all(|tier| *tier == DefaultServiceTier::Standard)
-        {
-            return tiers;
-        }
-        let scope = CandidateScope::default();
-        let candidate_ids = self
-            .lock_scheduler()
-            .candidates()
-            .filter(|candidate| candidate.is_configured(model, &WireApi::ALL_NATIVE, &scope))
-            .map(|candidate| candidate.id.clone())
-            .collect::<Vec<_>>();
-        let routes = candidate_ids
-            .iter()
-            .filter_map(|id| self.executor_route(id, model, &scope, &WireApi::ALL_NATIVE, false))
-            .collect::<Vec<_>>();
-        self.service_tiers_for_routes(model, &routes)
+        self.service_tiers_for_model(model, || {
+            let scope = CandidateScope::default();
+            let candidate_ids = self
+                .lock_scheduler()
+                .candidates()
+                .filter(|candidate| candidate.is_configured(model, &WireApi::ALL_NATIVE, &scope))
+                .map(|candidate| candidate.id.clone())
+                .collect::<Vec<_>>();
+            candidate_ids
+                .iter()
+                .filter_map(|id| {
+                    self.executor_route(id, model, &scope, &WireApi::ALL_NATIVE, false)
+                })
+                .collect()
+        })
     }
 
     pub(crate) fn client_service_tiers(
@@ -412,10 +331,9 @@ impl GatewayRuntime {
         model: &str,
         client: WireApi,
     ) -> Vec<DefaultServiceTier> {
-        self.service_tiers_for_routes(
-            model,
-            &self.configured_executor_routes(key, model, &[client], false),
-        )
+        self.service_tiers_for_model(model, || {
+            self.configured_executor_routes(key, model, &[client], false)
+        })
     }
 
     pub(crate) fn account_service_tiers(
@@ -423,28 +341,37 @@ impl GatewayRuntime {
         key: &AuthenticatedKey,
         model: &str,
     ) -> Vec<DefaultServiceTier> {
-        let routes = self
-            .configured_executor_routes(key, model, &[WireApi::Responses], false)
-            .into_iter()
-            .filter(|route| route.account_id.is_some())
-            .collect::<Vec<_>>();
-        self.service_tiers_for_routes(model, &routes)
+        self.service_tiers_for_model(model, || {
+            let mut routes =
+                self.configured_executor_routes(key, model, &[WireApi::Responses], false);
+            routes.retain(|route| route.account_id.is_some());
+            routes
+        })
     }
 
-    fn service_tiers_for_routes(
+    fn service_tiers_for_model(
         &self,
         model: &str,
-        routes: &[ExecutorRoute],
+        load_routes: impl FnOnce() -> Vec<ExecutorRoute>,
     ) -> Vec<DefaultServiceTier> {
-        crate::catalog::model_service_tiers(model, &self.model_capabilities(model).service_tiers)
-            .into_iter()
-            .filter(|tier| {
+        let mut tiers = crate::catalog::model_service_tiers(
+            model,
+            &self.model_capabilities(model).service_tiers,
+        );
+        // Standard is unconditional, so it doesn't require enumerating routes.
+        if tiers
+            .iter()
+            .any(|tier| *tier != DefaultServiceTier::Standard)
+        {
+            let routes = load_routes();
+            tiers.retain(|tier| {
                 *tier == DefaultServiceTier::Standard
                     || routes
                         .iter()
                         .any(|route| Self::route_supports_service_tier(route, *tier))
-            })
-            .collect()
+            });
+        }
+        tiers
     }
 
     pub(crate) fn route_supports_service_tier(

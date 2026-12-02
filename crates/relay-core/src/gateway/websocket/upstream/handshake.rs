@@ -1,12 +1,14 @@
 use std::time::Instant;
 
-use reqwest_websocket::UpgradeResponse;
+use super::super::transport::{UpgradeResponse, upgrade};
 
 use super::super::*;
 use super::ConnectTrace;
-use super::connect::upstream_headers;
-use super::telemetry::record_connect_failure;
+use super::telemetry::settle_and_record_connect_failure;
 use crate::runtime::PreparedAuthorization;
+
+#[cfg(test)]
+mod tests;
 
 #[allow(clippy::large_enum_variant)]
 pub(super) enum AuthorizationUpgrade {
@@ -18,8 +20,8 @@ pub(super) enum AuthorizationUpgrade {
 
 pub(super) fn can_use_optional_fast_path(route: &ExecutorRoute, request: &ClientRequest) -> bool {
     !request.has_previous_response_id()
-        && request.response_affinity_key.is_none()
-        && !route.half_open_probe
+        && request.ownership.affinity_key.is_none()
+        && !route.attempt.half_open_probe
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -49,21 +51,11 @@ pub(super) async fn upgrade_with_authorization_refresh(
         }
         let mut headers = upstream_headers(
             client_headers,
+            &route.upstream_headers,
             prepared,
             route.account_id.is_some() && request.responses_lite,
             &request.request_id,
         );
-        for (name, value) in &route.upstream_headers {
-            if name != prepared.header_name {
-                headers.insert(name.clone(), value.clone());
-            }
-        }
-        if let Some(identity) = prepared.identity.as_ref() {
-            let identity = codex_client_version(client_headers)
-                .and_then(|version| identity.with_client_version(version).ok())
-                .unwrap_or_else(|| identity.clone());
-            identity.insert(&mut headers);
-        }
         apply_codex_routing_hint(&mut headers, &route.source_model, route.service_tier);
         let turn_scope = request_scope(
             &key.id,
@@ -77,25 +69,25 @@ pub(super) async fn upgrade_with_authorization_refresh(
         if let Some(cookies) = &cookies {
             cookies.apply(&route.upstream_url, &mut headers);
         }
-        let upgrade = runtime
+        let upgrade_request = runtime
             .websocket_client(&route.candidate_id)
             .get(route.upstream_url.clone())
-            .headers(headers)
-            .upgrade();
+            .headers(headers);
         let handshake_started = Instant::now();
+        let reauth = request.websocket_reauth(&route.candidate_id, prepared);
         route.observe_websocket_dispatch(None);
         let connect_budget = if fast_path {
             fast_deadline.saturating_duration_since(Instant::now())
         } else {
             UPSTREAM_CONNECT_TIMEOUT
         };
-        let upgrade = timeout(connect_budget, upgrade.send()).await;
+        let upgrade = timeout(connect_budget, upgrade(upgrade_request)).await;
         let elapsed_ms = handshake_started.elapsed().as_millis() as u64;
         if fast_path && upgrade.is_err() {
             // Only GET/Upgrade was attempted, never response.create. Dropping
             // the handshake cancels it; do not penalize the account/circuit or
             // mark the endpoint permanently HTTP-only for being slow once.
-            route.observe_websocket_handshake(elapsed_ms, false);
+            route.observe_websocket_handshake(elapsed_ms, false, reauth);
             runtime.observe_slow_websocket_handshake(
                 &GatewayRuntime::websocket_capability_scope(route, prepared),
                 &request.resolved_model,
@@ -105,7 +97,7 @@ pub(super) async fn upgrade_with_authorization_refresh(
             return AuthorizationUpgrade::FastPathMissed;
         }
         let Ok(Ok(upgrade)) = upgrade else {
-            route.observe_websocket_handshake(elapsed_ms, false);
+            route.observe_websocket_handshake(elapsed_ms, false, reauth);
             return continue_candidate(
                 runtime,
                 lease,
@@ -121,10 +113,19 @@ pub(super) async fn upgrade_with_authorization_refresh(
         route.observe_websocket_handshake(
             elapsed_ms,
             upgrade.status() == StatusCode::SWITCHING_PROTOCOLS,
+            reauth,
         );
         if let Some(cookies) = cookies {
             cookies.observe(&route.upstream_url, upgrade.headers());
         }
+        let response_scope = request_scope(
+            &key.id,
+            client_headers,
+            route.account_id.as_deref(),
+            &route.source_model,
+            route.upstream_url.as_str(),
+        );
+        runtime.observe_turn_state(upgrade.headers(), response_scope.as_ref(), prepared);
         if upgrade.status() != StatusCode::UNAUTHORIZED
             || prepared.token_generation.is_none()
             || refresh_fence.is_some()
@@ -155,6 +156,50 @@ pub(super) async fn upgrade_with_authorization_refresh(
     }
 }
 
+fn upstream_headers(
+    client_headers: &HeaderMap,
+    route_headers: &HeaderMap,
+    prepared: &PreparedAuthorization,
+    responses_lite: bool,
+    request_id: &str,
+) -> HeaderMap {
+    let mut headers = forwarded_codex_headers(client_headers, request_id);
+    headers.insert(prepared.header_name.clone(), prepared.authorization.clone());
+    if responses_lite {
+        headers.insert(
+            HeaderName::from_static(CODEX_RESPONSES_LITE_HEADER),
+            HeaderValue::from_static("true"),
+        );
+    }
+    ensure_websocket_beta(&mut headers);
+    for (name, value) in route_headers {
+        if name != prepared.header_name {
+            headers.insert(name.clone(), value.clone());
+        }
+    }
+    if let Some(identity) = prepared.identity.as_ref() {
+        let client_identity = codex_client_version(client_headers)
+            .and_then(|version| identity.with_client_version(version).ok());
+        client_identity
+            .as_ref()
+            .unwrap_or(identity)
+            .insert(&mut headers);
+    }
+    headers
+}
+
+fn ensure_websocket_beta(headers: &mut HeaderMap) {
+    let name = HeaderName::from_static("openai-beta");
+    let present = headers
+        .get_all(&name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| value.contains("responses_websockets="));
+    if !present {
+        headers.append(name, HeaderValue::from_static(RESPONSES_WEBSOCKET_BETA));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn continue_candidate(
     runtime: &GatewayRuntime,
@@ -167,8 +212,9 @@ fn continue_candidate(
     failure: GatewayFailure,
     last_failure: &mut Option<GatewayFailure>,
 ) -> AuthorizationUpgrade {
-    record_connect_failure(
+    settle_and_record_connect_failure(
         &ConnectTrace {
+            event: None,
             runtime,
             lease,
             key,

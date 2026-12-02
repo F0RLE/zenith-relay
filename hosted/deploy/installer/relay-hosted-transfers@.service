@@ -1,0 +1,29 @@
+[Unit]
+Description=Relay Hosted connection vault (%i)
+Wants=network-online.target
+After=network-online.target
+PartOf=relay-hosted.target
+
+[Service]
+Type=exec
+User=relay-hosted-api
+WorkingDirectory=/opt/relay-hosted/slots/%i
+EnvironmentFile=/opt/relay-hosted/slots/%i.env
+Environment=ZENITH_RELAY_HOSTED_CONFIG=/etc/relay-hosted/config.toml
+Environment=ZENITH_RELAY_HOSTED_DATABASE_URL_FILE=/etc/relay-hosted/credentials/api/vault-db-url
+Environment=ZENITH_RELAY_HOSTED_VAULT_KEY_FILE=/etc/relay-hosted/credentials/api/vault-key
+ExecStart=/opt/relay-hosted/slots/%i/server/zenith-relay-hosted serve-transfers --bind ${RELAY_TRANSFER_BIND} --vault-dir @DATA@/vault
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=70s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=@DATA@/vault
+InaccessiblePaths=/etc/relay-hosted/credentials/web /etc/relay-hosted/credentials/setup /etc/relay-hosted/credentials/migrator
+
+[Install]
+WantedBy=relay-hosted.target

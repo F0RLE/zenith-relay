@@ -3,7 +3,7 @@ use super::{
 };
 use crate::{Error, Result, UpstreamProtocol};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
-use std::fmt;
+use std::{fmt, time::Duration};
 use url::Url;
 
 /// Source-local HTTP connector.
@@ -15,30 +15,65 @@ use url::Url;
 #[derive(Clone)]
 pub struct SourceConnector {
     pub(crate) id: String,
-    pub(crate) base_url: Url,
-    pub(crate) responses_url: Url,
-    pub(crate) chat_completions_url: Url,
-    pub(crate) messages_url: Url,
+    pub(super) base_url: Url,
+    responses_url: Url,
+    chat_completions_url: Url,
+    messages_url: Url,
     models_url: Url,
     gemini_models_url: Url,
-    bearer_authorization: HeaderValue,
-    messages_api_key: HeaderValue,
+    headers: SourceHeaders,
     protocol_bindings: Vec<SourceProtocolBinding>,
     pub(crate) proxy: Option<crate::ProxyConfig>,
 }
 
-impl SourceConnector {
-    pub fn new(source: &ProviderSource, bindings: &[SourceProtocolBinding]) -> Result<Self> {
-        let base_url = normalized_base_url(&source.base_url)?;
-        let mut bearer_authorization = HeaderValue::from_str(&format!("Bearer {}", source.api_key))
-            .map_err(|_| {
+#[derive(Clone)]
+struct SourceHeaders {
+    bearer: HeaderValue,
+    api_key: HeaderValue,
+    messages_version: HeaderValue,
+}
+
+impl SourceHeaders {
+    fn new(api_key: &str) -> Result<Self> {
+        let sensitive = |value: &str| {
+            let mut header = HeaderValue::from_str(value).map_err(|_| {
                 Error::Validation("source API key contains invalid header characters".to_string())
             })?;
-        bearer_authorization.set_sensitive(true);
-        let mut messages_api_key = HeaderValue::from_str(&source.api_key).map_err(|_| {
-            Error::Validation("source API key contains invalid header characters".to_string())
-        })?;
-        messages_api_key.set_sensitive(true);
+            header.set_sensitive(true);
+            Ok::<_, Error>(header)
+        };
+        Ok(Self {
+            bearer: sensitive(&format!("Bearer {api_key}"))?,
+            api_key: sensitive(api_key)?,
+            messages_version: HeaderValue::from_static("2023-06-01"),
+        })
+    }
+}
+
+impl SourceConnector {
+    pub fn new(source: &ProviderSource, bindings: &[SourceProtocolBinding]) -> Result<Self> {
+        Self::with_owned_bindings(source, bindings.to_vec())
+    }
+
+    pub(super) fn from_configured_bindings(
+        source: &ProviderSource,
+        bindings: &[SourceProtocolBinding],
+    ) -> Result<Self> {
+        source.validate()?;
+        let bindings = super::normalize_source_protocol_bindings(
+            bindings.to_vec(),
+            source.wire_api,
+            &source.models,
+        )?;
+        Self::with_owned_bindings(source, bindings)
+    }
+
+    pub(crate) fn with_owned_bindings(
+        source: &ProviderSource,
+        protocol_bindings: Vec<SourceProtocolBinding>,
+    ) -> Result<Self> {
+        let base_url = normalized_base_url(&source.base_url)?;
+        let headers = SourceHeaders::new(&source.api_key)?;
         let proxy = source
             .proxy_url
             .as_deref()
@@ -47,9 +82,24 @@ impl SourceConnector {
             .map(crate::ProxyConfig::parse)
             .transpose()
             .map_err(|message| Error::Validation(message.to_string()))?;
+        Self::for_root(
+            source.id.clone(),
+            base_url,
+            headers,
+            protocol_bindings,
+            proxy,
+        )
+    }
+
+    fn for_root(
+        id: String,
+        base_url: Url,
+        headers: SourceHeaders,
+        protocol_bindings: Vec<SourceProtocolBinding>,
+        proxy: Option<crate::ProxyConfig>,
+    ) -> Result<Self> {
         Ok(Self {
-            id: source.id.clone(),
-            base_url: base_url.clone(),
+            id,
             responses_url: base_url
                 .join("responses")
                 .map_err(|_| Error::Validation("source responses URL is invalid".to_string()))?,
@@ -60,14 +110,18 @@ impl SourceConnector {
                 .join("messages")
                 .map_err(|_| Error::Validation("source messages URL is invalid".to_string()))?,
             models_url: base_url
-                .join("models")
+                .join(if deepseek_messages_root(&base_url) {
+                    "/models"
+                } else {
+                    "models"
+                })
                 .map_err(|_| Error::Validation("source models URL is invalid".to_string()))?,
             gemini_models_url: gemini_models_endpoint(&base_url).ok_or_else(|| {
                 Error::Validation("source Gemini models URL is invalid".to_string())
             })?,
-            bearer_authorization,
-            messages_api_key,
-            protocol_bindings: bindings.to_vec(),
+            base_url,
+            headers,
+            protocol_bindings,
             proxy,
         })
     }
@@ -75,56 +129,61 @@ impl SourceConnector {
     /// Build the same connector below the conventional OpenAI `/v1` root.
     /// This is used only after an explicit root `/models` request returned
     /// 404; it is never a general URL guess for native non-OpenAI protocols.
-    pub(crate) fn with_appended_v1(&self, bindings: &[SourceProtocolBinding]) -> Option<Self> {
-        if self.base_url.path() != "/" {
+    pub(super) fn with_appended_v1(&self, protocol: UpstreamProtocol) -> Option<Self> {
+        if self.base_url.path() != "/"
+            || !matches!(
+                protocol,
+                UpstreamProtocol::Responses | UpstreamProtocol::ChatCompletions
+            )
+        {
             return None;
         }
         let mut base_url = self.base_url.clone();
         base_url.set_path("/v1/");
-        Some(Self {
-            id: self.id.clone(),
-            responses_url: base_url.join("responses").ok()?,
-            chat_completions_url: base_url.join("chat/completions").ok()?,
-            messages_url: base_url.join("messages").ok()?,
-            models_url: base_url.join("models").ok()?,
-            gemini_models_url: gemini_models_endpoint(&base_url)?,
+        Self::for_root(
+            self.id.clone(),
             base_url,
-            bearer_authorization: self.bearer_authorization.clone(),
-            messages_api_key: self.messages_api_key.clone(),
-            protocol_bindings: bindings.to_vec(),
-            proxy: self.proxy.clone(),
-        })
+            self.headers.clone(),
+            self.protocol_bindings.clone(),
+            self.proxy.clone(),
+        )
+        .ok()
+    }
+
+    pub(super) fn management_client(
+        &self,
+        connect_timeout: Duration,
+        timeout: Duration,
+    ) -> Result<reqwest::Client> {
+        let builder = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none());
+        let builder = match &self.proxy {
+            Some(proxy) => proxy.apply(builder),
+            None => builder,
+        };
+        Ok(builder.build()?)
+    }
+
+    pub(crate) fn with_messages_version(mut self, version: &'static str) -> Self {
+        self.headers.messages_version = HeaderValue::from_static(version);
+        self
     }
 
     pub fn authorization(&self, wire_api: WireApi) -> (HeaderName, HeaderValue) {
         match wire_api {
             WireApi::Messages => (
                 HeaderName::from_static("x-api-key"),
-                self.messages_api_key.clone(),
+                self.headers.api_key.clone(),
             ),
             WireApi::Responses | WireApi::ChatCompletions => {
-                (AUTHORIZATION, self.bearer_authorization.clone())
+                (AUTHORIZATION, self.headers.bearer.clone())
             }
             WireApi::Gemini | WireApi::GeminiInteractions => (
                 HeaderName::from_static("x-goog-api-key"),
-                self.messages_api_key.clone(),
+                self.headers.api_key.clone(),
             ),
-        }
-    }
-
-    fn authorization_for_protocol(&self, protocol: UpstreamProtocol) -> (HeaderName, HeaderValue) {
-        match protocol {
-            UpstreamProtocol::Messages => (
-                HeaderName::from_static("x-api-key"),
-                self.messages_api_key.clone(),
-            ),
-            UpstreamProtocol::GeminiGenerateContent | UpstreamProtocol::GeminiInteractions => (
-                HeaderName::from_static("x-goog-api-key"),
-                self.messages_api_key.clone(),
-            ),
-            UpstreamProtocol::Responses | UpstreamProtocol::ChatCompletions => {
-                (AUTHORIZATION, self.bearer_authorization.clone())
-            }
         }
     }
 
@@ -135,13 +194,28 @@ impl SourceConnector {
         stream: bool,
     ) -> Option<Url> {
         let binding = self.binding_for(binding_key)?;
-        let protocol = binding.adapter.upstream_protocol(binding.wire_api);
-        match protocol {
+        self.endpoint_for_binding(binding, model, stream)
+    }
+
+    pub(crate) fn endpoint_for_binding(
+        &self,
+        binding: &SourceProtocolBinding,
+        model: &str,
+        stream: bool,
+    ) -> Option<Url> {
+        match binding.upstream_protocol() {
             UpstreamProtocol::Responses => Some(self.responses_url.clone()),
             UpstreamProtocol::ChatCompletions => Some(self.chat_completions_url.clone()),
             UpstreamProtocol::Messages => Some(self.messages_url.clone()),
             UpstreamProtocol::GeminiGenerateContent => self.gemini_endpoint(model, stream),
-            UpstreamProtocol::GeminiInteractions => self.base_url.join("interactions").ok(),
+            UpstreamProtocol::GeminiInteractions => {
+                let base = &self.base_url;
+                let path = match (base.host_str(), base.path()) {
+                    (Some("generativelanguage.googleapis.com"), "/") => "/v1/interactions",
+                    _ => "interactions",
+                };
+                base.join(path).ok()
+            }
         }
     }
 
@@ -176,7 +250,7 @@ impl SourceConnector {
     }
 
     pub(crate) fn models_endpoint_for_binding(&self, binding: &SourceProtocolBinding) -> &Url {
-        match binding.adapter.upstream_protocol(binding.wire_api) {
+        match binding.upstream_protocol() {
             UpstreamProtocol::GeminiGenerateContent | UpstreamProtocol::GeminiInteractions => {
                 &self.gemini_models_url
             }
@@ -184,15 +258,33 @@ impl SourceConnector {
         }
     }
 
+    pub(crate) fn model_catalog_request(
+        &self,
+        client: &reqwest::Client,
+        binding: &SourceProtocolBinding,
+        endpoint: Url,
+    ) -> reqwest::RequestBuilder {
+        let request = client.get(endpoint);
+        if deepseek_messages_root(&self.base_url)
+            && binding.upstream_protocol() == UpstreamProtocol::Messages
+        {
+            // Messages generation and the shared DeepSeek catalog use different auth.
+            return request.header(AUTHORIZATION, self.headers.bearer.clone());
+        }
+        let (name, value) = self.authorization_for_binding(binding);
+        request
+            .headers(self.protocol_headers_for_binding(binding))
+            .header(name, value)
+    }
+
     pub fn canonical_model_for(
         &self,
         binding_key: SourceProtocolBindingKey,
         model: &str,
     ) -> Option<String> {
-        self.models_for(binding_key)?
-            .iter()
-            .find(|candidate| candidate.eq_ignore_ascii_case(model))
-            .cloned()
+        self.binding_for(binding_key)?
+            .canonical_model(model)
+            .map(str::to_owned)
     }
 
     pub fn binding_for(
@@ -208,7 +300,7 @@ impl SourceConnector {
         &self,
         binding: &SourceProtocolBinding,
     ) -> (HeaderName, HeaderValue) {
-        self.authorization_for_protocol(binding.adapter.upstream_protocol(binding.wire_api))
+        self.authorization(binding.upstream_protocol().wire_api())
     }
 
     /// Returns headers required by the selected upstream wire contract.
@@ -219,10 +311,10 @@ impl SourceConnector {
     /// native Responses, native Messages, or a bridge.
     pub fn protocol_headers_for_binding(&self, binding: &SourceProtocolBinding) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        if binding.adapter.upstream_protocol(binding.wire_api) == UpstreamProtocol::Messages {
+        if binding.upstream_protocol() == UpstreamProtocol::Messages {
             headers.insert(
                 HeaderName::from_static("anthropic-version"),
-                HeaderValue::from_static("2023-06-01"),
+                self.headers.messages_version.clone(),
             );
         }
         headers
@@ -241,6 +333,13 @@ impl SourceConnector {
     pub fn protocol_bindings(&self) -> &[SourceProtocolBinding] {
         &self.protocol_bindings
     }
+}
+
+fn deepseek_messages_root(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some("api.deepseek.com")
+        && url.port_or_known_default() == Some(443)
+        && url.path() == "/anthropic/v1/"
 }
 
 fn gemini_models_endpoint(base_url: &Url) -> Option<Url> {
@@ -323,69 +422,125 @@ mod tests {
     }
 
     #[test]
-    fn gemini_bridge_uses_model_url_and_google_key_header() {
-        let bindings = vec![SourceProtocolBinding {
-            wire_api: WireApi::Responses,
-            adapter: SourceAdapter::ResponsesToGemini,
-            reasoning_mode: MessagesReasoningMode::Disabled,
+    fn deepseek_messages_keeps_generation_and_catalog_contracts_separate() {
+        let binding = SourceProtocolBinding {
+            wire_api: WireApi::Messages,
+            adapter: SourceAdapter::Native,
+            reasoning_mode: MessagesReasoningMode::Adaptive,
             cache_write_ttl: Default::default(),
-            model_ids: vec!["gemini-test".to_string()],
-        }];
-        let connector = SourceConnector::new(&source(), &bindings).unwrap();
-        let (name, api_key) = connector.authorization_for_binding(&bindings[0]);
-        assert_eq!(name, HeaderName::from_static("x-goog-api-key"));
-        assert_eq!(api_key, "source-secret");
-        assert_eq!(
-            connector
-                .endpoint(bindings[0].key(), "gemini-test", false)
-                .unwrap()
-                .as_str(),
-            "https://api.example.test/v1/models/gemini-test:generateContent"
-        );
-        assert_eq!(
-            connector
-                .endpoint(bindings[0].key(), "gemini-test", true)
-                .unwrap()
-                .as_str(),
-            "https://api.example.test/v1/models/gemini-test:streamGenerateContent?alt=sse"
-        );
-        assert!(
-            connector
-                .endpoint(bindings[0].key(), "../not-a-model", false)
-                .is_none()
-        );
+            model_ids: vec!["synthetic-model".into()],
+        };
+        let client = reqwest::Client::new();
+        let mut source = source();
+        for (host, official) in [("api.deepseek.com", true), ("example.test", false)] {
+            let root = if official {
+                "anthropic"
+            } else {
+                "anthropic/v1"
+            };
+            source.base_url = format!("https://{host}/{root}");
+            let connector = SourceConnector::new(&source, std::slice::from_ref(&binding)).unwrap();
+            let generation = connector.endpoint(binding.key(), "", false).unwrap();
+            assert_eq!(generation.path(), "/anthropic/v1/messages");
+            assert_eq!(connector.authorization_for_binding(&binding).0, "x-api-key");
+            let url = connector.models_endpoint_for_binding(&binding).clone();
+            let catalog = connector
+                .model_catalog_request(&client, &binding, url)
+                .build()
+                .unwrap();
+            if official {
+                assert_eq!(catalog.url().path(), "/models");
+                assert_eq!(catalog.headers()[AUTHORIZATION], "Bearer source-secret");
+                assert!(catalog.headers()[AUTHORIZATION].is_sensitive());
+                assert!(!catalog.headers().contains_key("x-api-key"));
+                assert!(!catalog.headers().contains_key("anthropic-version"));
+            } else {
+                assert_eq!(catalog.url().path(), "/anthropic/v1/models");
+                assert_eq!(catalog.headers()["x-api-key"], "source-secret");
+                assert_eq!(catalog.headers()["anthropic-version"], "2023-06-01");
+                assert!(!catalog.headers().contains_key(AUTHORIZATION));
+            }
+        }
     }
 
     #[test]
-    fn native_gemini_uses_the_same_upstream_contract_without_bridge_state() {
-        let bindings = vec![SourceProtocolBinding {
-            wire_api: WireApi::Gemini,
-            adapter: SourceAdapter::Native,
+    fn native_and_bridged_gemini_use_the_same_generation_contract() {
+        let bindings = [
+            (WireApi::Gemini, SourceAdapter::Native),
+            (WireApi::Responses, SourceAdapter::ResponsesToGemini),
+        ]
+        .map(|(wire_api, adapter)| SourceProtocolBinding {
+            wire_api,
+            adapter,
             reasoning_mode: MessagesReasoningMode::Disabled,
             cache_write_ttl: Default::default(),
             model_ids: vec!["gemini-test".to_string()],
-        }];
+        });
         let connector = SourceConnector::new(&source(), &bindings).unwrap();
-        let (name, value) = connector.authorization_for_binding(&bindings[0]);
-        assert_eq!(name, HeaderName::from_static("x-goog-api-key"));
-        assert_eq!(value, "source-secret");
-        assert_eq!(
-            bindings[0].adapter.upstream_protocol(bindings[0].wire_api),
-            UpstreamProtocol::GeminiGenerateContent
-        );
-        assert_eq!(
-            connector
-                .endpoint(bindings[0].key(), "gemini-test", false)
-                .unwrap()
-                .as_str(),
-            "https://api.example.test/v1/models/gemini-test:generateContent"
-        );
-        assert_eq!(
-            connector
-                .endpoint(bindings[0].key(), "gemini-test", true)
-                .unwrap()
-                .as_str(),
-            "https://api.example.test/v1/models/gemini-test:streamGenerateContent?alt=sse"
-        );
+        for binding in &bindings {
+            assert_eq!(
+                binding.upstream_protocol(),
+                UpstreamProtocol::GeminiGenerateContent
+            );
+            let (name, api_key) = connector.authorization_for_binding(binding);
+            assert_eq!(name, HeaderName::from_static("x-goog-api-key"));
+            assert_eq!(api_key, "source-secret");
+            assert_eq!(
+                connector
+                    .endpoint(binding.key(), "gemini-test", false)
+                    .unwrap()
+                    .as_str(),
+                "https://api.example.test/v1/models/gemini-test:generateContent"
+            );
+            assert_eq!(
+                connector
+                    .endpoint(binding.key(), "gemini-test", true)
+                    .unwrap()
+                    .as_str(),
+                "https://api.example.test/v1/models/gemini-test:streamGenerateContent?alt=sse"
+            );
+            assert!(
+                connector
+                    .endpoint(binding.key(), "../not-a-model", false)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn google_interactions_default_to_stable_v1_without_rewriting_explicit_versions() {
+        let binding = SourceProtocolBinding {
+            wire_api: WireApi::GeminiInteractions,
+            adapter: SourceAdapter::Native,
+            reasoning_mode: MessagesReasoningMode::Disabled,
+            cache_write_ttl: Default::default(),
+            model_ids: vec!["gemini-test".into()],
+        };
+        let mut source = source();
+        for (url, path) in [
+            (
+                "https://generativelanguage.googleapis.com",
+                "/v1/interactions",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1/interactions",
+                "/v1/interactions",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1beta",
+                "/v1beta/interactions",
+            ),
+            ("https://api.example.test", "/interactions"),
+        ] {
+            source.base_url = url.into();
+            let connector = SourceConnector::new(&source, std::slice::from_ref(&binding)).unwrap();
+            for stream in [false, true] {
+                let endpoint = connector
+                    .endpoint(binding.key(), "gemini-test", stream)
+                    .unwrap();
+                assert_eq!(endpoint.path(), path);
+                assert!(endpoint.query().is_none());
+            }
+        }
     }
 }

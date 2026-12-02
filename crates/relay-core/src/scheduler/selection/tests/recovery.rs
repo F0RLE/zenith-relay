@@ -32,7 +32,7 @@ fn start(
             None,
         )
         .unwrap();
-    budget.with_budget(|b| scheduler.begin_rotation_dispatch(slot, b).unwrap());
+    budget.with_budget(|b| scheduler.begin_rotation_dispatch(slot, b, now).unwrap());
     (slot, budget)
 }
 
@@ -89,6 +89,7 @@ fn last_member_obeys_pacing_and_opens_after_three_distinct_requests() {
         let snapshot = scheduler.runtime_order(next - 1).remove(0);
         assert!(!snapshot.available);
         assert_eq!(snapshot.next_retry_at_ms, Some(next));
+        assert_eq!(snapshot.recovery_at_ms, Some(next));
     }
     assert_eq!(circuit(&scheduler, "only").state, CircuitState::Open);
 }
@@ -258,7 +259,7 @@ fn compaction_waits_only_on_its_own_route_not_a_ready_text_api() {
             None,
         )
         .unwrap();
-    budget.with_budget(|b| scheduler.begin_rotation_dispatch(slot, b).unwrap());
+    budget.with_budget(|b| scheduler.begin_rotation_dispatch(slot, b, 0).unwrap());
     finish(
         &mut scheduler,
         (slot, budget),

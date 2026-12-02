@@ -7,6 +7,7 @@ use super::AuthorizationDispatch;
 use super::prepare::{agent_credential_fingerprint, inspect_agent_identity_unauthorized};
 use crate::accounts::TokenDispatchRevisionGuard;
 use crate::providers::chatgpt::AgentIdentityCredential;
+use crate::scheduler::rotation::DispatchStartError;
 use reqwest::StatusCode;
 use std::sync::RwLockReadGuard;
 use std::sync::atomic::Ordering;
@@ -15,6 +16,19 @@ pub(in crate::runtime) struct PreparedAuthorizationDispatchGuard<'a> {
     _token: Option<TokenDispatchRevisionGuard<'a>>,
     _agent: Option<RwLockReadGuard<'a, Option<AgentIdentityCredential>>>,
     _plan: Option<RwLockReadGuard<'a, Option<String>>>,
+}
+
+enum AuthorizationRepair<'a> {
+    AgentTask(&'a str),
+    OAuth,
+}
+
+fn dispatch_start_error(error: DispatchStartError) -> AuthorizedRequestError {
+    if error == DispatchStartError::BudgetExhausted {
+        AuthorizedRequestError::DispatchBudgetExhausted
+    } else {
+        AuthorizedRequestError::Prepare(ExecutorPrepareError::Transient)
+    }
 }
 
 impl GatewayRuntime {
@@ -79,10 +93,13 @@ impl GatewayRuntime {
         let first_request = request
             .try_clone()
             .ok_or(AuthorizedRequestError::NotReplayable)?;
+        let authorization_started = self.diagnostics_enabled().then(std::time::Instant::now);
         let prepared = if let Some(binding) = binding {
             self.prepare_source_authorization(candidate_id, binding)
                 .map_err(AuthorizedRequestError::Prepare)?
-        } else if budget.is_some() && self.is_basis_points_account(candidate_id) {
+        } else if budget.is_some_and(|budget| !budget.is_image_generation())
+            && self.is_basis_points_account(candidate_id)
+        {
             self.prepare_basis_points_authorization(candidate_id)
                 .await?
         } else {
@@ -93,12 +110,36 @@ impl GatewayRuntime {
         if expected.is_some_and(|expected| *expected != prepared.incarnation()) {
             return Err(AuthorizedRequestError::NotReplayable);
         }
+        let authorization_ms =
+            authorization_started.map(|start| start.elapsed().as_millis() as u64);
         let upstream_response = self
-            .send_prepared_authorization(candidate_id, first_request, &prepared, dispatch)
+            .send_prepared_authorization(
+                candidate_id,
+                first_request,
+                &prepared,
+                dispatch,
+                None,
+                authorization_ms,
+            )
             .await?;
-        if upstream_response.status() == StatusCode::UNAUTHORIZED
-            && let Some(task_id) = prepared.agent_task_id.as_deref()
+        let upstream_response = if upstream_response.status() == StatusCode::UNAUTHORIZED
+            && !endpoint_observes_codex_quota(upstream_response.url().path())
+            && (prepared.token_generation.is_some() || prepared.agent_task_id.is_some())
+            && let Some(budget) = budget
         {
+            let (response, replay_safe) =
+                super::image_rejection::inspect(upstream_response, budget).await;
+            if !replay_safe {
+                return Ok(self.accept_authorized_response(candidate_id, response, &prepared));
+            }
+            response
+        } else {
+            upstream_response
+        };
+        if upstream_response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(self.accept_authorized_response(candidate_id, upstream_response, &prepared));
+        }
+        let (upstream_response, repair) = if let Some(task_id) = prepared.agent_task_id.as_deref() {
             let (unauthorized_response, invalid_task) =
                 inspect_agent_identity_unauthorized(upstream_response).await?;
             if !invalid_task {
@@ -108,59 +149,17 @@ impl GatewayRuntime {
                     &prepared,
                 ));
             }
-            // Preserve the real 401 when there is no room for a second
-            // generation. A hidden auth retry must never bypass the
-            // outer request's dispatch budget.
-            if budget.is_some_and(|budget| !budget.can_dispatch()) {
-                return Ok(AuthorizedResponse {
-                    response: unauthorized_response,
-                    account_token_generation: prepared.token_generation,
-                    authorization_incarnation: prepared.incarnation(),
-                });
-            }
-            self.record_authorization_replay(
-                dispatch,
-                prepared.token_generation,
-                &unauthorized_response,
-            );
-            drop(unauthorized_response);
-            if let Some(budget) = budget {
-                budget.observe_rejection();
-            }
-            let refreshed = self
-                .refresh_agent_identity_task_after_unauthorized(
-                    candidate_id,
-                    task_id,
-                    runtime_now_ms(),
-                )
-                .await
-                .map_err(AuthorizedRequestError::Prepare)?;
-            let refreshed_response = self
-                .send_prepared_authorization(candidate_id, request, &refreshed, dispatch)
-                .await?;
-            return Ok(self.accept_authorized_response(
-                candidate_id,
-                refreshed_response,
-                &refreshed,
-            ));
-        }
-        if upstream_response.status() != StatusCode::UNAUTHORIZED
-            || prepared.token_generation.is_none()
-        {
+            (
+                unauthorized_response,
+                AuthorizationRepair::AgentTask(task_id),
+            )
+        } else if prepared.token_generation.is_none() || self.is_siwc_account(candidate_id) {
+            // Return source and SIWC refusals without replay.
             return Ok(self.accept_authorized_response(candidate_id, upstream_response, &prepared));
-        }
-
-        if self.is_siwc_account(candidate_id) {
-            // Direct-plan 401 can mean missing permission: do not replay or change billing.
-            return Ok(self.accept_authorized_response(candidate_id, upstream_response, &prepared));
-        }
-        if self.is_basis_points_account(candidate_id) {
-            let account =
-                self.chatgpt_accounts
-                    .get(candidate_id)
-                    .ok_or(AuthorizedRequestError::Prepare(
-                        ExecutorPrepareError::Authentication,
-                    ))?;
+        } else if self.is_basis_points_account(candidate_id) {
+            let account = self.account_state.executors.get(candidate_id).ok_or(
+                AuthorizedRequestError::Prepare(ExecutorPrepareError::Authentication),
+            )?;
             let revision =
                 prepared
                     .token_revision
@@ -181,8 +180,11 @@ impl GatewayRuntime {
             // Keep the Excel refresh token and the original refusal. The next
             // request prepares a fresh bearer; this response is never replayed.
             return Ok(self.accept_authorized_response(candidate_id, upstream_response, &prepared));
-        }
+        } else {
+            (upstream_response, AuthorizationRepair::OAuth)
+        };
 
+        // Preserve the actual 401 when the original budget cannot dispatch again.
         if budget.is_some_and(|budget| !budget.can_dispatch()) {
             return Ok(AuthorizedResponse {
                 response: upstream_response,
@@ -195,17 +197,44 @@ impl GatewayRuntime {
         if let Some(budget) = budget {
             budget.observe_rejection();
         }
-        let fence = self.fence_execution(candidate_id);
-        let refreshed = self
-            .refresh_authorization_after_unauthorized(candidate_id, &prepared, runtime_now_ms())
-            .await
-            .map_err(AuthorizedRequestError::Prepare)?;
-        // The owner retains its lease for this proven 401 repair. Once the
-        // token authority has produced the replacement, release the Auth
-        // admission fence before that same lease passes final dispatch.
+        let fence = if matches!(repair, AuthorizationRepair::OAuth) {
+            self.fence_execution(candidate_id)
+        } else {
+            None
+        };
+        let authorization_started = self.diagnostics_enabled().then(std::time::Instant::now);
+        let refreshed = match repair {
+            AuthorizationRepair::AgentTask(task_id) => {
+                self.refresh_agent_identity_task_after_unauthorized(
+                    candidate_id,
+                    task_id,
+                    runtime_now_ms(),
+                )
+                .await
+            }
+            AuthorizationRepair::OAuth => {
+                self.refresh_authorization_after_unauthorized(
+                    candidate_id,
+                    &prepared,
+                    runtime_now_ms(),
+                )
+                .await
+            }
+        }
+        .map_err(AuthorizedRequestError::Prepare)?;
+        // Release the OAuth admission fence before redispatching on the same lease.
         drop(fence);
+        let authorization_ms =
+            authorization_started.map(|start| start.elapsed().as_millis() as u64);
         let refreshed_response = self
-            .send_prepared_authorization(candidate_id, request, &refreshed, dispatch)
+            .send_prepared_authorization(
+                candidate_id,
+                request,
+                &refreshed,
+                dispatch,
+                None,
+                authorization_ms,
+            )
             .await?;
         Ok(self.accept_authorized_response(candidate_id, refreshed_response, &refreshed))
     }
@@ -216,13 +245,16 @@ impl GatewayRuntime {
         response: reqwest::Response,
         prepared: &PreparedAuthorization,
     ) -> AuthorizedResponse {
-        self.observe_codex_quota_headers(
-            candidate_id,
-            prepared.token_generation,
-            response.status(),
-            response.headers(),
-            runtime_now_ms(),
-        );
+        if endpoint_observes_codex_quota(response.url().path()) {
+            self.observe_codex_quota_headers(
+                candidate_id,
+                prepared.token_generation,
+                prepared.token_revision.as_ref(),
+                response.status(),
+                response.headers(),
+                runtime_now_ms(),
+            );
+        }
         AuthorizedResponse {
             response,
             account_token_generation: prepared.token_generation,
@@ -236,22 +268,17 @@ impl GatewayRuntime {
         generation: Option<u64>,
         response: &reqwest::Response,
     ) {
-        let Some((template, started)) = dispatch.usage_event else {
+        let Some((mut event, started)) = dispatch.tracked_attempt(generation) else {
             return;
         };
-        if template
+        if event
             .account_id
             .as_deref()
             .is_some_and(|id| !self.account_candidate_is_active(id))
         {
             return;
         }
-        let mut event = template.clone();
         event.latency_ms = started.elapsed().as_millis() as u64;
-        event.attempt = dispatch
-            .budget
-            .map_or(event.attempt, |budget| u16::from(budget.dispatches()));
-        event.account_token_generation = generation;
         event.error_category = Some(crate::error_codes::UPSTREAM_UNAUTHORIZED.to_string());
         if let Some(routing) = event.routing.as_mut() {
             routing.attempt_outcome = Some(crate::AttemptOutcome::RetryAuthorization);
@@ -273,11 +300,14 @@ impl GatewayRuntime {
         candidate_id: &str,
         prepared: &PreparedAuthorization,
     ) -> Option<std::sync::Arc<super::super::routing_cookies::RoutingCookieJar>> {
-        self.chatgpt_accounts.get(candidate_id).map(|account| {
-            account
-                .routing_cookies
-                .for_credential(prepared.turn_state_credential())
-        })
+        self.account_state
+            .executors
+            .get(candidate_id)
+            .map(|account| {
+                account
+                    .routing_cookies
+                    .for_credential(prepared.turn_state_credential())
+            })
     }
 
     pub(crate) fn guard_turn_state(
@@ -345,13 +375,51 @@ impl GatewayRuntime {
         }
     }
 
+    /// Only a static native source can enter this path. Account repair, socket
+    /// transports and automatic resend are not part of this host contract.
+    pub(crate) async fn send_hosted_text(
+        &self,
+        route: &crate::runtime::ExecutorRoute,
+        request: reqwest::RequestBuilder,
+        dispatch: AuthorizationDispatch<'_>,
+        fence: crate::gateway::hosted::SendFence<'_>,
+    ) -> Result<reqwest::Response, AuthorizedRequestError> {
+        if route.account_id.is_some()
+            || route.adapter != crate::SourceAdapter::Native
+            || route.client_wire_api != fence.attempt.wire_api
+            || route.source_id != fence.attempt.source_id
+            || route.candidate_id != route.source_id
+            || route.source_model != fence.attempt.model_id
+        {
+            return Err(AuthorizedRequestError::NotReplayable);
+        }
+        let authorization_started = self.diagnostics_enabled().then(std::time::Instant::now);
+        let prepared = self
+            .prepare_source_authorization(&route.candidate_id, route.binding_key())
+            .map_err(AuthorizedRequestError::Prepare)?;
+        let authorization_ms =
+            authorization_started.map(|start| start.elapsed().as_millis() as u64);
+        self.send_prepared_authorization(
+            &route.candidate_id,
+            request,
+            &prepared,
+            dispatch,
+            Some(fence),
+            authorization_ms,
+        )
+        .await
+    }
+
     async fn send_prepared_authorization(
         &self,
         candidate_id: &str,
         request: reqwest::RequestBuilder,
         prepared: &PreparedAuthorization,
         dispatch: AuthorizationDispatch<'_>,
+        hosted: Option<crate::gateway::hosted::SendFence<'_>>,
+        authorization_ms: Option<u64>,
     ) -> std::result::Result<reqwest::Response, AuthorizedRequestError> {
+        let preparation_started = self.diagnostics_enabled().then(std::time::Instant::now);
         let AuthorizationDispatch {
             client_version,
             identity_policy,
@@ -394,21 +462,21 @@ impl GatewayRuntime {
                 }
             }
         }
-        let native_codex_account = self.chatgpt_accounts.contains_key(candidate_id)
+        let native_codex_account = self.account_state.executors.contains_key(candidate_id)
             && !self.is_siwc_account(candidate_id)
             && !self.is_basis_points_account(candidate_id)
             && identity_policy == AuthorizationIdentityPolicy::RelayCodex
             && prepared.identity.is_some();
         let diagnostics_mode = dispatch
             .usage_event
-            .and_then(|(event, _)| event.routing.as_ref())
+            .and_then(|usage| usage.event.routing.as_ref())
             .and_then(|routing| routing.transport.as_ref())
             .map(|transport| transport.mode);
-        let (mut authorized_request, payload_diagnostics) =
+        let (mut authorized_request, mut payload_diagnostics) =
             super::payload::encode(authorized_request, native_codex_account, diagnostics_mode)
                 .await;
         let url = authorized_request.url().clone();
-        let cookies = if self.is_siwc_account(candidate_id) {
+        let cookies = if hosted.is_some() || self.is_siwc_account(candidate_id) {
             None
         } else {
             self.routing_cookies(candidate_id, prepared)
@@ -421,24 +489,64 @@ impl GatewayRuntime {
         let headers_deadline = budget
             .filter(|_| !self.is_basis_points_account(candidate_id))
             .and_then(|budget| {
-                crate::transport::http_headers_timeout()
+                crate::transport::http_headers_timeout(budget.is_image_generation())
                     .map(|timeout| budget.http_headers_deadline(timeout))
             });
         if headers_deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
             return Err(AuthorizedRequestError::HeadersTimeout);
         }
+        let hosted_text = hosted.is_some();
+        let socket = if let Some(fence) = hosted {
+            // No scheduler, scope or credential lock spans a host transaction.
+            // The existing local lease/budget checks run again after the ack.
+            fence
+                .claim()
+                .await
+                .map_err(AuthorizedRequestError::HostedClaim)?;
+            crate::runtime::siwc_socket::PreparedSocket::NotApplicable
+        } else {
+            self.prepare_siwc_socket(
+                candidate_id,
+                &authorized_request,
+                prepared,
+                dispatch,
+                diagnostics_mode,
+            )
+            .await?
+        };
+        match socket {
+            crate::runtime::siwc_socket::PreparedSocket::NotApplicable => (),
+            crate::runtime::siwc_socket::PreparedSocket::Rejected(response) => return Ok(response),
+            crate::runtime::siwc_socket::PreparedSocket::Ready(socket) => {
+                if headers_deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now())
+                {
+                    return Err(AuthorizedRequestError::HeadersTimeout);
+                }
+                // The handshake spent a wire attempt, not a generation. Recheck
+                // principal, model, grant and response ownership before the frame.
+                dispatch
+                    .lease
+                    .expect("SIWC socket requires a lease")
+                    .begin_rotation_websocket_dispatch_for(
+                        prepared,
+                        self,
+                        Some(socket.peer_close.clone()),
+                    )
+                    .map_err(dispatch_start_error)?;
+                if let Some((mut event, started)) =
+                    dispatch.tracked_attempt(prepared.token_generation)
+                {
+                    socket.observe_pending(&mut event);
+                    self.track_dispatch_usage(event, started);
+                }
+                return socket.send().await;
+            }
+        }
         if let Some(budget) = budget {
             if let Some(lease) = lease {
                 lease
                     .begin_rotation_http_dispatch_for(prepared, self)
-                    .map_err(|error| {
-                        if error == crate::scheduler::rotation::DispatchStartError::BudgetExhausted
-                        {
-                            AuthorizedRequestError::DispatchBudgetExhausted
-                        } else {
-                            AuthorizedRequestError::Prepare(ExecutorPrepareError::Transient)
-                        }
-                    })?;
+                    .map_err(dispatch_start_error)?;
             } else {
                 budget.with_budget(|request_budget| {
                     let _guard = prepared
@@ -463,7 +571,8 @@ impl GatewayRuntime {
         }
         // This boundary deliberately excludes authorization and body encoding.
         // reqwest does not expose upload completion: do not label this upload time.
-        let http_pool = budget.and_then(|_| {
+        // Desktop pool recovery can replace the client and discard the Hosted pin.
+        let http_pool = budget.filter(|_| !hosted_text).and_then(|_| {
             self.http_recovery.select(
                 candidate_id,
                 &url,
@@ -478,22 +587,24 @@ impl GatewayRuntime {
         }
         let http3_client = self.http3.select_client(
             &mut authorized_request,
-            budget.is_some() && !http1_only && self.direct_http_route(candidate_id),
+            !hosted_text && budget.is_some() && !http1_only && self.direct_http_route(candidate_id),
             candidate_id,
             &client,
         );
         let using_http3 = http3_client.is_some();
         let client = http3_client.unwrap_or(client);
+        if let Some(payload) = payload_diagnostics.as_mut() {
+            payload.authorization_ms = authorization_ms;
+            payload.http_dispatch_preparation_ms =
+                preparation_started.map(|start| start.elapsed().as_millis() as u64);
+        }
         let send_started = payload_diagnostics
             .as_ref()
             .map(|_| std::time::Instant::now());
         let pending_payload_diagnostics = payload_diagnostics.clone();
         let send = async move {
-            if let Some((template, started)) = dispatch.usage_event {
-                let mut event = template.clone();
-                event.attempt =
-                    budget.map_or(event.attempt, |budget| u16::from(budget.dispatches()));
-                event.account_token_generation = prepared.token_generation;
+            if let Some((mut event, started)) = dispatch.tracked_attempt(prepared.token_generation)
+            {
                 if let Some(transport) = event
                     .routing
                     .as_mut()
@@ -519,8 +630,9 @@ impl GatewayRuntime {
         } else {
             match self
                 .is_basis_points_account(candidate_id)
-                .then(crate::transport::basis_points_progress_timeout)
-                .flatten()
+                .then_some(())
+                .filter(|_| !budget.is_some_and(|budget| budget.is_image_generation()))
+                .and_then(|_| crate::transport::basis_points_progress_timeout())
             {
                 Some(timeout) => tokio::time::timeout(timeout, send)
                     .await
@@ -555,8 +667,8 @@ impl GatewayRuntime {
                 .extensions_mut()
                 .insert(payload_diagnostics);
         }
+        self.observe_turn_state(upstream_response.headers(), scope, prepared);
         if upstream_response.status().is_success() {
-            self.observe_turn_state(upstream_response.headers(), scope, prepared);
             self.observe_codex_models_etag(
                 candidate_id,
                 &url,
@@ -570,3 +682,34 @@ impl GatewayRuntime {
 
 mod prepared;
 use prepared::apply_prepared_authorization;
+
+fn endpoint_observes_codex_quota(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    !["/images/generations", "/images/edits"]
+        .iter()
+        .any(|endpoint| path.ends_with(endpoint))
+}
+
+#[cfg(test)]
+mod quota_scope_tests {
+    use super::endpoint_observes_codex_quota;
+
+    #[test]
+    fn image_response_headers_do_not_update_the_codex_quota_ledger() {
+        for path in [
+            "/backend-api/codex/images/generations",
+            "/backend-api/codex/images/edits",
+            "/v1/images/generations",
+            "/v1/images/edits/",
+        ] {
+            assert!(!endpoint_observes_codex_quota(path), "{path}");
+        }
+        for path in [
+            "/backend-api/codex/responses",
+            "/v1/responses",
+            "/v1/chat/completions",
+        ] {
+            assert!(endpoint_observes_codex_quota(path), "{path}");
+        }
+    }
+}

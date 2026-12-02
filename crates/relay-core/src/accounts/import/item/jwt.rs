@@ -15,7 +15,7 @@ pub fn chatgpt_token_identity_key(
         .map(|seed| super::super::sanitization::sha256_hex(&format!("account:{seed}"), None, None))
 }
 
-pub(in crate::accounts::import::item) fn token_identity_seed(
+fn token_identity_seed(
     account_id: Option<&str>,
     user_id: Option<&str>,
     email: Option<&str>,

@@ -1,4 +1,4 @@
-use super::{consume_frames, line_end};
+use super::{EventCursor, consume_frames, line_end};
 
 pub(super) fn scalar_line_end(bytes: &[u8]) -> Option<(usize, usize)> {
     let position = bytes
@@ -42,8 +42,11 @@ fn fragmented_boundaries_match_full_rescanning() {
                 .collect();
             for split in 0..=input.len() {
                 let mut pending = Vec::new();
+                let mut accumulated = Vec::new();
+                let mut cursor = EventCursor::default();
                 let mut reference = Vec::new();
                 let mut actual = Vec::new();
+                let mut buffered = Vec::new();
                 let mut expected = Vec::new();
                 for chunk in [&input[..split], &input[split..]] {
                     reference.extend_from_slice(chunk);
@@ -62,8 +65,14 @@ fn fragmented_boundaries_match_full_rescanning() {
                         |_| false,
                         |frames, frame| frames.push(frame.to_vec()),
                     );
+                    accumulated.extend_from_slice(chunk);
+                    while let Some(frame) = cursor.next(&accumulated) {
+                        buffered.push(frame.to_vec());
+                    }
                     assert_eq!(actual, expected, "input {input:?}, split {split}");
                     assert_eq!(pending, reference, "input {input:?}, split {split}");
+                    assert_eq!(buffered, expected, "input {input:?}, split {split}");
+                    assert_eq!(&accumulated[cursor.consumed()..], reference.as_slice());
                 }
             }
         }

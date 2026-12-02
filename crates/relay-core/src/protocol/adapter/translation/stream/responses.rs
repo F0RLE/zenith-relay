@@ -1,5 +1,6 @@
 use super::*;
-mod snapshots;
+use crate::protocol::response_snapshots::{TerminalCiphertext, reconcile_terminal_item};
+use responses_call::{ResponsesCall, ResponsesCallKind, validate_execution};
 
 // Only fixed protocol labels may enter diagnostics, never an upstream-supplied
 // event type, item identity, tool arguments or response content.
@@ -39,9 +40,24 @@ pub(super) fn diagnostic_parameter(event: &Value) -> &'static str {
 #[derive(Debug)]
 pub(super) struct OutputItemState {
     item: Value,
+    tool_block: Option<usize>,
     closed: bool,
     input_done: bool,
     text_done: BTreeSet<u64>,
+}
+
+impl OutputItemState {
+    fn tool_input<'a>(
+        &'a self,
+        kind: ResponsesCallKind,
+        arguments: &'a str,
+        invalid: impl FnOnce() -> AdapterError,
+    ) -> AdapterResult<&'a str> {
+        match kind {
+            ResponsesCallKind::Function => Ok(arguments),
+            ResponsesCallKind::Custom => kind.read_input(&self.item, invalid),
+        }
+    }
 }
 
 impl TranslationStream {
@@ -63,8 +79,11 @@ impl TranslationStream {
             "response.output_text.delta"
             | "response.reasoning_summary_text.delta"
             | "response.refusal.delta" => self.append_text_delta(event_payload)?,
-            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
-                self.append_arguments_delta(event_payload)?
+            "response.function_call_arguments.delta" => {
+                self.update_tool_input(event_payload, ResponsesCallKind::Function, false)?
+            }
+            "response.custom_tool_call_input.delta" => {
+                self.update_tool_input(event_payload, ResponsesCallKind::Custom, false)?
             }
             "response.output_text.annotation.added" => self.add_annotation(event_payload)?,
             "response.web_search_call.in_progress"
@@ -73,8 +92,11 @@ impl TranslationStream {
             "response.output_text.done"
             | "response.refusal.done"
             | "response.reasoning_summary_text.done" => self.finish_text(event_payload)?,
-            "response.function_call_arguments.done" | "response.custom_tool_call_input.done" => {
-                self.finish_arguments(event_payload)?
+            "response.function_call_arguments.done" => {
+                self.update_tool_input(event_payload, ResponsesCallKind::Function, true)?
+            }
+            "response.custom_tool_call_input.done" => {
+                self.update_tool_input(event_payload, ResponsesCallKind::Custom, true)?
             }
             "response.content_part.done" | "response.reasoning_summary_part.done" => {
                 self.finish_content_part(event_payload)?
@@ -117,64 +139,30 @@ impl TranslationStream {
         {
             return Err(invalid());
         }
-        if matches!(
-            response_item.get("type").and_then(Value::as_str),
-            Some("function_call" | "custom_tool_call")
-        ) {
-            response::validate_responses_call_execution(response_item)?;
-        }
-        match response_item.get("type").and_then(Value::as_str) {
-            Some("function_call") => {
-                self.insert(
-                    format!("output:{index}"),
-                    Block::ToolCall {
-                        id: required_text(response_item, "call_id")
-                            .map_err(|_| invalid())?
-                            .into(),
-                        name: required_text(response_item, "name")
-                            .map_err(|_| invalid())?
-                            .into(),
-                        arguments: response_item
-                            .get("arguments")
-                            .and_then(Value::as_str)
-                            .ok_or_else(invalid)?
-                            .into(),
-                    },
-                )?;
-            }
-            Some("custom_tool_call") => {
-                response_item
-                    .get("input")
-                    .and_then(Value::as_str)
-                    .ok_or_else(invalid)?;
-                self.insert(
-                    format!("output:{index}"),
-                    Block::ToolCall {
-                        id: required_text(response_item, "call_id")
-                            .map_err(|_| invalid())?
-                            .into(),
-                        name: required_text(response_item, "name")
-                            .map_err(|_| invalid())?
-                            .into(),
-                        arguments: String::new(),
-                    },
-                )?;
-            }
-            Some("message" | "web_search_call") => {}
-            Some("reasoning") => {
-                if response_item
-                    .get("encrypted_content")
-                    .is_some_and(|value| !value.is_null() && !value.is_string())
-                {
-                    return Err(invalid());
+        let tool_block = if let Some(call) = ResponsesCall::parse(response_item, invalid)? {
+            let block_index = self.decoded_response.blocks.len();
+            self.decoded_response.blocks.push(call.started_block());
+            Some(block_index)
+        } else {
+            match response_item.get("type").and_then(Value::as_str) {
+                Some("message" | "web_search_call") => {}
+                Some("reasoning") => {
+                    if response_item
+                        .get("encrypted_content")
+                        .is_some_and(|value| !value.is_null() && !value.is_string())
+                    {
+                        return Err(invalid());
+                    }
                 }
+                _ => return Err(invalid()),
             }
-            _ => return Err(invalid()),
-        }
+            None
+        };
         self.response_items.insert(
             index,
             OutputItemState {
                 item: response_item.clone(),
+                tool_block,
                 closed: false,
                 input_done: false,
                 text_done: BTreeSet::new(),
@@ -187,11 +175,7 @@ impl TranslationStream {
         let invalid = AdapterError::upstream_stream_invalid;
         let reasoning = event_payload.get("type").and_then(Value::as_str)
             == Some("response.reasoning_summary_part.added");
-        let index = event_payload
-            .get("output_index")
-            .and_then(Value::as_u64)
-            .ok_or_else(invalid)?;
-        self.open_response_item(
+        let index = self.open_response_item(
             event_payload,
             if reasoning { "reasoning" } else { "message" },
         )?;
@@ -238,14 +222,10 @@ impl TranslationStream {
         let invalid = AdapterError::upstream_stream_invalid;
         let reasoning = event_payload.get("type").and_then(Value::as_str)
             == Some("response.reasoning_summary_text.delta");
-        self.open_response_item(
+        let index = self.open_response_item(
             event_payload,
             if reasoning { "reasoning" } else { "message" },
         )?;
-        let index = event_payload
-            .get("output_index")
-            .and_then(Value::as_u64)
-            .ok_or_else(invalid)?;
         let content_part_index = event_payload
             .get(if reasoning {
                 "summary_index"
@@ -279,57 +259,7 @@ impl TranslationStream {
         Ok(())
     }
 
-    fn append_arguments_delta(&mut self, event_payload: &Value) -> AdapterResult<()> {
-        let invalid = AdapterError::upstream_stream_invalid;
-        let custom = event_payload.get("type").and_then(Value::as_str)
-            == Some("response.custom_tool_call_input.delta");
-        self.open_response_item(
-            event_payload,
-            if custom {
-                "custom_tool_call"
-            } else {
-                "function_call"
-            },
-        )?;
-        let output_index = event_payload
-            .get("output_index")
-            .and_then(Value::as_u64)
-            .ok_or_else(invalid)?;
-        let state = self
-            .response_items
-            .get_mut(&output_index)
-            .ok_or_else(invalid)?;
-        if state.input_done {
-            return Err(invalid());
-        }
-        let delta = event_payload
-            .get("delta")
-            .and_then(Value::as_str)
-            .ok_or_else(invalid)?;
-        if custom {
-            let input = state.item.get_mut("input").ok_or_else(invalid)?;
-            let Value::String(input) = input else {
-                return Err(invalid());
-            };
-            input.push_str(delta);
-            return Ok(());
-        }
-        let block_index = *self
-            .indices
-            .get(&format!("output:{output_index}"))
-            .ok_or_else(invalid)?;
-        let Block::ToolCall { arguments, .. } = &mut self.decoded_response.blocks[block_index]
-        else {
-            return Err(invalid());
-        };
-        if self.closed.contains(&block_index) {
-            return Err(invalid());
-        }
-        arguments.push_str(delta);
-        Ok(())
-    }
-
-    fn open_response_item(&self, event: &Value, expected_type: &str) -> AdapterResult<()> {
+    fn open_response_item(&self, event: &Value, expected_type: &str) -> AdapterResult<u64> {
         let invalid = AdapterError::upstream_stream_invalid;
         let index = event
             .get("output_index")
@@ -344,57 +274,49 @@ impl TranslationStream {
         {
             return Err(invalid());
         }
-        Ok(())
+        Ok(index)
     }
 
-    fn finish_arguments(&mut self, event: &Value) -> AdapterResult<()> {
+    fn update_tool_input(
+        &mut self,
+        event: &Value,
+        kind: ResponsesCallKind,
+        done: bool,
+    ) -> AdapterResult<()> {
         let invalid = AdapterError::upstream_stream_invalid;
-        let custom = event.get("type").and_then(Value::as_str)
-            == Some("response.custom_tool_call_input.done");
-        self.open_response_item(
-            event,
-            if custom {
-                "custom_tool_call"
-            } else {
-                "function_call"
-            },
-        )?;
-        let index = event
-            .get("output_index")
-            .and_then(Value::as_u64)
-            .ok_or_else(invalid)?;
+        let index = self.open_response_item(event, kind.item_type())?;
         let state = self.response_items.get_mut(&index).ok_or_else(invalid)?;
-        if state.input_done {
+        let block_index = state.tool_block.ok_or_else(invalid)?;
+        if state.input_done || self.closed.contains(&block_index) {
             return Err(invalid());
         }
-        let field = if custom { "input" } else { "arguments" };
-        let final_input = event
-            .get(field)
-            .and_then(Value::as_str)
-            .ok_or_else(invalid)?;
-        let block_index = *self
-            .indices
-            .get(&format!("output:{index}"))
-            .ok_or_else(invalid)?;
         let Block::ToolCall { arguments, .. } = &mut self.decoded_response.blocks[block_index]
         else {
             return Err(invalid());
         };
-        let previous = if custom {
-            state.item["input"].as_str().ok_or_else(invalid)?
+        if done {
+            let final_input = kind.read_input(event, invalid)?;
+            if !final_input.starts_with(state.tool_input(kind, arguments, invalid)?) {
+                return Err(invalid());
+            }
+            *arguments = kind.portable_arguments(final_input);
+            state.item[kind.input_field()] = final_input.into();
+            state.input_done = true;
         } else {
-            arguments.as_str()
-        };
-        if !final_input.starts_with(previous) {
-            return Err(invalid());
+            let delta = event
+                .get("delta")
+                .and_then(Value::as_str)
+                .ok_or_else(invalid)?;
+            match kind {
+                ResponsesCallKind::Function => arguments.push_str(delta),
+                ResponsesCallKind::Custom => {
+                    let Some(Value::String(input)) = state.item.get_mut(kind.input_field()) else {
+                        return Err(invalid());
+                    };
+                    input.push_str(delta);
+                }
+            }
         }
-        *arguments = if custom {
-            json!({"input": final_input}).to_string()
-        } else {
-            final_input.into()
-        };
-        state.item[field] = final_input.into();
-        state.input_done = true;
         Ok(())
     }
 
@@ -451,11 +373,8 @@ impl TranslationStream {
         let invalid = AdapterError::upstream_stream_invalid;
         let reasoning = event.get("type").and_then(Value::as_str)
             == Some("response.reasoning_summary_part.done");
-        self.open_response_item(event, if reasoning { "reasoning" } else { "message" })?;
-        let output_index = event
-            .get("output_index")
-            .and_then(Value::as_u64)
-            .ok_or_else(invalid)?;
+        let output_index =
+            self.open_response_item(event, if reasoning { "reasoning" } else { "message" })?;
         let part_index = event
             .get(if reasoning {
                 "summary_index"
@@ -529,89 +448,51 @@ impl TranslationStream {
             }
         }
         self.merge_item_annotations(output_index, &mut item)?;
-        let item_type = item.get("type").and_then(Value::as_str);
-        self.validate_final_item(output_index, &item)?;
+        self.reconcile_final_item(output_index, &mut item)?;
         let state = self
             .response_items
             .get_mut(&output_index)
             .ok_or_else(invalid)?;
-        state.item = item.clone();
-        state.closed = true;
-        if item_type == Some("reasoning") {
-            if item
-                .get("encrypted_content")
-                .is_some_and(|value| !value.is_null() && !value.is_string())
-            {
+        if let Some(kind) = ResponsesCallKind::from_item(&item) {
+            let block_index = state.tool_block.ok_or_else(invalid)?;
+            let block = &mut self.decoded_response.blocks[block_index];
+            let Block::ToolCall { arguments, .. } = block else {
+                return Err(invalid());
+            };
+            *arguments = kind.portable_arguments(kind.read_input(&item, invalid)?);
+            if !self.closed.insert(block_index) {
                 return Err(invalid());
             }
-            return Ok(());
-        }
-        if item_type == Some("message") || item_type == Some("web_search_call") {
-            return Ok(());
-        }
-        let block_index = *self
-            .indices
-            .get(&format!("output:{output_index}"))
-            .ok_or_else(invalid)?;
-        let Block::ToolCall {
-            id,
-            name,
-            arguments,
-        } = &mut self.decoded_response.blocks[block_index]
-        else {
-            return Err(invalid());
-        };
-        let (final_arguments, call_id, final_name) = match item_type {
-            Some("function_call") => (
-                item.get("arguments")
-                    .and_then(Value::as_str)
-                    .ok_or_else(invalid)?
-                    .to_owned(),
-                item.get("call_id").and_then(Value::as_str),
-                item.get("name").and_then(Value::as_str),
-            ),
-            Some("custom_tool_call") => {
-                let input = item
-                    .get("input")
-                    .and_then(Value::as_str)
-                    .ok_or_else(invalid)?;
-                (
-                    json!({"input":input}).to_string(),
-                    item.get("call_id").and_then(Value::as_str),
-                    item.get("name").and_then(Value::as_str),
-                )
-            }
-            _ => return Err(invalid()),
-        };
-        if call_id != Some(id.as_str())
-            || final_name != Some(name.as_str())
-            || !self.closed.insert(block_index)
+            response::validate_calls(
+                std::slice::from_ref(block),
+                if item.get("status").and_then(Value::as_str) == Some("incomplete") {
+                    Finish::Length
+                } else {
+                    Finish::Tools
+                },
+            )
+            .map_err(|_| invalid())?;
+        } else if item.get("type").and_then(Value::as_str) == Some("reasoning")
+            && item
+                .get("encrypted_content")
+                .is_some_and(|value| !value.is_null() && !value.is_string())
         {
             return Err(invalid());
         }
-        *arguments = final_arguments;
-        response::validate_calls(
-            &[self.decoded_response.blocks[block_index].clone()],
-            if item.get("status").and_then(Value::as_str) == Some("incomplete") {
-                Finish::Length
-            } else {
-                Finish::Tools
-            },
-        )
-        .map_err(|_| invalid())
+        state.item = item;
+        state.closed = true;
+        Ok(())
     }
 
-    fn validate_final_item(&self, index: u64, item: &Value) -> AdapterResult<()> {
+    fn reconcile_final_item(&self, index: u64, item: &mut Value) -> AdapterResult<()> {
         let invalid =
             || AdapterError::upstream_stream_invalid().with_parameter("response.output_item");
         let state = self.response_items.get(&index).ok_or_else(|| {
             AdapterError::upstream_stream_invalid().with_parameter("response.output_item.missing")
         })?;
-        if matches!(
-            item.get("type").and_then(Value::as_str),
-            Some("function_call" | "custom_tool_call")
-        ) {
-            response::validate_responses_call_execution(item)?;
+        let kind = ResponsesCallKind::from_item(item);
+        if kind.is_some() {
+            validate_execution(item)?;
         }
         for field in ["type", "id", "call_id", "name", "namespace"] {
             if state
@@ -623,38 +504,21 @@ impl TranslationStream {
             }
         }
         if state.closed {
-            return snapshots::validate_unchanged(&state.item, item);
+            return reconcile_terminal_item(&state.item, item, TerminalCiphertext::MatchDone);
+        }
+        if let Some(kind) = kind {
+            let index = state.tool_block.ok_or_else(invalid)?;
+            let Block::ToolCall { arguments, .. } = &self.decoded_response.blocks[index] else {
+                return Err(invalid());
+            };
+            let previous = state.tool_input(kind, arguments, invalid)?;
+            let final_input = kind.read_input(item, invalid)?;
+            if !final_input.starts_with(previous) || (state.input_done && final_input != previous) {
+                return Err(invalid().with_parameter("response.tool_input.changed"));
+            }
+            return Ok(());
         }
         match item.get("type").and_then(Value::as_str) {
-            Some("function_call" | "custom_tool_call") => {
-                let custom = item["type"] == "custom_tool_call";
-                let field = if custom { "input" } else { "arguments" };
-                let index = *self
-                    .indices
-                    .get(&format!("output:{index}"))
-                    .ok_or_else(invalid)?;
-                let Block::ToolCall { arguments, .. } = &self.decoded_response.blocks[index] else {
-                    return Err(invalid());
-                };
-                let previous = if custom {
-                    state
-                        .item
-                        .get(field)
-                        .and_then(Value::as_str)
-                        .ok_or_else(invalid)?
-                } else {
-                    arguments.as_str()
-                };
-                let final_input = item
-                    .get(field)
-                    .and_then(Value::as_str)
-                    .ok_or_else(invalid)?;
-                if !final_input.starts_with(previous)
-                    || (state.input_done && final_input != previous)
-                {
-                    return Err(invalid().with_parameter("response.tool_input.changed"));
-                }
-            }
             Some("message" | "reasoning") => {
                 let reasoning = item["type"] == "reasoning";
                 for (key, &block_index) in &self.indices {
@@ -713,29 +577,16 @@ impl TranslationStream {
             .ok_or_else(|| invalid().with_parameter("response.terminal.output"))?;
         for (index, item) in output.iter_mut().enumerate() {
             self.merge_item_annotations(index as u64, item)?;
-            if let Some(state) = self
-                .response_items
-                .get(&(index as u64))
-                .filter(|state| state.closed)
-            {
-                snapshots::retain_completed_reasoning(&state.item, item)?;
-            }
         }
-        let output = terminal_response
-            .get("output")
-            .and_then(Value::as_array)
-            .ok_or_else(invalid)?;
         if !self.response_items.is_empty() {
             if output.len() != self.response_items.len() {
                 return Err(invalid().with_parameter("response.terminal.output_count"));
             }
             for &index in self.response_items.keys() {
                 let item = output
-                    .get(usize::try_from(index).map_err(|_| invalid())?)
+                    .get_mut(usize::try_from(index).map_err(|_| invalid())?)
                     .ok_or_else(|| invalid().with_parameter("response.terminal.output_index"))?;
-                // Completed reasoning keeps its authoritative done ciphertext;
-                // other fields still retain the completed item and every delta.
-                self.validate_final_item(index, item)?;
+                self.reconcile_final_item(index, item)?;
             }
         }
         for &(output_index, _, _) in self.response_annotations.keys() {

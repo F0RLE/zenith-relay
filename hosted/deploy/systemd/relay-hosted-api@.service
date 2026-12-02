@@ -1,0 +1,32 @@
+[Unit]
+Description=Relay Hosted API on port %i
+Wants=network-online.target
+After=network-online.target
+PartOf=relay-hosted.target
+StartLimitIntervalSec=30s
+StartLimitBurst=8
+
+[Service]
+Type=exec
+User=relay-hosted-api
+WorkingDirectory=/opt/relay-hosted/current
+Environment=ZENITH_RELAY_HOSTED_CONFIG=/etc/relay-hosted/config.toml
+Environment=ZENITH_RELAY_HOSTED_DATABASE_URL_FILE=/etc/relay-hosted/api/db-url
+Environment=ZENITH_RELAY_HOSTED_VAULT_DATABASE_URL_FILE=/etc/relay-hosted/api/vault-db-url
+Environment=ZENITH_RELAY_HOSTED_VAULT_KEY_FILE=/etc/relay-hosted/api/vault-key
+ExecStart=/opt/relay-hosted/current/server/zenith-relay-hosted serve-text --bind 127.0.0.1:%i --vault-dir /var/lib/relay-hosted/vault
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=210s
+StandardOutput=journal
+StandardError=journal
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+InaccessiblePaths=-/etc/relay-hosted/web
+
+[Install]
+WantedBy=relay-hosted.target

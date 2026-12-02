@@ -1,0 +1,16 @@
+.hosted-app .resource-menu-trigger { border-color: transparent; background: transparent; color: var(--secondary); padding: 0; }
+.hosted-app .resource-menu-trigger:is(:hover, :focus-visible, [aria-expanded="true"]) { background: var(--accent-soft); color: var(--accent); }
+.hosted-app .resource-menu { position: fixed; z-index: 100; visibility: hidden; width: max-content; min-width: 180px; max-width: min(280px, calc(100vw - 16px)); max-height: calc(100dvh - 16px); overflow-y: auto; padding: 6px; border-radius: 12px; background: var(--pine); color: var(--pine-ink); box-shadow: var(--overlay-lift); }
+.hosted-app .resource-menu button { display: block; width: 100%; min-height: 40px; border: 0; border-radius: 8px; padding: 8px 12px; text-align: start; background: transparent; color: inherit; font: inherit; font-size: 13px; line-height: 18px; cursor: pointer; overflow-wrap: anywhere; }
+.hosted-app .resource-menu .resource-menu-icon { display: flex; align-items: center; gap: var(--space-2); }
+.hosted-app .resource-menu-icon > svg { flex: none; inline-size: 16px; block-size: 16px; }
+.hosted-app .resource-menu button:focus-visible, .hosted-app .resource-menu button:not(:disabled):hover { outline: 0; background: var(--pine-ink); color: var(--pine); }
+.hosted-app .resource-menu button:disabled { opacity: .5; cursor: not-allowed; }
+.hosted-app .resource-menu button[data-danger]:not(:hover):not(:focus-visible) { color-scheme: dark; color: var(--error); }
+@media (max-width: 639px), (pointer: coarse) {
+  .hosted-app .resource-menu button { min-height: 44px; }
+}
+@media (forced-colors: active) {
+  .hosted-app .resource-menu { border: 1px solid CanvasText; background: Canvas; color: CanvasText; }
+  .hosted-app .resource-menu button:focus-visible { outline: 2px solid Highlight; }
+}

@@ -256,7 +256,7 @@ fn same_round_reuse_keeps_first_identity_and_counts_new_schemas_once() {
             .as_array()
             .unwrap()
             .iter()
-            .map(|tool| crate::tool_policy::serialized_bytes(&tool["parameters"]))
+            .map(|tool| crate::json_size::serialized_bytes(&tool["parameters"]))
             .sum::<u64>();
         assert_eq!(
             session.rendered_schema_bytes,

@@ -13,6 +13,7 @@ pub(crate) struct SharedRequestBudget {
     /// instead visits a physical member, across every driver of this request.
     /// At most one entry per dispatch can be added, so this is budget-bounded.
     attempted_members: Arc<Mutex<BTreeSet<String>>>,
+    pub(super) retry_candidate: Arc<Mutex<Option<super::RetryCandidate>>>,
 }
 
 impl SharedRequestBudget {
@@ -23,6 +24,7 @@ impl SharedRequestBudget {
             ))),
             attempted_members: Arc::default(),
             waiting: Arc::default(),
+            retry_candidate: Arc::default(),
         }
     }
 
@@ -37,6 +39,14 @@ impl SharedRequestBudget {
 
     pub(crate) fn dispatches(&self) -> u8 {
         crate::poison::mutex(&self.budget).dispatches()
+    }
+
+    pub(crate) fn mark_image_generation(&self) {
+        self.with_budget(|budget| budget.image_generation = true);
+    }
+
+    pub(crate) fn is_image_generation(&self) -> bool {
+        self.with_budget(|budget| budget.image_generation)
     }
 
     pub(crate) fn http_headers_deadline(
@@ -92,6 +102,10 @@ impl SharedRequestBudget {
                 .rate_limit_deadline
                 .filter(|_| !budget.persistent_retry)
         })
+    }
+
+    pub(crate) fn repeated_tpm_not_before(&self) -> Option<tokio::time::Instant> {
+        self.with_budget(|budget| budget.repeated_tpm_not_before())
     }
 
     pub(crate) fn attempted_members(&self) -> BTreeSet<String> {

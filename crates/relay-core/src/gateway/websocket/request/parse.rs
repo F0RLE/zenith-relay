@@ -1,45 +1,52 @@
 use super::super::{
-    AuthenticatedKey, GatewayFailure, RESPONSES_LITE_METADATA_KEY, WEBSOCKET_PROTOCOLS, now_ms,
+    AuthenticatedKey, GatewayFailure, RESPONSES_LITE_METADATA_KEY, WEBSOCKET_PROTOCOLS, WebSocket,
+    now_ms, upstream::await_while_client_connected,
 };
 use crate::GatewayRuntime;
 use crate::gateway::continuation;
+use crate::gateway::execution::rejection::RejectedRequest;
 use crate::gateway::request::{
     RequestToolPolicy, ServiceTierPolicy, client_request_identity, codex_background_request_kind,
     is_managed_codex_client, normalize_codex_reasoning_placeholder,
 };
 use crate::scheduler::rotation::SharedRequestBudget;
+use crate::strict_json::{self, ParseError};
 use axum::http::HeaderMap;
 use serde_json::Value;
+use std::sync::Arc;
 
 impl super::ClientRequest {
     pub(in crate::gateway::websocket) fn error_stream_id(request_bytes: &[u8]) -> Option<String> {
-        serde_json::from_slice::<Value>(request_bytes)
-            .ok()?
-            .get("stream_id")?
-            .as_str()
-            .filter(|stream_id| valid_stream_id(stream_id))
-            .map(str::to_string)
+        super::RequestEnvelope::error_stream_id(request_bytes)
     }
 
-    pub(in crate::gateway::websocket) async fn prepare(
-        runtime: &GatewayRuntime,
+    pub(in crate::gateway::websocket) async fn prepare_while_connected(
+        downstream: &mut WebSocket,
+        runtime: &Arc<GatewayRuntime>,
         key: &AuthenticatedKey,
         headers: &HeaderMap,
         request_bytes: &[u8],
-        connection_response: Option<(&str, &str)>,
     ) -> Result<Self, GatewayFailure> {
-        let parsed =
-            Self::parse_on_connection(runtime, key, headers, request_bytes, connection_response);
-        if parsed
+        let parsed = Self::parse_on_connection(runtime, key, headers, request_bytes, None);
+        if Self::needs_model_discovery(&parsed) {
+            let stream_id = Self::error_stream_id(request_bytes);
+            await_while_client_connected(
+                downstream,
+                runtime.refresh_basis_points_access(key),
+                stream_id.as_deref(),
+            )
+            .await?;
+            return Self::parse_on_connection(runtime, key, headers, request_bytes, None);
+        }
+        parsed
+    }
+
+    pub(in crate::gateway::websocket) fn needs_model_discovery(
+        parsed: &Result<Self, GatewayFailure>,
+    ) -> bool {
+        parsed
             .as_ref()
             .is_err_and(|failure| failure.category == crate::error_codes::MODEL_NOT_FOUND)
-        {
-            // Cold BPS access must not look like a missing model; known routes stay I/O-free.
-            runtime.refresh_basis_points_access(key).await;
-            Self::parse_on_connection(runtime, key, headers, request_bytes, connection_response)
-        } else {
-            parsed
-        }
     }
 
     #[cfg(test)]
@@ -57,36 +64,32 @@ impl super::ClientRequest {
         key: &AuthenticatedKey,
         headers: &HeaderMap,
         request_bytes: &[u8],
-        connection_response: Option<(&str, &str)>,
+        connection_responses: Option<&super::super::connection_responses::ConnectionResponses>,
     ) -> Result<Self, GatewayFailure> {
-        if request_bytes.len() > super::super::MAX_WEBSOCKET_MESSAGE_BYTES {
-            return Err(GatewayFailure::invalid_request(
-                "WebSocket request is too large",
-            ));
-        }
-        let mut request_body: Value = serde_json::from_slice(request_bytes)
-            .map_err(|_| GatewayFailure::invalid_request("request must be valid JSON"))?;
-        let mut tool_policy = RequestToolPolicy::new(runtime, &request_body);
+        let started = std::time::Instant::now();
+        // Authentication belongs to the socket; the protocol preference belongs
+        // to this response.create. Keep retries and continuations request-scoped.
+        let key = runtime.snapshot_request_key(key);
+        let key = &key;
+        validate_request_size(request_bytes)?;
+        let mut request_body = strict_json::parse_slice(request_bytes).map_err(invalid_json)?;
+        let mut tool_policy = RequestToolPolicy::for_responses(runtime, &request_body);
         let request_object = request_body
             .as_object_mut()
             .ok_or_else(|| GatewayFailure::invalid_request("request must be a JSON object"))?;
-        if request_object
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|kind| kind != "response.create")
-        {
-            return Err(GatewayFailure::invalid_request(
-                "only response.create messages are supported",
-            ));
-        }
-        let stream_id = match request_object.get("stream_id") {
-            None => None,
-            Some(Value::String(stream_id)) => {
-                if !valid_stream_id(stream_id) {
-                    return Err(GatewayFailure::invalid_stream_id());
-                }
-                Some(stream_id.clone())
+        match request_object.shift_remove("type") {
+            None => {}
+            Some(Value::String(kind)) if kind == "response.create" => {}
+            Some(Value::String(_)) => {
+                return Err(GatewayFailure::invalid_request(
+                    "only response.create messages are supported",
+                ));
             }
+            Some(_) => return Err(GatewayFailure::invalid_request("invalid request type")),
+        }
+        let stream_id = match request_object.shift_remove("stream_id") {
+            None => None,
+            Some(Value::String(stream_id)) if valid_stream_id(&stream_id) => Some(stream_id),
             Some(_) => return Err(GatewayFailure::invalid_stream_id()),
         };
         let requested_model = request_object
@@ -109,15 +112,14 @@ impl super::ClientRequest {
         let background_kind = codex_background_request_kind(headers, &request_body);
         let request_id = crate::gateway::request::request_id();
         if let Some(kind) = background_kind {
-            runtime.mark_request_origin(&request_id, kind);
-            if !runtime.codex_background_request_enabled(kind)
+            runtime.mark_request_origin(&request_id, kind.origin());
+            if !runtime.codex_background_request_enabled(kind.origin())
                 && let Some(failure) = GatewayFailure::blocked_memory(kind)
             {
                 runtime.blocked_codex_background_event(
                     &request_id,
                     &key.id,
                     &requested_model,
-                    crate::WireApi::Responses,
                     crate::UsageTransport::Websocket,
                     kind,
                 );
@@ -147,6 +149,15 @@ impl super::ClientRequest {
         let resolved_model = runtime
             .resolve_visible_model(key, &requested_model, WEBSOCKET_PROTOCOLS, now_ms())
             .or_else(|| {
+                runtime.resolve_retained_continuation_model(
+                    key,
+                    &requested_model,
+                    WEBSOCKET_PROTOCOLS,
+                    &request_body,
+                    now_ms(),
+                )
+            })
+            .or_else(|| {
                 runtime
                     .route_recovery_enabled()
                     .then(|| {
@@ -166,31 +177,38 @@ impl super::ClientRequest {
         // Validate the client field here; only the selected native account
         // transport may default an omitted Lite policy later.
         if responses_lite {
-            let request_object = request_body
-                .as_object_mut()
-                .expect("request object was validated before normalization");
-            if !crate::gateway::request::responses_lite_parallel_tool_calls_valid(request_object) {
-                return Err(GatewayFailure::invalid_request(
-                    "responses Lite requires parallel_tool_calls to be a boolean",
-                ));
-            }
+            crate::gateway::request::validate_responses_lite_parallel_tool_calls(
+                request_body.get("parallel_tool_calls"),
+                false,
+            )
+            .map_err(GatewayFailure::invalid_request)?;
         }
-        let connection_affinity_key = connection_response
-            .filter(|(id, _)| {
-                request_body
-                    .get("previous_response_id")
-                    .and_then(Value::as_str)
-                    == Some(*id)
-            })
-            .map(|(_, affinity)| affinity);
-        let continuation = continuation::prepare_response_continuation(
+        let connection_affinity_key = request_body
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .and_then(|id| connection_responses?.transient_affinity(id));
+        let ownership = continuation::prepare_response_continuation(
             runtime,
             &key.id,
             &mut request_body,
             now_ms(),
             connection_affinity_key,
         )
-        .map_err(|()| GatewayFailure::continuation_unavailable())?;
+        .map_err(|()| {
+            RejectedRequest {
+                request_id: &request_id,
+                attempt: 0,
+                local_key_id: &key.id,
+                requested_model: &requested_model,
+                resolved_model: Some(&resolved_model),
+                client_context_id: client_context_id.as_deref(),
+                wire_api: crate::WireApi::Responses,
+                transport: crate::UsageTransport::Websocket,
+                service_tier: service_tier_policy.selected_tier(),
+            }
+            .record_continuation(runtime, started);
+            GatewayFailure::continuation_unavailable()
+        })?;
         let prompt_affinity_key = runtime.prompt_affinity_key(
             &key.id,
             &resolved_model,
@@ -199,6 +217,7 @@ impl super::ClientRequest {
         );
         Ok(Self {
             local_key_id: key.id.clone(),
+            upstream_protocol: key.upstream_protocol,
             tool_policy,
             request_id,
             budget: SharedRequestBudget::for_incoming_request(runtime.request_dispatch_budget()),
@@ -208,17 +227,32 @@ impl super::ClientRequest {
             stream_id,
             responses_lite,
             service_tier_policy,
-            response_affinity_key: continuation.response_affinity_key,
-            requires_affinity_owner: continuation.requires_affinity_owner,
-            has_unpaired_tool_output: continuation.has_unpaired_tool_output,
+            ownership,
             prompt_affinity_key,
             client_context_id,
             background_kind,
+            websocket_authorization: None,
         })
     }
 }
 
-fn valid_stream_id(stream_id: &str) -> bool {
+pub(super) fn validate_request_size(bytes: &[u8]) -> Result<(), GatewayFailure> {
+    if bytes.len() > super::super::MAX_WEBSOCKET_MESSAGE_BYTES {
+        return Err(GatewayFailure::invalid_request(
+            "WebSocket request is too large",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn invalid_json(error: ParseError) -> GatewayFailure {
+    GatewayFailure::invalid_request(match error {
+        ParseError::DuplicateField => crate::gateway::request_body::DUPLICATE_JSON_FIELDS,
+        ParseError::Invalid => "request must be valid JSON",
+    })
+}
+
+pub(super) fn valid_stream_id(stream_id: &str) -> bool {
     !stream_id.is_empty()
         && stream_id.len() <= 256
         && stream_id

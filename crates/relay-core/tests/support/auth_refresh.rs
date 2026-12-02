@@ -31,7 +31,7 @@ async fn account_headers_use_provider_id_but_usage_keeps_only_local_identity() {
     assert_eq!(requests[0].body["store"], false);
     assert_eq!(requests[0].body["stream"], true);
     assert!(requests[0].body["input"].is_array());
-    assert!(requests[0].body.get("max_output_tokens").is_none());
+    assert_eq!(requests[0].body["max_output_tokens"], 16);
     drop(requests);
 
     let events = events.lock().unwrap();
@@ -231,16 +231,26 @@ async fn unauthorized_account_request_refreshes_once_and_retries_the_same_accoun
             request.chatgpt_account_id.as_deref() == Some("provider-refresh-account")
         }));
     }
+    let refreshed_generation = authority
+        .tokens("relay-refresh-account")
+        .await
+        .unwrap()
+        .generation();
     {
         let recorded = events.lock().unwrap();
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[0].attempt, 1);
+        assert_eq!(recorded[0].account_token_generation, Some(1));
         assert_eq!(recorded[0].http_status, 401);
         assert_eq!(
             recorded[0].routing.as_ref().unwrap().attempt_outcome,
             Some(zenith_relay_core::AttemptOutcome::RetryAuthorization)
         );
         assert_eq!(recorded[1].attempt, 2);
+        assert_eq!(
+            recorded[1].account_token_generation,
+            Some(refreshed_generation)
+        );
         assert!(recorded[1].success);
         assert_eq!(recorded[0].request_id, recorded[1].request_id);
     }

@@ -560,6 +560,9 @@ async fn native_tool_links_recover_item_ids_without_losing_results_in_json_and_s
                 assert_eq!(bodies[1]["input"], expected);
                 let events = events.lock().unwrap();
                 assert_eq!(events.len(), 2);
+                assert_eq!(events[0].request_id, events[1].request_id);
+                assert_eq!(events[0].requested_model, events[1].requested_model);
+                assert_eq!(events[1].attempt, events[0].attempt + 1);
                 assert!(!events[0].success);
                 assert_eq!(
                     events[0]

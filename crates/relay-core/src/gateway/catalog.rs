@@ -22,7 +22,20 @@ pub(super) fn catalog_protocol(headers: &HeaderMap) -> Option<WireApi> {
 }
 
 pub(super) async fn native_catalog(
-    runtime: &GatewayRuntime,
+    runtime: &Arc<GatewayRuntime>,
+    headers: &HeaderMap,
+    protocol: WireApi,
+    model: Option<&str>,
+) -> Response<Body> {
+    super::protocol_http::native_error_response(
+        protocol,
+        catalog_response(runtime, headers, protocol, model).await,
+    )
+    .await
+}
+
+async fn catalog_response(
+    runtime: &Arc<GatewayRuntime>,
     headers: &HeaderMap,
     protocol: WireApi,
     model: Option<&str>,

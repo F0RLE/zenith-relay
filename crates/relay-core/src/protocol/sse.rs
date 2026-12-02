@@ -1,13 +1,77 @@
 // Relay's per-event memory budget, not a limit on the whole response.
 pub(crate) const MAX_EVENT_BYTES: usize = 64 * 1024 * 1024;
 
+const JSON_EVENT_END: &[u8] = b"\n\n";
+
+fn json_event_prefix(name: Option<&str>) -> impl Iterator<Item = &[u8]> {
+    name.map(|name| [b"event: ".as_slice(), name.as_bytes(), b"\n"])
+        .into_iter()
+        .flatten()
+        .chain([b"data: ".as_slice()])
+}
+
+pub(crate) fn append_json_event(
+    output: &mut Vec<u8>,
+    name: Option<&str>,
+    payload: &serde_json::Value,
+) {
+    for field in json_event_prefix(name) {
+        output.extend_from_slice(field);
+    }
+    serde_json::to_writer(&mut *output, payload).expect("JSON event serializes into a byte buffer");
+    output.extend_from_slice(JSON_EVENT_END);
+}
+
+pub(crate) fn json_event_fits(
+    name: Option<&str>,
+    payload: &serde_json::Value,
+    limit: usize,
+) -> bool {
+    let overhead = json_event_prefix(name).map(<[u8]>::len).sum::<usize>() + JSON_EVENT_END.len();
+    limit
+        .checked_sub(overhead)
+        .and_then(|budget| crate::json_size::serialized_len(payload, budget))
+        .is_some()
+}
+
 pub(crate) fn event_end(bytes: &[u8]) -> Option<usize> {
     event_end_from(bytes, 0)
 }
 
-/// Resume an incomplete event scan, revisiting the previous tail's last byte
-/// for split CRLF. The prefix before `offset` must have no complete event.
-pub(crate) fn event_end_from(bytes: &[u8], mut offset: usize) -> Option<usize> {
+/// Walks an append-only buffer without rescanning unfinished event prefixes.
+#[derive(Default)]
+pub(crate) struct EventCursor {
+    consumed: usize,
+    scanned_tail: usize,
+}
+
+impl EventCursor {
+    /// Starts with a previously scanned incomplete event prefix.
+    pub(crate) fn after_incomplete_prefix(len: usize) -> Self {
+        Self {
+            consumed: 0,
+            scanned_tail: len,
+        }
+    }
+
+    pub(crate) fn consumed(&self) -> usize {
+        self.consumed
+    }
+
+    pub(crate) fn next<'a>(&mut self, bytes: &'a [u8]) -> Option<&'a [u8]> {
+        let tail = &bytes[self.consumed..];
+        // Revisit the previous tail's last byte for a split CRLF.
+        let Some(end) = event_end_from(tail, self.scanned_tail.saturating_sub(1)) else {
+            self.scanned_tail = tail.len();
+            return None;
+        };
+        self.consumed += end;
+        self.scanned_tail = 0;
+        Some(&tail[..end])
+    }
+}
+
+fn event_end_from(bytes: &[u8], mut offset: usize) -> Option<usize> {
     while let Some((length, end)) = line_end(&bytes[offset..]) {
         let position = offset + length;
         offset += end;
@@ -29,6 +93,7 @@ pub(crate) fn take_event(pending: &mut Vec<u8>) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn lines(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     std::iter::from_fn(move || {
         if bytes.is_empty() {
             return None;
@@ -80,8 +145,7 @@ pub(crate) fn consume_frames<T>(
     if stop(state) {
         return;
     }
-    // The old tail has no complete event; revisit its last byte for split CRLF.
-    let mut scan_from = pending.len().saturating_sub(1);
+    let mut cursor = EventCursor::after_incomplete_prefix(pending.len());
     let direct = pending.is_empty();
     let frames = if direct {
         bytes
@@ -89,20 +153,17 @@ pub(crate) fn consume_frames<T>(
         pending.extend_from_slice(bytes);
         pending.as_slice()
     };
-    let mut consumed = 0;
-    while let Some(end) = event_end_from(&frames[consumed..], scan_from) {
-        handle(state, &frames[consumed..consumed + end]);
-        consumed += end;
-        scan_from = 0;
+    while let Some(frame) = cursor.next(frames) {
+        handle(state, frame);
         if stop(state) {
             pending.clear();
             return;
         }
     }
     if direct {
-        pending.extend_from_slice(&bytes[consumed..]);
+        pending.extend_from_slice(&bytes[cursor.consumed()..]);
     } else {
-        pending.drain(..consumed);
+        pending.drain(..cursor.consumed());
     }
 }
 
@@ -154,7 +215,34 @@ mod fragmentation_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{consume_frames, event_data, event_end, lines};
+    use super::{append_json_event, consume_frames, event_data, event_end, json_event_fits, lines};
+
+    #[test]
+    fn json_event_limit_uses_the_exact_encoded_frame_length() {
+        let payload: serde_json::Value = serde_json::from_str(
+            r#"{"text":"строка\n\u0000\"","precise":123456789012345678901234567890}"#,
+        )
+        .unwrap();
+        for name in [None, Some(""), Some("response.output_text.delta")] {
+            let prefix = name
+                .map(|name| format!("event: {name}\n"))
+                .unwrap_or_default();
+            let expected = format!("{prefix}data: {payload}\n\n");
+            let mut encoded = Vec::new();
+            append_json_event(&mut encoded, name, &payload);
+            assert_eq!(encoded, expected.as_bytes());
+            assert!(json_event_fits(name, &payload, encoded.len()));
+            assert!(!json_event_fits(name, &payload, encoded.len() - 1));
+            assert!(!json_event_fits(name, &payload, 0));
+        }
+    }
+
+    #[test]
+    fn initial_utf8_bom_does_not_hide_the_first_sse_field() {
+        let frame = b"\xef\xbb\xbfdata: {\"synthetic\":true}\r\n\r\n";
+        assert_eq!(event_data(frame).as_ref(), b"{\"synthetic\":true}");
+        assert_eq!(event_end(frame), Some(frame.len()));
+    }
 
     #[test]
     fn data_preserves_empty_lines_and_only_strips_one_optional_space() {

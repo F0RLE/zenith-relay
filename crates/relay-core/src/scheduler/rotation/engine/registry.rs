@@ -40,35 +40,42 @@ impl RotationEngine {
     /// candidates with free capacity deliberately return false here; their
     /// exact per-request eligibility still belongs to normal selection.
     pub(crate) fn all_capacity_reserved(&self) -> bool {
-        if self.leases.len() >= self.max_in_flight as usize {
-            return true;
-        }
-        self.candidates.values().all(|runtime| {
-            let physical_limit = self
-                .capacity_limits
-                .get(&runtime.candidate.capacity_key)
-                .copied()
-                .unwrap_or_default();
-            (physical_limit > 0
-                && self.capacity_in_flight(&runtime.candidate.capacity_key) >= physical_limit)
-                || (runtime.candidate.max_concurrency > 0
-                    && runtime.in_flight >= runtime.candidate.max_concurrency)
-        })
+        self.runtime_capacity_full()
+            || self.candidates.values().all(|runtime| {
+                self.physical_capacity_full(&runtime.candidate.capacity_key)
+                    || runtime.route_capacity_full()
+            })
+    }
+
+    pub(super) fn runtime_capacity_full(&self) -> bool {
+        self.leases.len() >= self.max_in_flight as usize
+    }
+
+    pub(super) fn effective_capacity(&self, capacity_key: &str) -> u32 {
+        self.capacity_limits
+            .get(capacity_key)
+            .copied()
+            .filter(|limit| *limit > 0)
+            .unwrap_or(self.max_in_flight)
+            .min(self.max_in_flight)
+    }
+
+    pub(super) fn physical_capacity_full(&self, capacity_key: &str) -> bool {
+        self.capacity_in_flight(capacity_key) >= self.effective_capacity(capacity_key)
     }
 
     pub fn upsert(&mut self, mut candidate: RotationCandidate) -> Result<(), &'static str> {
         candidate.validate()?;
-        let routes_changed = self
-            .candidates
-            .get(&candidate.id)
-            .is_some_and(|runtime| runtime.candidate.routes != candidate.routes);
         let capacity_key = candidate.capacity_key.clone();
-        let previous_capacity_key = self
-            .candidates
-            .get(&candidate.id)
-            .map(|runtime| runtime.candidate.capacity_key.clone());
         let candidate_id = candidate.id.clone();
-        if let Some(runtime) = self.candidates.get_mut(&candidate_id) {
+        if let Some(runtime) = self
+            .candidates
+            .get_mut(&candidate_id)
+            .filter(|runtime| runtime.candidate.capacity_key == capacity_key)
+        {
+            let routes_changed = runtime.candidate.routes != candidate.routes;
+            let capacity_changed = runtime.candidate.capacity_limit != candidate.capacity_limit
+                || runtime.candidate.max_concurrency != candidate.max_concurrency;
             // Config edits are not provider observations. A weight/order edit
             // cannot clear auth, quota, rate or active leases.
             candidate.auth = runtime.candidate.auth;
@@ -84,7 +91,11 @@ impl RotationEngine {
                 .candidate
                 .route_rates
                 .iter()
-                .filter(|(route_key, _)| candidate.routes.contains_key(*route_key))
+                .filter(|(route_key, _)| {
+                    candidate.routes.contains_key(*route_key)
+                        && candidate.routes.get(*route_key)
+                            == runtime.candidate.routes.get(*route_key)
+                })
                 .map(|(route_key, rate)| (route_key.clone(), *rate))
                 .collect();
             for route_key in candidate.routes.keys() {
@@ -93,31 +104,49 @@ impl RotationEngine {
                     .entry(route_key.clone())
                     .or_insert(RateState::Ready);
             }
-            if candidate.weight != runtime.candidate.weight
-                || candidate.capacity_key != runtime.candidate.capacity_key
-                || routes_changed
-            {
-                self.rotation_credit.clear();
+            let shares_changed = candidate.weight != runtime.candidate.weight;
+            let leaving = runtime.candidate.enabled
+                && !runtime.candidate.draining
+                && (!candidate.enabled || candidate.draining);
+            if shares_changed || routes_changed {
+                self.rotation_credit.retain(|(route_key, _), _| {
+                    if shares_changed {
+                        !candidate.routes.contains_key(route_key)
+                            && !runtime.candidate.routes.contains_key(route_key)
+                    } else {
+                        candidate.routes.get(route_key) == runtime.candidate.routes.get(route_key)
+                    }
+                });
             }
-            self.circuits.retain(|(id, key), _| {
-                id != &candidate_id
-                    || candidate.routes.get(key) == runtime.candidate.routes.get(key)
-            });
-            self.health.retain(|(id, key), health| {
-                if id != &candidate_id {
-                    return true;
-                }
-                if candidate.routes.get(key) != runtime.candidate.routes.get(key) {
-                    health.latency_window = LatencyWindow::default();
-                }
-                candidate.routes.contains_key(key)
-            });
+            if routes_changed {
+                self.circuits.retain(|(id, key), _| {
+                    id != &candidate_id
+                        || candidate.routes.get(key) == runtime.candidate.routes.get(key)
+                });
+                self.health.retain(|(id, key), _| {
+                    id != &candidate_id
+                        || (candidate.routes.contains_key(key)
+                            && candidate.routes.get(key) == runtime.candidate.routes.get(key))
+                });
+            }
             runtime.candidate = candidate;
+            if leaving && !shares_changed {
+                self.prune_inactive_shares(&capacity_key);
+            }
+            if routes_changed {
+                self.prune_round_robin_cursors(&capacity_key);
+            }
+            if capacity_changed {
+                self.recompute_capacity_limit(&capacity_key);
+            }
         } else {
             let generation = self
                 .next_candidate_generation
                 .checked_add(1)
                 .ok_or("rotation identity generation exhausted")?;
+            // A route ID reassigned to another physical member starts a new
+            // generation. Outstanding leases retain their original capacity key.
+            self.remove(&candidate_id);
             self.next_candidate_generation = generation;
             self.candidate_generations
                 .insert(candidate_id.clone(), generation);
@@ -128,15 +157,7 @@ impl RotationEngine {
                     in_flight: 0,
                 },
             );
-        }
-        self.recompute_capacity_limit(&capacity_key);
-        if let Some(previous_capacity_key) = previous_capacity_key
-            && previous_capacity_key != capacity_key
-        {
-            self.recompute_capacity_limit(&previous_capacity_key);
-        }
-        if routes_changed {
-            self.prune_round_robin_cursors();
+            self.recompute_capacity_limit(&capacity_key);
         }
         Ok(())
     }
@@ -166,12 +187,21 @@ impl RotationEngine {
             .map(|runtime| &runtime.candidate)
     }
 
-    pub(crate) fn candidate_ids(&self) -> impl Iterator<Item = String> + '_ {
-        self.candidates.keys().cloned()
+    fn prune_inactive_shares(&mut self, capacity_key: &str) {
+        self.rotation_credit.retain(|(route, capacity), _| {
+            capacity != capacity_key
+                || self.candidates.values().any(|runtime| {
+                    let member = &runtime.candidate;
+                    member.capacity_key == capacity_key
+                        && member.enabled
+                        && !member.draining
+                        && member.routes.contains_key(route)
+                })
+        });
     }
 
     /// Applies owner-local observations to the rotation registry without touching
-    /// leases, circuit generations, weighted history, or response ownership.
+    /// leases, circuit generations or response ownership.
     pub fn sync_candidate_state(
         &mut self,
         candidate_id: &str,
@@ -184,11 +214,17 @@ impl RotationEngine {
         let Some(runtime) = self.candidates.get_mut(candidate_id) else {
             return false;
         };
+        let leaving =
+            runtime.candidate.enabled && !runtime.candidate.draining && (!enabled || draining);
         runtime.candidate.enabled = enabled;
         runtime.candidate.draining = draining;
         runtime.candidate.auth = auth;
         runtime.candidate.quota = quota;
         runtime.candidate.rate = rate;
+        if leaving {
+            let capacity = runtime.candidate.capacity_key.clone();
+            self.prune_inactive_shares(&capacity);
+        }
         true
     }
 
@@ -225,17 +261,26 @@ impl RotationEngine {
             .retain(|(candidate, _), _| candidate != candidate_id);
         let capacity_key = runtime.candidate.capacity_key.clone();
         self.recompute_capacity_limit(&capacity_key);
-        self.rotation_credit.clear();
-        self.prune_round_robin_cursors();
+        self.rotation_credit
+            .retain(|(route_key, _), _| !runtime.candidate.routes.contains_key(route_key));
+        self.prune_round_robin_cursors(&capacity_key);
         Some(runtime.candidate)
     }
 
-    fn prune_round_robin_cursors(&mut self) {
+    fn prune_round_robin_cursors(&mut self, changed_capacity: &str) {
         let candidates = &self.candidates;
-        self.round_robin_cursor.retain(|route, _| {
-            candidates
+        self.round_robin_cursor.retain(|route, cursor| {
+            let mut members = candidates
                 .values()
-                .any(|runtime| runtime.candidate.routes.contains_key(route))
+                .filter(|runtime| runtime.candidate.routes.contains_key(route))
+                .peekable();
+            if members.peek().is_none() {
+                return false;
+            }
+            if !members.any(|runtime| runtime.candidate.capacity_key == changed_capacity) {
+                cursor.last_turn.remove(changed_capacity);
+            }
+            true
         });
     }
 
@@ -361,9 +406,16 @@ impl RotationEngine {
     }
 
     pub fn set_enabled(&mut self, candidate_id: &str, enabled: bool) -> bool {
-        self.candidates
-            .get_mut(candidate_id)
-            .map(|runtime| runtime.candidate.enabled = enabled)
-            .is_some()
+        let Some(candidate) = self.candidate(candidate_id) else {
+            return false;
+        };
+        self.sync_candidate_state(
+            candidate_id,
+            enabled,
+            candidate.draining,
+            candidate.auth,
+            candidate.quota,
+            candidate.rate,
+        )
     }
 }

@@ -1,0 +1,101 @@
+.customer-models-page { min-inline-size: 0; }
+.customer-models-page .pricing-sheet { inline-size: 100%; }
+.customer-models-page .pricing-controls {
+  justify-content: space-between; gap: var(--space-2) var(--space-4); margin-block-end: var(--space-4);
+}
+.customer-models-page .pricing-controls .relay-tabs {
+  height: auto; min-inline-size: 0; align-items: center; flex-wrap: wrap; border: 0; overflow: visible;
+}
+.hosted-app .customer-models-page .relay-tabs button {
+  height: auto; min-inline-size: 44px; max-inline-size: 100%; white-space: normal; overflow-wrap: anywhere;
+}
+.relay-app.hosted-app .customer-models-page .relay-tabs button:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: -2px;
+}
+.customer-models-page .price-table-layout {
+  padding-inline: var(--space-5); border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
+}
+.customer-models-page .price-table .price-row:first-child { border-block-start: 0; }
+.customer-models-page .price-table .price-row:last-child { border-block-end: 0; }
+.customer-models-page .price-discount { padding: 0; background: transparent; }
+.customer-models-page .pricing-sheet > .price-pager { margin-block-start: var(--space-2); }
+
+.customer-price-model > strong { display: block; font-size: 13px; font-weight: 550; }
+.customer-price-model .copy-control { vertical-align: middle; }
+.customer-price-model .copy-control button {
+  display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; min-height: 36px; max-width: 100%;
+  padding: 0 var(--space-1) 0 0; border: 0; background: transparent; color: var(--text); text-align: start;
+}
+.customer-price-model .copy-control svg { flex: none; width: 14px; height: 14px; color: var(--secondary); }
+.customer-price-model .copy-control button:hover, .customer-price-model .copy-control button:hover svg { color: var(--accent); }
+.relay-app .customer-price-model .copy-control button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: var(--radius-control); }
+.customer-price-model .copy-control input { width: 100%; min-width: 0; padding: var(--space-2); font-size: 13px; }
+.customer-price-state { display: grid; justify-items: start; gap: var(--space-3); padding-block: var(--space-4); color: var(--secondary); }
+.customer-price-state [role="alert"] { color: var(--error); }
+
+.hosted-app .price-breakdown-panel :is(.price-breakdown-meta dt, .catalog-price-schedule, .catalog-static-choice) {
+  color: var(--tooltip-muted);
+}
+.price-breakdown-meta {
+  display: grid; gap: var(--space-1); margin: var(--space-2) 0 0;
+  padding-block-start: var(--space-2); border-block-start: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+}
+.price-breakdown-meta > div { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
+.price-breakdown-meta dd { min-inline-size: 0; max-inline-size: 100%; margin: 0; }
+.hosted-app .price-breakdown-meta .catalog-choice-trigger { width: auto; min-block-size: 44px; max-width: 100%; font-size: 12px; }
+
+@container pricing (max-width: 740px) {
+  .customer-models-page .pricing-controls { column-gap: var(--space-2); }
+  .hosted-app .customer-models-page .relay-tabs button { padding-inline: var(--space-2); }
+}
+@container pricing (max-width: 640px) {
+  .customer-models-page .pricing-context { order: 1; flex-basis: 100%; justify-content: start; }
+  .hosted-app .customer-models-page .pricing-controls > .option-menu:not(:only-child) .model-company-trigger {
+    inline-size: min(144px, 42cqi);
+  }
+}
+@container pricing (max-width: 310px) {
+  .customer-models-page .pricing-controls { column-gap: var(--space-1); }
+  .hosted-app .customer-models-page .relay-tabs button { padding-inline: var(--space-1); }
+  .hosted-app .customer-models-page .pricing-context button { font-size: 12px; }
+}
+
+@container price-sheet (width > 560px) {
+  .customer-models-page .price-table thead th { padding-block: var(--space-4); }
+  .customer-models-page .price-table tbody .price-row { height: var(--space-8); }
+  .customer-models-page .price-table tbody th :is(code, .customer-price-model > strong) { font-size: 14px; }
+}
+
+@container price-sheet (max-width: 560px) {
+  .customer-price-model .copy-control button { min-height: 44px; }
+  .customer-models-page :is(.price-official, .price-retail) .price-pair { margin-inline-start: 0; }
+  .price-table:has(.customer-price-model) .price-saving { grid-area: 3 / 1 / auto / -1; padding-inline-end: 0; }
+  .price-table:has(.customer-price-model) tbody .price-row[data-saving="true"] > th { grid-column: 1 / -1; }
+}
+@media (pointer: coarse) {
+  .customer-price-model .copy-control button { min-height: 44px; }
+}
+@media (forced-colors: active) {
+  .hosted-app .customer-models-page .relay-tabs button.active {
+    forced-color-adjust: none; border-color: Highlight; background: Highlight; color: HighlightText;
+  }
+  .relay-app.hosted-app .customer-models-page .relay-tabs button:focus-visible {
+    outline: 1px solid Highlight; outline-offset: 2px;
+  }
+}
+@media (max-width: 639px) {
+  .hosted-app .relay-shell[data-page="models"] .relay-content { scroll-padding-block-start: 68px; }
+  .customer-models-page .pricing-controls:has(> .relay-tabs) { align-items: stretch; gap: var(--space-2); }
+  .customer-models-page .pricing-controls > .relay-tabs:not(.pricing-context) {
+    flex: 1; min-inline-size: max-content; align-items: stretch; flex-wrap: nowrap;
+  }
+  .customer-models-page .pricing-controls > .relay-tabs:not(.pricing-context) > button { flex: auto; }
+  .customer-models-page .pricing-controls > .pricing-context {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; gap: var(--space-2);
+  }
+  .customer-models-page .pricing-controls > .option-menu:not(:only-child) { flex: 1; }
+  .hosted-app .customer-models-page .pricing-controls > .option-menu:not(:only-child) .model-company-trigger {
+    inline-size: 100%; block-size: 100%;
+  }
+  .customer-models-page .price-table-layout { padding-inline: var(--space-4); }
+}

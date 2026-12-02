@@ -1,0 +1,30 @@
+[Unit]
+Description=Relay Hosted site and dashboard
+Wants=network-online.target
+After=network-online.target
+PartOf=relay-hosted.target
+StartLimitIntervalSec=30s
+StartLimitBurst=8
+
+[Service]
+Type=exec
+User=relay-hosted-web
+WorkingDirectory=/opt/relay-hosted/current
+Environment=ZENITH_RELAY_HOSTED_CONFIG=/etc/relay-hosted/config.toml
+Environment=ZENITH_RELAY_HOSTED_DATABASE_URL_FILE=/etc/relay-hosted/web/db-url
+ExecStart=/opt/relay-hosted/current/server/zenith-relay-hosted serve --web-dist web
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=15s
+StandardOutput=journal
+StandardError=journal
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+InaccessiblePaths=-/etc/relay-hosted/api -/var/lib/relay-hosted/vault
+
+[Install]
+WantedBy=relay-hosted.target

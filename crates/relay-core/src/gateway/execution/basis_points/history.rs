@@ -1,7 +1,7 @@
 use super::catalog::client_tool_call_name;
 use super::codec::{encode_function_arguments, parse_function_arguments};
 use super::{TRANSPORT_TOOL, is_transport_tool};
-use crate::gateway::request::responses_item_has_ciphertext as has_item_ciphertext;
+use crate::gateway::request::{keep_visible_reasoning, responses_item_has_ciphertext};
 use crate::protocol::AdapterError;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -86,6 +86,7 @@ pub(super) fn transport_call(
 #[cfg(test)]
 pub(super) fn translate_input_items(input_items: Vec<Value>) -> Result<Vec<Value>, AdapterError> {
     translate_input_items_with_context(input_items, &serde_json::json!({}))
+        .map(|history| history.items)
 }
 
 struct HistoricalCall {
@@ -93,13 +94,26 @@ struct HistoricalCall {
     result_seen: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CatalogHistory {
+    Absent,
+    Empty,
+    Rendered,
+}
+
+pub(super) struct TranslatedHistory {
+    pub(super) items: Vec<Value>,
+    pub(super) catalog: CatalogHistory,
+}
+
 pub(super) fn translate_input_items_with_context(
     input_items: Vec<Value>,
     request: &Value,
-) -> Result<Vec<Value>, AdapterError> {
+) -> Result<TranslatedHistory, AdapterError> {
     let input_items = super::batch::collapse_history(input_items)?;
     let mut translated_items = Vec::with_capacity(input_items.len());
     let mut transport_calls = std::collections::HashMap::new();
+    let mut catalog = CatalogHistory::Absent;
     for input_item in input_items {
         let mut input_item = messages::normalize_message(input_item)?;
         let Some(input_object) = input_item.as_object() else {
@@ -203,15 +217,16 @@ pub(super) fn translate_input_items_with_context(
                 // Preserve ciphertext on the first attempt for same-account
                 // continuity. Account recovery removes a rejected blob and its
                 // bound ID while retaining any visible summary.
-                if has_item_ciphertext(input_object.get("encrypted_content")) {
+                if responses_item_has_ciphertext(input_object.get("encrypted_content"))
+                    || keep_visible_reasoning(&mut input_item)
+                {
                     translated_items.push(input_item);
-                } else if let Some(visible_item) = visible_item_without_ciphertext(input_item) {
-                    translated_items.push(visible_item);
                 }
             }
             "additional_tools" | "tool_search_output" => {
                 let declared = super::catalog::declared_tools(input_object.get("tools"))?;
                 if !declared.is_empty() {
+                    catalog = CatalogHistory::Rendered;
                     // Render the declared batch at its original position. A later batch
                     // cannot change it; current schemas still validate executable calls.
                     translated_items.push(super::codec::text_message(
@@ -219,37 +234,16 @@ pub(super) fn translate_input_items_with_context(
                         "input_text",
                         super::prepare::historical_catalog(&declared, request),
                     ));
+                } else if catalog == CatalogHistory::Absent {
+                    catalog = CatalogHistory::Empty;
                 }
             }
             _ => translated_items.push(input_item),
         }
     }
     identifiers::limit_responses_identifiers(&mut translated_items)?;
-    Ok(translated_items)
-}
-
-/// Drop a ciphertext blob and the id bound to it. Visible summary text stays.
-fn visible_item_without_ciphertext(mut item: Value) -> Option<Value> {
-    let kept = item.as_object_mut()?;
-    kept.remove("encrypted_content");
-    kept.remove("id");
-    has_visible_text(kept).then_some(item)
-}
-
-fn has_visible_text(item_object: &Map<String, Value>) -> bool {
-    text_list_has_content(item_object.get("summary"))
-        || text_list_has_content(item_object.get("content"))
-}
-
-fn text_list_has_content(content_value: Option<&Value>) -> bool {
-    content_value
-        .and_then(Value::as_array)
-        .is_some_and(|content_parts| {
-            content_parts.iter().any(|content_part| {
-                content_part
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .is_some_and(|text| !text.trim().is_empty())
-            })
-        })
+    Ok(TranslatedHistory {
+        items: translated_items,
+        catalog,
+    })
 }

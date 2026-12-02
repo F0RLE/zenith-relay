@@ -1,8 +1,17 @@
+use crate::json_size::serialized_bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod conversation;
 pub use conversation::ConversationSizeBreakdown;
+
+/// Serialized system/developer items at the two ends of the prepared BPS input.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstructionPlacement {
+    pub leading_bytes: u64,
+    pub trailing_bytes: u64,
+}
 
 /// Prepared JSON sizes, not token estimates. No content, names, hashes, or
 /// identifiers are retained. Provider-injected context is not observable here.
@@ -11,6 +20,8 @@ pub use conversation::ConversationSizeBreakdown;
 pub struct RequestContextSize {
     pub body_bytes: u64,
     pub instruction_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction_placement: Option<InstructionPlacement>,
     pub conversation_bytes: u64,
     pub tool_catalog_bytes: u64,
     /// Disjoint serialized-byte categories within conversation_bytes. Legacy
@@ -25,8 +36,18 @@ impl RequestContextSize {
     }
 
     pub(crate) fn capture_with_catalog_bytes(request: &Value, tool_catalog_bytes: u64) -> Self {
-        use crate::tool_policy::serialized_bytes;
+        Self::measure(request, tool_catalog_bytes, false)
+    }
 
+    pub(crate) fn capture_bps_upstream(request: &Value) -> Self {
+        Self::measure(
+            request,
+            crate::tool_policy::catalog_stats(request).bytes,
+            true,
+        )
+    }
+
+    fn measure(request: &Value, tool_catalog_bytes: u64, bps_upstream: bool) -> Self {
         let mut size = Self {
             tool_catalog_bytes,
             conversation: Some(ConversationSizeBreakdown::default()),
@@ -41,7 +62,7 @@ impl RequestContextSize {
         size.body_bytes = 2 + fields.len().saturating_sub(1) as u64;
         for (field, value) in fields {
             let value_bytes = if matches!(field.as_str(), "input" | "messages" | "contents") {
-                size.capture_conversation(value)
+                size.capture_conversation(value, bps_upstream && field == "input")
             } else {
                 let value_bytes = serialized_bytes(value);
                 if !value.is_null()
@@ -63,8 +84,8 @@ impl RequestContextSize {
         size
     }
 
-    fn capture_conversation(&mut self, value: &Value) -> u64 {
-        let bytes = crate::tool_policy::serialized_bytes;
+    fn capture_conversation(&mut self, value: &Value, measure_placement: bool) -> u64 {
+        let bytes = serialized_bytes;
         let Some(items) = value.as_array() else {
             let value_bytes = if value.is_null() {
                 bytes(value)
@@ -77,6 +98,8 @@ impl RequestContextSize {
             return value_bytes;
         };
         let mut array_bytes = 2 + items.len().saturating_sub(1) as u64;
+        let mut placement = measure_placement.then(InstructionPlacement::default);
+        let mut at_start = true;
         for item in items {
             let instruction = matches!(
                 item.get("role").and_then(Value::as_str),
@@ -88,12 +111,26 @@ impl RequestContextSize {
             } else {
                 self.conversation.as_mut().unwrap().capture(item)
             };
+            if let Some(split) = &mut placement {
+                match (at_start, instruction) {
+                    (true, true) => split.leading_bytes += item_bytes,
+                    (false, true) => split.trailing_bytes += item_bytes,
+                    (_, false) => {
+                        at_start = false;
+                        // A later history item makes the previous run interior.
+                        split.trailing_bytes = 0;
+                    }
+                }
+            }
             array_bytes = array_bytes.saturating_add(item_bytes);
             if instruction {
                 self.instruction_bytes = self.instruction_bytes.saturating_add(item_bytes);
             } else if !catalog {
                 self.conversation_bytes = self.conversation_bytes.saturating_add(item_bytes);
             }
+        }
+        if let Some(split) = placement {
+            self.instruction_placement = Some(split);
         }
         array_bytes
     }

@@ -1,0 +1,80 @@
+import type { Locale } from "../../i18n/catalog";
+import type { Listing } from "../../api/catalog";
+import { higherRate, modelRate } from "./retailRate";
+export { modelRate } from "./retailRate";
+import { PRICE_CONTEXT_THRESHOLDS, priceContextRanges, type PriceBand, type PriceSchedule, type TokenRateSet } from "../../../../../shared/frontend/pricing";
+
+/** Exact decimal USD per million. Missing is not free. */
+export type ModelRateComponent = keyof TokenRateSet;
+export type ModelRates = Partial<Record<ModelRateComponent, string | null>>;
+
+/** The server qualifies matching models, context bands, tiers and cache rules. */
+export interface ModelPriceComparison {
+  officialRates: ModelRates;
+  /** Supplied by the server, never calculated or rounded up by this UI. */
+  savingsPercent?: Partial<Record<ModelRateComponent, number | null>>;
+}
+
+export interface ModelPricing {
+  rates: ModelRates;
+  comparison?: ModelPriceComparison;
+}
+
+/** Resolved customer offers, not raw provider quotes or proof of route support.
+ * The host resolves core overlays and qualifies retail comparisons before publishing.
+ * Tier identities and input-token bands come from the shared pricing contract. */
+export interface ModelPricingVariant extends ModelPricing {
+  id: string;
+  tier: PriceSchedule;
+  contextBand: PriceBand;
+}
+
+export interface CustomerModel {
+  id: string;
+  name: string;
+  protocols: string[];
+  /** Already localized by the API; preview copy uses dictionary keys. */
+  description: string;
+  rates: ModelRates;
+  revision: string;
+  scheduledChange?: Listing["scheduled_change"];
+  pricePublication?: Listing["price_publication"];
+  publisher?: string;
+  /** Stable company identity from Relay catalog metadata, never the account/source kind. */
+  catalogProvider?: string | null;
+  contextTokens?: number | null;
+  /** The API chooses the featured models and their incoming display order. */
+  featured?: boolean;
+  comparison?: ModelPriceComparison;
+  pricingVariants?: readonly ModelPricingVariant[];
+  defaultPricingVariantId?: string;
+}
+
+export function selectedModelVariant(model: CustomerModel, selectedId?: string) {
+  const variants = model.pricingVariants ?? [];
+  return variants.find(variant => variant.id === selectedId)
+    ?? variants.find(variant => variant.id === model.defaultPricingVariantId) ?? variants[0];
+}
+
+/** Price bands describe input-token rates, not the model's maximum context. */
+export function modelContextRanges(model: CustomerModel, tier: PriceSchedule) {
+  const bands = [...new Set((model.pricingVariants ?? []).filter(variant => variant.tier === tier).map(variant => variant.contextBand))];
+  const threshold = (band: PriceBand) => band === "base" ? 0 : PRICE_CONTEXT_THRESHOLDS[band];
+  return priceContextRanges(bands.sort((left, right) => threshold(left) - threshold(right)));
+}
+
+export function pricePresentation(model: ModelPricing, component: ModelRateComponent) {
+  const price = modelRate(model.rates[component]);
+  const official = modelRate(model.comparison?.officialRates[component]);
+  const supplied = model.comparison?.savingsPercent?.[component];
+  const comparable = price !== null && official !== null && higherRate(official, price);
+  const discount = comparable && typeof supplied === "number" && Number.isFinite(supplied)
+    && supplied > 0 && supplied <= 100 && (supplied < 100 || price === "0") ? supplied : null;
+  return { price, official: comparable ? official : null, discount };
+}
+
+export function formatModelPrice(value: string | null, locale: Locale, minimumFractionDigits = 0): string {
+  const rate = modelRate(value);
+  if (rate === null) return "—";
+  return `$${new Intl.NumberFormat(locale, { minimumFractionDigits, maximumFractionDigits: 12 }).format(rate as Intl.StringNumericLiteral)}`;
+}

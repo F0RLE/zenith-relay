@@ -1,16 +1,12 @@
 use super::super::super::request::ServiceTierPolicy;
+use super::super::compatibility::basis_points_admission_error;
+use super::super::preparation::{PreparationError, encode_body};
+use super::super::state::RetryState;
+use super::super::transport_policy::{prepare_siwc_body, responses_lite_header};
 use super::prelude::*;
-use super::recovery::adapter_error_response;
 use crate::protocol::BridgedCompaction;
-use crate::runtime::{DefaultServiceTier, ExecutorRoute};
-use crate::scheduler::RoutingDiagnostics;
+use crate::runtime::{ExecutorRoute, RouteAttemptContext};
 use crate::usage::{RequestPreparationDiagnostics, ToolUseDiagnostics};
-
-pub(super) enum RequestPrepare {
-    Continue,
-    Respond(Response<Body>),
-    Ready(Box<PreparedRequestAttempt>),
-}
 
 pub(super) struct PreparedRequestAttempt {
     pub(super) preparation: RequestPreparationDiagnostics,
@@ -46,18 +42,15 @@ pub(super) struct RequestPrepareInput<'a> {
     pub(super) service_tier_policy: &'a ServiceTierPolicy,
     pub(super) tool_policy: &'a mut RequestToolPolicy,
     pub(super) candidate_id: &'a str,
-    pub(super) half_open_probe: bool,
-    pub(super) diagnostics: RoutingDiagnostics,
-    pub(super) client_context_id: &'a Option<String>,
-    pub(super) client_transport: crate::UsageTransport,
-    pub(super) last_adapter_error: &'a mut Option<AdapterError>,
+    pub(super) attempt: RouteAttemptContext,
+    pub(super) retry: &'a mut RetryState,
 }
 
 /// Build the upstream body for one reserved route. An incompatible route
 /// continues the attempt loop; a client-shaped body returns immediately.
 pub(super) fn prepare_request_attempt(
     request_prepare_input: RequestPrepareInput<'_>,
-) -> RequestPrepare {
+) -> Result<Box<PreparedRequestAttempt>, PreparationError> {
     let RequestPrepareInput {
         mut route,
         runtime,
@@ -71,88 +64,41 @@ pub(super) fn prepare_request_attempt(
         service_tier_policy,
         tool_policy,
         candidate_id,
-        half_open_probe,
-        diagnostics,
-        client_context_id,
-        client_transport,
-        last_adapter_error,
+        attempt,
+        retry,
     } = request_prepare_input;
-    let selected_service_tier = service_tier_policy.selected_tier();
-    if !GatewayRuntime::route_supports_service_tier(&route, selected_service_tier) {
-        *last_adapter_error = Some(AdapterError::parameter_unsupported_for("service_tier"));
-        return RequestPrepare::Continue;
-    }
-    service_tier_policy.prepare_for_candidate(request, selected_service_tier, client_wire_api);
-    route.half_open_probe = half_open_probe;
-    route.routing = Some(diagnostics);
-    route.client_context_id = client_context_id.clone();
-    route.client_transport = client_transport;
-    route.service_tier =
-        service_tier_policy.effective_tier(request, selected_service_tier, client_wire_api);
+    let RetryState {
+        last_adapter_error, ..
+    } = retry;
+    debug_assert_eq!(client_wire_api, route.client_wire_api);
+    let selected_service_tier = service_tier_policy
+        .prepare_route(request, &mut route)
+        .map_err(|error| PreparationError::skip(error, last_adapter_error))?;
+    route.attempt = attempt;
     let selected_error_origin = route_error_origin(&route);
     let source_model = route.source_model.clone();
-    debug_assert_eq!(client_wire_api, route.client_wire_api);
     let account_route = route.account_id.is_some();
     let basis_points_route = route.account_transport == AccountTransport::ExcelBasisPoints;
     let siwc_route = route.account_transport == AccountTransport::Siwc;
     if basis_points_route
-        && let Some(step) = reject_basis_points_admission(
-            request,
-            stream,
-            service_tier_policy,
-            selected_service_tier,
-            last_adapter_error,
-        )
+        && let Some(error) =
+            basis_points_admission_error(request, service_tier_policy, selected_service_tier, false)
     {
-        return step;
+        return Err(PreparationError::skip(error, last_adapter_error));
     }
-    // Lite item catalogs can arrive on BPS too, but serial execution is a
-    // native transport restriction, not a property of the client item format.
-    let route_responses_lite =
-        if basis_points_route || siwc_route || client_wire_api != WireApi::Responses {
-            None
-        } else {
-            responses_lite.clone()
-        };
-    let normalize_responses_lite = route_responses_lite.is_some()
-        || (basis_points_route
-            && client_wire_api == WireApi::Responses
-            && responses_lite.is_some());
-    if let Some(step) = validate_prepared_responses_lite(request, normalize_responses_lite) {
-        return step;
-    }
-    if account_route
-        && route_responses_lite.is_some()
-        && request.get("parallel_tool_calls") == Some(&Value::Bool(true))
-    {
-        return RequestPrepare::Respond(api_error(
-            StatusCode::BAD_REQUEST,
-            "selected Responses Lite transport does not support parallel_tool_calls: true",
-            error_codes::INVALID_REQUEST,
-        ));
-    }
-    let previous_continuation =
-        match load_prepared_continuation(runtime, &route, &key.id, request, request_id) {
-            Ok(previous_continuation) => previous_continuation,
-            Err(response) => return RequestPrepare::Respond(response),
-        };
+    let route_responses_lite = responses_lite_header(&route, request, responses_lite.as_ref())
+        .map_err(PreparationError::InvalidRequest)?;
+    let previous_continuation = load_prepared_continuation(runtime, &route, &key.id, request)
+        .map_err(PreparationError::Reject)?;
     let client_stream = stream;
-    let compaction_plan = match prepare_attempt_compaction(
-        client_wire_api,
-        &route,
-        request,
-        request_id,
-        last_adapter_error,
-    ) {
-        Ok(compaction_plan) => compaction_plan,
-        Err(step) => return step,
-    };
+    let compaction_plan =
+        prepare_attempt_compaction(client_wire_api, &route, request, last_adapter_error)?;
     let should_summarize = compaction_plan.summarize();
     let upstream_stream = if should_summarize { false } else { stream };
     if should_summarize && client_stream {
         runtime.set_route_streaming(&mut route, false);
     }
-    let mut adapter_request = match translate_prepared_request(
+    let mut adapter_request = translate_prepared_request(
         runtime,
         &route,
         client_wire_api,
@@ -163,58 +109,50 @@ pub(super) fn prepare_request_attempt(
         previous_continuation,
         request_id,
         last_adapter_error,
-    ) {
-        Ok(adapter_request) => adapter_request,
-        Err(step) => return step,
-    };
+    )?;
+    carry_public_cache_key(&mut adapter_request, request, &route);
     if account_route && !siwc_route {
         normalize_prepared_account_body(
             &mut adapter_request,
             route_responses_lite.is_some(),
             &key.id,
             resolved_model,
-            client_context_id.as_deref(),
+            route.attempt.client_context_id.as_deref(),
         );
         runtime.apply_request_timezone(candidate_id, adapter_request.upstream_body_mut());
     }
-    if let Some(step) = apply_prepared_tool_policy(tool_policy, &mut adapter_request) {
-        return step;
-    }
+    tool_policy.capture_forwarded_catalog(adapter_request.upstream_body());
     let siwc_catalog_request = (siwc_route
         && !should_summarize
         && super::super::basis_points::discovery::native::eligible(
             adapter_request.upstream_body(),
         ))
     .then(|| adapter_request.upstream_body().clone());
+    let mut preparation = RequestPreparationDiagnostics::default();
     if siwc_route {
-        if let Err(error) =
-            crate::providers::chatgpt::prepare_siwc_request(adapter_request.upstream_body_mut())
-        {
-            return RequestPrepare::Respond(super::adapter_error_response(error, Some(request_id)));
-        }
-        // SIWC skips Codex normalization, not the shared account cache-key policy.
-        crate::gateway::request::apply_account_prompt_cache_key(
-            adapter_request
-                .upstream_body_mut()
-                .as_object_mut()
-                .expect("validated SIWC request"),
+        preparation.siwc_output_limit_omitted = prepare_siwc_body(
+            adapter_request.upstream_body_mut(),
             &key.id,
             resolved_model,
-            client_context_id.as_deref(),
-        );
+            route.attempt.client_context_id.as_deref(),
+        )
+        .map_err(|error| {
+            if error.parameter() == Some("previous_response_id") {
+                PreparationError::Reject(error)
+            } else {
+                PreparationError::from_adapter(error, last_adapter_error)
+            }
+        })?;
     }
-    let mut preparation = RequestPreparationDiagnostics::default();
     let basis_points_request = if basis_points_route {
-        match rewrite_basis_points_body(
+        let original = rewrite_basis_points_body(
             &mut adapter_request,
             &mut preparation.schema_validation_ms,
             tool_policy.diagnostics.client_context.is_some(),
-        ) {
-            Ok(original) => {
-                Some(original.with_agent_messages(runtime.agent_message_context(&key.id)))
-            }
-            Err(error) => return stop_for_adapter_error(error, request_id, last_adapter_error),
-        }
+        )
+        .map_err(|error| PreparationError::from_adapter(error, last_adapter_error))?;
+        route.cache_context_relay_prefix = original.relay_prefix();
+        Some(original.with_agent_messages(runtime.agent_message_context(&key.id)))
     } else {
         None
     };
@@ -234,18 +172,11 @@ pub(super) fn prepare_request_attempt(
     };
     let adapter_is_passthrough = adapter_request.is_passthrough();
     tool_policy.observe_cache_context(runtime, &mut route, adapter_request.upstream_body_mut());
-    let Ok(request_body) = (!basis_points_route)
-        .then(|| serde_json::to_vec(adapter_request.upstream_body()))
-        .transpose()
-    else {
-        return RequestPrepare::Respond(api_error(
-            StatusCode::BAD_REQUEST,
-            "request body could not be serialized",
-            error_codes::INVALID_REQUEST,
-        ));
-    };
+    let request_body = (!basis_points_route)
+        .then(|| encode_body(adapter_request.upstream_body()))
+        .transpose()?;
     let tool_use = tool_policy.diagnostics.clone();
-    RequestPrepare::Ready(Box::new(PreparedRequestAttempt {
+    Ok(Box::new(PreparedRequestAttempt {
         preparation,
         route,
         source_model,
@@ -266,43 +197,32 @@ pub(super) fn prepare_request_attempt(
     }))
 }
 
-fn reject_basis_points_admission(
+fn carry_public_cache_key(
+    adapter: &mut PreparedAdapterRequest,
     request: &Value,
-    stream: bool,
-    service_tier_policy: &ServiceTierPolicy,
-    selected_service_tier: DefaultServiceTier,
-    last_adapter_error: &mut Option<AdapterError>,
-) -> Option<RequestPrepare> {
-    let error = super::super::compatibility::basis_points_admission_error(
-        request,
-        stream,
-        service_tier_policy,
-        selected_service_tier,
-        false,
-    )?;
-    *last_adapter_error = Some(error);
-    Some(RequestPrepare::Continue)
-}
+    route: &ExecutorRoute,
+) {
+    use crate::sources::TextCacheContract;
 
-fn validate_prepared_responses_lite(request: &Value, enabled: bool) -> Option<RequestPrepare> {
-    if !enabled {
-        return None;
+    if route.account_id.is_none()
+        && matches!(
+            (
+                route.client_wire_api,
+                route
+                    .adapter
+                    .upstream_protocol(route.client_wire_api)
+                    .wire_api()
+            ),
+            (WireApi::Responses, WireApi::ChatCompletions)
+                | (WireApi::ChatCompletions, WireApi::Responses)
+        )
+        && TextCacheContract::for_endpoint(&route.upstream_url).is_some()
+        && let Some(key) = request
+            .get("prompt_cache_key")
+            .filter(|value| value.is_string())
+    {
+        adapter.upstream_body_mut()["prompt_cache_key"] = key.clone();
     }
-    let Some(request_fields) = request.as_object() else {
-        return Some(RequestPrepare::Respond(api_error(
-            StatusCode::BAD_REQUEST,
-            "request body must be a JSON object",
-            error_codes::INVALID_REQUEST,
-        )));
-    };
-    if !responses_lite_parallel_tool_calls_valid(request_fields) {
-        return Some(RequestPrepare::Respond(api_error(
-            StatusCode::BAD_REQUEST,
-            "responses Lite requires parallel_tool_calls to be a boolean",
-            error_codes::INVALID_REQUEST,
-        )));
-    }
-    None
 }
 
 #[allow(clippy::result_large_err)]
@@ -311,43 +231,33 @@ fn load_prepared_continuation(
     route: &ExecutorRoute,
     key_id: &str,
     request: &Value,
-    request_id: &str,
-) -> Result<Option<crate::AdapterContinuationState>, Response<Body>> {
+) -> Result<Option<crate::AdapterContinuationState>, AdapterError> {
     if !route.adapter.uses_local_continuation_state() {
         return Ok(None);
     }
-    runtime
-        .load_adapter_continuation(route, key_id, request, now_ms())
-        .map_err(|error| adapter_error_response(error, Some(request_id)))
+    runtime.load_adapter_continuation(route, key_id, request, now_ms())
 }
 
-#[allow(clippy::result_large_err)]
 fn prepare_attempt_compaction(
     client_wire_api: WireApi,
     route: &ExecutorRoute,
     request: &Value,
-    request_id: &str,
     last_adapter_error: &mut Option<AdapterError>,
-) -> Result<BridgedCompaction, RequestPrepare> {
+) -> Result<BridgedCompaction, PreparationError> {
     let siwc_route = route.account_transport == AccountTransport::Siwc;
     if client_wire_api != WireApi::Responses || (route.adapter.is_passthrough() && !siwc_route) {
         return Ok(BridgedCompaction::Unchanged);
     }
-    match crate::protocol::prepare_bridged_compaction(request) {
-        Ok(compaction) => Ok(compaction),
-        Err(error) if siwc_route => Err(RequestPrepare::Respond(adapter_error_response(
-            error,
-            Some(request_id),
-        ))),
-        Err(error) => Err(stop_for_adapter_error(
-            error,
-            request_id,
-            last_adapter_error,
-        )),
-    }
+    crate::protocol::prepare_bridged_compaction(request).map_err(|error| {
+        if siwc_route {
+            PreparationError::Reject(error)
+        } else {
+            PreparationError::from_adapter(error, last_adapter_error)
+        }
+    })
 }
 
-#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+#[allow(clippy::too_many_arguments)]
 fn translate_prepared_request(
     runtime: &GatewayRuntime,
     route: &ExecutorRoute,
@@ -359,32 +269,27 @@ fn translate_prepared_request(
     previous_bridge_state: Option<crate::AdapterContinuationState>,
     request_id: &str,
     last_adapter_error: &mut Option<AdapterError>,
-) -> Result<PreparedAdapterRequest, RequestPrepare> {
+) -> Result<PreparedAdapterRequest, PreparationError> {
     let capabilities = runtime
         .model_capabilities(source_model)
         .for_route(route.route_capability.as_ref());
-    let prepared = route.adapter.prepare_request_with_capabilities(
-        AdapterRequestContext {
-            client_wire_api,
-            request: compaction.request(request),
-            model: source_model,
-            stream,
-            reasoning_mode: route.reasoning_mode,
-            cache_write_ttl: route.cache_write_ttl,
-            previous: previous_bridge_state,
-            response_scope: &route.candidate_id,
-            response_id_seed: request_id,
-        },
-        &capabilities,
-    );
-    match prepared {
-        Ok(request) => Ok(request),
-        Err(error) => Err(stop_for_adapter_error(
-            error,
-            request_id,
-            last_adapter_error,
-        )),
-    }
+    route
+        .adapter
+        .prepare_request_with_capabilities(
+            AdapterRequestContext {
+                client_wire_api,
+                request: compaction.request(request),
+                model: source_model,
+                stream,
+                reasoning_mode: route.reasoning_mode,
+                cache_write_ttl: route.cache_write_ttl,
+                previous: previous_bridge_state,
+                response_scope: &route.candidate_id,
+                response_id_seed: request_id,
+            },
+            &capabilities,
+        )
+        .map_err(|error| PreparationError::from_adapter(error, last_adapter_error))
 }
 
 fn normalize_prepared_account_body(
@@ -407,22 +312,6 @@ fn normalize_prepared_account_body(
     );
 }
 
-fn apply_prepared_tool_policy(
-    tool_policy: &mut RequestToolPolicy,
-    adapter_request: &mut PreparedAdapterRequest,
-) -> Option<RequestPrepare> {
-    tool_policy
-        .apply_adapter(adapter_request)
-        .err()
-        .map(|message| {
-            RequestPrepare::Respond(api_error(
-                StatusCode::BAD_REQUEST,
-                message,
-                error_codes::INVALID_REQUEST,
-            ))
-        })
-}
-
 fn rewrite_basis_points_body(
     adapter_request: &mut PreparedAdapterRequest,
     schema_validation_ms: &mut Option<u64>,
@@ -437,17 +326,4 @@ fn rewrite_basis_points_body(
     )?;
     *adapter_request.upstream_body_mut() = prepared;
     Ok(original)
-}
-
-fn stop_for_adapter_error(
-    error: AdapterError,
-    request_id: &str,
-    last_adapter_error: &mut Option<AdapterError>,
-) -> RequestPrepare {
-    if error.is_route_incompatible() {
-        *last_adapter_error = Some(error);
-        RequestPrepare::Continue
-    } else {
-        RequestPrepare::Respond(adapter_error_response(error, Some(request_id)))
-    }
 }

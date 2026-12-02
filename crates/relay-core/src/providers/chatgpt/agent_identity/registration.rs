@@ -1,12 +1,12 @@
 use super::{
     AGENT_REGISTRATION_TIMEOUT, AgentIdentityCredential, AgentIdentityError,
     MAX_REGISTRATION_RESPONSE_BYTES, REGISTRATION_ATTEMPTS, TASK_REGISTRATION_BASE_URL,
-    TASK_REGISTRATION_TIMEOUT, curve_secret_key, encode_ssh_public_key, parse_key, sign,
+    TASK_REGISTRATION_TIMEOUT, curve_keypair, encode_ssh_public_key, parse_key, sign,
     validate_identifier,
 };
 use base64::{Engine as _, engine::general_purpose};
 use chrono::{SecondsFormat, Utc};
-use futures_util::StreamExt;
+use dryoc::dryocbox::VecBox;
 use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -168,8 +168,8 @@ impl AgentIdentityCredential {
             .decode(encrypted.trim())
             .map_err(|_| AgentIdentityError::InvalidEncryptedTask)?;
         let key = parse_key(&self.private_key)?;
-        let plaintext = curve_secret_key(&key)
-            .unseal(&ciphertext)
+        let plaintext = VecBox::from_sealed_bytes(&ciphertext)
+            .and_then(|sealed| sealed.open_to_vec(&curve_keypair(&key)))
             .map_err(|_| AgentIdentityError::InvalidEncryptedTask)?;
         let task_id = String::from_utf8(plaintext)
             .map_err(|_| AgentIdentityError::InvalidEncryptedTask)?
@@ -275,18 +275,10 @@ fn retry_delay(attempt: usize) -> Duration {
 async fn collect_registration_response(
     response: reqwest::Response,
 ) -> Result<Vec<u8>, AgentIdentityError> {
-    let mut registration_response_bytes = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| AgentIdentityError::RegistrationTransport)?;
-        if registration_response_bytes
-            .len()
-            .saturating_add(chunk.len())
-            > MAX_REGISTRATION_RESPONSE_BYTES
-        {
-            return Err(AgentIdentityError::RegistrationResponseTooLarge);
-        }
-        registration_response_bytes.extend_from_slice(&chunk);
-    }
-    Ok(registration_response_bytes)
+    crate::transport::collect_stream_limited(response, MAX_REGISTRATION_RESPONSE_BYTES)
+        .await
+        .map_err(|error| match error {
+            crate::Error::UpstreamBodyTooLarge => AgentIdentityError::RegistrationResponseTooLarge,
+            _ => AgentIdentityError::RegistrationTransport,
+        })
 }

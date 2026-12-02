@@ -1,5 +1,5 @@
 use super::*;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::sleep_until;
 
 impl GatewayRuntime {
     pub(in crate::runtime) async fn admit(
@@ -7,17 +7,17 @@ impl GatewayRuntime {
         request: AdmissionRequest,
         now_ms: u64,
     ) -> Option<(Selection, CandidateLease)> {
-        let started = Instant::now();
-        let mut waiter = None;
+        let clock = AdmissionClock {
+            started: Instant::now(),
+            now_ms,
+        };
+        let events = &self.candidate_availability;
+        let mut waiter: Option<AdmissionGuard<'_>> = None;
+        let id = request.budget.request_id();
         loop {
-            // Subscribe before inspecting capacity: release/config events in
-            // the inspection-to-await gap must never be lost.
-            let notified = self.candidate_availability.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let turn_changed = self.admission_changed.notified();
-            tokio::pin!(turn_changed);
-            turn_changed.as_mut().enable();
+            // Policy changes may invalidate every route and must wake everyone.
+            // Routine releases instead signal a coordinator through the queue.
+            let policy_changed = events.policy.notified();
             let deadline = earliest(
                 self.admission_deadline(&request.budget).ok()?,
                 request.budget.rate_limit_deadline(),
@@ -25,10 +25,18 @@ impl GatewayRuntime {
             if !request.budget.can_dispatch() {
                 return None;
             }
+            let retry_deadline = request.budget.retry_candidate_deadline();
+            let deadline = earliest(deadline, retry_deadline);
+            if retry_deadline.is_some() && !self.route_recovery_enabled() {
+                return None;
+            }
+            if deadline.is_some_and(|at| Instant::now() >= at) {
+                return None;
+            }
             if !self.model_enabled(&request.model) {
                 return None;
             }
-            let now_ms = now_ms.saturating_add(started.elapsed().as_millis() as u64);
+            let now_ms = clock.now_ms();
             let reserved = {
                 // Queue -> budget/scope -> scheduler is the only admission
                 // lock order. Never invoke a host callback under this lock.
@@ -37,8 +45,6 @@ impl GatewayRuntime {
                 // queued waiter cannot find a ready turn. Check the incoming
                 // route under the same scheduler lock: unsupported requests
                 // must still fail immediately instead of joining the queue.
-                // Subscribe above before this check, so a racing release is
-                // observed even if it happens before waiter registration.
                 let saturated_busy = if queue.waiters.is_empty() {
                     None
                 } else {
@@ -54,61 +60,66 @@ impl GatewayRuntime {
                 let turn = if saturated_busy.is_some() {
                     None
                 } else {
-                    queue.turn(self, now_ms)
+                    queue.turn(self)
                 };
                 let (reserved, busy) = if let Some(busy) = saturated_busy {
                     (None, busy)
-                } else if turn
-                    .is_none_or(|turn_request_id| turn_request_id == request.budget.request_id())
-                {
-                    self.try_reserve_admission(&request, now_ms)
-                } else {
+                } else if let Some(other) = turn.filter(|turn| *turn != id) {
+                    queue.signal(other);
                     let scope = request.key.scope_read();
                     let mut scheduler = self.lock_scheduler();
                     (
                         None,
-                        scheduler.admission_ready_for(
-                            request.selection(&scope, now_ms),
-                            request.operation,
-                        ) || scheduler.capacity_blocked_for(
+                        scheduler.can_wait_for_turn(
                             request.selection(&scope, now_ms),
                             request.operation,
                         ),
                     )
+                } else {
+                    if deadline.is_some_and(|at| Instant::now() >= at) {
+                        self.admission_deadline(&request.budget).ok()?;
+                        return None;
+                    }
+                    self.try_reserve_admission(&request, now_ms)
                 };
                 if reserved.is_some() {
                     queue.served(&request.key.id);
+                    if let Some(waiter) = waiter.take() {
+                        waiter.admitted(&mut queue);
+                    }
+                    // Multiple releases can coalesce into one signal. Pass
+                    // the turn on if there could still be another free slot.
+                    if queue.coordinator.is_some() && !self.lock_scheduler().all_capacity_reserved()
+                    {
+                        events.check_capacity();
+                    }
                 } else if !busy {
                     return None;
                 } else if waiter.is_none() {
-                    waiter = Some(self.register_waiter(
+                    waiter = Some(self.enqueue_waiter(
                         &mut queue,
                         &request,
                         RequestWaitKind::Capacity,
+                        Some(clock),
                     )?);
                 }
                 reserved
             };
             if let Some((selection, lease)) = reserved {
-                drop(waiter);
                 self.admission_activity(&selection, &request, now_ms);
                 return Some((selection, lease));
             }
             let due = self
-                .earliest_retry_at(
-                    &request.key,
-                    &request.model,
-                    &request.protocols,
-                    &request.tried,
-                    request.response_affinity.as_deref(),
-                    now_ms,
-                    request.operation,
-                )
+                .earliest_retry_at(request.route(), now_ms)
                 .filter(|at| *at > now_ms)
                 .map(|at| Instant::now() + Duration::from_millis(at - now_ms));
+            let wake = waiter
+                .as_ref()
+                .and_then(|waiter| waiter.wake.as_ref())
+                .expect("capacity wait owns a wake signal");
             tokio::select! {
-                _ = await_event(notified, earliest(deadline, due)) => {},
-                _ = turn_changed => {},
+                _ = await_event(policy_changed, earliest(deadline, due)) => {},
+                _ = wake.notified() => {},
             }
         }
     }
@@ -116,18 +127,9 @@ impl GatewayRuntime {
     /// Recovery waits share the same finite queue and accumulated budget as
     /// capacity waits. With no known due time, persistent mode waits for an
     /// actual pool event, not a fabricated one-second retry timer.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Recovery carries the same exact route and request budget as admission."
-    )]
     pub(crate) async fn wait_for_recovery_event(
         &self,
-        key: &AuthenticatedKey,
-        model: &str,
-        protocols: &[WireApi],
-        exclusions: &HashSet<String>,
-        response_affinity: Option<&str>,
-        operation: RotationOperation,
+        route: AdmissionRoute<'_>,
         budget: &SharedRequestBudget,
         retry_deadline: Option<Instant>,
         persistent: bool,
@@ -136,7 +138,7 @@ impl GatewayRuntime {
         tokio::pin!(notified);
         notified.as_mut().enable();
         if !budget.can_dispatch()
-            || !self.model_enabled(model)
+            || !self.model_enabled(route.model)
             || self.lock_scheduler().is_retired()
         {
             return false;
@@ -147,15 +149,7 @@ impl GatewayRuntime {
         let retry_deadline = earliest(retry_deadline, budget.rate_limit_deadline());
         let deadline = earliest(queue_deadline, retry_deadline);
         let now_ms = crate::unix_time_ms();
-        let retry_at = self.recovery_retry_at(
-            key,
-            model,
-            protocols,
-            exclusions,
-            response_affinity,
-            now_ms,
-            operation,
-        );
+        let retry_at = self.recovery_retry_at(route, now_ms);
         let due = match retry_at {
             Some(at) if at <= now_ms => return true,
             Some(at) => Some(Instant::now() + Duration::from_millis(at - now_ms)),
@@ -169,16 +163,7 @@ impl GatewayRuntime {
         {
             return false;
         }
-        let request = AdmissionRequest {
-            key: key.clone(),
-            model: model.into(),
-            protocols: protocols.into(),
-            tried: exclusions.clone(),
-            response_affinity: response_affinity.map(str::to_owned),
-            prompt_affinity: None,
-            operation,
-            budget: budget.clone(),
-        };
+        let request = AdmissionRequest::for_route(route, None, budget);
         let _waiter = {
             let mut queue = crate::poison::mutex(&self.admission);
             let kind = match retry_at {
@@ -194,7 +179,7 @@ impl GatewayRuntime {
         };
         await_event(notified, earliest(deadline, due)).await;
         !self.lock_scheduler().is_retired()
-            && self.model_enabled(model)
+            && self.model_enabled(route.model)
             && self.admission_deadline(budget).is_ok()
             && retry_deadline.is_none_or(|deadline| Instant::now() < deadline)
             && budget.can_dispatch()

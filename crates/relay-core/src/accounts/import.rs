@@ -1,3 +1,4 @@
+use super::login_notes::{AccountLoginNotes, validated_login_email};
 use super::normalize_account_export_description;
 use crate::providers::chatgpt::{BasisPointsCapturedHeaders, OAuthClientKind};
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,9 @@ mod formats;
 mod item;
 mod parse;
 mod sanitization;
+mod selection;
+
+pub use selection::normalize_selected_item_ids;
 
 pub const MAX_IMPORT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_IMPORT_ITEMS: usize = 1_024;
@@ -24,7 +28,15 @@ pub enum ImportFormat {
     JsonArray,
     JsonLines,
     PortableAccountBundleV1,
+    NineRouterBackup,
     ZenithV1,
+    ZenithV2,
+}
+
+impl ImportFormat {
+    pub(super) fn is_zenith(self) -> bool {
+        matches!(self, Self::ZenithV1 | Self::ZenithV2)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -106,10 +118,12 @@ pub enum ImportIssueCode {
     BasisPointsFreeAccountUnsupported,
     DuplicateItem,
     InvalidCredentials,
+    InvalidProxyUrl,
     MalformedJson,
     MissingCredentials,
     QuotaProbeFailed,
     RefreshExchangeFailed,
+    SiwcSignInRequired,
     UnsupportedValue,
 }
 
@@ -169,6 +183,12 @@ impl std::error::Error for ImportError {}
 #[serde(rename_all = "camelCase")]
 pub struct ImportPreviewRow {
     pub item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_route: Option<super::BundleRouteHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_notes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_proxy_endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_file: Option<String>,
     pub label: String,
@@ -191,6 +211,14 @@ pub struct ImportPreviewRow {
     pub selectable: bool,
     pub existing: bool,
     pub warnings: Vec<ImportWarning>,
+}
+
+impl ImportPreviewRow {
+    pub fn mark_existing(&mut self) {
+        self.status = ImportPreviewStatus::Existing;
+        self.default_selected = false;
+        self.existing = true;
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -328,28 +356,52 @@ pub struct ParsedImportItem {
     pub account_is_fedramp: bool,
     /// Safe, non-secret labels imported from a portable account format.
     pub tags: BTreeSet<String>,
-    email: Option<RedactedValue>,
-    phone: Option<RedactedValue>,
-    password: Option<RedactedValue>,
-    totp_secret: Option<RedactedValue>,
+    pub bundle_proxy_hint: Option<super::AccountProxyHint>,
+    login_notes: AccountLoginNotes<String>,
+    bundle_proxy_url: Option<RedactedValue>,
     secrets: ImportSecretMaterial,
 }
 
 impl ParsedImportItem {
+    pub fn bundle_proxy_url(&self) -> Option<&str> {
+        self.bundle_proxy_url.as_ref().map(RedactedValue::expose)
+    }
+
+    pub fn discard_bundle_proxy(&mut self) {
+        self.bundle_proxy_url = None;
+    }
+
     pub fn email(&self) -> Option<&str> {
-        self.email.as_ref().map(RedactedValue::expose)
+        self.login_notes.email.as_deref()
     }
 
     pub fn phone(&self) -> Option<&str> {
-        self.phone.as_ref().map(RedactedValue::expose)
+        self.login_notes.phone.as_deref()
     }
 
     pub fn password(&self) -> Option<&str> {
-        self.password.as_ref().map(RedactedValue::expose)
+        self.login_notes.password.as_deref()
     }
 
     pub fn totp_secret(&self) -> Option<&str> {
-        self.totp_secret.as_ref().map(RedactedValue::expose)
+        self.login_notes.totp_secret.as_deref()
+    }
+
+    /// Fill missing notes once the caller has matched the import to the saved grant.
+    pub fn restorable_login_notes<'a>(
+        &'a self,
+        saved: AccountLoginNotes<&'a str>,
+    ) -> Option<AccountLoginNotes<&'a str>> {
+        let imported = self.login_notes.as_deref();
+        let merged = AccountLoginNotes {
+            email: saved
+                .email
+                .or_else(|| imported.email.and_then(validated_login_email)),
+            phone: saved.phone.or(imported.phone),
+            password: saved.password.or(imported.password),
+            totp_secret: saved.totp_secret.or(imported.totp_secret),
+        };
+        (merged != saved).then_some(merged)
     }
 
     pub fn secrets(&self) -> &ImportSecretMaterial {
@@ -363,8 +415,8 @@ impl ParsedImportItem {
 
 impl fmt::Debug for ParsedImportItem {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ParsedImportItem")
+        let mut debug = formatter.debug_struct("ParsedImportItem");
+        debug
             .field("item_id", &self.item_id)
             .field("identity_key", &self.identity_key)
             .field("label", &self.label)
@@ -378,16 +430,9 @@ impl fmt::Debug for ParsedImportItem {
             .field("priority", &self.priority)
             .field("expires_at_ms", &self.expires_at_ms)
             .field("account_is_fedramp", &self.account_is_fedramp)
-            .field("tag_count", &self.tags.len())
-            .field("email", &self.email.as_ref().map(|_| "[redacted]"))
-            .field("phone", &self.phone.as_ref().map(|_| "[redacted]"))
-            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
-            .field(
-                "totp_secret",
-                &self.totp_secret.as_ref().map(|_| "[redacted]"),
-            )
-            .field("secrets", &self.secrets)
-            .finish()
+            .field("tag_count", &self.tags.len());
+        self.login_notes.debug_fields(&mut debug);
+        debug.field("secrets", &self.secrets).finish()
     }
 }
 

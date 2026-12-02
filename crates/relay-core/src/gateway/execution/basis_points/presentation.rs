@@ -55,8 +55,15 @@ fn discovery_for_refs(tools: &[&ClientTool], request: &Value) -> bool {
 }
 
 pub(super) fn loaded_names(tools: &[&ClientTool], request: &Value) -> BTreeSet<String> {
+    let mut loaded = historical_names(tools, request);
+    let explicit = explicit_selection(request);
+    add_eager_names(tools, explicit, &mut loaded);
+    loaded
+}
+
+fn historical_names(tools: &[&ClientTool], request: &Value) -> BTreeSet<String> {
     let available: BTreeSet<_> = tools.iter().map(|tool| tool.key()).collect();
-    let mut loaded: BTreeSet<_> = request
+    request
         .get("input")
         .and_then(Value::as_array)
         .into_iter()
@@ -70,22 +77,24 @@ pub(super) fn loaded_names(tools: &[&ClientTool], request: &Value) -> BTreeSet<S
         .filter_map(|item| item.as_object())
         .map(client_tool_call_name)
         .filter(|name| available.contains(name))
-        .collect();
+        .collect()
+}
+
+fn explicit_selection(request: &Value) -> bool {
+    request["tool_choice"]["type"]
+        .as_str()
+        .is_some_and(|kind| matches!(kind, "function" | "custom" | "allowed_tools"))
+}
+
+fn add_eager_names(tools: &[&ClientTool], explicit: bool, loaded: &mut BTreeSet<String>) {
     let mut eager_bytes = 0;
     let mut eager_count = 0;
-    // Keep a small explicitly selected tool ready without a discovery-only
-    // generation. The caller already restricted this slice to permitted tools;
-    // explicit deferral and the existing count/byte budgets still apply.
-    let explicit_selection = request["tool_choice"]["type"]
-        .as_str()
-        .is_some_and(|kind| matches!(kind, "function" | "custom" | "allowed_tools"));
     let mut ordered = tools
         .iter()
         .copied()
         .filter(|tool| {
             let deferred = tool.spec.get("defer_loading").and_then(Value::as_bool);
-            deferred != Some(true)
-                && (deferred == Some(false) || is_core_tool(tool) || explicit_selection)
+            deferred != Some(true) && (deferred == Some(false) || is_core_tool(tool) || explicit)
         })
         .collect::<Vec<_>>();
     // The core tools must not lose their eager slots to alphabetically earlier
@@ -95,15 +104,18 @@ pub(super) fn loaded_names(tools: &[&ClientTool], request: &Value) -> BTreeSet<S
         if eager_count == EAGER_TOOL_LIMIT {
             break;
         }
+        let name = tool.key();
+        if loaded.contains(&name) {
+            continue;
+        }
         // A single-tool description needs no joined copy just to count bytes.
         let bytes = tool.description(false).len();
         if eager_bytes + bytes <= PRELOAD_MAX_BYTES {
-            loaded.insert(tool.key());
+            loaded.insert(name);
             eager_bytes += bytes;
             eager_count += 1;
         }
     }
-    loaded
 }
 
 fn is_core_tool(tool: &ClientTool) -> bool {
@@ -123,7 +135,7 @@ pub(super) fn describe_catalog(tools: &[&ClientTool], request: &Value) -> String
          Index JSON groups tools as {{kind:{{namespace:[names]}}}}. An empty namespace means each name is complete; \
          otherwise the exact callable name is namespace + '.' + name. These are not aliases. \
          Descriptions, usage rules, and argument schemas are loaded on demand. \
-         Contracts supplied in Loaded tool contracts are ready to call: do not look them up again. \
+         Permitted tools in Loaded tool contracts do not need another lookup. \
          Before using any other tool whose full contract is not loaded in this conversation, load it \
          through native run_officejs with references=[\"{LOOKUP_TOOL}\"] and code containing JSON \
          {{\"names\":[\"exact.qualified.name\"]}} (up to 8 names), or {{\"query\":\"keywords\",\"limit\":5}}. \
@@ -156,6 +168,49 @@ pub(super) fn catalog_index(tools: &[&ClientTool]) -> String {
     serde_json::json!(index).to_string()
 }
 
+/// Root-only declarations can expose a bounded, stable subset alongside the
+/// index. Explicit declaration timelines must not move definitions forward.
+pub(super) fn root_preload_names(
+    tools: &[ClientTool],
+    request: &Value,
+) -> Option<BTreeSet<String>> {
+    let input = &request["input"];
+    let items = input
+        .as_array()
+        .map_or(std::slice::from_ref(input), Vec::as_slice);
+    if items.iter().any(|item| {
+        matches!(
+            item["type"].as_str(),
+            Some("additional_tools" | "tool_search_output")
+        )
+    }) || !uses_discovery(tools, request)
+    {
+        return None;
+    }
+    let mut names = BTreeSet::new();
+    add_eager_names(&tools.iter().collect::<Vec<_>>(), false, &mut names);
+    Some(names)
+}
+
+pub(super) fn permitted_loaded_names(
+    callable: &[ClientTool],
+    request: &Value,
+    root_preloads: Option<&BTreeSet<String>>,
+) -> BTreeSet<String> {
+    let tools = callable.iter().collect::<Vec<_>>();
+    let mut loaded = loaded_names(&tools, request);
+    let Some(root_preloads) = root_preloads else {
+        return loaded;
+    };
+    loaded.extend(
+        tools
+            .iter()
+            .map(|tool| tool.key())
+            .filter(|name| root_preloads.contains(name)),
+    );
+    loaded
+}
+
 pub(super) fn loaded_contracts(
     catalog: &[ClientTool],
     callable: &[ClientTool],
@@ -164,14 +219,25 @@ pub(super) fn loaded_contracts(
     if !uses_discovery(catalog, request) {
         return None;
     }
-    let mut ordered = callable.iter().collect::<Vec<_>>();
-    ordered.sort_by_cached_key(|tool| tool.key());
-    let loaded = loaded_names(&ordered, request);
-    let known = ordered
-        .into_iter()
-        .filter(|tool| loaded.contains(&tool.key()))
+    let root_preloads = root_preload_names(catalog, request);
+    let loaded = permitted_loaded_names(callable, request, root_preloads.as_ref());
+    describe_named_contracts(callable, &loaded, root_preloads.as_ref())
+}
+
+pub(super) fn describe_named_contracts(
+    tools: &[ClientTool],
+    names: &BTreeSet<String>,
+    already_visible: Option<&BTreeSet<String>>,
+) -> Option<String> {
+    let mut ordered = tools
+        .iter()
+        .filter(|tool| {
+            let name = tool.key();
+            names.contains(&name) && already_visible.is_none_or(|names| !names.contains(&name))
+        })
         .collect::<Vec<_>>();
-    describe_loaded_contracts(&known)
+    ordered.sort_by_cached_key(|tool| tool.key());
+    describe_loaded_contracts(&ordered)
 }
 
 pub(super) fn describe_loaded_contracts(known: &[&ClientTool]) -> Option<String> {
@@ -182,16 +248,27 @@ pub(super) fn describe_loaded_contracts(known: &[&ClientTool]) -> Option<String>
             ""
         };
         format!(
-            "{notation}Loaded tool contracts (ready to call; no catalog lookup needed):\n{}",
+            "{notation}Loaded tool contracts (subject to current tool choice; no catalog lookup needed):\n{}",
             describe_tools(known, false)
         )
     })
 }
 
 pub(super) fn loaded_schema_bytes(tools: &[ClientTool], loaded: &BTreeSet<String>) -> u64 {
+    visible_schema_bytes(tools, loaded, None)
+}
+
+pub(super) fn visible_schema_bytes(
+    tools: &[ClientTool],
+    loaded: &BTreeSet<String>,
+    root_preloads: Option<&BTreeSet<String>>,
+) -> u64 {
     tools
         .iter()
-        .filter(|tool| loaded.contains(&tool.key()))
+        .filter(|tool| {
+            let name = tool.key();
+            loaded.contains(&name) || root_preloads.is_some_and(|names| names.contains(&name))
+        })
         .map(|tool| tool.schema_bytes(false))
         .sum()
 }
@@ -202,7 +279,8 @@ pub(super) fn diagnostics(tools: &[ClientTool], request: &Value) -> BasisPointsC
     let discovery = uses_discovery(tools, request);
     let full = requested_mode(request) == Ok(CatalogMode::Full);
     let callable = selected_tools(request, tools);
-    let loaded = loaded_names(&callable.iter().collect::<Vec<_>>(), request);
+    let root_preloads = root_preload_names(tools, request);
+    let loaded = permitted_loaded_names(&callable, request, root_preloads.as_ref());
     BasisPointsCatalogDiagnostics {
         mode: if discovery {
             "discovery"
@@ -214,11 +292,11 @@ pub(super) fn diagnostics(tools: &[ClientTool], request: &Value) -> BasisPointsC
         .to_string(),
         selection_reason: selection_reason(tools, request, discovery),
         full_schema_bytes: tools.iter().map(|tool| tool.schema_bytes(true)).sum(),
-        rendered_schema_bytes: tools
-            .iter()
-            .filter(|tool| !discovery || loaded.contains(&tool.key()))
-            .map(|tool| tool.schema_bytes(full))
-            .sum(),
+        rendered_schema_bytes: if discovery {
+            visible_schema_bytes(tools, &loaded, root_preloads.as_ref())
+        } else {
+            tools.iter().map(|tool| tool.schema_bytes(full)).sum()
+        },
         catalog_prompt_bytes: describe_catalog(&ordered, request).len() as u64,
         loaded_tool_count: if discovery { loaded.len() } else { tools.len() }.min(u16::MAX as usize)
             as u16,

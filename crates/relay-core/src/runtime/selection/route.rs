@@ -1,4 +1,6 @@
+use super::super::provider_state::RuntimeSourceExecutor;
 use super::super::*;
+use crate::SourceProtocolBinding;
 
 impl GatewayRuntime {
     pub(crate) fn executor_route(
@@ -28,16 +30,30 @@ impl GatewayRuntime {
         allowed_protocols: &[WireApi],
         upstream_stream: bool,
     ) -> Vec<ExecutorRoute> {
-        // Images have a separate endpoint and dispatch lane. Publishing an
-        // image model must not make it executable as a text/tool request.
-        if is_image_model_id(model) {
-            return Vec::new();
-        }
         if !self
             .lock_scheduler()
             .candidate(candidate_id)
             .is_some_and(|candidate| candidate.is_configured(model, allowed_protocols, scope))
         {
+            return Vec::new();
+        }
+        self.executor_routes_for_configured_candidate(
+            candidate_id,
+            model,
+            allowed_protocols,
+            upstream_stream,
+        )
+    }
+
+    pub(super) fn executor_routes_for_configured_candidate(
+        &self,
+        candidate_id: &str,
+        model: &str,
+        allowed_protocols: &[WireApi],
+        upstream_stream: bool,
+    ) -> Vec<ExecutorRoute> {
+        // Images have a separate endpoint and dispatch lane.
+        if is_image_model_id(model) {
             return Vec::new();
         }
         // The first protocol is the client's native wire API. It is first
@@ -47,50 +63,33 @@ impl GatewayRuntime {
             .first()
             .copied()
             .unwrap_or(WireApi::Responses);
-        if let Some(binding) = self.source_candidate_bindings.get(candidate_id) {
+        if let Some(source) = self.source_state.candidate(candidate_id) {
             let catalog = self
-                .model_metadata_catalog
+                .provider_metadata
+                .reference_catalog
                 .as_ref()
                 .map(|catalog| catalog.snapshot());
             let preferences = catalog
                 .as_ref()
                 .map(|catalog| catalog.protocol_preferences_for(model))
                 .unwrap_or_default();
-            let mut routes = binding
-                .routes
+            let mut routes = source
+                .connector
+                .protocol_bindings()
                 .iter()
-                .filter(|route| {
-                    route.wire_api == client_wire_api
-                        && route.models.contains(&crate::model_id_key(model))
-                })
-                .filter_map(|route| {
-                    self.source_executor_route(candidate_id, binding, route, model, upstream_stream)
-                })
-                .filter(|route| {
-                    catalog
-                        .as_ref()
-                        .and_then(|catalog| catalog.native_protocol_for(&route.source_model))
-                        .is_none_or(|native| {
-                            route
-                                .adapter
-                                .upstream_protocol(route.client_wire_api)
-                                .wire_api()
-                                == native
-                                || route.route_capability.as_ref().is_some_and(|capability| {
-                                    capability.explicitly_declares_endpoint()
-                                })
-                        })
+                .filter(|binding| binding.wire_api == client_wire_api)
+                .filter_map(|binding| {
+                    self.source_executor_route(source, binding, model, upstream_stream)
                 })
                 .collect::<Vec<_>>();
+            // The source graph already resolved protocol membership. A live
+            // reference refresh can rank routes, not silently revoke them.
             routes.sort_by_key(|route| {
                 let upstream = route
                     .adapter
                     .upstream_protocol(route.client_wire_api)
                     .wire_api();
                 (
-                    allowed_protocols
-                        .iter()
-                        .position(|protocol| *protocol == route.client_wire_api),
                     !route.adapter.is_passthrough(),
                     preferences
                         .iter()
@@ -101,7 +100,7 @@ impl GatewayRuntime {
             });
             return routes;
         }
-        let Some(account) = self.chatgpt_accounts.get(candidate_id) else {
+        let Some(account) = self.account_state.executors.get(candidate_id) else {
             return Vec::new();
         };
         if account.images_only {
@@ -110,7 +109,9 @@ impl GatewayRuntime {
         let Some(source_model) = account.canonical_model(model) else {
             return Vec::new();
         };
-        vec![self.account_executor_route(account, source_model, allowed_protocols)]
+        self.account_executor_route(account, source_model, client_wire_api)
+            .into_iter()
+            .collect()
     }
 
     pub(crate) fn image_executor_route(
@@ -127,97 +128,99 @@ impl GatewayRuntime {
         {
             return None;
         }
-        if let Some(binding) = self.source_candidate_bindings.get(candidate_id) {
-            return binding
-                .routes
+        if let Some(source) = self.source_state.candidate(candidate_id) {
+            return source
+                .connector
+                .protocol_bindings()
                 .iter()
-                .filter(|route| {
-                    route.adapter.is_passthrough() && allowed_protocols.contains(&route.wire_api)
+                .filter(|binding| {
+                    binding.adapter.is_passthrough()
+                        && allowed_protocols.contains(&binding.wire_api)
                 })
-                .find_map(|route| {
-                    self.source_executor_route(candidate_id, binding, route, model, false)
-                });
+                .find_map(|binding| self.source_executor_route(source, binding, model, false));
         }
-        let account = self.chatgpt_accounts.get(candidate_id)?;
-        if account.oauth_client_kind != crate::providers::chatgpt::OAuthClientKind::Codex {
+        let account = self.account_state.executors.get(candidate_id)?;
+        if !super::super::images::account_images_available(
+            account.oauth_client_kind,
+            crate::poison::read(&account.subscription_plan_type).as_deref(),
+        ) {
             return None;
         }
-        crate::poison::read(&account.model_inventory)
-            .image_main_model
-            .as_ref()?;
-        Some(self.account_executor_route(account, model.to_owned(), allowed_protocols))
+        if !super::super::is_image_model_id(model) {
+            return None;
+        }
+        self.account_executor_route(
+            account,
+            model.to_owned(),
+            allowed_protocols
+                .first()
+                .copied()
+                .unwrap_or(WireApi::Responses),
+        )
     }
 
     fn source_executor_route(
         &self,
-        candidate_id: &str,
-        binding: &SourceCandidateBinding,
-        source_route: &SourceCandidateRoute,
+        source: &RuntimeSourceExecutor,
+        binding: &SourceProtocolBinding,
         model: &str,
         upstream_stream: bool,
     ) -> Option<ExecutorRoute> {
-        let provider_source = self.sources.get(&binding.source_id)?;
-        let source_binding = provider_source.binding_for(source_route.binding_key)?;
-        let source_model = provider_source.canonical_model_for(source_route.binding_key, model)?;
-        // Resolution already projects upstreams onto each supported client API.
-        // Preserve this exact binding for headers, streaming and continuations;
-        // reinterpreting another projection would duplicate or change its identity.
-        let route_capability = source_route
-            .capabilities
-            .get(&crate::model_id_key(&source_model))
-            .or_else(|| source_route.capabilities.get(&crate::model_id_key(model)))
-            .cloned();
+        let connector = &source.connector;
+        let source_model = binding.canonical_model(model)?;
         Some(ExecutorRoute {
-            candidate_id: candidate_id.to_string(),
-            source_id: binding.source_id.clone(),
+            candidate_id: connector.id.clone(),
+            source_id: connector.id.clone(),
             account_id: None,
             account_token_generation: None,
-            client_context_id: None,
-            client_wire_api: source_route.wire_api,
-            adapter: source_route.adapter,
-            reasoning_mode: source_route.reasoning_mode,
-            cache_write_ttl: source_route.cache_write_ttl,
+            account_token_revision: None,
+            siwc_socket_context: None,
+            client_wire_api: binding.wire_api,
+            adapter: binding.adapter,
+            message_thread: None,
+            reasoning_mode: binding.reasoning_mode,
+            cache_write_ttl: binding.cache_write_ttl,
             service_tier: DefaultServiceTier::Standard,
-            upstream_url: provider_source.endpoint(
-                source_route.binding_key,
-                &source_model,
-                upstream_stream,
-            )?,
-            upstream_headers: provider_source.protocol_headers_for_binding(source_binding),
+            upstream_url: connector.endpoint_for_binding(binding, source_model, upstream_stream)?,
+            upstream_headers: connector.protocol_headers_for_binding(binding),
             account_transport: AccountTransport::NativeResponses,
-            client_transport: crate::UsageTransport::Http,
-            source_model,
-            route_capability,
-            half_open_probe: false,
+            source_model: source_model.to_owned(),
+            route_capability: source.route_capability(binding, source_model).cloned(),
             diagnostics_enabled: self.diagnostics_enabled(),
             basis_points_discovery: false,
-            routing: None,
+            attempt: RouteAttemptContext::default(),
             cache_context_observation: None,
+            cache_context_relay_prefix: 0..0,
         })
     }
 
     /// Resolve the transport for the already selected binding. Compaction can
     /// change streaming, but cannot select another protocol mid-request.
     pub(crate) fn set_route_streaming(&self, route: &mut ExecutorRoute, stream: bool) {
-        if let Some(source) = self.sources.get(&route.source_id)
-            && let Some(url) = source.endpoint(route.binding_key(), &route.source_model, stream)
-        {
+        if let Some(url) = self.source_route_endpoint(route, stream) {
             route.upstream_url = url;
         }
+    }
+
+    pub(in crate::runtime) fn source_route_endpoint(
+        &self,
+        route: &ExecutorRoute,
+        stream: bool,
+    ) -> Option<Url> {
+        self.source_state
+            .sources
+            .get(&route.source_id)?
+            .connector
+            .endpoint(route.binding_key(), &route.source_model, stream)
     }
 
     fn account_executor_route(
         &self,
         account: &ChatGptAccountExecutor,
         source_model: String,
-        allowed_protocols: &[WireApi],
-    ) -> ExecutorRoute {
-        let wire_api = allowed_protocols
-            .first()
-            .copied()
-            .unwrap_or(WireApi::Responses);
-        let adapter =
-            SourceAdapter::between(wire_api, WireApi::Responses).expect("registered account route");
+        wire_api: WireApi,
+    ) -> Option<ExecutorRoute> {
+        let adapter = SourceAdapter::between(wire_api, WireApi::Responses)?;
         let account_transport = if account.oauth_client_kind
             == crate::providers::chatgpt::OAuthClientKind::ExcelBps
         {
@@ -227,14 +230,16 @@ impl GatewayRuntime {
         } else {
             AccountTransport::NativeResponses
         };
-        ExecutorRoute {
+        Some(ExecutorRoute {
             candidate_id: account.id.clone(),
             source_id: account.source_id.clone(),
             account_id: Some(account.id.clone()),
             account_token_generation: None,
-            client_context_id: None,
+            account_token_revision: None,
+            siwc_socket_context: None,
             client_wire_api: wire_api,
             adapter,
+            message_thread: None,
             reasoning_mode: if adapter.is_passthrough() {
                 MessagesReasoningMode::Disabled
             } else {
@@ -257,14 +262,13 @@ impl GatewayRuntime {
                 ),
             },
             account_transport,
-            client_transport: crate::UsageTransport::Http,
             source_model,
             route_capability: None,
-            half_open_probe: false,
             diagnostics_enabled: self.diagnostics_enabled(),
             basis_points_discovery: false,
-            routing: None,
+            attempt: RouteAttemptContext::default(),
             cache_context_observation: None,
-        }
+            cache_context_relay_prefix: 0..0,
+        })
     }
 }

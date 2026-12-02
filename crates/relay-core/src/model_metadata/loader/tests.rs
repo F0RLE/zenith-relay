@@ -1,6 +1,5 @@
 use super::source::valid_source_payload;
 use super::*;
-use crate::model_metadata::MetadataCacheEnvelope;
 use crate::pricing::CatalogRefreshKind;
 use axum::{
     Router,
@@ -11,6 +10,67 @@ use axum::{
 };
 use serde_json::{Value, value::RawValue};
 use std::sync::Mutex;
+
+#[path = "tests/capacity.rs"]
+mod capacity;
+#[path = "tests/catalog_validation.rs"]
+mod catalog_validation;
+
+fn public_catalog_directory() -> PathBuf {
+    let root = PathBuf::from(
+        std::env::var_os("RELAY_MEMORY_CATALOG_DIR").expect("explicit public catalog directory"),
+    );
+    assert!(
+        root.is_absolute(),
+        "RELAY_MEMORY_CATALOG_DIR must be absolute"
+    );
+    root
+}
+
+#[test]
+#[ignore = "read-only local public catalog probe; requires an absolute RELAY_MEMORY_CATALOG_DIR"]
+fn profile_cached_metadata_stages() {
+    use std::time::Instant;
+
+    let root = public_catalog_directory();
+    // Force the same freshness partition in every run, even across an expiry.
+    let now = u64::MAX;
+    let age = REFRESH_INTERVAL_MS;
+    let started = Instant::now();
+    let (states, parsed) = cache::read_states(&root.join("models-dev.json"), now, age);
+    let read = started.elapsed();
+    assert!(
+        states.iter().all(|state| state.error.is_none()) && parsed.iter().any(Option::is_some),
+        "expected a populated models-dev.json in RELAY_MEMORY_CATALOG_DIR"
+    );
+    let payload = merge_payloads(parsed, source::stale_sources(&states, now, age)).unwrap();
+    let merged = started.elapsed();
+    let revision = merged_metadata_payload_hash(&payload).unwrap();
+    let hashed = started.elapsed();
+    let catalog = catalog_from_payload(&states, payload, Some(revision), now, age);
+    let built = started.elapsed();
+    assert!(!catalog.entries.is_empty());
+    let (snapshot_hash, _) = catalog_io::json_fingerprint(&(
+        &catalog.entries,
+        &catalog.leaf_matches,
+        &catalog.ambiguous_leaves,
+        &catalog.alias_matches,
+        &catalog.family_providers,
+    ))
+    .unwrap();
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "readMillis": read.as_millis(),
+            "mergeMillis": (merged - read).as_millis(),
+            "hashMillis": (hashed - merged).as_millis(),
+            "buildMillis": (built - hashed).as_millis(),
+            "models": catalog.entries.len(),
+            "revision": catalog.revision,
+            "snapshotHash": snapshot_hash,
+        })
+    );
+}
 
 struct CacheDir(PathBuf);
 impl CacheDir {
@@ -135,7 +195,7 @@ async fn caches_validated_sources_and_reuses_model_trees_after_304() {
     );
     assert_eq!(loader.status(), CatalogStatus::Current);
     let revision = loader.snapshot().revision.clone();
-    let bundle: Value = catalog_io::read_json(&cache.path(), MAX_CACHE_BYTES)
+    let bundle: Value = catalog_io::read_json::<_, MAX_CACHE_BYTES>(&cache.path())
         .unwrap()
         .unwrap();
     assert_eq!(bundle["schemaVersion"], 2);
@@ -306,7 +366,7 @@ async fn malformed_compact_source_does_not_discard_other_cached_models() {
     let expected = loader
         .snapshot()
         .reasoning_levels_for("openrouter/vendor/model");
-    let mut bundle: Value = catalog_io::read_json(&cache.path(), MAX_CACHE_BYTES)
+    let mut bundle: Value = catalog_io::read_json::<_, MAX_CACHE_BYTES>(&cache.path())
         .unwrap()
         .unwrap();
     bundle["sources"]["models_dev_details"] = serde_json::json!({"payload": "invalid"});
@@ -495,27 +555,84 @@ async fn cold_304_is_rejected_and_cache_write_failure_keeps_previous_snapshot() 
     assert_ne!(loader.status(), CatalogStatus::Updating);
 }
 
-#[test]
-fn legacy_cache_migrates_and_corrupt_cache_does_not_block_startup() {
-    let cache = CacheDir::new();
-    let envelope =
-        MetadataCacheEnvelope::new(serde_json::json!({"vendor/model":{"reasoning":true}}), 1)
+#[tokio::test]
+async fn unsupported_and_corrupt_caches_rebuild_without_reading_retired_sidecars() {
+    let primary = SourceEnvelope::new(
+        0,
+        serde_json::json!({"retired/cache-only": {"reasoning": true}}),
+        1,
+    )
+    .unwrap();
+    let mut retired = serde_json::to_value(&primary).unwrap();
+    retired["format"] = "zenith-relay-model-metadata-cache".into();
+    retired["schemaVersion"] = 1.into();
+    retired["payloadSha256"] = primary.revision.clone().into();
+    let unsupported = serde_json::json!({
+        "format": CACHE_FORMAT, "schemaVersion": 1,
+        "sources": { "models_dev": primary },
+    });
+    for content in [
+        retired.to_string(),
+        unsupported.to_string(),
+        "broken".into(),
+    ] {
+        let cache = CacheDir::new();
+        std::fs::write(cache.path(), content).unwrap();
+        for (index, file, payload) in [
+            (
+                2,
+                "openrouter-models.json",
+                serde_json::json!({"data": [{"id": "retired/sidecar"}]}),
+            ),
+            (
+                3,
+                "litellm-models.json",
+                serde_json::json!({"retired-sidecar": {"litellm_provider": "vendor"}}),
+            ),
+        ] {
+            let envelope = SourceEnvelope::new(index, payload, 1).unwrap();
+            catalog_io::write_json_if_changed(
+                &cache.path().with_file_name(file),
+                &envelope,
+                MAX_CACHE_BYTES,
+            )
             .unwrap();
-    catalog_io::write_json_if_changed(&cache.path(), &envelope, MAX_CACHE_BYTES).unwrap();
-    let loader = ModelMetadataCatalogLoader::open(cache.path()).unwrap();
-    assert_eq!(loader.status(), CatalogStatus::Stale);
-    assert_eq!(
-        loader.snapshot().capabilities_for("model").reasoning,
-        Some(true)
-    );
-    assert!(loader.snapshot().reasoning_levels_for("model").is_empty());
-    std::fs::write(cache.path(), "broken").unwrap();
-    assert_eq!(
-        ModelMetadataCatalogLoader::open(cache.path())
-            .unwrap()
-            .status(),
-        CatalogStatus::Error
-    );
+        }
+        let server = Server::start().await;
+        let loader = server.loader(&cache);
+        assert_eq!(loader.status(), CatalogStatus::Error);
+        assert!(loader.snapshot().entries.is_empty());
+        loader.refresh(false).await.unwrap();
+        assert_eq!(loader.status(), CatalogStatus::Current);
+        assert_eq!(
+            loader.snapshot().reasoning_levels_for("vendor/model"),
+            ["low", "high"]
+        );
+        assert!(loader.snapshot().resolve("retired/cache-only").is_none());
+        assert!(loader.snapshot().resolve("retired/sidecar").is_none());
+        assert!(loader.snapshot().resolve("retired-sidecar").is_none());
+        assert_eq!(
+            std::array::from_fn::<_, 4, _>(|i| server.requests(i)),
+            [1; 4]
+        );
+        assert_eq!(*loader.snapshot(), *server.loader(&cache).snapshot());
+    }
+}
+
+#[test]
+fn source_cache_hash_rejects_modified_payload() {
+    let mut envelope = SourceEnvelope::new(
+        0,
+        serde_json::json!({"openai/test": {"name": "Test", "family": "gpt"}}),
+        1,
+    )
+    .unwrap();
+    envelope.payload = serde_json::value::to_raw_value(
+        &serde_json::json!({"openai/other": {"name": "Other", "family": "gpt"}}),
+    )
+    .unwrap()
+    .into();
+    assert_eq!(envelope.validate(0), Err(ModelMetadataError::InvalidCache));
 }
 
 #[tokio::test]
@@ -523,7 +640,7 @@ async fn corrupted_source_hash_does_not_discard_other_sources() {
     let cache = CacheDir::new();
     let server = Server::start().await;
     server.loader(&cache).refresh(false).await.unwrap();
-    let mut bundle: Value = catalog_io::read_json(&cache.path(), MAX_CACHE_BYTES)
+    let mut bundle: Value = catalog_io::read_json::<_, MAX_CACHE_BYTES>(&cache.path())
         .unwrap()
         .unwrap();
     bundle["sources"]["openrouter"]["revision"] = Value::String("tampered".into());

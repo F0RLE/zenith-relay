@@ -1,7 +1,7 @@
 use super::*;
 
-fn bridge_runtime(options: GatewayRuntimeOptions, secret: &str, endpoint: &str) -> GatewayRuntime {
-    let mut provider = source("source-1", secret, &["gpt-test"]);
+pub(super) fn bridge_source(id: &str, secret: &str, endpoint: &str) -> RuntimeSource {
+    let mut provider = source(id, secret, &["gpt-test"]);
     provider.base_url = endpoint.to_owned();
     provider.wire_api = WireApi::Messages;
     let mut source = RuntimeSource::unrestricted(provider);
@@ -13,13 +13,80 @@ fn bridge_runtime(options: GatewayRuntimeOptions, secret: &str, endpoint: &str) 
         cache_write_ttl: Default::default(),
         model_ids: vec!["gpt-test".to_owned()],
     }];
+    source
+}
+
+fn bridge_runtime(options: GatewayRuntimeOptions, secret: &str, endpoint: &str) -> GatewayRuntime {
     GatewayRuntime::from_pool(
-        vec![source],
+        vec![bridge_source("source-1", secret, endpoint)],
         vec![RuntimeLocalKey::unrestricted(key("key-1", "local-secret"))],
         options,
         Arc::new(|_| {}),
     )
     .unwrap()
+}
+
+#[test]
+fn interaction_adapter_predecessor_is_scoped_to_source_credential_and_expiry() {
+    let options = GatewayRuntimeOptions {
+        continuation_state: Some(RuntimeContinuationStores::default()),
+        ..Default::default()
+    };
+    let endpoint = "https://example.test/v1";
+    let runtime = bridge_runtime(options.clone(), "synthetic-secret", endpoint);
+    let client = WireApi::GeminiInteractions;
+    let route_for = |runtime: &GatewayRuntime| {
+        runtime
+            .executor_route(
+                "source-1",
+                "gpt-test",
+                &CandidateScope::default(),
+                &[client],
+                false,
+            )
+            .unwrap()
+    };
+    let route = route_for(&runtime);
+    let prepared = route
+        .adapter
+        .prepare_request(crate::AdapterRequestContext {
+            client_wire_api: client,
+            request: &serde_json::json!({"model":"gpt-test","input":"Synthetic prompt"}),
+            model: "gpt-test",
+            stream: false,
+            reasoning_mode: route.reasoning_mode,
+            cache_write_ttl: Default::default(),
+            previous: None,
+            response_scope: "source-1",
+            response_id_seed: "synthetic-request",
+        })
+        .unwrap();
+    let reply = prepared.translate_response_bytes(br#"{"id":"msg_synthetic","stop_reason":"end_turn","content":[{"type":"text","text":"Synthetic answer"}]}"#)
+        .unwrap().unwrap();
+    let reply = reply.translated_response();
+    runtime.save_adapter_response_for_route("key-1", &route, reply, 10);
+    let next = serde_json::json!({
+        "model":"gpt-test","previous_interaction_id":reply.response_id,"input":"Continue"
+    });
+    assert!(
+        runtime
+            .load_adapter_continuation(&route, "key-1", &next, 11)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        runtime.load_adapter_continuation(&route, "other-key", &next, 11),
+        Err(crate::AdapterError::continuation_missing())
+    );
+    let changed = bridge_runtime(options, "different-secret", endpoint);
+    assert_eq!(
+        changed.load_adapter_continuation(&route_for(&changed), "key-1", &next, 11),
+        Err(crate::AdapterError::continuation_mismatch())
+    );
+    assert_eq!(
+        runtime.load_adapter_continuation(&route, "key-1", &next, 11 + 3_600_000),
+        Err(crate::AdapterError::continuation_missing())
+    );
 }
 
 #[test]
@@ -57,9 +124,7 @@ fn hot_runtime_replacement_preserves_continuations_and_late_completions() {
         )
         .unwrap();
         let save = || {
-            let now_ms = current_time_ms();
-            old.save_adapter_response("key-1", "source-1", &response, now_ms);
-            old.bind_response_route_affinity(Some(&response.response_id), &old_route, now_ms);
+            old.save_adapter_response_for_route("key-1", &old_route, &response, current_time_ms());
         };
         if !late_completion {
             save();
@@ -85,8 +150,20 @@ fn hot_runtime_replacement_preserves_continuations_and_late_completions() {
                 .is_some()
         );
         assert!(Arc::ptr_eq(
-            &old.adapter_continuation_store,
-            &next.adapter_continuation_store
+            &old.continuation_state.adapters,
+            &next.continuation_state.adapters
+        ));
+        assert!(Arc::ptr_eq(
+            &old.continuation_state.native_responses,
+            &next.continuation_state.native_responses
+        ));
+        assert!(Arc::ptr_eq(
+            &old.continuation_state.routes,
+            &next.continuation_state.routes
+        ));
+        assert!(Arc::ptr_eq(
+            &old.continuation_state.agent_messages,
+            &next.continuation_state.agent_messages
         ));
         assert_eq!(
             next.load_adapter_continuation_state(
@@ -135,6 +212,82 @@ fn hot_runtime_replacement_preserves_continuations_and_late_completions() {
             Err(crate::AdapterError::continuation_missing())
         );
         assert_eq!(format!("{shared:?}"), "RuntimeContinuationStores { .. }");
+    }
+}
+
+#[test]
+fn runtime_session_observations_follow_graph_lifetime() {
+    let options = GatewayRuntimeOptions {
+        continuation_state: Some(RuntimeContinuationStores::default()),
+        ..Default::default()
+    };
+    let old = bridge_runtime(
+        options.clone(),
+        "synthetic-secret",
+        "https://example.test/v1",
+    );
+    let scope = CodexTurnStateScope {
+        local_key_id: "key-1",
+        session_id: "synthetic-session",
+        account_id: "source-1",
+        model: "gpt-test",
+        endpoint: "https://example.test/v1/responses",
+    };
+    let authorization = AuthorizationIncarnation::Source;
+    let names = BTreeSet::from(["synthetic_tool".to_owned()]);
+    let history = serde_json::json!([
+        {"type":"function_call_output", "call_id":"synthetic-call", "output":"synthetic"}
+    ]);
+    let seed = |runtime: &GatewayRuntime| {
+        runtime.note_codex_turn_state(
+            &scope,
+            b"synthetic-state",
+            b"synthetic-credential",
+            &authorization,
+            10,
+        );
+        runtime.basis_points_catalog().remember(
+            "key-1",
+            "gpt-test",
+            &serde_json::json!({"status":"completed", "output":[
+                {"type":"function_call", "call_id":"synthetic-call"}
+            ]}),
+            &names,
+            None,
+            10,
+        );
+    };
+    let has_turn = |runtime: &GatewayRuntime| {
+        runtime.codex_turn_state_matches(
+            &scope,
+            b"synthetic-state",
+            b"synthetic-credential",
+            &authorization,
+            11,
+        )
+    };
+    let catalog = |runtime: &GatewayRuntime| {
+        runtime
+            .basis_points_catalog()
+            .load("key-1", "gpt-test", &history, 11)
+    };
+    seed(&old);
+    old.set_model_display_order(vec!["gpt-test".into()]);
+    old.set_hidden_models(vec!["gpt-test".into()]);
+    old.set_hidden_models(Vec::new());
+    assert!(has_turn(&old));
+    assert_eq!(catalog(&old), names);
+
+    let next = bridge_runtime(options, "synthetic-secret", "https://example.test/v1");
+    old.retire_for_replacement();
+    for late_write in [false, true] {
+        if late_write {
+            seed(&old);
+        }
+        assert!(!has_turn(&next));
+        assert!(catalog(&next).is_empty());
+        assert!(has_turn(&old));
+        assert_eq!(catalog(&old), names);
     }
 }
 
@@ -284,6 +437,69 @@ fn agent_messages_native_replay_restores_stored_arguments_without_mutating_clien
     assert_eq!(arguments["message"], "synthetic task");
     assert!(!next.to_string().contains("zenith-relay-agent-v1:"));
     assert!(response.to_string().contains("zenith-relay-agent-v1:"));
+}
+
+#[test]
+fn native_replay_materialization_checks_scope_and_keeps_current_options() {
+    use crate::AdapterError;
+    use serde_json::json;
+    let runtime = bridge_runtime(
+        Default::default(),
+        "synthetic-secret",
+        "https://example.test/v1",
+    );
+    let call = json!({
+        "type":"function_call", "id":"fc_test", "call_id":"call_test",
+        "name":"lookup", "arguments":"{}"
+    });
+    runtime.capture_native_responses_replay(
+        "key-1",
+        "source-1",
+        &json!({"input":"first turn", "instructions":"old instructions"}),
+        "gpt-test",
+        &json!({"id":"resp_test", "status":"completed", "output":[call]}),
+        10,
+    );
+    let output = json!({"type":"function_call_output", "call_id":"call_test", "output":"result"});
+    let request = json!({
+        "previous_response_id":" resp_test ",
+        "input":[output],
+        "instructions":"current instructions"
+    });
+
+    for (key, owner) in [("other-key", "source-1"), ("key-1", "other-source")] {
+        assert_eq!(
+            runtime
+                .materialize_native_responses_request(key, owner, &request, "gpt-test", false, 11),
+            Ok(None)
+        );
+    }
+    assert_eq!(
+        runtime.materialize_native_responses_request(
+            "key-1",
+            "source-1",
+            &request,
+            "different-model",
+            false,
+            11,
+        ),
+        Err(AdapterError::continuation_mismatch())
+    );
+
+    for stream in [false, true] {
+        let materialized = runtime
+            .materialize_native_responses_request(
+                "key-1", "source-1", &request, "gpt-test", stream, 11,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(materialized.get("previous_response_id").is_none());
+        assert_eq!(materialized["stream"], stream);
+        assert_eq!(materialized["instructions"], "current instructions");
+        assert_eq!(materialized["input"][0]["content"][0]["text"], "first turn");
+        assert_eq!(materialized["input"][1], call);
+        assert_eq!(materialized["input"][2], output);
+    }
 }
 
 #[test]

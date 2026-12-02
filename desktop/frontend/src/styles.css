@@ -1,0 +1,48 @@
+@import "./styles/platform.css";
+@import "./styles/tokens.css";
+@import "./styles/base.css";
+@import "../../../shared/frontend/styles/shell.css";
+@import "../../../shared/frontend/styles/pages/overview.css";
+@import "./styles/pages/pool.css";
+@import "../../../shared/frontend/styles/controls.css";
+@import "../../../shared/frontend/styles/tables.css";
+@import "./styles/pages/gateway.css";
+@import "../../../shared/frontend/styles/pages/settings.css";
+@import "../../../shared/frontend/styles/pages/connections.css";
+@import "./styles/dialogs.css";
+@import "./styles/pages/setup.css";
+@import "./styles/pages/models.css";
+@import "./styles/pages/connections-workspace.css";
+@import "./styles/responsive.css";
+@import "../../../shared/frontend/styles/pages/workspace.css";
+@import "./styles/pages/integrations.css";
+@import "./styles/pages/sources.css";
+@import "./styles/quota-limits.css";
+@import "./styles/localization.css";
+
+:root {
+  --desktop-focus-outline: 2px solid var(--relay-accent);
+}
+
+/* Text fields match :focus-visible even after a click. */
+@media (forced-colors: none) {
+  :where(:root[data-pointer-focus]) :where(input:read-write, input[readonly], textarea, [contenteditable]:not([contenteditable="false"]), .member-model-search, .transfer-search) {
+    --desktop-focus-outline: none;
+  }
+}
+
+@media (forced-colors: active) {
+  :root {
+    --desktop-focus-outline: 2px solid Highlight;
+  }
+}
+
+:focus {
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+:focus-visible:not([role="dialog"]):not([role="alertdialog"]):not(:where(.model-rule-actions .pool-context-token-input, .member-model-search > input, .transfer-search > input)) {
+  outline: var(--desktop-focus-outline) !important;
+  outline-offset: 3px;
+}

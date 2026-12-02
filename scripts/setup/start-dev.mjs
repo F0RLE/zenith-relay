@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { repoRoot } from "../lib/tauri-env.mjs";
+import { repoRoot } from "../lib/rust-env.mjs";
 
 const root = repoRoot();
 const setupScript = join(root, "scripts", "setup", "setup-dev.mjs");

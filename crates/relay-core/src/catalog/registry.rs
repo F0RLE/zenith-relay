@@ -1,7 +1,7 @@
 use super::normalize_model_ids;
 use crate::WireApi;
-use crate::scheduler::{CandidateScope, PoolScheduler};
-use std::collections::{HashMap, HashSet};
+use crate::scheduler::{CandidateScope, PoolScheduler, RuntimeCandidate};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, Default)]
 pub struct ModelRegistry {
@@ -59,50 +59,87 @@ impl ModelRegistry {
         allowed_protocols: &[WireApi],
         _now_ms: u64,
     ) -> Vec<String> {
-        let mut visible = Vec::new();
-        let mut seen = HashSet::new();
-        let mut catalog_order = HashMap::new();
+        self.project_visible_models(scheduler, scope, allowed_protocols, |(), _, _| {})
+            .into_iter()
+            .map(|(model, ())| model)
+            .collect()
+    }
+
+    /// Retain the first visible spelling and discovery position, while
+    /// allowing every visible route to contribute to one model's projection.
+    pub(crate) fn project_visible_models<T: Default>(
+        &self,
+        scheduler: &PoolScheduler,
+        scope: &CandidateScope,
+        allowed_protocols: &[WireApi],
+        mut project: impl FnMut(&mut T, &RuntimeCandidate, &str),
+    ) -> Vec<(String, T)> {
+        let mut positions = HashMap::new();
+        let mut rows = Vec::<Option<(&str, T)>>::new();
+        for (registered, candidate) in self.ordered_candidates(scheduler, scope) {
+            for model in &registered.models {
+                // Keep the full source sequence even when its routes split
+                // across protocols or a later member supplies the model.
+                let position = *positions
+                    .entry(super::model_id_key(model))
+                    .or_insert_with(|| {
+                        let position = rows.len();
+                        rows.push(None);
+                        position
+                    });
+                if candidate.is_catalog_visible(model, allowed_protocols, scope) {
+                    let (id, projection) =
+                        rows[position].get_or_insert_with(|| (model, T::default()));
+                    project(projection, candidate, id);
+                }
+            }
+        }
+        rows.into_iter()
+            .flatten()
+            .map(|(id, projection)| (id.to_owned(), projection))
+            .collect()
+    }
+
+    pub(crate) fn visible_model_candidates<'a>(
+        &'a self,
+        scheduler: &'a PoolScheduler,
+        scope: &'a CandidateScope,
+        allowed_protocols: &'a [WireApi],
+        model: &'a str,
+    ) -> impl Iterator<Item = &'a RuntimeCandidate> + 'a {
+        self.candidates.iter().filter_map(move |registered| {
+            let candidate = scheduler.candidate(&registered.id)?;
+            (candidate.is_catalog_visible(model, allowed_protocols, scope)
+                && registered
+                    .models
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(model)))
+            .then_some(candidate)
+        })
+    }
+
+    fn ordered_candidates<'a>(
+        &'a self,
+        scheduler: &'a PoolScheduler,
+        scope: &'a CandidateScope,
+    ) -> impl Iterator<Item = (&'a RegisteredCandidate, &'a RuntimeCandidate)> + 'a {
         // Native ChatGPT account candidates own bare model ids.  Sources are
         // still registered after them, but an upstream-looking provider id
         // must not shadow the native entry (or make the picker lose its
         // native reasoning/service-tier metadata).
-        let mut ordered = self
-            .candidates
-            .iter()
-            .filter(|registered| {
-                scheduler
-                    .candidate(&registered.id)
-                    .is_some_and(|candidate| candidate.kind == crate::CandidateKind::OAuthAccount)
-            })
-            .chain(self.candidates.iter().filter(|registered| {
-                scheduler
-                    .candidate(&registered.id)
-                    .is_none_or(|candidate| candidate.kind != crate::CandidateKind::OAuthAccount)
-            }));
-        for registered in &mut ordered {
-            let Some(candidate) = scheduler.candidate(&registered.id) else {
-                continue;
-            };
-            // A member outside this key's scope cannot establish the order of
-            // models later supplied by an accessible member. Keep the full
-            // source sequence below so protocol splitting does not reorder it.
-            if !candidate.is_discovery_visible(scope) {
-                continue;
-            }
-            for model in &registered.models {
-                // Route grouping must not change the source catalog order.
-                let normalized = super::model_id_key(model);
-                let rank = catalog_order.len();
-                catalog_order.entry(normalized.clone()).or_insert(rank);
-                if candidate.is_catalog_visible(model, allowed_protocols, scope)
-                    && seen.insert(normalized)
-                {
-                    visible.push(model.clone());
-                }
-            }
-        }
-        visible.sort_by_key(|model| catalog_order.get(&super::model_id_key(model)).copied());
-        visible
+        let scoped = self.candidates.iter().filter_map(move |registered| {
+            scheduler
+                .candidate(&registered.id)
+                .filter(|candidate| candidate.is_discovery_visible(scope))
+                .map(|candidate| (registered, candidate))
+        });
+        scoped
+            .clone()
+            .filter(|(_, candidate)| candidate.kind == crate::CandidateKind::OAuthAccount)
+            .chain(
+                scoped
+                    .filter(|(_, candidate)| candidate.kind != crate::CandidateKind::OAuthAccount),
+            )
     }
 }
 
@@ -126,6 +163,7 @@ mod tests {
             priority: 0,
             weight: 1,
             models: ["gpt-5".to_string()].into(),
+            native_images: false,
             model_rules: ModelRules::default(),
             health: CandidateHealth::Healthy,
             quota: CandidateQuota::Unknown,
@@ -133,6 +171,7 @@ mod tests {
             provider_credits_unlimited: false,
             provider_credits_observed_at_ms: None,
             quota_updated_at_ms: None,
+            quota_limit_evidence: Default::default(),
             quota_reset_at_ms: None,
             cooldowns: BTreeMap::new(),
             last_used_at: None,

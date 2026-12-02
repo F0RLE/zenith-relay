@@ -40,10 +40,12 @@ pub enum ProtocolFeature {
     ToolChoice,
     StructuredOutput,
     Reasoning,
+    InterleavedSystem,
+    MessageThreads,
 }
 
 impl ProtocolFeature {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Text,
         Self::Streaming,
         Self::Images,
@@ -51,6 +53,8 @@ impl ProtocolFeature {
         Self::ToolChoice,
         Self::StructuredOutput,
         Self::Reasoning,
+        Self::InterleavedSystem,
+        Self::MessageThreads,
     ];
 }
 
@@ -106,7 +110,7 @@ mod catalog;
 mod config;
 mod limits;
 pub(crate) use catalog::catalog_capabilities;
-pub use config::SourceProtocolResolution;
+pub use config::{SourceProtocolResolution, SourceProtocolSnapshot};
 pub use limits::ModelTokenLimits;
 pub fn endpoint_url_protocol(base_url: &str) -> Option<WireApi> {
     let url = url::Url::parse(base_url).ok()?;
@@ -121,6 +125,8 @@ pub fn endpoint_url_protocol(base_url: &str) -> Option<WireApi> {
         Some(WireApi::Messages)
     } else if path.ends_with(":generateContent") || path.ends_with(":streamGenerateContent") {
         Some(WireApi::Gemini)
+    } else if url.scheme() == "https" && url.port_or_known_default() == Some(443) {
+        super::services::Service::from_host(url.host_str()?)?.protocol_root(&url)
     } else {
         None
     }
@@ -145,12 +151,22 @@ pub(super) fn service_protocols(base_url: &str) -> Vec<WireApi> {
 
 pub(super) fn endpoint_type(endpoint_type_text: &str) -> Option<WireApi> {
     match endpoint_type_text {
-        "openai-response" | "responses" | "/v1/responses" => Some(WireApi::Responses),
-        "openai" | "chat_completions" | "chat.completions" | "/v1/chat/completions" => {
-            Some(WireApi::ChatCompletions)
+        "openai-response" | "responses" | "/v1/responses" | "/api/v1/responses" => {
+            Some(WireApi::Responses)
         }
-        "anthropic" | "messages" | "/v1/messages" => Some(WireApi::Messages),
+        "openai"
+        | "chat_completions"
+        | "chat.completions"
+        | "/v1/chat/completions"
+        | "/api/v1/chat/completions" => Some(WireApi::ChatCompletions),
+        "anthropic" | "messages" | "/v1/messages" | "/api/v1/messages" => Some(WireApi::Messages),
         "gemini" | "generateContent" | "streamGenerateContent" => Some(WireApi::Gemini),
+        "gemini_interactions"
+        | "interactions"
+        | "/v1/interactions"
+        | "/v1beta/interactions"
+        | "/api/v1/interactions"
+        | "/api/v1beta/interactions" => Some(WireApi::GeminiInteractions),
         _ => None,
     }
 }

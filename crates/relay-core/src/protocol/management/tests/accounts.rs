@@ -9,7 +9,7 @@ fn context_windows_keep_native_account_evidence_separate_from_bps_and_api() {
         crate::providers::chatgpt::OAuthClientKind::Codex,
         crate::providers::chatgpt::OAuthClientKind::ExcelBps,
     ] {
-        account.oauth_client_kind = kind;
+        account.oauth_client_kind = Some(kind);
         apply_pool_model_configuration(
             &mut models,
             &[],
@@ -86,25 +86,80 @@ fn usage_query_pagination_uses_bounded_defaults() {
     assert_eq!(query.bucket_ms, Some(60_000));
 }
 #[test]
-fn runtime_and_native_account_helpers_keep_summary_rules_shared() {
+fn runtime_source_availability_matches_legacy_ids_and_protocol_children() {
+    let mut busy = runtime_candidate("busy::messages", CandidateKind::ApiSource, false);
+    busy.capacity_wait = true;
     let runtime = [
-        runtime_candidate("source::messages", CandidateKind::ApiSource, true),
         runtime_candidate("source::responses", CandidateKind::ApiSource, false),
-        runtime_candidate("source", CandidateKind::OAuthAccount, true),
+        runtime_candidate("source::messages", CandidateKind::ApiSource, true),
+        runtime_candidate(
+            "bridge::responses_to_messages",
+            CandidateKind::ApiSource,
+            true,
+        ),
+        runtime_candidate("legacy", CandidateKind::ApiSource, true),
+        runtime_candidate("nested::source::messages", CandidateKind::ApiSource, true),
+        runtime_candidate("account-only", CandidateKind::OAuthAccount, true),
+        busy,
     ];
-    assert!(source_runtime_available(&runtime, "source"));
-    assert!(pooled_source_runtime_available(&runtime, "source"));
-    let responses = [runtime_candidate(
-        "source::responses_to_messages",
-        CandidateKind::ApiSource,
-        true,
-    )];
-    assert!(pooled_source_runtime_available(&responses, "source"));
-    let legacy = [runtime_candidate("source", CandidateKind::ApiSource, true)];
-    assert!(pooled_source_runtime_available(&legacy, "source"));
-    assert!(!source_runtime_available(&runtime, "missing"));
-    assert!(!source_runtime_available(&runtime, "sour"));
+    let index = RuntimeMemberAvailability::new(&runtime);
+    for id in [
+        "source",
+        "source::messages",
+        "bridge",
+        "legacy",
+        "nested",
+        "nested::source",
+    ] {
+        assert!(index.source_available(id), "{id}");
+    }
+    for id in [
+        "missing",
+        "sour",
+        "account-only",
+        "busy",
+        "source::responses",
+    ] {
+        assert!(!index.source_available(id), "{id}");
+    }
+}
 
+#[test]
+fn runtime_account_availability_keeps_kind_presence_capacity_and_quota_separate() {
+    let mut busy = runtime_candidate("busy", CandidateKind::OAuthAccount, false);
+    busy.capacity_wait = true;
+    let mut duplicate = runtime_candidate("limited", CandidateKind::OAuthAccount, true);
+    duplicate.quota_wait = true;
+    let runtime = [
+        runtime_candidate("limited", CandidateKind::ApiSource, true),
+        runtime_candidate("source-only", CandidateKind::ApiSource, true),
+        runtime_candidate("limited", CandidateKind::OAuthAccount, false),
+        duplicate,
+        busy,
+        runtime_candidate("ready", CandidateKind::OAuthAccount, true),
+    ];
+    let index = RuntimeMemberAvailability::new(&runtime);
+    for (id, operational, quota_wait) in [
+        ("ready", true, false),
+        ("busy", true, false),
+        ("limited", false, true),
+    ] {
+        assert_eq!(
+            index.account(id),
+            Some(AccountRuntimeAvailability {
+                operational,
+                quota_wait
+            }),
+            "{id}"
+        );
+    }
+    assert_eq!(index.account("missing"), None);
+    assert_eq!(index.account("source-only"), None);
+    assert!(index.source_available("limited"));
+}
+
+#[test]
+fn native_account_model_route_uses_eligible_accounts() {
     let accounts = [
         account_summary(true, &["GPT-5"]),
         account_summary(false, &["other"]),

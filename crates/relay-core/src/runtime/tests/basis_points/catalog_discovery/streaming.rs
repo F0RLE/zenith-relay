@@ -1,5 +1,7 @@
 use super::*;
 
+mod validation;
+
 fn visible_message(text: &str) -> Value {
     json!({"id":"msg_visible","type":"message","role":"assistant","status":"completed",
         "content":[{"type":"output_text","text":text,"annotations":[]}]})
@@ -32,15 +34,19 @@ async fn discovery_response_budget_stops_at_the_first_terminal() {
             .stream_generations
             .store(true, Ordering::SeqCst);
         let mut reply = final_response();
-        reply["output"] = json!([visible_message("Ready")]);
+        reply["output"] = json!([]);
+        reply["usage"] = json!({"input_tokens":123,"output_tokens":6,"total_tokens":129});
         let created = json!({"type":"response.created","response":{
             "id":"resp_synthetic_final","status":"in_progress","model":"gpt-test",
             "usage":{"input_tokens":120,"output_tokens":5,"total_tokens":125}}});
         let delta = json!({"type":"response.output_text.delta","output_index":0,
             "item_id":"msg_visible","content_index":0,"delta":"Ready"});
+        let done = json!({"type":"response.output_item.done","output_index":0,
+            "item":visible_message("Ready")});
         let terminal = json!({"type":"response.completed","response":reply});
         let terminal = format!("data: {terminal}\n\n");
-        let mut wire = format!("data: {created}\n\ndata: {delta}\n\n:").into_bytes();
+        let mut wire =
+            format!("data: {created}\n\ndata: {delta}\n\ndata: {done}\n\n:").into_bytes();
         let target = if oversized {
             LIMIT + 1
         } else {
@@ -69,21 +75,69 @@ async fn discovery_response_budget_stops_at_the_first_terminal() {
             .await
             .unwrap();
         let body = response.text().await.unwrap();
-        assert_eq!(
-            body.contains("event: response.completed"),
-            !oversized,
-            "{body}"
-        );
+        let completed = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .find(|event| event["type"] == "response.completed");
+        assert_eq!(completed.is_some(), !oversized, "{body}");
+        if let Some(completed) = completed {
+            assert_eq!(
+                completed["response"]["output"][0]["content"][0]["text"],
+                "Ready"
+            );
+        }
         assert_eq!(body.contains("stream.response_size"), oversized, "{body}");
         assert!(!body.contains("call_forbidden_tail"));
         assert_eq!(server.state.generation_requests.load(Ordering::SeqCst), 1);
         let events = crate::poison::mutex(&events);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].success, !oversized);
-        assert_eq!(events[0].input_tokens, Some(120));
-        assert_eq!(events[0].output_tokens, Some(5));
+        assert_eq!(
+            events[0].input_tokens,
+            Some(if oversized { 120 } else { 123 })
+        );
+        assert_eq!(events[0].output_tokens, Some(if oversized { 5 } else { 6 }));
         task.abort();
     }
+}
+
+#[tokio::test]
+async fn discovery_done_marker_cannot_complete_a_generation() {
+    let server = AccessServer::start(json!([{"id":"gpt-test"}]), false).await;
+    server
+        .state
+        .stream_generations
+        .store(true, Ordering::SeqCst);
+    let delta = json!({"type":"response.output_text.delta","output_index":0,
+        "item_id":"msg_visible","content_index":0,"delta":"Before truncation"});
+    crate::poison::mutex(&server.state.stream_prefixes)
+        .push_back(format!("data: {delta}\n\ndata: [DONE]\n\n").into_bytes());
+    *crate::poison::mutex(&server.state.generation_body) = tool_response(
+        "relay.catalog",
+        "call_forbidden_tail",
+        json!({"names":["lookup"]}),
+    );
+    let (base, task) = recovery::gateway(Arc::new(runtime(&server).await)).await;
+    let body = reqwest::Client::new()
+        .post(format!("{base}/v1/responses"))
+        .bearer_auth("local-secret")
+        .json(&catalog_request(true))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("Before truncation"), "{body}");
+    assert!(
+        body.contains(crate::error_codes::STREAM_INCOMPLETE),
+        "{body}"
+    );
+    assert!(!body.contains("response.completed"), "{body}");
+    assert!(!body.contains("call_forbidden_tail"));
+    assert_eq!(server.state.generation_requests.load(Ordering::SeqCst), 1);
+    task.abort();
 }
 
 #[tokio::test]
@@ -151,6 +205,7 @@ async fn discovery_streams_text_before_completion_with_and_without_a_lookup() {
         (true, true, false),
         (true, false, false),
         (true, true, true),
+        (true, false, true),
     ] {
         let server = AccessServer::start(json!([{"id":"gpt-test"}]), false).await;
         server
@@ -460,7 +515,7 @@ async fn discovery_continuation_retains_redacted_provider_error_without_replay()
             ),
             (
                 StatusCode::TOO_MANY_REQUESTS,
-                json!({"error":{
+                json!({"usage":{"input_tokens":13}, "error":{
                     "code":"rate_limit_exceeded","type":"tokens",
                     "retry_after":120,
                     "request_id":"req_synthetic_discovery_limit",
@@ -526,6 +581,8 @@ async fn discovery_continuation_retains_redacted_provider_error_without_replay()
         let event = &events[1];
         assert!(!event.success);
         assert_eq!(event.http_status, 429);
+        assert_eq!(event.input_tokens, Some(13));
+        assert_eq!(event.output_tokens, None);
         let details = event.upstream_error.as_ref().unwrap();
         assert_eq!(details.http_status, Some(429));
         assert_eq!(details.code.as_deref(), Some("rate_limit_exceeded"));

@@ -84,6 +84,45 @@ fn provider_cache_windows_are_normalized_without_guessing() {
     assert_eq!(normalize_reported_cache_ttls("0m"), None);
 }
 
+#[test]
+fn messages_fallback_observes_the_serving_model_without_rewriting_the_request() {
+    let mut event = failed_usage_event("synthetic", None);
+    event.routing = Some(
+        serde_json::from_value(json!({
+            "reason":"only_eligible", "eligibleCandidates":1,
+            "quotaRemainingBasisPoints":null, "inFlightBefore":0, "dispatchesBefore":0
+        }))
+        .unwrap(),
+    );
+    let requested = event.requested_model.clone();
+    for payload in [
+        json!({"type":"content_block_start","content_block":{
+            "type":"fallback","from":{"model":"claude-requested"},"to":{"model":"claude-serving"}}}),
+        json!({"type":"message_delta","usage":{"iterations":[
+            {"type":"message","model":"claude-requested"},
+            {"type":"fallback_message","model":"claude-intermediate"},
+            {"type":"fallback_message","model":"claude-serving"}]}}),
+    ] {
+        event.observe_response_metadata(&payload);
+        assert_eq!(
+            event
+                .routing
+                .as_ref()
+                .unwrap()
+                .upstream_response_model
+                .as_deref(),
+            Some("claude-serving")
+        );
+        assert_eq!(event.requested_model, requested);
+    }
+    event.observe_response_metadata(&json!({"type":"content_block_start","content_block":{
+        "type":"fallback","to":{"model":"sk-synthetic-secret"}}}));
+    assert_eq!(
+        event.routing.unwrap().upstream_response_model.as_deref(),
+        Some("claude-serving")
+    );
+}
+
 fn failed_usage_event(category: &str, account_id: Option<&str>) -> UsageEvent {
     UsageEvent {
         request_id: "request".into(),
@@ -93,6 +132,7 @@ fn failed_usage_event(category: &str, account_id: Option<&str>) -> UsageEvent {
         candidate_id: Some("candidate".into()),
         account_id: account_id.map(str::to_owned),
         account_token_generation: None,
+        account_token_revision: None,
         client_context_id: None,
         routing: None,
         requested_model: Some("model".into()),
@@ -123,6 +163,24 @@ fn failed_usage_event(category: &str, account_id: Option<&str>) -> UsageEvent {
         upstream_error: None,
         quota_snapshot: None,
         image_usage: None,
+    }
+}
+
+#[test]
+fn text_stream_generation_time_requires_a_positive_observed_interval() {
+    let mut event = failed_usage_event(crate::error_codes::STREAM_INCOMPLETE, None);
+    for (first_output, expected) in [
+        (Some(30), Some(70)),
+        (Some(0), Some(100)),
+        (None, None),
+        (Some(100), None),
+        (Some(101), None),
+    ] {
+        event.ttft_ms = first_output;
+        event.record_text_stream_timing(100);
+        assert_eq!(event.latency_ms, 100);
+        assert_eq!(event.ttft_ms, first_output);
+        assert_eq!(event.generation_ms, expected);
     }
 }
 
@@ -256,12 +314,12 @@ fn reasoning_effort_diagnostics_keep_only_normalized_request_and_payload_values(
     assert_eq!(bridge.effective.as_deref(), Some("low"));
 
     let budget = ReasoningEffortDiagnostics::from_bodies(
-        &json!({"reasoning_effort": "high"}),
+        &json!({"reasoning_effort": "ultra"}),
         &json!({"thinking": {"type": "enabled", "budget_tokens": 32_000}}),
         WireApi::ChatCompletions,
         WireApi::Messages,
     );
-    assert_eq!(budget.requested.as_deref(), Some("high"));
+    assert_eq!(budget.requested.as_deref(), Some("ultra"));
     assert_eq!(budget.effective.as_deref(), Some("max"));
 
     let absent = ReasoningEffortDiagnostics::from_bodies(
@@ -271,6 +329,29 @@ fn reasoning_effort_diagnostics_keep_only_normalized_request_and_payload_values(
         WireApi::Messages,
     );
     assert_eq!(absent, ReasoningEffortDiagnostics::default());
+}
+
+#[test]
+fn reasoning_effort_diagnostics_do_not_guess_from_unmapped_budgets() {
+    for (wire_api, body) in [
+        (
+            WireApi::Messages,
+            json!({"thinking":{"type":"enabled","budget_tokens":0}}),
+        ),
+        (
+            WireApi::Gemini,
+            json!({"generationConfig":{"thinkingConfig":{"thinkingBudget":1234}}}),
+        ),
+        (
+            WireApi::Gemini,
+            json!({"generationConfig":{"thinkingConfig":{"thinkingBudget":-1}}}),
+        ),
+    ] {
+        assert_eq!(
+            ReasoningEffortDiagnostics::from_bodies(&body, &body, wire_api, wire_api),
+            ReasoningEffortDiagnostics::default()
+        );
+    }
 }
 
 #[test]
@@ -302,13 +383,15 @@ fn reasoning_effort_diagnostics_use_the_exact_upstream_contract() {
         "reasoning":{"effort":"low"},
         "reasoning_effort":"medium",
         "output_config":{"effort":"high"},
-        "generationConfig":{"thinkingConfig":{"thinkingLevel":"Very high"}}
+        "generationConfig":{"thinkingConfig":{"thinkingLevel":"Very high"}},
+        "generation_config":{"thinking_level":"minimal"}
     });
     for (wire_api, expected) in [
         (WireApi::Responses, "low"),
         (WireApi::ChatCompletions, "medium"),
         (WireApi::Messages, "high"),
         (WireApi::Gemini, "xhigh"),
+        (WireApi::GeminiInteractions, "minimal"),
     ] {
         let observed = ReasoningEffortDiagnostics::from_bodies(&body, &body, wire_api, wire_api);
         assert_eq!(observed.requested.as_deref(), Some(expected));

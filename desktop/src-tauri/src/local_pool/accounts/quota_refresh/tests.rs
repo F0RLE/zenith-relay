@@ -1,0 +1,53 @@
+use super::*;
+
+mod siwc_permissions;
+
+#[test]
+fn successful_refresh_only_clears_credential_owned_error_codes() {
+    assert!(is_credential_refresh_error_code("invalid_grant"));
+    assert!(is_credential_refresh_error_code("auth_invalid_grant"));
+    assert!(is_credential_refresh_error_code("token_invalidated"));
+    assert!(!is_credential_refresh_error_code("models_unauthorized"));
+    assert!(!is_credential_refresh_error_code("quota_exhausted"));
+}
+
+#[test]
+fn model_refresh_preparation_errors_have_stable_codes() {
+    assert_eq!(
+        model_refresh_error_kind(ErrorCode::GatewayUnavailable),
+        Some(("models_proxy_unavailable", true))
+    );
+    assert_eq!(
+        model_refresh_error_kind(ErrorCode::SecretStoreUnavailable),
+        Some(("models_secret_store", true))
+    );
+    assert_eq!(
+        model_refresh_error_kind(ErrorCode::ProfileRestoreBlocked),
+        Some(("models_profile_restore", false))
+    );
+    assert_eq!(model_refresh_error_kind(ErrorCode::NotFound), None);
+}
+
+#[test]
+fn authorization_debug_and_refresh_cache_never_expose_prepared_secrets() {
+    let prepared = PreparedAccountAuthorization {
+        oauth_client_kind: Default::default(),
+        authorization: bearer_authorization("synthetic-unique-access").unwrap(),
+        subscription_authorization: None,
+        tokens: None,
+        token_revision: None,
+        agent_task_id: Some("synthetic-unique-task".into()),
+        provider_account_id: "synthetic-unique-provider".into(),
+        proxy: None,
+    };
+    let value = Ok(RefreshRead::Authorization(Box::new(prepared)));
+    let debug = format!("{value:?}");
+    for secret in [
+        "synthetic-unique-access",
+        "synthetic-unique-task",
+        "synthetic-unique-provider",
+    ] {
+        assert!(!debug.contains(secret));
+    }
+    assert!(!refresh::cache_observation(&value));
+}

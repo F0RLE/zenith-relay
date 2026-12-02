@@ -8,6 +8,148 @@ fn rate_limit() -> Value {
 }
 
 #[tokio::test]
+async fn persistent_rate_limit_wait_reuses_its_account_for_json_and_sse() {
+    for stream in [false, true] {
+        let server = AccessServer::start(json!([{"id":"gpt-test"}]), false).await;
+        crate::poison::mutex(&server.state.generation_replies)
+            .push_back((StatusCode::TOO_MANY_REQUESTS, rate_limit()));
+        let events = Arc::new(std::sync::Mutex::new(Vec::<crate::UsageEvent>::new()));
+        let captured = events.clone();
+        let mut runtime = retry_admission::pool_runtime(&server, 2, false).await;
+        runtime.usage = Arc::new(move |event| crate::poison::mutex(&captured).push(event));
+        runtime.set_route_recovery_enabled(true);
+        let runtime = Arc::new(runtime);
+        let (base, task) = recovery::gateway(runtime.clone()).await;
+        let response = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap()
+            .post(format!("{base}/v1/responses"))
+            .bearer_auth("local-secret")
+            .json(&json!({"model":"gpt-test","input":"synthetic input","stream":stream}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.bytes().await.unwrap();
+        assert_eq!(server.state.generation_requests.load(Ordering::SeqCst), 2);
+        let events = crate::poison::mutex(&events);
+        let attempts = events
+            .iter()
+            .filter(|event| !event.is_request_completion())
+            .collect::<Vec<_>>();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].http_status, 429);
+        assert!(attempts[1].success);
+        assert_eq!(attempts[0].candidate_id, attempts[1].candidate_id);
+        assert_eq!(attempts[0].account_id, attempts[1].account_id);
+        assert_eq!(attempts[0].request_id, attempts[1].request_id);
+        drop(events);
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn explicit_sse_rate_limit_wait_reuses_its_account_for_json_and_sse() {
+    for stream in [false, true] {
+        let server = AccessServer::start(json!([{"id":"gpt-test"}]), false).await;
+        server
+            .state
+            .stream_generations
+            .store(true, Ordering::SeqCst);
+        let mut refusal = rate_limit();
+        refusal["type"] = json!("error");
+        crate::poison::mutex(&server.state.stream_bodies)
+            .push_back(format!("event: error\ndata: {refusal}\n\n").into_bytes());
+        *crate::poison::mutex(&server.state.generation_body) = json!({
+            "id":"resp_synthetic","model":"gpt-test","status":"completed",
+            "output":[{"type":"message","id":"msg_synthetic","role":"assistant",
+                "content":[{"type":"output_text","text":"synthetic success"}]}]
+        });
+        let events = Arc::new(Mutex::new(Vec::<crate::UsageEvent>::new()));
+        let captured = events.clone();
+        let mut runtime = retry_admission::pool_runtime(&server, 1, false).await;
+        runtime.usage = Arc::new(move |event| crate::poison::mutex(&captured).push(event));
+        runtime.set_route_recovery_enabled(true);
+        runtime.set_route_recovery_window_ms(10_000);
+        let (base, task) = recovery::gateway(Arc::new(runtime)).await;
+        let response = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap()
+            .post(format!("{base}/v1/responses"))
+            .bearer_auth("local-secret")
+            .json(&json!({"model":"gpt-test","input":"synthetic input","stream":stream}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.text().await.unwrap().contains("synthetic success"));
+        assert_eq!(server.state.generation_requests.load(Ordering::SeqCst), 2);
+        let events = crate::poison::mutex(&events);
+        let attempts = events
+            .iter()
+            .filter(|event| !event.is_request_completion())
+            .collect::<Vec<_>>();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].http_status, 429);
+        assert_eq!(
+            attempts[0].upstream_error.as_ref().unwrap().http_status,
+            Some(200)
+        );
+        assert!(attempts[1].success);
+        assert_eq!(attempts[0].candidate_id, attempts[1].candidate_id);
+        assert_eq!(attempts[0].request_id, attempts[1].request_id);
+        drop(events);
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_or_executed_sse_rate_limit_is_not_replayed() {
+    for stream in [false, true] {
+        for evidence in [
+            json!({"type":"error","status":429,"message":"synthetic refusal"}).to_string(),
+            json!({"type":"response.failed","response":{"status":"failed","output":[],
+                "error":{"message":"Too many requests"}}})
+            .to_string(),
+            json!({"type":"response.failed","response":{"status":"failed","output":[],
+                "usage":{"output_tokens":7},"error":rate_limit()["error"]}})
+            .to_string(),
+            r#"{"type":"error","error":{"code":"unknown","code":"rate_limit_exceeded"}}"#
+                .to_owned(),
+        ] {
+            let server = AccessServer::start(json!([{"id":"gpt-test"}]), false).await;
+            server
+                .state
+                .stream_generations
+                .store(true, Ordering::SeqCst);
+            crate::poison::mutex(&server.state.stream_bodies)
+                .push_back(format!("data: {evidence}\n\n").into_bytes());
+            let runtime = retry_admission::pool_runtime(&server, 2, false).await;
+            runtime.set_route_recovery_enabled(true);
+            runtime.set_route_recovery_window_ms(1_000);
+            let (base, task) = recovery::gateway(Arc::new(runtime)).await;
+            let response = retry_admission::bounded_client()
+                .post(format!("{base}/v1/responses"))
+                .bearer_auth("local-secret")
+                .json(&json!({"model":"gpt-test","input":"synthetic input","stream":stream}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            let _ = response.bytes().await.unwrap();
+            assert_eq!(
+                server.state.generation_requests.load(Ordering::SeqCst),
+                1,
+                "stream={stream}, event={evidence}"
+            );
+            task.abort();
+        }
+    }
+}
+
+#[tokio::test]
 async fn disabling_persistent_bps_rate_limit_wait_finishes_with_429_and_final_timing() {
     for stream in [false, true] {
         let server = AccessServer::start(json!([{"id":"gpt-test"}]), false).await;
@@ -16,6 +158,7 @@ async fn disabling_persistent_bps_rate_limit_wait_finishes_with_429_and_final_ti
         let events = Arc::new(std::sync::Mutex::new(Vec::<crate::UsageEvent>::new()));
         let captured = events.clone();
         let mut runtime = retry_admission::pool_runtime(&server, 1, false).await;
+        runtime.diagnostics_enabled = || true;
         runtime.usage = Arc::new(move |event| crate::poison::mutex(&captured).push(event));
         runtime.max_retry_candidates.store(8, Ordering::SeqCst);
         runtime.set_route_recovery_window_ms(1_000);
@@ -62,6 +205,10 @@ async fn disabling_persistent_bps_rate_limit_wait_finishes_with_429_and_final_ti
         assert!(final_event.is_request_completion());
         assert_eq!(final_event.http_status, 429);
         let routing = final_event.routing.as_ref().unwrap();
+        assert_eq!(
+            routing.transport.as_ref().unwrap().failure_kind,
+            Some(crate::usage::TransportFailureKind::Upstream)
+        );
         assert_eq!(
             routing.attempt_outcome,
             Some(crate::AttemptOutcome::ReturnedFailure)
@@ -224,6 +371,106 @@ async fn shared_bps_rate_limit_does_not_cycle_known_accounts_or_block_other_mode
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(server.state.generation_requests.load(Ordering::SeqCst), 3);
+    task.abort();
+}
+
+#[tokio::test]
+async fn repeated_organization_tpm_wait_keeps_the_owner_after_its_preference_expires() {
+    let server = AccessServer::start(json!([{"id":"gpt-test"}]), false).await;
+    server
+        .state
+        .stream_generations
+        .store(true, Ordering::SeqCst);
+    let refusal = json!({"type":"error", "error":rate_limit()["error"]});
+    let frame = format!("data: {refusal}\n\n").into_bytes();
+    crate::poison::mutex(&server.state.stream_bodies).extend([frame.clone(), frame]);
+    let events = Arc::new(Mutex::new(Vec::<crate::UsageEvent>::new()));
+    let captured = events.clone();
+    let mut runtime = retry_admission::pool_runtime(&server, 2, false).await;
+    runtime.usage = Arc::new(move |event| crate::poison::mutex(&captured).push(event));
+    runtime.set_route_recovery_enabled(true);
+    // The first 5s owner retry fits, the repeated quota pause does not.
+    runtime.set_route_recovery_window_ms(10_000);
+    let (base, task) = recovery::gateway(Arc::new(runtime)).await;
+    let response = reqwest::Client::new()
+        .post(format!("{base}/v1/responses"))
+        .timeout(Duration::from_secs(45))
+        .bearer_auth("local-secret")
+        .json(&json!({"model":"gpt-test","input":"synthetic input","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.bytes().await.unwrap();
+    assert_eq!(server.state.generation_requests.load(Ordering::SeqCst), 3);
+    let events = crate::poison::mutex(&events);
+    let sends: Vec<_> = events
+        .iter()
+        .filter(|e| !e.is_request_completion())
+        .collect();
+    assert_eq!(
+        sends.iter().map(|e| e.http_status).collect::<Vec<_>>(),
+        [429, 429, 200]
+    );
+    assert!(sends[0].candidate_id.is_some());
+    assert!(
+        sends
+            .iter()
+            .all(|e| e.candidate_id == sends[0].candidate_id)
+    );
+    assert_eq!(sends[1].cooldown_scope.as_deref(), Some("gpt-test"));
+    assert_eq!(
+        sends[1].upstream_error.as_ref().unwrap().http_status,
+        Some(200)
+    );
+    drop(events);
+    task.abort();
+}
+
+#[tokio::test]
+async fn automatic_retries_preserve_repeated_tpm_429_when_pause_wont_fit() {
+    let server = AccessServer::start(json!([{"id":"gpt-test"}]), false).await;
+    crate::poison::mutex(&server.state.generation_replies).extend(std::iter::repeat_n(
+        (StatusCode::TOO_MANY_REQUESTS, rate_limit()),
+        2,
+    ));
+    let mut runtime = retry_admission::pool_runtime(&server, 3, false).await;
+    let events = Arc::new(Mutex::new(Vec::<crate::UsageEvent>::new()));
+    let capture = events.clone();
+    runtime.usage = Arc::new(move |event| crate::poison::mutex(&capture).push(event));
+    runtime.set_route_recovery_window_ms(2_000);
+    runtime.set_route_recovery_enabled(false);
+    let runtime = Arc::new(runtime);
+    let (base, task) = recovery::gateway(runtime.clone()).await;
+    let response = retry_admission::bounded_client()
+        .post(format!("{base}/v1/responses"))
+        .bearer_auth("local-secret")
+        .json(&json!({"model":"gpt-test","input":"synthetic input"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after = response.headers()["retry-after"].to_str().unwrap();
+    assert!(retry_after.parse::<u64>().unwrap() >= 4);
+    assert_eq!(server.state.generation_requests.load(Ordering::SeqCst), 2);
+    let events = crate::poison::mutex(&events);
+    assert!(events.last().unwrap().is_request_completion());
+    assert_eq!(events.last().unwrap().http_status, 429);
+    let scheduler = runtime.lock_scheduler();
+    assert_eq!(
+        scheduler
+            .candidates()
+            .filter(|c| c.cooldowns.contains_key("gpt-test"))
+            .count(),
+        2
+    );
+    assert!(
+        scheduler
+            .candidates()
+            .all(|c| !c.cooldowns.contains_key("*"))
+    );
+    drop(scheduler);
+    drop(events);
     task.abort();
 }
 

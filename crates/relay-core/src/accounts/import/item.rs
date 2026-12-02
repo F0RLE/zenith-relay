@@ -1,7 +1,9 @@
+use super::formats::ImportProxySource;
 use super::*;
 
 mod assemble;
 mod credentials;
+mod external;
 mod identity;
 mod jwt;
 mod present;
@@ -9,17 +11,19 @@ mod profile;
 mod vocabulary;
 
 use assemble::{AssembleImport, assemble_parsed_item};
-use credentials::{ImportCredentialChoice, choose_import_credentials};
+use credentials::choose_import_credentials;
+use external::{is_nine_router_connection, validate_nine_router_connection};
 pub use jwt::chatgpt_token_identity_key;
 use jwt::imported_jwt_metadata;
 use present::{PresentedImport, present_import_item};
-use profile::{ImportFieldSources, read_import_profile};
+use profile::read_import_profile;
 
 pub(super) fn parse_item(
     import_item_json: &Value,
     ordinal: usize,
     format: ImportFormat,
     source_file: Option<&str>,
+    proxy: ImportProxySource,
 ) -> Result<ParsedItem, ImportIssue> {
     let import_object = import_item_json.as_object().ok_or_else(|| {
         ImportIssue::new(
@@ -36,80 +40,66 @@ pub(super) fn parse_item(
             "import file or line is malformed",
         ));
     }
+    let nine_router = is_nine_router_connection(import_object, format);
+    if nine_router {
+        validate_nine_router_connection(import_object)?;
+    }
     let PresentedImport {
-        import_object,
-        credentials,
-        account,
-        identity,
-        subscription,
-        user,
-        session_profile,
-        header_account_id,
-        agent_identity_object,
-        provider_object,
-        meta,
+        fields,
         tags_value,
-        basis_points_headers,
-        oauth_client_kind,
-        siwc_registration,
-        api_key,
-        access_token,
-        refresh_token,
-        id_token,
-        agent_private_key,
-        agent_runtime_id,
-        agent_task_id,
+        secrets,
         explicit_auth_mode,
     } = present_import_item(import_object, format)?;
-    let has_api_key = api_key.is_some();
-    let has_tokens = access_token.is_some() || refresh_token.is_some() || id_token.is_some();
-    let has_agent_identity =
-        agent_private_key.is_some() || agent_runtime_id.is_some() || agent_task_id.is_some();
-    if has_agent_identity && (agent_private_key.is_none() || agent_runtime_id.is_none()) {
+    let mut choice = choose_import_credentials(&secrets, explicit_auth_mode)?;
+    if nine_router
+        && (choice.auth_mode != ImportAuthMode::OAuth
+            || secrets
+                .oauth_client_kind()
+                .is_some_and(|kind| kind != OAuthClientKind::Codex)
+            || secrets.basis_points_headers().is_some())
+    {
         return Err(ImportIssue::new(
-            ImportIssueCode::InvalidCredentials,
-            "Agent Identity import requires a private key and runtime id",
+            ImportIssueCode::UnsupportedValue,
+            "9Router backup import requires Codex OAuth credentials",
         ));
     }
-    let ImportCredentialChoice {
-        use_api_key,
-        use_tokens,
-        use_agent_identity,
-        auth_mode,
-        explicit_auth_declared,
-        mut warnings,
-    } = choose_import_credentials(
-        has_api_key,
-        has_tokens,
-        has_agent_identity,
-        access_token.is_some(),
-        refresh_token.is_some(),
-        explicit_auth_mode,
-    )?;
-    let jwt = imported_jwt_metadata(id_token.as_deref(), access_token.as_deref());
+    let oauth_only = matches!(
+        choice.auth_mode,
+        ImportAuthMode::OAuth | ImportAuthMode::ImportedToken
+    );
+    let proxy = match proxy {
+        ImportProxySource::Zenith(url) if oauth_only => Some(url),
+        ImportProxySource::Zenith(_) => {
+            return Err(ImportIssue::new(
+                ImportIssueCode::UnsupportedValue,
+                "Zenith proxy binding requires an OAuth account",
+            ));
+        }
+        ImportProxySource::Standalone
+            if oauth_only
+                && matches!(
+                    secrets.oauth_client_kind(),
+                    None | Some(OAuthClientKind::Codex)
+                )
+                && secrets.basis_points_headers().is_none()
+                && import_object.get("type").and_then(Value::as_str) == Some("codex") =>
+        {
+            cpa_proxy_url(import_object.get("proxy_url"))?
+        }
+        _ => None,
+    };
+    let jwt = imported_jwt_metadata(secrets.id_token(), secrets.access_token());
     if import_object.contains_key("concurrency") {
-        warnings.push(ImportWarning::new(ImportWarningCode::ConcurrencyIgnored));
+        choice
+            .warnings
+            .push(ImportWarning::new(ImportWarningCode::ConcurrencyIgnored));
     }
 
-    let mut profile = read_import_profile(
-        ImportFieldSources {
-            import_object,
-            credentials,
-            agent_identity: agent_identity_object,
-            account,
-            provider: provider_object,
-            identity,
-            meta,
-            subscription,
-            user,
-            session_profile,
-            header_account_id,
-        },
-        jwt,
-    );
+    let meta = fields.meta;
+    let mut profile = read_import_profile(fields, jwt)?;
 
-    if let Some(registration) = siwc_registration.as_ref() {
-        if !use_tokens || use_agent_identity || use_api_key {
+    if let Some(registration) = secrets.siwc_registration() {
+        if !oauth_only {
             return Err(ImportIssue::new(
                 ImportIssueCode::AmbiguousCredentials,
                 "SIWC registration requires OAuth credentials",
@@ -124,25 +114,35 @@ pub(super) fn parse_item(
         ordinal,
         format,
         source_file,
+        proxy,
         import_object,
         meta,
         tags_value,
-        basis_points_headers,
-        oauth_client_kind,
-        siwc_registration,
-        use_api_key,
-        use_tokens,
-        use_agent_identity,
-        auth_mode,
-        explicit_auth_declared,
-        api_key,
-        access_token,
-        refresh_token,
-        id_token,
-        agent_private_key,
-        agent_runtime_id,
-        agent_task_id,
+        choice,
+        secrets,
         profile,
-        warnings,
     })
+}
+
+fn cpa_proxy_url(value: Option<&Value>) -> Result<Option<url::Url>, ImportIssue> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let invalid = || {
+        ImportIssue::new(
+            ImportIssueCode::InvalidProxyUrl,
+            "file proxy must use HTTP or HTTPS with an explicit port",
+        )
+    };
+    let raw = value.as_str().ok_or_else(invalid)?.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if !raw.contains("://") {
+        return Err(invalid());
+    }
+    let normalized = crate::normalize_proxy_url(raw).map_err(|_| invalid())?;
+    url::Url::parse(&normalized)
+        .map(Some)
+        .map_err(|_| invalid())
 }

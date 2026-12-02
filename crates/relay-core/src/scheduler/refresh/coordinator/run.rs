@@ -5,13 +5,9 @@ impl RefreshCoordinator {
         let key = self
             .entries
             .iter()
-            .filter(|(key, refresh_entry)| {
-                refresh_entry.in_flight.is_none()
-                    && !refresh_entry.unsupported
-                    && self.capacity_available(refresh_entry, key.kind)
-                    && self
-                        .eligible_at(refresh_entry)
-                        .is_some_and(|at| at <= now_ms)
+            .filter(|(key, entry)| {
+                self.eligible_at(key.kind, entry)
+                    .is_some_and(|at| at <= now_ms)
             })
             .min_by_key(|(key, refresh_entry)| {
                 (
@@ -103,8 +99,7 @@ impl RefreshCoordinator {
                     Some(due)
                 } else {
                     refresh_entry.last_success_ms = Some(now_ms);
-                    refresh_entry.passive_age_at_receive = None;
-                    refresh_entry.passive_fresh_until_ms = None;
+                    refresh_entry.passive_quota_schedule = None;
                     key.kind
                         .interval_ms(refresh_entry.active)
                         .map(|i| now_ms.saturating_add(i))
@@ -221,8 +216,7 @@ impl RefreshCoordinator {
         if !refresh_entry.automatic || refresh_entry.unsupported {
             return false;
         }
-        refresh_entry.event_due_ms = earliest(refresh_entry.event_due_ms, Some(at_ms));
-        refresh_entry.schedule(Some(at_ms));
+        refresh_entry.schedule_event(at_ms);
         true
     }
 
@@ -248,12 +242,7 @@ impl RefreshCoordinator {
     pub fn next_wake(&self) -> Option<u64> {
         self.entries
             .iter()
-            .filter(|(key, refresh_entry)| {
-                refresh_entry.in_flight.is_none()
-                    && !refresh_entry.unsupported
-                    && self.capacity_available(refresh_entry, key.kind)
-            })
-            .filter_map(|(_, refresh_entry)| self.eligible_at(refresh_entry))
+            .filter_map(|(key, entry)| self.eligible_at(key.kind, entry))
             .min()
     }
 
@@ -277,8 +266,8 @@ impl RefreshCoordinator {
         };
         if refresh_entry.failed
             || refresh_entry
-                .passive_fresh_until_ms
-                .is_some_and(|until| now_ms >= until)
+                .passive_quota_schedule
+                .is_some_and(|schedule| now_ms >= schedule.due_at_ms)
             || kind
                 .interval_ms(refresh_entry.active)
                 .is_some_and(|i| now_ms >= as_of_ms.saturating_add(i))

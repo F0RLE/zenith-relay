@@ -1,3 +1,4 @@
+use super::auth::{apply_model_discovery_failure, recover_model_discovery_state};
 use super::*;
 
 #[test]
@@ -199,6 +200,8 @@ fn model_discovery_preserves_independent_account_failures() {
         for (code, retryable) in [
             ("models_transport", true),
             ("models_forbidden", false),
+            ("models_http_status", false),
+            ("models_endpoint_not_found", false),
             ("models_unauthorized", false),
         ] {
             let mut auth_state = initial_auth;
@@ -244,7 +247,12 @@ fn model_discovery_transient_failure_preserves_terminal_catalog_failure() {
         "models_unauthorized",
         false,
     );
-    for (code, retryable) in [("models_transport", true), ("models_forbidden", false)] {
+    for (code, retryable) in [
+        ("models_transport", true),
+        ("models_forbidden", false),
+        ("models_endpoint_not_found", false),
+        ("models_http_status", false),
+    ] {
         apply_model_discovery_failure(
             &mut auth_state,
             &mut health,
@@ -328,6 +336,70 @@ fn model_discovery_failure_rechecks_legacy_block_without_granting_access() {
     assert_eq!(auth, AccountAuthState::Active);
     assert_eq!(health, AccountHealthState::Degraded);
     assert_eq!(code.as_deref(), Some("models_forbidden"));
+}
+
+#[test]
+fn model_discovery_catalog_failures_do_not_block_a_healthy_account() {
+    for code in [
+        "models_http_status",
+        "models_endpoint_not_found",
+        "models_invalid_response",
+        "models_response_too_large",
+        "models_upstream",
+    ] {
+        let mut auth = AccountAuthState::Active;
+        let mut health = AccountHealthState::Healthy;
+        let mut last_error = None;
+        apply_model_discovery_failure(&mut auth, &mut health, &mut last_error, code, false);
+        assert_eq!(auth, AccountAuthState::Active);
+        assert_eq!(health, AccountHealthState::Degraded, "{code}");
+        assert_eq!(last_error.as_deref(), Some(code));
+        assert!(
+            crate::account_candidate_health(
+                auth,
+                health,
+                crate::quota::SubscriptionStatus::Active,
+                last_error.as_deref(),
+            )
+            .is_eligible()
+        );
+
+        health = AccountHealthState::Unhealthy;
+        assert!(repair_model_discovery_block(auth, &mut health, Some(code)));
+        assert_eq!(health, AccountHealthState::Degraded);
+        assert_eq!(last_error.as_deref(), Some(code));
+        assert!(!repair_model_discovery_block(auth, &mut health, Some(code)));
+    }
+}
+
+#[test]
+fn model_discovery_catalog_repair_preserves_authentication_and_real_blocks() {
+    for auth in [
+        AccountAuthState::Active,
+        AccountAuthState::Error,
+        AccountAuthState::RequiresReauth(ReauthReason::InvalidGrant),
+    ] {
+        for code in [
+            "models_http_status",
+            "models_endpoint_not_found",
+            "models_unauthorized",
+            "models_invalid_access_token",
+            "models_invalid_account_id",
+            "workspace_disabled",
+        ] {
+            for initial_health in [AccountHealthState::Unhealthy, AccountHealthState::Blocked] {
+                if auth == AccountAuthState::Active
+                    && initial_health == AccountHealthState::Unhealthy
+                    && matches!(code, "models_http_status" | "models_endpoint_not_found")
+                {
+                    continue;
+                }
+                let mut health = initial_health;
+                assert!(!repair_model_discovery_block(auth, &mut health, Some(code)));
+                assert_eq!(health, initial_health);
+            }
+        }
+    }
 }
 
 #[test]
@@ -649,88 +721,4 @@ fn account_usage_reducer_keeps_quota_and_entitlement_failures_recoverable() {
         verification.state.last_error_code.as_deref(),
         Some("upstream_account_verification_required")
     );
-}
-
-#[test]
-fn blank_model_discovery_keeps_the_previous_catalog() {
-    let mut models = vec!["gpt-live".into()];
-    let mut discovered = Some(vec!["gpt-live".into()]);
-    let mut auth = AccountAuthState::Active;
-    let mut health = AccountHealthState::Healthy;
-    let mut error = None;
-
-    assert!(accept_discovered_models(
-        &mut models,
-        &mut discovered,
-        &mut auth,
-        &mut health,
-        &mut error,
-        Vec::new(),
-    ));
-    assert_eq!(models, ["gpt-live"]);
-    assert_eq!(discovered.as_deref(), Some(models.as_slice()));
-
-    discovered = None;
-    assert!(accept_discovered_models(
-        &mut models,
-        &mut discovered,
-        &mut auth,
-        &mut health,
-        &mut error,
-        Vec::new(),
-    ));
-    assert_eq!(models, ["gpt-live"]);
-    assert!(discovered.is_none());
-
-    assert!(accept_discovered_models(
-        &mut models,
-        &mut discovered,
-        &mut auth,
-        &mut health,
-        &mut error,
-        vec!["gpt-next".into()],
-    ));
-    assert_eq!(models, ["gpt-live"]);
-    assert_eq!(
-        discovered.as_deref(),
-        Some(["gpt-next".to_string()].as_slice())
-    );
-}
-
-#[test]
-fn first_nonempty_model_discovery_fills_an_empty_baseline() {
-    let mut models = Vec::new();
-    let mut discovered = None;
-    let mut auth = AccountAuthState::Error;
-    let mut health = AccountHealthState::Unhealthy;
-    let mut error = Some("models_transport".into());
-
-    assert!(!accept_discovered_models(
-        &mut models,
-        &mut discovered,
-        &mut auth,
-        &mut health,
-        &mut error,
-        Vec::new(),
-    ));
-    assert!(models.is_empty());
-    assert!(discovered.is_none());
-    assert_eq!(error.as_deref(), Some("models_transport"));
-
-    assert!(accept_discovered_models(
-        &mut models,
-        &mut discovered,
-        &mut auth,
-        &mut health,
-        &mut error,
-        vec!["gpt-recovered".into()],
-    ));
-    assert_eq!(models, ["gpt-recovered"]);
-    assert_eq!(
-        discovered.as_deref(),
-        Some(["gpt-recovered".to_string()].as_slice())
-    );
-    assert_eq!(auth, AccountAuthState::Active);
-    assert_eq!(health, AccountHealthState::Healthy);
-    assert!(error.is_none());
 }

@@ -1,4 +1,9 @@
+use super::super::rejection::{
+    observe_upstream_rejection, record_retry_selection, reject_adapter_attempt,
+};
+use super::super::state::AttemptState;
 use super::prelude::*;
+use crate::gateway::response::{has_complete_rejection_body, populate_decoded_tokens};
 mod repair;
 mod settle;
 
@@ -15,10 +20,8 @@ pub(super) struct UpstreamFailureInput<'a> {
     pub(super) runtime: &'a GatewayRuntime,
     pub(super) lease: &'a CandidateLease,
     pub(super) route: &'a crate::runtime::ExecutorRoute,
-    pub(super) source_model: &'a str,
     pub(super) request_id: &'a str,
-    pub(super) attempt: u16,
-    pub(super) key: &'a AuthenticatedKey,
+    pub(super) local_key_id: &'a str,
     pub(super) reasoning_effort: &'a ReasoningEffortDiagnostics,
     pub(super) requested_model: &'a str,
     pub(super) tool_use: &'a crate::usage::ToolUseDiagnostics,
@@ -32,42 +35,28 @@ pub(super) struct RejectionCarry<'a> {
     pub(super) request: &'a mut Value,
     pub(super) adapter_is_passthrough: bool,
     pub(super) has_previous_response_id: bool,
-    pub(super) repairs: &'a mut AttemptRepairs,
-    pub(super) tried: &'a mut HashSet<String>,
-    pub(super) has_unpaired_tool_output: &'a mut bool,
-    pub(super) requires_affinity_owner: &'a mut bool,
-    pub(super) last_failure: &'a mut Option<AttemptFailure>,
-    pub(super) last_failure_origin: &'a mut ErrorOrigin,
-    pub(super) last_preserved_upstream_error: &'a mut Option<PreservedUpstreamError>,
-    pub(super) tool_policy: &'a mut RequestToolPolicy,
+    pub(super) state: &'a mut AttemptState,
     pub(super) stream: bool,
-    pub(super) response_affinity_key: &'a mut Option<String>,
     pub(super) resolved_model: &'a str,
     pub(super) allow_previous_response_reset: bool,
     pub(super) response_affinity_hit: bool,
     pub(super) selected_error_origin: ErrorOrigin,
-    pub(super) prompt_affinity_key: &'a Option<String>,
-    pub(super) confirmed_response_missing: &'a mut bool,
-    pub(super) account_route: bool,
     pub(super) forwarded_headers: &'a HeaderMap,
 }
 
-/// One collected upstream rejection, shared by repair and final settlement.
-///
-/// The attempt loop fills the fields by name. Repair may change the request and
-/// then return the same value; settlement consumes the body.
-pub(super) struct CollectedRejection<'a> {
-    pub(super) status: StatusCode,
-    pub(super) response_headers: &'a HeaderMap,
-    pub(super) runtime: &'a GatewayRuntime,
-    pub(super) lease: &'a CandidateLease,
-    pub(super) route: &'a crate::runtime::ExecutorRoute,
-    pub(super) source_model: &'a str,
-    pub(super) request_id: &'a str,
-    pub(super) key: &'a AuthenticatedKey,
-    pub(super) carry: RejectionCarry<'a>,
-    pub(super) event: &'a mut UsageEvent,
-    pub(super) bytes: Vec<u8>,
+/// Repair borrows this rejection; the selected outcome consumes it once.
+struct CollectedRejection<'a> {
+    status: StatusCode,
+    response_headers: &'a HeaderMap,
+    runtime: &'a GatewayRuntime,
+    lease: &'a CandidateLease,
+    route: &'a crate::runtime::ExecutorRoute,
+    request_id: &'a str,
+    local_key_id: &'a str,
+    carry: RejectionCarry<'a>,
+    event: UsageEvent,
+    bytes: Vec<u8>,
+    failure: AttemptFailure,
 }
 
 /// Classify one unsuccessful upstream response. Repairs and recoverable route
@@ -82,45 +71,20 @@ pub(super) async fn handle_upstream_failure(
         runtime,
         lease,
         route,
-        source_model,
         request_id,
-        attempt,
-        key,
+        local_key_id,
         reasoning_effort,
         requested_model,
         tool_use,
         started,
-        carry:
-            RejectionCarry {
-                client_wire_api,
-                request,
-                adapter_is_passthrough,
-                has_previous_response_id,
-                repairs,
-                tried,
-                has_unpaired_tool_output,
-                requires_affinity_owner,
-                last_failure,
-                last_failure_origin,
-                last_preserved_upstream_error,
-                tool_policy,
-                stream,
-                response_affinity_key,
-                resolved_model,
-                allow_previous_response_reset,
-                response_affinity_hit,
-                selected_error_origin,
-                prompt_affinity_key,
-                confirmed_response_missing,
-                account_route,
-                forwarded_headers,
-            },
+        carry,
     } = upstream_failure_input;
+    let origin = carry.selected_error_origin;
     let mut event = usage_event(
         UsageAttempt {
             request_id,
-            attempt,
-            local_key_id: &key.id,
+            attempt: carry.state.retry.attempt,
+            local_key_id,
             route,
             reasoning_effort: Some(reasoning_effort),
             requested_model,
@@ -147,35 +111,29 @@ pub(super) async fn handle_upstream_failure(
     .await
     {
         Ok(bytes) => bytes,
-        Err(error)
-            if !basis_points
-                && retryable_route_status(route, status, has_previous_response_id)
-                && crate::gateway::response::has_complete_rejection_body(&error.bytes)
-                && AttemptFailure::status_with_body(status, Some(&error.bytes))
-                    .execution
-                    .certainty
-                    == ExecutionCertainty::NotSent =>
-        {
-            let failure = AttemptFailure::status_with_body(status, Some(&error.bytes));
-            populate_tokens(&mut event, &error.bytes);
-            event.error_category = Some(failure.category.to_string());
-            let failure_state =
-                settle_route_failure(runtime, lease, route, &failure, response_headers);
-            apply_failure_state(&mut event, failure_state);
-            if let Some(routing) = event.routing.as_mut() {
-                routing.attempt_outcome = Some(crate::AttemptOutcome::RetrySelection);
-            }
-            emit_usage(runtime, event);
-            *last_failure = Some(failure);
-            *last_failure_origin = selected_error_origin;
-            return FailureStep::Continue;
-        }
         Err(error) => {
+            let body = RejectionBody::new(&error.bytes);
+            let failure = AttemptFailure::from_rejection(status, &body, Some(response_headers));
+            populate_decoded_tokens(&mut event, body.bytes(), body.json());
+            if !basis_points
+                && retryable_route_status(route, status, carry.has_previous_response_id)
+                && has_complete_rejection_body(&body)
+                && !super::super::super::errors::failure_category_is_request_terminal(
+                    failure.category,
+                )
+                && failure.execution.certainty == ExecutionCertainty::NotSent
+            {
+                event.error_category = Some(failure.category.to_string());
+                let failure_state =
+                    settle_route_failure(runtime, lease, route, &failure, response_headers);
+                apply_failure_state(&mut event, failure_state);
+                record_retry_selection(runtime, &mut carry.state.retry, event, failure, origin);
+                return FailureStep::Continue;
+            }
             if let Some(routing) = event.routing.as_mut() {
                 routing.attempt_outcome = Some(crate::AttemptOutcome::ExecutionUncertain);
             }
             lease.settle_rotation_unknown(now_ms());
-            populate_tokens(&mut event, &error.bytes);
             if error.timed_out {
                 let failure = AttemptFailure::stream(error_codes::STREAM_IDLE_TIMEOUT);
                 event.error_category = Some(failure.category.to_string());
@@ -183,56 +141,65 @@ pub(super) async fn handle_upstream_failure(
                 event.latency_ms = started.elapsed().as_millis() as u64;
                 emit_usage(runtime, event);
                 return FailureStep::Respond(attempt_error_response(
-                    failure,
-                    None,
-                    selected_error_origin,
-                    request_id,
+                    failure, None, origin, request_id,
                 ));
             }
             return FailureStep::Respond(upstream_body_error_response(runtime, event, started));
         }
     };
 
-    let rejection = CollectedRejection {
+    if route.message_thread.is_some()
+        && let Some(code) =
+            crate::protocol::message_threads::rejection_code(status.as_u16(), &bytes)
+    {
+        // These are documented request rejections, not source/model health
+        // signals. Keep the native error code for the caller's replay logic.
+        lease.settle_rotation_terminal(now_ms());
+        event.error_category = Some(code.to_owned());
+        emit_usage(runtime, event);
+        return FailureStep::Respond(proxy_error_response(
+            status,
+            response_headers,
+            &bytes,
+            origin,
+            code,
+            Some(request_id),
+            None,
+        ));
+    }
+    let body = RejectionBody::new(&bytes);
+    let failure = classify_route_rejection(runtime, status, &body, response_headers);
+    carry.state.retry.last_preserved_upstream_error =
+        observe_upstream_rejection(&mut event, &body, &failure, response_headers);
+
+    let mut rejection = CollectedRejection {
         status,
         response_headers,
         runtime,
         lease,
         route,
-        source_model,
         request_id,
-        key,
-        carry: RejectionCarry {
-            client_wire_api,
-            request,
-            adapter_is_passthrough,
-            has_previous_response_id,
-            repairs,
-            tried,
-            has_unpaired_tool_output,
-            requires_affinity_owner,
-            last_failure,
-            last_failure_origin,
-            last_preserved_upstream_error,
-            tool_policy,
-            stream,
-            response_affinity_key,
-            resolved_model,
-            allow_previous_response_reset,
-            response_affinity_hit,
-            selected_error_origin,
-            prompt_affinity_key,
-            confirmed_response_missing,
-            account_route,
-            forwarded_headers,
-        },
-        event: &mut event,
+        local_key_id,
+        carry,
+        event,
         bytes,
+        failure,
     };
-    match repair::repair_collected_rejection(rejection) {
-        repair::AfterRepair::Step(step) => step,
-        repair::AfterRepair::Proceed(rejection, failure) => {
-            settle::settle_collected_rejection(*rejection, failure)
+    let immediate = settle::requires_immediate_settlement(&rejection);
+    if !immediate {
+        match repair::try_repair(&mut rejection) {
+            Ok(Some(repair)) => return repair::settle_repair(rejection, repair),
+            Ok(None) => {}
+            Err(error) => {
+                return FailureStep::Respond(reject_adapter_attempt(
+                    runtime,
+                    lease,
+                    rejection.event,
+                    error,
+                    ErrorOrigin::Relay,
+                ));
+            }
         }
     }
+    settle::settle_collected_rejection(rejection, immediate)
 }

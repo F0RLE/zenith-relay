@@ -1,4 +1,3 @@
-use futures_util::StreamExt;
 use serde_json::Value;
 use std::time::Duration;
 use url::Url;
@@ -115,21 +114,12 @@ impl StatsClient {
         {
             return Err(S::Unsupported);
         }
-        if stats_response
-            .content_length()
-            .is_some_and(|length| length > MAX_STATS_BYTES as u64)
-        {
-            return Err(S::InvalidResponse);
-        }
-        let mut response_bytes = Vec::new();
-        let mut response_stream = stats_response.bytes_stream();
-        while let Some(chunk) = response_stream.next().await {
-            let chunk_bytes = chunk.map_err(|_| S::Unavailable)?;
-            if response_bytes.len().saturating_add(chunk_bytes.len()) > MAX_STATS_BYTES {
-                return Err(S::InvalidResponse);
-            }
-            response_bytes.extend_from_slice(&chunk_bytes);
-        }
+        let response_bytes = crate::collect_limited(stats_response, MAX_STATS_BYTES)
+            .await
+            .map_err(|error| match error {
+                crate::Error::UpstreamBodyTooLarge => S::InvalidResponse,
+                _ => S::Unavailable,
+            })?;
         drop(permit);
         serde_json::from_slice(&response_bytes).map_err(|_| S::InvalidResponse)
     }

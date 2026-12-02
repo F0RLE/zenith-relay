@@ -1,28 +1,296 @@
 use super::*;
 use serde_json::json;
 
+#[path = "tests/catalog_paths.rs"]
+mod catalog_paths;
+
 #[test]
-fn interactions_is_an_explicit_native_contract_not_a_generate_content_alias() {
+fn snapshot_keeps_endpoint_evidence_when_a_saved_binding_is_invalid() {
+    let models = ["synthetic-model".into()];
+    let config = SourceProtocolConfig {
+        revision: 17,
+        endpoint_hint: Some(WireApi::Responses),
+        ..Default::default()
+    };
+    let mut binding = SourceProtocolBinding::legacy(WireApi::Responses, &models);
+    binding.cache_write_ttl = CacheWriteTtl::FiveMinutes;
+
+    let snapshot = config.resolve_snapshot(
+        "https://source.example.test/v1",
+        &models,
+        &[binding],
+        WireApi::Responses,
+        None,
+    );
+
+    assert!(snapshot.bindings.is_err());
+    assert_eq!(snapshot.config.revision, config.revision);
+    assert_eq!(snapshot.config.endpoint_hint, config.endpoint_hint);
+    let [endpoint] = snapshot.config.capabilities.as_slice() else {
+        panic!("expected the pinned endpoint observation");
+    };
+    assert_eq!(endpoint.model_id, models[0]);
+    assert_eq!(endpoint.origin, CapabilityOrigin::EndpointUrl);
+    assert_eq!(endpoint.status, CapabilityStatus::Declared);
+}
+
+#[test]
+fn explicit_endpoint_exclusions_survive_refresh_reload_and_timestamp_order() {
+    let model = "synthetic-model";
+    for (manual_status, catalog_status) in [
+        (CapabilityStatus::Unsupported, CapabilityStatus::Declared),
+        (CapabilityStatus::Declared, CapabilityStatus::Unsupported),
+    ] {
+        for manual_time in [1, 100, 200] {
+            for pin in [None, Some(WireApi::Messages)] {
+                let manual: ModelEndpointCapability = serde_json::from_value(json!({
+                    "modelId": model,
+                    "upstreamWireApi": "messages",
+                    "status": manual_status,
+                    "origin": "manual",
+                    "checkedAtMs": manual_time
+                }))
+                .unwrap();
+                let mut config = SourceProtocolConfig {
+                    endpoint_hint: pin,
+                    capabilities: vec![manual],
+                    ..Default::default()
+                };
+                let endpoints = if catalog_status.available() {
+                    vec!["responses", "messages"]
+                } else {
+                    vec!["responses"]
+                };
+                config.merge_catalog(catalog_capabilities(
+                    &json!({
+                        "data": [{"id": model, "supported_endpoint_types": endpoints}]
+                    }),
+                    100,
+                ));
+                let mut restored: SourceProtocolConfig =
+                    serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+                let effective = restored
+                    .effective_capabilities("https://source.example.test/v1", &[model.into()]);
+                let denied = effective
+                    .iter()
+                    .find(|row| row.upstream_wire_api == WireApi::Messages)
+                    .unwrap();
+                assert_eq!(denied.status, CapabilityStatus::Unsupported);
+                assert_eq!(
+                    denied.origin,
+                    if manual_status == CapabilityStatus::Unsupported {
+                        CapabilityOrigin::Manual
+                    } else {
+                        CapabilityOrigin::Catalog
+                    }
+                );
+                let routes = restored
+                    .resolve(
+                        "https://source.example.test/v1",
+                        &[model.into()],
+                        &[],
+                        WireApi::Responses,
+                    )
+                    .unwrap();
+                assert_eq!(routes.is_empty(), pin.is_some());
+                assert!(routes.iter().all(|route| {
+                    route.adapter.upstream_protocol(route.wire_api).wire_api() == WireApi::Responses
+                }));
+                // Complete new discovery may replace an old catalog denial,
+                // while a retained manual exclusion still applies.
+                restored.merge_catalog(catalog_capabilities(
+                    &json!({
+                        "data": [{"id": model, "supported_endpoint_types": ["responses", "messages"]}]
+                    }),
+                    300,
+                ));
+                let updated = restored
+                    .effective_capabilities("https://source.example.test/v1", &[model.into()]);
+                let messages = updated
+                    .iter()
+                    .find(|row| row.upstream_wire_api == WireApi::Messages)
+                    .unwrap();
+                assert_eq!(
+                    messages.status,
+                    if manual_status == CapabilityStatus::Unsupported {
+                        CapabilityStatus::Unsupported
+                    } else {
+                        CapabilityStatus::Declared
+                    }
+                );
+                restored
+                    .capabilities
+                    .retain(|row| row.origin != CapabilityOrigin::Manual);
+                let routes = restored
+                    .resolve(
+                        "https://source.example.test/v1",
+                        &[model.into()],
+                        &[],
+                        WireApi::Responses,
+                    )
+                    .unwrap();
+                assert!(upstreams(&routes, model).contains(&WireApi::Messages));
+            }
+        }
+    }
+}
+
+#[test]
+fn feature_only_observations_do_not_grant_an_endpoint() {
+    for feature in ProtocolFeature::ALL {
+        for origin in [CapabilityOrigin::Catalog, CapabilityOrigin::Manual] {
+            for status in [
+                CapabilityStatus::Declared,
+                CapabilityStatus::Confirmed,
+                CapabilityStatus::Unsupported,
+            ] {
+                let mut observation: ModelEndpointCapability = serde_json::from_value(json!({
+                    "modelId": "synthetic-model",
+                    "upstreamWireApi": "messages",
+                    "status": "unknown",
+                    "origin": origin,
+                    "checkedAtMs": 1
+                }))
+                .unwrap();
+                observation.features.insert(feature, status);
+                let config = SourceProtocolConfig {
+                    capabilities: vec![observation],
+                    ..Default::default()
+                };
+                let effective = config.effective_capabilities(
+                    "https://source.example.test/v1",
+                    &["synthetic-model".into()],
+                );
+                assert_eq!(effective.len(), 1);
+                assert_eq!(effective[0].status, CapabilityStatus::Unknown);
+                assert_eq!(effective[0].features.get(&feature), Some(&status));
+                let routes = config
+                    .resolve(
+                        "https://source.example.test/v1",
+                        &["synthetic-model".into()],
+                        &[],
+                        WireApi::Responses,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    upstreams(&routes, "synthetic-model"),
+                    BTreeSet::from([WireApi::Responses])
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_feature_exclusions_survive_discovery_and_reload() {
+    for feature in ProtocolFeature::ALL {
+        for manual_endpoint_status in [CapabilityStatus::Declared, CapabilityStatus::Unknown] {
+            for manual_feature_status in
+                [CapabilityStatus::Confirmed, CapabilityStatus::Unsupported]
+            {
+                for manual_time in [1, 100, 200] {
+                    let mut manual: ModelEndpointCapability = serde_json::from_value(json!({
+                        "modelId": "synthetic-model",
+                        "upstreamWireApi": "messages",
+                        "status": manual_endpoint_status,
+                        "origin": "manual",
+                        "checkedAtMs": manual_time
+                    }))
+                    .unwrap();
+                    manual.features.insert(feature, manual_feature_status);
+                    let mut catalog = manual.clone();
+                    catalog.origin = CapabilityOrigin::Catalog;
+                    catalog.status = CapabilityStatus::Declared;
+                    catalog.checked_at_ms = 100;
+                    let catalog_feature_status = if manual_feature_status.available() {
+                        CapabilityStatus::Unsupported
+                    } else {
+                        CapabilityStatus::Confirmed
+                    };
+                    catalog.features.insert(feature, catalog_feature_status);
+                    let mut config = SourceProtocolConfig {
+                        capabilities: vec![manual],
+                        ..Default::default()
+                    };
+                    config.merge_catalog(vec![catalog.clone()]);
+                    let mut restored: SourceProtocolConfig =
+                        serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+                    let effective = restored.effective_capabilities(
+                        "https://source.example.test/v1",
+                        &["synthetic-model".into()],
+                    );
+                    let messages = effective
+                        .iter()
+                        .find(|row| row.upstream_wire_api == WireApi::Messages)
+                        .unwrap();
+                    assert!(messages.status.available());
+                    assert_eq!(
+                        messages.features.get(&feature),
+                        Some(&CapabilityStatus::Unsupported)
+                    );
+                    assert_eq!(
+                        crate::model_metadata::ModelCapabilities::default()
+                            .protocol_features_for_route(Some(messages))
+                            .get(&feature),
+                        Some(&CapabilityStatus::Unsupported)
+                    );
+                    if manual_feature_status == CapabilityStatus::Unsupported {
+                        restored
+                            .capabilities
+                            .retain(|row| row.origin != CapabilityOrigin::Manual);
+                    }
+                    catalog.checked_at_ms = 300;
+                    catalog
+                        .features
+                        .insert(feature, CapabilityStatus::Confirmed);
+                    restored.merge_catalog(vec![catalog]);
+                    let effective = restored.effective_capabilities(
+                        "https://source.example.test/v1",
+                        &["synthetic-model".into()],
+                    );
+                    assert_eq!(
+                        effective[0].features.get(&feature),
+                        Some(&CapabilityStatus::Confirmed)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn interactions_is_an_explicit_upstream_contract_not_a_generate_content_alias() {
     let models = vec!["synthetic-model".into()];
     let generate_url = "https://example.test/v1beta/models/synthetic-model:generateContent";
     let generate = SourceProtocolConfig::automatic(generate_url)
         .resolve(generate_url, &models, &[], WireApi::Gemini)
         .unwrap();
+    assert!(generate.iter().all(
+        |route| route.adapter.upstream_protocol(route.wire_api).wire_api() == WireApi::Gemini
+    ));
     assert!(
         generate
             .iter()
-            .all(|route| route.wire_api != WireApi::GeminiInteractions)
+            .any(|route| route.wire_api == WireApi::GeminiInteractions)
     );
     let interactions_url = "https://example.test/v1beta/interactions";
     let interactions = SourceProtocolConfig::automatic(interactions_url)
         .resolve(interactions_url, &models, &[], WireApi::GeminiInteractions)
         .unwrap();
-    assert_eq!(interactions.len(), 1);
-    assert_eq!(interactions[0].wire_api, WireApi::GeminiInteractions);
-    assert!(interactions[0].adapter.is_passthrough());
-    for other in WireApi::ALL {
-        assert!(SourceAdapter::between(other, WireApi::GeminiInteractions).is_none());
-        assert!(SourceAdapter::between(WireApi::GeminiInteractions, other).is_none());
+    assert_eq!(interactions.len(), WireApi::ALL_NATIVE.len());
+    for client in WireApi::ALL_NATIVE {
+        let route = interactions
+            .iter()
+            .find(|route| route.wire_api == client)
+            .unwrap();
+        assert_eq!(
+            route.adapter.upstream_protocol(client).wire_api(),
+            WireApi::GeminiInteractions
+        );
+        assert_eq!(
+            route.adapter.is_passthrough(),
+            client == WireApi::GeminiInteractions
+        );
     }
 }
 
@@ -33,7 +301,7 @@ fn catalog_models_are_routable_without_generation_probes() {
     let routes = config
         .resolve("https://example.test/v1", &models, &[], WireApi::Responses)
         .unwrap();
-    assert_eq!(routes.len(), 4);
+    assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());
     assert!(routes.iter().all(|route| route.model_ids == models));
     assert!(
         catalog_capabilities(
@@ -70,7 +338,7 @@ fn legacy_configuration_uses_automatic_routes() {
             WireApi::Responses,
         )
         .unwrap();
-    assert_eq!(routes.len(), WireApi::ALL.len());
+    assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());
     assert!(routes.iter().all(|route| route.model_ids == ["gpt-test"]));
 }
 
@@ -127,7 +395,7 @@ fn legacy_bridge_supplies_physical_protocol_without_restricting_clients() {
         let routes = SourceProtocolConfig::automatic(url)
             .resolve(url, &["future-model".into()], &legacy, WireApi::Responses)
             .unwrap();
-        assert_eq!(routes.len(), WireApi::ALL.len());
+        assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());
         assert!(routes.iter().all(|route| {
             route.model_ids == ["future-model"]
                 && route.adapter.upstream_protocol(route.wire_api).wire_api() == upstream
@@ -182,7 +450,7 @@ fn endpoint_metadata_and_gemini_methods_are_scoped_declarations() {
             WireApi::Gemini,
         )
         .unwrap();
-    assert_eq!(routes.len(), 4);
+    assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());
     assert!(routes.iter().all(|route| route.model_ids == ["test"]));
 }
 
@@ -201,7 +469,7 @@ fn one_model_retains_all_declared_upstream_contracts_across_clients() {
     let routes = config
         .resolve("https://example.test/v1", &models, &[], WireApi::Responses)
         .unwrap();
-    assert_eq!(routes.len(), WireApi::ALL.len() * 2);
+    assert_eq!(routes.len(), WireApi::ALL_NATIVE.len() * 2);
     let upstreams = routes
         .iter()
         .map(|route| route.adapter.upstream_protocol(route.wire_api).wire_api())
@@ -282,7 +550,7 @@ fn failed_generation_probe_does_not_remove_catalog_models() {
     let resolved = config
         .resolve("https://example.test/v1", &models, &[], WireApi::Responses)
         .unwrap();
-    assert_eq!(resolved.len(), 4);
+    assert_eq!(resolved.len(), WireApi::ALL_NATIVE.len());
     assert!(resolved.iter().all(|route| route.model_ids == ["test"]));
     assert!(
         resolved
@@ -362,7 +630,7 @@ fn stored_participant_features_do_not_override_endpoint_identity() {
             WireApi::Responses,
         )
         .unwrap();
-    assert_eq!(routes.len(), 4);
+    assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());
     assert!(routes.iter().all(
         |route| route.adapter.upstream_protocol(route.wire_api).wire_api() == WireApi::Messages
     ));
@@ -416,6 +684,44 @@ fn explicit_endpoint_and_service_profile_do_not_match_lookalikes() {
 }
 
 #[test]
+fn protocol_specific_roots_require_the_documented_origin_and_path() {
+    for (url, expected) in [
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            Some(WireApi::ChatCompletions),
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/models",
+            Some(WireApi::ChatCompletions),
+        ),
+        (
+            "https://api.deepseek.com/anthropic",
+            Some(WireApi::Messages),
+        ),
+        (
+            "https://api.deepseek.com/anthropic/v1/",
+            Some(WireApi::Messages),
+        ),
+        ("https://generativelanguage.googleapis.com/v1beta", None),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/other",
+            None,
+        ),
+        (
+            "https://generativelanguage.googleapis.com:8443/v1beta/openai/",
+            None,
+        ),
+        (
+            "https://generativelanguage.googleapis.com.example.test/v1beta/openai/",
+            None,
+        ),
+        ("https://example.test/anthropic", None),
+    ] {
+        assert_eq!(endpoint_url_protocol(url), expected, "{url}");
+    }
+}
+
+#[test]
 fn known_multi_protocol_service_declares_its_generation_endpoints() {
     let models = vec![
         "gpt-5.6-sol".into(),
@@ -445,8 +751,8 @@ fn known_multi_protocol_service_declares_its_generation_endpoints() {
         )
         .unwrap();
 
-    assert_eq!(routes.len(), WireApi::ALL.len() * WireApi::ALL.len());
-    for client in WireApi::ALL {
+    assert_eq!(routes.len(), WireApi::ALL.len() * WireApi::ALL_NATIVE.len());
+    for client in WireApi::ALL_NATIVE {
         let client_routes = routes
             .iter()
             .filter(|route| route.wire_api == client)
@@ -475,7 +781,7 @@ fn direct_anthropic_service_uses_messages_for_every_client_contract() {
         )
         .unwrap();
 
-    assert_eq!(routes.len(), WireApi::ALL.len());
+    assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());
     assert!(routes.iter().all(|route| {
         route.adapter.upstream_protocol(route.wire_api).wire_api() == WireApi::Messages
     }));
@@ -495,7 +801,7 @@ fn direct_gemini_service_uses_generate_content_for_every_client_contract() {
         )
         .unwrap();
 
-    assert_eq!(routes.len(), WireApi::ALL.len());
+    assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());
     assert!(routes.iter().all(|route| {
         route.adapter.upstream_protocol(route.wire_api).wire_api() == WireApi::Gemini
     }));
@@ -552,7 +858,7 @@ fn catalog_preferences_never_create_support_on_an_unknown_reseller() {
             .filter(|route| route.model_ids.iter().any(|id| id == model))
             .map(|route| route.wire_api)
             .collect::<BTreeSet<_>>();
-        assert_eq!(clients.len(), WireApi::ALL.len(), "{model}");
+        assert_eq!(clients.len(), WireApi::ALL_NATIVE.len(), "{model}");
     }
 }
 
@@ -591,7 +897,7 @@ fn explicit_source_endpoint_takes_priority_over_manufacturer_hint() {
         upstreams(&routes, "claude-test"),
         BTreeSet::from([WireApi::ChatCompletions])
     );
-    assert_eq!(routes.len(), WireApi::ALL.len());
+    assert_eq!(routes.len(), WireApi::ALL_NATIVE.len());
 }
 
 #[test]

@@ -27,6 +27,31 @@ fn permitted_protocol_headers_preserve_all_values_and_opaque_bytes() {
 }
 
 #[test]
+fn non_ascii_connection_options_do_not_hide_other_hop_local_fields() {
+    let mut client = HeaderMap::new();
+    client.append(
+        "connection",
+        HeaderValue::from_bytes(b"openai-beta, anthropic-beta, user-agent,\x80").unwrap(),
+    );
+    client.insert("openai-beta", HeaderValue::from_static("synthetic-beta"));
+    client.insert("anthropic-beta", HeaderValue::from_static("synthetic-beta"));
+    client.insert("user-agent", HeaderValue::from_static("synthetic-agent"));
+    for forwarded in [
+        forwarded_responses_headers(&client),
+        forwarded_messages_headers(&client),
+        forwarded_bridge_messages_headers(&client),
+        forwarded_bridge_gemini_headers(&client),
+    ] {
+        for name in ["openai-beta", "anthropic-beta", "user-agent"] {
+            assert!(
+                !forwarded.contains_key(name),
+                "{name} crossed request boundary"
+            );
+        }
+    }
+}
+
+#[test]
 fn connection_options_and_unknown_extensions_are_not_forwarded() {
     let mut client = HeaderMap::new();
     client.append(
@@ -351,6 +376,20 @@ fn forwarded_messages_headers_keep_protocol_metadata_and_drop_client_credentials
             "{name} must not be forwarded"
         );
     }
+}
+
+#[test]
+fn messages_version_is_forwarded_only_as_a_single_end_to_end_header() {
+    let mut headers = HeaderMap::new();
+    let name = "anthropic-version";
+    assert!(!forwarded_messages_headers(&headers).contains_key(name));
+    headers.insert(name, HeaderValue::from_static("2026-10-21"));
+    assert_eq!(forwarded_messages_headers(&headers)[name], "2026-10-21");
+    headers.append(name, HeaderValue::from_static("2023-06-01"));
+    assert!(!forwarded_messages_headers(&headers).contains_key(name));
+    headers.insert(name, HeaderValue::from_static("2026-10-21"));
+    headers.insert("connection", HeaderValue::from_static("anthropic-version"));
+    assert!(!forwarded_messages_headers(&headers).contains_key(name));
 }
 
 #[test]

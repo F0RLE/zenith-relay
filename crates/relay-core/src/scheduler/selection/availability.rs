@@ -33,13 +33,16 @@ impl PoolScheduler {
         selection_request: SelectionRequest<'_>,
         operation: RotationOperation,
     ) -> bool {
-        let lane = if operation == RotationOperation::Image {
-            InFlightLane::Image
-        } else {
-            InFlightLane::Text
-        };
-        self.select_for_operation(selection_request, lane, operation)
-            .is_some()
+        self.has_availability_for(selection_request, operation, |availability| {
+            matches!(availability, CandidateAvailability::Ready { .. })
+        })
+    }
+
+    pub(super) fn retain_free_lanes(&self, request: &mut RotationRequest) {
+        if let Some(allowed) = &mut request.allowed_candidates {
+            let lane = request.operation.into();
+            allowed.retain(|id| self.lane_allows(&self.candidates[id], lane));
+        }
     }
 
     pub(super) fn model_operation(model: &str) -> RotationOperation {
@@ -55,29 +58,57 @@ impl PoolScheduler {
         selection_request: SelectionRequest<'_>,
         operation: RotationOperation,
     ) -> bool {
-        let Some(projected) = self.prepare_rotation_request(&selection_request, operation) else {
-            return false;
-        };
-        let lane = if operation == RotationOperation::Image {
-            InFlightLane::Image
-        } else {
-            InFlightLane::Text
-        };
-        self.candidates.values().any(|candidate| {
-            match self.rotation.candidate_availability(
-                &projected,
-                &candidate.id,
-                selection_request.now_ms,
-            ) {
-                CandidateAvailability::Busy(_) => true,
-                CandidateAvailability::Ready { .. } => {
-                    // Engine settlement may precede physical reservation release.
-                    // Both lanes wait through that gap instead of rejecting work.
-                    !self.lane_allows(candidate, lane)
-                }
-                _ => false,
-            }
+        self.has_availability_for(selection_request, operation, |availability| {
+            matches!(availability, CandidateAvailability::Busy(_))
         })
+    }
+
+    /// Another principal has the turn. A free or occupied route can still queue.
+    pub(crate) fn can_wait_for_turn(
+        &mut self,
+        selection_request: SelectionRequest<'_>,
+        operation: RotationOperation,
+    ) -> bool {
+        self.has_availability_for(selection_request, operation, |availability| {
+            matches!(
+                availability,
+                CandidateAvailability::Ready { .. } | CandidateAvailability::Busy(_)
+            )
+        })
+    }
+
+    fn has_availability_for(
+        &mut self,
+        selection_request: SelectionRequest<'_>,
+        operation: RotationOperation,
+        matches: impl Fn(CandidateAvailability) -> bool,
+    ) -> bool {
+        self.prepare_rotation_request(&selection_request, operation)
+            .is_some_and(|projected| {
+                self.projected_availability(&projected, selection_request.now_ms)
+                    .any(|(_, availability)| matches(availability))
+            })
+    }
+
+    fn projected_availability<'a>(
+        &'a self,
+        request: &'a RotationRequest,
+        now_ms: u64,
+    ) -> impl Iterator<Item = (&'a RuntimeCandidate, CandidateAvailability)> + 'a {
+        let lane = request.operation.into();
+        self.rotation
+            .request_availability(request, now_ms)
+            .filter_map(move |(id, availability)| {
+                let candidate = self.candidates.get(id)?;
+                // Engine settlement can precede release of the physical slot.
+                let availability = match availability {
+                    CandidateAvailability::Ready { .. } if !self.lane_allows(candidate, lane) => {
+                        CandidateAvailability::Busy(CandidateBlockReason::CapacityBusy)
+                    }
+                    availability => availability,
+                };
+                Some((candidate, availability))
+            })
     }
 
     pub(crate) fn recovery_retry_at_for(
@@ -86,17 +117,17 @@ impl PoolScheduler {
         operation: RotationOperation,
     ) -> Option<u64> {
         let projected = self.prepare_rotation_request(&selection_request, operation)?;
-        // A timer may have elapsed while another request completed. In that
-        // case the caller can immediately retry, using its original budget.
-        if self
-            .rotation
-            .select(&projected, selection_request.now_ms)
-            .is_some()
-        {
-            return Some(selection_request.now_ms);
+        let mut next_wakeup: Option<u64> = None;
+        for (_, availability) in self.projected_availability(&projected, selection_request.now_ms) {
+            match availability {
+                CandidateAvailability::Ready { .. } => return Some(selection_request.now_ms),
+                CandidateAvailability::WaitUntil { at_ms, .. } => {
+                    next_wakeup = Some(next_wakeup.map_or(at_ms, |next| next.min(at_ms)));
+                }
+                _ => {}
+            }
         }
-        self.rotation
-            .next_wakeup(&projected, selection_request.now_ms)
+        next_wakeup
     }
 
     pub fn earliest_retry_at(&mut self, selection_request: SelectionRequest<'_>) -> Option<u64> {
@@ -131,12 +162,10 @@ impl PoolScheduler {
         let projected = self.prepare_rotation_request(&selection_request, operation)?;
         let mut deadline: Option<u64> = None;
         let mut reason = CooldownReason::RateLimit;
-        for candidate in self.candidates.values() {
-            match self.rotation.candidate_availability(
-                &projected,
-                &candidate.id,
-                selection_request.now_ms,
-            ) {
+        for (candidate, availability) in
+            self.projected_availability(&projected, selection_request.now_ms)
+        {
+            match availability {
                 CandidateAvailability::WaitUntil {
                     at_ms,
                     reason: block,
@@ -145,7 +174,8 @@ impl PoolScheduler {
                         Some(deadline.map_or(at_ms, |known_deadline| known_deadline.min(at_ms)));
                     let next_reason = match block {
                         CandidateBlockReason::CircuitOpen => CooldownReason::Transient,
-                        CandidateBlockReason::QuotaExhausted => CooldownReason::Mandatory,
+                        CandidateBlockReason::QuotaExhausted
+                        | CandidateBlockReason::LinkedQuotaExhausted => CooldownReason::Mandatory,
                         _ => self.cooldown_reason_for(
                             candidate,
                             selection_request.model,
@@ -163,30 +193,28 @@ impl PoolScheduler {
         deadline.map(|at| (at, reason))
     }
 
-    pub(crate) fn is_eligible(
-        &self,
-        candidate: &RuntimeCandidate,
+    pub(super) fn is_eligible(
+        &mut self,
+        candidate_id: &str,
         model: &str,
         protocols: &[WireApi],
         scope: &CandidateScope,
         now_ms: u64,
     ) -> bool {
-        if !self.rotation_visible(candidate, model, protocols, scope, now_ms) {
+        if !self.dispatch_visible(candidate_id, model, protocols, scope, now_ms) {
             return false;
         }
-        let mut projection = self.clone();
-        projection.sync_all_rotation_candidates();
-        let candidate_request = projection.rotation_request(
+        self.sync_all_rotation_candidates();
+        let candidate_request = self.rotation_request(
             None,
-            Some(&candidate.id),
+            Some(candidate_id),
             model,
             Self::model_operation(model),
-            BTreeSet::from([candidate.id.clone()]),
+            BTreeSet::from([candidate_id.to_owned()]),
         );
         matches!(
-            projection
-                .rotation
-                .candidate_availability(&candidate_request, &candidate.id, now_ms,),
+            self.rotation
+                .candidate_availability(&candidate_request, candidate_id, now_ms),
             CandidateAvailability::Ready { .. }
         )
     }
@@ -207,9 +235,9 @@ impl PoolScheduler {
                 continue;
             }
             let candidate_reason = self
-                .cooldown_reasons
+                .cooldown_metadata
                 .get(&(candidate.id.clone(), candidate_model.clone()))
-                .copied()
+                .and_then(|metadata| metadata.reason)
                 .unwrap_or(CooldownReason::Transient);
             reason = Some(Self::aggregate_cooldown_reason(
                 reason.unwrap_or(CooldownReason::RateLimit),
@@ -229,6 +257,9 @@ impl PoolScheduler {
             }
             (CooldownReason::Transient, _) | (_, CooldownReason::Transient) => {
                 CooldownReason::Transient
+            }
+            (CooldownReason::QuotaExhausted, _) | (_, CooldownReason::QuotaExhausted) => {
+                CooldownReason::QuotaExhausted
             }
             _ => CooldownReason::RateLimit,
         }

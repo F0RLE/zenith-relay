@@ -29,7 +29,7 @@ async fn terminal_releases_reader_before_the_client_drains_queued_output() {
                 sender.send(Ok(frame(terminal.clone()))).unwrap();
                 Bytes::new()
             };
-            let mut body = translate_stream(first, inner, request().into());
+            let mut body = translate_wire(first, inner, request().into());
             let first_output = body.next().await.unwrap().unwrap();
             assert!(
                 sender.is_closed(),
@@ -77,7 +77,7 @@ async fn transport_error_releases_reader_without_another_poll() {
             .send(Err(response.error_for_status().unwrap_err()))
             .unwrap();
         let mut body = if translate {
-            translate_stream(Bytes::new(), inner, request().into())
+            translate_wire(Bytes::new(), inner, request().into())
         } else {
             guard_progress(inner, None)
         };
@@ -98,7 +98,7 @@ async fn nonterminal_text_keeps_reader_until_client_cancellation() {
             json!({"type":"response.output_text.delta","output_index":0,"delta":"Working"}),
         )))
         .unwrap();
-    let mut body = translate_stream(Bytes::new(), inner, request().into());
+    let mut body = translate_wire(Bytes::new(), inner, request().into());
     assert!(body.next().await.unwrap().is_ok());
     assert!(!sender.is_closed());
     drop(body);

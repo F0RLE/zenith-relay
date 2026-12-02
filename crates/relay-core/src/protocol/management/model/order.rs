@@ -85,32 +85,23 @@ impl ModelDisplayProjection<'_> {
     ) -> BTreeMap<String, ModelCatalogIdentity> {
         let source_models = sources.iter().flat_map(|source| {
             source
-                .models
-                .iter()
-                .chain(
-                    source
-                        .protocol_bindings
-                        .iter()
-                        .flat_map(|binding| &binding.model_ids),
-                )
-                .chain(
-                    source
-                        .allowed_models
-                        .iter()
-                        .chain(&source.excluded_models)
-                        .filter(|model| !model.contains('*')),
-                )
-                .chain(source.model_price_overrides.keys())
-                .chain(source.detected_model_prices.keys())
+                .inventory_model_ids()
+                .chain(exact_model_rules(
+                    &source.allowed_models,
+                    &source.excluded_models,
+                ))
+                .chain(source.model_price_overrides.keys().map(String::as_str))
+                .chain(source.detected_model_prices.keys().map(String::as_str))
         });
         let account_models = accounts.iter().flat_map(|account| {
-            account.models.iter().chain(
-                account
-                    .allowed_models
-                    .iter()
-                    .chain(&account.excluded_models)
-                    .filter(|model| !model.contains('*')),
-            )
+            account
+                .models
+                .iter()
+                .map(String::as_str)
+                .chain(exact_model_rules(
+                    &account.allowed_models,
+                    &account.excluded_models,
+                ))
         });
         self.display
             .merge(source_models.chain(account_models), saved_order)
@@ -129,6 +120,17 @@ impl ModelDisplayProjection<'_> {
             })
             .collect()
     }
+}
+
+fn exact_model_rules<'a>(
+    allowed: &'a [String],
+    excluded: &'a [String],
+) -> impl Iterator<Item = &'a str> {
+    allowed
+        .iter()
+        .chain(excluded)
+        .filter(|model| !model.contains('*'))
+        .map(String::as_str)
 }
 
 /// Order complete member inventories for the editors, including excluded models
@@ -151,15 +153,9 @@ impl ModelDisplayProjection<'_> {
         saved_order: &[String],
     ) {
         for source in sources {
-            source.models = self.display.merge(
-                source.models.iter().chain(
-                    source
-                        .protocol_bindings
-                        .iter()
-                        .flat_map(|binding| &binding.model_ids),
-                ),
-                saved_order,
-            );
+            source.models = self
+                .display
+                .merge(source.inventory_model_ids(), saved_order);
         }
         for account in accounts {
             account.models = self.display.merge(account.models.iter(), saved_order);

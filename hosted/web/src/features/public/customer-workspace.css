@@ -1,0 +1,5 @@
+.hosted-app[data-workspace="customer"] .hosted-balance:focus-visible { border-color: var(--accent); }
+.hosted-app .customer-workspace-error { color: var(--error); margin-block: 12px; }
+.hosted-app .wallet-history-amount { text-align: end; font-variant-numeric: tabular-nums; }
+.customer-workspace-maintenance { margin:0 0 16px; padding:10px 14px; border:1px solid var(--border);
+  border-radius:12px; background:var(--surface); color:var(--secondary); font-size:13px; overflow-wrap:anywhere; }

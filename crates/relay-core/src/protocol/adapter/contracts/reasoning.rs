@@ -1,6 +1,7 @@
 use super::{AdapterError, AdapterResult};
 use crate::WireApi;
 use crate::model_metadata::{ModelCapabilities, ReasoningMethod};
+use crate::protocol::request_controls::bridge_budget_for_effort;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 /// The internal upstream thinking contract used by a Messages bridge.
@@ -27,26 +28,11 @@ impl MessagesReasoningMode {
         match self {
             _ if effort == "none" => true,
             Self::Disabled => false,
-            Self::Budget => reasoning_effort_budget(&effort).is_some(),
+            Self::Budget => bridge_budget_for_effort(&effort).is_some(),
             Self::Adaptive => {
                 matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max")
             }
         }
-    }
-}
-
-/// Relay's explicit effort-to-budget conversion for budget-based bridges.
-/// This does not describe a provider's native effort semantics or capabilities.
-pub(in crate::protocol::adapter) fn reasoning_effort_budget(effort: &str) -> Option<u64> {
-    match crate::catalog::canonical_reasoning_level(effort).as_str() {
-        "none" => Some(0),
-        "minimal" => Some(1_024),
-        "low" => Some(4_096),
-        "medium" => Some(8_192),
-        "high" => Some(16_384),
-        "xhigh" => Some(24_576),
-        "max" | "ultra" => Some(32_000),
-        _ => None,
     }
 }
 
@@ -117,7 +103,14 @@ impl<'a> ReasoningPolicy<'a> {
             return Err(AdapterError::reasoning_unsupported());
         }
         match self.protocol {
-            WireApi::GeminiInteractions => return Err(AdapterError::reasoning_unsupported()),
+            WireApi::GeminiInteractions => {
+                if !crate::protocol::interactions::supports_thinking_level(&effort) {
+                    return Err(AdapterError::reasoning_unsupported());
+                }
+                // Interactions exposes levels even on Gemini models whose
+                // GenerateContent endpoint uses a token budget.
+                fields.insert("thinking_level".into(), effort.into());
+            }
             WireApi::Responses => {
                 fields.insert("reasoning".into(), json!({"effort": effort}));
             }
@@ -139,7 +132,7 @@ impl<'a> ReasoningPolicy<'a> {
                     return Err(AdapterError::reasoning_unsupported());
                 }
                 if self.method().is_none() && self.mode == MessagesReasoningMode::Budget {
-                    let budget = reasoning_effort_budget(&effort)
+                    let budget = bridge_budget_for_effort(&effort)
                         .ok_or_else(AdapterError::reasoning_unsupported)?;
                     return self.apply_budget(fields, budget, explicit_max_tokens);
                 }

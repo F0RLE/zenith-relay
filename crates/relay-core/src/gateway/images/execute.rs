@@ -2,7 +2,7 @@ use super::super::errors::{AttemptFailure, api_error_with_origin_and_category, c
 use super::super::now_ms;
 use super::super::request::request_id;
 use super::{IMAGE_PROTOCOLS, ImageEndpoint, PreparedImageRequest};
-use crate::runtime::AuthenticatedKey;
+use crate::runtime::{AdmissionRoute, AuthenticatedKey, RouteAttemptContext};
 use crate::{ErrorOrigin, GatewayRuntime};
 use attempt::SelectedImageRoute;
 use attempt::run_selected_attempt;
@@ -25,26 +25,31 @@ pub(super) async fn execute_prepared(
     key: AuthenticatedKey,
     prepared: PreparedImageRequest,
     endpoint: ImageEndpoint,
+    started: tokio::time::Instant,
+    ingress: crate::runtime::RequestIngressTiming,
 ) -> Response<Body> {
     let request_id = request_id();
     let budget = crate::scheduler::rotation::SharedRequestBudget::for_incoming_request(
         runtime.request_dispatch_budget(),
     );
-    budget.retain_input_bytes(
-        prepared
-            .input_images
-            .iter()
-            .map(String::capacity)
-            .fold(
-                prepared.raw_body.len().saturating_add(
-                    crate::gateway::request_body::retained_object_bytes(&prepared.fields),
-                ),
-                usize::saturating_add,
-            )
-            .saturating_add(prepared.mask_image.as_ref().map_or(0, String::capacity))
-            .saturating_mul(3)
-            .saturating_add(16 * 1024),
-    );
+    let scope = runtime.track_request_usage_from(&request_id, &budget, started, ingress);
+    let response =
+        execute_attempts(&runtime, &key, &prepared, endpoint, &request_id, &budget).await;
+    let streaming = response.status().is_success()
+        && crate::transport::has_event_stream_content_type(response.headers());
+    scope.finish(response.status().as_u16(), streaming);
+    response
+}
+
+async fn execute_attempts(
+    runtime: &Arc<GatewayRuntime>,
+    key: &AuthenticatedKey,
+    prepared: &PreparedImageRequest,
+    endpoint: ImageEndpoint,
+    request_id: &str,
+    budget: &crate::scheduler::rotation::SharedRequestBudget,
+) -> Response<Body> {
+    budget.retain_input_bytes(prepared.retained_request_bytes());
     let mut tried = HashSet::new();
     let mut last_failure = None;
     let mut last_failure_origin = ErrorOrigin::Relay;
@@ -54,14 +59,15 @@ pub(super) async fn execute_prepared(
         if !budget.can_dispatch() {
             break;
         }
+        let selection_started = runtime.diagnostics_enabled().then(std::time::Instant::now);
         let Some((selected, lease)) = runtime
             .select_and_reserve_image_with_budget(
-                &key,
+                key,
                 &prepared.resolved_model,
                 IMAGE_PROTOCOLS,
                 &tried,
                 now_ms(),
-                &budget,
+                budget,
             )
             .await
         else {
@@ -76,18 +82,24 @@ pub(super) async fn execute_prepared(
         ) else {
             continue;
         };
-        route.half_open_probe = selected.half_open_probe;
-        route.routing = Some(selected.diagnostics);
-        route.client_context_id = prepared.client_context_id.clone();
+        route.attempt = RouteAttemptContext::selected(
+            selected.half_open_probe,
+            selected.diagnostics,
+            crate::UsageTransport::Http,
+            prepared.client_context_id.as_deref(),
+        );
+        if let Some(started) = selection_started {
+            runtime.record_request_selection(request_id, started);
+        }
         let lease = Arc::new(lease);
         let route_origin = super::super::response::route_error_origin(&route);
         match run_selected_attempt(SelectedImageRoute {
-            runtime: &runtime,
-            key: &key,
-            prepared: &prepared,
+            runtime,
+            key,
+            prepared,
             endpoint,
-            request_id: &request_id,
-            budget: &budget,
+            request_id,
+            budget,
             lease: &lease,
             route,
         })
@@ -101,25 +113,27 @@ pub(super) async fn execute_prepared(
         }
     }
 
-    if let Some(error) = super::super::errors::admission_error(&budget) {
+    if let Some(error) = super::super::errors::admission_error(budget) {
         return error;
     }
     let failure = last_failure.unwrap_or_else(AttemptFailure::no_candidate);
     if failure.status == StatusCode::TOO_MANY_REQUESTS
         && let Some((retry_at, reason)) = runtime.all_applicable_cooldown(
-            &key,
-            &prepared.resolved_model,
-            IMAGE_PROTOCOLS,
-            &HashSet::new(),
-            None,
+            AdmissionRoute {
+                key,
+                model: &prepared.resolved_model,
+                protocols: IMAGE_PROTOCOLS,
+                tried: &HashSet::new(),
+                response_affinity: None,
+                operation: crate::scheduler::rotation::RotationOperation::Image,
+            },
             now_ms(),
-            crate::scheduler::rotation::RotationOperation::Image,
         )
     {
         return cooldown_error(
             retry_at,
             Some(&failure),
-            reason == crate::scheduler::CooldownReason::RateLimit,
+            reason.is_rate_limit(),
             last_failure_origin,
         );
     }
@@ -130,6 +144,6 @@ pub(super) async fn execute_prepared(
         failure.category,
         failure.category,
         origin,
-        Some(&request_id),
+        Some(request_id),
     )
 }

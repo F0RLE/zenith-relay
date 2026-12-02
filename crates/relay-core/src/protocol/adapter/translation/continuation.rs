@@ -1,4 +1,5 @@
 use super::*;
+use crate::protocol::adapter::contracts::ResponsesInput;
 use serde_json::json;
 
 /// Stateless clients replay portable history. Its last assistant turn identifies
@@ -10,43 +11,20 @@ pub(super) fn request_key(
 ) -> AdapterResult<Option<String>> {
     // Lookup and request preparation must hash the same portable view of a
     // Relay-owned checkpoint. Compaction control items are not provider turns.
-    let compaction = if client == WireApi::Responses {
-        Some(super::super::compaction::prepare_bridged_compaction(
-            request,
-        )?)
+    let mut messages = if client == WireApi::Responses {
+        let compaction = super::super::compaction::prepare_bridged_compaction(request)?;
+        decode::responses_lookup(ResponsesInput::from_request(compaction.request(request)))?
     } else {
-        None
+        decode::request(client, request)?.messages
     };
-    let request = compaction
-        .as_ref()
-        .map_or(request, |compaction| compaction.request(request));
-    // A lookup compares portable history only. This does not authorize
-    // forwarding ciphertext or reconstructing a native signed block.
-    let portable;
-    let request = if client == WireApi::Responses {
-        let input = request
-            .get("input")
-            .ok_or_else(AdapterError::invalid_request)?;
-        portable = json!({"input": match input {
-            Value::Array(items) => Value::Array(items.iter()
-                .filter(|item| item.get("type").and_then(Value::as_str) != Some("reasoning"))
-                .cloned().collect()),
-            input => input.clone(),
-        }});
-        &portable
-    } else {
-        request
-    };
-    let mut decoded = decode::request(client, request)?;
-    decode::resolve_tool_history(&mut decoded.messages)?;
-    let Some(end) = decoded
-        .messages
+    decode::resolve_tool_history(&mut messages)?;
+    let Some(end) = messages
         .iter()
         .rposition(|message| message.role == Role::Assistant)
     else {
         return Ok(None);
     };
-    history_key(client, model, &decoded.messages[..=end]).map(Some)
+    history_key(client, model, &messages[..=end]).map(Some)
 }
 
 pub(super) fn history_key(
@@ -103,9 +81,10 @@ pub(super) fn history_key(
                     id,
                     content,
                     is_error,
+                    format,
                     ..
                 } => {
-                    json!({"result": id, "content": content, "is_error": is_error})
+                    json!({"result": id, "content": content, "is_error": is_error, "format":format})
                 }
             };
             append_history_block(&mut blocks, value);
@@ -155,6 +134,7 @@ pub(super) fn restore(
     upstream: WireApi,
     model: &str,
     mode: MessagesReasoningMode,
+    explicit_predecessor: bool,
 ) -> AdapterResult<BTreeMap<usize, Vec<Value>>> {
     if !previous.reusable
         || previous.client_wire_api != Some(client)
@@ -167,7 +147,7 @@ pub(super) fn restore(
     let mut history = previous
         .portable_history
         .ok_or_else(AdapterError::continuation_mismatch)?;
-    if client != WireApi::Responses {
+    if !explicit_predecessor {
         let end = request
             .messages
             .iter()
@@ -187,9 +167,9 @@ pub(super) fn restore(
 
 pub(super) fn replay_items(protocol: WireApi, native: &[Value]) -> Vec<Value> {
     match protocol {
-        WireApi::Responses => native.to_vec(),
+        WireApi::Responses | WireApi::GeminiInteractions => native.to_vec(),
         WireApi::Messages => vec![json!({"role":"assistant", "content":native})],
         WireApi::Gemini => vec![json!({"role":"model", "parts":native})],
-        WireApi::ChatCompletions | WireApi::GeminiInteractions => Vec::new(),
+        WireApi::ChatCompletions => Vec::new(),
     }
 }

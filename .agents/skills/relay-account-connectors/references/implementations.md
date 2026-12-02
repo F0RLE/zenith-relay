@@ -13,11 +13,9 @@ Read each helper's callers to trace its full lifecycle.
 | [EasyCLIProxyAPI](https://github.com/router-for-me/EasyCLIProxyAPI) | `1d5198eb672a0e0e3257a275bd2b9e42951dbdeb` | MIT | `src-tauri/src/agents/native_oauth.rs` |
 | [CLIProxyAPI-Rust](https://github.com/IuCC123/CLIProxyAPI-Rust) | `b07936ba6b1a9faf557af44575f7d982f38636b0` | Unlicense | `src/oauth.rs` |
 
-The login/import and refresh notes below intentionally retain the exact older
-revisions used for those behavior comparisons; they do not claim those details
-were re-audited at the refreshed heads. Verify the current official provider
-contract before implementation. Source examples do not establish provider
-permission, account access, or compatibility.
+The login, import and refresh comparisons use the older revisions cited below.
+Verify the current provider contract before implementation. A source example
+does not establish provider permission, account access, or compatibility.
 
 ## Login and import
 

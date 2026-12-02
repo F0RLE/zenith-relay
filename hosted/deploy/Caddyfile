@@ -1,0 +1,153 @@
+{
+	admin off
+	persist_config off
+	auto_https disable_redirects
+	skip_install_trust
+	storage file_system "{$RELAY_EDGE_STATE}"
+	servers {
+		protocols h1 h2
+		strict_sni_host on
+		timeouts {
+			read_header 10s
+			idle 60s
+		}
+	}
+	log {
+		level WARN
+		exclude http.log.access http.log.error
+	}
+}
+
+(relay_transport) {
+	# Do not replay a request or detach an SSE read from the client.
+	lb_retries 0
+	transport http {
+		versions 1.1
+		keepalive off
+		compression off
+	}
+}
+
+(relay_proxy) {
+	reverse_proxy {args[0]} 127.0.0.1:{args[1]} {
+		import relay_transport
+	}
+}
+
+(relay_text_proxy) {
+	reverse_proxy {args[0]} 127.0.0.1:{$RELAY_EDGE_TEXT_PORT:1444} {
+		import relay_transport
+		import {$RELAY_EDGE_TEXT_BALANCING:relay_disabled}
+		header_up -Cookie
+		header_up -X-Relay-CSRF
+		header_down -Set-Cookie
+	}
+}
+
+(relay_text_dual) {
+	to 127.0.0.1:{$RELAY_EDGE_TEXT_SECOND_PORT:1446}
+	lb_policy round_robin
+	health_uri /health/ready
+	health_interval 2s
+	health_timeout 1500ms
+	health_fails 2
+}
+
+(relay_disabled) {
+}
+
+(relay_text) {
+	@text_write {
+		method POST
+		path_regexp ^/(v1/(responses(/input_tokens)?|messages(/count_tokens)?|images/(generations|edits))|v1beta/(cachedContents|models/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}:(generateContent|streamGenerateContent|countTokens)))$
+	}
+	@text_read {
+		method GET
+		path_regexp ^/(v1/(images/)?models|api/hosted/v1/requests/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/status|v1beta/cachedContents(/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})?)$
+	}
+	@cache_change {
+		method PATCH DELETE
+		path_regexp ^/v1beta/cachedContents/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$
+	}
+	vars @text_write relay_text enabled
+	vars @text_read relay_text enabled
+	vars @cache_change relay_text enabled
+}
+
+(relay_text_websocket) {
+	@responses_socket {
+		method GET
+		path_regexp ^/v1/responses$
+		header_regexp Upgrade (?i)^websocket$
+		header !Origin
+		header !Cookie
+		header !Sec-WebSocket-Protocol
+		header !Idempotency-Key
+	}
+	vars @responses_socket relay_text enabled
+}
+
+(relay_transfers) {
+	@transfer_read {
+		method GET
+		path_regexp ^/api/hosted/v1/transfer/status$
+	}
+	@transfer_write {
+		method POST
+		path_regexp ^/api/hosted/v1/transfer/(commit|intake/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$
+	}
+	request_body @transfer_write {
+		max_size 3073
+	}
+	import relay_proxy @transfer_read {$RELAY_EDGE_TRANSFER_PORT:1445}
+	import relay_proxy @transfer_write {$RELAY_EDGE_TRANSFER_PORT:1445}
+}
+
+https://localhost:{$RELAY_EDGE_PORT:1440} {
+	bind 127.0.0.1
+	tls internal
+
+	route {
+		@wrong_authority not vars {http.request.hostport} localhost:{$RELAY_EDGE_PORT:1440}
+		error @wrong_authority 421
+		@connect method CONNECT
+		error @connect 405
+
+		request_header -Forwarded
+		request_header -X-Forwarded-*
+		request_header -X-Real-IP
+
+		import {$RELAY_EDGE_TEXT_WEBSOCKET_ROUTES:relay_disabled}
+		@unlisted_upgrade {
+			header Upgrade *
+			not vars {http.vars.relay_text} enabled
+		}
+		error @unlisted_upgrade 405
+
+		import {$RELAY_EDGE_TEXT_ROUTES:relay_disabled}
+		# One handler keeps readiness probes shared across every model API route.
+		@text_backend vars {http.vars.relay_text} enabled
+		import relay_text_proxy @text_backend
+		import {$RELAY_EDGE_TRANSFER_ROUTES:relay_disabled}
+
+		@reserved {
+			path /api/hosted/v1/setup /api/hosted/v1/setup/*
+			path /api/hosted/v1/requests /api/hosted/v1/requests/*
+			path /api/hosted/v1/transfer /api/hosted/v1/transfer/*
+		}
+		error @reserved 404
+		@control path / /docs /legal /login /app /app/* /admin /admin/* /assets/* /fonts/* /api/hosted/v1/*
+		import relay_proxy @control {$RELAY_EDGE_CONTROL_PORT:1443}
+		error 404
+	}
+
+	handle_errors {
+		header {
+			Cache-Control no-store
+			Content-Type application/json
+			X-Content-Type-Options nosniff
+			X-Should-Retry false
+		}
+		respond `{"error":{"type":"relay_error","code":"relay_edge_refused","message":"Request not served by the public proxy."}}` {err.status_code}
+	}
+}

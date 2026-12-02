@@ -4,8 +4,8 @@
 //! execution calls it for compact and wake endpoints. It never guesses who owns
 //! the ciphertext or attempts to decrypt it.
 
-use crate::gateway::request::responses_item_has_ciphertext;
-use serde_json::{Map, Value};
+use crate::gateway::request::{keep_visible_reasoning, responses_item_has_ciphertext};
+use serde_json::Value;
 use std::collections::HashSet;
 
 #[derive(serde::Deserialize)]
@@ -68,12 +68,7 @@ pub(in crate::gateway::execution) fn drop_rejected_encrypted_context(
     let Some(index) = rejected_reasoning_index(input_items, error) else {
         return false;
     };
-    if let Some(visible) = input_items[index]
-        .as_object()
-        .and_then(visible_item_without_ciphertext)
-    {
-        input_items[index] = visible;
-    } else {
+    if !keep_visible_reasoning(&mut input_items[index]) {
         input_items.remove(index);
     }
     true
@@ -214,28 +209,6 @@ fn is_encrypted_history_item(history_item: &Value) -> bool {
             .get("id")
             .and_then(Value::as_str)
             .is_some_and(|response_item_id| response_item_id.starts_with("rs_"))
-}
-
-fn visible_item_without_ciphertext(item_object: &Map<String, Value>) -> Option<Value> {
-    let mut visible = item_object.clone();
-    visible.remove("encrypted_content");
-    visible.remove("id");
-    has_visible_text(&visible).then_some(Value::Object(visible))
-}
-
-fn has_visible_text(item_object: &Map<String, Value>) -> bool {
-    ["summary", "content"].into_iter().any(|field| {
-        item_object
-            .get(field)
-            .and_then(Value::as_array)
-            .is_some_and(|parts| {
-                parts.iter().any(|part| {
-                    part.get("text")
-                        .and_then(Value::as_str)
-                        .is_some_and(|text| !text.trim().is_empty())
-                })
-            })
-    })
 }
 
 #[cfg(test)]

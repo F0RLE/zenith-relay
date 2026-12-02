@@ -128,6 +128,29 @@ mod tests {
     }
 
     #[test]
+    fn rounding_does_not_invent_exhaustion_or_exactly_full_quota() {
+        let secondary = QuotaWindowKind::Secondary;
+        let partial = QuotaWindow::normalize(input(secondary, 0.001, 1_000), None).unwrap();
+        assert_eq!(partial.available_basis_points, Some(1));
+        assert!(!partial.is_exhausted());
+        assert!(partial.exhaustion_transition().is_none());
+
+        let exhausted =
+            QuotaWindow::normalize(input(secondary, 0.0, 2_000), Some(&partial)).unwrap();
+        assert_eq!(exhausted.available_basis_points, Some(0));
+        assert!(
+            exhausted
+                .exhaustion_transition_from(Some(&partial))
+                .is_some()
+        );
+
+        let near_full = QuotaWindow::normalize(input(secondary, 99.999, 3_000), None).unwrap();
+        assert_eq!(near_full.available_basis_points, Some(9_999));
+        let full = QuotaWindow::normalize(input(secondary, 100.0, 4_000), None).unwrap();
+        assert_eq!(full.available_basis_points, Some(10_000));
+    }
+
+    #[test]
     fn full_transition_and_fingerprint_survive_restart() {
         let prior_window =
             QuotaWindow::normalize(input(QuotaWindowKind::Primary, 40.0, 1_000), None).unwrap();
@@ -209,6 +232,27 @@ mod tests {
     }
 
     #[test]
+    fn starting_an_idle_full_quota_preserves_the_cycle_until_its_running_timer_expires() {
+        let mut idle_input = input(QuotaWindowKind::Primary, 100.0, 1_000);
+        idle_input.reset = Some(ResetTime::RelativeSeconds(0));
+        let idle = QuotaWindow::normalize(idle_input, None).unwrap();
+        let running =
+            QuotaWindow::normalize(input(QuotaWindowKind::Primary, 100.0, 2_000), Some(&idle))
+                .unwrap();
+        assert_eq!(
+            idle.full_transition_fingerprint,
+            running.full_transition_fingerprint
+        );
+        assert!(running.full_transition_from(Some(&idle)).is_none());
+
+        let deadline = running.reset_at_ms.unwrap();
+        let mut next_input = input(QuotaWindowKind::Primary, 100.0, deadline + 1_000);
+        next_input.reset = Some(ResetTime::RelativeSeconds(0));
+        let next = QuotaWindow::normalize(next_input, Some(&running)).unwrap();
+        assert!(next.full_transition_from(Some(&running)).is_some());
+    }
+
+    #[test]
     fn full_quota_respects_an_explicit_provider_cycle_change() {
         let mut previous_input = input(QuotaWindowKind::Primary, 100.0, 1_000);
         previous_input.provider_cycle_id = Some("provider-cycle-1".into());
@@ -236,6 +280,13 @@ mod tests {
             .exhaustion_transition_from(Some(&available))
             .unwrap();
         assert_eq!(transition.window_kind, QuotaWindowKind::Secondary);
+        let mut legacy = exhausted.clone();
+        legacy.exhaustion_transition_fingerprint = None;
+        assert_eq!(
+            legacy.exhaustion_transition_from(Some(&available)),
+            Some(transition.clone())
+        );
+        assert_eq!(legacy.exhaustion_transition(), Some(transition.clone()));
         let repeated = QuotaWindow::normalize(
             input(QuotaWindowKind::Secondary, 0.0, 3_000),
             Some(&exhausted),

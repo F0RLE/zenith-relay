@@ -1,5 +1,6 @@
 mod formats;
 
+use super::AccountLoginNotes;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -54,6 +55,20 @@ impl AccountExportFormat {
             Self::CodexManager => "codex-manager",
         }
     }
+
+    pub const fn supports_proxy_transfer(self) -> bool {
+        matches!(self, Self::Zenith | Self::Cpa)
+    }
+
+    fn validate_count(self, count: usize) -> Result<()> {
+        if count == 0 || count > MAX_ACCOUNT_EXPORT_ITEMS {
+            return Err(validation("account export count is invalid"));
+        }
+        if self == Self::Cpa && count != 1 {
+            return Err(validation("CLIProxyAPI requires one account per file"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -67,9 +82,7 @@ pub struct AccountExportRequest {
 
 impl AccountExportRequest {
     pub fn validate(&self) -> Result<()> {
-        if self.account_ids.is_empty() || self.account_ids.len() > MAX_ACCOUNT_EXPORT_ITEMS {
-            return Err(validation("account export selection is invalid"));
-        }
+        self.format.validate_count(self.account_ids.len())?;
         let mut seen = HashSet::new();
         if self
             .account_ids
@@ -100,6 +113,9 @@ impl fmt::Debug for AccountExportRequest {
 
 #[derive(Clone)]
 pub struct AccountExportCredential {
+    /// Populated only for an explicitly requested proxy transfer.
+    pub transfer_proxy_url: Option<String>,
+    pub transfer_proxy_hint: Option<super::AccountProxyHint>,
     pub oauth_client_kind: crate::providers::chatgpt::OAuthClientKind,
     pub siwc_registration: Option<crate::providers::chatgpt::SiwcRegistration>,
     pub basis_points_headers: Option<crate::providers::chatgpt::BasisPointsCapturedHeaders>,
@@ -127,17 +143,18 @@ pub struct AccountExportCredential {
 
 impl fmt::Debug for AccountExportCredential {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("AccountExportCredential")
+        let mut debug = formatter.debug_struct("AccountExportCredential");
+        debug
             .field("oauth_client_kind", &self.oauth_client_kind)
-            .field("label", &"[redacted]")
-            .field("email", &self.email.as_ref().map(|_| "[redacted]"))
-            .field("phone", &self.phone.as_ref().map(|_| "[redacted]"))
-            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
-            .field(
-                "totp_secret",
-                &self.totp_secret.as_ref().map(|_| "[redacted]"),
-            )
+            .field("label", &"[redacted]");
+        AccountLoginNotes {
+            email: self.email.as_deref(),
+            phone: self.phone.as_deref(),
+            password: self.password.as_deref(),
+            totp_secret: self.totp_secret.as_deref(),
+        }
+        .debug_fields(&mut debug);
+        debug
             .field("access_token", &"[redacted]")
             .field(
                 "refresh_token",
@@ -168,9 +185,7 @@ pub struct AccountExportDocument {
 
 impl AccountExportDocument {
     pub fn validate(&self) -> Result<()> {
-        if self.account_count == 0 || self.account_count > MAX_ACCOUNT_EXPORT_ITEMS {
-            return Err(validation("account export count is invalid"));
-        }
+        self.format.validate_count(self.account_count)?;
         if self.file_name.is_empty()
             || self.file_name.len() > 128
             || !self
@@ -206,7 +221,9 @@ impl fmt::Debug for AccountExportDocument {
 mod build;
 
 use build::validation;
-pub use build::{build_account_export, normalize_account_export_description};
+pub use build::{
+    build_account_export, build_account_export_with_routes, normalize_account_export_description,
+};
 
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,7 @@
 use super::*;
+use zenith_relay_core::UsageTransport;
 
-fn memory_runtime(
+fn background_runtime(
     upstream: &TestServer,
     events: Arc<Mutex<Vec<UsageEvent>>>,
 ) -> Arc<GatewayRuntime> {
@@ -42,7 +43,7 @@ async fn memory_policy_http_blocks_before_dispatch_and_preserves_chat_and_other_
     });
     let (upstream, state) = spawn_upstream(vec![Reply::Json(StatusCode::OK, response); 4]).await;
     let events = Arc::new(Mutex::new(Vec::new()));
-    let runtime = memory_runtime(&upstream, events.clone());
+    let runtime = background_runtime(&upstream, events.clone());
     runtime.set_codex_background_tasks_enabled(false);
     let gateway = spawn(gateway::router(runtime.clone())).await;
     let client = reqwest::Client::new();
@@ -123,7 +124,7 @@ async fn memory_policy_http_blocks_before_dispatch_and_preserves_chat_and_other_
 async fn memory_policy_websocket_rejects_both_stages_without_upstream_or_fake_success() {
     let (upstream, state) = spawn_upstream(Vec::new()).await;
     let events = Arc::new(Mutex::new(Vec::new()));
-    let runtime = memory_runtime(&upstream, events.clone());
+    let runtime = background_runtime(&upstream, events.clone());
     runtime.set_codex_memory_extraction_enabled(false);
     runtime.set_codex_memory_consolidation_enabled(false);
     let gateway = spawn(gateway::router(runtime)).await;
@@ -137,7 +138,8 @@ async fn memory_policy_websocket_rejects_both_stages_without_upstream_or_fake_su
             .unwrap();
         let mut socket = upgraded.into_websocket().await.unwrap();
         socket.send(ClientWsMessage::Text(json!({
-            "type":"response.create", "stream_id":"synthetic-stream", "model":MODEL,
+            "type":"response.create", "stream_id":"synthetic-stream",
+            "model": if extraction { MODEL } else { "synthetic-unknown-model" },
             "input":"synthetic memory", "client_metadata":{"x-codex-turn-metadata":memory_metadata(extraction).to_string()}
         }).to_string())).await.unwrap();
         let error = receive_websocket_json(&mut socket).await;
@@ -157,4 +159,102 @@ async fn memory_policy_websocket_rejects_both_stages_without_upstream_or_fake_su
     }
     assert!(state.requests.lock().unwrap().is_empty());
     assert_eq!(events.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn disabled_title_and_activity_tasks_keep_the_same_local_response_across_transports() {
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let upstream = spawn(
+        Router::new()
+            .fallback(|State(hits): State<Arc<AtomicUsize>>| async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                StatusCode::BAD_GATEWAY
+            })
+            .with_state(upstream_hits.clone()),
+    )
+    .await;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let runtime = background_runtime(&upstream, events.clone());
+    runtime.set_codex_background_tasks_enabled(false);
+    let gateway = spawn(gateway::router(runtime)).await;
+    let endpoint = format!("{}/v1/responses", gateway.base_url);
+    let client = reqwest::Client::new();
+
+    for (index, kind) in ["task_title", "activity_summary"].into_iter().enumerate() {
+        let metadata = json!({"request_type": kind});
+        let post = |stream| {
+            client.post(endpoint.as_str()).bearer_auth(LOCAL_KEY).json(&json!({
+                "model": MODEL, "input": "synthetic task", "stream": stream, "client_metadata": metadata
+            }))
+        };
+        let plain = post(false).send().await.unwrap();
+        assert_eq!(plain.status(), StatusCode::OK);
+        assert_eq!(plain.headers()[CONTENT_TYPE], "application/json");
+        let plain: Value = plain.json().await.unwrap();
+
+        let stream = post(true).send().await.unwrap();
+        assert_eq!(stream.status(), StatusCode::OK);
+        assert_eq!(stream.headers()[CONTENT_TYPE], "text/event-stream");
+        let stream = stream.text().await.unwrap();
+        let event = stream
+            .strip_prefix("event: response.completed\ndata: ")
+            .and_then(|data| data.strip_suffix("\n\n"))
+            .unwrap();
+        let sse: Value = serde_json::from_str(event).unwrap();
+        assert_eq!(sse["type"], "response.completed");
+        assert!(sse.get("stream_id").is_none());
+
+        let upgraded = client
+            .get(endpoint.as_str())
+            .bearer_auth(LOCAL_KEY)
+            .upgrade()
+            .send()
+            .await
+            .unwrap();
+        let mut socket = upgraded.into_websocket().await.unwrap();
+        let request = json!({
+            "type":"response.create", "stream_id":"synthetic-stream", "model":MODEL,
+            "input":"synthetic task", "client_metadata": metadata,
+        });
+        socket
+            .send(ClientWsMessage::Text(request.to_string()))
+            .await
+            .unwrap();
+        let websocket = receive_websocket_json(&mut socket).await;
+        assert_eq!(websocket["type"], "response.completed");
+        assert_eq!(websocket["stream_id"], "synthetic-stream");
+
+        let events = events.lock().unwrap();
+        let recorded = &events[index * 3..];
+        assert_eq!(recorded.len(), 3);
+        let responses = [
+            (&plain, UsageTransport::Http),
+            (&sse["response"], UsageTransport::Http),
+            (&websocket["response"], UsageTransport::Websocket),
+        ];
+        for ((body, transport), event) in responses.into_iter().zip(recorded) {
+            assert_eq!(
+                *body,
+                json!({
+                    "id": format!("resp_relay_blocked_{}", event.request_id),
+                    "object": "response",
+                    "status": "completed",
+                    "output": [],
+                    "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                    "metadata": {"zenith_relay": {"blocked": true, "request_type": kind}}
+                })
+            );
+            assert_eq!(event.transport, transport);
+            assert_eq!(event.wire_api, WireApi::Responses);
+            assert!(event.success);
+            assert_eq!(event.http_status, 200);
+            assert_eq!(event.total_tokens, Some(0));
+            assert!(event.account_id.is_none());
+            assert_eq!(
+                event.error_category.as_deref(),
+                Some(format!("codex_background_blocked_{kind}").as_str())
+            );
+        }
+    }
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), 0);
 }

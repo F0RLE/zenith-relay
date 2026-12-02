@@ -14,7 +14,8 @@ fn hosting_limits_never_fill_a_canonical_model_or_another_host() {
         })),
         None,
         None,
-    );
+    )
+    .unwrap();
     assert_eq!(
         records["maker/future"]["limit"],
         json!({"context":1000,"output":100})
@@ -30,10 +31,9 @@ fn hosting_limits_never_fill_a_canonical_model_or_another_host() {
         "maker/future"
     );
     let catalog = super::super::ModelMetadataCatalog::from_metadata_payload(
-        &Value::Object(records.into_iter().collect()),
+        Value::Object(records.into_iter().collect()),
         None,
-        None,
-        false,
+        &Default::default(),
     )
     .unwrap();
     let origin = &catalog

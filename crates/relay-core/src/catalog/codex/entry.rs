@@ -9,6 +9,7 @@ use super::{
     codex_model_alias, codex_model_display_name, set_codex_service_tiers,
 };
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 
 pub(super) const ROUTED_CODEX_BASE_INSTRUCTIONS: &str = concat!(
     "You are a coding agent. Follow the user's instructions and use the available tools. ",
@@ -130,6 +131,43 @@ pub fn normalize_codex_catalog_priorities(models: &mut [Value]) {
     }
 }
 
+/// Keep only the fields needed for Ultra orchestration from an official catalog.
+pub fn official_codex_ultra_rows(catalog: &Value) -> BTreeMap<String, Value> {
+    catalog
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let slug = model.get("slug")?.as_str()?;
+            if !crate::is_valid_model_id(slug) || !declares_ultra(model) {
+                return None;
+            }
+            let mut ultra = json!({
+                "slug": slug,
+                "supported_reasoning_levels": [{"effort": "ultra"}]
+            });
+            for field in ["multi_agent_version", "multi_agent_reasoning_effort"] {
+                if let Some(value) = model.get(field).and_then(Value::as_str) {
+                    ultra[field] = json!(value);
+                }
+            }
+            Some((crate::model_id_key(slug), ultra))
+        })
+        .collect()
+}
+
+fn declares_ultra(model: &Value) -> bool {
+    model
+        .get("supported_reasoning_levels")
+        .and_then(Value::as_array)
+        .is_some_and(|levels| {
+            levels
+                .iter()
+                .any(|level| level.get("effort").and_then(Value::as_str) == Some("ultra"))
+        })
+}
+
 /// Ultra controls Codex orchestration, separately from provider effort. Only
 /// an exact Codex-owned model card may enable it, and both the parent (Max)
 /// and the configured subagent effort must already work through this route.
@@ -143,14 +181,7 @@ pub fn apply_codex_ultra_from_official_model(
         .get("slug")
         .and_then(Value::as_str)
         .is_none_or(|slug| !slug.eq_ignore_ascii_case(upstream_model))
-        || !official_model
-            .get("supported_reasoning_levels")
-            .and_then(Value::as_array)
-            .is_some_and(|levels| {
-                levels
-                    .iter()
-                    .any(|level| level.get("effort").and_then(Value::as_str) == Some("ultra"))
-            })
+        || !declares_ultra(official_model)
     {
         return false;
     }

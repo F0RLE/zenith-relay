@@ -14,7 +14,7 @@ impl GatewayRuntime {
     }
 
     pub(crate) fn request_timezone(&self, candidate_id: &str) -> Option<String> {
-        let account = self.chatgpt_accounts.get(candidate_id)?;
+        let account = self.account_state.executors.get(candidate_id)?;
         let proxy_timezone = crate::poison::read(&account.proxy_timezone);
         proxy_timezone
             .as_ref()
@@ -36,7 +36,7 @@ impl GatewayRuntime {
         {
             return Err(Error::Validation("invalid proxy timezone".into()));
         }
-        if let Some(account) = self.chatgpt_accounts.get(account_id) {
+        if let Some(account) = self.account_state.executors.get(account_id) {
             *crate::poison::write(&account.proxy_timezone) = timezone;
         }
         Ok(())
@@ -61,7 +61,7 @@ impl GatewayRuntime {
         &self,
         callback: impl Fn(Vec<String>) + Send + Sync + 'static,
     ) {
-        if let Ok(mut callback_slot) = self.chatgpt_team_breaker_callback.lock() {
+        if let Ok(mut callback_slot) = self.account_state.team_breaker_callback.lock() {
             *callback_slot = Arc::new(callback);
         }
     }
@@ -171,18 +171,16 @@ impl GatewayRuntime {
         request_id: &str,
         local_key_id: &str,
         requested_model: &str,
-        wire_api: WireApi,
         transport: crate::UsageTransport,
-        origin: &'static str,
+        kind: CodexBackgroundTask,
     ) {
         self.control.blocked_codex_background_event(
             &self.usage,
             request_id,
             local_key_id,
             requested_model,
-            wire_api,
             transport,
-            origin,
+            kind,
         );
     }
 
@@ -254,7 +252,7 @@ impl GatewayRuntime {
     }
 
     pub(crate) fn source_recovery_delay_ms(&self, candidate_id: &str) -> Option<u64> {
-        crate::poison::mutex(&self.source_recovery_delays_ms)
+        crate::poison::mutex(&self.source_state.recovery_delays_ms)
             .get(candidate_id)
             .copied()
     }
@@ -270,18 +268,6 @@ impl GatewayRuntime {
         )
     }
 
-    /// Applies the operator-selected speed policy. Client-owned API requests
-    /// retain an explicit tier at the gateway boundary.
-    pub fn set_model_service_tier_overrides(
-        &self,
-        overrides: BTreeMap<String, DefaultServiceTier>,
-    ) -> Result<()> {
-        let overrides = normalize_model_service_tier_overrides(overrides)
-            .map_err(|message| Error::Validation(message.to_string()))?;
-        *crate::poison::mutex(&self.model_state.service_tier_overrides) = overrides;
-        Ok(())
-    }
-
     pub(crate) fn model_effective_service_tier(&self, model: &str) -> DefaultServiceTier {
         let requested = crate::poison::mutex(&self.model_state.service_tier_overrides)
             .get(&crate::model_id_key(model))
@@ -290,16 +276,11 @@ impl GatewayRuntime {
         self.project_service_tier_for_model(model, requested)
     }
 
-    pub fn set_model_display_order(&self, models: Vec<String>) {
-        *crate::poison::mutex(&self.model_state.display_order) = crate::normalize_model_ids(models);
-    }
-
     /// A host replaces this runtime's routing graph without waiting for
     /// already-served streams to finish. Serialize retirement with final rotation
     /// dispatch, then wake admissions so they do not wait on dead capacity.
     pub fn retire_for_replacement(&self) {
         self.lock_scheduler().retire_for_replacement();
         self.candidate_availability.notify_waiters();
-        self.admission_changed.notify_waiters();
     }
 }

@@ -41,6 +41,13 @@ struct CandidateRuntime {
     in_flight: u32,
 }
 
+impl CandidateRuntime {
+    fn route_capacity_full(&self) -> bool {
+        let limit = self.candidate.max_concurrency;
+        limit > 0 && self.in_flight >= limit
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct HealthRuntime {
     failure_score_milli: u32,
@@ -131,16 +138,17 @@ struct ReadyCandidate {
     priority: i32,
     weight: u32,
     recovery: bool,
+    siwc_plan_unreported: bool,
     due_at_ms: Option<u64>,
     failure_score_milli: u32,
     first_output_latency_ms: Option<u64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct RoundRobinCursor {
     capacity_key: String,
-    candidate_id: String,
     priority: i32,
+    last_turn: BTreeMap<String, u64>,
 }
 
 mod admission;

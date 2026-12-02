@@ -37,6 +37,7 @@ pub(in crate::accounts::import::item) fn is_token_mode(auth_mode: &str) -> bool 
             auth_mode.trim().to_ascii_lowercase().as_str(),
             "token"
                 | "imported_token"
+                | "chatgptauthtokens"
                 | "personal_access_token"
                 | "personalaccesstoken"
                 | "access_token"
@@ -68,7 +69,12 @@ pub(in crate::accounts::import::item) const EMAIL_FIELDS: &[&str] =
     &["email", "identity_email", "account_email", "accountEmail"];
 pub(in crate::accounts::import::item) const PHONE_FIELDS: &[&str] =
     &["phone", "phone_number", "phoneNumber", "telephone"];
-pub(in crate::accounts::import::item) const PASSWORD_FIELDS: &[&str] = &["password", "Password"];
+pub(in crate::accounts::import::item) const PASSWORD_FIELDS: &[&str] = &[
+    "password",
+    "Password",
+    "account_password",
+    "accountPassword",
+];
 pub(in crate::accounts::import::item) const TOTP_SECRET_FIELDS: &[&str] = &[
     "2fa",
     "totp",
@@ -76,6 +82,10 @@ pub(in crate::accounts::import::item) const TOTP_SECRET_FIELDS: &[&str] = &[
     "totpSecret",
     "otp_secret",
     "otpSecret",
+    "two_factor_secret",
+    "twoFactorSecret",
+    "account_two_factor_secret",
+    "accountTwoFactorSecret",
 ];
 pub(in crate::accounts::import::item) const ACCOUNT_ID_FIELDS: &[&str] = &[
     "chatgpt_account_id",

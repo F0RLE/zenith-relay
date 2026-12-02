@@ -5,8 +5,12 @@
 use super::*;
 use serde_json::json;
 
-const BRIDGED_UPSTREAMS: [WireApi; 3] =
-    [WireApi::ChatCompletions, WireApi::Messages, WireApi::Gemini];
+const BRIDGED_UPSTREAMS: [WireApi; 4] = [
+    WireApi::ChatCompletions,
+    WireApi::Messages,
+    WireApi::Gemini,
+    WireApi::GeminiInteractions,
+];
 
 fn json_usage(client: WireApi, upstream: WireApi, body: &Value) -> Value {
     let completed = prepare(client, upstream, &input(client), false)
@@ -119,11 +123,66 @@ fn messages_total_counts_cache_reads_and_writes_like_the_gateway() {
 }
 
 #[test]
+fn deepseek_messages_preserves_thinking_counts_in_json_and_sse() {
+    let upstream = WireApi::Messages;
+    let initial_usage = json!({"input_tokens":40,"cache_read_input_tokens":60,
+        "cache_creation_input_tokens":0,"output_tokens":0});
+    let final_usage = json!({"input_tokens":null,"cache_read_input_tokens":null,
+        "output_tokens":10,"output_tokens_details":{"thinking_tokens":7}});
+    let mut message = output(upstream);
+    message["usage"] = json!({"input_tokens":40,"cache_read_input_tokens":60,
+        "cache_creation_input_tokens":0,"output_tokens":10,"output_tokens_details":{"thinking_tokens":7}});
+
+    let mut stream = Vec::new();
+    for event in [
+        json!({"type":"message_start","message":{"id":"msg_test","type":"message","role":"assistant","model":"test","content":[],"usage":initial_usage}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hi"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":final_usage}),
+        json!({"type":"message_stop","usage":null}),
+    ] {
+        crate::protocol::sse::append_json_event(&mut stream, event["type"].as_str(), &event);
+    }
+    let (frame, buffered) = stream_usage(upstream, &stream);
+    for usage in [
+        json_usage(WireApi::Responses, upstream, &message),
+        frame,
+        buffered,
+    ] {
+        assert_eq!(usage["input_tokens"], 100);
+        assert_eq!(usage["input_tokens_details"]["cached_tokens"], 60);
+        assert_eq!(usage["output_tokens"], 10);
+        assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], 7);
+        assert_eq!(usage["total_tokens"], 110);
+    }
+    let chat = json_usage(WireApi::ChatCompletions, upstream, &message);
+    assert_eq!(chat["prompt_tokens_details"]["cached_tokens"], 60);
+    assert_eq!(chat["completion_tokens"], 10);
+    assert_eq!(chat["completion_tokens_details"]["reasoning_tokens"], 7);
+    assert_eq!(chat["total_tokens"], 110);
+}
+
+#[test]
 fn gemini_total_includes_thought_tokens() {
     let gemini = json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"Hi"}]},"finishReason":"STOP"}],
         "usageMetadata":{"promptTokenCount":6,"candidatesTokenCount":2,"thoughtsTokenCount":4}});
     let usage = json_usage(WireApi::Responses, WireApi::Gemini, &gemini);
     assert_eq!(usage["total_tokens"], 12);
+}
+
+#[test]
+fn overflowed_native_usage_is_null_for_a_responses_client() {
+    let mut messages = output(WireApi::Messages);
+    messages["usage"] = json!({
+        "input_tokens":u64::MAX,"cache_read_input_tokens":1,"output_tokens":2
+    });
+    let mut gemini = output(WireApi::Gemini);
+    gemini["usageMetadata"] = json!({
+        "promptTokenCount":3,"candidatesTokenCount":u64::MAX,"thoughtsTokenCount":1
+    });
+    for (upstream, body) in [(WireApi::Messages, messages), (WireApi::Gemini, gemini)] {
+        assert!(json_usage(WireApi::Responses, upstream, &body).is_null());
+    }
 }
 
 #[test]
@@ -153,14 +212,14 @@ fn absent_or_partial_usage_is_null_for_a_responses_client() {
 }
 
 #[test]
-fn other_clients_do_not_gain_a_total() {
+fn chat_needs_a_total_but_messages_does_not() {
     let usage = json_usage(
         WireApi::ChatCompletions,
         WireApi::Messages,
         &output(WireApi::Messages),
     );
     assert_eq!(usage["prompt_tokens"], 3);
-    assert!(usage.get("total_tokens").is_none());
+    assert_eq!(usage["total_tokens"], 5);
 
     let usage = json_usage(
         WireApi::Messages,
@@ -172,6 +231,29 @@ fn other_clients_do_not_gain_a_total() {
 }
 
 #[test]
+fn chat_usage_does_not_invent_missing_or_overflowed_totals() {
+    for (reported, total) in [
+        (json!({"input_tokens":7}), Value::Null),
+        (
+            json!({"input_tokens":u64::MAX,"output_tokens":1}),
+            Value::Null,
+        ),
+        (
+            json!({"input_tokens":3,"output_tokens":2,"total_tokens":6}),
+            json!(6),
+        ),
+    ] {
+        let mut body = output(WireApi::Responses);
+        body["usage"] = reported;
+        let usage = json_usage(WireApi::ChatCompletions, WireApi::Responses, &body);
+        assert_eq!(usage["total_tokens"], total);
+        if total.is_null() {
+            assert!(usage.is_null());
+        }
+    }
+}
+
+#[test]
 fn messages_cache_writes_and_lifetimes_survive_generic_openai_conversion() {
     let creation = json!({"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":3});
     let body = json!({"id":"msg_synthetic","stop_reason":"end_turn","content":[{"type":"text","text":"answer"}],
@@ -180,7 +262,8 @@ fn messages_cache_writes_and_lifetimes_survive_generic_openai_conversion() {
     for client in [WireApi::Responses, WireApi::ChatCompletions] {
         // Exercise usage projection for both Responses and Chat Completions clients.
         let decoded = response::decode(WireApi::Messages, &body, "seed").unwrap();
-        let encoded = response::encode(client, &decoded, "test", &Default::default()).unwrap();
+        let encoded =
+            response::encode(client, &decoded, "test", &Default::default(), None).unwrap();
         let field = if client == WireApi::Responses {
             "input_tokens_details"
         } else {

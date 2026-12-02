@@ -1,10 +1,48 @@
+use crate::error_codes;
 use crate::{DefaultServiceTier, UsageCallback, UsageEvent, UsageTransport, WireApi};
+use reqwest::StatusCode;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const MAX_TRACKED_REQUEST_ORIGINS: usize = 4096;
 pub(crate) const DEFAULT_ROUTE_RECOVERY_WINDOW_MS: u64 = 30_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CodexBackgroundTask {
+    ActivitySummary,
+    TaskTitle,
+    MemoryExtraction,
+    MemoryConsolidation,
+}
+
+impl CodexBackgroundTask {
+    pub(crate) const fn origin(self) -> &'static str {
+        match self {
+            Self::ActivitySummary => "activity_summary",
+            Self::TaskTitle => "task_title",
+            Self::MemoryExtraction => "memory_extraction",
+            Self::MemoryConsolidation => "memory_consolidation",
+        }
+    }
+
+    pub(crate) const fn blocked_code(self) -> &'static str {
+        match self {
+            Self::ActivitySummary => error_codes::CODEX_BACKGROUND_BLOCKED_ACTIVITY_SUMMARY,
+            Self::TaskTitle => error_codes::CODEX_BACKGROUND_BLOCKED_TASK_TITLE,
+            Self::MemoryExtraction => error_codes::CODEX_BACKGROUND_BLOCKED_MEMORY_EXTRACTION,
+            Self::MemoryConsolidation => error_codes::CODEX_BACKGROUND_BLOCKED_MEMORY_CONSOLIDATION,
+        }
+    }
+
+    pub(crate) const fn blocked_status(self) -> StatusCode {
+        match self {
+            // An empty success would let the client mark a memory job complete.
+            Self::MemoryExtraction | Self::MemoryConsolidation => StatusCode::FORBIDDEN,
+            Self::ActivitySummary | Self::TaskTitle => StatusCode::OK,
+        }
+    }
+}
 
 /// Mutable runtime controls that are changed by management commands while the
 /// routing graph itself remains immutable for the lifetime of a runtime.
@@ -47,9 +85,11 @@ impl RuntimeControl {
     }
 
     pub(crate) fn codex_background_request_enabled(&self, kind: &str) -> bool {
+        const EXTRACTION: &str = CodexBackgroundTask::MemoryExtraction.origin();
+        const CONSOLIDATION: &str = CodexBackgroundTask::MemoryConsolidation.origin();
         match kind {
-            "memory_extraction" => self.codex_memory_extraction_enabled.load(Ordering::Acquire),
-            "memory_consolidation" => self
+            EXTRACTION => self.codex_memory_extraction_enabled.load(Ordering::Acquire),
+            CONSOLIDATION => self
                 .codex_memory_consolidation_enabled
                 .load(Ordering::Acquire),
             _ => self.codex_background_tasks_enabled(),
@@ -120,19 +160,16 @@ impl RuntimeControl {
             .copied()
     }
 
-    // These independent request attributes map directly to one usage event.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn blocked_codex_background_event(
         &self,
         usage: &UsageCallback,
         request_id: &str,
         local_key_id: &str,
         requested_model: &str,
-        wire_api: WireApi,
         transport: UsageTransport,
-        origin: &'static str,
+        kind: CodexBackgroundTask,
     ) {
-        let memory = matches!(origin, "memory_extraction" | "memory_consolidation");
+        let status = kind.blocked_status();
         let event = UsageEvent {
             request_id: request_id.to_string(),
             attempt: 1,
@@ -141,19 +178,20 @@ impl RuntimeControl {
             candidate_id: None,
             account_id: None,
             account_token_generation: None,
+            account_token_revision: None,
             client_context_id: None,
             routing: None,
             requested_model: Some(requested_model.to_string()),
             resolved_model: None,
             requested_reasoning_effort: None,
             effective_reasoning_effort: None,
-            wire_api,
+            wire_api: WireApi::Responses,
             transport,
             service_tier: DefaultServiceTier::Standard,
             applied_service_tier: None,
-            success: !memory,
-            http_status: if memory { 403 } else { 200 },
-            error_category: Some(format!("codex_background_blocked_{origin}")),
+            success: status.is_success(),
+            http_status: status.as_u16(),
+            error_category: Some(kind.blocked_code().into()),
             tool_use: Default::default(),
             cooldown_scope: None,
             retry_at_ms: None,

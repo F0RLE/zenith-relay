@@ -1,10 +1,54 @@
 //! Per-field evidence is built with the normalized merge, not raw export.
-use super::MetadataFieldProvenance;
+use super::{MetadataFieldConflict, MetadataFieldProvenance};
 use serde::Deserialize;
-use serde_json::{Value, json};
-use std::{borrow::Cow, collections::BTreeMap};
+use serde_json::{Map, Value, json};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
+mod fields;
+mod fingerprint;
+
+pub use fields::FieldProvenance;
+pub(super) use fingerprint::ExpandedPayload;
 pub(super) const MARKER: &str = "_relay_field_provenance";
+pub(super) type SourceRevisions<'a> = BTreeMap<&'a str, Option<Arc<str>>>;
+
+#[derive(Clone, Copy)]
+pub(super) enum OriginFormat {
+    Expanded,
+    Merged,
+}
+
+// The merge owns this marker. Null slots refer to its shared, scoped origin;
+// only differences need an individual origin object.
+fn slots(marker: &Value) -> Option<(Option<&Value>, &Map<String, Value>)> {
+    match marker {
+        Value::Object(fields) => Some((None, fields)),
+        Value::Array(marker) => match marker.as_slice() {
+            [shared, Value::Object(fields)] => Some((Some(shared), fields)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn slots_mut(marker: &mut Value) -> Option<(Option<&Value>, &mut Map<String, Value>)> {
+    match marker {
+        Value::Object(fields) => Some((None, fields)),
+        Value::Array(marker) => match marker.as_mut_slice() {
+            [shared, Value::Object(fields)] => Some((Some(shared), fields)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn resolve_slot<'a>(shared: Option<&'a Value>, slot: &'a Value) -> &'a Value {
+    if slot.is_null() {
+        shared.unwrap_or(slot)
+    } else {
+        slot
+    }
+}
 
 fn origin_source(origin: &Value) -> &Value {
     if origin.is_string() {
@@ -63,7 +107,7 @@ fn normalized_value<'a>(record: &'a Value, path: &str) -> Option<&'a Value> {
         .try_fold(record, |value, key| value.as_object()?.get(key))
 }
 
-pub(super) fn initialize(record: &mut Value, priority: u64) {
+fn tracked_origins(record: &Value, origin: &Value) -> Map<String, Value> {
     // Only normalized fields can expose provenance. Do not build paths and
     // origin objects for pricing, descriptions or other unused source leaves.
     let mut origins = serde_json::Map::new();
@@ -72,23 +116,28 @@ pub(super) fn initialize(record: &mut Value, priority: u64) {
             if !origins.contains_key(path)
                 && normalized_value(record, path).is_some_and(is_present_leaf)
             {
-                // Expand only when a disagreement needs storing.
-                origins.insert(path.into(), Value::String(source(priority).into()));
+                origins.insert(path.into(), origin.clone());
             }
         }
     }
-    record[MARKER] = Value::Object(origins);
+    origins
+}
+
+#[cfg(test)]
+fn initialize(record: &mut Value, priority: u64) {
+    record[MARKER] = Value::Object(tracked_origins(
+        record,
+        &Value::String(source(priority).into()),
+    ));
 }
 
 pub(super) fn initialize_for_model(record: &mut Value, priority: u64, model_id: &str) {
-    initialize(record, priority);
-    for origin in record[MARKER]
-        .as_object_mut()
-        .expect("field origins")
-        .values_mut()
-    {
-        attach_scope(origin, model_id, priority != 0);
-    }
+    let mut origin = Value::String(source(priority).into());
+    attach_scope(&mut origin, model_id, priority != 0);
+    record[MARKER] = Value::Array(vec![
+        origin,
+        Value::Object(tracked_origins(record, &Value::Null)),
+    ]);
 }
 
 fn attach_scope(origin: &mut Value, model_id: &str, hosted: bool) {
@@ -113,10 +162,10 @@ fn conflict_from(origin: &Value, value: Value) -> Value {
 /// Preserve the winner (including explicit false) and record disagreements.
 /// The caller fills only missing values after this function.
 pub(super) fn merge(target: &mut Value, fallback: &Value) {
-    let Some(origins) = fallback.get(MARKER).and_then(Value::as_object) else {
+    let Some((shared, fields)) = fallback.get(MARKER).and_then(slots) else {
         return;
     };
-    for (field, origin) in origins {
+    for (field, slot) in fields {
         let Some(incoming) = fallback
             .pointer(field)
             .filter(|value| is_present_leaf(value))
@@ -133,82 +182,99 @@ pub(super) fn merge(target: &mut Value, fallback: &Value) {
                         "/service_tiers" | "/supported_service_tiers"
                     ))
         });
+        if !missing && existing == Some(incoming) {
+            continue;
+        }
+        let origin = resolve_slot(shared, slot);
+        let (target_shared, target_fields) =
+            slots_mut(&mut target[MARKER]).expect("initialized origins");
         if missing {
-            target[MARKER][field] = origin.clone();
-        } else if existing != Some(incoming) {
-            let winner = &mut target[MARKER][field];
-            if winner.is_null() {
-                *winner = origin.clone();
-            }
-            expand_origin(winner);
-            let conflict = conflict_from(origin, incoming.clone());
-            if let Some(conflicts) = winner.get_mut("conflicts").and_then(Value::as_array_mut)
-                && !conflicts.contains(&conflict)
-                && conflicts.len() < 4
-            {
-                conflicts.push(conflict);
-            }
+            // This slot belongs to the fallback's scope, not the target's.
+            target_fields.insert(field.clone(), origin.clone());
+            continue;
+        }
+        let winner = target_fields.entry(field).or_insert_with(|| origin.clone());
+        if winner.is_null() {
+            *winner = target_shared.unwrap_or(origin).clone();
+        }
+        expand_origin(winner);
+        let conflict = conflict_from(origin, incoming.clone());
+        if let Some(conflicts) = winner.get_mut("conflicts").and_then(Value::as_array_mut)
+            && !conflicts.contains(&conflict)
+            && conflicts.len() < 4
+        {
+            conflicts.push(conflict);
         }
     }
 }
 
 /// Reasoning enrichment has its own evidence order. Record that decision at
 /// the field being changed, preserving the previous winner as a disagreement.
-pub(super) fn set_field(
-    record: &mut serde_json::Map<String, Value>,
+fn set_field(
+    record: &mut Map<String, Value>,
     field: &str,
     value: Value,
     source: &str,
+    model_id: Option<&str>,
 ) {
     let path = format!("/{field}");
-    let previous = record.get(field).cloned();
     let old_origin = record
         .get(MARKER)
-        .and_then(|origins| origins.get(&path))
-        .cloned();
+        .and_then(slots)
+        .and_then(|(shared, fields)| Some(resolve_slot(shared, fields.get(&path)?)));
     let mut conflicts = old_origin
-        .as_ref()
         .and_then(|origin| origin.get("conflicts"))
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
     conflicts.retain(|conflict| conflict["source"] != source || conflict["value"] != value);
-    if let (Some(previous), Some(origin)) = (previous, old_origin.as_ref())
-        && previous != value
+    if let (Some(previous), Some(origin)) = (record.get(field), old_origin)
+        && previous != &value
     {
-        let conflict = conflict_from(origin, previous);
+        let conflict = conflict_from(origin, previous.clone());
         if !conflicts.contains(&conflict) {
             conflicts.insert(0, conflict);
         }
     }
     conflicts.truncate(4);
-    record.entry(MARKER).or_insert_with(|| json!({}))[&path] = if conflicts.is_empty() {
-        Value::String(source.to_owned())
+    let (shared, fields) =
+        slots_mut(record.entry(MARKER).or_insert_with(|| json!({}))).expect("initialized origins");
+    let shares_scope = shared.is_some_and(|origin| {
+        model_id.is_some()
+            && origin["source"].as_str() == Some(source)
+            && origin["sourceModelId"].as_str() == model_id
+    });
+    let origin = if conflicts.is_empty() && shares_scope {
+        Value::Null
     } else {
-        json!({"source": source, "revision": null, "conflicts": conflicts})
+        let mut origin = if conflicts.is_empty() {
+            Value::String(source.to_owned())
+        } else {
+            json!({"source": source, "revision": null, "conflicts": conflicts})
+        };
+        if let Some(model_id) = model_id {
+            attach_scope(&mut origin, model_id, source != "models_dev");
+        }
+        origin
     };
+    fields.insert(path, origin);
     record.insert(field.into(), value);
 }
 
 pub(super) fn set_scoped_field(
-    record: &mut serde_json::Map<String, Value>,
+    record: &mut Map<String, Value>,
     field: &str,
     value: Value,
     source: &str,
     model_id: &str,
 ) {
-    set_field(record, field, value, source);
-    attach_scope(
-        &mut record[MARKER][format!("/{field}")],
-        model_id,
-        source != "models_dev",
-    );
+    set_field(record, field, value, source, Some(model_id));
 }
 
-pub(super) fn remove_field(record: &mut serde_json::Map<String, Value>, field: &str) {
+pub(super) fn remove_field(record: &mut Map<String, Value>, field: &str) {
     record.remove(field);
-    if let Some(origins) = record.get_mut(MARKER).and_then(Value::as_object_mut) {
-        origins.remove(&format!("/{field}"));
+    if let Some((_, fields)) = record.get_mut(MARKER).and_then(slots_mut) {
+        fields.remove(&format!("/{field}"));
     }
 }
 
@@ -286,6 +352,7 @@ fn normalized_fields() -> impl Iterator<Item = (&'static str, &'static [&'static
             &["/tool_choice", "/supported_parameters"],
         ),
         ("capabilities.streaming", &["/streaming"]),
+        ("capabilities.interleavedSystem", &["/interleaved_system"]),
         (
             "capabilities.serviceTiers",
             &["/service_tiers", "/supported_service_tiers"],
@@ -311,14 +378,65 @@ fn normalized_fields() -> impl Iterator<Item = (&'static str, &'static [&'static
     .into_iter()
 }
 
-pub(super) fn normalized(record: &Value) -> BTreeMap<Cow<'static, str>, MetadataFieldProvenance> {
-    let mut provenance = BTreeMap::new();
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BorrowedOrigin<'a> {
+    source: &'a str,
+    revision: Option<Arc<str>>,
+    #[serde(default)]
+    provider: Option<&'a str>,
+    #[serde(default)]
+    source_model_id: Option<&'a str>,
+    #[serde(default)]
+    conflicts: Vec<MetadataFieldConflict>,
+}
+
+fn share_scope<'a>(
+    recent: &mut Option<(&'a str, Arc<str>)>,
+    value: Option<&'a str>,
+) -> Option<Arc<str>> {
+    let value = value?;
+    if let Some((previous, shared)) = recent
+        && *previous == value
+    {
+        return Some(shared.clone());
+    }
+    let shared = Arc::from(value);
+    *recent = Some((value, Arc::clone(&shared)));
+    Some(shared)
+}
+
+fn bind_revisions(origin: &mut MetadataFieldProvenance, revisions: &SourceRevisions<'_>) {
+    if let Some(revision) = revisions.get(origin.source.as_ref()) {
+        origin.revision = revision.clone();
+    }
+    for conflict in &mut origin.conflicts {
+        if let Some(revision) = revisions.get(conflict.source.as_ref()) {
+            conflict.revision = revision.clone();
+        }
+    }
+}
+
+pub(super) fn normalized(
+    record: &Value,
+    revisions: &SourceRevisions<'_>,
+    format: OriginFormat,
+) -> FieldProvenance {
+    let mut provenance = FieldProvenance::default();
     let origins = record.get(MARKER);
+    let decoded = origins.and_then(|marker| match format {
+        OriginFormat::Expanded => marker.as_object().map(|fields| (None, fields)),
+        OriginFormat::Merged => slots(marker),
+    });
+    // Most fields refer to the same scoped model. Share its strings without
+    // retaining the JSON tree or pooling arbitrary strings across snapshots.
+    let mut provider = None;
+    let mut source_model_id = None;
     for (field, paths) in normalized_fields() {
-        if let Some(origin) = paths.iter().find_map(|path| {
+        if let Some(mut origin) = paths.iter().find_map(|path| {
             // Direct public payloads and legacy caches lack merge markers.
             // Read their present fields without cloning/annotating the record.
-            let Some(origins) = origins else {
+            if origins.is_none() {
                 return normalized_value(record, path)
                     .filter(|value| is_present_leaf(value))
                     .map(|_| MetadataFieldProvenance {
@@ -327,8 +445,9 @@ pub(super) fn normalized(record: &Value) -> BTreeMap<Cow<'static, str>, Metadata
                         conflicts: Vec::new(),
                         ..Default::default()
                     });
-            };
-            let raw = origins.get(*path)?;
+            }
+            let (shared, fields) = decoded?;
+            let raw = resolve_slot(shared, fields.get(*path)?);
             if let Some(source) = raw.as_str() {
                 Some(MetadataFieldProvenance {
                     source: retained_source(source.into()),
@@ -337,10 +456,18 @@ pub(super) fn normalized(record: &Value) -> BTreeMap<Cow<'static, str>, Metadata
                     ..Default::default()
                 })
             } else {
-                MetadataFieldProvenance::deserialize(raw).ok()
+                let raw = BorrowedOrigin::deserialize(raw).ok()?;
+                Some(MetadataFieldProvenance {
+                    source: retained_source(raw.source.into()),
+                    revision: raw.revision,
+                    provider: share_scope(&mut provider, raw.provider),
+                    source_model_id: share_scope(&mut source_model_id, raw.source_model_id),
+                    conflicts: raw.conflicts,
+                })
             }
         }) {
-            provenance.insert(field.into(), origin);
+            bind_revisions(&mut origin, revisions);
+            provenance.insert(field, origin);
         }
     }
     provenance
@@ -349,6 +476,126 @@ pub(super) fn normalized(record: &Value) -> BTreeMap<Cow<'static, str>, Metadata
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn normalized(record: &Value) -> FieldProvenance {
+        super::normalized(record, &SourceRevisions::new(), OriginFormat::Merged)
+    }
+
+    #[test]
+    fn scoped_fields_share_strings_without_losing_distinct_winners() {
+        let mut record = json!({"name":"Synthetic","family":"synthetic","reasoning":true});
+        initialize_for_model(&mut record, 3, "vendor/model");
+        let (shared, fields) = slots_mut(&mut record[MARKER]).unwrap();
+        assert!(fields.values().all(Value::is_null));
+        let mut alternate = shared.unwrap().clone();
+        alternate["sourceModelId"] = json!("vendor/alternate");
+        fields.insert("/reasoning".into(), alternate);
+
+        let fields = normalized(&record);
+        drop(record);
+        let name = &fields["name"];
+        let family = &fields["family"];
+        assert!(Arc::ptr_eq(name, family));
+        assert!(Arc::ptr_eq(
+            name.provider.as_ref().unwrap(),
+            family.provider.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            name.source_model_id.as_ref().unwrap(),
+            family.source_model_id.as_ref().unwrap()
+        ));
+        assert_eq!(name.source_model_id.as_deref(), Some("vendor/model"));
+        assert_eq!(
+            fields["capabilities.reasoning"].source_model_id.as_deref(),
+            Some("vendor/alternate")
+        );
+    }
+
+    #[test]
+    fn revision_binding_preserves_scoped_disagreements() {
+        let mut record = json!({"reasoning":true,"tool_call":true,"attachment":true});
+        initialize_for_model(&mut record, 3, "vendor/model");
+        let mut fallback = json!({"reasoning":false});
+        initialize_for_model(&mut fallback, 2, "other/model");
+        merge(&mut record, &fallback);
+        let revisions = SourceRevisions::from([
+            ("models_dev_details", Some("winner-revision".into())),
+            ("litellm", Some("conflict-revision".into())),
+        ]);
+        let fields = super::normalized(&record, &revisions, OriginFormat::Merged);
+        let winner = &fields["capabilities.reasoning"];
+        let tool_call = &fields["capabilities.toolCall"];
+        let attachment = &fields["capabilities.attachment"];
+        assert!(Arc::ptr_eq(tool_call, attachment));
+        assert!(tool_call.conflicts.is_empty());
+        assert!(Arc::ptr_eq(
+            tool_call.revision.as_ref().unwrap(),
+            winner.revision.as_ref().unwrap()
+        ));
+        assert_eq!(winner.revision.as_deref(), Some("winner-revision"));
+        assert_eq!(winner.source_model_id.as_deref(), Some("vendor/model"));
+        assert_eq!(winner.conflicts.len(), 1);
+        let conflict = &winner.conflicts[0];
+        assert_eq!(conflict.revision.as_deref(), Some("conflict-revision"));
+        assert_eq!(conflict.source_model_id.as_deref(), Some("other/model"));
+        assert_eq!(conflict.value, json!(false));
+    }
+
+    #[test]
+    fn shared_slots_preserve_the_expanded_bytes_after_merge_and_enrichment() {
+        fn initialize_expanded(record: &mut Value, priority: u64, id: &str) {
+            let mut origin = Value::String(source(priority).into());
+            attach_scope(&mut origin, id, priority != 0);
+            record[MARKER] = Value::Object(tracked_origins(record, &origin));
+        }
+        fn prepare(initialize: fn(&mut Value, u64, &str)) -> Value {
+            let mut record = json!({
+                "name":"Primary", "reasoning":true, "default_reasoning_effort":"low",
+                "extra": {"_relay_field_provenance": ["external", {"/name":null}]},
+                "family":"synthetic"
+            });
+            let mut fallback = json!({"name":"Fallback","limit":{"context":2048}});
+            initialize(&mut record, 0, "vendor/model");
+            initialize(&mut fallback, 3, "host/model");
+            merge(&mut record, &fallback);
+            record["limit"] = fallback["limit"].take();
+            let object = record.as_object_mut().unwrap();
+            set_scoped_field(
+                object,
+                "reasoning",
+                json!(false),
+                "openrouter",
+                "openrouter/model",
+            );
+            remove_field(object, "default_reasoning_effort");
+            set_scoped_field(
+                object,
+                "reasoning_budget_max_tokens",
+                json!(64),
+                "models_dev",
+                "vendor/model",
+            );
+            json!({"vendor/model":record})
+        }
+
+        let compact = prepare(initialize_for_model);
+        let expanded = prepare(initialize_expanded);
+        let compact_record = &compact["vendor/model"];
+        let (_, fields) = slots(&compact_record[MARKER]).unwrap();
+        assert!(fields["/family"].is_null());
+        assert!(fields["/reasoning_budget_max_tokens"].is_null());
+        assert_eq!(
+            serde_json::to_vec(&ExpandedPayload(&compact)).unwrap(),
+            serde_json::to_vec(&expanded).unwrap()
+        );
+        let expanded_record = &expanded["vendor/model"];
+        let revisions = SourceRevisions::new();
+        assert_eq!(
+            normalized(compact_record),
+            super::normalized(expanded_record, &revisions, OriginFormat::Expanded)
+        );
+        assert!(super::normalized(compact_record, &revisions, OriginFormat::Expanded).is_empty());
+    }
 
     #[test]
     fn normalized_fields_and_known_sources_reuse_static_labels() {
@@ -360,8 +607,8 @@ mod tests {
             merge(&mut record, &fallback);
             let fields = normalized(&record);
             assert!(!fields.is_empty());
-            for (field, origin) in &fields {
-                assert!(matches!(field, Cow::Borrowed(_)));
+            for (field, origin) in fields.iter() {
+                assert!(normalized_fields().any(|(name, _)| std::ptr::eq(name, field)));
                 assert!(matches!(origin.source, Cow::Borrowed("models_dev")));
                 assert_eq!(origin.conflicts.len(), 1);
                 assert!(matches!(
@@ -382,8 +629,7 @@ mod tests {
             },
             "name": {"source":"models_dev","revision":null}
         });
-        let fields: BTreeMap<Cow<'static, str>, MetadataFieldProvenance> =
-            serde_json::from_value(value.clone()).unwrap();
+        let fields: FieldProvenance = serde_json::from_value(value.clone()).unwrap();
         assert!(matches!(fields["futureField"].source, Cow::Owned(_)));
         assert!(matches!(fields["name"].source, Cow::Borrowed("models_dev")));
         assert!(matches!(
@@ -545,6 +791,7 @@ mod tests {
             "tool_call",
             json!(false),
             "openrouter",
+            None,
         );
         let changed = normalized(&target);
         assert_eq!(

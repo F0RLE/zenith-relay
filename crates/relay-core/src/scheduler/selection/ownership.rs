@@ -44,18 +44,21 @@ impl PoolScheduler {
             return false;
         }
         let key = key.into();
-        let move_owner = self
+        let other_owner = self
             .prompt_affinity
             .get(&key, now_ms)
-            .is_some_and(|owner_id| {
-                owner_id != candidate_id
-                    && self
-                        .rotation
-                        .has_material_resource_lead(candidate_id, owner_id, now_ms)
-            });
-        if move_owner {
-            self.prompt_affinity.bind(key, candidate_id, now_ms);
-            return true;
+            .filter(|owner_id| *owner_id != candidate_id);
+        if let Some(owner_id) = other_owner.filter(|_| self.rotation.mode().is_adaptive()) {
+            let owner_id = owner_id.to_owned();
+            // A quota refresh can arrive while the spillover request runs.
+            self.sync_all_rotation_candidates();
+            if self
+                .rotation
+                .has_material_resource_lead(candidate_id, &owner_id, now_ms)
+            {
+                self.prompt_affinity.bind(key, candidate_id, now_ms);
+                return true;
+            }
         }
         let bound = self
             .prompt_affinity
@@ -63,10 +66,21 @@ impl PoolScheduler {
         if !bound {
             // Keep the durable owner, but remember successful spillovers so a
             // busy owner does not send every continuation to another cold member.
-            self.prompt_affinity
-                .remember_alternative(&key, candidate_id, now_ms);
+            self.remember_prompt_affinity_spillover(&key, candidate_id, now_ms);
         }
         bound
+    }
+
+    pub(crate) fn remember_prompt_affinity_spillover(
+        &mut self,
+        key: &str,
+        candidate_id: &str,
+        now_ms: u64,
+    ) {
+        if !self.is_retired() && self.candidates.contains_key(candidate_id) {
+            self.prompt_affinity
+                .remember_alternative(key, candidate_id, now_ms);
+        }
     }
 
     pub fn restore_response_affinity(
@@ -146,22 +160,34 @@ impl PoolScheduler {
         })
     }
 
-    /// Returns whether the current affinity owner is eligible for a new
-    /// optional request. Unlike `response_affinity_owner_supports_route`,
-    /// this includes mutable health, quota, and cooldown state. Callers must
-    /// only use it when the request does not carry an opaque continuation.
-    pub(crate) fn response_affinity_owner_is_eligible(
+    /// An optional binding can be released for route exclusions or current
+    /// ineligibility. A missing owner is not evidence of either.
+    pub(crate) fn soft_response_affinity_is_unroutable(
         &mut self,
         key: &str,
         model: &str,
         allowed_protocols: &[WireApi],
         request_scope: &CandidateScope,
+        excluded: &HashSet<String>,
         now_ms: u64,
-    ) -> Option<bool> {
-        let candidate_id = self.response_affinity.get(key, now_ms)?;
-        self.candidates.get(candidate_id).map(|candidate| {
-            self.is_eligible(candidate, model, allowed_protocols, request_scope, now_ms)
-        })
+    ) -> bool {
+        let Some(candidate_id) = self.response_affinity.get(key, now_ms) else {
+            return false;
+        };
+        if excluded.contains(candidate_id) {
+            return true;
+        }
+        if !self.candidates.contains_key(candidate_id) {
+            return false;
+        }
+        let candidate_id = candidate_id.to_owned();
+        !self.is_eligible(
+            &candidate_id,
+            model,
+            allowed_protocols,
+            request_scope,
+            now_ms,
+        )
     }
 
     /// Returns whether the affinity owner still matches the model and wire
@@ -178,9 +204,9 @@ impl PoolScheduler {
     ) -> Option<bool> {
         let candidate_id = self.response_affinity.get(key, now_ms)?;
         self.candidates.get(candidate_id).map(|candidate| {
-            candidate.supports_model(model)
-                && candidate.model_rules.allows(model)
-                && candidate.supports_protocol(model, allowed_protocols)
+            candidate
+                .model_configuration_block(model, allowed_protocols)
+                .is_none()
         })
     }
 
@@ -192,6 +218,16 @@ impl PoolScheduler {
         self.prompt_affinity
             .get_with_expiry(key, now_ms)
             .map(|(candidate_id, expires_at_ms)| (candidate_id.to_owned(), expires_at_ms))
+    }
+
+    pub(crate) fn prompt_affinity_binding(
+        &mut self,
+        key: &str,
+        now_ms: u64,
+    ) -> Option<(String, u64)> {
+        self.prompt_affinity
+            .get_with_revision(key, now_ms)
+            .map(|(candidate_id, revision)| (candidate_id.to_owned(), revision))
     }
 
     pub fn invalidate_response_affinity(&mut self, key: &str) -> bool {
@@ -222,7 +258,7 @@ impl PoolScheduler {
         tried: &HashSet<String>,
         now_ms: u64,
     ) -> bool {
-        if self.rotation.mode() != RotationMode::Automatic {
+        if !self.rotation.mode().is_adaptive() {
             return false;
         }
         let Some(owner_id) = self

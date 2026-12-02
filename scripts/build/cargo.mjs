@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { repoRoot, withZenithRustEnv } from "../lib/tauri-env.mjs";
+import { repoRoot, withZenithRustEnv } from "../lib/rust-env.mjs";
 
 const cargoArgs = process.argv.slice(2);
 if (cargoArgs.length === 0) {

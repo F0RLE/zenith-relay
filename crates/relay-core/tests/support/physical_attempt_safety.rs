@@ -51,6 +51,72 @@ fn completed_response() -> Value {
 }
 
 #[tokio::test]
+async fn retry_metadata_does_not_authorize_replaying_accepted_or_unknown_generation() {
+    for (status, code, generated) in [
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            false,
+        ),
+        (StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded", true),
+    ] {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = calls.clone();
+        let upstream = spawn(Router::new().route(
+            "/v1/responses",
+            post(move || {
+                observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async move {
+                    let mut body = json!({"error":{"code":code,"message":"Synthetic rejection"}});
+                    if generated {
+                        body["usage"] = json!({"input_tokens":5,"output_tokens":7});
+                    }
+                    (
+                        status,
+                        [("retry-after", "120"), ("x-should-retry", "true")],
+                        axum::Json(body),
+                    )
+                }
+            }),
+        ))
+        .await;
+        let (reserve, reserve_state) = spawn_upstream(
+            "second-key",
+            vec![response_reply("must-not-repeat", "no-store")],
+        )
+        .await;
+        let (gateway, events) = spawn_gateway(
+            vec![
+                source("first", &upstream, "first-key", &[MODEL], 10),
+                source("second", &reserve, "second-key", &[MODEL], 0),
+            ],
+            vec![local_key("key", LOCAL_KEY, None)],
+            3,
+        )
+        .await;
+        let response = request(&gateway, false).await;
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["retry-after"], "120");
+        assert_eq!(response.headers()["x-should-retry"], "false");
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            code
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(reserve_state.requests.lock().unwrap().is_empty());
+        let events = events.lock().unwrap();
+        let attempts = usage_observations::physical_attempts(&events);
+        assert_eq!(attempts.len(), 1);
+        assert!(!attempts[0].success);
+        assert_eq!(attempts[0].output_tokens, generated.then_some(7));
+        assert_eq!(
+            attempts[0].upstream_error.as_ref().unwrap().http_status,
+            Some(status.as_u16())
+        );
+    }
+}
+
+#[tokio::test]
 async fn truncated_429_with_generation_never_falls_back() {
     let upstream = broken_body(
         StatusCode::TOO_MANY_REQUESTS,

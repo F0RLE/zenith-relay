@@ -1,5 +1,4 @@
-//! Native, non-generating token counts. A generation route is not evidence of
-//! a tokenizer for another provider: unsupported routes never estimate or infer.
+//! Native, non-generating token counts on routes with tokenizer support.
 
 use super::auth::{
     authenticate_client, client_api_forbidden, invalid_host, unauthorized, valid_local_host,
@@ -13,6 +12,7 @@ use crate::scheduler::rotation::{
     AttemptObservation, ExecutionObservation, HealthObservation, RotationOperation,
     SharedRequestBudget,
 };
+use crate::transport::{is_connection_header, single_header};
 use crate::{GatewayRuntime, WireApi, error_codes};
 use axum::body::Body;
 use axum::extract::State;
@@ -28,11 +28,15 @@ use std::time::Duration;
 const MAX_COUNT_RESPONSE_BYTES: usize = 256 * 1024;
 const COUNT_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[cfg(test)]
+mod tests;
+
 pub(super) async fn messages(
     State(runtime): State<Arc<GatewayRuntime>>,
     request: Request<Body>,
 ) -> Response<Body> {
-    super::messages::native_messages_error_response(
+    super::protocol_http::native_error_response(
+        WireApi::Messages,
         count(runtime, request, WireApi::Messages, None).await,
     )
     .await
@@ -43,11 +47,15 @@ pub(super) async fn gemini(
     request: Request<Body>,
     model: &str,
 ) -> Response<Body> {
-    count(
-        runtime,
-        request,
+    super::protocol_http::native_error_response(
         WireApi::Gemini,
-        Some(model.strip_prefix("models/").unwrap_or(model)),
+        count(
+            runtime,
+            request,
+            WireApi::Gemini,
+            Some(model.strip_prefix("models/").unwrap_or(model)),
+        )
+        .await,
     )
     .await
 }
@@ -77,6 +85,9 @@ async fn count(
         Ok(body) => Value::Object(body),
         Err(error) => return *error,
     };
+    if protocol == WireApi::Messages && body.get("thread").is_some_and(|value| !value.is_null()) {
+        return invalid_request("count_tokens requires the full conversation without thread");
+    }
     let model = path_model.or_else(|| body.get("model").and_then(Value::as_str));
     let Some(model) = model.filter(|model| crate::is_valid_model_id(model)) else {
         return invalid_request("model must be a valid non-empty identifier");
@@ -324,7 +335,9 @@ async fn response(upstream: reqwest::Response, protocol: WireApi) -> Response<Bo
             "upstream token-counting endpoint rejected the request",
             error_codes::UPSTREAM_ERROR,
         );
-        if let Some(retry_after) = headers.get(RETRY_AFTER) {
+        if let Some(retry_after) = single_header(&headers, RETRY_AFTER.as_str())
+            .filter(|_| !is_connection_header(&headers, RETRY_AFTER.as_str()))
+        {
             response
                 .headers_mut()
                 .insert(RETRY_AFTER, retry_after.clone());

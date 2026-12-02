@@ -1,5 +1,15 @@
+mod limits;
 mod refresh;
+mod spending;
 mod windows;
+
+pub use limits::{
+    AccountQuotaEvidence, AccountQuotaLimitControl, AccountQuotaLimits, AccountQuotaWindow,
+    FULL_QUOTA_BASIS_POINTS, LinkedAccountQuotaEvidence,
+};
+pub use spending::{QuotaSpendDeadline, QuotaSpendResets};
+
+pub(crate) use refresh::QuotaTransportFailure;
 
 pub(crate) fn observation_is_fresh(
     observed_at_ms: Option<u64>,

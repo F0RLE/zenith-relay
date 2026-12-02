@@ -70,7 +70,7 @@ fn quota_reset_delay_keeps_the_earliest_unverified_window_and_stable_jitter() {
 }
 
 #[test]
-fn quota_reset_verification_is_consumed_by_a_post_reset_observation() {
+fn quota_reset_verification_retries_an_unchanged_cycle_without_busy_polling() {
     let mut quota = QuotaSnapshot {
         primary: Some(reset_window(QuotaWindowKind::Primary, 100_000, 90_000)),
         ..QuotaSnapshot::default()
@@ -90,12 +90,20 @@ fn quota_reset_verification_is_consumed_by_a_post_reset_observation() {
     quota.primary.as_mut().unwrap().observed_at_ms = verification_at;
     assert_eq!(
         quota_reset_delay("synthetic", &quota, verification_at),
-        None
+        Some(30_000)
     );
     assert_eq!(
         quota_verification_delay("synthetic", &quota, verification_at + 60_000),
-        None
+        Some(0)
     );
+    quota.primary.as_mut().unwrap().observed_at_ms = verification_at + 60_000;
+    assert_eq!(
+        quota_verification_delay("synthetic", &quota, verification_at + 60_000),
+        Some(30_000)
+    );
+    // Stop accelerated retries after five minutes, even if the provider keeps
+    // returning the old reset. The ordinary cadence still verifies this account.
+    assert_eq!(quota_reset_delay("synthetic", &quota, 400_000), None);
     // Neither a stale deadline nor a local clock tick fabricates new capacity.
     assert_eq!(
         quota.primary.as_ref().unwrap().available_basis_points,
@@ -106,6 +114,16 @@ fn quota_reset_verification_is_consumed_by_a_post_reset_observation() {
     quota.secondary = None;
     quota.primary.as_mut().unwrap().reset_at_ms = None;
     assert_eq!(quota_verification_delay("synthetic", &quota, 200_000), None);
+}
+
+#[test]
+fn quota_reset_verification_tracks_the_new_cycle_instead_of_retrying_the_old_one() {
+    let quota = QuotaSnapshot {
+        primary: Some(reset_window(QuotaWindowKind::Primary, 500_000, 120_000)),
+        ..QuotaSnapshot::default()
+    };
+    let delay = quota_reset_delay("synthetic", &quota, 120_000).unwrap();
+    assert!((385_000..395_000).contains(&delay));
 }
 
 #[test]
@@ -387,6 +405,30 @@ fn activity_changes_recalculate_a_passive_quota_cadence_from_actual_age() {
 }
 
 #[test]
+fn successful_quota_read_replaces_passive_cadence_without_reaccepting_its_sample() {
+    let mut coordinator = coordinator();
+    let member = identity(1);
+    let observed_at = 1_700_000_000_000;
+    coordinator.register(member.clone(), RefreshKind::Quota, 500, false, true);
+    assert!(coordinator.observe_passive_quota(&member, 500, 120_000, observed_at));
+    assert!(coordinator.request_now(&member, RefreshKind::Quota, 1_000));
+    let job = coordinator.claim_due(1_000).unwrap();
+    assert!(job.manual);
+    assert_eq!(
+        coordinator.complete(&job, RefreshOutcome::Success, 1_200),
+        RefreshCompletion::Applied {
+            next_due_ms: Some(1_200 + IDLE_QUOTA_INTERVAL_MS),
+        }
+    );
+    assert!(!coordinator.observe_passive_quota(&member, 1_300, 120_800, observed_at));
+    assert!(coordinator.set_active(&member, true, 1_300));
+    assert_eq!(
+        coordinator.next_due(&member, RefreshKind::Quota),
+        Some(1_200 + ACTIVE_QUOTA_INTERVAL_MS)
+    );
+}
+
+#[test]
 fn a_future_reset_event_survives_an_earlier_automatic_poll() {
     let mut coordinator = coordinator();
     let member = identity(1);
@@ -437,6 +479,29 @@ fn auth_is_expiry_driven_and_does_not_start_a_polling_loop_after_success() {
         RefreshCompletion::Applied { next_due_ms: None }
     );
     assert_eq!(coordinator.claim_due(40_100 + 24 * 60 * 60 * 1_000), None);
+}
+
+#[test]
+fn explicit_schedule_uses_the_same_registration_limit_and_keeps_the_origin() {
+    let mut coordinator = RefreshCoordinator::new(RefreshLimits {
+        max_entries: 1,
+        ..RefreshLimits::default()
+    })
+    .unwrap();
+    let member = identity(1);
+    assert!(coordinator.register_origin(
+        member.clone(),
+        RefreshKind::Quota,
+        "shared-origin".into(),
+        0,
+        true,
+        false,
+    ));
+    assert!(!coordinator.schedule_at(identity(2), RefreshKind::Quota, 10, true));
+    assert!(coordinator.schedule_at(member, RefreshKind::Quota, 10, true));
+    assert_eq!(coordinator.claim_due(9), None);
+    let job = coordinator.claim_due(10).unwrap();
+    assert_eq!(coordinator.jobs[&job.id].origin, "shared-origin");
 }
 
 #[test]
@@ -627,6 +692,7 @@ fn ordinary_work_cannot_consume_auth_reserve_at_runtime_or_origin() {
         running.push(job);
     }
     assert_eq!(running.len(), 7);
+    assert_eq!(coordinator.next_wake(), None);
     let mut by_origin = BTreeMap::new();
     for job in coordinator.jobs.values() {
         *by_origin.entry(&job.origin).or_insert(0) += 1;
@@ -640,6 +706,7 @@ fn ordinary_work_cannot_consume_auth_reserve_at_runtime_or_origin() {
         true,
         true,
     );
+    assert_eq!(coordinator.next_wake(), Some(0));
     assert_eq!(coordinator.claim_due(0).unwrap().kind, RefreshKind::Auth);
     assert!(coordinator.claim_due(0).is_none());
 }
@@ -667,6 +734,24 @@ fn origin_and_global_start_spacing_limit_resume_bursts() {
     );
     assert!(coordinator.claim_due(1_000_100).is_none());
     assert_eq!(coordinator.next_wake(), Some(1_000_250));
+}
+
+#[test]
+fn shared_retry_floor_preserves_the_original_deadline_order() {
+    let mut coordinator = coordinator();
+    let earlier = RefreshIdentity::new("z", 1, 1);
+    let later = RefreshIdentity::new("a", 1, 1);
+    let kind = RefreshKind::Balance;
+    coordinator.schedule_at(earlier.clone(), kind, 10, true);
+    coordinator.schedule_at(later.clone(), kind, 20, true);
+    coordinator.defer_until(&earlier, kind, 100);
+    coordinator.defer_until(&later, kind, 100);
+
+    assert_eq!(coordinator.next_wake(), Some(100));
+    assert!(coordinator.claim_due(99).is_none());
+    let job = coordinator.claim_due(100).unwrap();
+    assert_eq!(job.identity, earlier);
+    assert_eq!(job.due_at_ms, 100);
 }
 
 #[test]

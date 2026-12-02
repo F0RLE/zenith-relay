@@ -3,8 +3,7 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest_websocket::{Message, Upgrade};
 
 pub(super) fn reasoning_stream(response: &Value) -> Vec<u8> {
-    let mut pending =
-        crate::gateway::test_support::basis_points_stream(&serde_json::to_vec(response).unwrap());
+    let mut pending = crate::gateway::test_support::basis_points_stream(response);
     let mut wire = Vec::new();
     while let Some(frame) = crate::protocol::take_sse_event(&mut pending) {
         let Ok(mut event) = serde_json::from_slice::<Value>(&crate::protocol::sse_data(&frame))

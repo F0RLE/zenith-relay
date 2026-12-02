@@ -6,13 +6,13 @@ pub enum WireApi {
     ChatCompletions,
     Messages,
     Gemini,
-    /// Native-only Interactions with independent capability evidence.
+    /// Interactions with independent upstream capability evidence.
     GeminiInteractions,
 }
 
 impl WireApi {
-    /// The interoperable conversion matrix, retained for existing callers.
-    /// Native-only extensions must be enumerated with `ALL_NATIVE`.
+    /// The four established client SDK/probe protocols.
+    /// Gateway route projection enumerates `ALL_NATIVE`.
     pub const ALL: [Self; 4] = [
         Self::Responses,
         Self::ChatCompletions,

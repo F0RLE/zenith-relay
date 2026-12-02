@@ -1,0 +1,40 @@
+.workspace-empty {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  justify-items: center;
+  gap: var(--space-4);
+  min-block-size: 224px;
+  min-inline-size: 0;
+  padding: var(--space-5) var(--space-4);
+  text-align: center;
+}
+.workspace-empty[data-compact] {
+  min-block-size: 120px;
+  padding: var(--space-4);
+}
+.workspace-empty-copy {
+  display: grid;
+  justify-items: center;
+  gap: var(--space-2);
+  max-inline-size: min(100%, 42ch);
+  color: var(--secondary);
+  overflow-wrap: anywhere;
+}
+.workspace-empty .workspace-empty-copy > .relay-icon {
+  inline-size: 24px;
+  block-size: 24px;
+}
+.workspace-empty .workspace-empty-copy > .workspace-empty-title {
+  margin: 0;
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 550;
+  line-height: 1.4;
+}
+.workspace-empty .workspace-empty-copy > .workspace-empty-description {
+  margin: 0;
+  color: var(--secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}

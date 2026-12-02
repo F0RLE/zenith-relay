@@ -1,8 +1,8 @@
+use super::super::{BundleRouteGroup, transfer_routes::route_bindings};
 use super::formats;
 use super::{
     AccountExportCredential, AccountExportDocument, AccountExportFormat, MAX_ACCOUNT_EXPORT_BYTES,
-    MAX_ACCOUNT_EXPORT_DESCRIPTION_CHARS, MAX_ACCOUNT_EXPORT_ITEMS, MAX_METADATA_BYTES,
-    MAX_SECRET_BYTES,
+    MAX_ACCOUNT_EXPORT_DESCRIPTION_CHARS, MAX_METADATA_BYTES, MAX_SECRET_BYTES,
 };
 use crate::{Error, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -14,8 +14,29 @@ pub fn build_account_export(
     exported_at_ms: u64,
     description: Option<&str>,
 ) -> Result<AccountExportDocument> {
-    if accounts.is_empty() || accounts.len() > MAX_ACCOUNT_EXPORT_ITEMS {
-        return Err(validation("account export count is invalid"));
+    build_account_export_with_routes(format, accounts, exported_at_ms, description, &[])
+}
+
+pub fn build_account_export_with_routes(
+    format: AccountExportFormat,
+    accounts: &[AccountExportCredential],
+    exported_at_ms: u64,
+    description: Option<&str>,
+    routes: &[BundleRouteGroup],
+) -> Result<AccountExportDocument> {
+    format.validate_count(accounts.len())?;
+    if !routes.is_empty()
+        && (format != AccountExportFormat::Zenith
+            || route_bindings(routes, accounts.len()).is_none())
+    {
+        return Err(validation("Zenith account route bindings are invalid"));
+    }
+    if !format.supports_proxy_transfer()
+        && accounts
+            .iter()
+            .any(|account| account.transfer_proxy_url.is_some())
+    {
+        return Err(validation("proxy transfer requires Zenith or CLIProxyAPI"));
     }
     for account in accounts {
         validate_account(account)?;
@@ -28,14 +49,37 @@ pub fn build_account_export(
     }
     let exported_at_value = timestamp_value(exported_at_ms)?;
     let exported_at = exported_at_value.to_rfc3339_opts(SecondsFormat::Millis, true);
-    let account_exports = accounts
+    let mut account_exports = accounts
         .iter()
         .map(|account| formats::build_account_export(format, account, exported_at_ms, &exported_at))
         .collect::<Result<Vec<_>>>()?;
     let export_payload = if format == AccountExportFormat::Zenith {
+        let mut proxies = Vec::new();
+        for (account, entry) in accounts.iter().zip(&mut account_exports) {
+            if let Some(url) = &account.transfer_proxy_url {
+                let url = crate::normalize_proxy_url(url).map_err(validation)?;
+                let index = proxies
+                    .iter()
+                    .position(|saved| saved == &url)
+                    .unwrap_or_else(|| {
+                        proxies.push(url);
+                        proxies.len() - 1
+                    });
+                entry["proxyIndex"] = index.into();
+                if let Some(hint) = account
+                    .transfer_proxy_hint
+                    .as_ref()
+                    .and_then(super::super::AccountProxyHint::normalized)
+                {
+                    entry["proxyHint"] = json!(hint);
+                }
+            }
+        }
         strip_nulls(json!({
             "format": "zenith",
-            "version": 1,
+            "version": if proxies.is_empty() { 1 } else { 2 },
+            "proxies": (!proxies.is_empty()).then_some(proxies),
+            "routes": (!routes.is_empty()).then_some(routes),
             "exportedAt": exported_at,
             "description": description,
             "accounts": account_exports,
@@ -106,11 +150,20 @@ fn validate_account(account: &AccountExportCredential) -> Result<()> {
         MAX_METADATA_BYTES,
         false,
     )?;
+    let siwc_identity_only = account
+        .siwc_registration
+        .as_ref()
+        .is_some_and(|registration| {
+            registration.allows_identity_only()
+                && account.id_token.is_some()
+                && account.refresh_token.is_none()
+                && account.expires_at_ms.is_none()
+        });
     validate_text(
         &account.access_token,
         "account export access token",
         MAX_SECRET_BYTES,
-        false,
+        siwc_identity_only,
     )?;
     for token_text in [
         account.refresh_token.as_deref(),

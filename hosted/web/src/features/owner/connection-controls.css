@@ -1,0 +1,210 @@
+.hosted-app .owner-connection-controls {
+  container: connection-controls / inline-size;
+}
+
+.hosted-app .owner-connection-controls .owner-resource-stat-label {
+  display: block;
+  min-width: 0;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.hosted-app .owner-connection-controls .owner-resource-summary dd {
+  color: var(--text);
+  font-size: 16px;
+}
+
+.owner-connection-controls .owner-resource-summary [data-tone="ready"] { color: var(--accent); }
+.owner-connection-controls .owner-resource-summary [data-tone="error"] { color: var(--error); }
+
+.hosted-app .owner-connection-controls .owner-connection-toolbar {
+  --connection-command-size: 36px;
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 8px 12px;
+  min-height: 0;
+}
+
+.owner-connection-command {
+  flex: 1;
+  display: grid;
+  min-width: 0;
+}
+
+.hosted-app .owner-connection-toolbar :is(.owner-resource-filters, .owner-connection-selected) {
+  grid-area: 1 / 1;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.owner-connection-toolbar .owner-resource-filters[inert] { visibility: hidden; }
+.owner-connection-selected { align-self: start; min-height: var(--connection-command-size); }
+.owner-connection-selected > span { color: var(--secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+
+.hosted-app .owner-connection-toolbar > .owner-resource-select {
+  width: var(--connection-command-size);
+  height: var(--connection-command-size);
+  flex-basis: var(--connection-command-size);
+}
+
+.owner-connection-query {
+  display: flex;
+  align-items: center;
+  flex: 1 1 136px;
+  min-width: min(136px, 100%);
+}
+
+.owner-connection-query .owner-resource-search { flex: 1; }
+
+.hosted-app .owner-connection-toolbar .owner-resource-search > svg {
+  left: auto;
+  inset-inline-start: 10px;
+  width: 16px;
+  height: 16px;
+}
+
+.hosted-app .owner-connection-toolbar :is(.owner-resource-search input, .option-trigger) {
+  min-height: var(--connection-command-size);
+  height: var(--connection-command-size);
+  padding-block: 0;
+  border-radius: var(--radius-control);
+  font-size: 12px;
+}
+
+.hosted-app .owner-connection-toolbar .owner-resource-search input { padding-inline: 32px 8px; }
+.hosted-app .owner-connection-toolbar .owner-resource-search input::placeholder { color: var(--muted); opacity: 1; }
+.hosted-app .owner-connection-toolbar .option-trigger { padding-inline: 9px; gap: 6px; }
+.hosted-app .owner-connection-toolbar .owner-connection-filter-active:not([aria-expanded="true"]) { color: var(--accent); background: var(--accent-soft); }
+
+.owner-connection-facets {
+  display: flex;
+  flex-wrap: wrap;
+  max-width: 100%;
+  min-width: 0;
+  gap: 6px;
+}
+
+.hosted-app .owner-connection-toolbar .owner-connection-facets .option-menu {
+  width: max-content;
+  max-width: min(240px, 100%);
+}
+
+.hosted-app .owner-connection-toolbar :is(.owner-resource-tools, .owner-resource-bulk) {
+  position: static;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-inline-start: auto;
+}
+
+.hosted-app .owner-connection-toolbar .relay-icon-button {
+  width: var(--connection-command-size);
+  height: var(--connection-command-size);
+  min-width: var(--connection-command-size);
+  min-height: var(--connection-command-size);
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+}
+
+.hosted-app .owner-connection-toolbar .relay-icon-button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.hosted-app .owner-connection-toolbar .relay-icon-button.danger-button { color: var(--error); }
+.owner-connection-toolbar .relay-icon-button > span { font-size: 16px; }
+
+.hosted-app .owner-connection-plan-heading {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 8px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.owner-connection-plan-heading > span {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+}
+
+@container connection-controls (max-width: 540px) {
+  .owner-connection-query { flex-basis: 100%; }
+}
+
+@container connection-controls (max-width: 440px) {
+  .owner-connection-facets:has(> .option-menu:only-child) { flex: 1 1 0; }
+  .hosted-app .owner-connection-facets:has(> .option-menu:only-child) .option-trigger {
+    padding-inline: var(--space-1);
+  }
+  .hosted-app .owner-connection-toolbar .owner-connection-facets:has(> .option-menu:only-child) + .owner-resource-tools { gap: 0; }
+  .hosted-app .owner-connection-controls .owner-resource-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .hosted-app .owner-connection-controls .owner-resource-summary > div:nth-child(odd) { border-inline-start: 0; }
+  .hosted-app .owner-connection-controls .owner-resource-summary > div:nth-child(n+3) { border-block-start: 1px solid var(--border); }
+}
+
+@container connection-controls (max-width: 600px) {
+  .hosted-app .owner-connection-controls[data-layout="accounts"] .owner-connection-toolbar {
+    --selection-inset: calc(var(--connection-command-size) + 4px);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .owner-connection-controls[data-layout="accounts"] .owner-connection-toolbar > :is(.owner-resource-select, .owner-connection-command) {
+    grid-area: 1 / 1;
+  }
+  .owner-connection-controls[data-layout="accounts"] .owner-connection-toolbar > .owner-resource-select {
+    justify-self: start;
+    z-index: 1;
+  }
+  .hosted-app .owner-connection-controls[data-layout="accounts"] .owner-resource-filters {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(calc(3 * var(--connection-command-size)), 1fr);
+  }
+  .owner-connection-controls[data-layout="accounts"] .owner-connection-query {
+    grid-column: 1 / -1;
+    margin-inline-start: var(--selection-inset);
+  }
+  .owner-connection-controls[data-layout="accounts"] .owner-connection-selected { padding-inline-start: var(--selection-inset); }
+  .owner-connection-controls[data-layout="accounts"] .owner-connection-facets { display: contents; }
+  .hosted-app .owner-connection-controls[data-layout="accounts"] .owner-connection-facets .option-menu {
+    width: 100%;
+    max-width: none;
+  }
+  .hosted-app .owner-connection-controls[data-layout="accounts"] .option-trigger {
+    padding-inline: var(--space-2);
+    gap: var(--space-1);
+    line-height: 16px;
+  }
+  .owner-connection-controls[data-layout="accounts"] .option-trigger > .option-value {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .hosted-app .owner-connection-controls[data-layout="accounts"] .owner-resource-tools {
+    flex-wrap: nowrap;
+    gap: 0;
+  }
+}
+
+@container connection-controls (512px <= width <= 600px) {
+  .hosted-app .owner-connection-controls[data-layout="accounts"] .owner-resource-filters {
+    grid-template-columns: minmax(0, .8fr) minmax(0, 1fr) minmax(0, 1.2fr) auto;
+  }
+}
+
+@media (max-width: 639px), (pointer: coarse) {
+  .hosted-app .owner-connection-controls .owner-connection-toolbar { --connection-command-size: 44px; padding-inline: 8px; }
+  .hosted-app .owner-connection-toolbar .owner-resource-search input { font-size: 16px; }
+}

@@ -6,6 +6,35 @@ mod lookup;
 mod performance;
 
 #[test]
+fn standard_quote_validates_every_rate_without_requiring_cache_prices() {
+    let max = MAX_MODEL_PRICE_MICRO_USD_PER_MILLION;
+    let base = json!({"input": 0, "output": max});
+    assert!(
+        serde_json::from_value::<TokenPrice>(base.clone())
+            .unwrap()
+            .is_valid()
+    );
+
+    for field in [
+        "input",
+        "output",
+        "cacheRead",
+        "cacheWrite5m",
+        "cacheWrite1h",
+        "cacheWrite",
+    ] {
+        let mut raw = base.clone();
+        raw[field] = json!(max + 1);
+        assert!(
+            !serde_json::from_value::<TokenPrice>(raw)
+                .unwrap()
+                .is_valid(),
+            "{field}"
+        );
+    }
+}
+
+#[test]
 fn resolves_provider_exact_then_canonical_then_manual() {
     let catalog = PricingCatalog::from_litellm_payload(
         &json!({
@@ -98,12 +127,14 @@ fn equivalent_qualified_and_unqualified_aliases_resolve_for_accounts() {
             "gpt-test": {
                 "litellm_provider": "openai",
                 "input_cost_per_token": 1e-6,
-                "output_cost_per_token": 2e-6
+                "output_cost_per_token": 2e-6,
+                "input_cost_per_token_flex": 1e-6
             },
             "openai/gpt-test": {
                 "litellm_provider": "openai",
                 "input_cost_per_token": 1e-6,
-                "output_cost_per_token": 2e-6
+                "output_cost_per_token": 2e-6,
+                "input_cost_per_token_flex": 1e-6
             }
         }),
         None,
@@ -115,7 +146,9 @@ fn equivalent_qualified_and_unqualified_aliases_resolve_for_accounts() {
     assert!(catalog.conflicts.is_empty());
     let resolved = catalog.resolve_account("gpt-test", Some("openai"));
     assert_eq!(resolved.source, PriceSource::LiteLlmCanonical);
-    assert_eq!(resolved.quote.unwrap().input, 1_000_000);
+    let quote = resolved.quote.unwrap();
+    assert_eq!(quote.input, 1_000_000);
+    assert_eq!(quote.flex.input, Some(1_000_000));
 }
 
 #[test]
@@ -150,8 +183,9 @@ fn conflicting_canonical_aliases_are_left_unpriced() {
             },
             "openai/gpt-test": {
                 "litellm_provider": "openai",
-                "input_cost_per_token": 3e-6,
-                "output_cost_per_token": 4e-6
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6,
+                "cache_read_input_token_cost_above_512k_tokens_ultrafast": 0
             }
         }),
         None,

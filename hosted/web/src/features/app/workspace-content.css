@@ -1,0 +1,183 @@
+/* Hosted page compositions. Shared chrome and controls live in workspace-theme.css. */
+.hosted-app .relay-page { padding-bottom: 48px; }
+.hosted-app .page-heading, .hosted-app .relay-page-header { margin-bottom: 20px; }
+.hosted-app .form-note { font-size: 12px; line-height: 1.7; }
+
+/* Usage: one data workbench, not a miniature Desktop window. */
+.hosted-app .usage-overview { border: 1px solid var(--border); border-radius: 16px; background: var(--surface); overflow: hidden; margin-block: 20px; }
+.hosted-app .usage-overview .usage-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.hosted-app .usage-overview .usage-metrics > .usage-metric { min-height: 88px; padding: 16px 20px; border: 0; }
+.hosted-app .usage-overview .usage-metrics > .usage-metric + .usage-metric { border-left: 1px solid var(--border); }
+.hosted-app .usage-overview .usage-metric-copy { display: grid; width: 100%; justify-items: center; align-items: start; text-align: center; gap: 8px; }
+.hosted-app .usage-overview .usage-metrics .usage-metric-copy > strong { font-size: 26px; line-height: 32px; font-weight: 550; letter-spacing: -.025em; }
+.hosted-app .usage-overview .usage-metric-copy > span { line-height: 16px; color: var(--secondary); }
+.hosted-app .usage-overview-details { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 0; padding: 0; border-top: 1px solid var(--border); }
+.hosted-app .usage-token-totals { margin: 0; padding: 0; gap: 0; }
+.hosted-app .usage-token-totals > div { align-items: start; justify-items: center; text-align: center; gap: 8px; padding: 16px 20px; }
+.hosted-app .usage-token-totals dt { font-size: 11px; line-height: 16px; color: var(--secondary); }
+.hosted-app .usage-token-totals dd { font-size: 14px; line-height: 20px; font-weight: 550; }
+.hosted-app .usage-secondary-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 0; margin: 0; gap: 0; border: 0; border-left: 1px solid var(--border); border-radius: 0; background: transparent; }
+.hosted-app .usage-overview .usage-secondary-metrics .usage-metric { padding: 16px 20px; min-height: 0; }
+.hosted-app .usage-overview .usage-secondary-metrics .usage-metric-copy > strong { font-size: 14px; line-height: 20px; }
+.hosted-app .table-shell { background: var(--surface); }
+.hosted-app :is(.request-table, .payment-table) { font-family: var(--font-body); }
+.hosted-app :is(.request-table, .payment-table) th { padding: 16px; font-size: 11px; line-height: 1.6; color: var(--secondary); font-weight: 500; background: var(--subtle); }
+.hosted-app :is(.request-table, .payment-table) td { padding: 18px 16px; font-size: 12px; line-height: 1.65; font-variant-numeric: tabular-nums; }
+.hosted-app .request-table th, .hosted-app .request-table td { padding-inline: 8px; overflow-wrap: normal; }
+.hosted-app .request-table :is(.model-name, code) { overflow-wrap: anywhere; }
+.hosted-app .request-table .model-name { font-family: var(--font-body); font-size: 13px; font-weight: 550; }
+.hosted-app .request-table small { font-family: var(--font-body); margin-top: 5px; }
+.hosted-app :is(.request-table, .payment-table) tbody tr:last-child td { border-bottom: 0; }
+
+/* Balance: a real account amount on the brand field, history alongside it. */
+.hosted-app .billing-layout { display: grid; gap: 24px; margin-bottom: 24px; }
+.hosted-app .billing-layout .balance-panel { position: relative; display: flex; flex-direction: column; container-type: inline-size; background: var(--pine); color: var(--pine-ink); border: 0; margin: 0; }
+.hosted-app .billing-layout .balance-panel > div { display: flex; flex: 1; flex-direction: column; align-items: stretch; padding: 28px; gap: var(--space-5); }
+.hosted-app .billing-layout .balance-panel p { color: var(--pine-secondary); }
+.hosted-app .billing-layout .topup-balance-row {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--space-3);
+  padding-block-end: var(--space-4);
+  border-block-end: 1px solid rgb(255 255 255 / 10%);
+}
+.hosted-app .billing-layout .topup-balance-row strong {
+  min-inline-size: 0; margin: 0; color: var(--pine-ink); font-size: 28px; line-height: 1.2;
+  text-align: end; overflow-wrap: anywhere;
+}
+.hosted-app .billing-layout .balance-panel .primary-button:enabled { background: #f5f6f2; color: #123c2c; box-shadow: none; }
+.hosted-app .billing-layout .balance-panel .primary-button:disabled {
+  opacity: 1; background: rgb(255 255 255 / 8%); color: rgb(255 255 255 / 35%); border-color: transparent;
+}
+.hosted-app .billing-layout .balance-topup-form { display: grid; flex: 1; align-content: space-between; width: 100%; gap: 20px; min-width: 0; }
+.hosted-app .billing-layout :is(.topup-amount-field, .topup-method-field) { display: grid; min-width: 0; gap: var(--space-2); }
+.topup-method-field { --border: #ccdec666; --muted: var(--pine-secondary); --accent-soft: rgb(255 255 255 / 14%); --accent: var(--pine-ink); }
+.topup-amount-input { position: relative; }
+.topup-amount-input > span {
+  position: absolute; inset-inline-start: var(--space-3); inset-block: 0;
+  display: grid; place-items: center; pointer-events: none; color: var(--pine-secondary); font-size: 16px;
+}
+.hosted-app .billing-layout .topup-method-field .option-value { white-space: normal; overflow-wrap: anywhere; }
+.hosted-app :is(.topup-method-field, .topup-method-options) .option-value {
+  display: flex; align-items: center; gap: var(--space-2); min-width: 0;
+}
+.hosted-app :is(.topup-method-field, .topup-method-options) .option-value > svg { flex: none; }
+.hosted-app .billing-layout .topup-method-field .option-trigger > svg { flex: none; }
+.hosted-app .billing-layout .topup-amount-field input[type="number"] { appearance: textfield; padding-inline-start: var(--space-6); }
+.hosted-app .billing-layout .topup-amount-field input::-webkit-inner-spin-button,
+.hosted-app .billing-layout .topup-amount-field input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+.hosted-app .billing-layout :is(.topup-amount-field > label, .topup-method-field > span) { color: var(--pine-secondary); font-size: 12px; line-height: 1.5; }
+.hosted-app .billing-layout .balance-topup-form :is(input, .option-trigger) { width: 100%; min-width: 0; min-height: 50px; padding: 10px 12px; border: 1px solid #ccdec666; border-radius: 8px; background: #f0f2dc0a; color: var(--pine-ink); box-shadow: none; }
+.hosted-app .billing-layout .balance-topup-form input { font-size: 20px; font-weight: 500; line-height: 28px; font-variant-numeric: tabular-nums; caret-color: var(--pine-ink); }
+.hosted-app .billing-layout .balance-topup-form input:placeholder-shown { font-size: 14px; font-weight: 400; }
+.hosted-app .billing-layout .balance-topup-form input::placeholder { color: var(--pine-secondary); }
+.hosted-app .billing-layout .topup-presets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-2); }
+.hosted-app .billing-layout .topup-presets button { min-width: 0; min-height: 40px; padding: 8px 4px; border: 1px solid #ccdec633; border-radius: 8px; background: transparent; color: var(--pine-ink); font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; transition: background-color 160ms ease, color 160ms ease; }
+.hosted-app .billing-layout .topup-presets button[aria-pressed="true"] { background: rgb(255 255 255 / 14%); border-color: #ccdec666; }
+.hosted-app .billing-layout .balance-topup-form > .primary-button { width: 100%; min-height: 44px; }
+.hosted-app .billing-layout .balance-topup-form .topup-error { margin: 0; color: var(--pine-ink); font-size: 12px; line-height: 1.6; }
+@media (forced-colors: none) {
+  .relay-app.hosted-app .billing-layout .balance-topup-form :is(input, button):focus-visible { outline: 2px solid currentColor; outline-offset: -4px; }
+}
+@media (forced-colors: active) {
+  .hosted-app .billing-layout .topup-presets button[aria-pressed="true"] { border: 2px solid Highlight; }
+}
+.hosted-app .billing-layout .balance-panel[data-confirming-topup] > div {
+  animation: topup-form-return var(--topup-feedback-duration) ease-in-out both;
+}
+.hosted-app .billing-layout .topup-confirmation {
+  position: absolute; inset: 0; display: grid; place-items: center;
+  padding-inline: var(--space-3); pointer-events: none; text-align: center;
+  color: var(--pine-ink); font-size: clamp(36px, 13cqi, 48px); font-weight: 550;
+  line-height: 1.12; letter-spacing: -.035em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+  animation: topup-amount-reveal var(--topup-feedback-duration) ease-in-out both;
+}
+@keyframes topup-form-return {
+  0%, 100% { opacity: 1; }
+  9%, 89% { opacity: 0; }
+}
+@keyframes topup-amount-reveal {
+  0%, 7%, 89%, 100% { opacity: 0; }
+  20%, 78% { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hosted-app .billing-layout .balance-panel[data-confirming-topup] > div { animation: none; opacity: 0; }
+  .hosted-app .billing-layout .topup-confirmation { animation: none; }
+}
+.hosted-app .billing-layout .payment-panel { margin: 0; }
+
+
+/* Settings read in rows: section at left, actual controls at right. */
+.hosted-app .settings-control-row strong { font-size: 13px; font-weight: 500; }
+.hosted-app .settings-control-row small { margin-top: 8px; line-height: 1.6; }
+
+/* Connections and pool entries are full-width resource rows. */
+.hosted-app .account-card-main { display: flex; align-items: center; gap: 16px; border: 0; min-height: 0; }
+.hosted-app .account-kind-icon { width: 24px; min-width: 24px; min-height: 24px; height: 24px; border: 0; border-radius: 0; background: transparent; color: var(--accent); }
+.hosted-app .account-identity { padding: 0; min-height: 0; }
+.hosted-app .account-identity h2 { font-size: 16px; line-height: 1.5; margin: 0 0 8px; }
+.hosted-app .account-card-footer { padding: 0; border: 0; border-radius: 0; min-height: 0; align-items: center; }
+.hosted-app .account-card-footer .relay-button { min-width: 96px; }
+
+
+/* All overlay bodies, including details and destructive/empty states. */
+.hosted-app .request-dialog .dialog-header { border-bottom: 1px solid var(--border); }
+.hosted-app .request-dialog .dialog-body { gap: 24px; }
+.hosted-app .demo-form { gap: 22px; }
+.hosted-app .demo-form > label { gap: 9px; font-size: 12px; }
+.hosted-app .demo-form > label > input { min-height: 44px; padding: 10px 12px; }
+.hosted-app .hosted-fieldset { padding: 16px; background: var(--subtle); border: 0; border-radius: 12px; }
+.hosted-app .hosted-fieldset legend { font-weight: 500; color: var(--secondary); }
+.hosted-app .hosted-fieldset .checkbox-row { min-height: 40px; }
+.hosted-app .hosted-empty { min-height: 340px; max-width: 640px; align-content: center; justify-items: start; text-align: left; padding: 48px 0; }
+.hosted-app .hosted-empty h2 { font-size: 32px; line-height: 1.2; font-weight: 500; }
+.hosted-app .hosted-state { min-height: 100dvh; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 24px; width: min(720px, 100%); margin: auto; padding: 40px; text-align: left; }
+.hosted-app .hosted-state-brand { display: inline-flex; max-width: 100%; gap: 12px; align-items: center; font-size: 26px; color: var(--accent); text-decoration: none; margin-bottom: 24px; }
+.hosted-state-brand strong { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.hosted-app .hosted-state h1 { font-size: 40px; line-height: 1.15; font-weight: 500; letter-spacing: -.035em; }
+.hosted-app .hosted-state p { font-size: 15px; line-height: 1.7; color: var(--secondary); }
+.hosted-app .hosted-state .button { text-decoration: none; }
+
+@container relay-page (min-width: 960px) {
+  .hosted-app .billing-layout { grid-template-columns: minmax(280px, .75fr) minmax(0, 1.65fr); }
+}
+@container relay-page (max-width: 800px) {
+  .hosted-app .usage-overview .usage-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .hosted-app .usage-overview .usage-metrics > .usage-metric:nth-child(odd) { border-left: 0; }
+  .hosted-app .usage-overview .usage-metrics > .usage-metric:nth-child(n+3) { border-top: 1px solid var(--border); }
+  .hosted-app .usage-overview .usage-metrics .usage-metric-copy > strong { font-size: 22px; line-height: 28px; }
+  .hosted-app .usage-overview-details { grid-template-columns: minmax(0, 1fr); }
+  .hosted-app .usage-secondary-metrics { border-left: 0; border-top: 1px solid var(--border); }
+  .hosted-app .account-card-footer { grid-column: 2; grid-row: 1; }
+}
+@media (max-width: 639px) {
+  .hosted-app .page-heading, .hosted-app .relay-page-header { margin-bottom: 12px; }
+  .hosted-app .usage-overview { margin-block: 20px; }
+  .hosted-app .usage-overview .usage-metrics > .usage-metric { min-height: 80px; padding: 16px; }
+  .hosted-app .usage-overview .usage-metrics > .usage-metric:nth-child(odd) { border-left: 0; }
+  .hosted-app .usage-overview .usage-metrics > .usage-metric:nth-child(n+3) { border-top: 1px solid var(--border); }
+  .hosted-app .usage-overview .usage-metrics .usage-metric-copy > strong { font-size: 20px; line-height: 26px; overflow-wrap: anywhere; }
+  .hosted-app .usage-token-totals > div, .hosted-app .usage-overview .usage-secondary-metrics .usage-metric { padding: 14px 16px; }
+  .hosted-app .request-table td { padding: 10px 0; }
+  .hosted-app .billing-layout { gap: 20px; }
+  .hosted-app .billing-layout .balance-panel > div { padding: 24px; }
+  .hosted-app .billing-layout .payment-table tr { padding: 20px 24px; gap: 12px; }
+  .hosted-app .billing-layout .payment-table td { padding: 0; }
+  .hosted-app .billing-layout .topup-presets button { min-height: 44px; }
+  .hosted-app .account-card-footer { grid-column: 1; grid-row: 3; }
+  .hosted-app .account-card-footer .relay-button { width: 100%; }
+  .hosted-app .hosted-empty h2 { font-size: 26px; }
+  .hosted-app .hosted-state { padding: 24px; }
+  .hosted-app .hosted-state h1 { font-size: 32px; }
+}
+@container relay-page (max-width: 560px) {
+  .hosted-app .usage-overview .usage-metrics > .usage-metric { min-height: 0; padding: var(--space-3) var(--space-2); }
+  .hosted-app .usage-overview .usage-metric-copy, .hosted-app .usage-token-totals > div { gap: var(--space-1); }
+  .hosted-app .usage-token-totals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .hosted-app .usage-token-totals > div:nth-child(n+3) { border-block-start: 1px solid var(--border); }
+  .hosted-app .usage-token-totals > div, .hosted-app .usage-overview .usage-secondary-metrics .usage-metric { padding: var(--space-2) var(--space-3); }
+}
+@media (hover: hover) and (pointer: fine) {
+  .hosted-app .billing-layout .topup-presets button:not([aria-pressed="true"]):hover { background: #f0f2dc12; }
+  .hosted-app .billing-layout .balance-topup-form :is(input, .option-trigger):hover { border-color: var(--pine-secondary); background: #f0f2dc12; }
+  .hosted-app .request-table tbody tr:hover { background: var(--subtle); }
+  .hosted-app .billing-layout .balance-panel .primary-button:not(:disabled):hover { background: #fffefa; color: #123c2c; }
+}

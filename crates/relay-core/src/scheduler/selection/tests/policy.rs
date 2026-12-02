@@ -58,6 +58,43 @@ fn weighted_round_robin_shares_are_per_physical_member_not_protocol_alias() {
 }
 
 #[test]
+fn projection_keeps_member_namespaces_and_stable_route_preference() {
+    let mut scheduler = PoolScheduler::new();
+    let mut account = oauth_candidate("account-route");
+    account.account_id = Some("shared-id".into());
+    let mut alias = candidate("api-alias");
+    alias.source_id = "shared-id".into();
+    alias.protocol = WireApi::ChatCompletions;
+    let mut native = candidate("api-native");
+    native.source_id = alias.source_id.clone();
+    for route in [native, account, alias] {
+        scheduler.upsert(route);
+    }
+
+    for (native_preferred, expected) in [(false, "api-alias"), (true, "api-native")] {
+        scheduler.set_native_route("api-native", native_preferred);
+        let request = scheduler
+            .prepare_rotation_request(
+                &SelectionRequest {
+                    model: "gpt-5",
+                    allowed_protocols: &[WireApi::Responses, WireApi::ChatCompletions],
+                    scope: &CandidateScope::default(),
+                    tried: &HashSet::new(),
+                    response_affinity_key: None,
+                    prompt_affinity_key: None,
+                    now_ms: 100,
+                },
+                RotationOperation::Text,
+            )
+            .unwrap();
+        assert_eq!(
+            request.allowed_candidates,
+            Some(BTreeSet::from(["account-route".into(), expected.into()]))
+        );
+    }
+}
+
+#[test]
 fn strategy_changes_keep_active_owners_and_existing_cooldowns() {
     let mut scheduler = mixed(PoolRoutingMode::Automatic);
     let lease = scheduler
@@ -94,7 +131,7 @@ fn strategy_changes_keep_active_owners_and_existing_cooldowns() {
 
 #[test]
 fn saved_order_skips_unavailable_accounts_and_falls_back_between_apis() {
-    let mut scheduler = mixed(PoolRoutingMode::InOrder);
+    let mut scheduler = mixed(PoolRoutingMode::RoundRobin);
     assert_eq!(dispatch(&mut scheduler), "account");
     scheduler.candidates.get_mut("account").unwrap().health = CandidateHealth::ReauthRequired;
     assert_eq!(dispatch(&mut scheduler), "api-a");
@@ -113,7 +150,7 @@ fn saved_order_skips_unavailable_accounts_and_falls_back_between_apis() {
 
 #[test]
 fn saved_order_can_place_apis_before_accounts_without_type_gates() {
-    let mut scheduler = mixed(PoolRoutingMode::InOrder);
+    let mut scheduler = mixed(PoolRoutingMode::RoundRobin);
     let mut policy = scheduler.pool_routing.clone().unwrap();
     policy.members.rotate_left(1);
     scheduler.set_pool_routing(policy).unwrap();
@@ -136,7 +173,7 @@ fn saved_order_can_place_apis_before_accounts_without_type_gates() {
 }
 
 #[test]
-fn legacy_round_robin_cycles_saved_members_and_ignores_weights() {
+fn round_robin_cycles_saved_members_and_ignores_weights() {
     let mut scheduler = mixed(PoolRoutingMode::RoundRobin);
     let mut alias = candidate("api-a::chat");
     alias.source_id = "api-a".into();
@@ -163,7 +200,7 @@ fn legacy_round_robin_cycles_saved_members_and_ignores_weights() {
 
 #[test]
 fn previews_do_not_advance_manual_cursor_and_hot_updates_keep_active_leases() {
-    let mut scheduler = mixed(PoolRoutingMode::InOrder);
+    let mut scheduler = mixed(PoolRoutingMode::RoundRobin);
     for _ in 0..10 {
         assert_eq!(
             select(&mut scheduler, &HashSet::new())
@@ -176,7 +213,7 @@ fn previews_do_not_advance_manual_cursor_and_hot_updates_keep_active_leases() {
     assert_eq!(dispatch(&mut scheduler), "api-a");
     assert!(scheduler.reserve_for("api-a", "gpt-5", 100));
     let mut policy = scheduler.pool_routing.clone().unwrap();
-    policy.mode = PoolRoutingMode::InOrder;
+    policy.mode = PoolRoutingMode::RoundRobin;
     policy.members.rotate_left(1);
     policy.members[0].max_concurrency = 1;
     scheduler.set_pool_routing(policy).unwrap();
@@ -188,7 +225,7 @@ fn previews_do_not_advance_manual_cursor_and_hot_updates_keep_active_leases() {
 
 #[test]
 fn member_capacity_covers_protocols_and_lanes_and_survives_removal() {
-    let mut scheduler = mixed(PoolRoutingMode::InOrder);
+    let mut scheduler = mixed(PoolRoutingMode::RoundRobin);
     let mut alias = candidate("api-a::chat");
     alias.source_id = "api-a".into();
     alias.models.insert("gpt-image-2".into());
@@ -211,7 +248,7 @@ fn member_capacity_covers_protocols_and_lanes_and_survives_removal() {
 
 #[test]
 fn ownership_overrides_rotation_but_soft_affinity_does_not_override_order() {
-    let mut scheduler = mixed(PoolRoutingMode::InOrder);
+    let mut scheduler = mixed(PoolRoutingMode::RoundRobin);
     scheduler.bind_prompt_affinity("cache:prompt", "api-b", 100);
     scheduler.bind_response_affinity("response", "api-b", 100);
     let request = SelectionRequest {
@@ -303,19 +340,25 @@ fn smart_does_not_keep_preferring_quota_that_aged_without_a_refresh() {
 }
 
 #[test]
-fn automatic_quota_outranks_prompt_cache_affinity() {
-    let mut scheduler = mixed(PoolRoutingMode::Automatic);
-    for (id, remaining) in [("account", 10_000), ("api-a", 8_000), ("api-b", 6_000)] {
-        let member = scheduler.candidates.get_mut(id).unwrap();
-        member.quota = CandidateQuota::Available(remaining);
-        member.quota_updated_at_ms = Some(100);
-    }
-    scheduler.bind_prompt_affinity("cache:prompt", "api-b", 100);
-    for _ in 0..12 {
-        assert_eq!(
-            rotation::dispatch(&mut scheduler, 100, Some("cache:prompt")),
-            "account"
-        );
+fn automatic_quota_rebalances_prompt_cache_only_at_low_water() {
+    for (warm_remaining, expected) in [(6_000, "api-b"), (1_001, "api-b"), (1_000, "account")] {
+        let mut scheduler = mixed(PoolRoutingMode::Automatic);
+        for (id, remaining) in [
+            ("account", 10_000),
+            ("api-a", 8_000),
+            ("api-b", warm_remaining),
+        ] {
+            let member = scheduler.candidates.get_mut(id).unwrap();
+            member.quota = CandidateQuota::Available(remaining);
+            member.quota_updated_at_ms = Some(100);
+        }
+        scheduler.bind_prompt_affinity("cache:prompt", "api-b", 100);
+        for _ in 0..12 {
+            assert_eq!(
+                rotation::dispatch(&mut scheduler, 100, Some("cache:prompt")),
+                expected
+            );
+        }
     }
 }
 

@@ -79,11 +79,7 @@ async fn native_token_counts_preserve_requests_without_generation_or_usage() {
                     SOURCE_KEY
                 );
                 assert!(headers.get("x-private-client-header").is_none());
-                if protocol == WireApi::Messages {
-                    assert_eq!(headers.get("anthropic-version").unwrap(), "2023-06-01");
-                    assert_eq!(headers.get_all("anthropic-beta").iter().count(), 2);
-                }
-                captured.lock().unwrap().push(body);
+                captured.lock().unwrap().push((headers, body));
                 async move {
                     Json(if protocol == WireApi::Messages {
                         json!({"input_tokens":42,"extension":{"kept":true}})
@@ -105,8 +101,8 @@ async fn native_token_counts_preserve_requests_without_generation_or_usage() {
         } else {
             "/v1beta/models/count-model:countTokens"
         };
-        for _ in 0..2 {
-            let result = reqwest::Client::new()
+        for version in [None, Some("2026-10-21")] {
+            let request = reqwest::Client::new()
                 .post(format!("{}{client_path}", relay.base_url))
                 .header(
                     if protocol == WireApi::Messages {
@@ -119,10 +115,14 @@ async fn native_token_counts_preserve_requests_without_generation_or_usage() {
                 .header("anthropic-beta", "synthetic-a")
                 .header("anthropic-beta", "synthetic-b")
                 .header("x-private-client-header", "must-not-leak")
-                .json(&body)
-                .send()
-                .await
-                .unwrap();
+                .json(&body);
+            let request = match version {
+                Some(version) if protocol == WireApi::Messages => {
+                    request.header("anthropic-version", version)
+                }
+                _ => request,
+            };
+            let result = request.send().await.unwrap();
             assert_eq!(result.status(), StatusCode::OK);
             let result: Value = result.json().await.unwrap();
             assert_eq!(
@@ -134,7 +134,18 @@ async fn native_token_counts_preserve_requests_without_generation_or_usage() {
                 42
             );
         }
-        assert_eq!(*observed.lock().unwrap(), vec![body.clone(), body]);
+        let observed = observed.lock().unwrap();
+        assert_eq!(observed.len(), 2);
+        for ((headers, sent), expected) in observed.iter().zip(["2023-06-01", "2026-10-21"]) {
+            assert_eq!(sent, &body);
+            if protocol == WireApi::Messages {
+                assert_eq!(headers["anthropic-version"], expected);
+                assert_eq!(headers.get_all("anthropic-beta").iter().count(), 2);
+            } else {
+                assert!(!headers.contains_key("anthropic-version"));
+                assert!(!headers.contains_key("anthropic-beta"));
+            }
+        }
         assert!(
             events.lock().unwrap().is_empty(),
             "counts must not become generation usage"

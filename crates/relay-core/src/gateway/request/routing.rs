@@ -1,4 +1,5 @@
 use super::*;
+use crate::protocol::request_controls::explicit_reasoning_effort;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6,15 +7,7 @@ pub(in crate::gateway) fn requested_reasoning_effort(
     request: &Value,
     wire_api: WireApi,
 ) -> Option<String> {
-    let effort = match wire_api {
-        WireApi::Responses => request.pointer("/reasoning/effort"),
-        WireApi::ChatCompletions => request.get("reasoning_effort"),
-        WireApi::Messages => request.pointer("/output_config/effort"),
-        WireApi::Gemini => request.pointer("/generationConfig/thinkingConfig/thinkingLevel"),
-        WireApi::GeminiInteractions => request.pointer("/generation_config/thinking_level"),
-    };
-    effort
-        .and_then(Value::as_str)
+    explicit_reasoning_effort(request, wire_api)
         .map(str::trim)
         .filter(|effort| !effort.is_empty() && !effort.eq_ignore_ascii_case("none"))
         .map(crate::catalog::canonical_reasoning_level)
@@ -26,30 +19,40 @@ pub(in crate::gateway) fn candidate_protocols(wire_api: WireApi) -> &'static [Wi
     // All other protocols follow so a model with only a non-native route
     // is still reachable through the appropriate SourceAdapter bridge.
     match wire_api {
-        WireApi::GeminiInteractions => &[WireApi::GeminiInteractions],
+        WireApi::GeminiInteractions => &[
+            WireApi::GeminiInteractions,
+            WireApi::Gemini,
+            WireApi::Responses,
+            WireApi::ChatCompletions,
+            WireApi::Messages,
+        ],
         WireApi::Responses => &[
             WireApi::Responses,
             WireApi::Messages,
             WireApi::ChatCompletions,
             WireApi::Gemini,
+            WireApi::GeminiInteractions,
         ],
         WireApi::ChatCompletions => &[
             WireApi::ChatCompletions,
             WireApi::Responses,
             WireApi::Messages,
             WireApi::Gemini,
+            WireApi::GeminiInteractions,
         ],
         WireApi::Messages => &[
             WireApi::Messages,
             WireApi::Responses,
             WireApi::ChatCompletions,
             WireApi::Gemini,
+            WireApi::GeminiInteractions,
         ],
         WireApi::Gemini => &[
             WireApi::Gemini,
             WireApi::Responses,
             WireApi::ChatCompletions,
             WireApi::Messages,
+            WireApi::GeminiInteractions,
         ],
     }
 }

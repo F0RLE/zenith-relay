@@ -1,12 +1,15 @@
 use super::now_ms;
 use crate::error_codes;
-use crate::runtime::{AuthorizedRequestError, ExecutorPrepareError, ExecutorRoute};
+use crate::runtime::{
+    AccountTransport, AuthorizedRequestError, ExecutorPrepareError, ExecutorRoute,
+};
+use crate::scheduler::rotation::ExecutionCertainty;
 use crate::scheduler::{CooldownReason, CooldownRequest};
 use crate::{GatewayRuntime, UsageEvent};
 use axum::Json;
 use axum::body::Body;
 use axum::http::header::RETRY_AFTER;
-use axum::http::{HeaderValue, Response, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use axum::response::IntoResponse;
 use serde_json::{Value, json};
 use std::time::SystemTime;
@@ -14,35 +17,37 @@ use std::time::SystemTime;
 mod classify;
 mod cooldown;
 mod failure;
+mod rejection;
 mod response;
 
 const UNSTORED_PREVIOUS_RESPONSE_MESSAGE: &str =
     "previous_response_id is not supported: this service does not retain past responses";
 
-pub(super) use classify::{classify_upstream_error, classify_upstream_error_value};
-pub(crate) use classify::{is_deactivated_workspace, is_deactivated_workspace_value};
+#[cfg(test)]
+use classify::is_deactivated_workspace;
+pub(crate) use classify::is_deactivated_workspace_value;
+pub(super) use classify::{
+    classify_rejection, classify_upstream_error, classify_upstream_error_value,
+};
 use classify::{normalized_error_text, text_has_any, upstream_error_text};
+pub(in crate::gateway) use rejection::RejectionBody;
 
 pub(super) use cooldown::{
     CooldownInput, RateLimitBodyHint, apply_failure_state, current_failure_state, failure_cooldown,
-    rate_limit_body_hint, rate_limit_body_hint_value, settle_attempt_failure,
-    settle_classified_failure, settle_image_capability_failure, settle_route_failure,
-    settle_status_failure,
+    rate_limit_body_hint_value, settle_attempt_failure, settle_classified_failure,
+    settle_image_capability_failure, settle_route_failure,
 };
 
 pub(crate) use failure::failure_category_affects_account_state;
 pub(super) use failure::{
-    failure_category_is_request_terminal, failure_category_requires_cooldown,
-    previous_response_not_found, previous_response_not_found_value,
-    previous_response_requires_websocket, prompt_cache_write_rejected,
-    recoverable_response_affinity_miss, recoverable_response_model_switch,
-    responses_custom_tool_item_id_requires_ctc_prefix,
-    responses_function_call_output_has_invalid_call_id,
+    ResponsesItemId, blocks_rejection_repair, failure_category_is_request_terminal,
+    failure_category_requires_cooldown, previous_response_not_found,
+    previous_response_not_found_value, previous_response_requires_websocket,
+    prompt_cache_write_rejected, recoverable_response_affinity_miss,
+    recoverable_response_model_switch, responses_function_call_output_has_invalid_call_id,
     responses_function_call_output_has_invalid_call_id_value,
-    responses_function_item_id_requires_fc_prefix, responses_message_item_id_requires_msg_prefix,
-    responses_tool_call_is_missing_output, responses_tool_call_is_missing_output_message,
-    responses_tool_call_links_rejected, responses_tool_call_links_rejected_value,
-    responses_tool_search_item_id_requires_tsc_prefix, retryable_failure,
+    responses_tool_call_is_missing_output, responses_tool_call_links_rejected,
+    responses_tool_call_links_rejected_value, retryable_failure,
 };
 
 #[cfg(test)]
@@ -82,20 +87,23 @@ pub(super) fn retryable_recovery_wait(
 /// Basis Points returns credential and permission refusals without replaying
 /// the generation. Token recovery happens before a subsequent client request.
 /// SIWC permits quota fallback only; callers still require proven non-execution.
-pub(super) fn route_forbids_fallback(
-    route: &ExecutorRoute,
+pub(super) fn transport_forbids_fallback(
+    transport: AccountTransport,
     status: StatusCode,
     failure: &AttemptFailure,
 ) -> bool {
-    let category = failure.category;
-    if route.account_transport == crate::runtime::AccountTransport::Siwc {
-        return status != StatusCode::TOO_MANY_REQUESTS
-            || category != error_codes::UPSTREAM_QUOTA_EXHAUSTED
-            || !failure.cooldown_hint.siwc_usage_limit;
+    match transport {
+        AccountTransport::NativeResponses => false,
+        AccountTransport::Siwc => {
+            status != StatusCode::TOO_MANY_REQUESTS
+                || failure.category != error_codes::UPSTREAM_QUOTA_EXHAUSTED
+                || !failure.cooldown_hint.siwc_usage_limit
+        }
+        AccountTransport::ExcelBasisPoints => {
+            matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                || failure.category == error_codes::UPSTREAM_MODEL_UNAVAILABLE
+        }
     }
-    route.account_transport == crate::runtime::AccountTransport::ExcelBasisPoints
-        && (matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-            || category == error_codes::UPSTREAM_MODEL_UNAVAILABLE)
 }
 
 pub(crate) fn basis_points_transport_rejected(status: u16, category: Option<&str>) -> bool {
@@ -128,10 +136,23 @@ pub(super) fn retryable_route_failure(
     failure: &AttemptFailure,
     has_previous_response_id: bool,
 ) -> bool {
-    if route_forbids_fallback(route, status, failure) {
-        return false;
-    }
-    retryable_failure(status, failure.category, has_previous_response_id)
+    !transport_forbids_fallback(route.account_transport, status, failure)
+        && retryable_failure(status, failure.category, has_previous_response_id)
+}
+
+/// A cache-write refusal can change selection, but cannot bypass the transport
+/// or execution gate. The transport gate uses the provider's actual HTTP status.
+pub(super) fn can_retry_http_rejection(
+    transport: AccountTransport,
+    wire_status: StatusCode,
+    failure: &AttemptFailure,
+    has_previous_response_id: bool,
+    cache_write_rejected: bool,
+) -> bool {
+    failure.execution.certainty == ExecutionCertainty::NotSent
+        && !transport_forbids_fallback(transport, wire_status, failure)
+        && (cache_write_rejected
+            || retryable_failure(wire_status, failure.category, has_previous_response_id))
 }
 
 pub(super) fn retryable_route_status(
@@ -194,14 +215,14 @@ pub(super) struct PreservedUpstreamError {
     pub(super) error_type: Option<String>,
 }
 
-/// Preserves only the bounded, redacted error envelope across retries and bridges.
+#[cfg(test)]
 pub(super) fn preserved_upstream_error(
     failure: &AttemptFailure,
     response_body: &[u8],
 ) -> Option<PreservedUpstreamError> {
     preserved_error_details(
         failure,
-        crate::usage::UpstreamErrorDetails::from_response_body(None, response_body),
+        &crate::usage::UpstreamErrorDetails::from_response_body(None, response_body),
     )
 }
 
@@ -211,25 +232,28 @@ pub(super) fn preserved_upstream_error_value(
 ) -> Option<PreservedUpstreamError> {
     preserved_error_details(
         failure,
-        crate::usage::UpstreamErrorDetails::from_value(None, error_payload),
+        &crate::usage::UpstreamErrorDetails::from_value(None, error_payload),
     )
 }
 
-fn preserved_error_details(
+/// Preserves only the bounded, redacted error envelope across retries and bridges.
+pub(super) fn preserved_error_details(
     failure: &AttemptFailure,
-    details: crate::usage::UpstreamErrorDetails,
+    details: &crate::usage::UpstreamErrorDetails,
 ) -> Option<PreservedUpstreamError> {
+    let message = response::message_with_request_id(
+        details.message.as_deref()?,
+        details.request_id.as_deref(),
+    );
     Some(PreservedUpstreamError {
         status: failure.status,
         category: failure.category,
         code: details
             .code
+            .clone()
             .unwrap_or_else(|| api_error_code(failure.category).to_string()),
-        message: response::message_with_request_id(
-            &details.message?,
-            details.request_id.as_deref(),
-        ),
-        error_type: details.error_type,
+        message,
+        error_type: details.error_type.clone(),
     })
 }
 
@@ -238,6 +262,7 @@ pub(super) struct FailureState {
     pub(super) cooldown_scope: Option<String>,
     pub(super) retry_at_ms: Option<u64>,
     pub(super) consecutive_failures: u32,
+    pub(super) provider_backoff: Option<crate::scheduler::ProviderBackoff>,
 }
 
 pub(super) fn upstream_failure_message(category: &str) -> &'static str {
@@ -245,13 +270,37 @@ pub(super) fn upstream_failure_message(category: &str) -> &'static str {
 }
 
 pub(super) fn apply_degraded_route_policy(runtime: &GatewayRuntime, failure: &mut AttemptFailure) {
-    let category = runtime.effective_upstream_category(failure.category);
-    if category == failure.category {
-        return;
+    (failure.status, failure.category, failure.message) =
+        effective_upstream_failure(runtime, failure.status, failure.category, failure.message);
+}
+
+pub(super) fn classify_route_rejection(
+    runtime: &GatewayRuntime,
+    status: StatusCode,
+    body: &RejectionBody<'_>,
+    headers: &HeaderMap,
+) -> AttemptFailure {
+    let mut failure = AttemptFailure::from_rejection(status, body, Some(headers));
+    apply_degraded_route_policy(runtime, &mut failure);
+    failure
+}
+
+pub(super) fn effective_upstream_failure(
+    runtime: &GatewayRuntime,
+    status: StatusCode,
+    category: &'static str,
+    message: &'static str,
+) -> (StatusCode, &'static str, &'static str) {
+    let effective = runtime.effective_upstream_category(category);
+    if effective == category {
+        (status, category, message)
+    } else {
+        (
+            canonical_upstream_status(status, effective),
+            effective,
+            upstream_failure_message(effective),
+        )
     }
-    failure.category = category;
-    failure.status = canonical_upstream_status(failure.status, category);
-    failure.message = upstream_failure_message(category);
 }
 
 pub(super) fn upstream_failure_status(category: &str) -> StatusCode {
@@ -300,6 +349,24 @@ pub(super) fn upstream_status_from_value(error_payload: &Value) -> Option<Status
             .filter(|status| *status > 0)
             .and_then(|status| StatusCode::from_u16(status).ok())
     })
+    .or_else(|| {
+        let error = error_payload.get("error")?;
+        let status = if error_payload.get("event_type").and_then(Value::as_str) == Some("error") {
+            crate::protocol::interactions::error_status(error.get("code")?.as_str()?)?
+        } else {
+            // Google RPC REST errors carry the HTTP status as a numeric code.
+            let kind = error.get("status")?.as_str()?;
+            if kind.is_empty()
+                || !kind
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte == b'_')
+            {
+                return None;
+            }
+            u16::try_from(error.get("code")?.as_u64()?).ok()?
+        };
+        StatusCode::from_u16(status).ok()
+    })
 }
 
 pub(super) fn upstream_event_failure_category(
@@ -332,12 +399,31 @@ pub(super) fn upstream_event_failure_category(
         Some("response.incomplete") => Some(error_codes::RESPONSE_INCOMPLETE),
         Some("response.cancelled" | "response.canceled") => Some(error_codes::UPSTREAM_CANCELLED),
         Some("response.failed" | "error") => {
+            if let Some(category) = classify::provider_request_terminal_category(
+                upstream_status_from_value(event_payload),
+                event_payload,
+            ) {
+                return Some(category);
+            }
             let classification = classify_upstream_error_value(
-                upstream_status_from_value(event_payload).unwrap_or(StatusCode::BAD_GATEWAY),
+                upstream_status_from_value(event_payload).unwrap_or_else(|| {
+                    if classify::session_budget_exceeded(event_payload) {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    }
+                }),
                 event_payload,
             );
             Some(
                 if classification.category == error_codes::UPSTREAM_BAD_GATEWAY
+                    && upstream_status_from_value(event_payload).is_none()
+                    && classify_upstream_error_value(StatusCode::BAD_REQUEST, event_payload)
+                        .category
+                        == error_codes::UPSTREAM_CONTEXT_TOO_LARGE
+                {
+                    error_codes::UPSTREAM_CONTEXT_TOO_LARGE
+                } else if classification.category == error_codes::UPSTREAM_BAD_GATEWAY
                     && upstream_status_from_value(event_payload).is_none()
                 {
                     error_codes::UPSTREAM_TERMINAL

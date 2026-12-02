@@ -1,0 +1,52 @@
+groups:
+  - name: relay_hosted_backup
+    rules:
+      - record: relay_hosted:backup_expected
+        expr: vector(1)
+        labels: { instance: backup }
+      - record: relay_hosted:backup_scraped
+        expr: |
+          (up{job="relay_hosted_backup"} == 1)
+          and (time() - timestamp(up{job="relay_hosted_backup"}) < 45)
+      - record: relay_hosted:backup_recent
+        expr: |
+          (relay_hosted_backup_completed_timestamp_seconds{job="relay_hosted_backup"} > 0)
+          and (relay_hosted_backup_completed_timestamp_seconds{job="relay_hosted_backup"} <= time())
+          and (time() - relay_hosted_backup_completed_timestamp_seconds{job="relay_hosted_backup"} < 93600)
+          and (time() - timestamp(relay_hosted_backup_completed_timestamp_seconds{job="relay_hosted_backup"}) < 45)
+          and relay_hosted:backup_scraped
+      - record: relay_hosted:wal_recent
+        expr: |
+          (relay_hosted_wal_archived_timestamp_seconds{job="relay_hosted_backup"} > 0)
+          and (relay_hosted_wal_archived_timestamp_seconds{job="relay_hosted_backup"} <= time())
+          and (time() - relay_hosted_wal_archived_timestamp_seconds{job="relay_hosted_backup"} < 300)
+          and (time() - timestamp(relay_hosted_wal_archived_timestamp_seconds{job="relay_hosted_backup"}) < 45)
+          and relay_hosted:backup_scraped
+      - record: relay_hosted:wal_queue_current
+        expr: |
+          (
+            (relay_hosted_wal_oldest_pending_timestamp_seconds{job="relay_hosted_backup"} == 0)
+            or (
+              (relay_hosted_wal_oldest_pending_timestamp_seconds{job="relay_hosted_backup"} > 0)
+              and (relay_hosted_wal_oldest_pending_timestamp_seconds{job="relay_hosted_backup"} <= time())
+              and (time() - relay_hosted_wal_oldest_pending_timestamp_seconds{job="relay_hosted_backup"} < 300)
+            )
+          )
+          and (time() - timestamp(relay_hosted_wal_oldest_pending_timestamp_seconds{job="relay_hosted_backup"}) < 45)
+          and relay_hosted:backup_scraped
+      - alert: RelayHostedBackupUnverified
+        expr: relay_hosted:backup_expected unless on (instance) relay_hosted:backup_recent
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: 'Relay Hosted database backup stale or unverified'
+          runbook: 'Relay Hosted server guide: Backup delivery alerts'
+      - alert: RelayHostedWalUnverified
+        expr: |
+          relay_hosted:backup_expected unless on (instance)
+            (relay_hosted:wal_recent and relay_hosted:wal_queue_current)
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: 'Relay Hosted WAL delivery stale, delayed or unverified'
+          runbook: 'Relay Hosted server guide: Backup delivery alerts'

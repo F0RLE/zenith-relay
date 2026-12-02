@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::btree_map::Entry;
 
 impl RefreshCoordinator {
     pub fn new(limits: RefreshLimits) -> Result<Self, &'static str> {
@@ -42,15 +43,10 @@ impl RefreshCoordinator {
         active: bool,
         due_now: bool,
     ) -> bool {
-        let key = RefreshKey { identity, kind };
-        if !self.entries.contains_key(&key) && self.entries.len() >= self.limits.max_entries {
+        let Some(entry) = self.register_entry(RefreshKey { identity, kind }, Some(origin), active)
+        else {
             return false;
-        }
-        let refresh_entry = self
-            .entries
-            .entry(key)
-            .or_insert_with(|| RefreshEntry::new(origin, active));
-        refresh_entry.active = active;
+        };
         let due = if due_now {
             Some(now_ms)
         } else {
@@ -59,8 +55,8 @@ impl RefreshCoordinator {
         };
         // Registration is reconciliation, not an observation dirty event.
         // Repeated startup/manual registrations join existing work.
-        if refresh_entry.in_flight.is_none() {
-            refresh_entry.schedule(due);
+        if entry.in_flight.is_none() {
+            entry.schedule(due);
         }
         true
     }
@@ -72,19 +68,32 @@ impl RefreshCoordinator {
         due_at_ms: u64,
         active: bool,
     ) -> bool {
-        let key = RefreshKey {
-            identity: identity.clone(),
-            kind,
-        };
-        if !self.entries.contains_key(&key)
-            && !self.register(identity, kind, due_at_ms, active, false)
-        {
+        let Some(entry) = self.register_entry(RefreshKey { identity, kind }, None, active) else {
             return false;
-        }
-        let refresh_entry = self.entries.get_mut(&key).expect("registered refresh");
-        refresh_entry.active = active;
-        refresh_entry.schedule(Some(due_at_ms));
+        };
+        entry.schedule(Some(due_at_ms));
         true
+    }
+
+    fn register_entry(
+        &mut self,
+        key: RefreshKey,
+        origin: Option<String>,
+        active: bool,
+    ) -> Option<&mut RefreshEntry> {
+        let has_capacity = self.entries.len() < self.limits.max_entries;
+        match self.entries.entry(key) {
+            Entry::Occupied(entry) => {
+                let entry = entry.into_mut();
+                entry.active = active;
+                Some(entry)
+            }
+            Entry::Vacant(entry) if has_capacity => {
+                let origin = origin.unwrap_or_else(|| entry.key().identity.member_id.clone());
+                Some(entry.insert(RefreshEntry::new(origin, active)))
+            }
+            Entry::Vacant(_) => None,
+        }
     }
 
     pub fn set_active(&mut self, identity: &RefreshIdentity, active: bool, now_ms: u64) -> bool {
@@ -99,25 +108,14 @@ impl RefreshCoordinator {
             if key.kind == RefreshKind::Quota
                 && refresh_entry.automatic
                 && !refresh_entry.unsupported
-                && let Some((received_ms, age_ms)) = refresh_entry.passive_age_at_receive
+                && let Some(schedule) = refresh_entry.passive_quota_schedule
             {
-                let age_ms = age_ms.saturating_add(now_ms.saturating_sub(received_ms));
                 let interval = RefreshKind::Quota
                     .interval_ms(active)
                     .expect("quota has a cadence");
-                let due_ms = now_ms.saturating_add(interval.saturating_sub(age_ms));
-                refresh_entry.passive_fresh_until_ms = Some(due_ms);
-                if refresh_entry.in_flight.is_some() {
-                    refresh_entry.passive_during_job_due_ms = Some(due_ms);
-                } else if !refresh_entry.manual {
-                    refresh_entry.next_due_ms = earliest(refresh_entry.event_due_ms, Some(due_ms));
-                }
-                refresh_entry.active = active;
-                changed = true;
-                continue;
-            }
-            // Only the idle -> active transition can accelerate a periodic job.
-            if active && !refresh_entry.active && refresh_entry.automatic {
+                refresh_entry.set_passive_quota_schedule(schedule.with_interval(now_ms, interval));
+            } else if active && refresh_entry.automatic {
+                // Only the idle -> active transition can accelerate a periodic job.
                 refresh_entry.schedule(key.kind.interval_ms(true).map(|i| {
                     refresh_entry
                         .last_success_ms
@@ -153,8 +151,7 @@ impl RefreshCoordinator {
         if refresh_entry.in_flight.is_some() {
             refresh_entry.dirty = true;
         } else {
-            refresh_entry.event_due_ms = earliest(refresh_entry.event_due_ms, Some(now_ms));
-            refresh_entry.schedule(Some(now_ms));
+            refresh_entry.schedule_event(now_ms);
         }
         true
     }
@@ -187,19 +184,11 @@ impl RefreshCoordinator {
         {
             return false;
         }
-        // A service may have just started while the header was observed a few
-        // minutes earlier. Do not saturate its due time to service-start + N.
-        let due_ms = now_ms.saturating_add(interval.saturating_sub(age_ms));
         refresh_entry.passive_observation_wall_ms = Some(observed_at_wall_ms);
-        refresh_entry.passive_age_at_receive = Some((now_ms, age_ms));
-        refresh_entry.passive_fresh_until_ms = Some(due_ms);
         refresh_entry.last_success_ms = Some(now_ms.saturating_sub(age_ms));
         refresh_entry.failed = false;
-        if refresh_entry.in_flight.is_some() {
-            refresh_entry.passive_during_job_due_ms = Some(due_ms);
-        } else if !refresh_entry.manual {
-            refresh_entry.next_due_ms = earliest(refresh_entry.event_due_ms, Some(due_ms));
-        }
+        refresh_entry
+            .set_passive_quota_schedule(PassiveQuotaSchedule::new(now_ms, age_ms, interval));
         true
     }
 

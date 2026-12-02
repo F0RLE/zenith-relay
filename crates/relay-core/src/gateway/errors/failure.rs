@@ -7,16 +7,13 @@ mod response;
 
 pub(super) use response::responses_call_id_is_missing_text;
 pub(crate) use response::{
-    previous_response_not_found, previous_response_not_found_value,
+    ResponsesItemId, previous_response_not_found, previous_response_not_found_value,
     previous_response_requires_websocket, prompt_cache_write_rejected,
     recoverable_response_affinity_miss, recoverable_response_model_switch,
-    responses_custom_tool_item_id_requires_ctc_prefix,
     responses_function_call_output_has_invalid_call_id,
     responses_function_call_output_has_invalid_call_id_value,
-    responses_function_item_id_requires_fc_prefix, responses_message_item_id_requires_msg_prefix,
-    responses_tool_call_is_missing_output, responses_tool_call_is_missing_output_message,
-    responses_tool_call_links_rejected, responses_tool_call_links_rejected_value,
-    responses_tool_search_item_id_requires_tsc_prefix, zenith_gateway_invalid_request_value,
+    responses_tool_call_is_missing_output, responses_tool_call_links_rejected,
+    responses_tool_call_links_rejected_value, zenith_gateway_invalid_request_value,
 };
 
 #[cfg(test)]
@@ -60,8 +57,8 @@ impl AttemptFailure {
             HealthObservation::CountableTransient {
                 provider_not_before_ms: cooldown.map(|request| request.retry_at_ms).or_else(|| {
                     self.cooldown_hint
-                        .retry_after_ms
-                        .map(|delay| now_ms.saturating_add(delay))
+                        .retry_clock_for_account(true)
+                        .map(|clock| clock.not_before_ms)
                 }),
             }
         } else if self.execution.certainty
@@ -71,7 +68,7 @@ impl AttemptFailure {
         } else {
             HealthObservation::ClientError
         };
-        runtime.settle_rotation_failure(
+        let current = runtime.settle_rotation_failure(
             lease,
             AttemptObservation {
                 execution: self.execution,
@@ -81,6 +78,23 @@ impl AttemptFailure {
             self.cooldown_hint.shared_bucket,
             now_ms,
         );
+        if current
+            && runtime.route_recovery_enabled()
+            && (!runtime.is_siwc_account(lease.candidate_id())
+                || self.cooldown_hint.explicit_transient_rejection)
+            && self.execution.certainty == crate::scheduler::rotation::ExecutionCertainty::NotSent
+            && matches!(
+                self.category,
+                error_codes::UPSTREAM_RATE_LIMITED
+                    | error_codes::UPSTREAM_OVERLOADED
+                    | error_codes::UPSTREAM_MODEL_CAPACITY
+            )
+        {
+            lease.prefer_transient_retry(
+                !runtime.is_siwc_account(lease.candidate_id()),
+                runtime.route_recovery_window_ms(),
+            );
+        }
     }
 
     pub(crate) fn authorized_request(error: AuthorizedRequestError) -> Self {
@@ -88,10 +102,12 @@ impl AttemptFailure {
             AuthorizedRequestError::Prepare(error) => Self::prepare(error),
             AuthorizedRequestError::Transport(error) => Self::transport(&error),
             AuthorizedRequestError::NotReplayable => Self::upstream_response_body_failure(),
-            AuthorizedRequestError::DispatchBudgetExhausted => Self::no_candidate(),
+            AuthorizedRequestError::DispatchBudgetExhausted
+            | AuthorizedRequestError::HostedClaim(_) => Self::no_candidate(),
             AuthorizedRequestError::ModelAccess(failure) => {
                 let rate_limited = failure.code
                     == crate::providers::chatgpt::ModelDiscoveryFailureCode::RateLimited;
+                let observed = now_ms();
                 Self {
                     execution: ExecutionObservation::not_sent(),
                     status: if rate_limited {
@@ -105,18 +121,22 @@ impl AttemptFailure {
                     } else {
                         "Basis Points model access could not be verified"
                     },
-                    cooldown_hint: RateLimitBodyHint {
-                        retry_after_ms: failure.retry_after_ms,
-                        global: rate_limited,
-                        ..Default::default()
-                    },
+                    cooldown_hint: RateLimitBodyHint::from_clock(
+                        failure.retry_after_ms.map(|delay| {
+                            crate::scheduler::ProviderClock::new(
+                                observed.saturating_add(delay),
+                                None,
+                            )
+                        }),
+                        rate_limited,
+                    ),
                 }
             }
             AuthorizedRequestError::ModelUnavailable => Self {
                 execution: ExecutionObservation::not_sent(),
                 status: StatusCode::NOT_ACCEPTABLE,
                 category: error_codes::UPSTREAM_MODEL_UNSUPPORTED,
-                message: "Basis Points access does not include this model",
+                message: "Selected model is absent from this account's verified Basis Points catalog",
                 cooldown_hint: Default::default(),
             },
             AuthorizedRequestError::ReasoningUnavailable => Self {
@@ -129,6 +149,20 @@ impl AttemptFailure {
             AuthorizedRequestError::ProgressTimeout => {
                 Self::stream(error_codes::STREAM_IDLE_TIMEOUT)
             }
+            AuthorizedRequestError::WebsocketSend => Self {
+                execution: ExecutionObservation::unknown(),
+                status: StatusCode::BAD_GATEWAY,
+                category: error_codes::UPSTREAM_TRANSPORT,
+                message: "Upstream WebSocket transmission failed; execution may have started",
+                cooldown_hint: Default::default(),
+            },
+            AuthorizedRequestError::WebsocketRequired { status, message } => Self {
+                execution: ExecutionObservation::not_sent(),
+                status,
+                category: error_codes::SIWC_WEBSOCKET_REQUIRED,
+                message,
+                cooldown_hint: Default::default(),
+            },
             AuthorizedRequestError::SendStartTimeout => Self {
                 execution: ExecutionObservation::unknown(),
                 status: StatusCode::GATEWAY_TIMEOUT,
@@ -208,19 +242,30 @@ impl AttemptFailure {
     }
 
     pub(crate) fn status_with_body(status: StatusCode, response_body: Option<&[u8]>) -> Self {
-        let classification = classify_upstream_error(status, response_body);
-        Self {
-            execution: if response_body
-                .is_some_and(crate::gateway::response::has_generation_evidence_bytes)
-            {
-                ExecutionObservation::accepted()
-            } else {
-                rejection_execution(status, classification.category)
-            },
+        Self::from_rejection(status, &RejectionBody::from_optional(response_body), None)
+    }
+
+    pub(in crate::gateway) fn from_rejection(
+        status: StatusCode,
+        body: &RejectionBody<'_>,
+        headers: Option<&HeaderMap>,
+    ) -> Self {
+        let classification = classify_rejection(status, body, headers);
+        let execution = if crate::gateway::response::has_generation_evidence_body(body) {
+            ExecutionObservation::accepted()
+        } else {
+            rejection_execution(status, classification.category)
+        };
+        let failure = Self {
+            execution,
             status: canonical_upstream_status(status, classification.category),
             category: classification.category,
             message: classification.message,
-            cooldown_hint: response_body.map(rate_limit_body_hint).unwrap_or_default(),
+            cooldown_hint: body.retry_hint(),
+        };
+        match headers {
+            Some(headers) => failure.with_retry_headers(headers),
+            None => failure,
         }
     }
 
@@ -239,16 +284,18 @@ impl AttemptFailure {
     }
 
     pub(crate) fn with_retry_headers(mut self, headers: &HeaderMap) -> Self {
-        let header_delay = super::cooldown::retry_after_ms(headers, std::time::SystemTime::now());
-        self.cooldown_hint.explicit_retry_after_ms = header_delay
-            .into_iter()
-            .chain(self.cooldown_hint.explicit_retry_after_ms)
-            .max();
-        self.cooldown_hint.retry_after_ms = header_delay
-            .into_iter()
-            .chain(self.cooldown_hint.retry_after_ms)
-            .max();
+        self.cooldown_hint = self
+            .cooldown_hint
+            .with_retry_headers_at(headers, std::time::SystemTime::now());
         self
+    }
+
+    pub(crate) fn downstream_retry_advice(&self) -> Option<bool> {
+        if self.execution == ExecutionObservation::not_sent() {
+            self.cooldown_hint.should_retry
+        } else {
+            Some(false)
+        }
     }
 
     pub(crate) fn stream(category: &'static str) -> Self {
@@ -261,7 +308,7 @@ impl AttemptFailure {
                 error_codes::STREAM_IDLE_TIMEOUT => {
                     "Basis Points response stopped making progress; the request was not repeated"
                 }
-                _ => "upstream stream failed before client output",
+                _ => "upstream stream could not be completed safely",
             },
             cooldown_hint: RateLimitBodyHint::default(),
         }
@@ -283,12 +330,15 @@ impl AttemptFailure {
         retry_window_expired: bool,
         last_failure: Option<Self>,
     ) -> Self {
-        // Expiring our recovery budget does not turn a provider's rate-limit
-        // refusal into an unrelated 503 or discard its Retry-After evidence.
+        // An exhausted local recovery window must not discard a provider's
+        // final 429/503 or its Retry-After evidence.
         if retry_window_expired
-            && !last_failure
-                .as_ref()
-                .is_some_and(|failure| failure.category == error_codes::UPSTREAM_RATE_LIMITED)
+            && !last_failure.as_ref().is_some_and(|failure| {
+                matches!(
+                    failure.status,
+                    StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+                )
+            })
         {
             Self::classified_with_hint(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -367,6 +417,8 @@ fn rejection_execution(status: StatusCode, category: &str) -> ExecutionObservati
                 | error_codes::UPSTREAM_TRANSPORT_CONNECT
                 | error_codes::UPSTREAM_USAGE_NOT_INCLUDED
                 | error_codes::UPSTREAM_SIWC_NOT_ELIGIBLE
+                | error_codes::UPSTREAM_ACCESS_PROGRAM_INVALID
+                | error_codes::UPSTREAM_ACCESS_PROGRAM_NOT_ENABLED
                 | error_codes::UPSTREAM_MODEL_UNAVAILABLE
                 | error_codes::UPSTREAM_MODEL_UNSUPPORTED
                 | error_codes::UPSTREAM_MODEL_NOT_FOUND
@@ -393,6 +445,7 @@ fn rejection_execution(status: StatusCode, category: &str) -> ExecutionObservati
 
 mod policy;
 
+pub(in crate::gateway) use policy::blocks_rejection_repair;
 pub(crate) use policy::{
     failure_category_affects_account_state, failure_category_is_request_terminal,
     failure_category_requires_cooldown, retryable_failure,

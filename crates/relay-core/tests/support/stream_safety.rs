@@ -1,6 +1,84 @@
 use super::*;
 
 #[tokio::test]
+async fn messages_overload_after_output_keeps_partial_tokens_and_never_replays() {
+    let frames = [
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"type\":\"message\",\"id\":\"synthetic\",\"model\":\"gpt-p2\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":10,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial answer\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null,\"stop_sequence\":null},\"usage\":{\"output_tokens\":7}}\n\n",
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Synthetic overload\"}}\n\n",
+    ];
+    for coalesced in [false, true] {
+        let upstream = spawn(Router::new().route(
+            "/v1/messages",
+            post(move || async move {
+                let body = if coalesced {
+                    Body::from(frames.concat())
+                } else {
+                    Body::from_stream(stream::unfold(0, move |index| async move {
+                        let frame = frames.get(index)?;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Some((
+                            Ok::<_, io::Error>(Bytes::from_static(frame.as_bytes())),
+                            index + 1,
+                        ))
+                    }))
+                };
+                Response::builder()
+                    .header(CONTENT_TYPE, "text/event-stream")
+                    .body(body)
+                    .unwrap()
+            }),
+        ))
+        .await;
+        let (reserve, reserve_state) = spawn_upstream(
+            "second-key",
+            vec![response_reply("must-not-repeat", "no-store")],
+        )
+        .await;
+        let (gateway, events) = spawn_gateway(
+            vec![
+                source_with_protocol(
+                    "first",
+                    &upstream,
+                    "first-key",
+                    &[MODEL],
+                    10,
+                    WireApi::Messages,
+                ),
+                source("second", &reserve, "second-key", &[MODEL], 0),
+            ],
+            vec![local_key("key", LOCAL_KEY, None)],
+            3,
+        )
+        .await;
+
+        let response = request(&gateway, true).await;
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.matches("partial answer").count(), 1, "{body}");
+        assert!(body.contains("event: response.failed\n"), "{body}");
+        assert!(!body.contains("response.completed"), "{body}");
+        assert!(reserve_state.requests.lock().unwrap().is_empty());
+        let events = events.lock().unwrap();
+        let attempts = usage_observations::physical_attempts(&events);
+        assert_eq!(attempts.len(), 1);
+        let event = &attempts[0];
+        assert!(!event.success);
+        assert_eq!(event.input_tokens, Some(15));
+        assert_eq!(event.cached_input_tokens, Some(10));
+        assert_eq!(event.output_tokens, Some(7));
+        assert_eq!(event.error_category.as_deref(), Some("upstream_overloaded"));
+        let error = event.upstream_error.as_ref().unwrap();
+        assert_eq!(error.http_status, Some(200));
+        assert_eq!(error.error_type.as_deref(), Some("overloaded_error"));
+    }
+}
+
+#[tokio::test]
 async fn automatic_adapter_candidate_shares_the_execution_budget() {
     let (chat_server, chat_state) =
         spawn_upstream("chat-key", vec![overload_reply("retry-budget", None)]).await;

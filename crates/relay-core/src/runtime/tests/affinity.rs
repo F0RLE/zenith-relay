@@ -82,17 +82,7 @@ async fn incomplete_response_affinity_is_connection_scoped_and_never_persisted()
     assert!(!runtime.has_response_affinity_binding(&normal_key, 125));
 }
 #[tokio::test]
-async fn saving_bridge_continuation_binds_its_response_to_the_creating_candidate() {
-    let runtime = GatewayRuntime::from_pool(
-        vec![
-            RuntimeSource::unrestricted(source("source-a", "secret-a", &["gpt-test"])),
-            RuntimeSource::unrestricted(source("source-b", "secret-b", &["gpt-test"])),
-        ],
-        vec![RuntimeLocalKey::unrestricted(key("key-1", "local-secret"))],
-        GatewayRuntimeOptions::default(),
-        Arc::new(|_| {}),
-    )
-    .unwrap();
+async fn bridge_response_binds_once_even_when_history_cannot_be_retained() {
     let bridge_request = crate::prepare_responses_to_messages_scoped(
         &serde_json::json!({"model": "gpt-test", "input": "hello"}),
         "gpt-test",
@@ -112,33 +102,88 @@ async fn saving_bridge_continuation_binds_its_response_to_the_creating_candidate
     )
     .unwrap();
 
-    runtime.save_adapter_response("key-1", "source-a", &bridge_response, 123);
-
-    let authenticated = runtime
-        .authenticate(Some(&HeaderValue::from_static("Bearer local-secret")))
-        .unwrap();
-    let affinity_key = runtime
-        .response_affinity_key(Some(&bridge_response.response_id))
-        .unwrap();
-    let (selection, lease) = runtime
-        .select_and_reserve(
-            &authenticated,
-            "gpt-test",
-            &[WireApi::Responses],
-            &HashSet::new(),
-            (Some(&affinity_key), None),
-            124,
+    let mut partial = bridge_response.clone();
+    partial.response_body["status"] = serde_json::json!("incomplete");
+    let request = serde_json::json!({
+        "model":"gpt-test", "previous_response_id":bridge_response.response_id, "input":"continue"
+    });
+    for max_entries in [0, 1] {
+        let store = Arc::new(RecordedResponseAffinityStore::default());
+        let runtime = GatewayRuntime::from_pool(
+            vec![
+                super::continuation::bridge_source(
+                    "source-a",
+                    "secret-a",
+                    "https://example.test/v1",
+                ),
+                RuntimeSource::unrestricted(source("source-b", "secret-b", &["gpt-test"])),
+            ],
+            vec![RuntimeLocalKey::unrestricted(key("key-1", "local-secret"))],
+            GatewayRuntimeOptions {
+                response_affinity_store: Some(store.clone()),
+                continuation_state: Some(RuntimeContinuationStores {
+                    adapters: Arc::new(Mutex::new(crate::AdapterContinuationStore::new(
+                        max_entries,
+                        1_000,
+                    ))),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Arc::new(|_| {}),
         )
-        .await
         .unwrap();
-
-    assert_eq!(selection.candidate_id, "source-a");
-    assert!(selection.response_affinity_hit);
-    assert_eq!(
-        selection.diagnostics.reason,
-        crate::SelectionReason::ResponseAffinity
-    );
-    drop(lease);
+        let route = runtime
+            .executor_route(
+                "source-a",
+                "gpt-test",
+                &Default::default(),
+                &[WireApi::Responses],
+                false,
+            )
+            .unwrap();
+        runtime.save_adapter_response_for_route("key-1", &route, &partial, 122);
+        assert!(crate::poison::mutex(&store.upserts).is_empty());
+        runtime.save_adapter_response_for_route("key-1", &route, &bridge_response, 123);
+        let affinity_key = runtime
+            .response_affinity_key(Some(&bridge_response.response_id))
+            .unwrap();
+        let route_key = format!("route:{affinity_key}");
+        {
+            let upserts = crate::poison::mutex(&store.upserts);
+            for key in [&affinity_key, &route_key] {
+                assert_eq!(
+                    upserts.iter().filter(|binding| &binding.key == key).count(),
+                    1
+                );
+            }
+        }
+        assert_eq!(
+            runtime.load_adapter_continuation(&route, "key-1", &request, 124),
+            if max_entries == 0 {
+                Err(crate::AdapterError::continuation_missing())
+            } else {
+                Ok(Some(bridge_response.continuation.clone()))
+            }
+        );
+        let authenticated = runtime
+            .authenticate(Some(&HeaderValue::from_static("Bearer local-secret")))
+            .unwrap();
+        let (selection, lease) = runtime
+            .select_and_reserve(
+                &authenticated,
+                "gpt-test",
+                &[WireApi::Responses],
+                &HashSet::new(),
+                (Some(&affinity_key), None),
+                124,
+            )
+            .await
+            .unwrap();
+        assert_eq!(selection.candidate_id, "source-a");
+        assert!(selection.response_affinity_hit);
+        drop(lease);
+    }
 }
 #[test]
 fn prompt_affinity_persists_only_its_opaque_binding_and_ttl() {
@@ -196,6 +241,21 @@ fn prompt_affinity_uses_explicit_cache_key_before_session_context() {
     assert!(explicit.is_some());
     assert!(session.is_some());
     assert_ne!(explicit, session);
+    for distinct in [" cache-key", "cache-key ", "cache-key\t"] {
+        assert_ne!(
+            explicit,
+            runtime.prompt_affinity_key(
+                "key-1",
+                "gpt-test",
+                Some(distinct),
+                Some("client-session")
+            )
+        );
+    }
+    assert_eq!(
+        session,
+        runtime.prompt_affinity_key("key-1", "gpt-test", Some(" \t"), Some("client-session"))
+    );
     assert_ne!(session, other_session);
     assert_ne!(
         session,
@@ -367,16 +427,16 @@ fn response_affinity_owner_tracks_live_key_scope() {
     runtime.bind_response_affinity(Some("resp-1"), "source-a", 1);
     let affinity_key = runtime.response_affinity_key(Some("resp-1")).unwrap();
 
-    assert_eq!(
-        runtime.response_affinity_owner_supports_route(
+    let owner_lacks_route = |affinity: Option<&str>| {
+        runtime.response_affinity_owner_lacks_route(
             &authenticated,
-            &affinity_key,
+            affinity,
             "gpt-test",
             &[WireApi::Responses],
             2,
-        ),
-        Some(true)
-    );
+        )
+    };
+    assert!(!owner_lacks_route(Some(&affinity_key)));
     assert!(runtime.update_key_scope(
         "key-1",
         CandidateScope {
@@ -384,17 +444,9 @@ fn response_affinity_owner_tracks_live_key_scope() {
             ..CandidateScope::default()
         },
     ));
-    assert_eq!(
-        runtime.response_affinity_owner_supports_route(
-            &authenticated,
-            &affinity_key,
-            "gpt-test",
-            &[WireApi::Responses],
-            2,
-        ),
-        Some(false),
-        "removing a provider from the key scope must release its chat affinity"
-    );
+    assert!(owner_lacks_route(Some(&affinity_key)));
+    assert!(!owner_lacks_route(Some("unknown-affinity")));
+    assert!(!owner_lacks_route(None));
 }
 #[test]
 fn optional_response_affinity_is_released_when_owner_needs_reauthentication() {
@@ -414,26 +466,13 @@ fn optional_response_affinity_is_released_when_owner_needs_reauthentication() {
     runtime.bind_response_affinity(Some("resp-1"), "source-a", 1);
     let affinity_key = runtime.response_affinity_key(Some("resp-1")).unwrap();
     assert!(runtime.set_candidate_health("source-a", CandidateHealth::ReauthRequired));
-    assert_eq!(
-        runtime.response_affinity_owner_supports_route(
-            &authenticated,
-            &affinity_key,
-            "gpt-test",
-            &[WireApi::Responses],
-            2,
-        ),
-        Some(true)
-    );
-    assert_eq!(
-        runtime.response_affinity_owner_is_eligible(
-            &authenticated,
-            &affinity_key,
-            "gpt-test",
-            &[WireApi::Responses],
-            2,
-        ),
-        Some(false)
-    );
+    assert!(!runtime.response_affinity_owner_lacks_route(
+        &authenticated,
+        Some(&affinity_key),
+        "gpt-test",
+        &[WireApi::Responses],
+        2,
+    ));
 
     let mut optional_affinity = Some(affinity_key.clone());
     assert!(runtime.release_unroutable_response_affinity(
@@ -441,6 +480,7 @@ fn optional_response_affinity_is_released_when_owner_needs_reauthentication() {
         &mut optional_affinity,
         "gpt-test",
         &[WireApi::Responses],
+        &std::collections::HashSet::new(),
         2,
     ));
     assert!(optional_affinity.is_none());

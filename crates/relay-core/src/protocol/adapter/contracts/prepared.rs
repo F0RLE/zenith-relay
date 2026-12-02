@@ -1,7 +1,5 @@
 use super::super::stream::AdapterStreamBridge;
 use super::{AdapterContinuationState, AdapterError, AdapterResult, TranslatedResponse};
-use crate::ToolPolicy;
-use crate::tool_policy::{ToolPolicyResult, apply_tool_policy};
 use serde_json::Value;
 
 /// One response codec result, independent of the selected upstream API.
@@ -73,16 +71,24 @@ impl PreparedAdapterRequest {
     }
 
     pub fn translate_response_bytes(self, bytes: &[u8]) -> AdapterResult<Option<AdapterResponse>> {
+        if self.is_passthrough() {
+            return Ok(None);
+        }
+        let upstream =
+            serde_json::from_slice(bytes).map_err(|_| AdapterError::upstream_response_invalid())?;
+        self.translate_response(&upstream)
+    }
+
+    pub(crate) fn translate_response(
+        self,
+        upstream: &Value,
+    ) -> AdapterResult<Option<AdapterResponse>> {
         match self {
             Self::Native { .. } => Ok(None),
-            Self::Translated { request } => {
-                let upstream = serde_json::from_slice::<Value>(bytes)
-                    .map_err(|_| AdapterError::upstream_response_invalid())?;
-                request
-                    .translate(&upstream)
-                    .map(AdapterResponse::Translated)
-                    .map(Some)
-            }
+            Self::Translated { request } => request
+                .translate(upstream)
+                .map(AdapterResponse::Translated)
+                .map(Some),
         }
     }
 
@@ -93,14 +99,5 @@ impl PreparedAdapterRequest {
                 super::super::translation::TranslationStream::new(*request),
             ))),
         }
-    }
-
-    /// Policy is applied once, after conversion and before upstream I/O.
-    pub(crate) fn apply_tool_policy(
-        &mut self,
-        policy: &ToolPolicy,
-        diagnostics_enabled: bool,
-    ) -> Result<ToolPolicyResult, &'static str> {
-        apply_tool_policy(self.upstream_body_mut(), policy, diagnostics_enabled)
     }
 }

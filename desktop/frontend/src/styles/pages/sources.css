@@ -1,0 +1,318 @@
+.sources-workspace {
+  min-width: 0;
+  display: grid;
+  gap: 16px;
+}
+
+.sources-workspace > .sources-controls {
+  margin: 0;
+  padding: 0;
+}
+
+.sources-controls > .relay-status-summary {
+  margin: 0;
+}
+
+.sources-controls .relay-status-summary > div {
+  min-height: 44px;
+}
+
+.sources-controls .relay-status-summary strong {
+  color: var(--relay-text);
+}
+
+.source-command-bar,
+.source-command-bar[data-selection="true"] {
+  --source-control-size: 36px;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 6px;
+  padding: 8px 12px;
+}
+
+.source-select-visible {
+  width: var(--source-control-size);
+  height: var(--source-control-size);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.source-select-visible > input { margin: 0; }
+.source-select-visible:has(input:disabled) { cursor: default; }
+
+.source-command-content {
+  display: grid;
+  min-width: 0;
+}
+
+.source-command-standard,
+.source-command-selected {
+  grid-area: 1 / 1;
+  min-width: 0;
+  gap: 6px;
+}
+
+.source-command-standard {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+}
+
+.source-command-standard[inert] { visibility: hidden; }
+
+.source-search {
+  position: relative;
+  min-width: 0;
+}
+
+.source-search > svg {
+  position: absolute;
+  inset-inline-start: 10px;
+  top: 50%;
+  width: 15px;
+  height: 15px;
+  color: var(--relay-muted);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.source-command-bar :is(.source-search input, .source-state-menu .relay-option-trigger) {
+  width: 100%;
+  min-width: 0;
+  min-height: var(--source-control-size);
+  height: var(--source-control-size);
+  border-color: var(--relay-border);
+  border-radius: 7px;
+  background: var(--relay-bg);
+  font-size: 12px;
+}
+
+.source-search input { padding-inline-start: 31px; }
+.source-search input::placeholder { color: var(--relay-muted); opacity: 1; }
+
+.source-state-menu .relay-option-trigger:not([data-value="all"]) {
+  background: var(--relay-accent-soft);
+  color: var(--relay-accent-hover);
+}
+
+.source-state-menu .relay-option-trigger:is(:hover, [aria-expanded="true"]) { border-color: var(--relay-border-strong); }
+
+.source-command-selected {
+  min-height: var(--source-control-size);
+  display: flex;
+  align-self: start;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  color: var(--relay-secondary);
+  font-size: 12px;
+}
+
+.source-command-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.source-command-bar :is(.relay-icon-button, .source-order-menu .relay-option-trigger, .relay-action-menu > summary) {
+  width: var(--source-control-size);
+  height: var(--source-control-size);
+  min-width: var(--source-control-size);
+  min-height: var(--source-control-size);
+  flex: 0 0 var(--source-control-size);
+  justify-content: center;
+  padding: 0;
+  border-color: transparent;
+  border-radius: 7px;
+  background: transparent;
+}
+
+.source-order-menu .relay-option-trigger > svg {
+  width: 16px;
+  height: 16px;
+  flex-basis: 16px;
+  transform: none;
+}
+
+.source-order-menu .relay-option-trigger:not([data-value="runtime"]) > svg,
+.source-command-bar .source-add-button,
+.source-command-bar .source-finance-button[aria-pressed="true"] { color: var(--relay-accent-hover); }
+
+.source-command-bar .source-finance-button[aria-pressed="true"] { background: var(--relay-accent-soft); }
+
+.source-command-bar :is(.source-order-menu .relay-option-trigger, .relay-action-menu > summary):is(:hover, [aria-expanded="true"]),
+.source-command-bar .relay-action-menu[open] > summary { background: var(--relay-subtle); }
+
+.sources-controls:has(.relay-action-menu[open]) {
+  position: relative;
+  z-index: 31;
+}
+
+@container (max-width: 500px) {
+  .source-command-bar,
+  .source-command-bar[data-selection="true"] {
+    position: relative;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .source-select-visible {
+    position: absolute;
+    inset-block-start: 8px;
+    inset-inline-start: 12px;
+    z-index: 1;
+  }
+
+  .source-command-standard {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  .source-search {
+    flex: 1 0 calc(100% - var(--source-control-size) - 6px);
+    margin-inline-start: calc(var(--source-control-size) + 6px);
+  }
+
+  .source-command-standard > .source-command-actions {
+    --source-control-size: 32px;
+    gap: 2px;
+    margin-inline-start: auto;
+  }
+
+  .source-command-selected { padding-inline-start: calc(var(--source-control-size) + 6px); }
+}
+
+.source-cards .source-card {
+  border-color: var(--relay-border);
+  border-radius: 12px;
+  box-shadow: none;
+}
+
+.source-card .account-kind-icon { border-start-start-radius: 11px; }
+
+.source-card[data-in-pool="false"] .account-kind-icon[data-status="ready"] {
+  background: transparent;
+  color: var(--relay-muted);
+}
+
+.source-card .account-identity > strong.revealed {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.source-card > .source-stats-panel {
+  flex: 1;
+  display: grid;
+}
+
+.source-card .pool-source-stats {
+  grid-auto-rows: 1fr;
+
+  > div {
+    align-content: center;
+    padding-block: 10px;
+  }
+
+  dt {
+    font-size: 11px;
+    line-height: 16px;
+  }
+
+  dd:not([data-muted="true"]) { font-size: 14px; }
+}
+
+.source-card > .account-card-footer {
+  min-height: 45px;
+  margin-top: auto;
+}
+
+.source-card .account-card-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.source-card .account-card-actions .relay-icon-button {
+  width: 100%;
+  min-height: 44px;
+}
+
+.source-card .account-card-actions > :first-child,
+.source-card .account-card-actions > :first-child > .relay-icon-button {
+  border-end-start-radius: 11px;
+}
+
+.source-card .account-card-actions > :last-child,
+.source-card .account-card-actions > :last-child > .relay-icon-button {
+  border-end-end-radius: 11px;
+}
+
+.source-card[data-in-pool="true"] .source-membership-button { color: var(--relay-accent-hover); }
+
+.source-card-host {
+  color: var(--relay-muted);
+  font-size: 11px;
+}
+
+.source-card-host > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.relay-dialog.source-add-dialog {
+  width: min(820px, 100%);
+}
+
+.source-add-dialog .api-provider-setup {
+  grid-template-columns: minmax(230px, 0.9fr) minmax(0, 1.2fr);
+  gap: 24px;
+  align-items: stretch;
+}
+
+.source-add-dialog .api-provider-options {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.source-add-dialog .api-provider-configuration {
+  --relay-dialog-field-background: var(--relay-surface);
+  padding: 20px;
+  border-radius: 12px;
+  background: var(--relay-subtle);
+  gap: 18px;
+}
+
+.source-add-dialog .api-provider-identity {
+  gap: 14px;
+}
+
+.source-add-dialog .api-key-link {
+  font-size: 11px;
+}
+
+.source-add-dialog .api-provider-key-field .relay-field-label-row {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+@media (max-width: 640px) {
+  .source-add-dialog .api-provider-setup {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+  }
+
+  .source-add-dialog .api-provider-options {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+}
+
+@media (max-width: 400px) {
+  .source-add-dialog .api-provider-options {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+}

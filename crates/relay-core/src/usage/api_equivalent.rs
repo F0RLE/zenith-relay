@@ -1,15 +1,14 @@
-use super::ApiEquivalentSummary;
-use super::{sql_count_u64, sql_optional_u64};
+use super::{ApiEquivalentSummary, UsageContextBand, sql_count_u64, sql_optional_u64};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 mod estimate;
+mod image;
+
+pub use image::{ImagePriceComponent, ImagePriceKind, image_price_components};
 
 pub use estimate::{
-    CandidatePriceQuery, CatalogPriceResolver, estimate_api_equivalent_breakdown_with_token_price,
-    estimate_api_equivalent_with_catalog, estimate_api_equivalent_with_token_price,
-    estimate_candidate_api_equivalent_with_catalog, normalize_model_price_overrides,
-    resolve_candidate_price,
+    CatalogPriceResolver, normalize_model_price_keys, normalize_model_price_overrides,
+    validate_model_price_overrides,
 };
 
 /// Itemized parts of an API-price estimate, never separate billed charges.
@@ -21,6 +20,8 @@ pub struct ApiEquivalentBreakdown {
     pub cache_read: Option<ApiEquivalentSummary>,
     pub cache_write: Option<ApiEquivalentSummary>,
     pub output: Option<ApiEquivalentSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<image::ImageEquivalentBreakdown>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -78,185 +79,88 @@ pub struct ApiModelPriceOverride {
     pub above_512k: crate::pricing::LongContextRates,
 }
 
-/// Price provenance for a compatible API source.
-///
-/// Account usage never uses this type as a catalog: account API-equivalent
-/// values come from the declared-family LiteLLM snapshot. For API sources,
-/// provider-discovered prices win, LiteLLM exact/canonical records are the
-/// next fallbacks, and an operator's manual value is used only when neither
-/// exists.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiModelPriceSources {
-    pub provider: Option<ApiModelPriceOverride>,
-    pub manual: Option<ApiModelPriceOverride>,
+macro_rules! define_usage_price_classes {
+    ($($(#[$attr:meta])* $class:ident => $label:literal $(, $alias:literal)*;)+) => {
+        /// Which published token schedule applies to a usage group.
+        #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+        pub enum UsagePriceClass {
+            $($(#[$attr])* $class,)+
+            /// An explicit observed tier without a supported price schedule.
+            Unknown,
+        }
+
+        impl UsagePriceClass {
+            fn classify_observed(tier: Option<&str>) -> (Self, &str) {
+                let tier = tier.unwrap_or_default().trim();
+                $(
+                    if tier.eq_ignore_ascii_case($label) $(|| tier.eq_ignore_ascii_case($alias))* {
+                        return (Self::$class, tier);
+                    }
+                )+
+                (Self::Unknown, tier)
+            }
+
+            pub fn from_label(price_class_label: &str) -> Self {
+                match price_class_label {
+                    "" => Self::default(), // Legacy empty rollup key.
+                    $($label => Self::$class,)+
+                    _ => Self::Unknown,
+                }
+            }
+
+            pub const fn as_label(self) -> &'static str {
+                match self {
+                    $(Self::$class => $label,)+
+                    Self::Unknown => "unknown",
+                }
+            }
+        }
+
+        /// Allows archive statements to embed the price class with `concat!`.
+        #[macro_export]
+        macro_rules! usage_price_class_sql {
+            () => {
+                concat!(
+                    "CASE lower(trim(COALESCE(applied_service_tier, ''))) ",
+                    $(
+                        "WHEN '", $label, "' THEN '", $label, "' ",
+                        $("WHEN '", $alias, "' THEN '", $label, "' ",)*
+                    )+
+                    "ELSE lower(trim(applied_service_tier)) END"
+                )
+            };
+        }
+    };
 }
 
-/// Per-source price provenance indexed by source id and normalized model id.
-///
-/// Storage-neutral price evidence used by Desktop telemetry.
-pub type SourceModelPriceOverrides = BTreeMap<String, BTreeMap<String, ApiModelPriceSources>>;
-
-/// Which published token schedule applies to a usage group.
-///
-/// `fast` and `priority` share one schedule. Ultrafast has its own rates.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum UsagePriceClass {
+// Canonical rollup labels followed by aliases accepted from observed usage.
+define_usage_price_classes! {
     #[default]
-    Standard,
-    Flex,
-    Priority,
-    Ultrafast,
-    /// An explicit observed tier without a supported price-schedule contract.
-    Unknown,
+    Standard => "standard", "", "default";
+    Flex => "flex";
+    Priority => "priority", "fast";
+    Ultrafast => "ultrafast";
 }
 
 impl UsagePriceClass {
     /// Preserve a new provider tier in archive keys instead of collapsing all
     /// unknown names together. The estimator can still classify it as unknown.
     pub fn observed_label(observed_tier: Option<&str>) -> String {
-        let class = Self::from_observed(observed_tier);
+        let (class, tier) = Self::classify_observed(observed_tier);
         if class == Self::Unknown {
-            observed_tier
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
+            tier.to_ascii_lowercase()
         } else {
             class.as_label().to_string()
         }
     }
 
     pub fn from_observed(observed_tier: Option<&str>) -> Self {
-        match observed_tier
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "flex" => Self::Flex,
-            "priority" | "fast" => Self::Priority,
-            "ultrafast" => Self::Ultrafast,
-            "" | "standard" | "default" => Self::Standard,
-            _ => Self::Unknown,
-        }
-    }
-
-    pub fn from_label(price_class_label: &str) -> Self {
-        match price_class_label {
-            "flex" => Self::Flex,
-            "priority" => Self::Priority,
-            "ultrafast" => Self::Ultrafast,
-            "" | "standard" => Self::Standard,
-            _ => Self::Unknown,
-        }
-    }
-
-    pub const fn as_label(self) -> &'static str {
-        match self {
-            Self::Standard => "standard",
-            Self::Flex => "flex",
-            Self::Priority => "priority",
-            Self::Ultrafast => "ultrafast",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-/// Prompt-size band for a single request, or for an aggregate that was grouped
-/// by that band. The summed token count of a mixed group is not a band.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum UsageContextBand {
-    #[default]
-    Base,
-    Above100k,
-    Above128k,
-    Above200k,
-    Above272k,
-    Above512k,
-}
-
-impl UsageContextBand {
-    pub const fn threshold(self) -> u64 {
-        match self {
-            Self::Base => 0,
-            Self::Above100k => 100_000,
-            Self::Above128k => 128_000,
-            Self::Above200k => 200_000,
-            Self::Above272k => 272_000,
-            Self::Above512k => 512_000,
-        }
-    }
-
-    pub fn from_input_tokens(input_tokens: Option<u64>) -> Self {
-        [
-            Self::Above512k,
-            Self::Above272k,
-            Self::Above200k,
-            Self::Above128k,
-            Self::Above100k,
-        ]
-        .into_iter()
-        .find(|band| input_tokens.unwrap_or_default() > band.threshold())
-        .unwrap_or_default()
-    }
-
-    pub fn from_label(context_band_label: &str) -> Self {
-        match context_band_label {
-            "above_100k" => Self::Above100k,
-            "above_128k" => Self::Above128k,
-            "above_200k" => Self::Above200k,
-            "above_272k" => Self::Above272k,
-            "above_512k" => Self::Above512k,
-            _ => Self::Base,
-        }
-    }
-
-    pub const fn as_label(self) -> &'static str {
-        match self {
-            Self::Base => "base",
-            Self::Above100k => "above_100k",
-            Self::Above128k => "above_128k",
-            Self::Above200k => "above_200k",
-            Self::Above272k => "above_272k",
-            Self::Above512k => "above_512k",
-        }
+        Self::classify_observed(observed_tier).0
     }
 }
 
 /// SQL expression for [`UsagePriceClass`], shared by desktop and server aggregates.
-#[macro_export]
-macro_rules! usage_price_class_sql {
-    () => {
-        "CASE lower(trim(COALESCE(applied_service_tier, ''))) \
-         WHEN 'flex' THEN 'flex' \
-         WHEN 'priority' THEN 'priority' \
-         WHEN 'fast' THEN 'priority' \
-         WHEN 'ultrafast' THEN 'ultrafast' \
-         WHEN '' THEN 'standard' \
-         WHEN 'standard' THEN 'standard' \
-         WHEN 'default' THEN 'standard' \
-         ELSE lower(trim(applied_service_tier)) END"
-    };
-}
-
 pub const USAGE_PRICE_CLASS_SQL: &str = usage_price_class_sql!();
-
-/// Allows host archive statements to embed the same expression with `concat!`.
-#[macro_export]
-macro_rules! usage_context_band_sql {
-    () => {
-        "CASE \
-         WHEN COALESCE(input_tokens, 0) > 512000 THEN 'above_512k' \
-         WHEN COALESCE(input_tokens, 0) > 272000 THEN 'above_272k' \
-         WHEN COALESCE(input_tokens, 0) > 200000 THEN 'above_200k' \
-         WHEN COALESCE(input_tokens, 0) > 128000 THEN 'above_128k' \
-         WHEN COALESCE(input_tokens, 0) > 100000 THEN 'above_100k' \
-         ELSE 'base' END"
-    };
-}
-
-/// SQL expression for [`UsageContextBand`]. NULL input stays in the base band.
-pub const USAGE_CONTEXT_BAND_SQL: &str = usage_context_band_sql!();
 
 /// Token measurements required to estimate an API-equivalent value.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -272,89 +176,79 @@ pub struct ApiEquivalentUsage {
     pub context_band: UsageContextBand,
 }
 
-macro_rules! cache_write_ttl_bucket_sums_sql {
-    () => {
-        "SUM(CASE WHEN cache_write_ttl = '5m' THEN cache_write_input_tokens ELSE 0 END), \
-         SUM(CASE WHEN cache_write_ttl = '1h' THEN cache_write_input_tokens ELSE 0 END), \
-         SUM(CASE WHEN cache_write_ttl IS NULL OR cache_write_ttl NOT IN ('5m', '1h') \
-             THEN cache_write_input_tokens ELSE 0 END)"
+macro_rules! define_cache_write_ttl_buckets {
+    ($short:literal, $long:literal) => {
+        /// Split a reported write into 5-minute, 1-hour, and unknown buckets.
+        /// Only the selected bucket carries an absent measurement.
+        pub fn split_reported_cache_write_tokens(
+            ttl: Option<&str>,
+            tokens: Option<u64>,
+        ) -> [Option<u64>; 3] {
+            match ttl {
+                Some($short) => [tokens, Some(0), Some(0)],
+                Some($long) => [Some(0), tokens, Some(0)],
+                _ => [Some(0), Some(0), tokens],
+            }
+        }
+
+        // Keep SQL in the same bucket order as split_reported_cache_write_tokens.
+        macro_rules! cache_write_ttl_bucket_sums_sql {
+            ($prefix:literal, $suffix:literal) => {
+                concat!(
+                    $prefix,
+                    "SUM(CASE WHEN cache_write_ttl = '",
+                    $short,
+                    "' THEN cache_write_input_tokens ELSE 0 END)",
+                    $suffix,
+                    ", ",
+                    $prefix,
+                    "SUM(CASE WHEN cache_write_ttl = '",
+                    $long,
+                    "' THEN cache_write_input_tokens ELSE 0 END)",
+                    $suffix,
+                    ", ",
+                    $prefix,
+                    "SUM(CASE WHEN cache_write_ttl IS NULL OR cache_write_ttl NOT IN ('",
+                    $short,
+                    "', '",
+                    $long,
+                    "') THEN cache_write_input_tokens ELSE 0 END)",
+                    $suffix
+                )
+            };
+        }
     };
 }
 
-/// Priced cache-write buckets in a stable order: 5 minutes, 1 hour, then unknown.
-pub const CACHE_WRITE_TTL_BUCKET_SUMS_SQL: &str = cache_write_ttl_bucket_sums_sql!();
+define_cache_write_ttl_buckets!("5m", "1h");
 
-/// SQL aggregate used by Desktop telemetry.
+macro_rules! api_equivalent_aggregate_sql {
+    ($prefix:literal, $suffix:literal) => {
+        api_equivalent_aggregate_sql!($prefix, $suffix;
+            input_tokens, cached_input_tokens, cache_write_input_tokens;
+            output_tokens, total_tokens
+        )
+    };
+    ($prefix:literal, $suffix:literal; $($before:ident),+; $($after:ident),+) => {
+        concat!(
+            $($prefix, "SUM(", stringify!($before), ")", $suffix, ", ",)+
+            cache_write_ttl_bucket_sums_sql!($prefix, $suffix),
+            $(", ", $prefix, "SUM(", stringify!($after), ")", $suffix,)+
+            $(", COUNT(", stringify!($before), ")",)+
+            $(", COUNT(", stringify!($after), ")",)+
+        )
+    };
+}
+
+/// Live SQL aggregate used by Desktop telemetry.
 /// Column order is part of the contract: input, cached input, total cache
 /// write, then the 5-minute, 1-hour, and unknown write buckets, then output,
 /// total, and the sample counts those buckets need.
-pub const API_EQUIVALENT_AGGREGATE_SQL: &str = concat!(
-    "SUM(input_tokens), SUM(cached_input_tokens), SUM(cache_write_input_tokens), ",
-    cache_write_ttl_bucket_sums_sql!(),
-    ", SUM(output_tokens), SUM(total_tokens), COUNT(input_tokens), \
-     COUNT(cached_input_tokens), COUNT(cache_write_input_tokens), \
-      COUNT(output_tokens), COUNT(total_tokens)"
-);
+pub const API_EQUIVALENT_AGGREGATE_SQL: &str = api_equivalent_aggregate_sql!("", "");
 
-/// Usage totals for Desktop telemetry. Logical/physical projections retain the
-/// full column layout while computing only their contributing measurements.
-#[macro_export]
-macro_rules! usage_total_columns_sql {
-    () => {
-        concat!(
-            $crate::usage_total_columns_sql!(@timing), ", ",
-            $crate::usage_total_columns_sql!(@tokens), ", ",
-            $crate::usage_total_columns_sql!(@speed)
-        )
-    };
-    (logical) => {
-        concat!(
-            $crate::usage_total_columns_sql!(@timing),
-            ", 0, 0, 0, 0, 0, 0, 0, 0, ",
-            $crate::usage_total_columns_sql!(@speed)
-        )
-    };
-    (physical) => {
-        concat!(
-            "COUNT(*), 0, 0, 0, 0, 0, 0, 0, ",
-            $crate::usage_total_columns_sql!(@tokens),
-            ", 0, 0"
-        )
-    };
-    (@timing) => {
-        "COUNT(*), \
-    COALESCE(SUM(CASE WHEN success != 0 THEN 1 ELSE 0 END), 0), \
-    COALESCE(SUM(latency_ms), 0), COALESCE(SUM(ttft_ms), 0), COUNT(ttft_ms), \
-    COALESCE(SUM(CASE WHEN success != 0 AND generation_ms > 0 \
-        AND MAX(COALESCE(output_tokens, 0) - COALESCE(reasoning_tokens, 0) - 1, 0) > 0 \
-        AND MAX(COALESCE(output_tokens, 0) - COALESCE(reasoning_tokens, 0) - 1, 0) <= generation_ms \
-        THEN generation_ms ELSE 0 END), 0), \
-    COUNT(CASE WHEN success != 0 AND generation_ms > 0 \
-        AND MAX(COALESCE(output_tokens, 0) - COALESCE(reasoning_tokens, 0) - 1, 0) > 0 \
-        AND MAX(COALESCE(output_tokens, 0) - COALESCE(reasoning_tokens, 0) - 1, 0) <= generation_ms \
-        THEN generation_ms END), \
-    COALESCE(SUM(CASE WHEN success != 0 AND generation_ms > 0 \
-        AND MAX(COALESCE(output_tokens, 0) - COALESCE(reasoning_tokens, 0) - 1, 0) > 0 \
-        AND MAX(COALESCE(output_tokens, 0) - COALESCE(reasoning_tokens, 0) - 1, 0) <= generation_ms \
-        THEN MAX(COALESCE(output_tokens, 0) - COALESCE(reasoning_tokens, 0) - 1, 0) ELSE 0 END), 0)"
-    };
-    (@tokens) => {
-        "COALESCE(SUM(input_tokens), 0), COALESCE(SUM(cached_input_tokens), 0), \
-    COUNT(cached_input_tokens), COALESCE(SUM(cache_write_input_tokens), 0), \
-    COUNT(cache_write_input_tokens), COALESCE(SUM(reasoning_tokens), 0), \
-    COALESCE(SUM(output_tokens), 0), \
-    COALESCE(SUM(total_tokens), 0)"
-    };
-    (@speed) => {
-        concat!(
-            "COALESCE(SUM(CASE WHEN success != 0 AND COALESCE(output_tokens, 0) > 0 AND latency_ms > 0 AND ",
-            "COALESCE(output_tokens, 0) <= latency_ms",
-            " THEN MAX(COALESCE(output_tokens, 0), 0) ELSE 0 END), 0), COALESCE(SUM(CASE WHEN success != 0 AND COALESCE(output_tokens, 0) > 0 AND latency_ms > 0 AND ",
-            "COALESCE(output_tokens, 0) <= latency_ms",
-            " THEN latency_ms ELSE 0 END), 0)"
-        )
-    };
-}
+/// Same projection for non-null rollup columns; missing measurements retain a zero count.
+pub const API_EQUIVALENT_ARCHIVE_AGGREGATE_SQL: &str =
+    api_equivalent_aggregate_sql!("COALESCE(", ", 0)");
 
 /// Offsets inside [`API_EQUIVALENT_AGGREGATE_SQL`].
 /// Offset 2 is the combined cache-write sum. Priced reads skip it and use the
@@ -371,13 +265,6 @@ pub const PRICED_AGGREGATE_CACHED_SAMPLES: usize = 9;
 pub const PRICED_AGGREGATE_CACHE_WRITE_SAMPLES: usize = 10;
 pub const PRICED_AGGREGATE_OUTPUT_SAMPLES: usize = 11;
 pub const PRICED_AGGREGATE_TOTAL_SAMPLES: usize = 12;
-
-/// First token column in a candidate rollup row.
-/// `candidate_kind`, `candidate_id`, `model`, `price_class`, and
-/// `context_band` come first. The columns after them follow
-/// [`API_EQUIVALENT_AGGREGATE_SQL`]. Historical rollups do not store the
-/// output and total sample counts at the end of that list.
-pub const CANDIDATE_ROLLUP_TOKEN_OFFSET: usize = 5;
 
 /// Converted SQL sums plus the sample counts that prove each bucket was observed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -411,9 +298,8 @@ impl ObservedUsageSums {
     }
 
     /// Read a historical candidate rollup.
-    /// Those rows stop before the output and total sample counts. Leaving
-    /// `gate_measured_buckets` false keeps the summed output and total instead
-    /// of treating the missing counts as unmeasured.
+    /// Older rows can lack output and total sample counts. Leaving
+    /// `gate_measured_buckets` false preserves their sums.
     pub fn from_rollup_aggregate<E>(
         token: impl FnMut(usize) -> Result<Option<i64>, E>,
         sample: impl FnMut(usize) -> Result<i64, E>,
@@ -461,8 +347,7 @@ impl ApiEquivalentUsage {
     /// Cached input counts only when every input sample reported it. A cache
     /// write with a missing split becomes zero. Live aggregates set
     /// `gate_measured_buckets` because they counted input, output, and total.
-    /// Historical rollups never stored output or total sample counts, so they
-    /// leave that flag false and keep those summed values.
+    /// Pool payback preserves historical sums even when the counts are absent.
     pub fn from_observed_sums(sums: ObservedUsageSums) -> Self {
         let measured_tokens = |samples: u64, tokens: Option<u64>| {
             if sums.gate_measured_buckets {
@@ -501,17 +386,16 @@ impl ApiEquivalentUsage {
         output_tokens: Option<u64>,
         total_tokens: Option<u64>,
     ) -> Self {
-        let (short_cache_write_tokens, long_cache_write_tokens, unknown_cache_write_tokens) =
-            match cache_write_ttl {
-                Some("5m") => (cache_write_input_tokens, Some(0), Some(0)),
-                Some("1h") => (Some(0), cache_write_input_tokens, Some(0)),
-                _ => (Some(0), Some(0), cache_write_input_tokens),
-            };
+        let [
+            cache_write_5m_tokens,
+            cache_write_1h_tokens,
+            unknown_cache_write_tokens,
+        ] = split_reported_cache_write_tokens(cache_write_ttl, cache_write_input_tokens);
         Self {
             input_tokens,
             cached_input_tokens,
-            cache_write_5m_tokens: short_cache_write_tokens,
-            cache_write_1h_tokens: long_cache_write_tokens,
+            cache_write_5m_tokens,
+            cache_write_1h_tokens,
             unknown_cache_write_tokens,
             output_tokens,
             total_tokens,

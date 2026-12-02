@@ -7,6 +7,9 @@ fn duplicates_and_existing_items_have_safe_selection_states() {
     );
     let first = parse_import(&input, None, &[]).unwrap();
     assert_eq!(first.items.len(), 1);
+    assert_eq!(first.preview.rows[0].item_id, first.items[0].item_id);
+    assert_ne!(first.preview.rows[1].item_id, first.items[0].item_id);
+    assert!(!first.preview.rows[1].selectable);
     assert_eq!(first.preview.rows[1].status, ImportPreviewStatus::Invalid);
     assert_eq!(
         first.preview.rows[1].error.as_ref().map(|error| error.code),
@@ -116,6 +119,41 @@ fn previews_errors_and_debug_output_never_contain_fixture_secrets() {
     let invalid_preview = serde_json::to_string(&invalid.preview).unwrap();
     assert!(!invalid_preview.contains(API_KEY));
     assert!(!invalid_preview.contains(ACCESS));
+}
+
+#[test]
+fn explicit_api_key_discards_account_credentials_after_preview_redaction() {
+    let agent_key = "synthetic-agent-private-key";
+    let input = serde_json::json!({
+        "auth_mode": "api_key",
+        "api_key": API_KEY,
+        "access_token": ACCESS,
+        "refresh_token": REFRESH,
+        "id_token": ID,
+        "agent_private_key": agent_key,
+        "agent_runtime_id": "synthetic-runtime",
+        "label": ACCESS,
+        "tags": [REFRESH, agent_key, "keep-me"],
+    });
+    let parsed = parse_import(&input.to_string(), None, &[]).unwrap();
+    let row = &parsed.preview.rows[0];
+    assert_eq!(row.auth_mode, ImportAuthMode::ApiKey);
+    assert!(row.oauth_client_kind.is_none());
+    let item = &parsed.items[0];
+    let secrets = item.secrets();
+    assert_eq!(secrets.api_key(), Some(API_KEY));
+    assert!(secrets.access_token().is_none());
+    assert!(secrets.refresh_token().is_none());
+    assert!(secrets.id_token().is_none());
+    assert!(secrets.agent_private_key().is_none());
+    assert!(secrets.agent_runtime_id().is_none());
+    assert!(!item.label.contains(ACCESS));
+    assert_eq!(item.tags, ["keep-me".to_owned()].into_iter().collect());
+    assert!(
+        row.warnings
+            .iter()
+            .any(|warning| warning.code == ImportWarningCode::UnusedCredentialsIgnored)
+    );
 }
 
 #[test]

@@ -6,33 +6,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub fn pool_routing_summary(
-    saved: Option<&crate::PoolRoutingPolicy>,
-    sources: &[super::SourceSummary],
-    accounts: &[super::AccountSummary],
-) -> crate::PoolRoutingPolicy {
-    let members = sources
-        .iter()
-        .filter(|m| m.in_pool)
-        .map(|m| {
-            (
-                crate::PoolMemberKind::Source,
-                m.id.clone(),
-                m.priority,
-                m.weight,
-            )
-        })
-        .chain(accounts.iter().filter(|m| m.in_pool).map(|m| {
-            (
-                crate::PoolMemberKind::Account,
-                m.id.clone(),
-                m.priority,
-                m.weight,
-            )
-        }))
-        .collect();
-    crate::resolve_pool_routing(saved, members)
-}
+mod display;
+pub use display::{PoolRotationProjection, PoolRotationView, pool_rotation_view};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

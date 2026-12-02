@@ -1,0 +1,55 @@
+groups:
+  - name: relay_hosted_workers
+    rules:
+      # Keep this inventory independent of successful service discovery and scrapes.
+      - record: relay_hosted:worker_expected
+        expr: vector(1)
+        labels: { instance: control }
+      - record: relay_hosted:worker_expected
+        expr: vector(1)
+        labels: { instance: text }
+      - record: relay_hosted:worker_expected
+        expr: vector(1)
+        labels: { instance: transfers }
+      - record: relay_hosted:worker_ready
+        expr: |
+          (up{job="relay_hosted_workers"} == 1)
+          and (relay_hosted_storage_ready{job="relay_hosted_workers"} == 1)
+          and (time() - timestamp(relay_hosted_storage_ready{job="relay_hosted_workers"}) < 45)
+      - record: relay_hosted:worker_job_succeeded
+        expr: |
+          (relay_hosted_job_state{job="relay_hosted_workers",state="succeeded"} == 1)
+          and (time() - timestamp(relay_hosted_job_state{job="relay_hosted_workers",state="succeeded"}) < 45)
+          and on (instance) relay_hosted:worker_ready
+      - record: relay_hosted:worker_clear_stage
+        expr: |
+          (relay_hosted_settlement_overdue{job="relay_hosted_workers",instance="text"} == 0)
+          and (time() - timestamp(relay_hosted_settlement_overdue{job="relay_hosted_workers",instance="text"}) < 45)
+          and on (instance) relay_hosted:worker_ready
+      - alert: RelayHostedRuntimeUnverified
+        expr: relay_hosted:worker_expected unless on (instance) relay_hosted:worker_ready
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: 'Relay Hosted {{ $labels.instance }} listener or storage unverified'
+          runbook: 'Relay Hosted server guide: Private worker alerts'
+      - alert: RelayHostedJobsUnverified
+        expr: |
+          relay_hosted:worker_expected{instance=~"control|text"} unless on (instance) (
+            (count by (instance) (relay_hosted:worker_job_succeeded{instance="control",task=~"usage_report_cleanup|service_notice_cleanup|checkout_quote_cleanup|checkout_resume_cleanup|request_diagnostic_cleanup"}) == 5)
+            or relay_hosted:worker_job_succeeded{instance="text",task="request_reconciliation"}
+          )
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: 'Relay Hosted {{ $labels.instance }} background jobs unverified'
+          runbook: 'Relay Hosted server guide: Private worker alerts'
+      - alert: RelayHostedSettlementUnverified
+        expr: |
+          relay_hosted:worker_expected{instance="text"} unless on (instance)
+            (count by (instance) (relay_hosted:worker_clear_stage{stage=~"hold|terminal"}) == 2)
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: 'Relay Hosted text settlement overdue or unverified'
+          runbook: 'Relay Hosted server guide: Private worker alerts'

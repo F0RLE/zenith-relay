@@ -17,7 +17,7 @@ mod entry;
 
 pub use entry::{
     apply_codex_ultra_from_official_model, normalize_codex_catalog_priorities,
-    normalize_upstream_codex_catalog_entry, routed_codex_catalog_entry,
+    normalize_upstream_codex_catalog_entry, official_codex_ultra_rows, routed_codex_catalog_entry,
 };
 
 /// Publish a routed model's known maximum without borrowing Codex's defaults.
@@ -46,18 +46,14 @@ pub(crate) fn set_codex_service_tiers(model: &mut Value, supported: &[DefaultSer
     };
     let mut tiers = Vec::new();
     let mut aliases = Vec::new();
-    for (tier, id, alias, name, description) in [
+    for (tier, name, description) in [
         (
             DefaultServiceTier::Fast,
-            "priority",
-            "fast",
             "Fast",
             "Priority processing for faster responses.",
         ),
         (
             DefaultServiceTier::Ultrafast,
-            "ultrafast",
-            "ultrafast",
             "Ultrafast",
             "Ultrafast processing for latency-sensitive work.",
         ),
@@ -67,8 +63,8 @@ pub(crate) fn set_codex_service_tiers(model: &mut Value, supported: &[DefaultSer
         }
         // Codex displays the catalog description for Ultrafast verbatim;
         // an empty string suppresses its built-in fallback text.
-        tiers.push(json!({"id": id, "name": name, "description": description}));
-        aliases.push(alias);
+        tiers.push(json!({"id": tier.as_openai_value(), "name": name, "description": description}));
+        aliases.push(tier.as_str());
     }
     model_fields.insert("service_tiers".into(), json!(tiers));
     // Older Codex clients consume this field instead of service_tiers.
@@ -89,6 +85,11 @@ pub fn decode_codex_model_alias(alias: &str) -> Option<String> {
     let decoded = URL_SAFE_NO_PAD.decode(encoded).ok()?;
     let model_id = String::from_utf8(decoded).ok()?;
     valid_model_id(&model_id).then_some(model_id)
+}
+
+pub(crate) fn codex_model_uses_public_id(model: &str, has_native_account_route: bool) -> bool {
+    has_native_account_route
+        || (!model.contains('/') && crate::model_id_key(model).starts_with("gpt-"))
 }
 
 pub fn codex_model_is_picker_eligible(model: &str) -> bool {

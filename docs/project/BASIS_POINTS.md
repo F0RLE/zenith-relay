@@ -1,18 +1,16 @@
 # Excel / Basis Points
 
-Current executor contract. The [architecture map](PLANNING.md) owns shared
-runtime boundaries; [open acceptance](ROADMAP.md#excel--basis-points-acceptance)
-remains in the Desktop roadmap.
-
-BPS uses a dedicated account executor. This document describes observed,
-regression-tested behavior; public Responses documentation covers a separate API.
+BPS uses its own account executor. The behavior below comes from observations
+and regression tests, not the public Responses API specification. See the
+[architecture map](PLANNING.md) for code shared with other executors and the
+[Desktop roadmap](ROADMAP.md#excel--basis-points-acceptance) for checks still to run.
 
 ## HTTP request encoding
 
 Relay sends uncompressed BPS Responses JSON, including for WebSocket ingress.
 Request compression requires endpoint-specific decoder support. An encoding
 failure retains the existing execution-certainty and retry rules. The local
-[compression probe](../../CONTRIBUTING.md#request-compression-probe) measures
+[compression probe](../CONTRIBUTING.md#request-compression-probe) measures
 transfer costs; BPS compatibility requires a separate endpoint check.
 
 ## Access and request context
@@ -20,9 +18,23 @@ transfer costs; BPS compatibility requires a separate endpoint check.
 - Permission discovery is token-incarnation-scoped, coalesced, bounded, and
   cached briefly. A changed token or failed access read cannot reuse old access.
   Restricted models and account policy are enforced at execution.
+- HTTP generation refreshes BPS access for the requested model's configured
+  routes. It waits only until a fresh eligible route exists; remaining reads
+  finish in one bounded background batch per runtime. Expired or failed access
+  never grants eligibility. A required continuation owner is checked before peers;
+  portable tool history does not wait for its former owner's access refresh.
+  For an unknown model, or when no configured route is visible,
+  discovery checks the key's full BPS scope. Catalog reads keep that full scope.
+- Debug-mode account refresh and import diagnostics compare the received BPS
+  catalog with the parser's accepted models. Counts cover the complete catalog;
+  at most 64 rows retain a validated model ID, upstream row index and exclusion
+  reason. The local operation log reports omitted rows explicitly and never
+  records provider bodies, credentials or raw account identities.
 - Before rejecting an unknown WebSocket model, refresh scoped BPS access and
-  resolve it again. This applies to initial frames and later turns, including
-  HTTP fallback; known routes and malformed frames need no discovery I/O.
+  resolve it again. Active native responses keep flowing during discovery.
+  Disconnect cancels catalog reads, including on the first frame and after
+  HTTP fallback. An already-started token renewal may finish without owning a
+  generation slot. Known routes need no discovery I/O during WebSocket parsing.
   BPS-only models use their HTTP executor without a native Responses upgrade.
 - Compact messages, attribution, tool history, and inline attachments are
   normalized at this boundary. Collaboration context is lower-authority user
@@ -169,10 +181,28 @@ transfer costs; BPS compatibility requires a separate endpoint check.
   Discovery and direct streaming share native tool identity/index validation;
   completed terminals with changed or missing calls fail before catalog
   continuation or client release.
+  Completed reasoning snapshots accept an omitted optional `status` versus
+  explicit `completed`, without rewriting either payload. Explicit partial,
+  null or invalid statuses remain distinct; tool identity, content and opaque
+  state checks are unchanged.
   Discovery preserves canonical upstream failure messages. A normalized
   `upstream_rate_limited` stays a
   rate-limit failure through SSE conversion and usage recording, never a generic
   `upstream_terminal`; output already sent does not authorize replay.
+  Buffered and streamed terminal validation retain fixed-label failure reasons
+  such as `response.output_item.content`, `response.output_item.index` and
+  `response.terminal`. `stream_invalid` stays a distinct failure through discovery
+  and usage recording. These labels contain no output values or provider-defined
+  field names, and the message does not assume that client output has not begun.
+  Snapshot failures also retain a fixed item-kind label, addition/removal/change
+  reason and value shapes through JSON, SSE and stored usage. Index and identity
+  failures are separate from field changes; unknown item kinds and field names
+  remain generic, and no snapshot values are recorded.
+  Hosted web-search completion accepts typed optional action metadata and
+  append-only sources instead of comparing the whole action object literally.
+  Previously observed metadata survives an omitted/null terminal projection;
+  changed queries, action kinds, identities and existing source entries still
+  fail with a fixed nested field path.
   Untyped SSE error envelopes retain their category. Provider retry delays and
   scope survive client-error normalization in request-local settlement state;
   they are not shortened to the default cooldown or exposed as raw error bodies.
@@ -192,8 +222,22 @@ transfer costs; BPS compatibility requires a separate endpoint check.
 - Context sizes, local CPU probes, provider token usage, prompt-cache evidence
   and transport latency are separate measurements. A faster envelope parser
   alone establishes neither smaller requests nor provider/cache improvements.
+  `upstreamHistory` compares actual prepared items, including turn-local catalog
+  instructions; `rewritten` does not mean a provider cache miss. Leading-context
+  alignment counts the known BPS-generated prefix separately from client instructions.
+  Transport labels serialize as `bps` and `bps_transport`; old labels remain readable.
+- Buffered SSE consumption is retained on the current physical attempt as valid
+  usage frames arrive, before final response assembly or discovery continuation.
+  Cancellation keeps those reported counters; absent counters stay unknown.
+  These observations do not emit another attempt, reset dispatch clocks, grant
+  health/quota evidence or change retry and terminal validation.
 - Paired context sizes describe the client request and the final prepared body,
-  after catalog preloads and inline-image replacement. Optional `conversation`
+  after catalog preloads and inline-image replacement. For each BPS send,
+  `upstreamContext.instructionPlacement` counts serialized system/developer items
+  at the start (`leadingBytes`) and end (`trailingBytes`) of `input`. Instructions
+  between history items count only toward `instructionBytes`. An all-instruction
+  input counts once, as leading. These sizes do not locate a provider cache boundary.
+  Optional `conversation`
   counters partition conversation bytes into messages, tool calls, tool results,
   reasoning, attachments and other items. Nested typed blocks own their bytes;
   wrappers stay in the parent category, and outer history delimiters remain
@@ -229,13 +273,24 @@ transfer costs; BPS compatibility requires a separate endpoint check.
   TTFT/generation accounting remains unchanged. Preparation excludes admission
   and route selection; offsets are not additive stage durations. Readiness is
   observed inside Relay before delivery, not client receipt, tool execution,
-  or the pause before the next request. Buffered replies outside the observed
-  SSE stream do not invent a client-first-output observation. Unobserved stages,
+  or the pause before the next request. Observed upstream SSE retains separate
+  native tool-start/first-complete-item and text-delta
+  observations when available. Native item completion is not permission to
+  execute a client call. The UI separates source offsets, Relay readiness and
+  measured intervals after the first complete item or source terminal; these
+  intervals do not claim pure validation CPU time. Older rows stay unknown.
+  Buffered replies outside the observed SSE stream do not invent a
+  client-first-output observation. Unobserved stages,
   older records, and
   buffered discovery without raw timing evidence leave fields absent; measured
   zero stays zero. Failed/incomplete/cancelled responses do not claim successful
   readiness. These counters persist in existing routing JSON, without content
   retention or a new database schema.
+  `upstreamReasoningTextFirstMs` marks nonempty reasoning text/summary deltas;
+  these can precede tools without making `textOutput` true. Empty deltas do not
+  start output timers. Discovery resets body/JSON/output observations for each
+  generation and leaves unmeasured subsequent preparation absent. Offsets retain
+  the logical dispatch clock; usage totals and earlier attempt records stay intact.
 - `requestPreparation` optionally breaks that duration into request building
   (`bodyMs`), initial schema validation (`schemaValidationMs`, a subset of
   `bodyMs`), catalog preload/fallback (`catalogMs`), final JSON encoding
@@ -253,6 +308,15 @@ transfer costs; BPS compatibility requires a separate endpoint check.
   Optional `contextAccountingMs` measures prepared-context accounting after
   attachments, separately from those phases; it is not all diagnostic overhead.
   Support-export phase accounting includes it when observed.
+  Optional `requestPreparation.attachments` separates credential preparation,
+  image validation/cache lookup, and concurrent resolution wall time inside
+  `attachmentsMs`. It counts image parts, existing file references, successful
+  physical uploads and their image bytes, and inline images reused from cache
+  or a shared upload. Shared waiters do not count another upload; image bytes
+  exclude multipart framing. The diagnostic detail is opt-in, contains no IDs
+  or image data, and remains absent in older observations. Its nested timings
+  are not added again to preparation totals. No credential timing is reported
+  when existing file references bypass authorization preparation.
   Schema-3 support exports expose this gap as
   `transport.preparationAccounting.unattributedMs`, computed from observed
   non-overlapping phases only. Initial schema validation is never added twice.
@@ -338,9 +402,9 @@ transfer costs; BPS compatibility requires a separate endpoint check.
   prologue is catalog-independent and each declared batch renders at its original
   position. Later batches cannot rewrite earlier declarations; compact/full
   schemas or discovery indexes follow the requested presentation policy.
-  An explicit root `tools` catalog replaces historical execution permissions,
-  including `tools: []`; historical declarations and call/result pairs remain
-  replayable but cannot reauthorize omitted tools. When root `tools` is absent,
+  An explicit root `tools` catalog replaces historical execution permissions.
+  With `tools: []`, rendered historical declarations and their prologue stay
+  in place, but cannot reauthorize omitted tools. When root `tools` is absent,
   explicit input declarations retain the incremental-catalog protocol. Nonempty
   root declarations are supplied after history, with current schemas/permissions
   authoritative for execution. Root-only catalogs
@@ -350,9 +414,10 @@ transfer costs; BPS compatibility requires a separate endpoint check.
   `tool_choice: none`, named function/custom choices, and `allowed_tools`
   restrict the current turn after history; the prologue remains unchanged.
   A visible contract is not permission to call it: schema lookup, preload and
-  completed-call validation remain scoped to the permitted tools. With no
-  permitted tools, a final text-only guard forbids transport and catalog calls.
-  An actually empty catalog still uses the ordinary no-tools preparation.
+  completed-call validation remain scoped to the permitted tools. If the
+  prologue describes tools but none are permitted, append a text-only guard.
+  With no current or rendered historical client catalog, use the ordinary
+  text-only prologue. Empty and built-in-only history do not render a catalog.
   Explicit named/allowed selections preload their small permitted contracts
   under the existing eight-tool/16 KiB eager budget, respecting explicit
   deferral, so stable discovery presentation does not require a lookup just
@@ -395,10 +460,15 @@ transfer costs; BPS compatibility requires a separate endpoint check.
   the complete trusted definitions, including usage rules. Unloaded tools do not
   repeat their descriptions/schemas in the index. Query ranking returns the
   requested one-to-eight best candidates with deterministic exact-name tie order.
-  Previously called tools start loaded with lossless compact schema presentation after
-  history, without rewriting the stable index prefix. A bounded eager set also
-  loads declared `exec_command`, `apply_patch`, and `write_stdin`, plus explicitly
-  non-deferred tools, up to eight tools and 16 KiB; explicit deferral is respected.
+  For a root-only catalog, a fixed eager subset shares the leading catalog
+  message so BPS can reuse its schemas with the conversation prefix. Selection
+  depends on the root declarations, not on tool-call history or the current
+  turn's permissions. It respects explicit deferral and the eight-tool/16 KiB
+  limit, prioritizing declared `exec_command`, `apply_patch`, and `write_stdin`.
+  Other preloads, including previously called and explicitly selected tools,
+  remain after history without repeating the leading subset. Explicit
+  declaration timelines retain their original positions. Visibility does not
+  override tool choice: lookup and call validation still use the permitted set.
   Oversized eager candidates yield to later smaller ones within that budget;
   core-tool priority, historical loaded names and current permissions still apply.
   Discovery remembers at most 64 names per completed tool-call checkpoint in a
@@ -406,14 +476,14 @@ transfer costs; BPS compatibility requires a separate endpoint check.
   call ID. Lookup uses validated prepared history's upstream call IDs: compact
   batch parents or standalone children, retaining the original client-model
   scope.
-  A completed local lookup also updates a checkpoint already present in the
-  prepared history. Its hints remain reusable after a later answer fails or the
-  dispatch budget is exhausted, including SSE. An explicit client retry can
-  preload current trusted contracts without another lookup round. Budget
-  exhaustion records the last generation once, as a terminal failure, not also
-  as an intermediate usage event. Only bounded names and the existing scoped
-  prologue are retained;
-  no answer, history, execution result or provider continuation is cached.
+  A completed local lookup merges its name hints with unexpired hints at the
+  same history checkpoint. Current hints take priority at the cap. They remain
+  reusable after a later answer fails or the dispatch budget is exhausted,
+  including SSE. An explicit client retry can preload current trusted contracts
+  without another lookup round. Budget exhaustion records the last generation
+  once, as a terminal failure, not also as an intermediate usage event. Only
+  bounded names and the existing scoped prologue are retained; no answer,
+  history, execution result or provider continuation is cached.
   On reuse, names
   are intersected with the current selected catalog and current definitions are
   rendered within a separate 16 KiB preload budget; removed/disallowed tools
@@ -432,9 +502,9 @@ transfer costs; BPS compatibility requires a separate endpoint check.
   historical call ID, identified client context, and digest of top-level and
   leading system/developer instructions. Client instructions, conversation,
   actual tool arguments, and provider state are not retained by this cache.
-  For a continuation with no current tool declarations, the historical prologue
-  keeps its original position and an explicit current no-tools guard follows
-  history. Current declarations remain empty and output validation rejects tool
+  With no current declarations or rendered catalog history, a matching hint
+  restores the prologue in place and adds a no-tools guard after the history.
+  Current declarations remain empty and output validation rejects tool
   calls; historical context never restores tool permissions. Missing, expired,
   oversized, or mismatched hints keep the ordinary text-only preparation.
   Reasoning effort and client compaction thresholds are unchanged. This includes
@@ -448,6 +518,10 @@ transfer costs; BPS compatibility requires a separate endpoint check.
   send establishes the next client-request baseline; lookup usage stays separate.
   These local observations are not provider cache-miss verdicts. Debug-off makes
   no fingerprints, and diagnostics never alter cache keys, retention or requests.
+- The diagnostic export computes `usage.inputCacheAccounting` for each BPS
+  send from its reported input, cache read and cache write counters. Missing or
+  inconsistent counters leave the remainder unknown. This calculation neither
+  attributes the remainder to a prompt section nor adds stored telemetry.
 - Discovery is a request-local read-only operation, not hosted `tool_search`.
   It allows at most eight lookup rounds, eight tools per lookup, 4 MiB retained
   input added by discovery, and 16 MiB per response. Admitted conversation
@@ -575,6 +649,24 @@ transfer costs; BPS compatibility requires a separate endpoint check.
   the tool catalog. The catalog preload hint cache is separate and cannot restore
   a conversation. Non-Standard tiers, native strict output, native web search/image
   generation and Agent Identity remain unsupported.
+  This Responses-tool restriction is separate from Office's standalone Images
+  endpoints. Their pool adapter is retained but disabled by default because
+  upstream availability is not reliable. Disabled BPS Images are absent from the
+  catalog, including saved image IDs, and requests fail locally with HTTP 503
+  `image_generation_not_enabled` explaining upstream unavailability. Codex, API
+  sources and BPS text remain unchanged. Rebuild with the explicit Cargo feature
+  `experimental-bps-images` to re-enable the adapter after live verification;
+  the Desktop feature forwards to the shared core. When enabled, these
+  requests preserve the selected model ID and Excel credential/proxy owner,
+  independently of the text catalog. JSON generation and multipart edits use
+  the shared image usage accounting. The native image model list is not an
+  allowlist: explicit image IDs pass through subject to operator/key permissions.
+  Provider refusals do not trigger a Codex fallback or model substitution.
+  The opt-in [BPS image probe](../CONTRIBUTING.md#experimental-bps-image-probe)
+  separately tests existing Excel credentials without changing pool membership.
+  It preserves one account and proxy, omits unsupported `stream`,
+  and measures returned PNG headers. Probe sizes and requested model names are
+  not evidence of server capability, serving-model identity or 2K/4K support.
 - JSON-object mode and a JSON schema with non-strict output buffer the final
   answer and validate it locally without a Relay-private request flag. Schema
   validation uses the unchanged self-contained schema; JSON-object mode requires
@@ -593,9 +685,14 @@ transfer costs; BPS compatibility requires a separate endpoint check.
   member; catalog/access discovery stays independent. Incompatible BPS routes
   cannot consume selection capacity ahead of a compatible native route. A BPS-only
   pool still rejects native strict output; no schema or approval check is dropped.
+  Complete paired tool history may release an optional BPS affinity when the
+  current request requires an incompatible feature, including strict output.
+  HTTP and WebSocket use the same exclusions; opaque continuations and unpaired
+  results remain bound to their owner, and saved ownership is not erased.
 - Generation 401 invalidates only its rejected token incarnation and returns
   without another generation. The next request prepares fresh authorization.
   Account-wide 429 and model-access blocks retain separate scopes/deadlines.
+  A repeated organization TPM refusal pauses the [request across routes](PLANNING.md#continuations-errors-and-redaction).
   Without explicit route-recovery waiting, the first proven not-sent BPS
   rate-limit rejection starts a maximum 30-second recovery window, or the
   shorter configured window. Account changes and transport handoffs do not

@@ -1,0 +1,156 @@
+.hosted-app .relay-page .relay-page-header.relay-workspace-header.owner-section-wrap {
+  display: flex;
+  justify-content: start;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3) var(--space-4);
+  padding-inline-end: var(--hosted-tools-space);
+}
+.hosted-app .relay-page .relay-page-header.owner-section-wrap > h1 {
+  padding-inline-end: 0;
+}
+.hosted-app .owner-section-controls {
+  display: flex;
+  flex: 1 0 max-content;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: inherit;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+.hosted-app .owner-section-controls > .relay-page-actions {
+  align-self: auto;
+  width: auto;
+  margin-inline-start: auto;
+  justify-content: flex-end;
+}
+.hosted-app .relay-page .relay-page-header.relay-workspace-header.owner-section-wrap:has(> .owner-section-title-row) {
+  padding-inline-end: 0;
+}
+.hosted-app .owner-section-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  flex: 1 0 100%;
+  min-inline-size: 0;
+  gap: var(--space-1) var(--space-3);
+  padding-inline-end: var(--hosted-tools-space);
+}
+.hosted-app .owner-section-title-row > h1 { padding-inline-end: 0; }
+.hosted-app .owner-section-title-actions {
+  display: flex;
+  gap: var(--space-2);
+  max-inline-size: 100%;
+  margin-inline-start: auto;
+}
+.hosted-app .owner-section-title-actions > .relay-button {
+  justify-content: center;
+  min-inline-size: 0;
+  min-block-size: var(--owner-heading-row);
+  white-space: normal;
+}
+@container relay-page (max-width: 320px) {
+  .hosted-app .owner-section-title-actions:has(> .relay-button + .owner-resource-add) > .relay-button {
+    padding-inline: var(--space-2);
+  }
+}
+@container relay-page (width <= 900px) {
+  .hosted-app .relay-page .relay-page-header.relay-workspace-header.owner-section-wrap {
+    padding-inline-end: 0;
+  }
+  .hosted-app .relay-page .relay-page-header.owner-section-wrap > h1 {
+    flex-basis: 100%;
+    padding-inline-end: var(--hosted-tools-space);
+  }
+}
+.hosted-app .owner-connection-state {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-2);
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+.hosted-app .owner-connection-state h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 550;
+}
+.hosted-app .owner-connection-state p {
+  max-inline-size: 62ch;
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+.hosted-app .owner-resource-stat-label { color: var(--muted); font-size: 12px; }
+@container relay-page (max-width: 900px) {
+  .hosted-app .owner-resource-stat-label { display: none; }
+}
+.hosted-app .owner-proxy-binding {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+.hosted-app .owner-proxy-binding > svg { color: var(--accent); }
+.hosted-app .owner-proxy-binding h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.hosted-app .owner-proxy-binding small {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.hosted-app .owner-automations:not([hidden]), .hosted-app .owner-automation-list {
+  display: grid;
+  gap: var(--space-3);
+}
+.hosted-app .owner-automations > .form-note { margin: 0; }
+.hosted-app .owner-automation-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+.hosted-app .owner-automation-card > header {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-block-end: 1px solid var(--border);
+}
+.hosted-app .owner-automation-card h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.hosted-app .owner-automation-card dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(178px, 100%), 1fr));
+  gap: var(--space-3);
+  margin: 0;
+  padding: var(--space-3);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.hosted-app .owner-automation-card dt { margin-block-end: var(--space-1); color: var(--muted); }
+.hosted-app .owner-automation-card dd { margin: 0; }
+.hosted-app .owner-automation-card > .form-note { margin: 0 var(--space-3) var(--space-3); }
+.hosted-app .owner-automation-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(204px, 100%), 1fr));
+  gap: var(--space-3);
+}
+.hosted-app .owner-automation-fields > div { display: grid; align-content: start; gap: var(--space-2); min-width: 0; }
+.hosted-app .owner-automation-fields .option-trigger { width: 100%; }
+@media (max-width: 639px) {
+  .hosted-app .owner-section-wrap .relay-tabs button { padding-inline: var(--space-2); }
+}

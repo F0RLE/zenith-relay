@@ -22,6 +22,11 @@ struct Entry {
     expires_at: u64,
 }
 
+enum HintUpdate {
+    Snapshot,
+    MergeLookup,
+}
+
 fn key(local_key_id: &str, model: &str, call_id: &str) -> [u8; 32] {
     let mut digest = Sha256::new();
     for part in [local_key_id, model, call_id] {
@@ -112,7 +117,13 @@ impl ToolCatalogStore {
         prefix: Option<(&[u8; 32], &str)>,
         now_ms: u64,
     ) {
-        self.remember_keys(&[checkpoint], names, prefix, now_ms);
+        self.remember_keys(
+            &[checkpoint],
+            names,
+            prefix,
+            HintUpdate::MergeLookup,
+            now_ms,
+        );
     }
 
     fn load_entry(
@@ -177,7 +188,7 @@ impl ToolCatalogStore {
                     .map(|call_id| key(local_key_id, model, call_id))
             })
             .collect();
-        self.remember_keys(&checkpoints, names, prefix, now_ms);
+        self.remember_keys(&checkpoints, names, prefix, HintUpdate::Snapshot, now_ms);
     }
 
     fn remember_keys(
@@ -185,6 +196,7 @@ impl ToolCatalogStore {
         checkpoints: &[[u8; 32]],
         names: &BTreeSet<String>,
         prefix: Option<(&[u8; 32], &str)>,
+        update: HintUpdate,
         now_ms: u64,
     ) {
         if checkpoints.is_empty() {
@@ -215,10 +227,27 @@ impl ToolCatalogStore {
             {
                 entries.remove(&oldest);
             }
+            // A lookup only sees its turn's permitted tools. Keep prior live
+            // hints without letting them displace names from this turn.
+            let names = if matches!(update, HintUpdate::MergeLookup)
+                && names.len() < MAX_NAMES
+                && let Some(previous) = entries.get(&key)
+            {
+                Arc::new(
+                    names
+                        .iter()
+                        .chain(previous.names.difference(&names))
+                        .take(MAX_NAMES)
+                        .cloned()
+                        .collect(),
+                )
+            } else {
+                Arc::clone(&names)
+            };
             entries.insert(
                 key,
                 Entry {
-                    names: names.clone(),
+                    names,
                     prefix: prefix.clone(),
                     expires_at: now_ms.saturating_add(TTL_MS),
                 },
@@ -262,6 +291,49 @@ mod tests {
         assert!(
             store
                 .checkpoint_for_history("client-a", "model-a", &no_history)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn checkpoint_merges_unexpired_names_within_capacity_and_replaces_the_prefix() {
+        let store = ToolCatalogStore::default();
+        let input = json!([{"type":"function_call_output","call_id":"call_prior","output":"done"}]);
+        let checkpoint = store
+            .checkpoint_for_history("client", "model", &input)
+            .unwrap();
+        let old_scope = [1; 32];
+        let scope = [2; 32];
+        let old_names: BTreeSet<_> = (0..MAX_NAMES).map(|n| format!("tool_{n:03}")).collect();
+        store.remember_checkpoint(checkpoint, &old_names, Some((&old_scope, "old prefix")), 1);
+        let new_names = BTreeSet::from(["tool_new".to_string()]);
+        store.remember_checkpoint(checkpoint, &new_names, Some((&scope, "new prefix")), 2);
+
+        let merged = store.load("client", "model", &input, 3);
+        assert_eq!(merged.len(), MAX_NAMES);
+        assert!(new_names.is_subset(&merged));
+        assert_eq!(merged.intersection(&old_names).count(), MAX_NAMES - 1);
+        assert!(
+            store
+                .load_prefix("client", "model", &input, &old_scope, 3)
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .load_prefix("client", "model", &input, &scope, 3)
+                .as_deref(),
+            Some("new prefix")
+        );
+
+        let after_expiry = TTL_MS + 2;
+        store.remember_checkpoint(checkpoint, &new_names, None, after_expiry);
+        assert_eq!(
+            store.load("client", "model", &input, after_expiry),
+            new_names
+        );
+        assert!(
+            store
+                .load_prefix("client", "model", &input, &scope, after_expiry)
                 .is_none()
         );
     }

@@ -2,7 +2,7 @@ use super::{
     LITELLM_MODELS_SOURCE_URL, MODELS_DEV_DETAILS_SOURCE_URL, MODELS_DEV_SOURCE_URL,
     MetadataSourceStatus, ModelMetadataCatalog, ModelMetadataCatalogHandle,
     OPENROUTER_MODELS_SOURCE_URL, enrich_reasoning_metadata_with_models_dev_details,
-    metadata_payload_hash, validate_metadata_payload,
+    merged_metadata_payload_hash, metadata_payload_hash,
 };
 use crate::{
     catalog_io::{self, CatalogIoError},
@@ -84,18 +84,32 @@ impl ModelMetadataCatalogLoader {
         let path = path.into();
         let max_age_ms = max_age_ms.max(1);
         let now = crate::unix_time_ms();
-        let (states, parsed) = cache::read_states(&path, now, max_age_ms);
+        let (mut states, parsed) = cache::read_states(&path, now, max_age_ms);
         // Consume the already-validated trees instead of retaining all sources
         // alongside the merged records. The immutable raw envelopes stay intact.
         let merged_catalog_payload =
-            merge_payloads(parsed, source::stale_sources(&states, now, max_age_ms));
-        let catalog = catalog_from_payload(
-            &states,
-            &merged_catalog_payload,
-            metadata_payload_hash(&merged_catalog_payload).ok(),
-            now,
-            max_age_ms,
-        );
+            match merge_payloads(parsed, source::stale_sources(&states, now, max_age_ms)) {
+                Ok(payload) => payload,
+                Err(_) => {
+                    // Valid individual envelopes may exceed the combined budget.
+                    // Keep their bytes for recovery, but never publish a subset.
+                    for state in &mut states {
+                        if let Some(mut envelope) = state.envelope.take() {
+                            envelope.stale = true;
+                            *state = SourceState::new(
+                                Some(envelope),
+                                Some(ModelMetadataError::InvalidCache),
+                                now,
+                                max_age_ms,
+                            );
+                        }
+                    }
+                    serde_json::json!({})
+                }
+            };
+        let revision = merged_metadata_payload_hash(&merged_catalog_payload).ok();
+        let catalog =
+            catalog_from_payload(&states, merged_catalog_payload, revision, now, max_age_ms);
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
@@ -264,8 +278,8 @@ impl ModelMetadataCatalogLoader {
             Err(error) => {
                 // Do not leave sources stuck in Updating if building the
                 // merged catalog fails before the write path is reached.
-                // This is rare (the current JSON value is already validated),
-                // but the state machine must recover from every fallible step.
+                // Individually valid sources can exceed the combined model
+                // budget; their partial merge must not replace the snapshot.
                 let mut failed = cached_states.clone();
                 let failure_at = crate::unix_time_ms();
                 for (source_index, source_state) in failed.iter_mut().enumerate() {
@@ -291,7 +305,7 @@ impl ModelMetadataCatalogLoader {
         let revision = prepared.revision.clone();
         self.publish(
             updated_states,
-            (previous_revision.as_ref() != Some(&revision)).then_some(&prepared),
+            (previous_revision.as_ref() != Some(&revision)).then_some(prepared),
         );
         if successes == 0
             && let Some(error) = first_error
@@ -304,13 +318,13 @@ impl ModelMetadataCatalogLoader {
             CatalogRefreshOutcome::Updated { revision }
         })
     }
-    fn publish(&self, states: [SourceState; 4], prepared: Option<&PreparedCatalog>) {
+    fn publish(&self, states: [SourceState; 4], prepared: Option<PreparedCatalog>) {
         let now = crate::unix_time_ms();
         let catalog = match prepared {
             Some(prepared) => catalog_from_payload(
                 &states,
-                &prepared.payload,
-                Some(prepared.revision.clone()),
+                prepared.payload,
+                Some(prepared.revision),
                 now,
                 self.max_age_ms,
             ),

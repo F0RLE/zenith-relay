@@ -1,26 +1,14 @@
 use super::*;
+use crate::protocol::token_counts::{
+    GeminiTokenFields, cache_write, messages_total_input, output_reasoning_tokens,
+    output_with_reasoning,
+};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 mod upstream;
 
 pub(super) use upstream::decode;
-
-pub(super) fn validate_responses_call_execution(call: &Value) -> AdapterResult<()> {
-    validate_direct_tool_execution(
-        call,
-        AdapterError::upstream_response_invalid().with_parameter("tool_calls.async"),
-        AdapterError::upstream_response_invalid().with_parameter("tool_calls.caller"),
-    )?;
-    // Converted requests declare flat tools. A namespace returned by the
-    // upstream would address a different tool, not our flattened declaration.
-    if call.get("namespace").is_some_and(|value| !value.is_null()) {
-        return Err(
-            AdapterError::upstream_response_invalid().with_parameter("tool_calls.namespace")
-        );
-    }
-    Ok(())
-}
 
 pub(super) fn validate_calls(blocks: &[Block], finish: Finish) -> AdapterResult<()> {
     let mut call_ids = std::collections::BTreeSet::new();
@@ -90,82 +78,113 @@ pub(super) fn finish(protocol: WireApi, finish_reason: &str) -> AdapterResult<Fi
     }
 }
 
+pub(super) fn usage_field(protocol: WireApi) -> &'static str {
+    if protocol == WireApi::Gemini {
+        "usageMetadata"
+    } else {
+        "usage"
+    }
+}
+
 pub(super) fn usage(protocol: WireApi, response_payload: &Value) -> Usage {
-    let usage_payload = response_payload
-        .get(if protocol == WireApi::Gemini {
-            "usageMetadata"
-        } else {
-            "usage"
-        })
-        .unwrap_or(&Value::Null);
+    let response_payload = if protocol == WireApi::GeminiInteractions {
+        crate::protocol::interactions::resource(response_payload)
+    } else {
+        response_payload
+    };
+    usage_from_counters(
+        protocol,
+        response_payload
+            .get(usage_field(protocol))
+            .unwrap_or(&Value::Null),
+    )
+}
+
+pub(super) fn usage_from_counters(protocol: WireApi, usage_payload: &Value) -> Usage {
     let counter = |field_name: &str| usage_payload.get(field_name).and_then(Value::as_u64);
-    let pointer = |json_pointer: &str| usage_payload.pointer(json_pointer).and_then(Value::as_u64);
     match protocol {
-        WireApi::GeminiInteractions => Usage {
-            input: counter("total_input_tokens"),
-            output: counter("total_output_tokens").and_then(|count| {
-                count.checked_add(counter("total_thought_tokens").unwrap_or_default())
-            }),
-            total: counter("total_tokens"),
-            cached: counter("total_cached_tokens"),
-            reasoning: counter("total_thought_tokens"),
-            ..Usage::default()
-        },
-        WireApi::Responses => Usage {
-            input: counter("input_tokens"),
-            output: counter("output_tokens"),
-            total: counter("total_tokens"),
-            cached: pointer("/input_tokens_details/cached_tokens"),
-            reasoning: pointer("/output_tokens_details/reasoning_tokens"),
-            cache_write: pointer("/input_tokens_details/cache_write_tokens"),
-            cache_write_5m: pointer(
-                "/input_tokens_details/cache_creation/ephemeral_5m_input_tokens",
-            ),
-            cache_write_1h: pointer(
-                "/input_tokens_details/cache_creation/ephemeral_1h_input_tokens",
-            ),
-        },
-        WireApi::ChatCompletions => Usage {
-            input: counter("prompt_tokens"),
-            output: counter("completion_tokens"),
-            total: counter("total_tokens"),
-            cached: pointer("/prompt_tokens_details/cached_tokens")
-                .or_else(|| counter("prompt_cache_hit_tokens")),
-            reasoning: pointer("/completion_tokens_details/reasoning_tokens"),
-            cache_write: pointer("/prompt_tokens_details/cache_write_tokens"),
-            cache_write_5m: pointer(
-                "/prompt_tokens_details/cache_creation/ephemeral_5m_input_tokens",
-            ),
-            cache_write_1h: pointer(
-                "/prompt_tokens_details/cache_creation/ephemeral_1h_input_tokens",
-            ),
-        },
-        WireApi::Messages => Usage {
-            input: counter("input_tokens")
-                .and_then(|input_tokens| {
-                    input_tokens.checked_add(counter("cache_read_input_tokens").unwrap_or_default())
-                })
-                .and_then(|input_tokens| {
-                    input_tokens
-                        .checked_add(counter("cache_creation_input_tokens").unwrap_or_default())
-                }),
-            output: counter("output_tokens"),
-            cached: counter("cache_read_input_tokens"),
-            cache_write: counter("cache_creation_input_tokens"),
-            cache_write_5m: pointer("/cache_creation/ephemeral_5m_input_tokens"),
-            cache_write_1h: pointer("/cache_creation/ephemeral_1h_input_tokens"),
-            ..Usage::default()
-        },
-        WireApi::Gemini => Usage {
-            input: counter("promptTokenCount"),
-            output: counter("candidatesTokenCount").and_then(|output_tokens| {
-                output_tokens.checked_add(counter("thoughtsTokenCount").unwrap_or_default())
-            }),
-            total: counter("totalTokenCount"),
-            cached: counter("cachedContentTokenCount"),
-            reasoning: counter("thoughtsTokenCount"),
-            ..Usage::default()
-        },
+        WireApi::GeminiInteractions => {
+            let reasoning = counter("total_thought_tokens");
+            Usage {
+                input: counter("total_input_tokens"),
+                output: output_with_reasoning(counter("total_output_tokens"), reasoning),
+                total: counter("total_tokens"),
+                cached: counter("total_cached_tokens"),
+                reasoning,
+                ..Usage::default()
+            }
+        }
+        WireApi::Responses | WireApi::ChatCompletions => {
+            let chat = protocol == WireApi::ChatCompletions;
+            let (input, output, details_field) = if chat {
+                (
+                    "prompt_tokens",
+                    "completion_tokens",
+                    cache_write::CHAT_INPUT_DETAILS,
+                )
+            } else {
+                (
+                    "input_tokens",
+                    "output_tokens",
+                    cache_write::RESPONSES_INPUT_DETAILS,
+                )
+            };
+            let details = &usage_payload[details_field];
+            let cached = details["cached_tokens"].as_u64();
+            Usage {
+                input: counter(input),
+                output: counter(output),
+                total: counter("total_tokens"),
+                cached: if chat {
+                    cached.or_else(|| counter("prompt_cache_hit_tokens"))
+                } else {
+                    cached
+                },
+                reasoning: if chat {
+                    usage_payload
+                        .pointer("/completion_tokens_details/reasoning_tokens")
+                        .and_then(Value::as_u64)
+                } else {
+                    output_reasoning_tokens(usage_payload)
+                },
+                ..compatible_cache_writes(&cache_write::RESPONSES, details)
+            }
+        }
+        WireApi::Messages => {
+            let cached = counter("cache_read_input_tokens");
+            let writes = compatible_cache_writes(&cache_write::MESSAGES, usage_payload);
+            Usage {
+                input: messages_total_input(counter("input_tokens"), cached, writes.cache_write),
+                output: counter("output_tokens"),
+                cached,
+                reasoning: output_reasoning_tokens(usage_payload),
+                ..writes
+            }
+        }
+        WireApi::Gemini => {
+            let fields = GeminiTokenFields::read(usage_payload);
+            let reasoning = fields.thoughts.and_then(Value::as_u64);
+            Usage {
+                input: fields.input.and_then(Value::as_u64),
+                output: output_with_reasoning(fields.candidates.and_then(Value::as_u64), reasoning),
+                total: fields.total.and_then(Value::as_u64),
+                cached: fields.cached.and_then(Value::as_u64),
+                reasoning,
+                ..Usage::default()
+            }
+        }
+    }
+}
+
+fn compatible_cache_writes(layout: &cache_write::Layout, owner: &Value) -> Usage {
+    // The adapter preserves Messages lifetimes on converted responses as well.
+    let messages = &cache_write::MESSAGES;
+    let buckets = &owner[messages.buckets_field];
+    Usage {
+        cache_write: layout.total(owner),
+        cache_write_5m: buckets[messages.short.field].as_u64(),
+        cache_write_1h: buckets[messages.long.field].as_u64(),
+        ..Usage::default()
     }
 }
 
@@ -183,14 +202,14 @@ pub(super) fn usage_value(protocol: WireApi, usage: &Usage) -> Value {
             "input_tokens",
             "output_tokens",
             "total_tokens",
-            "input_tokens_details",
+            cache_write::RESPONSES_INPUT_DETAILS,
             "output_tokens_details",
         ),
         WireApi::ChatCompletions => (
             "prompt_tokens",
             "completion_tokens",
             "total_tokens",
-            "prompt_tokens_details",
+            cache_write::CHAT_INPUT_DETAILS,
             "completion_tokens_details",
         ),
         WireApi::Messages => (
@@ -219,7 +238,8 @@ pub(super) fn usage_value(protocol: WireApi, usage: &Usage) -> Value {
     if let Some(count) = input_count {
         usage_payload.insert(input.into(), count.into());
     }
-    let output_count = if protocol == WireApi::Gemini {
+    let separate_thoughts = matches!(protocol, WireApi::Gemini | WireApi::GeminiInteractions);
+    let output_count = if separate_thoughts {
         usage
             .output
             .and_then(|count| count.checked_sub(usage.reasoning.unwrap_or_default()))
@@ -237,7 +257,10 @@ pub(super) fn usage_value(protocol: WireApi, usage: &Usage) -> Value {
     if let Some(count) = usage.cached {
         usage_payload.insert(
             cached.into(),
-            if matches!(protocol, WireApi::Messages | WireApi::Gemini) {
+            if matches!(
+                protocol,
+                WireApi::Messages | WireApi::Gemini | WireApi::GeminiInteractions
+            ) {
                 count.into()
             } else {
                 json!({"cached_tokens":count})
@@ -249,7 +272,7 @@ pub(super) fn usage_value(protocol: WireApi, usage: &Usage) -> Value {
     {
         usage_payload.insert(
             reasoning.into(),
-            if protocol == WireApi::Gemini {
+            if separate_thoughts {
                 count.into()
             } else {
                 json!({"reasoning_tokens":count})
@@ -271,23 +294,24 @@ pub(super) fn usage_value(protocol: WireApi, usage: &Usage) -> Value {
         if let Some(count) = usage.cache_write {
             details.insert(
                 if protocol == WireApi::Messages {
-                    "cache_creation_input_tokens"
+                    cache_write::MESSAGES.total_field
                 } else {
-                    "cache_write_tokens"
+                    cache_write::RESPONSES.total_field
                 }
                 .into(),
                 count.into(),
             );
         }
-        let mut creation = Map::new();
-        if let Some(count) = usage.cache_write_5m {
-            creation.insert("ephemeral_5m_input_tokens".into(), count.into());
-        }
-        if let Some(count) = usage.cache_write_1h {
-            creation.insert("ephemeral_1h_input_tokens".into(), count.into());
-        }
+        let messages = &cache_write::MESSAGES;
+        let creation: Map<String, Value> = [
+            (messages.short.field, usage.cache_write_5m),
+            (messages.long.field, usage.cache_write_1h),
+        ]
+        .into_iter()
+        .filter_map(|(field, count)| Some((field.into(), count?.into())))
+        .collect();
         if !creation.is_empty() {
-            details.insert("cache_creation".into(), creation.into());
+            details.insert(messages.buckets_field.into(), creation.into());
         }
         if protocol == WireApi::Messages {
             usage_payload.extend(details);
@@ -303,29 +327,38 @@ pub(super) fn encode(
     response: &Response,
     model: &str,
     client_tools: &BTreeMap<String, ClientToolTarget>,
+    reasoning_display: Option<ReasoningDisplay>,
 ) -> AdapterResult<Value> {
     if !response.citations.is_empty()
         && !matches!(protocol, WireApi::ChatCompletions | WireApi::Responses)
     {
         return Err(AdapterError::upstream_response_invalid());
     }
-    let mut usage = usage_value(protocol, &response.usage);
-    if protocol == WireApi::Responses {
-        // A Responses client needs input, output and total together or none.
-        usage = match usage {
-            Value::Object(counters) => super::super::responses_usage::complete(counters, None),
-            other => other,
-        };
+    if protocol == WireApi::GeminiInteractions {
+        return interactions::response(response, model, reasoning_display);
     }
+    let usage = generation_usage(protocol, &response.usage);
     let mut content = Vec::new();
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut refusal = String::new();
     let mut calls = Vec::new();
     for (index, block) in response.blocks.iter().enumerate() {
+        // Display changes the public projection, never the retained conversation.
+        // Chat reasoning also needs replay even though it has no opaque native item.
+        if reasoning_display == Some(ReasoningDisplay::Omitted)
+            && matches!(block, Block::Reasoning(_))
+        {
+            continue;
+        }
         match (protocol, block) {
             (WireApi::Responses, Block::WebSearch(search)) => content.push(search.item(true)?),
-            (WireApi::Responses, Block::Text(text)) => content.push(json!({"type":"message","id":format!("msg_{}_{index}",response.id),"role":"assistant","status":"completed","content":[{"type":"output_text","text":text,"annotations":response.citations.get(&index).map(|items| items.iter().map(citations::UrlCitation::responses_value).collect::<Vec<_>>()).unwrap_or_default()}]})),
+            (WireApi::Responses, Block::Text(text)) => {
+                let annotations = response.citations.get(&index).map(|items| {
+                    items.iter().map(citations::UrlCitation::responses_value).collect::<Vec<_>>()
+                }).unwrap_or_default();
+                content.push(json!({"type":"message","id":format!("msg_{}_{index}",response.id),"role":"assistant","status":"completed","content":[output_text(text, annotations)]}));
+            }
             (WireApi::Responses, Block::Refusal(text)) => content.push(json!({"type":"message","id":format!("msg_{}_{index}",response.id),"role":"assistant","status":"completed","content":[{"type":"refusal","refusal":text}]})),
             (WireApi::Responses, Block::ToolCall { id, name, arguments }) => {
                 let target = client_tools.get(name);
@@ -371,15 +404,11 @@ pub(super) fn encode(
         }
     }
     Ok(match protocol {
-        WireApi::GeminiInteractions => {
-            return Err(AdapterError::parameter_unsupported_for(
-                "gemini_interactions.native_only",
-            ));
-        }
+        WireApi::GeminiInteractions => unreachable!("rendered as steps above"),
         WireApi::Responses => {
             let incomplete = matches!(response.finish, Finish::Length | Finish::Filter);
             json!({"id":response.id,"object":"response","model":model,"status":if incomplete { "incomplete" } else { "completed" },
-                "output":content,"usage":usage,"incomplete_details":if incomplete { json!({"reason":if response.finish == Finish::Length { "max_output_tokens" } else { "content_filter" }}) } else { Value::Null }})
+                "output":content,"usage":usage,"error":null,"incomplete_details":if incomplete { json!({"reason":if response.finish == Finish::Length { "max_output_tokens" } else { "content_filter" }}) } else { Value::Null }})
         }
         WireApi::ChatCompletions => {
             let mut message = json!({"role":"assistant","content":if text.is_empty() && (!calls.is_empty() || response.finish == Finish::Filter) { Value::Null } else { text.into() }});
@@ -396,7 +425,7 @@ pub(super) fn encode(
             if !annotations.is_empty() {
                 message["annotations"] = annotations.into();
             }
-            json!({"id":response.id,"object":"chat.completion","created":0,"model":model,"choices":[{"index":0,"message":message,"finish_reason":finish_value(protocol,response.finish)}],"usage":usage})
+            json!({"id":response.id,"object":"chat.completion","model":model,"choices":[{"index":0,"message":message,"finish_reason":finish_value(protocol,response.finish),"logprobs":null}],"usage":usage})
         }
         WireApi::Messages => {
             json!({"id":response.id,"type":"message","role":"assistant","model":model,"content":content,"stop_reason":finish_value(protocol,response.finish),"stop_sequence":null,"usage":usage})
@@ -407,6 +436,27 @@ pub(super) fn encode(
     })
 }
 
+pub(super) fn output_text(text: &str, annotations: Vec<Value>) -> Value {
+    json!({"type":"output_text","text":text,"annotations":annotations,"logprobs":[]})
+}
+
+fn generation_usage(protocol: WireApi, usage: &Usage) -> Value {
+    if !matches!(protocol, WireApi::Responses | WireApi::ChatCompletions) {
+        return usage_value(protocol, usage);
+    }
+    // OpenAI clients require the three totals together. Do not manufacture
+    // missing observations or change a total reported by the upstream.
+    let Some((input, output)) = usage.input.zip(usage.output) else {
+        return Value::Null;
+    };
+    let Some(total) = usage.total.or_else(|| input.checked_add(output)) else {
+        return Value::Null;
+    };
+    let mut value = usage_value(protocol, usage);
+    value["total_tokens"] = total.into();
+    value
+}
+
 fn custom_tool_input(arguments: &str) -> AdapterResult<String> {
     let input: Value =
         serde_json::from_str(arguments).map_err(|_| AdapterError::upstream_response_invalid())?;
@@ -415,7 +465,7 @@ fn custom_tool_input(arguments: &str) -> AdapterResult<String> {
 
 pub(super) fn finish_value(protocol: WireApi, finish: Finish) -> &'static str {
     match (protocol, finish) {
-        (WireApi::GeminiInteractions, _) => "completed",
+        (WireApi::GeminiInteractions, finish) => interactions::status(finish),
         (WireApi::ChatCompletions, Finish::Stop | Finish::Refusal) => "stop",
         (WireApi::ChatCompletions, Finish::Tools) => "tool_calls",
         (WireApi::ChatCompletions, Finish::Length) => "length",

@@ -1,0 +1,29 @@
+.relay-app .hosted-tooltip {
+  --tooltip-muted: color-mix(in srgb, var(--tooltip-foreground) 80%, var(--tooltip-surface));
+  inset: auto; margin: 0; width: max-content; overflow: visible;
+}
+.relay-app .hosted-tooltip:not([data-positioned]) { visibility: hidden; }
+.relay-app .hosted-tooltip::backdrop { background: transparent; pointer-events: none; }
+.relay-app .hosted-tooltip[data-detail] {
+  min-inline-size: min(192px, calc(100vw - var(--space-4)));
+  padding: 0; text-align: start; font-weight: 400; font-variant-numeric: tabular-nums;
+}
+.hosted-tooltip-content {
+  max-block-size: calc(100dvh - var(--space-5)); padding: var(--space-2) var(--space-3);
+  overflow: auto; overscroll-behavior: contain;
+}
+.hosted-tooltip-heading { display: block; font-weight: 550; }
+.hosted-tooltip-note, .hosted-tooltip-rows dt { color: var(--tooltip-muted); }
+.hosted-tooltip-rows { display: grid; gap: var(--space-1); margin: var(--space-2) 0 0; }
+.hosted-tooltip-rows > div { display: grid; grid-template-columns: minmax(0, 1fr) fit-content(60%); gap: var(--space-2); }
+.hosted-tooltip-rows dd { min-inline-size: 0; text-align: end; font-weight: 550; }
+.hosted-tooltip-rows dd strong { font-weight: inherit; }
+@media (prefers-reduced-motion: reduce) {
+  .relay-app .hosted-tooltip[data-positioned="true"] { animation: none; }
+}
+@media (forced-colors: active) {
+  .relay-app .hosted-tooltip {
+    --tooltip-surface: Canvas; --tooltip-foreground: CanvasText;
+    --relay-border-strong: CanvasText; --tooltip-muted: CanvasText;
+  }
+}

@@ -143,6 +143,13 @@ fn reasoning_effort_translation_keeps_target_modes_consistent_across_clients() {
                     true,
                     json!(24_576),
                 ),
+                (MessagesReasoningMode::Budget, "ultra", true, json!(32_000)),
+                (
+                    MessagesReasoningMode::Budget,
+                    "vendor_level",
+                    false,
+                    Value::Null,
+                ),
             ] {
                 let request = if client == WireApi::Responses {
                     json!({"input":"Hello","reasoning":{"effort":effort},"max_output_tokens":32768})
@@ -464,7 +471,7 @@ fn chat_responses_preserve_reasoning_and_tool_continuations_from_each_protocol()
         assert_eq!(result["choices"][0]["finish_reason"], "tool_calls");
         assert_eq!(result["usage"]["prompt_tokens"], 3);
         assert_eq!(result["usage"]["completion_tokens"], 2);
-        assert!(result["usage"].get("total_tokens").is_none());
+        assert_eq!(result["usage"]["total_tokens"], 5);
 
         let history = json!({"messages":[{"role":"user","content":"Hello"},message,
             {"role":"tool","tool_call_id":"call_test","content":"found"}]});

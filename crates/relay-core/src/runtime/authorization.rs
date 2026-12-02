@@ -10,10 +10,68 @@ pub(crate) struct AuthorizationDispatch<'a> {
     pub(crate) turn_scope: Option<&'a super::CodexTurnStateScope<'a>>,
     pub(crate) budget: Option<&'a crate::scheduler::rotation::SharedRequestBudget>,
     pub(crate) lease: Option<&'a super::CandidateLease>,
-    pub(crate) usage_event: Option<(&'a crate::UsageEvent, std::time::Instant)>,
+    pub(crate) usage_event: Option<DispatchUsage<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DispatchUsage<'a> {
+    pub(crate) event: &'a crate::UsageEvent,
+    pub(crate) siwc_socket_context: Option<&'a str>,
+    pub(crate) siwc_catalog: Option<&'a super::siwc_socket::CatalogReplay>,
+    pending_since: Option<std::time::Instant>,
+}
+
+impl<'a> DispatchUsage<'a> {
+    pub(crate) fn tracked(event: &'a crate::UsageEvent, started: std::time::Instant) -> Self {
+        Self {
+            event,
+            siwc_socket_context: None,
+            siwc_catalog: None,
+            pending_since: Some(started),
+        }
+    }
+
+    pub(crate) fn observed(event: &'a crate::UsageEvent) -> Self {
+        Self {
+            event,
+            siwc_socket_context: None,
+            siwc_catalog: None,
+            pending_since: None,
+        }
+    }
+
+    pub(crate) fn with_siwc_socket_context(mut self, context: Option<&'a str>) -> Self {
+        self.siwc_socket_context = context;
+        self
+    }
+
+    pub(crate) fn with_siwc_catalog(
+        mut self,
+        catalog: Option<&'a super::siwc_socket::CatalogReplay>,
+    ) -> Self {
+        self.siwc_catalog = catalog;
+        self
+    }
+}
+
+impl AuthorizationDispatch<'_> {
+    fn tracked_attempt(
+        self,
+        token_generation: Option<u64>,
+    ) -> Option<(crate::UsageEvent, std::time::Instant)> {
+        let usage = self.usage_event?;
+        let started = usage.pending_since?;
+        let mut event = usage.event.clone();
+        if let Some(budget) = self.budget {
+            event.attempt = u16::from(budget.dispatches());
+        }
+        event.account_token_generation = token_generation;
+        Some((event, started))
+    }
 }
 
 mod dispatch;
+mod image_rejection;
 mod payload;
 mod prepare;
 
@@ -23,9 +81,10 @@ impl AuthorizedRequestError {
     /// known to be pre-send; never transparently replay an unknown outcome.
     pub(crate) fn execution_certainty(&self) -> ExecutionCertainty {
         match self {
-            Self::ProgressTimeout | Self::HeadersTimeout | Self::SendStartTimeout => {
-                ExecutionCertainty::Unknown
-            }
+            Self::ProgressTimeout
+            | Self::HeadersTimeout
+            | Self::SendStartTimeout
+            | Self::WebsocketSend => ExecutionCertainty::Unknown,
             Self::Transport(error) if !error.is_connect() => ExecutionCertainty::Unknown,
             _ => ExecutionCertainty::NotSent,
         }
@@ -44,6 +103,44 @@ use reqwest::header::AUTHORIZATION;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracked_usage_uses_dispatch_count_not_transport_attempts() {
+        let mut template = crate::gateway::test_support::test_usage_event();
+        template.attempt = 7;
+        let budget = crate::scheduler::rotation::SharedRequestBudget::for_incoming_request(3);
+        assert_eq!(budget.start_wire_attempt(), Some(1));
+        assert_eq!(budget.start_wire_attempt(), Some(2));
+        budget.start_dispatch().unwrap();
+        let started = std::time::Instant::now();
+        let dispatch = AuthorizationDispatch {
+            client_version: None,
+            identity_policy: crate::runtime::AuthorizationIdentityPolicy::PreserveUpstream,
+            turn_scope: None,
+            budget: Some(&budget),
+            lease: None,
+            usage_event: Some(DispatchUsage::tracked(&template, started)),
+        };
+
+        let (event, event_started) = dispatch.tracked_attempt(Some(3)).unwrap();
+        assert_eq!(event.attempt, 1);
+        assert_eq!(event.account_token_generation, Some(3));
+        assert_eq!(event_started, started);
+
+        let standalone = AuthorizationDispatch {
+            budget: None,
+            ..dispatch
+        };
+        let (event, _) = standalone.tracked_attempt(None).unwrap();
+        assert_eq!(event.attempt, 7);
+        assert_eq!(event.account_token_generation, None);
+
+        let observed = AuthorizationDispatch {
+            usage_event: Some(DispatchUsage::observed(&template)),
+            ..dispatch
+        };
+        assert!(observed.tracked_attempt(Some(3)).is_none());
+    }
 
     #[test]
     fn agent_turn_state_identity_ignores_signature_timestamp_but_tracks_credentials() {

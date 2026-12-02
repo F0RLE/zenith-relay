@@ -1,4 +1,4 @@
-//! Portable conversation semantics shared by the four protocol codecs.
+//! Portable conversation semantics shared by the protocol codecs.
 //! Provider-owned blocks stay in `Response::native_output`, never in text.
 
 use super::{ClientToolTarget, ToolChoice, WireApi, citations};
@@ -34,13 +34,32 @@ pub(in crate::protocol::adapter) enum Block {
         name: String,
         content: Vec<Block>,
         is_error: bool,
-        /// Client output is literal text, even when it looks like JSON. Only
-        /// native structured results and Relay-owned discovery use JSON objects.
-        raw_text: bool,
+        format: ToolResultFormat,
     },
     Reasoning(String),
     Refusal(String),
     WebSearch(super::web_search::SearchCall),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub(in crate::protocol::adapter) enum ToolResultFormat {
+    Text,
+    Parts,
+    JsonObject,
+}
+
+impl ToolResultFormat {
+    pub(super) fn content(value: &Value) -> Self {
+        if value.is_object() {
+            Self::JsonObject
+        } else if value.as_array().is_some_and(|items| {
+            items.is_empty() || items.iter().any(|item| item.get("type").is_some())
+        }) {
+            Self::Parts
+        } else {
+            Self::Text
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -84,6 +103,12 @@ pub(super) enum Reasoning {
     DynamicBudget,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReasoningDisplay {
+    Summarized,
+    Omitted,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Request {
     pub(super) origin: Option<WireApi>,
@@ -91,6 +116,10 @@ pub(super) struct Request {
     pub(super) instructions: Option<Message>,
     pub(super) messages: Vec<Message>,
     pub(super) tools: Vec<Function>,
+    /// Messages discovery uses an initial catalog item, even before a tool loads.
+    /// Loaded definitions map to discovering result IDs, which survive restored
+    /// or split portable history. Inline catalog changes use their existing owner.
+    pub(super) deferred_tools: Option<BTreeMap<String, Vec<String>>>,
     pub(super) web_search: Option<Value>,
     /// Responses tool kind, local name and namespace, keyed by upstream name.
     pub(super) client_tools: BTreeMap<String, ClientToolTarget>,
@@ -106,6 +135,7 @@ pub(super) struct Request {
     pub(super) stop: Vec<String>,
     pub(super) output_format: Option<OutputFormat>,
     pub(super) reasoning: Option<Reasoning>,
+    pub(super) reasoning_display: Option<ReasoningDisplay>,
 }
 
 #[derive(Clone, Debug, Default)]

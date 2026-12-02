@@ -36,6 +36,199 @@ fn runtime_for(wire_api: WireApi) -> GatewayRuntime {
 }
 
 #[test]
+fn captured_tool_results_only_release_the_owner_with_portable_paired_history() {
+    for (wire, output, mut request, history, call_field, portable) in [
+        (
+            WireApi::Responses,
+            json!({"item":{"type":"function_call","id":"fc_fixture","call_id":"call_fixture"}}),
+            json!({"input":[{"type":"function_call_output","call_id":"call_fixture","output":"ok"}]}),
+            json!({"type":"function_call","call_id":"call_fixture","name":"lookup","arguments":"{}"}),
+            "input",
+            true,
+        ),
+        (
+            WireApi::ChatCompletions,
+            json!({"choices":[{"delta":{"tool_calls":[{"id":"call_fixture"}]}}]}),
+            json!({"messages":[{"role":"tool","tool_call_id":"call_fixture","content":"ok"}]}),
+            json!({"role":"assistant","tool_calls":[{"id":"call_fixture"}]}),
+            "messages",
+            true,
+        ),
+        (
+            WireApi::Messages,
+            json!({"content_block":{"type":"tool_use","id":"call_fixture"}}),
+            json!({"messages":[{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"call_fixture","content":"ok"}
+            ]}]}),
+            json!({"role":"assistant","content":[{"type":"tool_use","id":"call_fixture"}]}),
+            "messages",
+            true,
+        ),
+        (
+            WireApi::Gemini,
+            json!({"candidates":[{"content":{"parts":[{"functionCall":{"id":"call_fixture"}}]}}]}),
+            json!({"contents":[{"role":"user","parts":[{"functionResponse":{"id":"call_fixture"}}]}]}),
+            json!({"role":"model","parts":[{"functionCall":{"id":"call_fixture"}}]}),
+            "contents",
+            true,
+        ),
+        (
+            WireApi::GeminiInteractions,
+            json!({"content":{"type":"function_call","id":"call_fixture"}}),
+            json!({"input":[{"type":"function_result","call_id":"call_fixture","result":[]}]}),
+            json!({"type":"function_call","id":"call_fixture"}),
+            "input",
+            false,
+        ),
+    ] {
+        let runtime = runtime_for(wire);
+        let route = |id| {
+            runtime
+                .executor_route(id, "model", &Default::default(), &[wire], false)
+                .unwrap()
+        };
+        let owner = route("source");
+        let other = route("other-source");
+        let mut capture = crate::gateway::request::ToolCallCapture::default();
+        capture.observe(&output, wire);
+        capture.bind(&runtime, "key", &owner, 10);
+
+        assert!(runtime.has_retained_continuation_route(&owner, "key", &request, 11));
+        assert!(
+            runtime
+                .validate_continuation_route(&owner, "key", &request, 11)
+                .is_ok(),
+            "{wire:?}"
+        );
+        assert!(
+            runtime
+                .validate_continuation_route(&other, "key", &request, 11)
+                .is_err(),
+            "{wire:?} must retain an unpaired result"
+        );
+        request[call_field]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, history);
+        assert_eq!(
+            runtime
+                .validate_continuation_route(&other, "key", &request, 11)
+                .is_ok(),
+            portable,
+            "{wire:?}"
+        );
+    }
+}
+
+#[test]
+fn message_thread_ownership_expires_and_rejects_changed_destinations_and_collisions() {
+    use crate::protocol::message_threads::{BETA, MessageThread, TTL_MS, VERSION};
+
+    let runtime = runtime_for(WireApi::Messages);
+    let route = |id| {
+        runtime
+            .executor_route(
+                id,
+                "model",
+                &Default::default(),
+                &[WireApi::Messages],
+                false,
+            )
+            .unwrap()
+    };
+    let mut first = route("source");
+    let mut other = route("other-source");
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "anthropic-beta",
+        reqwest::header::HeaderValue::from_static(BETA),
+    );
+    headers.insert(
+        "anthropic-version",
+        reqwest::header::HeaderValue::from_static(VERSION),
+    );
+    let create = MessageThread::parse(
+        &json!({"thread":{"type":"create"},"messages":[{"role":"user","content":"test"}]}),
+        &headers,
+        "key",
+        "model",
+    )
+    .unwrap()
+    .unwrap();
+    let reference = create.reference("msg_fixture").unwrap();
+    first.message_thread = Some(create.clone());
+    other.message_thread = Some(create);
+    runtime.bind_message_thread_response(&first, "msg_fixture", 10);
+    let owner = runtime
+        .message_thread_owner(&reference, 10 + TTL_MS - 1)
+        .unwrap();
+    assert!(runtime.message_thread_route_matches(&first, &owner));
+    let mut changed = first.clone();
+    changed.upstream_url.set_path("/other/v1/messages");
+    assert!(!runtime.message_thread_route_matches(&changed, &owner));
+    assert!(!runtime.message_thread_route_matches(&other, &owner));
+    assert!(
+        runtime
+            .message_thread_owner(&reference, 10 + TTL_MS)
+            .is_none()
+    );
+
+    runtime.bind_message_thread_response(&first, "msg_fixture", 10 + TTL_MS);
+    runtime.bind_message_thread_response(&other, "msg_fixture", 11 + TTL_MS);
+    assert!(
+        runtime
+            .message_thread_owner(&reference, 11 + TTL_MS)
+            .is_none()
+    );
+}
+
+#[test]
+fn only_the_exact_claude_messages_endpoint_has_documented_thread_support() {
+    let runtime = runtime_for(WireApi::Messages);
+    let mut route = runtime
+        .executor_route(
+            "source",
+            "model",
+            &Default::default(),
+            &[WireApi::Messages],
+            false,
+        )
+        .unwrap();
+    for (url, supported) in [
+        ("https://api.anthropic.com/v1/messages", true),
+        ("https://api.anthropic.com:8443/v1/messages", false),
+        ("https://api.anthropic.com/v1/other/messages", false),
+        (
+            "https://api.anthropic.com.example.invalid/v1/messages",
+            false,
+        ),
+    ] {
+        route.upstream_url = url.parse().unwrap();
+        assert_eq!(route.supports_message_threads(), supported, "{url}");
+    }
+    route.upstream_url = "https://api.anthropic.com/v1/messages".parse().unwrap();
+    route.route_capability = Some(crate::ModelEndpointCapability {
+        model_id: "model".into(),
+        upstream_wire_api: WireApi::Messages,
+        status: crate::CapabilityStatus::Confirmed,
+        origin: crate::CapabilityOrigin::Manual,
+        checked_at_ms: 1,
+        features: [(
+            crate::ProtocolFeature::MessageThreads,
+            crate::CapabilityStatus::Unsupported,
+        )]
+        .into(),
+        reasoning_efforts: Vec::new(),
+        token_limits: Default::default(),
+        service_tiers: None,
+    });
+    assert!(!route.supports_message_threads());
+    route.route_capability = None;
+    route.cache_write_ttl = crate::CacheWriteTtl::OneHour;
+    assert!(!route.supports_message_threads());
+}
+
+#[test]
 fn interactions_continuations_require_the_original_key_model_and_exact_route() {
     let runtime = runtime_for(WireApi::GeminiInteractions);
     let route = runtime
@@ -49,14 +242,16 @@ fn interactions_continuations_require_the_original_key_model_and_exact_route() {
         .unwrap();
     let request =
         json!({"model":"model","previous_interaction_id":"synthetic-interaction","input":"next"});
+    let response = json!({"id":"synthetic-interaction","status":"completed","outputs":[]});
+    for terminal in [
+        response.clone(),
+        json!({"event_type":"interaction.completed","interaction":response}),
+    ] {
+        interactions::bind_response(&runtime, "key", &route, false, &terminal, 10);
+        assert!(interactions::prepare(&runtime, "key", &request, 10).is_err());
+    }
     assert!(interactions::prepare(&runtime, "key", &request, 10).is_err());
-    interactions::bind_response(
-        &runtime,
-        "key",
-        &route,
-        &json!({"id":"synthetic-interaction","status":"completed","outputs":[]}),
-        10,
-    );
+    interactions::bind_response(&runtime, "key", &route, true, &response, 10);
     assert!(interactions::prepare(&runtime, "key", &request, 10).is_ok());
     assert!(interactions::prepare(&runtime, "other-key", &request, 10).is_err());
     assert!(
@@ -115,22 +310,18 @@ fn gemini_continuations_keep_the_original_owner_caller_model_and_contents() {
         10
     ));
     let mut request = original.clone();
-    let state = gemini::prepare(&runtime, "key", &request, 10).unwrap();
-    assert!(state.requires_affinity_owner);
+    let mut state = gemini::prepare(&runtime, "key", &request, 10).unwrap();
+    assert!(state.requires_owner);
     assert_eq!(
         runtime
-            .response_affinity_candidate(state.response_affinity_key.as_deref().unwrap(), 10)
+            .response_affinity_candidate(state.affinity_key.as_deref().unwrap(), 10)
             .as_deref(),
         Some("source")
     );
-    assert!(!prepare_response_owner_change(
-        &runtime,
-        "key",
-        &mut request,
-        "model",
-        true,
-        10
-    ));
+    let owner = state.clone();
+    assert!(!state.release_for_handoff(&runtime, "key", &mut request, "model", 10));
+    assert_eq!(state, owner);
+    assert_eq!(request, original);
     assert!(gemini::prepare(&runtime, "another-key", &request, 10).is_err());
     for (field, value) in [
         ("model", json!("other-model")),
@@ -372,17 +563,12 @@ fn owner_change_releases_paired_history_without_rewriting_it() {
             {"type":output_kind, "call_id":"paired", "output":"synthetic result"}
         ]});
         let original = request.clone();
-        let state = prepare_response_continuation(&runtime, "key", &mut request, 10, None).unwrap();
-        assert!(state.response_affinity_key.is_some());
-        assert!(!state.requires_affinity_owner);
-        assert!(prepare_response_owner_change(
-            &runtime,
-            "key",
-            &mut request,
-            "model",
-            state.requires_affinity_owner,
-            10,
-        ));
+        let mut state =
+            prepare_response_continuation(&runtime, "key", &mut request, 10, None).unwrap();
+        assert!(state.affinity_key.is_some());
+        assert!(!state.requires_owner);
+        assert!(state.release_for_handoff(&runtime, "key", &mut request, "model", 10));
+        assert_eq!(state, ContinuationOwnership::default());
         assert_eq!(request, original);
     }
 }
@@ -399,14 +585,14 @@ fn owner_change_cannot_release_opaque_or_unpaired_state_even_with_a_soft_flag() 
             json!({"input":[{"type":"custom_tool_call_output", "call_id":"unpaired", "output":"result"}]}),
         ] {
             let original = request.clone();
-            assert!(!prepare_response_owner_change(
-                &runtime,
-                "key",
-                &mut request,
-                "model",
+            let owner = ContinuationOwnership {
                 requires_owner,
-                10,
-            ));
+                affinity_key: Some("synthetic-owner".into()),
+                has_unpaired_tool_output: has_unpaired_responses_output(&request),
+            };
+            let mut state = owner.clone();
+            assert!(!state.release_for_handoff(&runtime, "key", &mut request, "model", 10));
+            assert_eq!(state, owner);
             assert_eq!(request, original);
         }
     }
@@ -447,14 +633,11 @@ fn owner_change_materializes_native_tool_history_without_resetting_cache_policy(
             "tools":[{"type":"function", "name":"current_tool", "parameters":{"type":"object"}}]
         });
         let original = request.clone();
-        assert!(prepare_response_owner_change(
-            &runtime,
-            "key",
-            &mut request,
-            "model",
-            true,
-            11,
-        ));
+        let mut state =
+            prepare_response_continuation(&runtime, "key", &mut request, 11, None).unwrap();
+        assert!(state.requires_owner);
+        assert!(state.release_for_handoff(&runtime, "key", &mut request, "model", 11));
+        assert_eq!(state, ContinuationOwnership::default());
         let mut expected = original;
         expected
             .as_object_mut()
@@ -516,14 +699,14 @@ fn native_owner_change_keeps_unavailable_foreign_or_unpaired_history_bound() {
     cases.sort_by_key(|(_, _, now, _)| *now);
     for (key, model, now, mut request) in cases {
         let original = request.clone();
-        assert!(!prepare_response_owner_change(
-            &runtime,
-            key,
-            &mut request,
-            model,
-            true,
-            now
-        ));
+        let owner = ContinuationOwnership {
+            requires_owner: true,
+            affinity_key: Some("synthetic-owner".into()),
+            has_unpaired_tool_output: has_unpaired_responses_output(&request),
+        };
+        let mut state = owner.clone();
+        assert!(!state.release_for_handoff(&runtime, key, &mut request, model, now));
+        assert_eq!(state, owner);
         assert_eq!(request, original);
     }
 }
@@ -540,10 +723,10 @@ fn unpaired_outputs_require_their_own_shared_owner() {
         {"type":"function_call_output", "call_id":"current", "output":"new result"}
     ]});
     let state = prepare_response_continuation(&runtime, "key", &mut request, 10, None).unwrap();
-    assert!(state.requires_affinity_owner);
+    assert!(state.requires_owner);
     assert_eq!(
         runtime
-            .response_affinity_candidate(state.response_affinity_key.as_deref().unwrap(), 10)
+            .response_affinity_candidate(state.affinity_key.as_deref().unwrap(), 10)
             .as_deref(),
         Some("other-source")
     );
@@ -551,6 +734,45 @@ fn unpaired_outputs_require_their_own_shared_owner() {
         "type":"function_call_output", "call_id":"conflicting", "output":"another result"
     }));
     assert!(prepare_response_continuation(&runtime, "key", &mut request, 10, None).is_err());
+}
+
+#[test]
+fn paired_results_prefer_the_first_known_route_but_never_override_the_predecessor() {
+    let runtime = runtime();
+    runtime.bind_tool_call_affinity("key", "first-known", "source", 10);
+    runtime.bind_tool_call_affinity("key", "last-known", "other-source", 10);
+    let mut request = json!({"input":[
+        {"type":"function_call", "call_id":"unknown"},
+        {"type":"function_call", "call_id":"first-known"},
+        {"type":"function_call", "call_id":"last-known"},
+        {"type":"function_call_output", "call_id":"unknown", "output":"synthetic"},
+        {"type":"function_call_output", "call_id":"first-known", "output":"synthetic"},
+        {"type":"function_call_output", "call_id":"last-known", "output":"synthetic"}
+    ]});
+    let state = prepare_response_continuation(&runtime, "key", &mut request, 10, None).unwrap();
+    assert_eq!(
+        state,
+        ContinuationOwnership {
+            affinity_key: runtime.tool_call_affinity_key("key", "first-known"),
+            ..Default::default()
+        }
+    );
+
+    let predecessor = "resp_synthetic_owner";
+    runtime.bind_response_affinity(Some(predecessor), "other-source", 10);
+    request["previous_response_id"] = json!(predecessor);
+    request["input"].as_array_mut().unwrap().push(json!({
+        "type":"function_call_output", "call_id":"current", "output":"synthetic"
+    }));
+    let state = prepare_response_continuation(&runtime, "key", &mut request, 10, None).unwrap();
+    assert_eq!(
+        state,
+        ContinuationOwnership {
+            affinity_key: runtime.response_affinity_key(Some(predecessor)),
+            requires_owner: true,
+            has_unpaired_tool_output: true,
+        }
+    );
 }
 
 #[test]
@@ -569,7 +791,7 @@ fn tool_schema_examples_do_not_establish_or_require_ownership() {
     request["tools"][0]["parameters"]["examples"] = request["input"].clone();
     request["input"] = json!([{"role":"user", "content":"Inspect the provided example"}]);
     let state = prepare_response_continuation(&runtime, "key", &mut request, 10, None).unwrap();
-    assert!(!state.requires_affinity_owner);
+    assert!(!state.requires_owner);
 }
 
 #[test]
@@ -584,7 +806,7 @@ fn ownership_validation_checks_tool_outputs_beyond_sixteen_items() {
     assert!(
         !prepare_response_continuation(&runtime, "key", &mut complete, 10, None)
             .unwrap()
-            .requires_affinity_owner
+            .requires_owner
     );
     input.push(json!({"type":"function_call_output", "call_id":"unknown", "output":"value"}));
     let mut incomplete = json!({"input":input});
@@ -651,6 +873,17 @@ fn stale_custom_tool_recovery_replays_and_removes_only_the_unanswered_call() {
     });
     let error = br#"{"error":{"message":"No tool output found for custom tool call ctc_stale."}}"#;
 
+    let original = request.clone();
+    assert!(!recover_stale_tool_history(
+        &runtime,
+        "other-key",
+        &mut request,
+        "model",
+        10,
+        false,
+        error,
+    ));
+    assert_eq!(request, original);
     assert!(recover_stale_tool_history(
         &runtime,
         "key",

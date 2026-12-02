@@ -4,7 +4,7 @@ use crate::error_codes;
 use crate::{
     ModelRules, WireApi,
     accounts::{AccountAuthState, AccountHealthState},
-    quota::SubscriptionStatus,
+    quota::{AccountQuotaEvidence, QuotaSnapshot, SubscriptionStatus},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +44,7 @@ impl CandidateHealth {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CandidateQuotaState {
     pub quota: CandidateQuota,
+    pub quota_limit_evidence: AccountQuotaEvidence,
     pub updated_at_ms: Option<u64>,
     pub reset_at_ms: Option<u64>,
     pub provider_credits_micro_units: Option<u64>,
@@ -52,38 +53,48 @@ pub struct CandidateQuotaState {
 }
 
 impl CandidateQuotaState {
-    pub fn from_snapshot(
-        snapshot: &crate::quota::QuotaSnapshot,
-        now_ms: u64,
-        stale_after_ms: u64,
+    pub fn from_snapshot(snapshot: &QuotaSnapshot, now_ms: u64, stale_after_ms: u64) -> Self {
+        Self::from_classified_snapshot(
+            snapshot,
+            CandidateQuota::from_snapshot(snapshot, now_ms, stale_after_ms),
+        )
+    }
+
+    pub(crate) fn from_classified_snapshot(
+        snapshot: &QuotaSnapshot,
+        quota: CandidateQuota,
     ) -> Self {
+        let credits_available = snapshot.has_usable_provider_credits();
         Self {
-            quota: CandidateQuota::from_snapshot(snapshot, now_ms, stale_after_ms),
+            quota,
+            quota_limit_evidence: AccountQuotaEvidence::from_snapshot(snapshot),
             updated_at_ms: snapshot.quota_observed_at_ms(),
             reset_at_ms: snapshot.limiting_reset_at_ms(),
             provider_credits_micro_units: snapshot
                 .available_credits_micro_units
-                .filter(|_| snapshot.has_usable_provider_credits()),
-            provider_credits_unlimited: snapshot.has_usable_provider_credits()
-                && snapshot.provider_credits_unlimited,
+                .filter(|_| credits_available),
+            provider_credits_unlimited: credits_available && snapshot.provider_credits_unlimited,
             provider_credits_observed_at_ms: snapshot.provider_credits_observed_at_ms,
         }
     }
 }
 
-/// A linked connection's observation ranks work; it never grants capacity.
+/// A linked observation can rank work or defer it at confirmed exhaustion.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CandidateQuotaReference {
     pub source_account_id: String,
     pub remaining_basis_points: u64,
     pub observed_at_ms: u64,
     pub valid_until_ms: Option<u64>,
+    pub block_when_exhausted: bool,
+    /// Provider reset of the blocking windows, independent of observation expiry.
+    pub expected_reset_at_ms: Option<u64>,
 }
 
 impl CandidateQuotaReference {
-    pub(crate) fn fresh_remaining(&self, now_ms: u64, stale_after_ms: u64) -> Option<u64> {
+    pub(crate) fn fresh_observation(&self, now_ms: u64, stale_after_ms: u64) -> Option<u64> {
         (!self.source_account_id.is_empty()
-            && (1..=10_000).contains(&self.remaining_basis_points)
+            && self.remaining_basis_points <= 10_000
             && crate::quota::observation_is_fresh(
                 Some(self.observed_at_ms),
                 now_ms,
@@ -91,6 +102,18 @@ impl CandidateQuotaReference {
             )
             && self.valid_until_ms.is_none_or(|deadline| now_ms < deadline))
         .then_some(self.remaining_basis_points)
+    }
+
+    pub(crate) fn exhaustion_wait_until(&self, now_ms: u64, stale_after_ms: u64) -> Option<u64> {
+        if !self.block_when_exhausted || self.fresh_observation(now_ms, stale_after_ms) != Some(0) {
+            return None;
+        }
+        let until_ms = self
+            .observed_at_ms
+            .saturating_add(stale_after_ms)
+            .saturating_add(1)
+            .min(self.valid_until_ms.unwrap_or(u64::MAX));
+        (until_ms > now_ms).then_some(until_ms)
     }
 }
 
@@ -171,9 +194,15 @@ pub struct RuntimeCandidate {
     pub priority: i32,
     pub weight: u32,
     pub models: BTreeSet<String>,
+    /// Direct account Images transport accepts explicit image IDs independently
+    /// of the advertised catalog. This is not model entitlement evidence.
+    #[serde(default)]
+    pub native_images: bool,
     pub model_rules: ModelRules,
     pub health: CandidateHealth,
     pub quota: CandidateQuota,
+    #[serde(default, skip_serializing_if = "AccountQuotaEvidence::is_empty")]
+    pub quota_limit_evidence: AccountQuotaEvidence,
     /// Fresh provider-reported credits are a secondary routing signal. They
     /// remain separate from percentage quota so diagnostics describe the
     /// actual rate-limit window.
@@ -190,8 +219,44 @@ pub struct RuntimeCandidate {
 }
 
 impl RuntimeCandidate {
+    pub(crate) fn configured(
+        kind: CandidateKind,
+        id: String,
+        source_id: String,
+        protocol: WireApi,
+    ) -> Self {
+        let account_id = (kind == CandidateKind::OAuthAccount).then(|| id.clone());
+        Self {
+            id,
+            kind,
+            source_id,
+            account_id,
+            protocol,
+            model_protocols: BTreeMap::new(),
+            enabled: true,
+            draining: false,
+            priority: 0,
+            weight: 1,
+            models: BTreeSet::new(),
+            native_images: false,
+            model_rules: ModelRules::default(),
+            health: CandidateHealth::Healthy,
+            quota: CandidateQuota::Unknown,
+            quota_limit_evidence: Default::default(),
+            provider_credits_micro_units: None,
+            provider_credits_unlimited: false,
+            provider_credits_observed_at_ms: None,
+            quota_updated_at_ms: None,
+            quota_reset_at_ms: None,
+            cooldowns: BTreeMap::new(),
+            last_used_at: None,
+            secret_available: true,
+        }
+    }
+
     pub(crate) fn set_quota_state(&mut self, state: CandidateQuotaState) {
         self.quota = state.quota;
+        self.quota_limit_evidence = state.quota_limit_evidence;
         self.quota_updated_at_ms = state.updated_at_ms;
         self.quota_reset_at_ms = state.reset_at_ms;
         self.provider_credits_micro_units = state.provider_credits_micro_units;
@@ -245,20 +310,64 @@ impl RuntimeCandidate {
         allowed_protocols: &[WireApi],
         scope: &CandidateScope,
     ) -> bool {
-        self.enabled
-            && !self.draining
-            && self.secret_available
-            && self.supports_protocol(model, allowed_protocols)
-            && self.supports_model(model)
-            && self.model_rules.allows(model)
-            && scope.includes(self)
-            && scope.model_rules.allows(model)
+        self.configuration_block(model, allowed_protocols, scope)
+            .is_none()
+    }
+
+    pub(crate) fn configuration_block(
+        &self,
+        model: &str,
+        allowed_protocols: &[WireApi],
+        scope: &CandidateScope,
+    ) -> Option<super::rotation::RotationConfigurationBlock> {
+        use super::rotation::RotationConfigurationBlock as Block;
+        if !self.enabled {
+            return Some(Block::Disabled);
+        }
+        if self.draining {
+            return Some(Block::Draining);
+        }
+        if !self.secret_available {
+            return Some(Block::SecretMissing);
+        }
+        if let Some(block) = self.model_configuration_block(model, allowed_protocols) {
+            return Some(block);
+        }
+        if !scope.includes(self) {
+            return Some(Block::Scope);
+        }
+        if !scope.model_rules.allows(model) {
+            return Some(Block::ScopeModelRule);
+        }
+        None
+    }
+
+    pub(super) fn model_configuration_block(
+        &self,
+        model: &str,
+        allowed_protocols: &[WireApi],
+    ) -> Option<super::rotation::RotationConfigurationBlock> {
+        use super::rotation::RotationConfigurationBlock as Block;
+        if !self.supports_protocol(model, allowed_protocols) {
+            return Some(Block::ProtocolUnsupported);
+        }
+        if !self.supports_model(model) {
+            return Some(Block::ModelUnsupported);
+        }
+        if !self.model_rules.allows(model) {
+            return Some(Block::ModelRule);
+        }
+        None
     }
 
     pub(crate) fn supports_model(&self, model: &str) -> bool {
         // Catalog/snapshot callers already have the exact saved spelling.
         // Use the set index before the compatibility case-insensitive scan.
         self.models.contains(model)
+            || (self.kind == CandidateKind::OAuthAccount
+                && self.native_images
+                && crate::is_valid_model_id(model)
+                && crate::runtime::is_image_model_id(model))
             || self
                 .models
                 .iter()
@@ -277,7 +386,9 @@ impl RuntimeCandidate {
         allowed.contains(&self.protocol)
             || (self.kind == CandidateKind::OAuthAccount
                 && self.protocol == WireApi::Responses
-                && !allowed.is_empty())
+                && allowed
+                    .iter()
+                    .any(|client| crate::SourceAdapter::between(*client, self.protocol).is_some()))
     }
 }
 

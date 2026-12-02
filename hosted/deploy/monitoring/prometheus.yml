@@ -1,0 +1,43 @@
+global:
+  scrape_interval: 15s
+  scrape_timeout: 5s
+  evaluation_interval: 15s
+  external_labels:
+    relay_monitor: relay-installation
+
+rule_files: [alerts.yml]
+
+storage:
+  tsdb:
+    retention:
+      time: 7d
+      size: 128MB
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['127.0.0.1:9093']
+
+scrape_configs:
+  - job_name: relay_hosted_edge
+    metrics_path: /probe
+    sample_limit: 8
+    body_size_limit: 64KiB
+    static_configs:
+      - targets: ['https://relay.example.invalid/']
+        labels:
+          instance: site
+          __param_module: relay_site
+      - targets: ['https://relay.example.invalid/api/hosted/v1/public/config']
+        labels:
+          instance: control
+          __param_module: relay_control
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - target_label: __address__
+        replacement: '127.0.0.1:9115'
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        action: keep
+        regex: 'probe_(success|duration_seconds|http_status_code|ssl_earliest_cert_expiry)'

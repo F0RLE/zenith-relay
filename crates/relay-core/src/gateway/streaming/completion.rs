@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use super::upstream_usage::UpstreamUsage;
 use super::*;
+use crate::gateway::terminal::settle_successful_attempt;
 use crate::runtime::CandidateLease;
 use axum::http::HeaderMap;
 use serde_json::Value;
@@ -9,6 +10,7 @@ use serde_json::Value;
 pub(super) struct StreamCompletionSettlement {
     pub(super) discovery_progress:
         Option<Arc<Mutex<super::basis_points::discovery::DiscoveryProgress>>>,
+    pub(super) block_degraded_at_open: bool,
     // Keep the request-local comparison alive until terminal usage is emitted.
     pub(super) _cache_context_observation:
         Option<crate::runtime::cache_context::CacheContextObservation>,
@@ -22,12 +24,29 @@ pub(super) struct StreamCompletionSettlement {
     pub(super) prompt_affinity: Option<String>,
     pub(super) uses_response_affinity: bool,
     pub(super) native_response: Option<Arc<Mutex<Option<Value>>>>,
-    pub(super) tool_call_capture: Arc<Mutex<crate::gateway::request::ToolCallCapture>>,
+    pub(super) tool_call_capture: Option<Arc<Mutex<crate::gateway::request::ToolCallCapture>>>,
     pub(super) native_template: Value,
     pub(super) local_key: String,
+    pub(super) store_native_interaction: bool,
 }
 
 impl StreamCompletionSettlement {
+    pub(super) fn observe_interaction(&self, payload: &Value) {
+        crate::gateway::continuation::interactions::bind_response(
+            &self.runtime,
+            &self.local_key,
+            &self.route,
+            self.store_native_interaction,
+            payload,
+            now_ms(),
+        );
+    }
+
+    pub(super) fn discovery_expected_model(&self) -> Option<&str> {
+        (self.block_degraded_at_open || self.runtime.block_degraded_routes_enabled())
+            .then_some(self.route.source_model.as_str())
+    }
+
     pub(super) fn settle(
         &self,
         event: &mut crate::UsageEvent,
@@ -35,7 +54,9 @@ impl StreamCompletionSettlement {
         mut hint: crate::gateway::errors::RateLimitBodyHint,
     ) {
         if let Some(capture) = &self.upstream_usage {
-            crate::poison::mutex(capture).apply_to(event);
+            let capture = crate::poison::mutex(capture);
+            capture.apply_to(event);
+            capture.apply_failure(event, &mut hint);
         }
         let mut discovery_headers = None;
         if let Some(progress) = &self.discovery_progress {
@@ -56,15 +77,16 @@ impl StreamCompletionSettlement {
                 .as_mut()
                 .and_then(|routing| routing.transport.as_mut())
             {
+                if let Some(socket) = &progress.socket {
+                    socket.observe(transport);
+                }
                 transport
                     .request_payload
                     .clone_from(&progress.request_payload);
             }
             discovery_headers.clone_from(&progress.headers);
             // Canonical client errors omit the original provider's retry fields.
-            hint.retry_after_ms = hint
-                .retry_after_ms
-                .max(progress.cooldown_hint.retry_after_ms);
+            hint.merge_retry_clocks(&progress.cooldown_hint);
             hint.global |= progress.cooldown_hint.global;
             if let Some(details) = &progress.upstream_error {
                 event.upstream_error = Some(details.clone());
@@ -85,25 +107,14 @@ impl StreamCompletionSettlement {
                 now_ms(),
             );
         }
-        if event.success
-            && self.route.client_wire_api == crate::WireApi::GeminiInteractions
-            && self.route.adapter.is_passthrough()
-            && let Some(shared) = &self.native_response
-            && let Some(response) = crate::poison::mutex(shared).take()
+        if self.route.message_thread.is_some()
+            && let Some(id) = response_id
         {
-            crate::gateway::continuation::interactions::bind_response(
-                &self.runtime,
-                &self.local_key,
-                &self.route,
-                &response,
-                now_ms(),
-            );
+            self.runtime
+                .bind_message_thread_response(&self.route, id, now_ms());
         }
         if event.success {
-            let recovered = self
-                .lease
-                .settle_rotation_success_with_latency(now_ms(), event.ttft_ms);
-            event.consecutive_failures = recovered.then_some(0);
+            settle_successful_attempt(&self.lease, event);
         } else {
             // This callback belongs to an already returned response body.
             // A terminal failure may affect health, but can never replay it.
@@ -151,15 +162,17 @@ impl StreamCompletionSettlement {
         // delivered bytes to the client, but it must not warm affinity or
         // reset the selected slot's failure state.
         if event.success {
-            crate::poison::mutex(&self.tool_call_capture).bind(
-                &self.runtime,
-                &self.local_key,
-                &self.route,
-                now_ms(),
-            );
-            self.runtime.bind_prompt_affinity(
+            if let Some(capture) = &self.tool_call_capture {
+                crate::poison::mutex(capture).bind(
+                    &self.runtime,
+                    &self.local_key,
+                    &self.route,
+                    now_ms(),
+                );
+            }
+            self.runtime.bind_prompt_affinity_for_lease(
                 self.prompt_affinity.as_deref(),
-                &self.candidate_id,
+                &self.lease,
                 now_ms(),
             );
             if self.uses_response_affinity {
@@ -172,7 +185,7 @@ impl StreamCompletionSettlement {
                 for call_id in response_tool_call_ids(&native_response_payload) {
                     self.runtime.bind_tool_call_route_affinity(
                         &self.local_key,
-                        &call_id,
+                        call_id,
                         &self.route,
                         now_ms(),
                     );

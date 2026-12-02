@@ -1,0 +1,13 @@
+.hosted-app .catalog-choice { min-width: 0; max-width: 100%; }
+.hosted-app .catalog-choice-buttons { display: inline-flex; align-items: stretch; max-width: 100%; gap: 2px; padding: 3px; border-radius: 9px; background: var(--subtle); }
+.hosted-app .catalog-choice-buttons button { min-width: 0; min-height: 28px; padding: 4px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--secondary); font: inherit; font-size: 11px; line-height: 18px; font-weight: 500; overflow-wrap: anywhere; cursor: pointer; transition: background-color 140ms ease, color 140ms ease; }
+.hosted-app .catalog-choice-buttons button:is(:hover, [aria-pressed="true"]) { background: var(--accent-soft); color: var(--accent); }
+.hosted-app .catalog-choice-buttons button:focus-visible { background: var(--accent-soft); color: var(--accent); }
+.hosted-app .catalog-static-choice { color: var(--secondary); font-size: 11px; overflow-wrap: anywhere; }
+.hosted-app .catalog-price-schedule { display: block; margin-block-start: 4px; color: var(--secondary); font-size: 11px; font-weight: 450; line-height: 1.45; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+@media (max-width: 639px), (pointer: coarse) {
+  .hosted-app .catalog-choice-buttons button { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hosted-app .catalog-choice-buttons button { transition: none; }
+}

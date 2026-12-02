@@ -1,5 +1,53 @@
 use super::*;
 
+pub(super) fn assert_local_continuation_rejection(events: &[UsageEvent]) {
+    assert_local_continuation_rejection_transport(events, zenith_relay_core::UsageTransport::Http);
+}
+
+pub(super) fn assert_local_continuation_rejection_transport(
+    events: &[UsageEvent],
+    transport: zenith_relay_core::UsageTransport,
+) {
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert!(!event.success);
+    assert_eq!(event.http_status, 409);
+    assert_eq!(event.attempt, 0);
+    assert_eq!(event.source_id, "relay");
+    assert_eq!(event.transport, transport);
+    assert_eq!(event.wire_api, WireApi::Responses);
+    assert_eq!(event.requested_model.as_deref(), Some(MODEL));
+    assert_eq!(
+        event.error_category.as_deref(),
+        Some("response_continuation_unavailable")
+    );
+    assert!(event.candidate_id.is_none());
+    assert!(event.account_id.is_none());
+    assert!(event.account_token_generation.is_none());
+    assert!(event.routing.is_none());
+    assert!(event.input_tokens.is_none());
+    assert!(event.cached_input_tokens.is_none());
+    assert!(event.output_tokens.is_none());
+    assert!(event.total_tokens.is_none());
+    assert!(event.cooldown_scope.is_none());
+    assert!(event.retry_at_ms.is_none());
+    assert!(event.consecutive_failures.is_none());
+    let details = serde_json::to_string(&event.upstream_error).unwrap();
+    assert!(details.contains("relay_continuation"));
+    for private_value in [
+        "response-from-before-restart",
+        "orphaned-response",
+        "response-created-by-old-model",
+        "response-created-by-previous-model",
+        "ctc_stale_tool",
+        "toolu_stale_tool",
+        "Get-ChildItem",
+        "call_1",
+    ] {
+        assert!(!details.contains(private_value));
+    }
+}
+
 #[tokio::test]
 async fn unknown_http_response_owner_is_rejected_before_candidate_selection() {
     let (wrong_upstream, wrong_state) = spawn_upstream(vec![Reply::Json(
@@ -49,7 +97,7 @@ async fn unknown_http_response_owner_is_rejected_before_candidate_selection() {
     assert!(wrong_state.requests.lock().unwrap().is_empty());
     assert!(owner_state.requests.lock().unwrap().is_empty());
     let events = events.lock().unwrap();
-    assert!(events.is_empty());
+    assert_local_continuation_rejection(&events);
 }
 
 #[tokio::test]
@@ -98,7 +146,7 @@ async fn unknown_http_response_owner_never_reaches_an_arbitrary_candidate() {
     assert!(wrong_state.requests.lock().unwrap().is_empty());
     assert!(owner_state.requests.lock().unwrap().is_empty());
     let events = events.lock().unwrap();
-    assert!(events.is_empty());
+    assert_local_continuation_rejection(&events);
 }
 
 #[tokio::test]
@@ -143,7 +191,7 @@ async fn orphaned_http_response_is_rejected_without_materialized_history() {
     assert_eq!(body["error"]["code"], "response_continuation_unavailable");
     assert!(state.requests.lock().unwrap().is_empty());
     let events = events.lock().unwrap();
-    assert!(events.is_empty());
+    assert_local_continuation_rejection(&events);
 }
 
 #[tokio::test]
@@ -198,7 +246,7 @@ async fn opaque_http_continuation_is_rejected_before_model_switch() {
     assert!(old_state.requests.lock().unwrap().is_empty());
     assert!(new_state.requests.lock().unwrap().is_empty());
     let events = events.lock().unwrap();
-    assert!(events.is_empty());
+    assert_local_continuation_rejection(&events);
 }
 
 #[tokio::test]
@@ -291,7 +339,11 @@ async fn assert_opaque_continuation_is_rejected(path: &str) {
     assert!(recovered_state.requests.lock().unwrap().is_empty());
 
     let events = events.lock().unwrap();
-    assert!(events.is_empty());
+    assert_local_continuation_rejection(&events);
+    assert_eq!(
+        events[0].resolved_model.as_deref(),
+        (path == "/v1/responses/compact").then_some(MODEL)
+    );
 }
 
 #[tokio::test]
@@ -350,7 +402,7 @@ async fn opaque_custom_tool_history_is_rejected_before_upstream_selection() {
     assert!(state.requests.lock().unwrap().is_empty());
 
     let events = events.lock().unwrap();
-    assert!(events.is_empty());
+    assert_local_continuation_rejection(&events);
 }
 
 #[tokio::test]
@@ -395,7 +447,7 @@ async fn orphaned_http_tool_output_is_rejected_before_upstream_selection() {
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["error"]["code"], "response_continuation_unavailable");
     assert!(state.requests.lock().unwrap().is_empty());
-    assert!(events.lock().unwrap().is_empty());
+    assert_local_continuation_rejection(&events.lock().unwrap());
 }
 
 #[tokio::test]
@@ -480,15 +532,20 @@ async fn compact_missing_owned_response_never_sends_opaque_id_to_another_account
 
 #[tokio::test]
 async fn stale_http_response_affinity_resets_before_quota_routing() {
-    assert_stale_http_continuation(false).await;
+    assert_stale_http_continuation(false, false).await;
+}
+
+#[tokio::test]
+async fn stale_http_buffered_sse_response_replays_before_output() {
+    assert_stale_http_continuation(true, false).await;
 }
 
 #[tokio::test]
 async fn stale_http_sse_response_replays_before_output() {
-    assert_stale_http_continuation(true).await;
+    assert_stale_http_continuation(true, true).await;
 }
 
-async fn assert_stale_http_continuation(sse_failure: bool) {
+async fn assert_stale_http_continuation(sse_failure: bool, client_stream: bool) {
     let (fallback_upstream, fallback_state) =
         spawn_upstream(vec![success_reply("fallback-response")]).await;
     let (owner_upstream, owner_state) = spawn_upstream(vec![
@@ -505,7 +562,11 @@ async fn assert_stale_http_continuation(sse_failure: bool) {
                 "code": "previous_response_not_found"
             }}),
         ) },
-        success_reply("recovered-response"),
+        if client_stream {
+            successful_sse_reply()
+        } else {
+            success_reply("recovered-response")
+        },
     ])
     .await;
     let authority = Arc::new(TokenAuthority::new(4).unwrap());
@@ -543,23 +604,35 @@ async fn assert_stale_http_continuation(sse_failure: bool) {
         .unwrap();
     assert_eq!(first["id"], "stale-response");
 
-    let recovered: Value = client
+    let recovered = client
         .post(format!("{}/v1/responses", gateway.base_url))
         .bearer_auth(LOCAL_KEY)
         .json(&json!({
             "model": MODEL,
             "input": "continue after stale binding",
-            "previous_response_id": first["id"]
+            "previous_response_id": first["id"],
+            "stream": client_stream
         }))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    assert_eq!(recovered["id"], "recovered-response");
+    assert_eq!(recovered.status(), StatusCode::OK);
+    if client_stream {
+        assert_eq!(
+            header(recovered.headers(), "content-type").as_deref(),
+            Some("text/event-stream")
+        );
+        let body = recovered.text().await.unwrap();
+        assert!(body.contains("\"delta\":\"ok\""));
+        assert!(body.contains("response.completed"));
+        assert!(!body.contains("response.failed"));
+    } else {
+        let body: Value = recovered.json().await.unwrap();
+        assert_eq!(body["id"], "recovered-response");
+    }
     let requests = owner_state.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].body["previous_response_id"], first["id"]);
     assert!(requests[2].body.get("previous_response_id").is_none());
     assert_eq!(requests[2].body["input"][0]["content"][0]["text"], "start");
     assert_eq!(
@@ -571,6 +644,7 @@ async fn assert_stale_http_continuation(sse_failure: bool) {
     let events = events.lock().unwrap();
     assert_eq!(events.len(), 3);
     assert!(events[0].success);
+    assert_eq!(events[1].request_id, events[2].request_id);
     assert_eq!(
         events[1].error_category.as_deref(),
         Some("response_affinity_miss")

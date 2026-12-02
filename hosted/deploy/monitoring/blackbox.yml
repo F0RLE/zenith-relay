@@ -1,0 +1,32 @@
+modules:
+  relay_site:
+    prober: http
+    timeout: 4s
+    http: &relay_https
+      method: GET
+      valid_status_codes: [200]
+      follow_redirects: false
+      fail_if_not_ssl: true
+      preferred_ip_protocol: ip4
+      body_size_limit: 256KiB
+      fail_if_header_not_matches:
+        - header: Content-Type
+          regexp: '(?i)^text/html( *;|$)'
+      fail_if_body_not_matches_regexp: ['(?i)<html[ >]']
+
+  relay_control:
+    prober: http
+    timeout: 4s
+    http:
+      <<: *relay_https
+      body_size_limit: 16KiB
+      fail_if_header_not_matches:
+        - header: Content-Type
+          regexp: '(?i)^application/json( *;|$)'
+      fail_if_body_not_matches_regexp: []
+      fail_if_body_json_not_matches_cel: >-
+        type(body) == map && has(body.meta) &&
+        type(body.meta) == map && has(body.meta.api_version) &&
+        body.meta.api_version == "1" &&
+        has(body.data) && type(body.data) == map &&
+        has(body.data.registration_open) && type(body.data.registration_open) == bool

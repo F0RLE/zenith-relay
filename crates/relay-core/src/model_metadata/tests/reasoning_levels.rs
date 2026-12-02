@@ -142,7 +142,8 @@ fn complete_scoped_effort_enum_wins_over_partial_litellm_flags() {
         Some(details),
         None,
         Some(litellm),
-    );
+    )
+    .unwrap();
     let metadata = catalog(&merged.to_string());
     assert_eq!(
         metadata.reasoning_levels_for("provider/synthetic"),
@@ -229,7 +230,8 @@ fn scalar_effort_is_not_an_exhaustive_enum() {
         Some(details),
         None,
         Some(litellm),
-    );
+    )
+    .unwrap();
     assert_eq!(
         catalog(&merged.to_string()).reasoning_levels_for("provider/synthetic"),
         ["low", "medium", "high"]
@@ -291,10 +293,9 @@ fn parses_reasoning_method_and_filters_unrecognized_efforts() {
         "supported_parameters": ["reasoning"]
     }]});
     let catalog = ModelMetadataCatalog::from_metadata_payload(
-        &enrich_reasoning_metadata(&models, Some(&openrouter), None),
+        enrich_reasoning_metadata(&models, Some(&openrouter), None),
         None,
-        None,
-        false,
+        &Default::default(),
     )
     .unwrap();
     let capabilities = catalog.capabilities_for("openrouter/provider/model");
@@ -370,7 +371,8 @@ fn enriches_models_dev_records_from_nested_api_details() {
         Some(details),
         None,
         None,
-    );
+    )
+    .unwrap();
     assert_eq!(
         merged["xai/grok-4.6"]["reasoning_effort_levels"],
         serde_json::json!(["low", "medium", "high", "xhigh"])
@@ -407,7 +409,8 @@ fn preserves_details_reasoning_levels_when_options_describe_another_control() {
         Some(details),
         None,
         None,
-    );
+    )
+    .unwrap();
 
     assert_eq!(
         merged["vendor/model"]["reasoning_effort_levels"],
@@ -427,10 +430,9 @@ fn recognizes_litellm_camel_case_effort_flags_without_openrouter() {
         "supportsMaxReasoningEffort": false
     }});
     let catalog = ModelMetadataCatalog::from_metadata_payload(
-        &enrich_reasoning_metadata(&models, None, Some(&litellm)),
+        enrich_reasoning_metadata(&models, None, Some(&litellm)),
         None,
-        None,
-        false,
+        &Default::default(),
     )
     .unwrap();
     let capabilities = catalog.capabilities_for("provider/model");
@@ -470,10 +472,9 @@ fn matches_decimal_and_dashed_model_versions_before_litellm_fallback() {
     });
 
     let catalog = ModelMetadataCatalog::from_metadata_payload(
-        &enrich_reasoning_metadata(&models, Some(&openrouter), Some(&litellm)),
+        enrich_reasoning_metadata(&models, Some(&openrouter), Some(&litellm)),
         None,
-        None,
-        false,
+        &Default::default(),
     )
     .unwrap();
 

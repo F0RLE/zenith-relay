@@ -1,0 +1,175 @@
+import { expect } from "@playwright/test";
+import { join } from "node:path";
+import { fixtureExists, readFixture, writeFixture } from "../../test-support/files.mjs";
+import { ownerAssertion, recentOwnerConfirmation } from "./owner-session.mjs";
+
+export async function checkSourceCopy(page, origin, exchange) {
+  const wait = name => expect.poll(() => fixtureExists(exchange, name), { timeout: 25000 }).toBe(true);
+  const notify = name => writeFixture(exchange, name);
+  const api = "/api/hosted/v1";
+  await expect.poll(() => page.evaluate(async path => {
+    try { return (await fetch(path)).status; } catch { return 0; }
+  }, api + "/public/config"), { timeout: 15000 }).toBe(200);
+  const sources = "/admin/connections?tab=api";
+  await page.goto(origin + sources);
+  const login = new URL(page.url());
+  expect(login.pathname).toBe("/admin/login");
+  expect(login.searchParams.get("return")).toBe(sources);
+  await page.getByRole("button", { name: "Sign in with a passkey" }).click();
+  await expect(page).toHaveURL(origin + sources);
+  await expect(page.getByRole("button", { name: "API sources", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "Desktop", exact: true }).click();
+  await page.getByText("Desktop source copy", { exact: true }).click();
+  notify("owner-ready");
+  await wait("review");
+  const code = readFixture(exchange, "review");
+  const input = page.getByLabel("Review code from Desktop", { exact: true });
+  const form = input.locator("xpath=ancestor::form");
+  const sent = [];
+  const watch = r => { if (r.url().includes("/admin/source-copy") || r.url().includes("/transfer/")) sent.push(r.method()); };
+  page.on("request", watch);
+  await form.locator('input[type="file"]').setInputFiles({ name: "accounts.json", mimeType: "application/json", buffer: Buffer.from("{}") });
+  await expect(page.getByRole("alert")).toContainText(".txt");
+  await expect(form.getByRole("button", { name: "Review source" })).toBeDisabled();
+  await form.evaluate((node, code) => {
+    const files = new DataTransfer();
+    files.items.add(new File([code + "\r\n"], "desktop-copy.txt", { type: "text/plain" }));
+    node.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: files }));
+  }, code);
+  await expect.poll(async () => (await input.inputValue()) === code).toBe(true);
+  page.off("request", watch);
+  expect(sent).toEqual([]);
+  const root = origin + api;
+  const path = root + "/admin/source-copy", options = path + "/options", cancel = path + "/cancel";
+  const batch = path + "/batch";
+  const verify = root + "/admin/desktop/confirmations/";
+  const overview = root + "/admin/overview", http = page.request;
+  const read = async client => (await (await client.get(overview)).json()).data;
+  const csrf = (await read(http)).csrf_token;
+  const post = (url, data, client = http, token = csrf) =>
+    client.post(url, { headers: { Origin: origin, "X-Relay-CSRF": token }, data });
+  const preview = page.waitForResponse(r => r.url() === path && r.status() === 200);
+  await page.getByRole("button", { name: "Review source" }).click();
+  const reviewed = (await (await preview).json()).data;
+  expect(reviewed.state).toBe("awaiting_approval");
+  expect(reviewed.device_revision).toBe("2");
+  await expect(page.getByText("Synthetic copied source", { exact: true })).toBeVisible();
+  await expect(page.getByText("Device: Copy fixture")).toBeVisible();
+  await expect(page.getByText(/Authentication included/)).toBeVisible();
+
+  const command = { code, operation_id: reviewed.plan.operation_id, expected_device_revision: reviewed.device_revision };
+  expect((await post(path, { code, approve: true })).status()).toBe(400);
+  expect((await post(options, { ...command, expected_device_revision: "1" })).status()).toBe(409);
+  expect((await post(options, { ...command, operation_id: crypto.randomUUID() })).status()).toBe(400);
+  expect((await post(cancel, command)).status()).toBe(409);
+
+  const secondary = await page.context().browser().newContext();
+  try {
+    const signIn = root + "/auth/admin/sign-in";
+    const login = await secondary.request.post(signIn + "/options", { headers: { Origin: origin } });
+    expect(login.status()).toBe(200);
+    const assertion = await ownerAssertion(page, (await login.json()).data);
+    const authorized = await secondary.request.post(signIn + "/verify", { headers: { Origin: origin }, data: assertion });
+    expect(authorized.status()).toBe(200);
+    const otherCsrf = (await read(secondary.request)).csrf_token;
+    expect(otherCsrf).not.toBe(csrf);
+    const exact = await recentOwnerConfirmation(await post(options, command));
+    const confirmation = `${verify}${exact.confirmation_id}/verify`;
+    const digest = JSON.parse(Buffer.from(code.slice("copy1.".length), "hex").toString());
+    digest.plan.label = "Changed source";
+    const foreign = await post(confirmation, {}, secondary.request, otherCsrf);
+    expect(foreign.status()).toBe(409);
+    expect((await foreign.json()).error.code).toBe("owner_confirmation_expired");
+    const wrong = await post(confirmation, { command: { ...command, code: "copy1." + Buffer.from(JSON.stringify(digest)).toString("hex") } });
+    expect(wrong.status()).toBe(400);
+    expect((await wrong.json()).error.code).toBe("owner_totp_invalid");
+    const readOnly = await post(path, { code });
+    expect((await readOnly.json()).data.state).toBe("awaiting_approval");
+  } finally { await secondary.close(); }
+
+  const approve = page.getByRole("button", { name: "Approve one copy" });
+  await page.route(`${verify}*/verify`, async route => {
+    expect(route.request().postDataJSON()).toEqual({});
+    const response = await route.fetch();
+    expect(response.status()).toBe(200);
+    expect((await response.json()).data).toEqual({ operation_id: command.operation_id, applied: true });
+    await response.dispose();
+    await route.abort("failed");
+  }, { times: 1 });
+  await approve.click();
+  await expect(page.getByRole("alert")).toHaveText("The server did not confirm the result. Retry the same review.");
+  const acknowledged = page.waitForResponse(r => r.url() === options);
+  await approve.click();
+  const receipt = await acknowledged;
+  expect(receipt.request().postDataJSON()).toEqual(command);
+  expect((await receipt.json()).data).toEqual({ operation_id: command.operation_id, applied: true });
+  expect((await read(http)).csrf_token).toBe(csrf);
+  await expect(page.getByRole("status").filter({ hasText: "Approved for 10 minutes" })).toBeVisible();
+  notify("approved");
+  await wait("committed");
+  const cancelApproval = page.getByRole("button", { name: "Cancel approval", exact: true });
+  await cancelApproval.click();
+  await expect(page.getByRole("status").filter({ hasText: "Saved outside the pool." })).toBeVisible();
+
+  await page.getByRole("button", { name: "Clear review" }).click();
+  await wait("review-cancel");
+  const secondCode = readFixture(exchange, "review-cancel");
+  const conflictCode = readFixture(exchange, "review-conflict");
+  const editCode = (raw, edit) => {
+    const body = JSON.parse(Buffer.from(raw.slice("copy1.".length), "hex").toString());
+    edit(body.plan);
+    return "copy1." + Buffer.from(JSON.stringify(body)).toString("hex");
+  };
+  expect((await post(batch, { codes: [code, code] })).status()).toBe(400);
+  expect((await post(batch, { codes: [code, conflictCode] })).status()).toBe(400);
+  expect((await post(batch, { codes: [code, editCode(secondCode, p => p.device_id = crypto.randomUUID())] })).status()).toBe(400);
+  expect((await post(batch, { codes: [code, secondCode] }, http, "invalid-csrf")).status()).toBe(403);
+  const saved = (await (await post(batch, { codes: [code, secondCode] })).json()).data.items;
+  expect(saved.map(row => row.state)).toEqual(["committed", "awaiting_approval"]);
+
+  await input.fill(`${conflictCode}\n${secondCode}`);
+  const secondPreview = page.waitForResponse(r => r.url() === batch && r.status() === 200);
+  await page.getByRole("button", { name: "Review sources" }).click();
+  const mixed = (await (await secondPreview).json()).data.items;
+  const [blocked, second] = mixed;
+  expect(blocked.state).toBe("conflict");
+  expect(second.state).toBe("awaiting_approval");
+  expect(mixed.map(row => row.plan.label)).toEqual(["Synthetic conflicting source", "Synthetic cancelled source"]);
+  expect(JSON.stringify(mixed)).not.toMatch(/fixture-password|fixture-provider-copy-key|commitment|verifier/);
+  const panel = page.getByRole("dialog", { name: "Desktop" });
+  const blockedRow = panel.getByRole("listitem", { name: blocked.plan.label });
+  const secondRow = panel.getByRole("listitem", { name: second.plan.label });
+  await expect(blockedRow.getByRole("status")).toContainText("already exists");
+  await expect(blockedRow.getByRole("button")).toHaveCount(0);
+  await expect(secondRow.getByText(/Shared proxy/)).toBeVisible();
+  notify("batch-reviewed");
+  await wait("batch-checked");
+  const shots = process.env.RELAY_TEST_OWNER_SCREENSHOT_DIR;
+  if (shots) await panel.screenshot({ path: join(shots, "owner-copy-batch-wide.png") });
+  await page.setViewportSize({ width: 320, height: 760 });
+  expect(await panel.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+  if (shots) await panel.screenshot({ path: join(shots, "owner-copy-batch-narrow.png") });
+  const secondCommand = { code: secondCode, operation_id: second.plan.operation_id, expected_device_revision: second.device_revision };
+  await secondRow.getByRole("button", { name: "Approve one copy" }).click();
+  const cancelSecond = secondRow.getByRole("button", { name: "Cancel approval" });
+  await expect(cancelSecond).toBeVisible();
+  expect((await post(cancel, secondCommand, http, "invalid-csrf")).status()).toBe(403);
+  expect((await post(cancel, { ...secondCommand, expected_device_revision: "1" })).status()).toBe(409);
+  const bounds = await cancelSecond.boundingBox();
+  expect(bounds.x).toBeGreaterThanOrEqual(0);
+  expect(bounds.x + bounds.width).toBeLessThanOrEqual(320);
+  await cancelSecond.click();
+  await expect(secondRow.getByRole("status")).toHaveText("Approval cancelled");
+  await expect(cancelSecond).toHaveCount(0);
+  await expect(blockedRow.getByRole("status")).toContainText("already exists");
+  const repeated = await post(cancel, secondCommand);
+  expect((await repeated.json()).data).toEqual({ state: "cancelled", operation_id: secondCommand.operation_id });
+  expect((await post(options, secondCommand)).status()).toBe(409);
+  expect((await (await post(path, { code: secondCode })).json()).data.state).toBe("cancelled");
+  notify("cancelled");
+  await panel.getByRole("button", { name: "Close", exact: true }).click();
+  const card = page.getByRole("article", { name: "Synthetic copied source", exact: true });
+  await expect(card.getByText("Proxy assigned", { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await expect(card).toBeVisible();
+}

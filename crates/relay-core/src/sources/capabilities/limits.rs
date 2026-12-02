@@ -53,21 +53,39 @@ impl ModelTokenLimits {
         *self == Self::default()
     }
 
-    /// The first ingestion stage may fill unknown reference limits or narrow
-    /// them, but cannot enlarge a known maximum or mutate the shared catalog.
-    pub(crate) fn constrain(self, capabilities: &mut ModelCapabilities) {
-        let limits = self.validated();
+    /// Fill unknown numeric limits or narrow existing ceilings without granting
+    /// endpoint or feature support. The caller supplies the exact owning scope.
+    pub fn constrain(self, capabilities: &mut ModelCapabilities) {
+        let limits = capabilities.token_limits().constrained_by(self);
+        capabilities.context_limit = limits.context;
+        capabilities.input_limit = limits.input;
+        capabilities.output_limit = limits.output;
+    }
+
+    /// Narrow these limits by a separate set of validated ceilings.
+    pub fn constrained_by(self, ceilings: Self) -> Self {
+        let mut limits = self.minimum_known(ceilings.validated());
+        if let Some(context) = limits.context {
+            limits.input = limits.input.map(|limit| limit.min(context));
+            limits.output = limits.output.map(|limit| limit.min(context));
+        }
+        limits
+    }
+
+    /// Intersect numeric evidence component-wise before applying context
+    /// policy to combined limits that may come from different routes.
+    pub(crate) fn minimum_known(self, other: Self) -> Self {
         let minimum = |left: Option<u64>, right: Option<u64>| {
             left.into_iter()
                 .chain(right)
                 .filter(|value| *value > 0)
                 .min()
         };
-        capabilities.context_limit = minimum(capabilities.context_limit, limits.context);
-        capabilities.input_limit = minimum(capabilities.input_limit, limits.input)
-            .map(|limit| limit.min(capabilities.context_limit.unwrap_or(u64::MAX)));
-        capabilities.output_limit = minimum(capabilities.output_limit, limits.output)
-            .map(|limit| limit.min(capabilities.context_limit.unwrap_or(u64::MAX)));
+        Self {
+            context: minimum(self.context, other.context),
+            input: minimum(self.input, other.input),
+            output: minimum(self.output, other.output),
+        }
     }
 }
 

@@ -1,11 +1,16 @@
+use crate::protocol::token_counts::cache_write;
 use serde_json::{Value, json};
+use std::borrow::{Borrow, BorrowMut};
 
-pub(crate) fn merge_usage(usage_snapshot: &mut Option<Value>, next_usage: &Value) {
-    if !next_usage.is_object() {
-        return;
+pub(crate) fn merge_usage<'a, T: BorrowMut<Value> + Default>(
+    usage_snapshot: &'a mut Option<T>,
+    next_usage: &Value,
+) -> Option<&'a Value> {
+    if next_usage.is_object() {
+        let snapshot = usage_snapshot.get_or_insert_with(T::default).borrow_mut();
+        merge_usage_fields(snapshot, next_usage);
     }
-    let snapshot = usage_snapshot.get_or_insert_with(|| json!({}));
-    merge_usage_fields(snapshot, next_usage);
+    usage_snapshot.as_ref().map(Borrow::borrow)
 }
 
 fn merge_usage_fields(snapshot: &mut Value, next: &Value) {
@@ -24,7 +29,7 @@ fn merge_usage_fields(snapshot: &mut Value, next: &Value) {
         "output_tokens",
         "completion_tokens",
         "cache_read_input_tokens",
-        "cache_creation_input_tokens",
+        cache_write::MESSAGES.total_field,
         "promptTokenCount",
         "candidatesTokenCount",
         "thoughtsTokenCount",

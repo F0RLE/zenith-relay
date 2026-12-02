@@ -1,0 +1,15 @@
+scrape_configs:
+  - job_name: relay_hosted_backup
+    metrics_path: /metrics
+    scrape_timeout: 2s
+    follow_redirects: false
+    sample_limit: 3
+    body_size_limit: 8KiB
+    target_limit: 1
+    static_configs:
+      - targets: ['127.0.0.1:1448']
+        labels: { instance: backup }
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        action: keep
+        regex: 'relay_hosted_(backup_completed|wal_archived|wal_oldest_pending)_timestamp_seconds'

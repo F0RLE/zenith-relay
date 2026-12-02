@@ -1,6 +1,17 @@
 use super::*;
 use crate::providers::chatgpt::{BasisPointsCapturedHeaders, BasisPointsHeader};
 
+mod refresh_deadline;
+
+fn synthetic_agent_identity() -> AgentIdentityCredential {
+    AgentIdentityCredential::new(
+        "MC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g".into(),
+        "synthetic-runtime".into(),
+        "synthetic-task".into(),
+    )
+    .unwrap()
+}
+
 #[test]
 fn basis_points_headers_match_excel_client_contract() {
     let captured = BasisPointsCapturedHeaders::from_entries(vec![BasisPointsHeader {
@@ -74,13 +85,8 @@ fn ordinary_accounts_use_native_responses() {
     };
     assert_eq!(transport(), AccountTransport::NativeResponses);
 
-    let agent = AgentIdentityCredential::new(
-        "MC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g".into(),
-        "synthetic-runtime".into(),
-        "synthetic-task".into(),
-    )
-    .unwrap();
-    let identity_runtime = quota_runtime_with_agent(QuotaSnapshot::default(), Some(agent));
+    let identity_runtime =
+        quota_runtime_with_agent(QuotaSnapshot::default(), Some(synthetic_agent_identity()));
     let key = identity_runtime
         .authenticate_secret("local-secret")
         .unwrap();
@@ -104,7 +110,7 @@ async fn prepared_oauth_replacement_cannot_dispatch_an_old_lease() {
     use crate::scheduler::rotation::{DispatchStartError, SharedRequestBudget};
 
     let runtime = quota_runtime(QuotaSnapshot::default());
-    let authority = &runtime.chatgpt_accounts["account-1"].token_authority;
+    let authority = &runtime.account_state.executors["account-1"].token_authority;
     let first = TokenSet::access_only("synthetic-first", None, 1).unwrap();
     authority
         .register("account-1", first.clone(), AccountAuthState::Active)
@@ -157,7 +163,7 @@ async fn removed_and_readded_oauth_slot_rejects_pending_http_and_websocket_dispa
     use crate::scheduler::rotation::{DispatchStartError, SharedRequestBudget};
 
     let runtime = quota_runtime(QuotaSnapshot::default());
-    let authority = &runtime.chatgpt_accounts["account-1"].token_authority;
+    let authority = &runtime.account_state.executors["account-1"].token_authority;
     let token = TokenSet::access_only("synthetic-access", None, 1).unwrap();
     authority
         .register("account-1", token.clone(), AccountAuthState::Active)
@@ -219,18 +225,13 @@ async fn removed_and_readded_oauth_slot_rejects_pending_http_and_websocket_dispa
 async fn agent_task_replacement_and_aba_revoke_prepared_dispatch() {
     use crate::scheduler::rotation::{DispatchStartError, SharedRequestBudget};
 
-    let agent = AgentIdentityCredential::new(
-        "MC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g".into(),
-        "synthetic-runtime".into(),
-        "synthetic-task".into(),
-    )
-    .unwrap();
+    let agent = synthetic_agent_identity();
     let runtime = quota_runtime_with_agent(QuotaSnapshot::default(), Some(agent.clone()));
     let prepared = runtime
         .prepare_authorization("account-1", crate::unix_time_ms())
         .await
         .unwrap();
-    let account = &runtime.chatgpt_accounts["account-1"];
+    let account = &runtime.account_state.executors["account-1"];
     let key = runtime
         .authenticate(Some(&HeaderValue::from_static("Bearer local-secret")))
         .unwrap();
@@ -280,6 +281,89 @@ async fn agent_task_replacement_and_aba_revoke_prepared_dispatch() {
     assert_eq!(budget.dispatches(), 1);
     lease.settle_rotation_success(crate::unix_time_ms());
 }
+
+#[tokio::test]
+async fn agent_task_http_repair_requires_proven_rejection_and_remaining_budget() {
+    use crate::scheduler::rotation::SharedRequestBudget;
+    use axum::{Json, Router, routing::post};
+    use reqwest::StatusCode;
+    use serde_json::json;
+
+    let agent = synthetic_agent_identity();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (code, limit, replay) in [
+        ("invalid_task_id", 2, true),
+        ("invalid_task_id", 1, false),
+        ("token_invalidated", 2, false),
+    ] {
+        let runtime = Arc::new(quota_runtime_with_agent(
+            QuotaSnapshot::default(),
+            Some(agent.clone()),
+        ));
+        let initial_revision = runtime.account_state.executors["account-1"]
+            .agent_identity_revision
+            .load(Ordering::Acquire);
+        let upstream_runtime = Arc::clone(&runtime);
+        let replacement = agent.with_task_id("replacement-task".into()).unwrap();
+        let handler = move || {
+            let account = &upstream_runtime.account_state.executors["account-1"];
+            let mut identity = account.agent_identity.write().unwrap();
+            let reply = if identity.as_ref().and_then(AgentIdentityCredential::task_id)
+                == Some("synthetic-task")
+            {
+                // Simulate a concurrent repair; the retry must reuse its task.
+                *identity = Some(replacement.clone());
+                account
+                    .agent_identity_revision
+                    .fetch_add(1, Ordering::Release);
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error":{"code":code}})),
+                )
+            } else {
+                (StatusCode::OK, Json(json!({"synthetic":"ok"})))
+            };
+            std::future::ready(reply)
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/responses", post(handler)))
+                .await
+                .unwrap();
+        });
+        let budget = SharedRequestBudget::for_incoming_request(limit);
+        let result = runtime
+            .send_authorized_request(
+                "account-1",
+                client.post(format!("http://{address}/responses")),
+                AuthorizationDispatch {
+                    client_version: None,
+                    identity_policy: AuthorizationIdentityPolicy::PreserveUpstream,
+                    turn_scope: None,
+                    budget: Some(&budget),
+                    lease: None,
+                    usage_event: None,
+                },
+            )
+            .await;
+        server.abort();
+        let result = result.unwrap();
+        assert_eq!(budget.dispatches(), 1 + u8::from(replay));
+        assert_eq!(
+            result.authorization_incarnation,
+            AuthorizationIncarnation::Agent(initial_revision + u64::from(replay))
+        );
+        if replay {
+            assert_eq!(result.response.status(), StatusCode::OK);
+        } else {
+            assert_eq!(result.response.status(), StatusCode::UNAUTHORIZED);
+            let rejected = result.response.json::<serde_json::Value>().await.unwrap();
+            assert_eq!(rejected["error"]["code"], code);
+        }
+    }
+}
+
 #[tokio::test]
 async fn model_inventory_refresh_keeps_live_capacity_health_and_exact_dispatch_ownership() {
     use crate::scheduler::rotation::SharedRequestBudget;
@@ -324,7 +408,7 @@ async fn model_inventory_refresh_keeps_live_capacity_health_and_exact_dispatch_o
     runtime
         .lock_scheduler()
         .set_pool_routing(PoolRoutingPolicy {
-            mode: PoolRoutingMode::InOrder,
+            mode: PoolRoutingMode::RoundRobin,
             members: vec![PoolRoutingMember {
                 kind: PoolMemberKind::Account,
                 id: "account-1".into(),
@@ -428,28 +512,39 @@ fn model_inventory_refresh_keeps_native_images_and_retires_old_transport_evidenc
             .stale_codex_model_manifests(["account-1"])
             .is_empty()
     );
+    for model in CODEX_IMAGE_MODELS {
+        assert_eq!(
+            runtime
+                .image_executor_route("account-1", model, &scope, &[WireApi::ChatCompletions])
+                .unwrap()
+                .source_model,
+            *model
+        );
+    }
+    assert!(runtime.update_account_models("account-1", &["gpt-test".into()]));
+    for model in CODEX_IMAGE_MODELS {
+        assert!(
+            runtime
+                .image_executor_route("account-1", model, &scope, &[WireApi::ChatCompletions])
+                .is_some()
+        );
+    }
     assert_eq!(
         runtime
             .image_executor_route(
                 "account-1",
-                IMAGE_API_MODEL,
+                "gpt-image-unknown",
                 &scope,
-                &[WireApi::ChatCompletions],
+                &[WireApi::ChatCompletions]
             )
             .unwrap()
             .source_model,
-        IMAGE_API_MODEL
+        "gpt-image-unknown"
     );
-    assert!(runtime.update_account_models("account-1", &["gpt-test".into()]));
     assert!(
         runtime
-            .image_executor_route(
-                "account-1",
-                IMAGE_API_MODEL,
-                &scope,
-                &[WireApi::ChatCompletions],
-            )
-            .is_some()
+            .image_executor_route("account-1", "gpt-test", &scope, &[WireApi::ChatCompletions])
+            .is_none()
     );
 }
 #[tokio::test]

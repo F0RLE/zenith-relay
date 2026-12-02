@@ -1,0 +1,132 @@
+rule_files: [worker-alerts.yml]
+evaluation_interval: 15s
+
+tests:
+  - name: overdue work stays open through storage loss and resumes only with fresh evidence
+    interval: 15s
+    input_series:
+      - series: 'up{job="relay_hosted_workers",instance="control"}'
+        values: '1x23'
+      - series: 'relay_hosted_storage_ready{job="relay_hosted_workers",instance="control"}'
+        values: '1x23'
+      - series: 'relay_hosted_job_state{job="relay_hosted_workers",instance="control",task="usage_report_cleanup",state="succeeded"}'
+        values: '1x23'
+      - series: 'relay_hosted_job_state{job="relay_hosted_workers",instance="control",task="service_notice_cleanup",state="succeeded"}'
+        values: '1x23'
+      - series: 'relay_hosted_job_state{job="relay_hosted_workers",instance="control",task="checkout_quote_cleanup",state="succeeded"}'
+        values: '1x23'
+      - series: 'relay_hosted_job_state{job="relay_hosted_workers",instance="control",task="checkout_resume_cleanup",state="succeeded"}'
+        values: '1x23'
+      - series: 'relay_hosted_job_state{job="relay_hosted_workers",instance="control",task="request_diagnostic_cleanup",state="succeeded"}'
+        values: '1x23'
+      - series: 'up{job="relay_hosted_workers",instance="transfers"}'
+        values: '1x23'
+      - series: 'relay_hosted_storage_ready{job="relay_hosted_workers",instance="transfers"}'
+        values: '1x23'
+      - series: 'up{job="relay_hosted_workers",instance="text"}'
+        values: '1x23'
+      - series: 'relay_hosted_storage_ready{job="relay_hosted_workers",instance="text"}'
+        values: '1x11 0x8 1x2'
+      - series: 'relay_hosted_job_state{job="relay_hosted_workers",instance="text",task="request_reconciliation",state="succeeded"}'
+        values: '1x11 stale _x9 1x1'
+      - series: 'relay_hosted_job_state{job="relay_hosted_workers",instance="text",task="request_reconciliation",state="stale"}'
+        values: '_x21 1 stale'
+      - series: 'relay_hosted_settlement_overdue{job="relay_hosted_workers",instance="text",stage="hold"}'
+        values: '0x1 1x9 stale _x8 1 0x1'
+      - series: 'relay_hosted_settlement_overdue{job="relay_hosted_workers",instance="text",stage="terminal"}'
+        values: '0x11 stale _x8 0 stale 0'
+    alert_rule_test:
+      - eval_time: 2m15s
+        alertname: RelayHostedSettlementUnverified
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: RelayHostedSettlementUnverified
+        exp_alerts: &settlement
+          - exp_labels: { instance: text, severity: page }
+            exp_annotations:
+              summary: 'Relay Hosted text settlement overdue or unverified'
+              runbook: 'Relay Hosted server guide: Private worker alerts'
+      - eval_time: 5m
+        alertname: RelayHostedSettlementUnverified
+        exp_alerts: *settlement
+      - eval_time: 5m
+        alertname: RelayHostedRuntimeUnverified
+        exp_alerts:
+          - exp_labels: { instance: text, severity: page }
+            exp_annotations:
+              summary: 'Relay Hosted text listener or storage unverified'
+              runbook: 'Relay Hosted server guide: Private worker alerts'
+      - eval_time: 5m15s
+        alertname: RelayHostedRuntimeUnverified
+        exp_alerts: []
+      - eval_time: 5m15s
+        alertname: RelayHostedJobsUnverified
+        exp_alerts:
+          - exp_labels: { instance: text, severity: page }
+            exp_annotations:
+              summary: 'Relay Hosted text background jobs unverified'
+              runbook: 'Relay Hosted server guide: Private worker alerts'
+      - eval_time: 5m30s
+        alertname: RelayHostedJobsUnverified
+        exp_alerts: []
+      - eval_time: 5m30s
+        alertname: RelayHostedSettlementUnverified
+        exp_alerts: *settlement
+      - eval_time: 5m45s
+        alertname: RelayHostedSettlementUnverified
+        exp_alerts: []
+
+  - name: a missing target and expired green samples do not verify readiness or settlement
+    interval: 15s
+    input_series:
+      - series: 'up{job="relay_hosted_workers",instance="control"}'
+        values: '1x12'
+      - series: 'relay_hosted_storage_ready{job="relay_hosted_workers",instance="control"}'
+        values: '1x12'
+      - series: 'relay_hosted_job_state{job="relay_hosted_workers",instance="control",task="usage_report_cleanup",state="succeeded"}'
+        values: '1x12'
+      - series: 'relay_hosted_job_state{job="relay_hosted_workers",instance="control",task="service_notice_cleanup",state="succeeded"}'
+        values: '1x12'
+      - series: 'relay_hosted_job_state{job="relay_hosted_workers",instance="control",task="checkout_quote_cleanup",state="succeeded"}'
+        values: '1x12'
+      - series: 'relay_hosted_job_state{job="relay_hosted_workers",instance="control",task="checkout_resume_cleanup",state="succeeded"}'
+        values: '1x12'
+      - series: 'relay_hosted_job_state{job="relay_hosted_workers",instance="control",task="request_diagnostic_cleanup",state="succeeded"}'
+        values: '1 _x11 1'
+      - series: 'up{job="relay_hosted_workers",instance="text"}'
+        values: '1x12'
+      - series: 'relay_hosted_storage_ready{job="relay_hosted_workers",instance="text"}'
+        values: '1x12'
+      - series: 'relay_hosted_job_state{job="relay_hosted_workers",instance="text",task="request_reconciliation",state="succeeded"}'
+        values: '1x12'
+      - series: 'relay_hosted_settlement_overdue{job="relay_hosted_workers",instance="text",stage="hold"}'
+        values: '0x12'
+      - series: 'relay_hosted_settlement_overdue{job="relay_hosted_workers",instance="text",stage="terminal"}'
+        values: '0 _x11 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: RelayHostedRuntimeUnverified
+        exp_alerts:
+          - exp_labels: { instance: transfers, severity: page }
+            exp_annotations:
+              summary: 'Relay Hosted transfers listener or storage unverified'
+              runbook: 'Relay Hosted server guide: Private worker alerts'
+      - eval_time: 2m30s
+        alertname: RelayHostedSettlementUnverified
+        exp_alerts: []
+      - eval_time: 2m45s
+        alertname: RelayHostedSettlementUnverified
+        exp_alerts: *settlement
+      - eval_time: 2m45s
+        alertname: RelayHostedJobsUnverified
+        exp_alerts:
+          - exp_labels: { instance: control, severity: page }
+            exp_annotations:
+              summary: 'Relay Hosted control background jobs unverified'
+              runbook: 'Relay Hosted server guide: Private worker alerts'
+      - eval_time: 3m
+        alertname: RelayHostedJobsUnverified
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: RelayHostedSettlementUnverified
+        exp_alerts: []

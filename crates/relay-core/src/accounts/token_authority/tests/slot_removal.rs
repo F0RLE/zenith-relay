@@ -253,8 +253,10 @@ async fn waiting_reads_cannot_return_credentials_from_a_removed_slot() {
     let held = initial_slot.lock().await;
     let mut tokens = Box::pin(authority.tokens("account"));
     let mut auth_state = Box::pin(authority.auth_state("account"));
+    let mut snapshot = Box::pin(authority.authorization_snapshot("account"));
     assert!(matches!(poll!(tokens.as_mut()), Poll::Pending));
     assert!(matches!(poll!(auth_state.as_mut()), Poll::Pending));
+    assert!(matches!(poll!(snapshot.as_mut()), Poll::Pending));
 
     assert!(authority.remove("account"));
     authority
@@ -269,12 +271,8 @@ async fn waiting_reads_cannot_return_credentials_from_a_removed_slot() {
 
     assert!(tokens.await.is_none());
     assert!(auth_state.await.is_none());
-    assert_eq!(
-        authority.tokens("account").await.unwrap().access_token(),
-        "new-access"
-    );
-    assert_eq!(
-        authority.auth_state("account").await,
-        Some(AccountAuthState::DegradedAccessOnly)
-    );
+    assert!(snapshot.await.is_none());
+    let snapshot = authority.authorization_snapshot("account").await.unwrap();
+    assert_eq!(snapshot.tokens.access_token(), "new-access");
+    assert_eq!(snapshot.auth_state, AccountAuthState::DegradedAccessOnly);
 }

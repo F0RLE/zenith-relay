@@ -1,0 +1,195 @@
+.hosted-app .request-dialog.owner-connection-sign-in {
+  inline-size: min(960px, calc(100% - 32px));
+  background: var(--bg);
+}
+.hosted-app .owner-connection-sign-in > .dialog-header {
+  border: 0;
+  background: var(--bg);
+  min-block-size: 64px;
+  padding: var(--space-3) var(--space-5);
+}
+.hosted-app .owner-connection-sign-in > .dialog-body {
+  grid-template-columns: clamp(284px, 36%, 328px) minmax(0, 1fr);
+  grid-template-rows: auto 1fr;
+  grid-template-areas: "controls page" "notes page";
+  gap: var(--space-3) var(--space-5);
+  padding: 0 var(--space-5) var(--space-5);
+}
+.owner-sign-in-controls {
+  grid-area: controls;
+  display: grid;
+  gap: var(--space-3);
+  min-inline-size: 0;
+}
+.owner-sign-in-methods {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-1);
+  min-inline-size: 0;
+  margin: 0;
+  padding: var(--space-1);
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+.owner-sign-in-methods label { display: grid; cursor: pointer; }
+.owner-sign-in-methods span {
+  display: grid;
+  place-items: center;
+  min-block-size: 44px;
+  padding: var(--space-1);
+  border-radius: var(--radius-control);
+  color: var(--secondary);
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.25;
+  text-align: center;
+}
+.owner-sign-in-methods input:checked + span { color: var(--accent); background: var(--accent-soft); }
+.owner-sign-in-methods :disabled + span { cursor: default; }
+.owner-sign-in-methods :disabled:not(:checked) + span { color: var(--muted); }
+.owner-sign-in-methods input:focus-visible + span { outline: 1px solid var(--accent); outline-offset: -2px; }
+.owner-sign-in-expiry {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-inline: var(--space-1);
+  color: var(--secondary);
+  font-size: 12px;
+}
+.owner-sign-in-expiry svg { inline-size: 14px; block-size: 14px; }
+.owner-sign-in-expiry strong { margin-inline-start: auto; color: var(--text); font-variant-numeric: tabular-nums; }
+.owner-sign-in-actions { display: flex; align-items: start; flex-wrap: wrap; gap: var(--space-2); }
+.hosted-app .owner-sign-in-actions > .relay-button { flex: 1; justify-content: center; min-block-size: 44px; white-space: normal; }
+.owner-sign-in-actions .copy-control { display: contents; }
+.owner-sign-in-actions .copy-icon-button { min-block-size: 44px; inline-size: 44px; background: var(--surface); }
+.owner-sign-in-actions .copy-fallback textarea { min-block-size: 64px; }
+.owner-sign-in-page {
+  grid-area: page;
+  display: grid;
+  place-items: center;
+  min-inline-size: 0;
+  min-block-size: min(560px, 65dvh);
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.hosted-app .owner-sign-in-page p {
+  margin: 0;
+  color: var(--secondary);
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.owner-sign-in-form { display: grid; gap: var(--space-3); inline-size: min(100%, 280px); }
+.owner-sign-in-form h3 { margin: 0; text-align: center; font-size: 14px; font-weight: 600; }
+.owner-sign-in-form label { display: grid; gap: var(--space-1); }
+.hosted-app .owner-sign-in-form .relay-button { justify-content: center; min-block-size: 44px; white-space: normal; }
+.owner-sign-in-notes {
+  grid-area: notes;
+  align-self: start;
+  min-inline-size: 0;
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+.owner-sign-in-notes-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  inline-size: 100%;
+  min-block-size: 44px;
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+}
+.owner-sign-in-notes-toggle svg { inline-size: 16px; block-size: 16px; color: var(--muted); }
+.owner-sign-in-notes-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+.owner-sign-in-notes[data-expanded="true"] .account-login-note-fields {
+  padding: var(--space-3);
+  border-block-start: 1px solid var(--border);
+}
+.hosted-app .request-dialog.owner-account-notes { inline-size: min(420px, calc(100% - 24px)); }
+.account-login-note-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
+.account-login-note-fields > :nth-child(-n+2), .account-notes-hint { grid-column: 1 / -1; }
+.hosted-app .account-login-note-fields > .account-notes-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.account-note-field { display: grid; align-content: start; gap: var(--space-1); min-inline-size: 0; font-size: 12px; }
+.hosted-app .account-note-control, .hosted-app .owner-sign-in-page .owner-sign-in-form input[type="text"] {
+  min-inline-size: 0;
+  min-block-size: 40px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+}
+.account-note-control { display: flex; align-items: center; flex-wrap: wrap; }
+.account-note-control .copy-control { display: contents; }
+.account-note-control .form-note { margin: 0; padding: var(--space-1) var(--space-2); }
+.hosted-app .owner-sign-in-form label > input[type="text"],
+.hosted-app .account-note-field .account-note-control > input[type] {
+  padding: var(--space-2);
+  color: var(--text);
+  font: inherit;
+  caret-color: var(--accent);
+}
+.hosted-app .account-note-field .account-note-control > input[type] {
+  flex: 1 1 0;
+  min-inline-size: 0;
+  min-block-size: 38px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.hosted-app .account-note-control :is(.relay-icon-button, .copy-icon-button) {
+  flex: none;
+  inline-size: 38px;
+  min-block-size: 38px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--secondary);
+}
+.account-note-control svg, .owner-sign-in-actions .copy-icon-button svg { inline-size: 16px; block-size: 16px; }
+.hosted-app .account-note-control :is(.copy-icon-button, .relay-icon-button):disabled { opacity: .5; }
+.hosted-app .account-note-control:has(input:focus-visible),
+.hosted-app .owner-sign-in-page .owner-sign-in-form input[type="text"]:focus-visible { border-color: var(--accent); }
+.relay-app.hosted-app .owner-sign-in-notes-toggle:focus-visible,
+.relay-app.hosted-app .account-note-control .relay-icon-button:focus-visible {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+@media (hover: hover) {
+  .owner-sign-in-methods label:hover > input:not(:disabled):not(:checked) + span,
+  .owner-sign-in-notes-toggle:hover { background: var(--subtle); }
+}
+@media (max-width: 700px) {
+  .hosted-app .request-dialog.owner-connection-sign-in { inline-size: calc(100% - 16px); }
+  .hosted-app .owner-connection-sign-in > .dialog-header { padding-inline: var(--space-4); }
+  .hosted-app .owner-connection-sign-in > .dialog-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    grid-template-areas: "controls" "page" "notes";
+    padding-inline: var(--space-4);
+  }
+  .owner-sign-in-page { min-block-size: 152px; }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .hosted-app .owner-sign-in-page .owner-sign-in-form input[type="text"],
+  .hosted-app .account-note-field .account-note-control > input[type] { min-block-size: 44px; font-size: 16px; }
+  .hosted-app .account-note-control :is(.relay-icon-button, .copy-icon-button) { inline-size: 44px; min-block-size: 44px; }
+}
+@media (forced-colors: active) {
+  .owner-sign-in-methods input:checked + span { border: 1px solid Highlight; }
+  .owner-sign-in-methods input:focus-visible + span,
+  .relay-app.hosted-app .owner-sign-in-notes-toggle:focus-visible,
+  .relay-app.hosted-app .account-note-control .relay-icon-button:focus-visible { outline: 1px solid Highlight; }
+}

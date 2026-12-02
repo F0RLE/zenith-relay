@@ -4,18 +4,18 @@ Use the [official Tauri v2 command guide](https://v2.tauri.app/develop/calling-r
 for framework behavior and the current source for Relay's command contract.
 
 Check the installed `@tauri-apps/api` and resolved Rust `tauri` version in
-[Cargo.lock](../../../../src-tauri/Cargo.lock) before changing the IPC contract.
+[Cargo.lock](../../../../desktop/src-tauri/Cargo.lock) before changing the IPC contract.
 Use resolved versions when consulting framework documentation.
 
 ## Trace an existing read and mutation
 
 The network settings path shows the complete ownership chain:
 
-1. [Native command owner](../../../../src-tauri/src/local_pool/commands/gateway/network.rs):
+1. [Native command owner](../../../../desktop/src-tauri/src/local_pool/commands/gateway/network.rs):
    `get_local_network_access` and `update_local_network_access`.
-2. [Desktop command registration](../../../../src-tauri/src/desktop.rs):
+2. [Desktop command registration](../../../../desktop/src-tauri/src/desktop.rs):
    `desktop_commands()` and its `tauri::generate_handler!` list.
-3. [Typed frontend surface](../../../../src/src/features/relay/api/commands.ts):
+3. [Typed frontend surface](../../../../desktop/frontend/src/features/relay/api/commands.ts):
    `LocalNetworkAccess`, `relayCommands.localNetworkAccess`, and
    `relayCommands.setLocalNetworkAccess`.
 
@@ -34,16 +34,21 @@ The `expectedEnabled` key crosses IPC in camelCase; Rust owns the matching
 command parameter and conflict check. Keep that expected-state argument when
 changing the UI; dropping it is not a harmless wrapper simplification.
 
-The local `invoke` wrapper also records sanitized diagnostics and rethrows the
-original rejection. New Relay commands should use it rather than bypassing it
-with scattered direct imports of Tauri's raw `invoke`.
+For a structured payload, compare `setAccountQuotaLimit(input)` in the same
+wrapper with the [quota mutation](../../../../desktop/src-tauri/src/local_pool/accounts/mutations/quota_limits.rs).
+It sends `{ input }`, including `expectedBasisPoints`. Rust checks both the
+selected connection and the expected value before applying the mutation.
+
+Use the local `invoke` wrapper for timing and sanitized diagnostics; it
+rethrows the original rejection. Keep Hosted HTTP calls out of these wrappers.
 
 ## Bound the verification
 
 For a changed command, check registration, serialized arguments/results,
-Rust-side validation, and the affected error/conflict branch. Use the existing
-mock or real IPC boundary appropriate to the claim. A mocked call cannot prove
-native credential-store or profile behavior.
+Rust-side validation, and the affected error/conflict branch. Start with
+[IPC wrapper tests](../../../../desktop/frontend/tests/ipcCommands.test.ts) for
+registration and browser mocks; check the specific command's argument shape
+separately. A mock cannot prove native credential-store or profile behavior.
 
 These source pointers are examples, not commands to run against the user's
 settings. Do not toggle network access, restart the API, or change permissions

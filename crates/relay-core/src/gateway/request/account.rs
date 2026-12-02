@@ -6,7 +6,7 @@ use super::super::execution::{
 use super::super::request_body::read_json_object;
 use super::CODEX_RESPONSES_LITE_HEADER;
 use super::normalization::{
-    normalize_compact_account_request, responses_lite_parallel_tool_calls_valid,
+    normalize_compact_account_request, validate_responses_lite_parallel_tool_calls,
 };
 use crate::GatewayRuntime;
 use crate::error_codes;
@@ -54,10 +54,15 @@ pub(in crate::gateway) async fn responses_compact(
         return execute_routed_compaction(runtime, headers, Value::Object(request_fields)).await;
     };
     let responses_lite = headers.get(CODEX_RESPONSES_LITE_HEADER).cloned();
-    if responses_lite.is_some() && !responses_lite_parallel_tool_calls_valid(&request_fields) {
+    if responses_lite.is_some()
+        && let Err(message) = validate_responses_lite_parallel_tool_calls(
+            request_fields.get("parallel_tool_calls"),
+            false,
+        )
+    {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "responses Lite requires parallel_tool_calls to be a boolean",
+            message,
             error_codes::INVALID_REQUEST,
         );
     }
@@ -140,7 +145,7 @@ async fn routed_compaction_response(upstream_response: Response<Body>) -> Respon
     let Ok(response_json) = serde_json::from_slice::<Value>(&response_bytes) else {
         return compaction_invalid();
     };
-    match super::super::compaction::compaction_document(&response_json) {
+    match super::super::compaction::encode_compaction_document(response_json) {
         Ok(compaction_document) => Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/json")
@@ -231,7 +236,7 @@ pub(in crate::gateway) async fn alpha_search(
 }
 
 async fn read_account_request(
-    runtime: &GatewayRuntime,
+    runtime: &Arc<GatewayRuntime>,
     request: Request<Body>,
 ) -> Result<(HeaderMap, AuthenticatedKey, Map<String, Value>), Box<Response<Body>>> {
     let (parts, body) = request.into_parts();

@@ -29,9 +29,11 @@ pub(crate) const PROVIDER_CREDIT_SWITCH_MARGIN_MICRO_UNITS: u64 = 15_000_000;
 
 /// Ordinary candidates remain in the same band below a five-point quota lead.
 pub(crate) const QUOTA_SWITCH_MARGIN_BASIS_POINTS: u64 = 500;
-/// A warm preferred member yields at ten points; other candidates keep the
-/// ordinary band. This does not relax freshness, load, health or admission.
-pub(crate) const CACHE_AFFINITY_QUOTA_SWITCH_MARGIN_BASIS_POINTS: u64 = 1_000;
+/// A primary warm member considers quota-only rebalancing at or below 10%.
+/// Freshness, load, health and admission remain independent gates.
+pub(crate) const CACHE_AFFINITY_QUOTA_LOW_WATER_BASIS_POINTS: u64 = 1_000;
+/// Minimum headroom gain to move a warm chat or defer a low linked SIWC estimate.
+pub(crate) const MATERIAL_QUOTA_LEAD_BASIS_POINTS: u64 = 1_000;
 pub(crate) const CACHE_AFFINITY_EXTRA_REQUESTS: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,14 +58,23 @@ pub struct RotationRoute {
     pub operation: RotationOperation,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RotationMode {
     #[default]
     Automatic,
+    /// Prefer the earliest fresh subscription deadline for independent work.
+    SubscriptionExpiry,
     /// Cycle through ready members in the user-configured order.
     RoundRobin,
     WeightedRoundRobin,
     Failover,
+}
+
+impl RotationMode {
+    pub fn is_adaptive(self) -> bool {
+        matches!(self, Self::Automatic | Self::SubscriptionExpiry)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,7 +122,16 @@ pub struct RotationCandidate {
     /// `Available`; zero and missing values do not outrank anyone.
     pub quota_remaining_basis_points: Option<u64>,
     pub quota_observed_at_ms: Option<u64>,
+    pub(crate) quota_limits: crate::quota::AccountQuotaLimits,
+    pub(crate) quota_limit_evidence: crate::quota::AccountQuotaEvidence,
+    pub(crate) linked_quota_limit_readers: Vec<crate::quota::LinkedAccountQuotaEvidence>,
     pub quota_reference: Option<crate::CandidateQuotaReference>,
+    /// A warm route can keep chat affinity without a direct quota measurement.
+    pub(crate) keep_unknown_quota_affinity: bool,
+    /// Desktop SIWC without a direct or linked plan.
+    pub(crate) siwc_plan_unreported: bool,
+    /// Fresh subscription deadlines guide independent adaptive selections.
+    pub spend_deadline: Option<crate::quota::QuotaSpendDeadline>,
     /// Provider-reported balance in millionths of one credit. This is a
     /// separate fallback signal and never changes percentage-quota state.
     pub provider_credits_micro_units: Option<u64>,
@@ -120,7 +140,38 @@ pub struct RotationCandidate {
     pub rate: RateState,
 }
 
+const MAX_ROTATION_ROUTES: usize = 4_096;
+
+fn valid_rotation_route(key: &str, model: &str) -> bool {
+    // Desktop composes the key from a model ID and its operation suffix.
+    !key.is_empty()
+        && key.len() <= 256 + ":Compaction".len()
+        && key.trim() == key
+        && !key.chars().any(char::is_control)
+        && crate::is_valid_model_id(model)
+        && model.trim() == model
+}
+
 impl RotationCandidate {
+    pub(super) fn quota_limit_blocks(&self, now_ms: u64, stale_after_ms: u64) -> bool {
+        let evidence = crate::quota::LinkedAccountQuotaEvidence::preferred(
+            &self.linked_quota_limit_readers,
+            now_ms,
+            stale_after_ms,
+        )
+        .map_or(self.quota_limit_evidence, |linked| linked.windows);
+        self.quota_limits.blocks(evidence, now_ms, stale_after_ms)
+    }
+
+    pub(super) fn linked_quota_wait_until(&self, now_ms: u64, stale_after_ms: u64) -> Option<u64> {
+        if self.quota != QuotaState::Unknown {
+            return None;
+        }
+        self.quota_reference
+            .as_ref()?
+            .exhaustion_wait_until(now_ms, stale_after_ms)
+    }
+
     pub fn new(
         candidate_id: impl Into<String>,
         route_key: impl Into<String>,
@@ -150,7 +201,13 @@ impl RotationCandidate {
             quota: QuotaState::Unknown,
             quota_remaining_basis_points: None,
             quota_observed_at_ms: None,
+            quota_limits: Default::default(),
+            quota_limit_evidence: Default::default(),
+            linked_quota_limit_readers: Vec::new(),
             quota_reference: None,
+            keep_unknown_quota_affinity: false,
+            siwc_plan_unreported: false,
+            spend_deadline: None,
             provider_credits_micro_units: None,
             provider_credits_unlimited: false,
             provider_credits_observed_at_ms: None,
@@ -177,17 +234,11 @@ impl RotationCandidate {
             return Err("rotation candidate weight is invalid");
         }
         if self.routes.is_empty()
-            || self.routes.len() > 4096
-            || self.routes.iter().any(|(key, route)| {
-                [key.as_str(), route.model.as_str()]
-                    .into_iter()
-                    .any(|route_identifier| {
-                        route_identifier.trim().is_empty()
-                            || route_identifier.trim() != route_identifier
-                            || route_identifier.len() > 256
-                            || route_identifier.chars().any(char::is_control)
-                    })
-            })
+            || self.routes.len() > MAX_ROTATION_ROUTES
+            || self
+                .routes
+                .iter()
+                .any(|(key, route)| !valid_rotation_route(key, &route.model))
         {
             return Err("rotation candidate route or model is invalid");
         }
@@ -224,6 +275,21 @@ impl RotationCandidate {
         self.route_rates
             .entry(route_key)
             .or_insert(RateState::Ready);
+    }
+
+    /// An explicit request must not invalidate or overwrite configured routes.
+    pub(crate) fn add_optional_route(
+        &mut self,
+        key: String,
+        model: &str,
+        operation: RotationOperation,
+    ) {
+        if self.routes.len() < MAX_ROTATION_ROUTES
+            && !self.routes.contains_key(&key)
+            && valid_rotation_route(&key, model)
+        {
+            self.add_route(key, model, operation);
+        }
     }
 
     pub(super) fn supports(&self, request: &RotationRequest) -> Result<(), CandidateBlockReason> {
@@ -277,6 +343,8 @@ pub enum CandidateBlockReason {
     AuthRequired,
     AuthBlocked,
     QuotaExhausted,
+    LinkedQuotaExhausted,
+    AccountQuotaLimit,
     RateLimited,
     CircuitOpen,
     RecoveryBusy,
@@ -306,8 +374,8 @@ pub struct RotationRequest {
     /// Soft locality preference, considered only within the ordinary
     /// Automatic selection group. It cannot replace a recovery trial.
     pub preferred: Option<String>,
-    /// Previously successful alternatives, in recency order. They only break
-    /// ties inside the admitted group and receive no extra load margin.
+    /// Previously successful alternatives, newest first. Used in adaptive
+    /// ranking without granting additional load allowance or ownership.
     pub warm_fallbacks: Vec<String>,
     pub tried: BTreeSet<String>,
     /// Principal/spend policy is a hard gate independent of priority. An
@@ -362,6 +430,10 @@ pub enum RotationSelectionReason {
     QuotaHeadroom,
     /// Automatic mode used provider credits because no fresh quota ranked.
     ProviderCredits,
+    /// Independent work uses the nearest at-risk subscription expiry group.
+    SubscriptionExpiry,
+    /// Automatic mode preferred ready SIWC accounts whose plan was not reported.
+    SubscriptionPlan,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

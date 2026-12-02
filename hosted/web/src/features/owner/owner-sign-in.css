@@ -1,0 +1,59 @@
+.landing.hosted-entry.owner-sign-in .hosted-entry-content {
+  inline-size: 100%;
+  align-content: safe center;
+  justify-items: center;
+  padding: var(--space-5) var(--space-4);
+}
+.owner-login-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+  inline-size: min(100%, 20rem);
+}
+.hosted-entry-content .owner-login-panel > h1 {
+  color: var(--text);
+  font-size: 28px;
+  line-height: 36px;
+  text-align: center;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 639px) {
+  .hosted-entry-content .owner-login-panel > h1 { font-size: 24px; line-height: 32px; }
+}
+.owner-login-panel .owner-login-hint { font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+.owner-login-form,
+.owner-login-actions,
+.owner-login-alternatives { display: grid; gap: var(--space-2); }
+.owner-login-form { gap: var(--space-4); }
+.owner-login-form .owner-code-field { width: 100%; }
+.owner-login-form .owner-code-field input:focus-visible { border-color: var(--accent); }
+.owner-login-form .owner-code-field input[aria-invalid="true"] { border-color: var(--error); }
+.owner-login-actions:empty { display: none; }
+.owner-login-actions > .key-primary ~ .owner-login-alternatives {
+  border-block-start: 1px solid var(--border);
+  padding-block-start: var(--space-3);
+  margin-block-start: var(--space-1);
+}
+.owner-login-panel .owner-login-actions .key-button {
+  min-inline-size: 0;
+  gap: var(--space-2);
+  padding-inline: var(--space-3);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.owner-login-actions .key-button > img { flex: none; }
+.owner-login-actions .key-button:focus-visible > span { text-decoration: underline; text-underline-offset: 3px; }
+.owner-login-panel .owner-login-feedback {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  background: var(--error-soft);
+  color: var(--error);
+  font-size: 13px;
+  line-height: 20px;
+}
+.owner-login-feedback > svg { margin-block-start: 2px; }

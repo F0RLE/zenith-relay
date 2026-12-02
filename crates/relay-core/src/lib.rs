@@ -33,7 +33,10 @@ macro_rules! define_usage_request_contract {
 }
 
 pub mod accounts;
+pub mod atomic_file;
 pub mod automations;
+pub mod bounded_json;
+pub mod bounded_read;
 pub mod catalog;
 mod catalog_io;
 mod error;
@@ -52,6 +55,7 @@ pub mod proxy;
 pub mod quality;
 pub mod quota;
 mod record_impl;
+pub mod regular_file;
 pub mod request_timezone;
 mod runtime;
 pub mod scheduler;
@@ -67,7 +71,7 @@ pub mod usage;
 pub use catalog::{
     CODEX_CATALOG_PRIORITY_BASE, CODEX_RELAY_CATALOG_HASH, MAX_MODEL_LIST_LEN, ModelContextPolicy,
     ModelIdListError, ModelRegistry, ModelRules, apply_codex_ultra_from_official_model,
-    canonicalize_reasoning_levels, claude_desktop_model_alias,
+    canonicalize_reasoning_levels, claude_desktop_catalog_model_alias, claude_desktop_model_alias,
     claude_desktop_reasoning_model_alias, codex_catalog_entry_is_compatible, codex_model_alias,
     codex_model_display_name, codex_model_is_picker_eligible, codex_model_is_picker_eligible_for,
     decode_codex_model_alias, deserialize_model_reasoning_allowed_levels, is_degraded_route_model,
@@ -80,7 +84,7 @@ pub use catalog::{
     source_model_declares_image_input, source_row_declares_reasoning,
 };
 pub use error::{Error, Result, normalize_error_code};
-pub use ids::{is_ascii_ref, is_ascii_token};
+pub use ids::{is_ascii_ref, is_ascii_token, is_hosted_bare_model_id, is_hosted_model_id};
 pub use paths::path_with_suffix;
 pub use pricing::{
     CACHE_FORMAT, CACHE_SCHEMA_VERSION, CatalogEntry, CatalogRefreshDeadline, CatalogRefreshKind,
@@ -105,16 +109,19 @@ pub use providers::chatgpt::{RuntimeChatGptAccount, RuntimeChatGptAuth};
 pub use proxy::{ProxyConfig, normalize_proxy_url, proxy_reference_id};
 pub use request_timezone::{is_valid_timezone, normalize_timezone};
 pub use runtime::{
-    DefaultServiceTier, ExecutionFence, GatewayRuntime, GatewayRuntimeOptions, IMAGE_API_MODEL,
-    PoolAccess, PoolParticipant, RESPONSE_AFFINITY_DELETE_CANDIDATE_SQL,
-    RESPONSE_AFFINITY_DELETE_EXPIRED_SQL, RESPONSE_AFFINITY_DELETE_SQL, RESPONSE_AFFINITY_FIND_SQL,
-    RESPONSE_AFFINITY_UPSERT_SQL, ResponseAffinityBinding, ResponseAffinityStore,
-    RuntimeActivitySnapshot, RuntimeCandidatePolicy, RuntimeContinuationStores, RuntimeLocalKey,
-    RuntimeMixedLocalKey, RuntimeSource, RuntimeSourcePolicyRecord, RuntimeSourcePolicyUpdate,
-    changed_runtime_source_policy_updates, normalize_image_base_model,
-    normalize_model_service_tier_overrides, pool_catalog_visibility_changed,
-    pool_dispatch_permission_changed,
+    AccountPoolCatalog, BPS_IMAGES_ENABLED, CODEX_IMAGE_MODELS, DefaultServiceTier, ExecutionFence,
+    GatewayRuntime, GatewayRuntimeOptions, Http2DispatchObservation, Http2RetryDiagnostic,
+    IMAGE_API_MODEL, ImageGenerationRestriction, PoolAccess, PoolParticipant,
+    RESPONSE_AFFINITY_DELETE_CANDIDATE_SQL, RESPONSE_AFFINITY_DELETE_EXPIRED_SQL,
+    RESPONSE_AFFINITY_DELETE_SQL, RESPONSE_AFFINITY_FIND_SQL, RESPONSE_AFFINITY_UPSERT_SQL,
+    ResponseAffinityBinding, ResponseAffinityStore, RuntimeActivitySnapshot,
+    RuntimeCandidatePolicy, RuntimeContinuationStores, RuntimeLocalKey, RuntimeMixedLocalKey,
+    RuntimeSource, RuntimeSourcePolicyRecord, RuntimeSourcePolicyUpdate, account_image_models,
+    account_image_restriction, account_images_available, changed_runtime_source_policy_updates,
+    diagnose_http2_retries, normalize_image_base_model, normalize_model_service_tier_overrides,
+    pool_catalog_visibility_changed, pool_dispatch_permission_changed,
 };
+pub use runtime::{UpstreamProtocolPolicy, is_image_model_id};
 pub use scheduler::refresh::{
     RefreshCompletion, RefreshCoordinator, RefreshIdentity, RefreshJob, RefreshJobId, RefreshKind,
     RefreshOutcome,
@@ -134,24 +141,26 @@ pub use scheduler::rotation::{
     RateState as RotationRateState, RecoveryPolicy as RotationRecoveryPolicy,
     RequestBudget as RotationRequestBudget, RequestId as RotationRequestId,
     RetryDecision as RotationRetryDecision, RetryEvidence as RotationRetryEvidence,
-    RetryStopReason as RotationRetryStopReason, RotationCandidate, RotationEngine, RotationLease,
-    RotationMode, RotationOperation, RotationRequest, RotationRoute, RotationSelection,
-    RotationSelectionReason, RotationSettlement, SettlementError as RotationSettlementError,
+    RetryStopReason as RotationRetryStopReason, RotationCandidate, RotationDecisionTrace,
+    RotationEngine, RotationLease, RotationMode, RotationOperation, RotationRequest, RotationRoute,
+    RotationSelection, RotationSelectionReason, RotationSettlement,
+    SettlementError as RotationSettlementError,
 };
 pub use scheduler::{
-    ActiveModelRuntime, AttemptOutcome, CandidateHealth, CandidateKind, CandidateQuota,
-    CandidateQuotaReference, CandidateQuotaState, CandidateResourceHeadroom,
+    AccountSchedulingResources, ActiveModelRuntime, AttemptOutcome, CandidateHealth, CandidateKind,
+    CandidateQuota, CandidateQuotaReference, CandidateQuotaState, CandidateResourceHeadroom,
     CandidateRuntimeSnapshot, CandidateScope, ModelRetryRuntime, PROMPT_AFFINITY_TTL_MS,
-    PoolMemberKind, PoolRoutingMember, PoolRoutingMode, PoolRoutingPolicy, PoolScheduler,
-    QUOTA_STALE_AFTER_MS, RESPONSE_AFFINITY_TTL_MS, RoutingDiagnostics, RuntimeCandidate,
+    PoolMemberKind, PoolRoutingEdit, PoolRoutingMember, PoolRoutingMode, PoolRoutingPolicy,
+    PoolScheduler, ProviderBackoff, QUOTA_STALE_AFTER_MS, RESPONSE_AFFINITY_TTL_MS,
+    RotationDebugCapture, RotationDebugSink, RotationPreset, RoutingDiagnostics, RuntimeCandidate,
     Selection, SelectionReason, SelectionRequest, account_candidate_health, resolve_pool_routing,
 };
 pub use sources::{
     CacheWriteTtl, CapabilityOrigin, CapabilityStatus, ConnectionProbeObservation,
     ConnectionProbeStatus, LocalGatewayKey, MAX_SOURCE_RECOVERY_DELAY_SECONDS,
     ModelEndpointCapability, ModelTokenLimits, ProtocolFeature, ProviderSource, SourceBalanceKind,
-    SourceCatalogEvidence, SourceCatalogRecord, SourceConnectionDiagnostics, SourceConnector,
-    SourceDiscovery, SourceProbeInput, SourceProbeResult, SourceProtocolBinding,
+    SourceCatalogEvidence, SourceCatalogFailure, SourceCatalogRecord, SourceConnectionDiagnostics,
+    SourceConnector, SourceDiscovery, SourceProbeInput, SourceProbeResult, SourceProtocolBinding,
     SourceProtocolBindingKey, SourceProtocolConfig, SourceProtocolResolution, SourceProviderStats,
     SourceRead, SourceStatsAmount, SourceStatsCurrency, SourceStatsProvider, SourceStatsStatus,
     SourceTransportIdentity, SourceTransportRecord, WireApi, apply_source_priorities,
@@ -159,27 +168,21 @@ pub use sources::{
     discover_source_models_and_protocol_bindings, discover_source_models_for_protocol_bindings,
     discover_source_with_protocol_config, discover_source_with_protocol_config_with_scope,
     endpoint_url_protocol, fetch_source_provider_stats, is_http_endpoint, is_loopback_url,
-    normalize_source_protocol_bindings, probe_source_generation,
+    normalize_source_protocol_bindings, observed_hosted_models, probe_source_generation,
     probe_source_generation_with_scope, read_source_models, read_source_models_with_scope,
     read_source_provider_stats, read_source_provider_stats_with_proxy,
     read_source_provider_stats_with_scope, read_source_provider_stats_with_scope_and_proxy,
-    runtime_source_models_for_any_wire_api, runtime_source_models_for_wire_api,
-    runtime_source_models_with_cache_write_pricing, runtime_source_protocol_bindings,
-    runtime_source_supports_any_wire_api, runtime_source_supports_wire_api, service_protocol,
-    source_catalog_changed, source_models_for_wire_api, source_points_to_gateway,
+    service_protocol, source_catalog_changed, source_points_to_gateway,
     source_runtime_policy_compatible, url_has_userinfo,
 };
 pub use time::{unix_time_ms, unix_time_ms_at, unix_time_ms_from_rfc3339};
 pub use tool_policy::{ToolPolicy, ToolPolicyMode, ToolPolicyOutcome};
-pub use transport::collect_limited;
+pub use transport::{collect_limited, collect_limited_into};
 pub use usage::{
-    ApiEquivalentSummary, ApiEquivalentUsage, ApiModelPriceOverride, ApiModelPriceSources,
-    CandidatePriceQuery, CatalogPriceResolver, ErrorOrigin, ObservedServiceTier, ObservedUsageSums,
-    ProviderUsageDetails, SourceModelPriceOverrides, TerminalOutputKind, ToolChoiceMode,
-    ToolUseDiagnostics, UsageCallback, UsageEvent, UsageTransport, UsageValue,
-    estimate_api_equivalent_with_catalog, estimate_api_equivalent_with_token_price,
-    estimate_candidate_api_equivalent_with_catalog, normalize_model_price_overrides,
-    normalize_observed_service_tier, normalize_reasoning_effort, resolve_candidate_price,
+    ApiEquivalentSummary, ApiEquivalentUsage, ApiModelPriceOverride, CatalogPriceResolver,
+    ErrorOrigin, ObservedServiceTier, ObservedUsageSums, ProviderUsageDetails, TerminalOutputKind,
+    ToolChoiceMode, ToolUseDiagnostics, UsageCallback, UsageEvent, UsageTransport, UsageValue,
+    normalize_model_price_overrides, normalize_observed_service_tier, normalize_reasoning_effort,
     sql_like_contains_pattern,
 };
 

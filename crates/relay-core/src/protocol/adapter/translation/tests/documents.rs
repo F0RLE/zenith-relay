@@ -88,6 +88,69 @@ fn pdf_urls_convert_only_without_fetching_or_relabeling_provider_file_ids() {
 }
 
 #[test]
+fn gemini_external_pdf_uri_preserves_filename_but_files_api_uris_stay_native() {
+    let url = "https://example.invalid/synthetic.pdf?opaque=test";
+    let mut gemini = json!({"contents":[{"role":"user","parts":[{"fileData":{
+        "mimeType":"application/pdf","fileUri":url,"displayName":"synthetic.pdf"
+    }}]}]});
+    let response = prepare(WireApi::Gemini, WireApi::Responses, &gemini, false);
+    assert_eq!(
+        response.upstream_body()["input"][0]["content"][0],
+        json!({"type":"input_file","file_url":url,"filename":"synthetic.pdf"})
+    );
+    assert_eq!(
+        prepare(WireApi::Gemini, WireApi::Messages, &gemini, false)
+            .upstream_body()
+            .pointer("/messages/0/content/0/source/url"),
+        Some(&json!(url))
+    );
+
+    for kind in ["document", "image"] {
+        let uri = "https://generativelanguage.googleapis.com/v1beta/files/synthetic-id";
+        let mime = if kind == "document" {
+            "application/pdf"
+        } else {
+            "image/png"
+        };
+        gemini["contents"][0]["parts"][0] = json!({"fileData":{"mimeType":mime,"fileUri":uri}});
+        let interactions = json!({"input":[{"type":kind,"mime_type":mime,"uri":uri}]});
+        for (client, source) in [
+            (WireApi::Gemini, &gemini),
+            (WireApi::GeminiInteractions, &interactions),
+        ] {
+            let native = prepare(client, client, source, false);
+            assert!(native.is_passthrough());
+            for target in WireApi::ALL_NATIVE
+                .into_iter()
+                .filter(|wire| *wire != client)
+            {
+                assert!(try_convert(client, target, source, false).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_pdf_payloads_are_not_forwarded_by_adapters() {
+    for part in [
+        json!({"type":"input_file","file_data":"data:application/pdf;base64,not-base64!"}),
+        json!({"type":"input_file","file_data":"data:application/pdf;base64,"}),
+        json!({"type":"input_file","file_url":format!("data:application/pdf;base64,{PDF}")}),
+        json!({"type":"input_file","file_url":"https://user:secret@example.invalid/test.pdf"}),
+    ] {
+        let request = json!({"input":[{"role":"user","content":[part]}]});
+        for upstream in [WireApi::Messages, WireApi::GeminiInteractions] {
+            assert_eq!(
+                try_convert(WireApi::Responses, upstream, &request, false)
+                    .unwrap_err()
+                    .parameter(),
+                Some("document.source")
+            );
+        }
+    }
+}
+
+#[test]
 fn pdf_rendering_and_citation_controls_are_not_silently_dropped() {
     for detail in ["low", "high"] {
         let mut source = request(WireApi::Responses);

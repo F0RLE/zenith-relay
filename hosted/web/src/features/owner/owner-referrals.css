@@ -1,0 +1,8 @@
+.owner-referrals { display: grid; gap: var(--space-5); }
+.owner-referrals code { overflow-wrap: anywhere; }
+.owner-referral-settings > summary { cursor: pointer; padding-block: var(--space-2); font-weight: 550; }
+.owner-referral-settings dl { display: flex; flex-wrap: wrap; gap: var(--space-3); color: var(--secondary); }
+.owner-referral-settings dl > div { display: flex; gap: var(--space-2); }
+.owner-referral-settings dd { margin: 0; }
+.owner-referral-form { width: min(100%, 26rem); margin-block-start: var(--space-3); }
+.owner-referral-form :is(input, select) { min-block-size: 44px; min-inline-size: 0; font-size: 16px; }

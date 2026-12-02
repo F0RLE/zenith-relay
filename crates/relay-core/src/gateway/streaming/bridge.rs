@@ -1,9 +1,10 @@
 use super::{
-    PreservedUpstreamError, UpstreamStream, preserved_stream_error, rewrite_bridge_failure,
+    PreservedUpstreamError, StreamChunk, StreamInput, preserved_stream_error,
+    rewrite_bridge_failure,
 };
-use crate::{AdapterStreamBridge, TranslatedResponse};
+use crate::{AdapterStreamBridge, TranslatedResponse, WireApi};
 use axum::body::Bytes;
-use futures_util::{Stream, StreamExt, stream};
+use futures_util::{Stream, stream};
 use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -11,40 +12,33 @@ use tokio::time::Instant;
 const UPSTREAM_END_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct AdapterBridgeStreamState<F> {
-    inner: UpstreamStream,
+    inner: Option<StreamInput>,
     bridge: AdapterStreamBridge,
     pending: VecDeque<Bytes>,
-    finished: bool,
     end_deadline: Option<Instant>,
     on_completed: Option<F>,
 }
 
 pub(super) fn bridge_adapter_stream(
-    first: Bytes,
-    remaining: UpstreamStream,
+    input: StreamInput,
     bridge: AdapterStreamBridge,
+    client: WireApi,
     on_completed: impl FnOnce(TranslatedResponse) + Send + 'static,
 ) -> impl Stream<Item = Result<Bytes, reqwest::Error>> + Send {
-    let inner = stream::once(async move { Ok::<Bytes, reqwest::Error>(first) }).chain(remaining);
     stream::unfold(
         AdapterBridgeStreamState {
-            inner: Box::pin(inner),
+            inner: Some(input),
             bridge,
             pending: VecDeque::new(),
-            finished: false,
             end_deadline: None,
             on_completed: Some(on_completed),
         },
-        |mut stream_state| async move {
+        move |mut stream_state| async move {
             loop {
                 if let Some(bytes) = stream_state.pending.pop_front() {
                     return Some((Ok(bytes), stream_state));
                 }
-                if stream_state.finished {
-                    return None;
-                }
-
-                let mut preserved_error = None;
+                let inner = stream_state.inner.as_mut()?;
                 // Once Gemini declares its finish reason, drain late usage until
                 // EOF. This deadline does not limit active model generation.
                 if stream_state.bridge.awaiting_upstream_end()
@@ -53,29 +47,27 @@ pub(super) fn bridge_adapter_stream(
                     stream_state.end_deadline = Some(Instant::now() + UPSTREAM_END_TIMEOUT);
                 }
                 let next = if let Some(deadline) = stream_state.end_deadline {
-                    tokio::time::timeout_at(deadline, stream_state.inner.next()).await
+                    tokio::time::timeout_at(deadline, inner.next()).await
                 } else {
-                    Ok(stream_state.inner.next().await)
+                    Ok(inner.next().await)
                 };
                 match next {
-                    Ok(Some(Ok(bytes))) => {
-                        stream_state.bridge.push(&bytes);
-                        preserved_error = stream_state
-                            .bridge
-                            .take_upstream_error()
-                            .and_then(|error| preserved_stream_error(&error));
+                    Ok(Some(Ok(StreamChunk::Wire(bytes)))) => stream_state.bridge.push(&bytes),
+                    Ok(Some(Ok(StreamChunk::Responses(event)))) => {
+                        stream_state.bridge.push_responses_event(event);
                     }
-                    Ok(None) => {
-                        stream_state.bridge.finish();
-                        stream_state.finished = true;
-                    }
-                    Ok(Some(Err(_))) | Err(_) => {
-                        stream_state.bridge.abort();
-                        stream_state.finished = true;
-                    }
+                    Ok(None) => stream_state.bridge.finish(),
+                    Ok(Some(Err(_))) | Err(_) => stream_state.bridge.abort(),
                 }
-
+                let preserved_error = stream_state
+                    .bridge
+                    .take_upstream_error()
+                    .and_then(|error| preserved_stream_error(&error));
+                if stream_state.bridge.is_terminal() {
+                    stream_state.inner = None;
+                }
                 queue_bridge_output(
+                    client,
                     &mut stream_state.pending,
                     || stream_state.bridge.pop_output(),
                     preserved_error.as_ref(),
@@ -85,30 +77,27 @@ pub(super) fn bridge_adapter_stream(
                 {
                     on_completed(response);
                 }
-                if stream_state.bridge.is_terminal() {
-                    stream_state.finished = true;
-                }
             }
         },
     )
 }
 
 fn queue_bridge_output(
+    client: WireApi,
     pending: &mut VecDeque<Bytes>,
     mut next_output: impl FnMut() -> Option<Vec<u8>>,
     error: Option<&PreservedUpstreamError>,
 ) {
     while let Some(bytes) = next_output() {
-        pending.push_back(Bytes::from(rewrite_bridge_failure(bytes, error)));
+        pending.push_back(Bytes::from(rewrite_bridge_failure(client, bytes, error)));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        AdapterRequestContext, CacheWriteTtl, MessagesReasoningMode, SourceAdapter, WireApi,
-    };
+    use crate::{AdapterRequestContext, CacheWriteTtl, MessagesReasoningMode, SourceAdapter};
+    use futures_util::StreamExt;
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
@@ -152,9 +141,9 @@ mod tests {
         let completed = Arc::new(Mutex::new(None));
         let captured = completed.clone();
         let forwarded = bridge_adapter_stream(
-            Bytes::new(),
-            Box::pin(stream::pending()),
+            StreamInput::wire(Bytes::new(), Box::pin(stream::pending())),
             bridge,
+            WireApi::Responses,
             move |response| *crate::poison::mutex(&captured) = Some(response),
         );
         futures_util::pin_mut!(forwarded);

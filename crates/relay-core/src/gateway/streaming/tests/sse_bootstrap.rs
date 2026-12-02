@@ -33,8 +33,27 @@ fn streaming_terminal_errors_keep_the_canonical_category() {
     );
     assert_eq!(terminal.error_category, Some("upstream_quota_exhausted"));
     assert_eq!(terminal.error_status, Some(StatusCode::TOO_MANY_REQUESTS));
-    assert_eq!(terminal.cooldown_hint.retry_after_ms, Some(7_000));
+    let clock = terminal
+        .cooldown_hint
+        .retry_clock_for_account(true)
+        .unwrap();
+    assert_eq!(clock.not_before_ms - clock.observed_at_ms.unwrap(), 7_000);
     assert!(terminal.cooldown_hint.global);
+}
+
+#[tokio::test]
+async fn codex_control_metadata_without_a_terminal_never_commits_a_successful_stream() {
+    for frames in [
+        "data: {\"type\":\"codex.rate_limits\",\"rate_limits\":{}}\n\n".to_owned(),
+        "data: {\"type\":\"codex.rate_limits\",\"rate_limits\":{}}\n\ndata: {\"type\":\"codex.response.metadata\",\"response_id\":\"resp_synthetic\"}\n\n".to_owned(),
+    ] {
+        let (upstream, server) = response_from_sse_event(frames.clone()).await;
+        let failure = bootstrap_stream(upstream, None).await.err().unwrap();
+        server.await.unwrap();
+        assert_eq!(failure.failure.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(failure.failure.category, error_codes::STREAM_INCOMPLETE);
+        assert_eq!(failure.partial_body, frames.as_bytes());
+    }
 }
 
 #[tokio::test]
@@ -52,6 +71,10 @@ async fn bootstrap_preserves_a_json_refusal_instead_of_hiding_it_as_incomplete()
     let failure = bootstrap_stream(upstream, None).await.err().unwrap();
     server.await.unwrap();
     assert_eq!(failure.failure.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        failure.failure.execution,
+        crate::scheduler::rotation::ExecutionObservation::unknown()
+    );
     let error = failure.upstream_error.unwrap();
     assert_eq!(error.http_status, Some(200));
     assert_eq!(
@@ -91,6 +114,39 @@ async fn bootstrap_eof_diagnostics_never_persist_unframed_provider_content() {
 }
 
 #[tokio::test]
+async fn siwc_websocket_bootstrap_keeps_transport_cause_without_authorizing_retry() {
+    use crate::runtime::siwc_socket::SiwcStreamError;
+    use reqwest::ResponseBuilderExt;
+
+    const PROGRESS: &[u8] = b"data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"synthetic-private-id\",\"usage\":{\"output_tokens\":1}}}\n\n";
+    for (cause, label) in [
+        (SiwcStreamError::PeerClosed, "close_before_terminal"),
+        (SiwcStreamError::InvalidJson, "invalid_event_json"),
+        (SiwcStreamError::ResponseIdChanged, "response_id_changed"),
+    ] {
+        let upstream = axum::http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .url("http://127.0.0.1/v1/responses".parse().unwrap())
+            .body(reqwest::Body::wrap_stream(stream::iter([
+                Ok(Bytes::from_static(PROGRESS)),
+                Err(cause),
+            ])))
+            .unwrap()
+            .into();
+        let failure = bootstrap_stream(upstream, None).await.err().unwrap();
+        assert_eq!(
+            failure.failure.execution.certainty,
+            crate::scheduler::rotation::ExecutionCertainty::Unknown
+        );
+        assert_eq!(failure.partial_body, PROGRESS);
+        let details = failure.upstream_error.unwrap();
+        let message = details.message.unwrap();
+        assert!(message.ends_with(&format!("siwc={label}")), "{message}");
+        assert!(!message.contains("synthetic-private"));
+    }
+}
+
+#[tokio::test]
 async fn observed_bootstrap_keeps_body_json_and_output_boundaries_distinct() {
     for (body, parsed, output, success) in [
         (": heartbeat\n\n", false, false, false),
@@ -105,6 +161,16 @@ async fn observed_bootstrap_keeps_body_json_and_output_boundaries_distinct() {
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"synthetic\"}\n\n",
             true,
             true,
+            true,
+        ),
+        (
+            concat!(
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"synthetic\",",
+                "\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",",
+                "\"content\":[{\"type\":\"output_text\",\"text\":\"synthetic\"}]}]}}\n\n"
+            ),
+            true,
+            false,
             true,
         ),
         (
@@ -129,9 +195,11 @@ async fn observed_bootstrap_keeps_body_json_and_output_boundaries_distinct() {
             Some(
                 super::super::bootstrap::StreamBootstrapObservation::Transport {
                     started,
-                    transport: &mut transport,
+                    transport: Some(&mut transport),
+                    native_interactions: false,
                 },
             ),
+            None,
         )
         .await;
         server.await.unwrap();
@@ -206,7 +274,7 @@ async fn bootstrap_bounds_unfinished_events_and_setup_only_prefixes_without_retr
         );
         assert_eq!(failure.partial_body.len(), limit);
         assert_eq!(
-            failure.execution.certainty,
+            failure.failure.execution.certainty,
             crate::scheduler::rotation::ExecutionCertainty::Unknown
         );
     }
@@ -255,12 +323,21 @@ data: {"type":"error","error":{"type":"invalid_request_error","code":"invalid_re
 }
 
 #[tokio::test]
-async fn bootstrap_failure_with_generated_usage_is_not_replayable() {
-    for usage in [
-        serde_json::json!({"output_tokens": 7}),
-        serde_json::json!({"output_tokens": 0, "output_tokens_details": {"reasoning_tokens": 7}}),
-        serde_json::json!({"completion_tokens": 7}),
-        serde_json::json!({"completion_tokens_details": {"reasoning_tokens": 7}}),
+async fn stream_readers_agree_on_execution_evidence_from_usage() {
+    use crate::scheduler::rotation::ExecutionCertainty::{Accepted, NotSent};
+
+    for (usage, expected) in [
+        (json!({"input_tokens": 7, "output_tokens": 0}), NotSent),
+        (json!({"output_tokens": 7}), Accepted),
+        (
+            json!({"output_tokens": 0, "output_tokens_details": {"reasoning_tokens": 7}}),
+            Accepted,
+        ),
+        (json!({"completion_tokens": 7}), Accepted),
+        (
+            json!({"completion_tokens_details": {"reasoning_tokens": 7}}),
+            Accepted,
+        ),
     ] {
         for terminal_usage in [false, true] {
             let mut terminal = serde_json::json!({"type":"response.failed","response":{
@@ -276,14 +353,30 @@ async fn bootstrap_failure_with_generated_usage_is_not_replayable() {
                 events.push_str(&format!("data: {progress}\n\n"));
             }
             events.push_str(&format!("data: {terminal}\n\n"));
-            let (upstream, server) = response_from_sse_event(events).await;
-            let failure = bootstrap_stream(upstream, None).await.err().unwrap();
-            server.await.unwrap();
-            assert_eq!(failure.failure.category, "upstream_model_capacity");
-            assert_eq!(
-                failure.execution.certainty,
-                crate::scheduler::rotation::ExecutionCertainty::Accepted
+            let failure_end = events.len();
+            events.push_str(
+                "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"output_tokens\":99}}}\n\n",
             );
+            let (upstream, server) = response_from_sse_event(events.clone()).await;
+            let streamed = bootstrap_stream(upstream, None).await.err().unwrap();
+            server.await.unwrap();
+            let buffered = crate::gateway::response::completed_upstream_response(
+                events.as_bytes(),
+                true,
+                None,
+            )
+            .unwrap_err();
+            for rejection in [&streamed, &buffered] {
+                assert_eq!(
+                    rejection.failure.category,
+                    error_codes::UPSTREAM_MODEL_CAPACITY
+                );
+                assert_eq!(rejection.failure.status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(rejection.failure.execution.certainty, expected);
+            }
+            assert_eq!(streamed.preserved, buffered.preserved);
+            assert_eq!(streamed.upstream_error, buffered.upstream_error);
+            assert_eq!(streamed.partial_body, events.as_bytes()[..failure_end]);
         }
     }
 }
@@ -304,7 +397,7 @@ async fn bootstrap_rejects_empty_incomplete_without_authorizing_replay() {
     assert_eq!(failure.failure.category, "response_incomplete");
     assert_eq!(failure.failure.status, StatusCode::BAD_GATEWAY);
     assert_eq!(
-        failure.execution.certainty,
+        failure.failure.execution.certainty,
         crate::scheduler::rotation::ExecutionCertainty::Unknown
     );
 }
@@ -487,7 +580,7 @@ async fn bootstrap_rejects_a_degraded_served_model_before_output_is_committed() 
     assert_eq!(failure.failure.category, "upstream_route_degraded");
     assert_eq!(failure.failure.status, StatusCode::NOT_FOUND);
     assert_eq!(
-        failure.execution.certainty,
+        failure.failure.execution.certainty,
         crate::scheduler::rotation::ExecutionCertainty::NotSent
     );
 }
@@ -541,7 +634,7 @@ async fn bootstrap_checks_model_identity_before_the_first_output() {
             let failure = result.err().expect("model substitution must be rejected");
             assert_eq!(failure.failure.category, "upstream_route_degraded");
             assert_eq!(
-                failure.execution.certainty,
+                failure.failure.execution.certainty,
                 crate::scheduler::rotation::ExecutionCertainty::NotSent
             );
         } else {
@@ -575,6 +668,7 @@ async fn buffered_basis_points_rejects_created_without_waiting_for_the_body() {
             false,
             Instant::now(),
             &mut timing,
+            None,
         ),
     )
     .await;
@@ -588,7 +682,7 @@ async fn buffered_basis_points_rejects_created_without_waiting_for_the_body() {
         error_codes::UPSTREAM_ROUTE_DEGRADED
     );
     assert_eq!(
-        failure.execution.certainty,
+        failure.failure.execution.certainty,
         crate::scheduler::rotation::ExecutionCertainty::NotSent
     );
 }
@@ -607,7 +701,40 @@ async fn bootstrap_does_not_replay_a_late_model_mismatch_after_generated_output(
     server.await.unwrap();
     assert_eq!(failure.failure.category, "upstream_route_degraded");
     assert_eq!(
-        failure.execution.certainty,
+        failure.failure.execution.certainty,
         crate::scheduler::rotation::ExecutionCertainty::Accepted
     );
+}
+
+#[tokio::test]
+async fn messages_server_fallback_is_executed_not_a_retryable_empty_model_rejection() {
+    for payload in [
+        serde_json::json!({"type":"content_block_start","index":0,"content_block":{
+            "type":"fallback","from":{"model":"claude-requested"},"to":{"model":"claude-serving"}}}),
+        serde_json::json!({"type":"message_delta","usage":{"iterations":[
+            {"type":"fallback_message","model":"claude-serving"}]}}),
+    ] {
+        let frame = format!("data: {payload}\n\n");
+        let (upstream, server) = response_from_sse_event(frame.clone()).await;
+        let failure = bootstrap_stream(upstream, Some("claude-requested"))
+            .await
+            .err()
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            failure.failure.category,
+            error_codes::UPSTREAM_ROUTE_DEGRADED
+        );
+        assert_eq!(
+            failure.failure.execution.certainty,
+            crate::scheduler::rotation::ExecutionCertainty::Accepted
+        );
+        let raw_json = serde_json::to_vec(&payload).unwrap();
+        for bytes in [frame.as_bytes(), raw_json.as_slice()] {
+            let body = crate::gateway::errors::RejectionBody::new(bytes);
+            assert!(crate::gateway::response::has_generation_evidence_body(
+                &body
+            ));
+        }
+    }
 }

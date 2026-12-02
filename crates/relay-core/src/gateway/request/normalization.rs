@@ -1,4 +1,7 @@
-use crate::{GatewayRuntime, WireApi, runtime::DefaultServiceTier};
+use crate::{
+    AdapterError, GatewayRuntime, WireApi,
+    runtime::{DefaultServiceTier, ExecutorRoute},
+};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -98,6 +101,30 @@ impl ServiceTierPolicy {
         )
     }
 
+    pub(in crate::gateway) fn validate_route(
+        &self,
+        route: &ExecutorRoute,
+    ) -> Result<DefaultServiceTier, AdapterError> {
+        let selected = self.selected_tier();
+        if !GatewayRuntime::route_supports_service_tier(route, selected) {
+            return Err(AdapterError::parameter_unsupported_for("service_tier"));
+        }
+        Ok(selected)
+    }
+
+    /// Record the effective tier on the attempt, returning the selection for admission.
+    pub(in crate::gateway) fn prepare_route(
+        &self,
+        request: &mut Value,
+        route: &mut ExecutorRoute,
+    ) -> Result<DefaultServiceTier, AdapterError> {
+        let selected = self.validate_route(route)?;
+        let wire_api = route.client_wire_api;
+        self.prepare_for_candidate(request, selected, wire_api);
+        route.service_tier = self.effective_tier(request, selected, wire_api);
+        Ok(selected)
+    }
+
     /// Basis Points accepts an omitted tier and the ordinary `auto`, `default`,
     /// and `standard` labels. Any other explicit client value, including Fast,
     /// is a speed the transport cannot carry.
@@ -122,15 +149,12 @@ impl ServiceTierPolicy {
     ) {
         // Restore the original client selection before each attempt. Pool
         // defaults apply only when the client did not choose a tier.
-        request
+        let fields = request
             .as_object_mut()
-            .expect("request object was validated before routing")
-            .remove("service_tier");
+            .expect("request object was validated before routing");
+        fields.remove("service_tier");
         if let Some(client_tier) = self.client_tier.as_ref() {
-            request
-                .as_object_mut()
-                .expect("request object was validated before routing")
-                .insert("service_tier".to_string(), client_tier.clone());
+            fields.insert("service_tier".to_string(), client_tier.clone());
         } else if self.owner == ServiceTierOwner::Pool && wire_api != WireApi::Messages {
             apply_default_service_tier_if_missing(request, default);
         }
@@ -178,10 +202,8 @@ pub(in crate::gateway) fn apply_default_service_tier_if_missing(
     if request_fields.contains_key("service_tier") {
         return;
     }
-    let service_tier = match default {
-        DefaultServiceTier::Standard => return,
-        DefaultServiceTier::Fast => "priority",
-        DefaultServiceTier::Ultrafast => "ultrafast",
+    let Some(service_tier) = default.openai_speed_override() else {
+        return;
     };
     request_fields.insert(
         "service_tier".to_string(),
@@ -204,8 +226,8 @@ pub(in crate::gateway) fn normalize_account_request(
 /// Normalize the legacy non-streaming account compaction contract.
 ///
 /// Unlike a regular Responses request, `/responses/compact` does not accept
-/// the streaming transport controls that Relay adds for the normal account
-/// path. Remove them even when a client supplied them explicitly; otherwise a
+/// the streaming transport controls or generation output limit used by the
+/// normal account path. Remove them even when supplied explicitly; otherwise a
 /// request can pass local validation and still be rejected by the account
 /// endpoint. All other request fields remain client-owned so newly introduced
 /// Codex options are not silently discarded.
@@ -215,10 +237,11 @@ pub(in crate::gateway) fn normalize_compact_account_request(
 ) {
     request_fields.remove("store");
     request_fields.remove("stream");
+    request_fields.remove("max_output_tokens");
     normalize_account_request_common(request_fields, responses_lite);
 }
 
-pub(in crate::gateway) use shape::responses_lite_parallel_tool_calls_valid;
+pub(in crate::gateway) use shape::validate_responses_lite_parallel_tool_calls;
 
 #[cfg(test)]
 mod tests;

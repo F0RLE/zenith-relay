@@ -1,5 +1,5 @@
 use super::{QuotaWindow, QuotaWindowKind, SupplementalQuotaWindow};
-use crate::error::safe_error_code;
+use crate::{DefaultServiceTier, error::safe_error_code};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -48,6 +48,33 @@ pub struct QuotaSnapshot {
 }
 
 impl QuotaSnapshot {
+    /// The primary and secondary windows, excluding supplemental limits.
+    pub fn standard_windows(&self) -> impl Iterator<Item = &QuotaWindow> {
+        self.primary.iter().chain(self.secondary.iter())
+    }
+
+    /// Whether a limit or remainder was reported for standard-speed requests.
+    /// Zero is a reading; a reset timestamp alone is not.
+    pub fn has_reported_base_quota(&self) -> bool {
+        self.limit_reached
+            || self
+                .standard_windows()
+                .any(|window| window.available_basis_points.is_some())
+            || self.supplemental.iter().any(|item| {
+                item.window.available_basis_points.is_some()
+                    && !matches!(
+                        item.service_tier,
+                        Some(DefaultServiceTier::Fast | DefaultServiceTier::Ultrafast)
+                    )
+            })
+    }
+
+    pub(crate) fn standard_remaining_basis_points(&self) -> Option<u16> {
+        self.standard_windows()
+            .filter_map(|window| window.available_basis_points)
+            .min()
+    }
+
     pub fn has_usable_provider_credits(&self) -> bool {
         self.provider_credits_available
     }
@@ -64,9 +91,7 @@ impl QuotaSnapshot {
     /// The oldest known remainder bounds the freshness of the combined quota.
     /// A reset-only header is not a new observation of that remainder.
     pub fn quota_observed_at_ms(&self) -> Option<u64> {
-        self.primary
-            .iter()
-            .chain(self.secondary.iter())
+        self.standard_windows()
             .filter(|window| window.available_basis_points.is_some())
             .map(|window| window.observed_at_ms)
             .min()
@@ -90,6 +115,7 @@ impl QuotaSnapshot {
     }
 
     fn copy_provider_credits(&mut self, incoming: &Self) {
+        self.reset_credits_available = incoming.reset_credits_available;
         self.available_credits_micro_units = incoming.available_credits_micro_units;
         self.provider_credits_available = incoming.provider_credits_available;
         self.provider_credits_unlimited = incoming.provider_credits_unlimited;
@@ -159,9 +185,18 @@ impl QuotaSnapshot {
     }
 
     pub fn limiting_reset_at_ms(&self) -> Option<u64> {
-        self.primary
-            .iter()
-            .chain(self.secondary.iter())
+        let mut exhausted = self
+            .standard_windows()
+            .filter(|window| window.available_basis_points == Some(0))
+            .peekable();
+        if exhausted.peek().is_some() {
+            // Every exhausted window must reopen. An unknown reset must not
+            // turn another window's deadline into a promised recovery time.
+            return exhausted.try_fold(0_u64, |latest, window| {
+                Some(latest.max(window.reset_at_ms?))
+            });
+        }
+        self.standard_windows()
             .filter_map(|window| Some((window.available_basis_points?, window.reset_at_ms?)))
             .min_by_key(|(available, reset_at_ms)| (*available, *reset_at_ms))
             .map(|(_, reset_at_ms)| reset_at_ms)
@@ -228,6 +263,97 @@ mod tests {
             observed_at_ms: 1_000,
             full_transition_fingerprint: None,
             exhaustion_transition_fingerprint: None,
+        }
+    }
+
+    #[test]
+    fn reported_base_quota_distinguishes_zero_from_timers_and_speed_limits() {
+        let mut zero = open_window(QuotaWindowKind::Primary, 0);
+        zero.available_basis_points = None;
+        let mut snapshot = QuotaSnapshot {
+            primary: Some(zero),
+            supplemental: vec![SupplementalQuotaWindow {
+                id: "supplemental".into(),
+                label: "Supplemental".into(),
+                service_tier: None,
+                window: open_window(QuotaWindowKind::Primary, 0),
+            }],
+            ..Default::default()
+        };
+        for (tier, reported) in [
+            (Some(DefaultServiceTier::Fast), false),
+            (Some(DefaultServiceTier::Ultrafast), false),
+            (Some(DefaultServiceTier::Standard), true),
+            (None, true),
+        ] {
+            snapshot.supplemental[0].service_tier = tier;
+            assert_eq!(snapshot.has_reported_base_quota(), reported, "{tier:?}");
+        }
+        snapshot.supplemental[0].window.available_basis_points = None;
+        assert!(!snapshot.has_reported_base_quota());
+        snapshot.primary.as_mut().unwrap().available_basis_points = Some(0);
+        assert!(snapshot.has_reported_base_quota());
+        snapshot.primary = None;
+        snapshot.limit_reached = true;
+        assert!(snapshot.has_reported_base_quota());
+    }
+
+    #[test]
+    fn standard_remainder_ignores_supplemental_and_timer_only_windows() {
+        let mut timer_only = open_window(QuotaWindowKind::Primary, 0);
+        timer_only.available_basis_points = None;
+        timer_only.observed_at_ms = 500;
+        let mut snapshot = QuotaSnapshot {
+            primary: Some(timer_only),
+            secondary: Some(open_window(QuotaWindowKind::Secondary, 120)),
+            supplemental: vec![SupplementalQuotaWindow {
+                id: "fast".into(),
+                label: "Fast".into(),
+                service_tier: Some(crate::DefaultServiceTier::Fast),
+                window: open_window(QuotaWindowKind::Primary, 0),
+            }],
+            ..Default::default()
+        };
+
+        assert_eq!(snapshot.standard_remaining_basis_points(), Some(120));
+        assert_eq!(snapshot.quota_observed_at_ms(), Some(1_000));
+
+        snapshot.primary.as_mut().unwrap().available_basis_points = Some(50);
+        assert_eq!(snapshot.standard_remaining_basis_points(), Some(50));
+        assert_eq!(snapshot.quota_observed_at_ms(), Some(500));
+    }
+
+    #[test]
+    fn quota_recovery_waits_for_every_exhausted_window() {
+        for (primary_remaining, secondary_remaining, primary_reset, secondary_reset, expected) in [
+            (0, 0, Some(2_000), Some(5_000), Some(5_000)),
+            (0, 0, Some(5_000), Some(2_000), Some(5_000)),
+            (0, 0, None, Some(5_000), None),
+            (0, 0, Some(5_000), None, None),
+            (0, 5_000, Some(2_000), Some(5_000), Some(2_000)),
+            (5_000, 0, Some(2_000), Some(5_000), Some(5_000)),
+            (0, 5_000, None, Some(5_000), None),
+            (5_000, 0, Some(2_000), None, None),
+            (1_000, 5_000, Some(2_000), Some(5_000), Some(2_000)),
+        ] {
+            let mut primary = open_window(QuotaWindowKind::Primary, primary_remaining);
+            let mut secondary = open_window(QuotaWindowKind::Secondary, secondary_remaining);
+            primary.reset_at_ms = primary_reset;
+            secondary.reset_at_ms = secondary_reset;
+            let snapshot = QuotaSnapshot {
+                primary: Some(primary),
+                secondary: Some(secondary),
+                ..Default::default()
+            };
+            assert_eq!(snapshot.limiting_reset_at_ms(), expected);
+            assert_eq!(
+                snapshot.primary.unwrap().available_basis_points,
+                Some(primary_remaining)
+            );
+            assert_eq!(
+                snapshot.secondary.unwrap().available_basis_points,
+                Some(secondary_remaining)
+            );
         }
     }
 

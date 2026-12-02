@@ -1,22 +1,43 @@
 use super::super::GatewayRuntime;
-use crate::{CandidateHealth, CandidateQuota, CandidateQuotaState};
+use crate::quota::AccountQuotaLimits;
+use crate::{AccountSchedulingResources, CandidateHealth, CandidateQuota, CandidateQuotaState};
 
 impl GatewayRuntime {
-    pub fn invalidate_account_quota_reference_source(&self, account_id: &str) {
+    pub fn set_account_quota_limits(&self, account_id: &str, limits: AccountQuotaLimits) {
         if self
             .lock_scheduler()
-            .invalidate_quota_reference_source(account_id)
+            .set_account_quota_limits(account_id, limits)
         {
             self.candidate_availability.notify_waiters();
         }
     }
 
-    pub fn set_account_quota_references(
-        &self,
-        mut references: std::collections::BTreeMap<String, crate::CandidateQuotaReference>,
-    ) {
-        references.retain(|id, _| self.is_siwc_account(id));
-        if self.lock_scheduler().set_quota_references(references) {
+    pub fn set_account_scheduling_resources(&self, mut resources: AccountSchedulingResources) {
+        resources
+            .siwc_without_plan
+            .retain(|id| self.is_siwc_account(id));
+        resources
+            .quota_references
+            .retain(|id, _| self.is_siwc_account(id));
+        resources
+            .linked_quota_limit_readers
+            .retain(|id, _| self.is_siwc_account(id));
+        resources
+            .spend_deadlines
+            .retain(|id, _| self.is_chatgpt_account(id));
+        let wake = self
+            .lock_scheduler()
+            .set_account_scheduling_resources(resources);
+        if wake {
+            self.candidate_availability.notify_waiters();
+        }
+    }
+
+    pub fn invalidate_account_quota_reference_source(&self, account_id: &str) {
+        if self
+            .lock_scheduler()
+            .invalidate_quota_reference_source(account_id)
+        {
             self.candidate_availability.notify_waiters();
         }
     }

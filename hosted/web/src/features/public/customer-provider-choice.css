@@ -1,0 +1,59 @@
+.customer-provider-choice {
+  --provider-surface: var(--control-bg, var(--surface));
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-inline-size: 0;
+  min-block-size: var(--space-7);
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--provider-border, var(--control-border));
+  border-radius: var(--radius-control);
+  background: var(--provider-surface);
+  color: var(--provider-ink, var(--text));
+}
+
+.customer-provider-choice > :is(img, svg) { flex: none; }
+.customer-provider-choice > span {
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  font-weight: 550;
+  line-height: 1.35;
+}
+
+.customer-provider-choice[aria-disabled="true"] { cursor: not-allowed; }
+.customer-provider-choice[aria-busy="true"] { cursor: wait; }
+.customer-provider-choice[aria-disabled="true"][aria-busy="false"] { opacity: .6; }
+.relay-app button.customer-provider-choice:focus-visible {
+  outline: 2px solid var(--provider-focus, var(--accent));
+  outline-offset: 2px;
+}
+
+@media (hover: hover) {
+  .customer-provider-choice:hover:not([aria-disabled="true"]) {
+    background: color-mix(in srgb, currentColor 7%, var(--provider-surface));
+  }
+}
+
+.customer-provider-choice:active:not([aria-disabled="true"]) {
+  background: color-mix(in srgb, currentColor 12%, var(--provider-surface));
+}
+
+.customer-invite-code { inline-size: 100%; min-inline-size: 0; text-align: start; }
+.customer-invite-code summary {
+  align-content: center;
+  min-block-size: 44px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+}
+.customer-invite-code summary:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+.customer-invite-code input { inline-size: 100%; min-block-size: 44px; font-size: 16px; }
+.customer-invite-code [role="alert"] { margin-block-start: var(--space-2); color: var(--error); font-size: 13px; }
+
+@media (forced-colors: active) {
+  .customer-provider-choice { border-color: ButtonText; }
+  .relay-app button.customer-provider-choice:focus-visible { outline-color: Highlight; }
+}

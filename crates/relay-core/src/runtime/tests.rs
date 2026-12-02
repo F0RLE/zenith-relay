@@ -11,6 +11,7 @@ use futures_util::future::BoxFuture;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 mod affinity;
+mod authorization_settlement;
 mod basis_points;
 mod catalog_hints;
 mod claude_desktop;
@@ -20,7 +21,60 @@ mod listing;
 mod member_quota;
 mod native_protocol;
 mod policy;
+mod rotation_debug;
 mod usage_observations;
+
+#[test]
+fn local_gateway_authentication_does_not_reuse_verifiers_across_runtimes() {
+    let make_runtime = || {
+        GatewayRuntime::from_pool(
+            vec![RuntimeSource::unrestricted(source(
+                "source-1",
+                "synthetic-source-secret",
+                &["gpt-test"],
+            ))],
+            vec![RuntimeLocalKey::unrestricted(key("key-1", "local-secret"))],
+            GatewayRuntimeOptions::default(),
+            Arc::new(|_| {}),
+        )
+        .unwrap()
+    };
+    let first = make_runtime();
+    let second = make_runtime();
+
+    assert_ne!(
+        first.keys[0].secret_tag.as_ref(),
+        second.keys[0].secret_tag.as_ref()
+    );
+    for runtime in [first, second] {
+        assert_eq!(
+            runtime.authenticate_secret("local-secret").unwrap().id,
+            "key-1"
+        );
+        assert!(runtime.authenticate_secret("wrong-secret").is_none());
+        assert!(runtime.authenticate_secret("").is_none());
+    }
+}
+
+fn usage_revision(runtime: &GatewayRuntime) -> crate::accounts::TokenDispatchRevision {
+    use futures_util::FutureExt;
+    let authority = &runtime.account_state.executors["account-1"].token_authority;
+    authority
+        .register_if_absent(
+            "account-1",
+            TokenSet::new("synthetic-access", None, None, None, 1, 1).unwrap(),
+            AccountAuthState::Active,
+        )
+        .unwrap();
+    match authority
+        .prepare_and_persist_with_revision("account-1", 1_000, 0, &NeverRefresh, &NoopPersistence)
+        .now_or_never()
+        .expect("synthetic credentials are not contended")
+    {
+        Ok(prepared) => prepared.dispatch_revision,
+        Err(failure) => failure.revision.expect("registered synthetic credential"),
+    }
+}
 
 struct NeverRefresh;
 
@@ -126,9 +180,16 @@ fn quota_runtime_with_agent(
     snapshot: QuotaSnapshot,
     agent: Option<AgentIdentityCredential>,
 ) -> GatewayRuntime {
+    account_runtime(quota_account(snapshot), agent)
+}
+
+fn account_runtime(
+    account: RuntimeChatGptAccount,
+    agent: Option<AgentIdentityCredential>,
+) -> GatewayRuntime {
     GatewayRuntime::from_mixed_pool(
         Vec::new(),
-        vec![quota_account(snapshot)],
+        vec![account],
         vec![RuntimeMixedLocalKey {
             key: key("key-1", "local-secret"),
             enabled: true,

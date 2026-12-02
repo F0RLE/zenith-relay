@@ -2,11 +2,11 @@ use super::super::{
     AuthorizedRequestError, ChatGptAccountExecutor, ExecutorPrepareError, GatewayRuntime,
     PreparedAuthorization,
 };
-use crate::CandidateHealth;
 use crate::accounts::TokenAuthorityError;
 use crate::providers::chatgpt::{
     AgentIdentityCredential, AgentIdentityError, is_agent_identity_task_invalid_response,
 };
+use crate::{CandidateHealth, SourceConnector, SourceProtocolBinding};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use std::sync::atomic::Ordering;
 
@@ -28,35 +28,15 @@ impl GatewayRuntime {
         candidate_id: &str,
         binding_key: crate::SourceProtocolBindingKey,
     ) -> std::result::Result<PreparedAuthorization, ExecutorPrepareError> {
-        let binding = self
-            .source_candidate_bindings
-            .get(candidate_id)
-            .filter(|binding| {
-                binding
-                    .routes
-                    .iter()
-                    .any(|route| route.binding_key == binding_key)
-            })
+        let source = self
+            .source_state
+            .candidate(candidate_id)
             .ok_or(ExecutorPrepareError::Authentication)?;
-        let provider_source = self
-            .sources
-            .get(&binding.source_id)
-            .ok_or(ExecutorPrepareError::Authentication)?;
-        let source_binding = provider_source
+        let binding = source
+            .connector
             .binding_for(binding_key)
             .ok_or(ExecutorPrepareError::Authentication)?;
-        let (header_name, authorization) =
-            provider_source.authorization_for_binding(source_binding);
-        Ok(PreparedAuthorization {
-            header_name,
-            authorization,
-            identity: None,
-            token_generation: None,
-            token_revision: None,
-            agent_task_id: None,
-            agent_credential_fingerprint: None,
-            agent_identity_revision: None,
-        })
+        Ok(source_authorization(&source.connector, binding))
     }
 
     pub(crate) async fn prepare_authorization(
@@ -64,30 +44,20 @@ impl GatewayRuntime {
         candidate_id: &str,
         now_ms: u64,
     ) -> std::result::Result<PreparedAuthorization, ExecutorPrepareError> {
-        if let Some(binding) = self.source_candidate_bindings.get(candidate_id) {
+        if let Some(source) = self.source_state.candidate(candidate_id) {
             // A route can be omitted only when all client projections use
             // one upstream contract and therefore identical authorization.
-            let first = binding
-                .routes
+            let first = source
+                .connector
+                .protocol_bindings()
                 .first()
                 .ok_or(ExecutorPrepareError::Authentication)?;
-            let upstream = first.adapter.upstream_protocol(first.wire_api);
-            if binding
-                .routes
-                .iter()
-                .any(|route| route.adapter.upstream_protocol(route.wire_api) != upstream)
-            {
+            if source.offers_other_upstream(first.upstream_protocol()) {
                 return Err(ExecutorPrepareError::Authentication);
             }
-            return self.prepare_source_authorization(candidate_id, first.binding_key);
+            return Ok(source_authorization(&source.connector, first));
         }
-        let account = self
-            .chatgpt_accounts
-            .get(candidate_id)
-            .ok_or(ExecutorPrepareError::Authentication)?;
-        if !account.active.load(Ordering::Acquire) {
-            return Err(ExecutorPrepareError::Authentication);
-        }
+        let account = self.require_active_account(candidate_id)?;
         if account
             .agent_identity
             .read()
@@ -116,10 +86,7 @@ impl GatewayRuntime {
                         ),
                     });
                 }
-                Err(error) if account.token_authority.tokens(&account.id).await.is_none() => {
-                    return Err(error);
-                }
-                Err(_) => {}
+                Err(error) => account.require_oauth_fallback(error).await?,
             }
         }
         self.prepare_oauth_authorization(candidate_id, account, now_ms)
@@ -132,35 +99,16 @@ impl GatewayRuntime {
         account: &ChatGptAccountExecutor,
         now_ms: u64,
     ) -> std::result::Result<PreparedAuthorization, ExecutorPrepareError> {
-        let prepared = match account
-            .token_authority
-            .prepare_and_persist(
-                &account.id,
-                now_ms,
-                account.refresh_skew_ms,
-                account.refresh_adapter.as_ref(),
-                account.persistence_adapter.as_ref(),
-            )
-            .await
-        {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                let health = match &error {
-                    TokenAuthorityError::RequiresReauth(_) => Some(CandidateHealth::ReauthRequired),
-                    TokenAuthorityError::AccessTokenExpired
-                    | TokenAuthorityError::AccountNotFound
-                    | TokenAuthorityError::InvalidAccountId => Some(CandidateHealth::Unhealthy),
-                    _ => None,
-                };
-                if let Some(health) = health {
-                    self.set_candidate_health(candidate_id, health);
-                }
-                return Err(classify_token_authority_error(error));
-            }
-        };
+        let prepared = self
+            .prepare_current_oauth_token(candidate_id, account, now_ms)
+            .await?;
         let Ok(mut authorization) =
             HeaderValue::from_str(&format!("Bearer {}", prepared.tokens.access_token()))
         else {
+            let _guard = prepared
+                .dispatch_revision
+                .guard()
+                .ok_or(ExecutorPrepareError::Transient)?;
             self.set_candidate_health(candidate_id, CandidateHealth::Unhealthy);
             return Err(ExecutorPrepareError::InvalidCredential);
         };
@@ -188,19 +136,65 @@ impl GatewayRuntime {
         })
     }
 
+    async fn prepare_current_oauth_token(
+        &self,
+        candidate_id: &str,
+        account: &ChatGptAccountExecutor,
+        now_ms: u64,
+    ) -> std::result::Result<crate::accounts::PreparedToken, ExecutorPrepareError> {
+        // Re-read one replacement registration before dispatch. Never refresh
+        // the retired grant again or turn repeated login churn into an unbounded wait.
+        // A replacement's expiry must include time spent waiting for the old refresh.
+        let started = std::time::Instant::now();
+        for _ in 0..2 {
+            if !account.active.load(Ordering::Acquire) {
+                return Err(ExecutorPrepareError::Authentication);
+            }
+            match account
+                .token_authority
+                .prepare_and_persist_with_revision(
+                    &account.id,
+                    now_ms.saturating_add(started.elapsed().as_millis() as u64),
+                    account.refresh_skew_ms,
+                    account.refresh_adapter.as_ref(),
+                    account.persistence_adapter.as_ref(),
+                )
+                .await
+            {
+                Ok(prepared) => return Ok(prepared),
+                Err(failure) => {
+                    let Some(revision) = failure.revision else {
+                        return Err(classify_token_authority_error(failure.error));
+                    };
+                    let Some(_guard) = revision.guard() else {
+                        continue;
+                    };
+                    let health = match &failure.error {
+                        TokenAuthorityError::RequiresReauth(_) => {
+                            Some(CandidateHealth::ReauthRequired)
+                        }
+                        TokenAuthorityError::AccessTokenExpired
+                        | TokenAuthorityError::AccountNotFound
+                        | TokenAuthorityError::InvalidAccountId => Some(CandidateHealth::Unhealthy),
+                        _ => None,
+                    };
+                    if let Some(health) = health {
+                        self.set_candidate_health(candidate_id, health);
+                    }
+                    return Err(classify_token_authority_error(failure.error));
+                }
+            }
+        }
+        Err(ExecutorPrepareError::Transient)
+    }
+
     pub(crate) async fn refresh_authorization_after_unauthorized(
         &self,
         candidate_id: &str,
         rejected: &PreparedAuthorization,
         now_ms: u64,
     ) -> std::result::Result<PreparedAuthorization, ExecutorPrepareError> {
-        let account = self
-            .chatgpt_accounts
-            .get(candidate_id)
-            .ok_or(ExecutorPrepareError::Authentication)?;
-        if !account.active.load(Ordering::Acquire) {
-            return Err(ExecutorPrepareError::Authentication);
-        }
+        let account = self.require_active_account(candidate_id)?;
         let revision = rejected
             .token_revision
             .as_ref()
@@ -224,28 +218,60 @@ impl GatewayRuntime {
         expected_task_id: &str,
         now_ms: u64,
     ) -> std::result::Result<PreparedAuthorization, ExecutorPrepareError> {
-        let account = self
-            .chatgpt_accounts
-            .get(candidate_id)
-            .ok_or(ExecutorPrepareError::Authentication)?;
-        if !account.active.load(Ordering::Acquire) {
-            return Err(ExecutorPrepareError::Authentication);
-        }
+        let account = self.require_active_account(candidate_id)?;
         match account
             .ensure_agent_identity_task(Some(expected_task_id))
             .await
         {
             Ok(_) => self.prepare_authorization(candidate_id, now_ms).await,
-            Err(error) if account.token_authority.tokens(&account.id).await.is_none() => Err(error),
-            Err(_) => {
+            Err(error) => {
+                account.require_oauth_fallback(error).await?;
                 self.prepare_oauth_authorization(candidate_id, account, now_ms)
                     .await
             }
         }
     }
+
+    fn require_active_account(
+        &self,
+        candidate_id: &str,
+    ) -> std::result::Result<&ChatGptAccountExecutor, ExecutorPrepareError> {
+        self.account_state
+            .executors
+            .get(candidate_id)
+            .filter(|account| account.active.load(Ordering::Acquire))
+            .ok_or(ExecutorPrepareError::Authentication)
+    }
+}
+
+fn source_authorization(
+    connector: &SourceConnector,
+    binding: &SourceProtocolBinding,
+) -> PreparedAuthorization {
+    let (header_name, authorization) = connector.authorization_for_binding(binding);
+    PreparedAuthorization {
+        header_name,
+        authorization,
+        identity: None,
+        token_generation: None,
+        token_revision: None,
+        agent_task_id: None,
+        agent_credential_fingerprint: None,
+        agent_identity_revision: None,
+    }
 }
 
 impl ChatGptAccountExecutor {
+    async fn require_oauth_fallback(
+        &self,
+        agent_error: ExecutorPrepareError,
+    ) -> std::result::Result<(), ExecutorPrepareError> {
+        self.token_authority
+            .with_current_authorization(&self.id, |_, _| ())
+            .await
+            .ok_or(agent_error)
+    }
+
     async fn ensure_agent_identity_task(
         &self,
         expected_task_id: Option<&str>,
@@ -366,6 +392,7 @@ fn classify_token_authority_error(error: TokenAuthorityError) -> ExecutorPrepare
             ExecutorPrepareError::Persistence
         }
         TokenAuthorityError::RefreshFailed(_)
+        | TokenAuthorityError::RefreshDeferred { .. }
         | TokenAuthorityError::InvalidCapacity
         | TokenAuthorityError::CapacityReached => ExecutorPrepareError::Transient,
     }

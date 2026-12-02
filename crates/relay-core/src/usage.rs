@@ -3,26 +3,26 @@ mod cache_context;
 mod context_size;
 mod event;
 mod image;
+mod image_diagnostics;
 mod reasoning;
+mod report_totals;
 mod structured;
 mod tools;
 mod transport;
 mod upstream_error;
 
+pub use crate::pricing::context_band::{USAGE_CONTEXT_BAND_SQL, UsageContextBand};
 pub use api_equivalent::{
-    API_EQUIVALENT_AGGREGATE_SQL, ApiEquivalentBreakdown, ApiEquivalentUsage,
-    ApiModelPriceOverride, ApiModelPriceSources, CACHE_WRITE_TTL_BUCKET_SUMS_SQL,
-    CANDIDATE_ROLLUP_TOKEN_OFFSET, CandidatePriceQuery, CatalogPriceResolver, ObservedUsageSums,
-    PRICED_AGGREGATE_CACHE_WRITE_1H_TOKENS, PRICED_AGGREGATE_CACHE_WRITE_5M_TOKENS,
-    PRICED_AGGREGATE_CACHE_WRITE_SAMPLES, PRICED_AGGREGATE_CACHED_INPUT_TOKENS,
-    PRICED_AGGREGATE_CACHED_SAMPLES, PRICED_AGGREGATE_INPUT_SAMPLES, PRICED_AGGREGATE_INPUT_TOKENS,
-    PRICED_AGGREGATE_OUTPUT_SAMPLES, PRICED_AGGREGATE_OUTPUT_TOKENS,
-    PRICED_AGGREGATE_TOTAL_SAMPLES, PRICED_AGGREGATE_TOTAL_TOKENS,
-    PRICED_AGGREGATE_UNKNOWN_CACHE_WRITE_TOKENS, SourceModelPriceOverrides, USAGE_CONTEXT_BAND_SQL,
-    USAGE_PRICE_CLASS_SQL, UsageContextBand, UsagePriceClass,
-    estimate_api_equivalent_breakdown_with_token_price, estimate_api_equivalent_with_catalog,
-    estimate_api_equivalent_with_token_price, estimate_candidate_api_equivalent_with_catalog,
-    normalize_model_price_overrides, resolve_candidate_price,
+    API_EQUIVALENT_AGGREGATE_SQL, API_EQUIVALENT_ARCHIVE_AGGREGATE_SQL, ApiEquivalentBreakdown,
+    ApiEquivalentUsage, ApiModelPriceOverride, CatalogPriceResolver, ImagePriceComponent,
+    ImagePriceKind, ObservedUsageSums, PRICED_AGGREGATE_CACHE_WRITE_1H_TOKENS,
+    PRICED_AGGREGATE_CACHE_WRITE_5M_TOKENS, PRICED_AGGREGATE_CACHE_WRITE_SAMPLES,
+    PRICED_AGGREGATE_CACHED_INPUT_TOKENS, PRICED_AGGREGATE_CACHED_SAMPLES,
+    PRICED_AGGREGATE_INPUT_SAMPLES, PRICED_AGGREGATE_INPUT_TOKENS, PRICED_AGGREGATE_OUTPUT_SAMPLES,
+    PRICED_AGGREGATE_OUTPUT_TOKENS, PRICED_AGGREGATE_TOTAL_SAMPLES, PRICED_AGGREGATE_TOTAL_TOKENS,
+    PRICED_AGGREGATE_UNKNOWN_CACHE_WRITE_TOKENS, USAGE_PRICE_CLASS_SQL, UsagePriceClass,
+    image_price_components, normalize_model_price_keys, normalize_model_price_overrides,
+    split_reported_cache_write_tokens, validate_model_price_overrides,
 };
 pub use cache_context::{
     CacheBreakpointDiagnostics, CacheContextBaseline, CacheContextDiagnostics, CacheContextScope,
@@ -30,21 +30,28 @@ pub use cache_context::{
     CacheKeyPresence, CachePolicyDiagnostics, CachePolicyMode, CachePolicyTtl, CachePrewarm,
     LeadingContextAlignment, ProviderCacheDiagnostics, ProviderCacheMissReason,
 };
-pub use context_size::{ConversationSizeBreakdown, RequestContextSize};
+pub use context_size::{ConversationSizeBreakdown, InstructionPlacement, RequestContextSize};
 pub use event::{ErrorOrigin, UsageEvent, UsageTransport};
-pub use image::ImageUsage;
+pub use image::{ImageUsage, SvgUsage};
+pub use image_diagnostics::{
+    ImageDiagnostics, ImageDimensions, ImageHeaderStatus, ImageOptionsDiagnostics,
+    ImageOutputDiagnostics,
+};
 pub(crate) use reasoning::ReasoningEffortDiagnostics;
 pub use reasoning::normalize_reasoning_effort;
+pub use report_totals::measured_generation_output_tokens;
 pub use structured::ProviderUsageDetails;
-pub(crate) use structured::reported_cache_write_buckets;
 pub use tools::{
     BasisPointsCatalogDiagnostics, BasisPointsCatalogSelectionReason, TerminalOutputKind,
     ToolChoiceMode, ToolUseDiagnostics,
 };
 pub use transport::{
-    CodexServerTiming, FullRequestReason, RequestContentEncoding, RequestPayloadDiagnostics,
-    RequestPayloadMode, RequestPreparationDiagnostics, StreamResponseDiagnostics,
-    TransportDiagnostics, TransportFallbackReason, TransportMode, TransportResponseFormat,
+    AttachmentPreparationDiagnostics, CodexServerTiming, ConnectionResetReason, FullRequestReason,
+    RequestContentEncoding, RequestPayloadDiagnostics, RequestPayloadMode,
+    RequestPreparationDiagnostics, SocketOutputMismatch, SocketOutputReconciliation,
+    SocketReplayField, SocketReplayItemKind, SocketReplayValueKind, SocketUnknownFieldChanges,
+    StreamResponseDiagnostics, TransportDiagnostics, TransportFailureKind, TransportFallbackReason,
+    TransportMode, TransportResponseFormat,
 };
 pub use upstream_error::UpstreamErrorDetails;
 
@@ -97,6 +104,34 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub type UsageCallback = Arc<dyn Fn(UsageEvent) + Send + Sync>;
+
+pub(crate) fn emit_callback(callback: &UsageCallback, mut event: UsageEvent) {
+    event.normalize_client_cancellation();
+    let local_failure = event.error_origin() == Some(ErrorOrigin::Relay);
+    if !event.success
+        && event.error_category.as_deref() != Some(crate::error_codes::CLIENT_CANCELLED)
+        && let Some(transport) = event.routing.as_mut().and_then(|r| r.transport.as_mut())
+        && transport.failure_kind.is_none()
+    {
+        transport.failure_kind = if local_failure {
+            Some(TransportFailureKind::Local)
+        } else if event.upstream_error.is_some()
+            || transport
+                .upstream_http_status
+                .is_some_and(|status| status >= 400)
+        {
+            Some(TransportFailureKind::Upstream)
+        } else {
+            None
+        };
+    }
+    if event.success
+        && let Some(routing) = event.routing.as_mut()
+    {
+        routing.attempt_outcome = Some(crate::AttemptOutcome::Completed);
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(event)));
+}
 
 /// A provider-neutral monetary value attached to measured token usage.
 ///

@@ -1,7 +1,9 @@
 use super::order::normalize;
-use super::{MAX_RECORDS, validate_metadata_payload};
+use super::{MAX_RECORDS, ModelMetadataError, parsing::into_metadata_records};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod litellm;
 
 const IDENTITY_PRIORITY: &str = "_relay_identity_priority";
 
@@ -34,14 +36,16 @@ pub(super) fn merge_reference_records(
     mut details: Option<Value>,
     mut openrouter: Option<Value>,
     litellm: Option<Value>,
-) -> BTreeMap<String, Value> {
+) -> Result<BTreeMap<String, Value>, ModelMetadataError> {
+    // Release unused pricing fields before the other sources gain merge
+    // metadata. Insert the projection last to keep the same field priority.
+    let litellm = litellm::project_records(litellm);
     let mut merged_records = BTreeMap::new();
-    for (source_id, source_record) in validate_metadata_payload(&primary).unwrap_or_default() {
-        insert(&mut merged_records, &source_id, source_record.clone(), 0);
+    if let Ok(records) = into_metadata_records(primary) {
+        for (source_id, source_record) in records {
+            insert(&mut merged_records, &source_id, source_record, 0)?;
+        }
     }
-    // The primary validator supports several legacy shapes. Preserve that
-    // traversal, but release its tree before merging the auxiliary sources.
-    drop(primary);
     let canonical_ids: BTreeSet<_> = merged_records.keys().cloned().collect();
     for (provider_name, provider_record) in details
         .as_mut()
@@ -91,7 +95,7 @@ pub(super) fn merge_reference_records(
                     aliases.push(json!(alias));
                 }
             }
-            insert(&mut merged_records, &qualified_id, projected, 3);
+            insert(&mut merged_records, &qualified_id, projected, 3)?;
         }
     }
     drop(details);
@@ -151,100 +155,14 @@ pub(super) fn merge_reference_records(
             if canonical_ids.contains(&normalize(&route_model_id)) {
                 projected_record["canonical_model_id"] = json!(route_model_id);
             }
-            insert(&mut merged_records, &scoped_id, projected_record, 1);
+            insert(&mut merged_records, &scoped_id, projected_record, 1)?;
         }
     }
     drop(openrouter);
-    for (model_id, pricing_record) in litellm
-        .as_ref()
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
-        if model_id == "sample_spec" {
-            continue;
-        }
-        let Some(integration_provider) = pricing_record
-            .get("litellm_provider")
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        let qualified_id = provider_scoped_id(integration_provider, model_id);
-        let mut projected_record = Map::new();
-        for (from, to) in [
-            ("supports_function_calling", "tool_call"),
-            ("supports_response_schema", "structured_output"),
-            ("supports_vision", "attachment"),
-            ("supports_reasoning", "reasoning"),
-            ("supports_prompt_caching", "prompt_caching"),
-            ("supports_parallel_function_calling", "parallel_tool_call"),
-            ("supports_tool_choice", "tool_choice"),
-            ("supports_native_streaming", "streaming"),
-        ] {
-            if let Some(flag) = pricing_record.get(from).and_then(Value::as_bool) {
-                projected_record.insert(to.into(), json!(flag));
-            }
-        }
-        for field in [
-            "aliases",
-            "canonical_model_id",
-            "protocol_preferences",
-            "supported_modalities",
-            "supported_output_modalities",
-            "supported_service_tiers",
-            "service_tiers",
-            "supported_parameters",
-            "reasoning_options",
-        ] {
-            if let Some(value) = pricing_record.get(field) {
-                projected_record.insert(field.into(), value.clone());
-            }
-        }
-        if let Some(record) = pricing_record.as_object() {
-            let efforts = super::reasoning::parse_effort_flags(record);
-            if !efforts.is_empty() {
-                projected_record.insert("reasoning_effort_levels".into(), json!(efforts));
-            }
-        }
-        for (from, to) in [
-            ("supported_modalities", "input"),
-            ("supported_output_modalities", "output"),
-        ] {
-            if let Some(value) = pricing_record.get(from).filter(|value| value.is_array()) {
-                projected_record
-                    .entry("modalities")
-                    .or_insert_with(|| json!({}))[to] = value.clone();
-            }
-        }
-        let mut token_limits = Map::new();
-        // LiteLLM's `max_tokens` is a legacy provider parameter. Its sample
-        // specification uses it as an output fallback, so it cannot establish
-        // a context window. Only the explicit input/output fields have stable
-        // semantics here.
-        for (from, to) in [
-            ("max_input_tokens", "input"),
-            ("max_output_tokens", "output"),
-        ] {
-            if let Some(limit) = pricing_record
-                .get(from)
-                .and_then(Value::as_u64)
-                .filter(|token_limit| *token_limit > 0)
-            {
-                token_limits.insert(to.into(), json!(limit));
-            }
-        }
-        if !token_limits.is_empty() {
-            projected_record.insert("limit".into(), Value::Object(token_limits));
-        }
-        insert(
-            &mut merged_records,
-            &qualified_id,
-            Value::Object(projected_record),
-            2,
-        );
+    for (id, record) in litellm {
+        insert(&mut merged_records, &id, record, 2)?;
     }
-    merged_records
+    Ok(merged_records)
 }
 
 fn insert(
@@ -252,11 +170,14 @@ fn insert(
     model_id: &str,
     mut metadata_record: Value,
     priority: u64,
-) {
+) -> Result<(), ModelMetadataError> {
     if !crate::is_valid_model_token(model_id) || !metadata_record.is_object() {
-        return;
+        return Ok(());
     }
     let normalized_model_id = normalize(model_id);
+    if merged_records.len() >= MAX_RECORDS && !merged_records.contains_key(&normalized_model_id) {
+        return Err(ModelMetadataError::InvalidCatalog);
+    }
     metadata_record[IDENTITY_PRIORITY] = json!(priority);
     if metadata_record.get("reasoning").is_some()
         && metadata_record.get("reasoning_source").is_none()
@@ -277,9 +198,10 @@ fn insert(
             .expect("object record")
             .remove(super::provenance::MARKER);
         fill_missing(existing_record, metadata_record);
-    } else if merged_records.len() < MAX_RECORDS {
+    } else {
         merged_records.insert(normalized_model_id, metadata_record);
     }
+    Ok(())
 }
 
 fn fill_missing(target: &mut Value, fallback: Value) {
@@ -311,9 +233,9 @@ fn fill_missing(target: &mut Value, fallback: Value) {
 
 /// Fresh evidence wins within an exact provider/model scope. Last-known stale
 /// records remain available only for missing fields or missing identities.
-pub(super) fn fill_stale_gaps(mut fresh: Value, stale: Value) -> Value {
+pub(super) fn fill_stale_gaps(mut fresh: Value, stale: Value) -> Result<Value, ModelMetadataError> {
     let Some(targets) = fresh.as_object_mut() else {
-        return stale;
+        return Ok(stale);
     };
     if let Value::Object(records) = stale {
         for (id, mut record) in records {
@@ -328,10 +250,12 @@ pub(super) fn fill_stale_gaps(mut fresh: Value, stale: Value) -> Value {
                 fill_missing(target, record);
             } else if targets.len() < MAX_RECORDS {
                 targets.insert(id, record);
+            } else {
+                return Err(ModelMetadataError::InvalidCatalog);
             }
         }
     }
-    fresh
+    Ok(fresh)
 }
 
 #[cfg(test)]
@@ -350,6 +274,7 @@ mod tests {
             openrouter.cloned(),
             litellm.cloned(),
         )
+        .unwrap()
     }
 
     #[test]
@@ -371,7 +296,8 @@ mod tests {
             Some(details),
             Some(router),
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(records.len(), 3);
         assert_eq!(records["vendor/actual"]["aliases"], json!(["vendor/alias"]));
         assert_eq!(

@@ -88,11 +88,7 @@ async fn websocket_adapter_preparation_rejection_is_recorded_once() {
         .send(ClientWsMessage::Text(request.to_string()))
         .await
         .unwrap();
-    let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let frame = receive_websocket_data_with_timeout(&mut socket, Duration::from_secs(5)).await;
     let ClientWsMessage::Text(frame) = frame else {
         panic!("expected a local protocol error");
     };
@@ -135,7 +131,10 @@ async fn websocket_adapter_preparation_rejection_is_recorded_once() {
 #[tokio::test]
 async fn original_errors_reach_usage_for_http_failed_json_and_sse() {
     for (status, streaming) in [(422, false), (200, false), (200, true)] {
-        let payload = json!({"error": {"code": "future_validation_error", "type": "invalid_request_error", "message": "Invalid field: temperature"}});
+        let mut payload = json!({"error": {"code": "future_validation_error", "type": "invalid_request_error", "message": "Invalid field: temperature"}});
+        if status == 422 {
+            payload["usage"] = json!({"input_tokens":13,"output_tokens":2,"total_tokens":15});
+        }
         let body = if streaming {
             format!(
                 "data: {}\n\n",
@@ -180,6 +179,11 @@ async fn original_errors_reach_usage_for_http_failed_json_and_sse() {
         assert_eq!(events.len(), 1);
         let event = &events[0];
         assert!(!event.success);
+        if status == 422 {
+            assert_eq!(event.input_tokens, Some(13));
+            assert_eq!(event.output_tokens, Some(2));
+            assert_eq!(event.total_tokens, Some(15));
+        }
         assert_eq!(
             event.error_category.as_deref(),
             Some("upstream_invalid_request")

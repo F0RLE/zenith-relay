@@ -31,6 +31,106 @@ fn native_runtime(source: RuntimeSource) -> GatewayRuntime {
     .unwrap()
 }
 
+#[tokio::test]
+async fn source_projections_keep_the_selected_upstreams_evidence_and_credentials() {
+    let mut configured =
+        RuntimeSource::unrestricted(source("multi", "synthetic-source-key", &["Test-Model"]));
+    let upstreams = [
+        (WireApi::Responses, 10, "/v1/responses", "authorization"),
+        (WireApi::Messages, 20, "/v1/messages", "x-api-key"),
+    ];
+    configured.protocol_config.capabilities = upstreams
+        .iter()
+        .map(
+            |&(upstream_wire_api, checked_at_ms, _, _)| ModelEndpointCapability {
+                model_id: "test-model".into(),
+                upstream_wire_api,
+                status: CapabilityStatus::Declared,
+                origin: CapabilityOrigin::Catalog,
+                checked_at_ms,
+                features: BTreeMap::new(),
+                reasoning_efforts: Vec::new(),
+                token_limits: Default::default(),
+                service_tiers: None,
+            },
+        )
+        .collect();
+    configured.protocol_bindings.push(SourceProtocolBinding {
+        wire_api: WireApi::Responses,
+        adapter: SourceAdapter::ResponsesToMessages,
+        reasoning_mode: MessagesReasoningMode::Adaptive,
+        cache_write_ttl: CacheWriteTtl::OneHour,
+        model_ids: vec!["Test-Model".into()],
+    });
+    let runtime = native_runtime(configured);
+    for client in [WireApi::Responses, WireApi::Messages] {
+        let routes = runtime.executor_routes(
+            "multi",
+            "test-model",
+            &CandidateScope::default(),
+            &[client],
+            false,
+        );
+        assert_eq!(routes.len(), upstreams.len());
+        assert!(routes[0].adapter.is_passthrough());
+        for (upstream, observed_at, path, header) in upstreams {
+            let route = routes
+                .iter()
+                .find(|route| route.adapter.upstream_protocol(client).wire_api() == upstream)
+                .unwrap();
+            let evidence = route.route_capability.as_ref().unwrap();
+            assert_eq!(evidence.upstream_wire_api, upstream);
+            assert_eq!(evidence.checked_at_ms, observed_at);
+            assert_eq!(route.upstream_url.path(), path);
+            assert_eq!(route.source_model, "Test-Model");
+            assert_eq!(
+                route.cache_write_ttl,
+                if client == WireApi::Responses && upstream == WireApi::Messages {
+                    CacheWriteTtl::OneHour
+                } else {
+                    CacheWriteTtl::Provider
+                }
+            );
+            let auth = runtime.prepare_route_authorization(route, 0).await.unwrap();
+            assert_eq!(auth.header_name.as_str(), header);
+        }
+    }
+    assert!(matches!(
+        runtime.prepare_authorization("multi", 0).await,
+        Err(ExecutorPrepareError::Authentication)
+    ));
+}
+
+#[test]
+fn discovery_only_connector_cannot_act_as_a_candidate() {
+    let runtime = GatewayRuntime::from_pool(
+        vec![
+            RuntimeSource::unrestricted(source("discoverable", "synthetic", &[])),
+            RuntimeSource::unrestricted(source("routable", "synthetic", &["test"])),
+        ],
+        vec![RuntimeLocalKey::unrestricted(key("key", "synthetic-local"))],
+        GatewayRuntimeOptions::default(),
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    assert!(runtime.source_state.sources.contains_key("discoverable"));
+    assert_eq!(
+        runtime.api_source_candidate_ids(),
+        HashSet::from(["routable".into()])
+    );
+    assert!(runtime.fence_source_dispatch("discoverable").is_empty());
+    assert!(matches!(
+        runtime.prepare_source_authorization(
+            "discoverable",
+            SourceProtocolBindingKey {
+                wire_api: WireApi::Responses,
+                adapter: SourceAdapter::Native,
+            }
+        ),
+        Err(ExecutorPrepareError::Authentication)
+    ));
+}
+
 #[test]
 fn native_protocol_is_independent_of_the_harness_protocol() {
     let models = [
@@ -99,6 +199,82 @@ fn native_protocol_is_independent_of_the_harness_protocol() {
         }
     }
     assert_eq!(runtime.lock_scheduler().candidates().count(), 1);
+}
+
+#[tokio::test]
+async fn google_compatibility_root_is_pinned_with_and_without_stored_hint() {
+    for path in ["/v1beta/openai", "/v1beta/openai/"] {
+        for with_saved_hint in [false, true] {
+            let mut configured =
+                RuntimeSource::unrestricted(source("google", "synthetic", &["flash-test"]));
+            configured.source.base_url = format!("https://generativelanguage.googleapis.com{path}");
+            if with_saved_hint {
+                configured.protocol_config =
+                    crate::SourceProtocolConfig::automatic(&configured.source.base_url);
+            }
+            let runtime = native_runtime(configured);
+            assert_eq!(
+                runtime.visible_models_for_secret("synthetic-key", &[WireApi::Responses], 1),
+                ["flash-test"]
+            );
+            for client in WireApi::ALL_NATIVE {
+                let routes = runtime.executor_routes(
+                    "google",
+                    "flash-test",
+                    &CandidateScope::default(),
+                    &[client],
+                    true,
+                );
+                assert_eq!(routes.len(), 1, "{path} {with_saved_hint} {client:?}");
+                let route = &routes[0];
+                assert_eq!(
+                    route.adapter.upstream_protocol(client).wire_api(),
+                    WireApi::ChatCompletions
+                );
+                assert_eq!(route.upstream_url.path(), "/v1beta/openai/chat/completions");
+                assert_eq!(
+                    route.route_capability.as_ref().unwrap().origin,
+                    CapabilityOrigin::EndpointUrl
+                );
+                let auth = runtime.prepare_route_authorization(route, 0).await.unwrap();
+                assert_eq!(auth.header_name.as_str(), "authorization");
+            }
+        }
+    }
+}
+
+#[test]
+fn refreshing_reference_identity_does_not_revoke_an_existing_binding() {
+    let model = "future-model";
+    let configured =
+        RuntimeSource::unrestricted(source("configured-source", "synthetic", &[model]));
+    let runtime = native_runtime(configured);
+    let ordinary_route = || {
+        runtime
+            .executor_route(
+                "configured-source",
+                model,
+                &CandidateScope::default(),
+                &[WireApi::Responses],
+                false,
+            )
+            .unwrap()
+    };
+    let first = ordinary_route();
+    runtime
+        .provider_metadata
+        .reference_catalog
+        .as_ref()
+        .unwrap()
+        .replace(
+            crate::model_metadata::ModelMetadataCatalog::from_models_dev_json(
+                r#"{"google/future-model":{"name":"Future Model","family":"gemini"}}"#,
+            )
+            .unwrap(),
+        );
+    let refreshed = ordinary_route();
+    assert_eq!(refreshed.binding_key(), first.binding_key());
+    assert_eq!(refreshed.upstream_url, first.upstream_url);
 }
 
 #[test]

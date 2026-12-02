@@ -18,7 +18,12 @@ impl WakeCoordinator {
 
     pub fn remove_pending_for_account(&mut self, account_id: &str, completed_at_ms: u64) -> usize {
         self.cancel_matching(
-            |cycle| cycle.account_id == account_id,
+            |cycle| {
+                cycle.account_id == account_id
+                    || cycle.verification.as_ref().is_some_and(|verification| {
+                        verification.quota_reader_account_id.as_deref() == Some(account_id)
+                    })
+            },
             completed_at_ms,
             "wake_account_canceled",
         )
@@ -27,7 +32,16 @@ impl WakeCoordinator {
     pub fn mark_natural_use_for_account(&mut self, account_id: &str, used_at_ms: u64) -> usize {
         let mut history = Vec::new();
         for cycle in &mut self.state.cycles {
-            if cycle.status == WakeCycleStatus::Completed || cycle.account_id != account_id {
+            let reader_match = cycle.verification.as_ref().is_some_and(|verification| {
+                verification.quota_reader_account_id.as_deref() == Some(account_id)
+                    && verification
+                        .baseline_window
+                        .as_ref()
+                        .is_some_and(|window| used_at_ms >= window.observed_at_ms)
+            });
+            if cycle.status == WakeCycleStatus::Completed
+                || (cycle.account_id != account_id && !reader_match)
+            {
                 continue;
             }
             history.push(natural_use_history(cycle, used_at_ms));
@@ -53,6 +67,7 @@ impl WakeCoordinator {
         let outcome = match completion.outcome {
             WakeCompletionOutcome::Confirmed => WakeOutcome::Confirmed,
             WakeCompletionOutcome::Unconfirmed => WakeOutcome::Unconfirmed,
+            WakeCompletionOutcome::Skipped => WakeOutcome::SkippedIneligible,
             WakeCompletionOutcome::Failed => WakeOutcome::Failed,
         };
         let history = {
@@ -61,8 +76,10 @@ impl WakeCoordinator {
                 .request
                 .as_ref()
                 .map(|request| request.model_id.clone());
-            if completion.outcome == WakeCompletionOutcome::Confirmed
-                || cycle.attempts_started >= cycle.max_attempts
+            if matches!(
+                completion.outcome,
+                WakeCompletionOutcome::Confirmed | WakeCompletionOutcome::Skipped
+            ) || cycle.attempts_started >= cycle.max_attempts
             {
                 cycle.finish(completed_at_ms);
             } else {
@@ -91,6 +108,10 @@ impl WakeCoordinator {
                 error_code: completion.error_code.map(|code| safe_error_code(&code)),
             }
         };
+        if completion.outcome == WakeCompletionOutcome::Skipped && permit.attempt == 1 {
+            // The preflight stopped the first attempt before dispatch.
+            self.state.cycles.remove(index);
+        }
         self.push_history(history);
         true
     }

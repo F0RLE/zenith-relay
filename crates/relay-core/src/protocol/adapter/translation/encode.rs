@@ -1,6 +1,8 @@
 use super::*;
 use serde_json::{Map, json};
 
+mod tool_discovery;
+
 pub(super) fn request(
     request: &Request,
     protocol: WireApi,
@@ -21,10 +23,16 @@ pub(super) fn request(
         request_fields.insert("model".into(), model.into());
         request_fields.insert("stream".into(), stream.into());
     }
-    let (history, system) = conversation(request, protocol, native_turns)?;
+    let additions = if protocol == WireApi::Responses {
+        tool_discovery::additions(request)?
+    } else {
+        BTreeMap::new()
+    };
+    let (history, system) =
+        conversation(request, protocol, native_turns, capabilities, &additions)?;
     request_fields.insert(
         match protocol {
-            WireApi::Responses => "input",
+            WireApi::Responses | WireApi::GeminiInteractions => "input",
             WireApi::Gemini => "contents",
             _ => "messages",
         }
@@ -39,19 +47,23 @@ pub(super) fn request(
             WireApi::Gemini => {
                 request_fields.insert("systemInstruction".into(), json!({"parts": system}));
             }
+            WireApi::GeminiInteractions => {
+                let text = system.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+                request_fields.insert("system_instruction".into(), text.join("\n\n").into());
+            }
             _ => {}
         }
     }
     let mut generation = Map::new();
     {
-        let controls = if protocol == WireApi::Gemini {
+        let controls = if matches!(protocol, WireApi::Gemini | WireApi::GeminiInteractions) {
             &mut generation
         } else {
             &mut request_fields
         };
         write_sampling(controls, request, protocol, capabilities)?;
     }
-    write_tools(&mut request_fields, request, protocol)?;
+    write_tools(&mut request_fields, &mut generation, request, protocol)?;
     if let Some(format) = &request.output_format {
         parts::output_format(&mut request_fields, &mut generation, format, protocol)?;
     }
@@ -63,13 +75,18 @@ pub(super) fn request(
         reasoning_mode,
         capabilities,
     )?;
-    if protocol == WireApi::Gemini && !generation.is_empty() {
-        request_fields.insert("generationConfig".into(), generation.into());
+    if !generation.is_empty() {
+        let field = match protocol {
+            WireApi::Gemini => "generationConfig",
+            WireApi::GeminiInteractions => "generation_config",
+            _ => unreachable!("only Gemini protocols nest generation controls"),
+        };
+        request_fields.insert(field.into(), generation.into());
     }
     if protocol == WireApi::ChatCompletions && stream {
         request_fields.insert("stream_options".into(), json!({"include_usage": true}));
     }
-    if protocol == WireApi::Responses {
+    if matches!(protocol, WireApi::Responses | WireApi::GeminiInteractions) {
         request_fields.insert("store".into(), false.into());
     }
     Ok(request_fields.into())
@@ -79,10 +96,14 @@ fn conversation(
     request: &Request,
     protocol: WireApi,
     native_turns: &BTreeMap<usize, Vec<Value>>,
+    capabilities: Option<&crate::model_metadata::ModelCapabilities>,
+    additions: &BTreeMap<usize, Value>,
 ) -> AdapterResult<(Vec<Value>, Vec<Value>)> {
     let mut history: Vec<Value> = Vec::new();
     let mut system = Vec::new();
     let mut assistant_started = false;
+    let mut last_conversation_role = None;
+    let mut inline_system_pending = false;
     let mut gemini_call_ids = BTreeMap::new();
     let portable_messages_end = request
         .messages
@@ -98,38 +119,69 @@ fn conversation(
                 })
         })
         .map(|index| index + usize::from(request.instructions.is_some()));
+    let interleaved_system = protocol == WireApi::Messages
+        && capabilities.is_some_and(|capability| capability.interleaved_system == Some(true));
+    let instruction_parameter = match request.origin {
+        Some(WireApi::Responses) => "input[].role",
+        Some(WireApi::GeminiInteractions) => "system_instruction",
+        Some(WireApi::Gemini) => "contents[].role",
+        _ => "messages[].role",
+    };
     for (position, message) in request
         .instructions
         .iter()
         .chain(&request.messages)
         .enumerate()
     {
-        if matches!(message.role, Role::System | Role::Developer)
-            && matches!(protocol, WireApi::Messages | WireApi::Gemini)
+        if let Some(addition) = position
+            .checked_sub(usize::from(request.instructions.is_some()))
+            .and_then(|index| additions.get(&index))
         {
-            if assistant_started {
-                // Initial client attachments can follow a user message, but
-                // later instructions must not govern earlier assistant turns.
+            history.push(addition.clone());
+        }
+        if matches!(message.role, Role::System | Role::Developer)
+            && matches!(
+                protocol,
+                WireApi::Messages | WireApi::Gemini | WireApi::GeminiInteractions
+            )
+        {
+            let inline = interleaved_system && !history.is_empty();
+            let invalid_inline = inline
+                && (message.role != Role::System
+                    || message.blocks.is_empty()
+                    || last_conversation_role != Some(Role::User));
+            if invalid_inline || (!inline && assistant_started) {
+                // Hoisting an unrepresentable instruction changes earlier turns.
                 return Err(AdapterError::parameter_unsupported_for(
-                    match request.origin {
-                        Some(WireApi::Responses) => "input[].role",
-                        Some(WireApi::Gemini) => "contents[].role",
-                        _ => "messages[].role",
-                    },
+                    instruction_parameter,
                 ));
             }
+            let mut content = Vec::new();
             for block in &message.blocks {
                 let Block::Text(text) = block else {
                     return Err(AdapterError::parameter_unsupported());
                 };
-                system.push(if protocol == WireApi::Messages {
-                    json!({"type": "text", "text": text})
-                } else {
-                    json!({"text": text})
+                content.push(match protocol {
+                    WireApi::Messages => json!({"type": "text", "text": text}),
+                    WireApi::GeminiInteractions => json!(text),
+                    _ => json!({"text": text}),
                 });
+            }
+            if inline {
+                history.push(json!({"role":"system", "content":content}));
+                inline_system_pending = true;
+            } else {
+                system.extend(content);
             }
             continue;
         }
+        if inline_system_pending && message.role != Role::Assistant {
+            return Err(AdapterError::parameter_unsupported_for(
+                instruction_parameter,
+            ));
+        }
+        inline_system_pending = false;
+        last_conversation_role = Some(message.role);
         assistant_started |= message.role == Role::Assistant;
         let native = position
             .checked_sub(usize::from(request.instructions.is_some()))
@@ -171,9 +223,14 @@ fn conversation(
                 super::tool_search::lower_result(block, &request.client_tools)?;
             }
             if (request.origin == Some(WireApi::Responses)
-                && matches!(protocol, WireApi::Messages | WireApi::Gemini))
-                || (request.origin == Some(WireApi::Messages)
-                    && message.role == Role::Assistant
+                && matches!(
+                    protocol,
+                    WireApi::Messages | WireApi::Gemini | WireApi::GeminiInteractions
+                ))
+                || (matches!(
+                    request.origin,
+                    Some(WireApi::Messages | WireApi::GeminiInteractions)
+                ) && message.role == Role::Assistant
                     && matches!(protocol, WireApi::Responses | WireApi::Gemini)
                     && portable_messages_end.is_some_and(|end| position < end))
             {
@@ -221,6 +278,9 @@ fn conversation(
             history.push(item);
         }
     }
+    if let Some(addition) = additions.get(&request.messages.len()) {
+        history.push(addition.clone());
+    }
     Ok((history, system))
 }
 
@@ -241,12 +301,7 @@ fn write_sampling(
     if let Some(tokens) = max_tokens {
         controls.insert(
             match protocol {
-                WireApi::Responses => "max_output_tokens",
-                WireApi::GeminiInteractions => {
-                    return Err(AdapterError::parameter_unsupported_for(
-                        "gemini_interactions.native_only",
-                    ));
-                }
+                WireApi::Responses | WireApi::GeminiInteractions => "max_output_tokens",
                 WireApi::ChatCompletions => "max_completion_tokens",
                 WireApi::Messages => "max_tokens",
                 WireApi::Gemini => "maxOutputTokens",
@@ -275,7 +330,7 @@ fn write_sampling(
         }
         controls.insert(
             match protocol {
-                WireApi::Messages => "stop_sequences",
+                WireApi::Messages | WireApi::GeminiInteractions => "stop_sequences",
                 WireApi::Gemini => "stopSequences",
                 _ => "stop",
             }
@@ -319,7 +374,10 @@ fn write_sampling(
         }
     }
     if let Some(seed) = request.seed {
-        if !matches!(protocol, WireApi::ChatCompletions | WireApi::Gemini) {
+        if !matches!(
+            protocol,
+            WireApi::ChatCompletions | WireApi::Gemini | WireApi::GeminiInteractions
+        ) {
             return Err(AdapterError::parameter_unsupported_for("seed"));
         }
         controls.insert("seed".into(), seed.into());
@@ -329,11 +387,15 @@ fn write_sampling(
 
 fn write_tools(
     request_fields: &mut Map<String, Value>,
+    generation: &mut Map<String, Value>,
     request: &Request,
     protocol: WireApi,
 ) -> AdapterResult<()> {
     if request.web_search.is_some() && protocol != WireApi::Messages {
         return Err(AdapterError::unsupported_tool().with_parameter("tools.web_search"));
+    }
+    if protocol == WireApi::GeminiInteractions && request.deferred_tools.is_some() {
+        return Err(AdapterError::unsupported_tool().with_parameter("tools.defer_loading"));
     }
     if request.web_search.is_some() && request.tools.iter().any(|tool| tool.name == "web_search") {
         return Err(AdapterError::invalid_request().with_parameter("tools.name"));
@@ -348,24 +410,33 @@ fn write_tools(
             Ok(())
         };
     }
-    let mut declarations = request
-        .tools
-        .iter()
-        .map(|tool| parts::function(tool, protocol))
-        .collect::<AdapterResult<Vec<_>>>()?;
-    if let Some(search) = &request.web_search {
-        declarations.push(search.clone());
-    }
-    request_fields.insert(
-        "tools".into(),
-        if protocol == WireApi::Gemini {
-            json!([{"functionDeclarations": declarations}])
-        } else {
-            declarations.into()
-        },
-    );
-    if let Some(choice) = &request.tool_choice {
+    // Deferred Responses catalogs are declared incrementally in input. A root
+    // `tools: []` would revoke those declarations rather than leave them active.
+    if protocol != WireApi::Responses || request.deferred_tools.is_none() {
+        let mut declarations = request
+            .tools
+            .iter()
+            .map(|tool| parts::function(tool, protocol))
+            .collect::<AdapterResult<Vec<_>>>()?;
+        if let Some(search) = &request.web_search {
+            declarations.push(search.clone());
+        }
         request_fields.insert(
+            "tools".into(),
+            if protocol == WireApi::Gemini {
+                json!([{"functionDeclarations": declarations}])
+            } else {
+                declarations.into()
+            },
+        );
+    }
+    if let Some(choice) = &request.tool_choice {
+        let choice_fields = if protocol == WireApi::GeminiInteractions {
+            generation
+        } else {
+            &mut *request_fields
+        };
+        choice_fields.insert(
             if protocol == WireApi::Gemini {
                 "toolConfig"
             } else {
@@ -377,11 +448,6 @@ fn write_tools(
     }
     if let Some(parallel) = request.parallel_tools {
         match protocol {
-            WireApi::GeminiInteractions => {
-                return Err(AdapterError::parameter_unsupported_for(
-                    "gemini_interactions.native_only",
-                ));
-            }
             WireApi::Responses | WireApi::ChatCompletions => {
                 request_fields.insert("parallel_tool_calls".into(), parallel.into());
             }
@@ -393,7 +459,7 @@ fn write_tools(
                     choice["disable_parallel_tool_use"] = (!parallel).into();
                 }
             }
-            WireApi::Gemini => {
+            WireApi::Gemini | WireApi::GeminiInteractions => {
                 // Gemini has no native toggle. JSON and stream translation
                 // enforce the client's limit before forwarding tool calls.
             }
@@ -410,17 +476,34 @@ fn write_reasoning(
     mode: MessagesReasoningMode,
     capabilities: Option<&crate::model_metadata::ModelCapabilities>,
 ) -> AdapterResult<()> {
-    let Some(reasoning) = &request.reasoning else {
+    if let Some(reasoning) = &request.reasoning {
+        parts::thinking(
+            request_fields,
+            generation,
+            reasoning,
+            protocol,
+            mode,
+            request.max_tokens.is_some(),
+            capabilities,
+        )?;
+    }
+    // An availability-only display request never enables a disabled or known
+    // non-reasoning model, nor creates an unsupported control for it.
+    if matches!(&request.reasoning, Some(Reasoning::Effort(effort)) if crate::catalog::canonical_reasoning_level(effort) == "none")
+        || capabilities.is_some_and(|capabilities| capabilities.reasoning == Some(false))
+    {
         return Ok(());
-    };
-    parts::thinking(
+    }
+    parts::thinking_display(
         request_fields,
         generation,
-        reasoning,
+        request.reasoning_display,
         protocol,
-        mode,
-        request.max_tokens.is_some(),
-        capabilities,
+        match request.origin {
+            Some(WireApi::Gemini) => "generationConfig.thinkingConfig.includeThoughts",
+            Some(WireApi::GeminiInteractions) => "generation_config.thinking_summaries",
+            _ => "thinking.display",
+        },
     )
 }
 

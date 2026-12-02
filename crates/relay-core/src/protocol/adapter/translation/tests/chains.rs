@@ -4,10 +4,11 @@ use super::*;
 fn every_adapter_preserves_long_parallel_tool_chains_and_reversed_results() {
     let capabilities = crate::model_metadata::ModelCapabilities {
         reasoning: Some(false),
+        interleaved_system: Some(true),
         ..Default::default()
     };
-    for client in WireApi::ALL {
-        for upstream in WireApi::ALL
+    for client in WireApi::ALL_NATIVE {
+        for upstream in WireApi::ALL_NATIVE
             .into_iter()
             .filter(|upstream| *upstream != client)
         {
@@ -32,7 +33,29 @@ fn every_adapter_preserves_long_parallel_tool_chains_and_reversed_results() {
                     }, &capabilities).unwrap_or_else(|error| panic!("{client:?} -> {upstream:?}, stream={streaming}, round={round}: {error}"));
                     let mut decoded = decode::request(upstream, prepared.upstream_body()).unwrap();
                     decode::resolve_tool_history(&mut decoded.messages).unwrap();
-                    if client == WireApi::Messages {
+                    let inline_messages = upstream == WireApi::Messages
+                        && matches!(client, WireApi::Responses | WireApi::ChatCompletions);
+                    if inline_messages {
+                        let notices = prepared.upstream_body()["messages"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter(|message| message["role"] == "system")
+                            .collect::<Vec<_>>();
+                        assert_eq!(notices.len(), round);
+                        for (index, notice) in notices.iter().enumerate() {
+                            assert_eq!(
+                                notice["content"][0]["text"],
+                                format!("Synthetic instruction {index}")
+                            );
+                        }
+                    }
+                    if client == WireApi::Messages && upstream == WireApi::GeminiInteractions {
+                        assert_eq!(
+                            prepared.upstream_body()["system_instruction"],
+                            "Synthetic root policy.\n\nSynthetic initial attachment."
+                        );
+                    } else if client == WireApi::Messages {
                         assert_eq!(
                             decoded
                                 .messages
@@ -100,6 +123,16 @@ fn every_adapter_preserves_long_parallel_tool_chains_and_reversed_results() {
                         request = super::architecture::append_tool_results(
                             client, request, &completed, true,
                         );
+                        if inline_messages {
+                            let field = if client == WireApi::Responses {
+                                "input"
+                            } else {
+                                "messages"
+                            };
+                            request[field].as_array_mut().unwrap().push(json!({
+                                "role":"system", "content":format!("Synthetic instruction {round}")
+                            }));
+                        }
                     }
                     previous = Some(completed.continuation);
                 }

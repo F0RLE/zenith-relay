@@ -3,10 +3,12 @@
 use super::*;
 
 mod evidence;
+mod recovery;
 mod shared;
 mod waiting;
 
 pub use evidence::{ExecutionEvidence, IdempotencyContract, RetryEvidence};
+pub(crate) use recovery::RetryCandidate;
 pub(crate) use shared::SharedRequestBudget;
 
 #[cfg(test)]
@@ -16,7 +18,7 @@ mod tests;
 pub use waiting::{AdmissionStopReason, RequestWaitDiagnostics, WaitSummary};
 pub(crate) use waiting::{QueueWaitBudget, RequestWaitKind};
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RequestId(pub u64);
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -42,7 +44,9 @@ pub struct RequestBudget {
     retry_deadline: Option<tokio::time::Instant>,
     persistent_retry: bool,
     rate_limit_deadline: Option<tokio::time::Instant>,
+    repeated_tpm_not_before: Option<tokio::time::Instant>,
     http_headers_deadline: Option<tokio::time::Instant>,
+    image_generation: bool,
     retry_window_ms: Option<u64>,
 }
 
@@ -85,7 +89,9 @@ impl RequestBudget {
             retry_deadline: None,
             persistent_retry: false,
             rate_limit_deadline: None,
+            repeated_tpm_not_before: None,
             http_headers_deadline: None,
+            image_generation: false,
             retry_window_ms: None,
         })
     }
@@ -120,6 +126,7 @@ impl RequestBudget {
         !self.replay_stopped
             && !self.admission_stopped
             && self.retry_window_open()
+            && self.repeated_tpm_not_before().is_none()
             && self.wire_attempts < self.max_wire_attempts
     }
 
@@ -183,11 +190,24 @@ impl RequestBudget {
     /// Counts one actual upstream dispatch start.  Reservation and preview do
     /// not consume the budget.
     pub fn start_dispatch(&mut self) -> Option<AttemptId> {
-        if !self.can_dispatch() {
+        if !self.can_dispatch() || self.repeated_tpm_not_before().is_some() {
             return None;
         }
         self.dispatches = self.dispatches.saturating_add(1);
         Some(AttemptId(u64::from(self.dispatches)))
+    }
+
+    fn repeated_tpm_not_before(self) -> Option<tokio::time::Instant> {
+        self.repeated_tpm_not_before
+            .filter(|due| *due > tokio::time::Instant::now())
+    }
+
+    /// A handoff to another account or transport cannot shed this request's pause.
+    pub(crate) fn defer_repeated_tpm(&mut self, retry_at_ms: u64) {
+        let remaining = retry_at_ms.saturating_sub(crate::unix_time_ms());
+        let due = tokio::time::Instant::now() + std::time::Duration::from_millis(remaining);
+        self.repeated_tpm_not_before =
+            Some(self.repeated_tpm_not_before.map_or(due, |at| at.max(due)));
     }
 
     pub fn retry_decision(&self, observation: ExecutionObservation) -> RetryDecision {

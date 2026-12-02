@@ -1,0 +1,77 @@
+@import "../../../../shared/frontend/styles/quota-limit-caption.css";
+
+.quota-limit-hit {
+  position: relative;
+  display: flow-root;
+}
+
+.quota-limit-input {
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: -8px;
+  width: 100%;
+  height: 20px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  appearance: none;
+  background: transparent;
+  opacity: 0;
+  cursor: ew-resize;
+  touch-action: pan-y;
+  --desktop-focus-outline: none;
+}
+
+.quota-limit-input::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--relay-border-strong);
+}
+
+.quota-limit-input::-webkit-slider-thumb {
+  width: 10px;
+  height: 10px;
+  margin-top: -3px;
+  border-radius: 50%;
+  appearance: none;
+  background: var(--relay-accent);
+}
+
+.quota-limit-input:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid var(--relay-accent);
+  outline-offset: 2px;
+}
+
+.quota-limit-input[aria-disabled="true"] { cursor: progress; }
+.quota-cap-label[data-reached] { color: var(--relay-warning); }
+
+.quota-meter.is-adjustable:is(:hover, :has(.quota-limit-input:focus-visible), [data-editing]) {
+  --quota-gauge-opacity: 0;
+  --quota-input-opacity: 1;
+}
+
+.quota-limit-hit > .quota-track { opacity: var(--quota-gauge-opacity, 1); }
+.quota-limit-hit > .quota-limit-input { opacity: var(--quota-input-opacity, 0); }
+
+@media (hover: none), (pointer: coarse) {
+  .quota-meter.is-adjustable {
+    --quota-gauge-opacity: 0;
+    --quota-input-opacity: 1;
+  }
+  .quota-limit-hit {
+    min-height: 44px;
+    display: grid;
+    align-items: center;
+  }
+  .quota-limit-hit > .quota-limit-input { height: 100%; inset-block-end: 0; }
+}
+
+@media (forced-colors: active) {
+  .quota-limit-input {
+    appearance: auto;
+    --desktop-focus-outline: 2px solid Highlight;
+  }
+  .quota-limit-input::-webkit-slider-runnable-track { background: GrayText; }
+  .quota-limit-input::-webkit-slider-thumb { background: Highlight; }
+}

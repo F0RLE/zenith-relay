@@ -38,6 +38,7 @@ async fn full_responses_is_default_for_account_requests() {
     let mut request = json!({
         "model": MODEL,
         "input": "preserve parallel tools",
+        "max_output_tokens": 73,
         "parallel_tool_calls": true,
         "reasoning": {"effort": "high"},
         "tools": [{
@@ -80,6 +81,10 @@ async fn full_responses_is_default_for_account_requests() {
             policies[index / 2].map(Value::Bool).as_ref()
         );
         assert_eq!(sent.body["reasoning"]["effort"], "high");
+        assert_eq!(
+            sent.body.get("max_output_tokens"),
+            (index % 2 == 0).then(|| json!(73)).as_ref()
+        );
         assert!(sent.body["reasoning"].get("context").is_none());
         assert_eq!(sent.body["tools"][0]["name"], "lookup");
     }
@@ -93,13 +98,17 @@ async fn websocket_continuations_default_to_full_and_follow_explicit_lite_metada
     )
     .await;
     let authority = ready_authority("relay-account", "account-access").await;
-    let (gateway, _, _, _) = spawn_mixed_gateway(
+    let (gateway, events, _, _) = spawn_mixed_gateway_with_options(
         Vec::new(),
         vec![account("relay-account", "provider-account", &upstream, 10)],
         vec![mixed_key(None, None)],
         authority,
         refresh_adapter(),
         Arc::new(PersistenceAdapter::default()),
+        GatewayRuntimeOptions {
+            diagnostics_enabled: || true,
+            ..GatewayRuntimeOptions::default()
+        },
     )
     .await;
     let client = reqwest::Client::new();
@@ -119,6 +128,7 @@ async fn websocket_continuations_default_to_full_and_follow_explicit_lite_metada
     let upgraded = client
         .get(format!("{}/v1/responses", gateway.base_url))
         .bearer_auth(LOCAL_KEY)
+        .header("x-codex-session-id", "synthetic-session")
         .upgrade()
         .send()
         .await
@@ -135,11 +145,12 @@ async fn websocket_continuations_default_to_full_and_follow_explicit_lite_metada
         (Some(true), Some(false)),
         (None, None),
     ];
-    for (parallel, lite) in policies {
+    for (index, (parallel, lite)) in policies.into_iter().enumerate() {
         let mut request = json!({
             "type": "response.create",
             "model": MODEL,
             "input": "preserve the selected tool policy",
+            "max_output_tokens": 64 + index,
             "reasoning": {"effort": "high"},
             "tools": [{
                 "type": "function", "name": "lookup",
@@ -188,11 +199,28 @@ async fn websocket_continuations_default_to_full_and_follow_explicit_lite_metada
             parallel.or(lite.then_some(false)).map(Value::Bool).as_ref()
         );
         assert_eq!(sent["reasoning"]["effort"], "high");
+        assert_eq!(sent["max_output_tokens"], 64 + index);
         assert_eq!(sent["tools"][0]["name"], "lookup");
         assert_eq!(
             sent["reasoning"].get("context").and_then(Value::as_str),
             lite.then_some("all_turns")
         );
+    }
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), policies.len());
+    let context = events[0].client_context_id.as_deref().unwrap();
+    assert!(context.starts_with("client_"));
+    for (event, reused) in events
+        .iter()
+        .zip([false, true, true, false, true, false, true])
+    {
+        assert_eq!(event.client_context_id.as_deref(), Some(context));
+        assert_eq!(
+            event.transport,
+            zenith_relay_core::UsageTransport::Websocket
+        );
+        let transport = event.routing.as_ref().unwrap().transport.as_ref().unwrap();
+        assert_eq!(transport.connection_reused, Some(reused));
     }
 }
 
@@ -246,6 +274,7 @@ async fn mixed_responses_routes_default_to_full_and_preserve_explicit_client_lit
     let request_body = json!({
         "model": OFFICIAL_CODEX_MODEL,
         "input": "keep the full Responses contract",
+        "max_output_tokens": 321,
         "parallel_tool_calls": true,
         "reasoning": {"effort": "high"}
     });
@@ -283,6 +312,12 @@ async fn mixed_responses_routes_default_to_full_and_preserve_explicit_client_lit
             .all(|request| request.path == "/v1/models")
     );
     let requests = account_state.requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .filter(|request| request.path == "/v1/responses")
+            .all(|request| request.body["max_output_tokens"] == 321)
+    );
     let response_requests = requests
         .iter()
         .filter(|request| request.path == "/v1/responses")
@@ -790,6 +825,8 @@ async fn account_wake_is_pinned_to_its_account_and_reuses_runtime_execution() {
     assert_eq!(requests[0].originator.as_deref(), Some(CODEX_ORIGINATOR));
     assert!(requests[0].responses_lite.is_none());
     assert_eq!(requests[0].body["model"], MODEL);
+    assert_eq!(requests[0].body["input"], "Say OK.");
+    assert!(requests[0].body.get("tools").is_none());
     assert_eq!(requests[0].body["stream"], false);
     assert_eq!(requests[0].body["store"], false);
     assert_eq!(requests[0].body["max_output_tokens"], 8);

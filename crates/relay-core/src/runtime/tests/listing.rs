@@ -1,6 +1,168 @@
 use super::*;
 
 #[test]
+fn oauth_streaming_catalog_projects_interactions_to_responses() {
+    let runtime = quota_runtime(QuotaSnapshot::default());
+    let key = runtime.authenticate_secret("local-secret").unwrap();
+    let client = WireApi::GeminiInteractions;
+    let reference = runtime.reference_catalog_snapshot();
+    let mut routes =
+        runtime.client_catalog_routes(&key, "gpt-test", client, true, reference.as_deref());
+    let route = routes.next().unwrap().executor;
+    assert!(routes.next().is_none());
+    assert_eq!(route.account_id.as_deref(), Some("account-1"));
+    assert_eq!(route.adapter, crate::SourceAdapter::InteractionsToResponses);
+    assert_eq!(
+        route.adapter.upstream_protocol(client).wire_api(),
+        WireApi::Responses
+    );
+}
+
+#[test]
+fn streaming_profile_catalog_keeps_only_routes_for_the_authenticated_key() {
+    use crate::protocol::{ClientWireApi, ModelProtocolRoute, ModelSummary};
+    use serde_json::json;
+
+    let mut runtime = GatewayRuntime::from_pool(
+        vec![
+            RuntimeSource::unrestricted(source("native", "upstream-a", &["profile-model"])),
+            RuntimeSource::unrestricted(ProviderSource {
+                wire_api: WireApi::Messages,
+                ..source("messages", "upstream-b", &["profile-model"])
+            }),
+            RuntimeSource::unrestricted(source("outside", "upstream-c", &["outside-model"])),
+        ],
+        vec![
+            RuntimeLocalKey {
+                source_ids: Some(vec!["native".into(), "messages".into()]),
+                ..RuntimeLocalKey::unrestricted(key("profile", "synthetic-profile-key"))
+            },
+            RuntimeLocalKey {
+                enabled: false,
+                ..RuntimeLocalKey::unrestricted(key("disabled", "synthetic-disabled-key"))
+            },
+        ],
+        GatewayRuntimeOptions::default(),
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    runtime.keys[0].client_wire_apis = Some(vec![ClientWireApi::Responses]);
+    assert!(runtime.set_key_upstream_protocol("profile", UpstreamProtocolPolicy::Responses));
+    assert!(runtime.update_candidate_availability(
+        "native",
+        true,
+        CandidateHealth::Healthy,
+        CandidateQuota::Exhausted,
+    ));
+    let route = |client_wire_api, upstream_wire_api| ModelProtocolRoute {
+        client_wire_api,
+        upstream_wire_api,
+        features: BTreeMap::new(),
+        reasoning_efforts: Vec::new(),
+        token_limits: Default::default(),
+    };
+    let native = route(WireApi::Responses, WireApi::Responses);
+    let prepared: Vec<ModelSummary> = serde_json::from_value(json!([
+        {"id":"profile-model","enabled":true,"memberCount":2,"protocolRoutes":[
+            native.clone(),
+            route(WireApi::Responses, WireApi::Messages),
+            route(WireApi::Messages, WireApi::Responses)
+        ]},
+        {"id":"outside-model","enabled":true,"memberCount":1,"protocolRoutes":[native.clone()]},
+        {"id":"missing-model","enabled":true,"memberCount":1,"protocolRoutes":[native.clone()]}
+    ]))
+    .unwrap();
+    let mut catalog = prepared.clone();
+    assert!(runtime.retain_streaming_profile_models(
+        "profile",
+        "synthetic-profile-key",
+        &mut catalog
+    ));
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].id, "profile-model");
+    assert_eq!(catalog[0].protocol_routes, [native]);
+
+    for (id, secret) in [
+        ("disabled", "synthetic-disabled-key"),
+        ("profile", "synthetic-missing-key"),
+        ("other-profile", "synthetic-profile-key"),
+    ] {
+        let mut catalog = prepared.clone();
+        assert!(!runtime.retain_streaming_profile_models(id, secret, &mut catalog));
+        assert!(catalog.is_empty());
+    }
+
+    assert!(runtime.set_key_upstream_protocol("profile", UpstreamProtocolPolicy::Gemini));
+    let mut catalog = prepared;
+    assert!(runtime.retain_streaming_profile_models(
+        "profile",
+        "synthetic-profile-key",
+        &mut catalog
+    ));
+    assert!(catalog.is_empty());
+}
+
+#[tokio::test]
+async fn cached_catalog_is_fenced_by_credential_plan_and_inventory_revisions() {
+    let runtime = quota_runtime(QuotaSnapshot::default());
+    let revision = usage_revision(&runtime);
+    let context = runtime.codex_model_manifest_context("account-1").unwrap();
+    let manifest = serde_json::json!({"models":[{"slug":"gpt-test", "context_window":128_000}]});
+    assert!(runtime.remember_authorized_codex_model_manifest(
+        "account-1",
+        manifest.clone(),
+        AuthorizationIncarnation::OAuth(revision.clone()),
+        context.clone(),
+    ));
+    assert_eq!(runtime.stale_codex_model_manifests(["account-1"]).len(), 1);
+    runtime.account_state.executors["account-1"]
+        .token_authority
+        .register(
+            "account-1",
+            TokenSet::new("replacement-access", None, None, None, 1, 1).unwrap(),
+            AccountAuthState::Active,
+        )
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .stale_codex_model_manifests(["account-1"])
+            .is_empty()
+    );
+    assert!(!runtime.remember_authorized_codex_model_manifest(
+        "account-1",
+        manifest.clone(),
+        AuthorizationIncarnation::OAuth(revision),
+        context.clone(),
+    ));
+    assert_eq!(
+        runtime.model_context_windows("gpt-test", ["account-1"]),
+        Default::default()
+    );
+    runtime.remember_codex_model_manifest("account-1", manifest.clone(), 1);
+    runtime.update_account_subscription_plan("account-1", Some("different-plan"));
+    assert!(
+        runtime
+            .stale_codex_model_manifests(["account-1"])
+            .is_empty()
+    );
+    assert!(!runtime.remember_authorized_codex_model_manifest(
+        "account-1",
+        manifest.clone(),
+        AuthorizationIncarnation::Source,
+        context,
+    ));
+    let context = runtime.codex_model_manifest_context("account-1").unwrap();
+    runtime.update_account_models("account-1", &["gpt-new".into()]);
+    assert!(!runtime.remember_authorized_codex_model_manifest(
+        "account-1",
+        manifest,
+        AuthorizationIncarnation::Source,
+        context,
+    ));
+}
+
+#[test]
 fn provider_image_metadata_does_not_change_unknown_model_capabilities() {
     let runtime = quota_runtime(QuotaSnapshot::default());
     runtime.remember_codex_model_manifest("account-1", serde_json::json!({"models":[
@@ -10,6 +172,32 @@ fn provider_image_metadata_does_not_change_unknown_model_capabilities() {
     assert_eq!(capabilities.input_modalities, ["text"]);
     assert!(capabilities.reasoning_effort_levels.is_empty());
     assert_eq!(capabilities.tool_call, None);
+}
+
+#[test]
+fn discovery_order_changes_do_not_invalidate_model_evidence() {
+    let mut account = quota_account(QuotaSnapshot::default());
+    account.models = vec!["Model-A".into(), "model-z".into()];
+    let runtime = account_runtime(account, None);
+    let key = runtime.authenticate_secret("local-secret").unwrap();
+    let scope = key.scope_snapshot();
+    let discovered_text_models = || {
+        let scheduler = runtime.lock_scheduler();
+        crate::poison::mutex(&runtime.model_state.registry)
+            .visible_models(&scheduler, &scope, &[WireApi::Responses], 0)
+            .into_iter()
+            .filter(|model| !crate::is_image_model_id(model))
+            .collect::<Vec<_>>()
+    };
+    let context = runtime.codex_model_manifest_context("account-1").unwrap();
+
+    assert_eq!(discovered_text_models(), ["Model-A", "model-z"]);
+    assert!(runtime.update_account_models("account-1", &["model-z".into(), "Model-A".into()]));
+    assert_eq!(discovered_text_models(), ["model-z", "Model-A"]);
+    assert_eq!(
+        runtime.codex_model_manifest_context("account-1"),
+        Some(context)
+    );
 }
 
 #[test]
@@ -100,11 +288,11 @@ fn client_reasoning_projection_respects_source_scope_and_adapter_limits() {
         .authenticate(Some(&HeaderValue::from_static("Bearer synthetic-pool")))
         .unwrap();
     assert_eq!(
-        runtime.client_reasoning_levels(&key, "test", WireApi::Responses),
+        runtime.client_reasoning_levels(&key, "test", WireApi::Responses, false),
         ["low", "xhigh"]
     );
     assert_eq!(
-        runtime.client_reasoning_levels(&key, "test", WireApi::Messages),
+        runtime.client_reasoning_levels(&key, "test", WireApi::Messages, false),
         ["low", "xhigh"]
     );
     runtime.update_key_scope(
@@ -116,12 +304,12 @@ fn client_reasoning_projection_respects_source_scope_and_adapter_limits() {
         },
     );
     assert_eq!(
-        runtime.client_reasoning_levels(&key, "test", WireApi::Responses),
+        runtime.client_reasoning_levels(&key, "test", WireApi::Responses, false),
         ["low", "xhigh"]
     );
     assert!(
         runtime
-            .client_reasoning_levels(&key, "missing", WireApi::Responses)
+            .client_reasoning_levels(&key, "missing", WireApi::Responses, false)
             .is_empty()
     );
 }
@@ -294,12 +482,7 @@ fn messages_source_models_are_automatically_available_to_responses_clients() {
         .expect("source candidate");
     assert_eq!(
         candidate.model_protocols["claude-test"],
-        BTreeSet::from([
-            WireApi::Responses,
-            WireApi::ChatCompletions,
-            WireApi::Messages,
-            WireApi::Gemini,
-        ])
+        BTreeSet::from(WireApi::ALL_NATIVE)
     );
 }
 #[tokio::test]
@@ -328,6 +511,7 @@ async fn source_capability_failure_does_not_permanently_hide_a_declared_model() 
             candidate_id: Some("source-1".into()),
             account_id: None,
             account_token_generation: None,
+            account_token_revision: None,
             client_context_id: None,
             routing: None,
             requested_model: Some("gpt-test".into()),
@@ -501,6 +685,7 @@ fn standard_tier_shortcut_matches_route_projection_after_catalog_and_membership_
         Arc::new(|_| {}),
     )
     .unwrap();
+    let key = runtime.authenticate_secret("synthetic-pool").unwrap();
     for payload in [
         r#"{"gpt-future-synthetic":{"reasoning":false}}"#,
         r#"{"gpt-future-synthetic":{"service_tiers":["priority"]}}"#,
@@ -535,6 +720,14 @@ fn standard_tier_shortcut_matches_route_projection_after_catalog_and_membership_
             })
             .collect::<Vec<_>>();
             assert_eq!(runtime.model_supported_service_tiers(lookup), expected);
+            assert_eq!(
+                runtime.client_service_tiers(&key, lookup, WireApi::Responses),
+                expected
+            );
+            assert_eq!(
+                runtime.account_service_tiers(&key, lookup),
+                [DefaultServiceTier::Standard]
+            );
         }
     }
     runtime.remove_candidate("source-1");
@@ -656,6 +849,163 @@ fn codex_aliases_resolve_without_shadowing_exact_model_ids() {
         Some("vendor/model")
     );
 }
+
+fn mixed_catalog_runtime(
+    source_models: &[&str],
+    account_models: &[&str],
+    options: GatewayRuntimeOptions,
+) -> GatewayRuntime {
+    let mut account = quota_account(QuotaSnapshot::default());
+    account.models = account_models.iter().map(|model| (*model).into()).collect();
+    account.quota = CandidateQuota::Exhausted;
+    GatewayRuntime::from_mixed_pool(
+        vec![RuntimeSource::unrestricted(source(
+            "source",
+            "synthetic-provider-key",
+            source_models,
+        ))],
+        vec![account],
+        vec![RuntimeMixedLocalKey {
+            key: key("key-1", "local-secret"),
+            enabled: true,
+            source_ids: None,
+            account_ids: None,
+            allowed_models: Vec::new(),
+            excluded_models: Vec::new(),
+            model_prefix: Some("team".into()),
+            wire_apis: None,
+        }],
+        RuntimeChatGptAuth {
+            token_authority: Arc::new(TokenAuthority::new(1).unwrap()),
+            refresh_adapter: Arc::new(NeverRefresh),
+            persistence_adapter: Arc::new(NoopPersistence),
+            refresh_skew_ms: 60_000,
+            agent_identities: Default::default(),
+        },
+        options,
+        Arc::new(|_| {}),
+    )
+    .unwrap()
+}
+
+#[test]
+fn account_catalog_preserves_pool_order_and_excludes_api_only_models() {
+    let alias = crate::codex_model_alias("team/vendor/b-account");
+    let literal = format!("team/{alias}");
+    let runtime = mixed_catalog_runtime(
+        &["vendor/z-api", &alias, "VENDOR/A-ACCOUNT"],
+        &["vendor/a-account", "vendor/b-account"],
+        GatewayRuntimeOptions {
+            model_display_order: vec!["vendor/z-api".into(), "vendor/a-account".into()],
+            ..GatewayRuntimeOptions::default()
+        },
+    );
+    let key = runtime.authenticate_secret("local-secret").unwrap();
+    let protocols = &[WireApi::Responses];
+    let now = current_time_ms();
+    let pool = runtime.visible_models(&key, protocols, now);
+    let accounts = runtime.visible_account_models(&key);
+    assert_eq!(accounts, ["team/vendor/b-account", "team/vendor/a-account"]);
+    assert!(pool.contains(&literal));
+    assert!(pool.iter().any(|model| model == "team/vendor/z-api"));
+    assert!(pool.iter().any(|model| model == "team/vendor/a-account"));
+    for id in &pool {
+        assert_eq!(
+            runtime.resolve_visible_model(&key, id, protocols, now),
+            runtime.resolve_model(&key, id)
+        );
+    }
+    for id in &accounts {
+        assert_eq!(
+            runtime.resolve_visible_account_model(&key, id),
+            runtime.resolve_model(&key, id)
+        );
+    }
+    assert_eq!(
+        runtime
+            .resolve_visible_model(&key, &literal, protocols, now)
+            .as_deref(),
+        Some(alias.as_str())
+    );
+    assert_eq!(
+        runtime
+            .resolve_visible_account_model(&key, &alias)
+            .as_deref(),
+        Some("vendor/b-account")
+    );
+    assert_eq!(
+        runtime
+            .resolve_configured_account_model(&key, &alias)
+            .as_deref(),
+        Some("vendor/b-account")
+    );
+    assert!(
+        runtime
+            .resolve_visible_account_model(&key, "team/vendor/z-api")
+            .is_none()
+    );
+    assert!(
+        runtime
+            .resolve_configured_account_model(&key, "team/vendor/z-api")
+            .is_none()
+    );
+    assert!(
+        runtime
+            .resolve_visible_model(&key, "vendor/b-account", protocols, now)
+            .is_none()
+    );
+}
+
+#[test]
+fn native_image_routing_does_not_publish_unlisted_inventory() {
+    let published = "gpt-image-fixture-published";
+    let unlisted = "gpt-image-fixture-unlisted";
+    let runtime = mixed_catalog_runtime(
+        &[published],
+        &[published, unlisted],
+        GatewayRuntimeOptions {
+            native_codex_images_only: true,
+            ..GatewayRuntimeOptions::default()
+        },
+    );
+    let key = runtime.authenticate_secret("local-secret").unwrap();
+    let protocols = &[WireApi::Responses];
+    let now = current_time_ms();
+    let published_id = format!("team/{published}");
+    let unlisted_id = format!("team/{unlisted}");
+    let pool = runtime.visible_models(&key, protocols, now);
+    assert!(pool.contains(&published_id));
+    assert!(!pool.contains(&unlisted_id));
+    // Native defaults are in the pool, but aren't part of the saved inventory.
+    assert!(pool.contains(&format!("team/{}", crate::IMAGE_API_MODEL)));
+    assert_eq!(
+        runtime.visible_account_models(&key).as_slice(),
+        std::slice::from_ref(&published_id)
+    );
+    assert_eq!(
+        runtime
+            .resolve_visible_account_model(&key, &published_id)
+            .as_deref(),
+        Some(published)
+    );
+    assert!(
+        runtime
+            .resolve_visible_account_model(&key, &unlisted_id)
+            .is_none()
+    );
+    assert!(
+        runtime
+            .resolve_visible_model(&key, &unlisted_id, protocols, now)
+            .is_none()
+    );
+    assert_eq!(
+        runtime
+            .resolve_image_model(&key, &unlisted_id, protocols, now)
+            .as_deref(),
+        Some(unlisted)
+    );
+}
+
 #[test]
 fn configured_model_resolution_accepts_temporary_health_outage_but_not_unknown_models() {
     let runtime = GatewayRuntime::from_pool(

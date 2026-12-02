@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
       - name: Confirm independent PR coverage
         id: plan
         env:
@@ -47,26 +47,27 @@ jobs:
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: "-Dwarnings --cfg reqwest_unstable"
+      CARGO_TARGET_DIR: desktop/src-tauri/target
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
       - run: bun install --frozen-lockfile
-        working-directory: src
+        working-directory: desktop/frontend
       - name: Test development scripts
         run: bun test ./scripts/check ./scripts/lib ./scripts/maintenance ./scripts/build
       - name: Check documentation links
         run: bun ./scripts/check/check-docs.mjs
-      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri -> target
-      - uses: taiki-e/install-action@59a357c0513d39d45e24a79eb9489a3a28086290 # cargo-audit
+          workspaces: desktop/src-tauri -> target
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-audit
       - name: Prepare RustSec advisory database
@@ -84,8 +85,8 @@ jobs:
           sudo sed -i -E 's|https?://azure[.]archive[.]ubuntu[.]com/ubuntu/?|https://archive.ubuntu.com/ubuntu/|g; s|mirror[+]file:/etc/apt/apt-mirrors[.]txt|https://archive.ubuntu.com/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get update
           sudo apt-get install -y dbus-x11 gnome-keyring libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev xdg-utils
-      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
-      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets --locked -- -D warnings
+      - run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml --all -- --check
+      - run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --workspace --all-targets --locked -- -D warnings
       - name: Agent guardrails
         run: bun ./scripts/check/check-agent-guardrails.mjs
       - name: No new duplicate code
@@ -95,10 +96,13 @@ jobs:
       - run: cargo test --manifest-path crates/relay-core/Cargo.toml --locked
       - name: Bounded pool admission under contention
         run: cargo test --manifest-path crates/relay-core/Cargo.toml --locked --lib large_mixed_queue_reaches_per_principal_limit_without_starvation -- --ignored
+      - name: Fetch Hosted dependencies before offline registry audits
+        run: cargo fetch --manifest-path hosted/server/Cargo.toml --locked
       - run: cargo audit --db "$RUSTSEC_ADVISORY_DB" --no-fetch --file crates/relay-core/Cargo.lock
-      - run: cargo audit --db "$RUSTSEC_ADVISORY_DB" --no-fetch --file src-tauri/Cargo.lock
+      - run: cargo audit --db "$RUSTSEC_ADVISORY_DB" --no-fetch --file desktop/src-tauri/Cargo.lock
+      - run: cargo audit --db "$RUSTSEC_ADVISORY_DB" --no-fetch --file hosted/server/Cargo.lock
       - run: bun audit
-        working-directory: src
+        working-directory: desktop/frontend
       - name: Run verification with Linux Secret Service
         run: |
           dbus-run-session -- bash -euc '
@@ -106,9 +110,10 @@ jobs:
             printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
             bun run test:unit
             bun run build
-            bun ../scripts/build/cargo.mjs test --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=1
+            bun ../../scripts/build/cargo.mjs test --manifest-path desktop/src-tauri/Cargo.toml --locked -- --test-threads=1
+            bun ../../scripts/build/cargo.mjs test --manifest-path desktop/src-tauri/Cargo.toml --locked key_storage::native::tests::synthetic_secret_survives_entry_recreation -- --ignored --exact --test-threads=1
           '
-        working-directory: src
+        working-directory: desktop/frontend
 
   check-ui:
     name: Check UI (${{ matrix.shard }}/4)
@@ -121,12 +126,12 @@ jobs:
         shard: [1, 2, 3, 4]
     defaults:
       run:
-        working-directory: src
+        working-directory: desktop/frontend
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
       - run: bun install --frozen-lockfile
       - name: Use canonical Ubuntu archive
         run: sudo sed -i -E 's|https?://azure[.]archive[.]ubuntu[.]com/ubuntu/?|https://archive.ubuntu.com/ubuntu/|g; s|mirror[+]file:/etc/apt/apt-mirrors[.]txt|https://archive.ubuntu.com/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
@@ -140,17 +145,17 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: playwright-failure-${{ matrix.shard }}
-          path: src/test-results/
+          path: desktop/frontend/test-results/
           if-no-files-found: ignore
           retention-days: 7
 
   check:
     name: Check
-    needs: [check-plan, check-runtime, check-ui, check-windows, check-web]
+    needs: [check-plan, check-runtime, check-ui, check-windows, check-web, check-hosted-ui]
     if: always() && needs.check-plan.outputs.run-checks != 'false'
     runs-on: ubuntu-latest
     steps:
-      - name: Require runtime, every browser shard, Windows and web
+      - name: Require runtime, Desktop and Hosted browser shards, Windows and Hosted server
         shell: pwsh
         env:
           PLAN_RESULT: ${{ needs.check-plan.result }}
@@ -158,9 +163,10 @@ jobs:
           UI_RESULT: ${{ needs.check-ui.result }}
           WINDOWS_RESULT: ${{ needs.check-windows.result }}
           WEB_RESULT: ${{ needs.check-web.result }}
+          HOSTED_UI_RESULT: ${{ needs.check-hosted-ui.result }}
         run: |
           if ($env:PLAN_RESULT -notin @('success', 'skipped')) { exit 1 }
-          $results = @($env:RUNTIME_RESULT, $env:UI_RESULT, $env:WINDOWS_RESULT, $env:WEB_RESULT)
+          $results = @($env:RUNTIME_RESULT, $env:UI_RESULT, $env:WINDOWS_RESULT, $env:WEB_RESULT, $env:HOSTED_UI_RESULT)
           if (@($results | Where-Object { $_ -ne 'success' }).Count -gt 0) {
             exit 1
           }
@@ -174,39 +180,151 @@ jobs:
       RUSTFLAGS: "-Dwarnings --cfg reqwest_unstable"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri -> target
+          workspaces: desktop/src-tauri -> target
       - name: Compile Windows Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --no-run --timings
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked --no-run --timings
       - name: Run Windows Rust tests
         # The test keyring is process-global, so its system key must not be mutated concurrently.
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=1
+        run: |
+          cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked key_storage::native::tests::synthetic_secret_survives_entry_recreation -- --ignored --exact --test-threads=1
 
-  check-web:
-    name: Check web preview
+  check-hosted-ui:
+    name: Check Hosted UI (${{ matrix.shard }}/4)
     needs: check-plan
     if: ${{ !cancelled() && (needs.check-plan.result == 'skipped' || needs.check-plan.result == 'success') && needs.check-plan.outputs.run-checks != 'false' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     defaults:
       run:
-        working-directory: web
+        working-directory: hosted/web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: |
+            hosted
+            shared/frontend
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      - name: Use canonical Ubuntu archive
+        run: sudo sed -i -E 's|https?://azure[.]archive[.]ubuntu[.]com/ubuntu/?|https://archive.ubuntu.com/ubuntu/|g; s|mirror[+]file:/etc/apt/apt-mirrors[.]txt|https://archive.ubuntu.com/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
+      - name: Install test browser
+        run: bunx --no-install playwright install --with-deps chromium
+        timeout-minutes: 10
+      - name: Run Hosted browser tests
+        run: bun run test:e2e --shard="$SHARD/$SHARDS"
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
+      - name: Retain failed browser traces
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hosted-playwright-failure-${{ matrix.shard }}
+          path: hosted/web/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  check-web:
+    name: Check Hosted web and server
+    needs: check-plan
+    if: ${{ !cancelled() && (needs.check-plan.result == 'skipped' || needs.check-plan.result == 'success') && needs.check-plan.outputs.run-checks != 'false' }}
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: hosted/web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: |
+            .cargo
+            crates/relay-core
+            crates/relay-hosted-device
+            crates/relay-vault-envelope
+            hosted
+            scripts/lib
+            shared/frontend
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
       - run: bun install --frozen-lockfile
       - run: bun run test
       - run: bun audit
       - run: bun run build
       - name: Use canonical Ubuntu archive
         run: sudo sed -i -E 's|https?://azure[.]archive[.]ubuntu[.]com/ubuntu/?|https://archive.ubuntu.com/ubuntu/|g; s|mirror[+]file:/etc/apt/apt-mirrors[.]txt|https://archive.ubuntu.com/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
-      - name: Install preview test browser
+      - name: Install test browser
         run: bunx --no-install playwright install --with-deps chromium
         timeout-minutes: 10
-      - run: bun run test:e2e
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          components: rustfmt, clippy
+      - name: Test Hosted with isolated database, HTTPS and S3
+        working-directory: .
+        env:
+          RELAY_HOSTED_TEST_WEB: "1"
+        run: |
+          sudo apt-get install -y --no-install-recommends postgresql-16 libssl-dev pkg-config pgbackrest
+          # Test the oldest supported PostgreSQL, even if the runner has a newer one.
+          export RELAY_TEST_PG_BIN=/usr/lib/postgresql/16/bin
+          test -x "$RELAY_TEST_PG_BIN/initdb"
+          # The standalone HTTPS fixture uses the Caddy version documented for its Caddyfile.
+          caddy_dir="$(mktemp -d "$RUNNER_TEMP/relay-caddy.XXXXXXXX")"
+          (
+            cd "$caddy_dir"
+            curl --fail --silent --show-error --location --retry 3 --proto '=https' \
+              https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz \
+              -o caddy.tar.gz
+            printf '%s  caddy.tar.gz\n' 5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb | sha256sum --check
+            tar -xzf caddy.tar.gz caddy
+          )
+          export RELAY_TEST_CADDY="$caddy_dir/caddy"
+          test -x "$RELAY_TEST_CADDY"
+          s3_dir="$(mktemp -d "$RUNNER_TEMP/relay-s3.XXXXXXXX")"
+          GOBIN="$s3_dir" go install github.com/minio/minio@v0.0.0-20251015172955-9e49d5e7a648
+          GOBIN="$s3_dir" go install github.com/minio/mc@v0.0.0-20250813083541-7394ce0dd2a8
+          export RELAY_TEST_PGBACKREST=/usr/bin/pgbackrest
+          export RELAY_TEST_MINIO="$s3_dir/minio"
+          export RELAY_TEST_MINIO_CLIENT="$s3_dir/mc"
+          for tool in "$RELAY_TEST_PGBACKREST" "$RELAY_TEST_MINIO" "$RELAY_TEST_MINIO_CLIENT"; do
+            test -x "$tool"
+          done
+          bash -n hosted/deploy/installer/runner.sh
+          bash -n hosted/deploy/installer/install.sh
+          python3 hosted/deploy/installer/test_checks.py
+          cargo fmt --manifest-path hosted/server/Cargo.toml -- --check
+          rustfmt --edition 2024 --check crates/relay-vault-envelope/src/lib.rs
+          cargo clippy --locked --manifest-path hosted/server/Cargo.toml --features caddy-tests --all-targets -- -D warnings
+          cargo test --locked --manifest-path hosted/server/Cargo.toml -p zenith-relay-vault-envelope
+          # Keep independent load fixtures from contending for the same runner.
+          socket_load=edge_proxy_cases::websocket_load::hosted_websocket_capacity_1000_with_caddy
+          workspace_load=(
+            workspace_dispatch_cases::two_text_workers_share_workspace_limits_and_idempotency
+            workspace_dispatch_cases::two_text_workers_serve_small_workspaces_under_continuous_shared_supply_load
+          )
+          cases=$(cargo test --locked --manifest-path hosted/server/Cargo.toml --features caddy-tests \
+            --test request_selection -- --ignored --list)
+          skip=()
+          for name in "$socket_load" "${workspace_load[@]}"; do
+            grep -Fxq "$name: test" <<< "$cases"
+            skip+=(--skip "$name")
+          done
+          cargo test --locked --manifest-path hosted/server/Cargo.toml --features caddy-tests \
+            --test request_selection -- --ignored --exact --test-threads=1 --show-output "${workspace_load[@]}"
+          cargo test --locked --manifest-path hosted/server/Cargo.toml --features caddy-tests --no-fail-fast \
+            -- --include-ignored --test-threads=2 "${skip[@]}"
+          cargo test --locked --manifest-path hosted/server/Cargo.toml --features caddy-tests \
+            --test request_selection -- --ignored --exact --test-threads=1 "$socket_load"
+          test ! -e desktop
 
   build:
     name: ${{ matrix.name }}
@@ -235,13 +353,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.4
-      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+          bun-version: 1.4.5
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri -> target
+          workspaces: desktop/src-tauri -> target
       - run: bun install --frozen-lockfile
-        working-directory: src
+        working-directory: desktop/frontend
       - name: Install Linux Tauri dependencies
         if: runner.os == 'Linux'
         run: |
@@ -251,16 +369,19 @@ jobs:
       - name: Run platform Rust tests
         if: runner.os != 'Linux'
         # The test keyring is process-global, so its system key must not be mutated concurrently.
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=1
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked -- --test-threads=1
       - name: Run Linux platform Rust tests with Secret Service
         if: runner.os == 'Linux'
         run: |
           dbus-run-session -- bash -euc '
             mkdir -p "$HOME/.local/share/keyrings"
             printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
-            cargo test --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=1
+            cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked -- --test-threads=1
+            cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked key_storage::native::tests::synthetic_secret_survives_entry_recreation -- --ignored --exact --test-threads=1
           '
       - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
+        with:
+          projectPath: desktop
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -275,9 +396,9 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          apps=(src-tauri/target/release/bundle/macos/*.app)
-          dmgs=(src-tauri/target/release/bundle/dmg/*.dmg)
-          archives=(src-tauri/target/release/bundle/macos/*.app.tar.gz)
+          apps=(desktop/src-tauri/target/release/bundle/macos/*.app)
+          dmgs=(desktop/src-tauri/target/release/bundle/dmg/*.dmg)
+          archives=(desktop/src-tauri/target/release/bundle/macos/*.app.tar.gz)
           if (( ${#apps[@]} != 1 || ${#dmgs[@]} != 1 || ${#archives[@]} != 1 )); then
             echo 'Expected exactly one macOS app, DMG and updater archive.' >&2
             exit 1
@@ -337,21 +458,21 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
           function Copy-Required($Filter, $Destination) {
-            $file = Get-ChildItem -Path src-tauri/target/release/bundle -Recurse -File -Filter $Filter | Select-Object -First 1
+            $file = Get-ChildItem -Path desktop/src-tauri/target/release/bundle -Recurse -File -Filter $Filter | Select-Object -First 1
             if (!$file) {
               throw "Missing required $env:RUNNER_OS release artifact: $Filter"
             }
             Copy-Item $file.FullName $Destination
           }
           $patterns = @("*.exe", "*.dmg", "*.app.tar.gz", "*.deb", "*.rpm", "*.AppImage", "*.sig", "latest.json")
-          Get-ChildItem -Path src-tauri/target/release/bundle -Recurse -File |
+          Get-ChildItem -Path desktop/src-tauri/target/release/bundle -Recurse -File |
             Where-Object { $file = $_; $patterns | Where-Object { $file.Name -like $_ } } |
             Copy-Item -Destination artifacts
           if ($env:RUNNER_OS -eq "Windows") {
-            if (!(Test-Path "src-tauri/target/release/zenith-relay.exe")) {
+            if (!(Test-Path "desktop/src-tauri/target/release/zenith-relay.exe")) {
               throw "Missing required Windows portable executable"
             }
-            Copy-Item "src-tauri/target/release/zenith-relay.exe" "artifacts/zenith-relay-${{ matrix.name }}.exe"
+            Copy-Item "desktop/src-tauri/target/release/zenith-relay.exe" "artifacts/zenith-relay-${{ matrix.name }}.exe"
             Copy-Required "*setup.exe" "artifacts/zenith-relay-${{ matrix.name }}-setup.exe"
             Copy-Required "*setup.exe.sig" "artifacts/zenith-relay-${{ matrix.name }}-setup.exe.sig"
           }
@@ -371,12 +492,12 @@ jobs:
       - name: Sign portable executable
         if: runner.os == 'Windows'
         shell: pwsh
-        working-directory: src
+        working-directory: desktop/frontend
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         run: |
-          $portable = "../artifacts/zenith-relay-${{ matrix.name }}.exe"
+          $portable = "../../artifacts/zenith-relay-${{ matrix.name }}.exe"
           bunx tauri signer sign $portable
           if (!(Test-Path "$portable.sig")) {
             throw "Portable updater signature was not created"
@@ -399,6 +520,9 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: release-artifacts
@@ -420,21 +544,11 @@ jobs:
 
           License: [AGPL-3.0-only](${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}/LICENSE.txt) · [Corresponding source](${{ github.server_url }}/${{ github.repository }}/archive/refs/tags/${{ github.ref_name }}.zip)
           "@
-          $version = [regex]::Escape(($env:GITHUB_REF_NAME -replace "^v", ""))
-          $changelog = Get-Content -Raw -LiteralPath "docs/releases/CHANGELOG.md"
-          $releaseSection = [regex]::Match($changelog, "(?ms)^## \[$version\].*?(?=^## \[|\z)")
-          if (-not $releaseSection.Success) {
-            throw "docs/releases/CHANGELOG.md must contain a user-facing section for release $version"
+          $notes = bun scripts/release/build-release-notes.mjs $env:GITHUB_REF_NAME
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cannot assemble localized release notes for $env:GITHUB_REF_NAME"
           }
-          $notes = $releaseSection.Value.Trim()
-          if (-not $notes) {
-            throw "User-facing release notes are empty for $env:GITHUB_REF_NAME"
-          }
-          foreach ($locale in @("en", "ru")) {
-            if ($notes -notmatch "(?im)<!--\s*relay-notes:$locale\s*-->") {
-              throw "Release notes for $env:GITHUB_REF_NAME must include a relay-notes:$locale section"
-            }
-          }
+          $notes = $notes -join "`n"
           "$downloads`n`n$notes" | Set-Content -Path release-notes.md -Encoding utf8
       - name: Check all release assets before publishing
         shell: pwsh
