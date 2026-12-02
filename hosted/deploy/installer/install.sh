@@ -37,6 +37,9 @@ case ${1:-} in
         [[ $# == 1 && -x $rollout_dir/manage.sh ]] ||
             fail "An existing rolling installation is required. Use $1 alone."
         if [[ $1 == --maintain ]]; then exec /bin/bash "$templates/manage.sh" maintain "$bundle"; fi
+        if ! exists "$config/install-complete"; then
+            exec /bin/bash "$templates/manage.sh" update-setup "$bundle"
+        fi
         exec "$rollout_dir/manage.sh" update "$bundle" ;;
 esac
 layout=2
@@ -98,6 +101,12 @@ if exists "$config"; then
     if [[ -f $config/install-complete ]]; then
         say "Relay is installed: https://$domain/admin"
         exit 0
+    fi
+    if rollout_has active.caddy; then
+        rollout_read
+        if [[ $current != "$release" ]] || rollout_unfinished || rollout_has retire.caddy; then
+            fail 'An update was interrupted. Rerun the new installer with --update.'
+        fi
     fi
     step "Resuming https://$domain"
 else

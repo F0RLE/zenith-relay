@@ -287,6 +287,53 @@ native_maintain() (
     fi
 )
 
+native_setup_update() {
+    local bundle=$1 ref=$2 state unclaimed
+    [[ -f $config/db-selected && ! -L $config/db-selected ]] ||
+        fail 'Resume provisioning with the original installer first.'
+    state=$(systemctl show -p ActiveState --value relay-hosted-setup.service)
+    [[ $state == inactive || $state == failed ]] || fail 'Close the active owner setup first.'
+    unclaimed=$(python3 "$bundle/deploy/installer/db.py" psql -c \
+        "SELECT i.setup_state='unclaimed' AND s.mode='setup' AND s.restore_operation IS NULL
+         FROM relay_hosted.installations i JOIN relay_hosted.service_control s ON s.installation_id=i.id
+         WHERE i.singleton") || fail 'Could not verify the owner setup state.'
+    [[ $unclaimed == t ]] || fail 'Relay is not awaiting first-owner setup. Resume the original installer.'
+    if ! (
+        local stage unit
+        stage=$(mktemp -d "$prefix/.setup-units.XXXXXXXX") || exit
+        trap 'rm -rf -- "$stage"' EXIT
+        native_templates "$bundle" "$stage" || exit
+        for unit in "${units[@]}"; do
+            cmp -s "$stage/$unit" "$unit_dir/$unit" || exit
+        done
+        cmp -s "$bundle/deploy/installer/Caddyfile" "$rollout_dir/Caddyfile" &&
+            cmp -s "$bundle/deploy/rolling/rollout.sh" "$rollout_dir/rollout.sh"
+    ); then
+        fail 'The installer changes the deployment tools. Finish owner setup with the original release.'
+    fi
+    rollout_settle && rollout_read && rollout_healthy "$active" ||
+        fail 'Resume the existing installation before updating.'
+    if [[ ${saved_plan[1]} != "$current" && $ref != "$current" ]]; then
+        fail 'Run --update with the already selected release to finish the interrupted update.'
+    fi
+    native_stage "$bundle" "$ref" || fail 'Cannot stage the candidate bundle.'
+    rollout_change update "$ref"
+    rollout_read
+    # The setup-only unit is pinned to blue. Reuse its path only after blue has stopped.
+    if [[ $active == green ]]; then
+        native_point_slot blue "$current" || fail 'Cannot select the owner setup release.'
+    fi
+    saved_plan[1]=$current
+    (
+        local plan_stage
+        plan_stage=$(mktemp "$config/.install-plan.XXXXXXXX") || exit
+        trap 'rm -f -- "$plan_stage"' EXIT
+        printf '%s\n' "${saved_plan[@]}" > "$plan_stage" &&
+            rollout_atomic_file "$plan_stage" "$config/install-plan" 0600
+    ) || fail 'Cannot record the owner setup release. Rerun --update.'
+    printf 'Run the new installer without options to finish owner setup.\n'
+}
+
 if [[ $0 == "${BASH_SOURCE[0]}" ]]; then
     set -euo pipefail
     umask 077
@@ -300,8 +347,15 @@ if [[ $0 == "${BASH_SOURCE[0]}" ]]; then
         if [[ ${1:-} == recover-auto ]]; then exit 0; fi
         fail 'Another Relay install or update is running.'
     fi
-    [[ -f $config/install-complete && -f $config/install-plan && ! -L $config/install-plan ]] ||
-        fail 'Finish installation first.'
+    [[ -f $config/install-plan && ! -L $config/install-plan &&
+        $(stat -c %u:%a "$config/install-plan") == 0:600 ]] || fail 'Missing installation plan.'
+    if [[ ${1:-} == update-setup ]]; then
+        [[ ! -e $config/install-complete && ! -L $config/install-complete ]] ||
+            fail 'Use --update for the completed installation.'
+    else
+        [[ -f $config/install-complete && ! -L $config/install-complete ]] ||
+            fail 'Finish installation first.'
+    fi
     mapfile -t saved_plan < "$config/install-plan"
     [[ ${#saved_plan[@]} == 8 && ${saved_plan[0]} == 2 ]] ||
         fail 'This installation does not use the rolling layout.'
@@ -332,7 +386,7 @@ if [[ $0 == "${BASH_SOURCE[0]}" ]]; then
             [[ $# == 1 ]] || fail 'Use rollback alone.'
             ops_recovery_ready || fail 'The edge admin socket or recovery timer is not ready.'
             rollout_change rollback ;;
-        update)
+        update|update-setup)
             [[ $# == 2 && -f $2/SHA256SUMS && -f $2/deploy/rolling/version ]] ||
                 fail 'Run the verified .run installer with --update.'
             cmp -s "$2/deploy/rolling/version" "$rollout_dir/version" ||
@@ -342,8 +396,12 @@ if [[ $0 == "${BASH_SOURCE[0]}" ]]; then
                 fail 'Candidate checksum mismatch.'
             ref=$(sha256sum "$2/SHA256SUMS")
             ref=${ref%% *}
-            native_stage "$2" "$ref" || fail 'Cannot stage the candidate bundle.'
-            rollout_change update "$ref" ;;
+            if [[ $1 == update-setup ]]; then
+                native_setup_update "$2" "$ref"
+            else
+                native_stage "$2" "$ref" || fail 'Cannot stage the candidate bundle.'
+                rollout_change update "$ref"
+            fi ;;
         *) fail 'Usage: manage.sh status | rollback | recover. Use the new installer with --update or --maintain.' ;;
     esac
 fi

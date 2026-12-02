@@ -114,6 +114,11 @@ vault key, domain and owner are retained. If the browser loses its response
 after binding the owner, use the enrolled passkey at `/admin`. An already
 completed installation is not upgraded by rerunning the installer.
 
+If Ubuntu provisioning finished but no owner enrolled, stop the old installer
+and run the verified new `.run` with `--update`. The database schema and
+deployment tools must match. Rerun the new `.run` without options for the
+private setup link. If the update was interrupted, repeat `--update` first.
+
 The installer keeps releases under `/opt/relay-hosted/releases` and the active
 route under `/opt/relay-hosted/rollout`. Back up PostgreSQL, `/etc/relay-hosted`,
 the rollout state and `/var/lib/relay-hosted` (or the selected data directory).

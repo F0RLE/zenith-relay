@@ -70,7 +70,7 @@ cp -R -- "$candidate/." "$fixture/candidate/"
 # Keep the production DNS checks in the released artifact. In this fixture only,
 # the external proxy and its CA above replace DNS, ingress and ACME.
 sed -i '/^def verify_dns(host, edge, pinned):$/a\    if host == "relay-native-ci.test" and edge == "existing":\n        return' \
-    "$fixture/baseline/deploy/installer/preflight.py"
+    "$fixture/"{baseline,candidate}"/deploy/installer/preflight.py"
 archive() {
     local stage=$1
     (
@@ -84,22 +84,46 @@ archive() {
         'import {packRun} from "./hosted/deploy/installer/pack.mjs"; console.log(packRun(process.env.RELAY_FIXTURE_BUNDLE).path)'
 }
 first=$(archive "$fixture/baseline")
+second=$(archive "$fixture/candidate")
 # The disposable log must remain readable only by the runner.
 # shellcheck disable=SC2024
 sudo -n env "CURL_CA_BUNDLE=$cert" bash "$first" --existing-proxy --domain "$domain" > "$fixture/setup.log" 2>&1 &
 installer_pid=$!
-finish_setup "$fixture/setup.log"
+await_setup_link "$fixture/setup.log"
 manage=/opt/relay-hosted/rollout/manage.sh
 edge_pid=$(systemctl show -p MainPID --value relay-hosted-edge.service)
 db_pid=$(systemctl show -p MainPID --value postgresql@16-main.service)
 [[ $db_pid =~ ^[1-9][0-9]*$ ]]
+[[ $(active_slot) == blue ]]
+if sudo -n env "CURL_CA_BUNDLE=$cert" bash "$second" --update; then exit 1; fi
+sudo systemctl stop relay-hosted-setup.service
+wait "$installer_pid" && exit 1
+installer_pid=
+sudo test ! -e /etc/relay-hosted/install-complete
+[[ $(status "$origin/setup/owner") == 404 ]]
+
+sudo -n env "CURL_CA_BUNDLE=$cert" bash "$second" --update
+sudo test ! -e /etc/relay-hosted/install-complete
+[[ $(active_slot) == green ]]
+[[ $(systemctl show -p MainPID --value relay-hosted-edge.service) == "$edge_pid" ]]
+[[ $(systemctl show -p MainPID --value postgresql@16-main.service) == "$db_pid" ]]
+
+# shellcheck disable=SC2024
+sudo -n env "CURL_CA_BUNDLE=$cert" bash "$second" > "$fixture/setup.log" 2>&1 &
+installer_pid=$!
+await_setup_link "$fixture/setup.log"
+setup_pid=$(systemctl show -p MainPID --value relay-hosted-setup.service)
+[[ $setup_pid =~ ^[1-9][0-9]*$ ]]
+[[ $(sudo readlink "/proc/$setup_pid/exe") == "$(readlink -f /opt/relay-hosted/slots/green/server/zenith-relay-hosted)" ]]
+finish_setup "$fixture/setup.log"
+owner_read > /dev/null
+sudo -n env "CURL_CA_BUNDLE=$cert" "$manage" rollback
 [[ $(active_slot) == blue ]]
 [[ $(status "$origin/setup/owner") == 404 && $(status "$origin/v1/models") == 404 ]]
 for path in /health/ready /metrics /transfers/metrics; do [[ $(status "$origin$path") == 404 ]]; done
 sudo test -S /run/relay-hosted-edge/admin.sock
 if sudo -u relay-hosted-web test -r /run/relay-hosted-edge/admin.sock; then exit 1; fi
 
-second=$(archive "$fixture/candidate")
 old_ref=$(sha256sum "$fixture/baseline/server/zenith-relay-hosted")
 new_ref=$(sha256sum "$fixture/candidate/server/zenith-relay-hosted")
 old_ref=${old_ref%% *}
