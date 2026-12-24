@@ -72,6 +72,45 @@ fn repo_fixture(root: &Path) -> (PathBuf, PathBuf) {
     (program, config)
 }
 
+fn fixture_wal(root: &Path, version: i32, wal: &str, at: i64) -> Value {
+    let path = format!("archive/{STANZA}/{version}-9/{}", &wal[..16]);
+    let name = format!("{wal}-{}.gz", "d".repeat(40));
+    fs::write(root.join("wal-args"), &path).unwrap();
+    fs::write(root.join("wal-path"), format!("{path}/{name}")).unwrap();
+    json!({name: {"type":"file", "size":32, "time":at}})
+}
+
+// Use the next segment in the isolated cluster, not a hardcoded segment ID.
+// PostgreSQL still has to archive it; only the repository reader is synthetic.
+pub(crate) async fn checkpoint_fixture(
+    root: &Path,
+    pool: &PgPool,
+    origin: &str,
+    id: Uuid,
+) -> Repository {
+    let (program, conf) = repo_fixture(root);
+    let mut db = primary(pool, origin, id).await.unwrap();
+    let wal: String = sqlx::query_scalar("SELECT pg_walfile_name(pg_current_wal_insert_lsn()+1)")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    db.wal_file = Some(wal.clone());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for (path, value) in [
+        ("info.json", json!([stanza(&db, now)])),
+        ("wal.json", fixture_wal(root, db.version, &wal, now as i64)),
+        ("manifest.json", json!({".": {"type":"file","size":104}})),
+    ] {
+        fs::write(root.join(path), value.to_string()).unwrap();
+    }
+    fs::write(root.join("manifest.raw"), [0x81; 104]).unwrap();
+    fs::write(root.join("wal.raw"), [0xfe; 32]).unwrap();
+    Repository::new(&program, &conf, STANZA, 3).unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires disposable PostgreSQL with basic_archive and the pinned Rust compiler"]
 async fn primary_queue_identity_and_repository_evidence_fail_closed() {
@@ -206,25 +245,30 @@ async fn primary_queue_identity_and_repository_evidence_fail_closed() {
         "manifest.json",
         json!({".": {"type":"file","size":104,"time":archived_at}}),
     );
-    fs::write(
-        stub.path().join("wal-args"),
-        format!(
-            "--filter=^{wal}-\narchive/{STANZA}/{}-9/{}",
-            observed.version,
-            &wal[..16]
-        ),
-    )
-    .unwrap();
-    let delivered = |at| {
-        json!({format!("{wal}-{}.gz", "d".repeat(40)): {
-            "type":"file", "size":32, "time":at,
-        }})
-    };
+    let delivered = |at| fixture_wal(stub.path(), observed.version, &wal, at);
     input("wal.json", delivered(archived_at - 3));
+    let base = |system_id, at| repo.checkpoint_base(&monitor, origin, id, system_id, at, &wal);
+    // The listings alone cannot prove that this principal can read either
+    // object. Even an exit code of zero is insufficient for a short read.
+    let state = check(&monitor, origin, id, &repo).await.unwrap();
+    assert!(state.backup_at.is_none() && state.wal_at.is_none());
+    assert!(base(observed.system_id, now).await.is_none());
+    fs::write(stub.path().join("manifest.raw"), [0x81; 104]).unwrap();
+    for length in [31, 33] {
+        fs::write(stub.path().join("wal.raw"), vec![0xfe; length]).unwrap();
+        let state = check(&monitor, origin, id, &repo).await.unwrap();
+        assert_eq!(state.backup_at, Some(now - 10));
+        assert!(state.wal_at.is_none());
+    }
+    fs::write(stub.path().join("wal.raw"), [0xfe; 32]).unwrap();
     let state = check(&monitor, origin, id, &repo).await.unwrap();
     assert_eq!(state.backup_at, Some(now - 10));
     assert_eq!(state.wal_at, Some(archived_at as u64 - 3));
     assert_eq!(state.oldest_pending, Some(archived_at as u64 - 400));
+    assert_eq!(base(observed.system_id, now).await.as_deref(), Some(LABEL));
+    assert!(base(observed.system_id, now - 10).await.is_none());
+    assert!(base(observed.system_id, now - 11).await.is_none());
+    assert!(base(observed.system_id ^ 1, now).await.is_none());
 
     input("wal.json", json!({}));
     input("manifest.json", json!({".": {"type":"path"}}));

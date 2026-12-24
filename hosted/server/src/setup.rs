@@ -23,6 +23,7 @@ use std::{
     fs,
     future::Future,
     io::Write,
+    net::SocketAddr,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -118,6 +119,13 @@ fn unavailable() -> Response {
 }
 
 pub(crate) async fn credential<T: serde::de::DeserializeOwned>(request: Request) -> Option<T> {
+    credential_bounded(request, 64 * 1024).await
+}
+
+pub(crate) async fn credential_bounded<T: serde::de::DeserializeOwned>(
+    request: Request,
+    limit: usize,
+) -> Option<T> {
     if request
         .headers()
         .get(header::CONTENT_TYPE)?
@@ -129,13 +137,10 @@ pub(crate) async fn credential<T: serde::de::DeserializeOwned>(request: Request)
     {
         return None;
     }
-    let bytes = tokio::time::timeout(
-        Duration::from_secs(5),
-        to_bytes(request.into_body(), 64 * 1024),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let bytes = tokio::time::timeout(Duration::from_secs(5), to_bytes(request.into_body(), limit))
+        .await
+        .ok()?
+        .ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -245,12 +250,38 @@ pub async fn run(
     code_dir: &Path,
     operation: OwnerOperation,
 ) -> Result<()> {
-    run_with(c, pool, dist, code_dir, operation, async {
-        TcpListener::bind(c.server.bind)
-            .await
-            .map_err(|_| "cannot bind setup listener")
-    })
+    run_with(c, pool, dist, code_dir, operation, bind_tcp(c.server.bind)).await
+}
+
+pub async fn run_local_browser(
+    c: &Config,
+    pool: &PgPool,
+    dist: &Path,
+    code_dir: &Path,
+    bind: SocketAddr,
+) -> Result<()> {
+    let (origin, local) = crate::config::parse_origin(&c.server.public_origin)?;
+    if !local || origin.scheme() != "https" {
+        return Err("local browser setup requires a loopback HTTPS origin");
+    }
+    if !bind.ip().is_loopback() || bind.port() == 0 || bind.port() == c.server.bind.port() {
+        return Err("local browser setup requires a separate loopback listener");
+    }
+    run_with(
+        c,
+        pool,
+        dist,
+        code_dir,
+        OwnerOperation::Install,
+        bind_tcp(bind),
+    )
     .await
+}
+
+async fn bind_tcp(addr: SocketAddr) -> Result<TcpListener> {
+    TcpListener::bind(addr)
+        .await
+        .map_err(|_| "cannot bind setup listener")
 }
 
 #[cfg(unix)]

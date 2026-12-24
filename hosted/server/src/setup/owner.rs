@@ -159,3 +159,69 @@ impl Target {
         }
     }
 }
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn setup_session_cannot_change_origin_skip_a_step_or_extend_the_deadline() {
+    use crate::setup::{Ceremony, Config, Instant, State, Step, header, register, secret, start};
+    use axum::{body::Body, http::StatusCode};
+    use std::sync::{Arc, Mutex};
+
+    let config = Config::parse(include_str!("../../config.example.toml")).unwrap();
+    let token = secret();
+    let origin = &config.server.public_origin;
+    let state = Arc::new(Ceremony {
+        auth: crate::auth::webauthn(&config).unwrap().unwrap(),
+        db: PgPool::connect_lazy("postgresql://fixture@127.0.0.1/fixture").unwrap(),
+        target: Target {
+            installation: Uuid::new_v4(),
+            installation_epoch: 1,
+            user: Uuid::new_v4(),
+            deadline_ms: 1,
+            recovery: None,
+        },
+        sign_in: false,
+        origin: origin.clone(),
+        until: Instant::now() + LIFETIME,
+        step: Mutex::new(Step::Start(token.clone())),
+        completed: Mutex::new(None),
+    });
+    let request = |code: &str, site: &str| {
+        axum::http::Request::post("/")
+            .header(header::AUTHORIZATION, format!("Bearer {code}"))
+            .header(header::ORIGIN, site)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap()
+    };
+    let init = |req| start(State(state.clone()), req);
+    let enroll = |code: &str| register(State(state.clone()), request(code, origin));
+    let denied = StatusCode::FORBIDDEN;
+    assert_eq!(enroll(&token).await.status(), denied);
+    let mut duplicate = request(&token, origin);
+    duplicate
+        .headers_mut()
+        .append(header::ORIGIN, origin.parse().unwrap());
+    assert_eq!(init(duplicate).await.status(), denied);
+    assert_eq!(
+        init(request(&token, "https://other.example"))
+            .await
+            .status(),
+        denied
+    );
+    tokio::time::advance(LIFETIME - std::time::Duration::from_secs(1)).await;
+    let response = init(request(&token, origin)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(init(request(&token, origin)).await.status(), denied);
+    let body = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let session = data["data"]["session"].as_str().unwrap();
+    assert_eq!(session.len(), 64);
+    assert!(state.step.lock().unwrap().matches(session, 1));
+    assert_eq!(enroll(&token).await.status(), denied);
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    assert_eq!(enroll(session).await.status(), denied);
+    assert!(matches!(*state.step.lock().unwrap(), Step::Register(..)));
+}

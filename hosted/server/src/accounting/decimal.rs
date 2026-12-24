@@ -55,6 +55,10 @@ impl<'de> Deserialize<'de> for Rate {
 }
 
 impl Rate {
+    pub(crate) const fn from_micro_usd(micro_usd: u64) -> Self {
+        Self(micro_usd as u128 * (SCALE / 1_000_000))
+    }
+
     pub(crate) fn fits_text_catalog(self) -> bool {
         self.0 < SCALE * SCALE
     }

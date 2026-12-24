@@ -1,4 +1,5 @@
 pub mod access;
+mod account_link;
 pub mod accounting;
 pub mod auth;
 mod authenticator;
@@ -13,6 +14,7 @@ mod history;
 pub mod http;
 pub mod identity;
 pub mod inference;
+pub mod ledger_archive;
 pub mod model_monitor;
 mod notifications;
 pub mod operations;
@@ -24,5 +26,8 @@ pub mod setup;
 #[cfg(test)]
 #[path = "../tests/support/cluster.rs"]
 mod test_cluster;
+#[cfg(test)]
+#[path = "../tests/support/wal.rs"]
+mod test_wal;
 pub mod transfers;
 pub mod vault;

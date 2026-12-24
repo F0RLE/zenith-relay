@@ -1,6 +1,6 @@
 use crate::{db, inference};
-use sqlx::{PgPool, Postgres, postgres::PgArguments, query::Query};
-use std::{fmt, future::Future, time::Duration};
+use sqlx::PgPool;
+use std::{fmt, future::Future, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -25,51 +25,98 @@ impl FailureStreak {
         self.record(!success, format_args!("{name} cleanup unavailable"));
         success
     }
-}
 
-#[derive(Default)]
-struct Sink(FailureStreak);
-
-impl Sink {
-    async fn record(&mut self, pool: &PgPool, query: Query<'_, Postgres, PgArguments>) {
-        let result = tokio::time::timeout(
-            Duration::from_millis(250),
-            query.bind(self.0.active).execute(pool),
-        )
-        .await;
-        self.0.record(
+    async fn observe<T>(&mut self, write: impl Future<Output = sqlx::Result<T>>) {
+        let result = tokio::time::timeout(Duration::from_millis(250), write).await;
+        self.record(
             !matches!(result, Ok(Ok(_))),
             format_args!("background job observations unavailable"),
         );
     }
 }
 
-#[derive(Default)]
-pub struct Reconciliation(Sink);
+pub struct Reconciliation {
+    sink: FailureStreak,
+    db: Arc<inference::WorkerDatabase>,
+}
 
 impl Reconciliation {
-    pub async fn run(&mut self, pool: &PgPool) -> Result<usize, sqlx::Error> {
-        let result = inference::reconcile_due(pool).await;
-        let observation =
-            sqlx::query("SELECT relay_hosted.observe_reconciliation($1,$2)").bind(result.is_ok());
-        self.0.record(pool, observation).await;
+    pub fn new(pool: &PgPool) -> Self {
+        Self {
+            sink: FailureStreak::default(),
+            db: Arc::new(inference::WorkerDatabase::new(pool.clone())),
+        }
+    }
+
+    pub fn database(&self) -> Arc<inference::WorkerDatabase> {
+        self.db.clone()
+    }
+
+    pub async fn run(&mut self) -> Result<usize, sqlx::Error> {
+        self.pass().await?.result()
+    }
+
+    async fn pass(&mut self) -> sqlx::Result<inference::recovery::Batch> {
+        let result = inference::recovery::batch(&self.db).await;
+        let observation = sqlx::query("SELECT relay_hosted.observe_reconciliation($1,$2)")
+            .bind(result.as_ref().is_ok_and(|batch| batch.deferred == 0))
+            .bind(self.sink.active)
+            .execute(&self.db.pool);
+        self.sink.observe(self.db.limited(observation)).await;
         result
     }
 }
 
-pub async fn reconcile_continuously(pool: &PgPool, origin: &str) -> Result<(), &'static str> {
-    let mut reconciliation = Reconciliation::default();
+pub async fn reconcile_continuously(
+    origin: &str,
+    mut reconciliation: Reconciliation,
+) -> Result<(), &'static str> {
+    let database = reconciliation.database();
+    tokio::select! {
+        result = recover_requests(origin, &mut reconciliation) => result,
+        result = cleanup_requests(&database, origin) => result,
+    }
+}
+
+async fn recover_requests(
+    origin: &str,
+    reconciliation: &mut Reconciliation,
+) -> Result<(), &'static str> {
     let mut failures = FailureStreak::default();
     loop {
-        let missed = match db::check_installation(pool, origin).await {
-            Ok(()) => reconciliation.run(pool).await.is_err(),
-            Err(db::InstallationError::Unavailable) => true,
+        let (missed, progressed) = match reconciliation.db.check_installation(origin).await {
+            Ok(()) => match reconciliation.pass().await {
+                Ok(batch) => (batch.deferred > 0, batch.processed + batch.deferred > 0),
+                Err(_) => (true, false),
+            },
+            Err(db::InstallationError::Unavailable) => (true, false),
             Err(error) => return Err(error.message()),
         };
         failures.record(
             missed,
             format_args!("request reconciliation unavailable; will retry"),
         );
+        if !progressed {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+}
+
+async fn cleanup_requests(
+    db: &inference::WorkerDatabase,
+    origin: &str,
+) -> Result<(), &'static str> {
+    let mut failures = FailureStreak::default();
+    loop {
+        match db.check_installation(origin).await {
+            Ok(()) => {
+                failures
+                    .cleanup("request cache", inference::recovery::cleanup(db))
+                    .await;
+            }
+            Err(db::InstallationError::Unavailable) => {}
+            Err(error) => return Err(error.message()),
+        }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
@@ -102,7 +149,30 @@ pub async fn run_control_jobs(
     tokio::select! {
         reason = lease.wait_lost() => reason,
         never = prune_projections(pool) => match never {},
+        never = project_usage_periods(pool) => match never {},
         never = activate_publications(pool, origin) => match never {},
+    }
+}
+
+async fn project_usage_periods(pool: &PgPool) -> ! {
+    let mut failures = FailureStreak::default();
+    loop {
+        // Commit staging before reading history. A stalled rebuild must not
+        // keep a lock on the marker written by the next financial transaction.
+        let result =
+            sqlx::query_scalar::<_, Option<bool>>("SELECT relay_hosted.maintain_usage_periods()")
+                .fetch_one(pool)
+                .await;
+        failures.record(
+            !matches!(result, Ok(Some(_))),
+            format_args!("usage projection deferred; will retry"),
+        );
+        let delay = match result {
+            Ok(Some(true)) => Duration::from_millis(5),
+            Ok(None) => Duration::from_millis(100),
+            Ok(Some(false)) | Err(_) => Duration::from_secs(2),
+        };
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -144,7 +214,7 @@ pub async fn activate_publications(pool: &PgPool, origin: &str) -> ! {
 
 #[derive(Default)]
 pub struct ProjectionCleanup {
-    sink: Sink,
+    sink: FailureStreak,
     reports: FailureStreak,
     notices: FailureStreak,
     quotes: FailureStreak,
@@ -195,8 +265,9 @@ impl ProjectionCleanup {
                 .bind(notices)
                 .bind(quotes)
                 .bind(resumes)
-                .bind(diagnostics);
-        self.sink.record(pool, observation).await;
+                .bind(diagnostics)
+                .bind(self.sink.active);
+        self.sink.observe(observation.execute(pool)).await;
     }
 }
 

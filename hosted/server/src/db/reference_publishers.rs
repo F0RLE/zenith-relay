@@ -2,12 +2,13 @@ use super::*;
 use std::{collections::BTreeMap, fs::File, path::Path};
 use zenith_relay_core::{
     bounded_read, is_hosted_model_id,
-    model_metadata::{MAX_MODELS_DEV_JSON_BYTES, ModelMetadataCatalog},
+    model_metadata::{MAX_MODELS_DEV_JSON_BYTES, ModelMetadataCatalog, ModelMetadataCatalogLoader},
+    pricing::CatalogStatus,
 };
 
-fn publisher_pairs(source: &str) -> Result<BTreeMap<String, String>, &'static str> {
-    let metadata = ModelMetadataCatalog::from_models_dev_json(source)
-        .map_err(|_| "invalid model reference metadata")?;
+fn publisher_pairs(
+    metadata: &ModelMetadataCatalog,
+) -> Result<BTreeMap<String, String>, &'static str> {
     let mut publishers = metadata.reference_publishers();
     publishers.retain(|model, publisher| {
         is_hosted_model_id(model)
@@ -24,29 +25,73 @@ fn publisher_pairs(source: &str) -> Result<BTreeMap<String, String>, &'static st
     Ok(publishers)
 }
 
-/// Local schema-owner operation. Commit only publisher identities, never
-/// reference prices, endpoints, capabilities or credentials.
-pub async fn import_catalog_publishers(
-    pool: &PgPool,
-    origin: &str,
-    path: &Path,
-) -> Result<usize, &'static str> {
-    const LIMIT: u64 = MAX_MODELS_DEV_JSON_BYTES as u64;
-    const FAILED: &str =
-        "cannot import publishers; use the migration role for the unfenced installation";
+const LIMIT: u64 = MAX_MODELS_DEV_JSON_BYTES as u64;
+
+fn check_catalog_file(path: &Path) -> Result<(), &'static str> {
     if !path
         .metadata()
         .is_ok_and(|meta| meta.is_file() && meta.len() <= LIMIT)
     {
         return Err("expected a regular reference metadata file up to 64 MiB");
     }
+    Ok(())
+}
+
+fn read_reference(path: &Path) -> Result<ModelMetadataCatalog, &'static str> {
+    check_catalog_file(path)?;
     let mut source = String::new();
     let file = File::open(path).map_err(|_| "cannot read reference metadata")?;
     bounded_read::read_to_string(file, LIMIT, &mut source).map_err(|error| match error {
         bounded_read::Error::TooLarge => "reference metadata exceeds 64 MiB",
         bounded_read::Error::Io(_) => "cannot read reference metadata",
     })?;
-    let publishers = publisher_pairs(&source)?;
+    ModelMetadataCatalog::from_models_dev_json(&source)
+        .map_err(|_| "invalid model reference metadata")
+}
+
+fn cached_publisher_pairs(path: &Path) -> Result<BTreeMap<String, String>, &'static str> {
+    const INVALID: &str = "invalid model reference cache";
+    check_catalog_file(path)?;
+    let loader = ModelMetadataCatalogLoader::open(path).map_err(|_| INVALID)?;
+    let snapshot = loader.snapshot();
+    if snapshot.revision.is_none()
+        || snapshot
+            .sources
+            .keys()
+            .any(|source| loader.auxiliary_status(source) == CatalogStatus::Error)
+    {
+        return Err(INVALID);
+    }
+    publisher_pairs(&snapshot)
+}
+
+pub async fn import_catalog_publishers(
+    pool: &PgPool,
+    origin: &str,
+    path: &Path,
+) -> Result<usize, &'static str> {
+    let publishers = publisher_pairs(&read_reference(path)?)?;
+    replace_publishers(pool, origin, publishers).await
+}
+
+pub async fn import_cached_catalog_publishers(
+    pool: &PgPool,
+    origin: &str,
+    path: &Path,
+) -> Result<usize, &'static str> {
+    let publishers = cached_publisher_pairs(path)?;
+    replace_publishers(pool, origin, publishers).await
+}
+
+/// Local schema-owner operation. Commit only publisher identities, never
+/// reference prices, endpoints, capabilities or credentials.
+async fn replace_publishers(
+    pool: &PgPool,
+    origin: &str,
+    publishers: BTreeMap<String, String>,
+) -> Result<usize, &'static str> {
+    const FAILED: &str =
+        "cannot import publishers; use the migration role for the unfenced installation";
     closed_setup(pool, origin).await?;
     let mut tx = pool.begin().await.map_err(|_| FAILED)?;
     let installation: Uuid = sqlx::query_scalar(
@@ -102,16 +147,18 @@ pub async fn import_catalog_publishers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn reference_projection_uses_only_registered_identities() {
-        let pairs = publisher_pairs(
+        let metadata = ModelMetadataCatalog::from_models_dev_json(
             r#"{"openai/synthetic":{"name":"Synthetic"},
                 "x-ai/gpt-looking":{"name":"Other model"},
                 "first/shared":{"name":"First"},
                 "second/shared":{"name":"Second"}}"#,
         )
         .unwrap();
+        let pairs = publisher_pairs(&metadata).unwrap();
         assert_eq!(pairs["synthetic"], "openai");
         assert_eq!(pairs["openai/synthetic"], "openai");
         assert_eq!(pairs["gpt-looking"], "xai");
@@ -120,6 +167,42 @@ mod tests {
         for unregistered in ["shared", "gateway/synthetic", "gpt-unknown"] {
             assert!(!pairs.contains_key(unregistered));
         }
-        assert!(publisher_pairs("[]").is_err());
+        assert!(publisher_pairs(&ModelMetadataCatalog::empty()).is_err());
+    }
+
+    #[test]
+    fn imports_cached_publishers_but_rejects_a_corrupt_source() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let payload = json!({"anthropic/synthetic": {"name": "Synthetic"}});
+        let hash = ring::digest::digest(
+            &ring::digest::SHA256,
+            &serde_json::to_vec(&payload).unwrap(),
+        );
+        let mut cache = json!({
+            "format": "zenith-relay-merged-model-metadata-cache",
+            "schemaVersion": 2,
+            "sources": {
+                "models_dev": {
+                    "sourceUrl": zenith_relay_core::model_metadata::MODELS_DEV_SOURCE_URL,
+                    "revision": format!("sha256:{}", hex::encode(hash.as_ref())),
+                    "fetchedAtMs": 1,
+                    "stale": true,
+                    "payload": payload
+                }
+            }
+        });
+        let write =
+            |cache: &serde_json::Value| std::fs::write(file.path(), cache.to_string()).unwrap();
+        write(&cache);
+        let pairs = cached_publisher_pairs(file.path()).unwrap();
+        assert_eq!(pairs["synthetic"], "anthropic");
+        assert_eq!(pairs["anthropic/synthetic"], "anthropic");
+
+        cache["sources"]["openrouter"] = json!({"payload": {}});
+        write(&cache);
+        assert_eq!(
+            cached_publisher_pairs(file.path()),
+            Err("invalid model reference cache")
+        );
     }
 }

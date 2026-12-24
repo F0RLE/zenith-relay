@@ -2,21 +2,57 @@ use super::read_limited;
 use std::fs;
 
 #[test]
+fn server_account_supply_is_opt_in_for_an_https_domain_with_owner_passkeys() {
+    let example = include_str!("../../config.example.toml");
+    let parse = super::Config::parse;
+    assert!(parse(example).unwrap().server.account_supply_port.is_none());
+    let enabled = example
+        .replace("\r\n", "\n")
+        .replace("# account_supply_port =", "account_supply_port =");
+    let site = enabled
+        .replace("http://localhost:1443", "https://relay.example")
+        .replace(
+            "admin_rp_id = \"localhost\"",
+            "admin_rp_id = \"relay.example\"",
+        );
+    assert_eq!(
+        parse(&site).unwrap().server.account_supply_port,
+        Some(14749)
+    );
+    for invalid in [
+        enabled.replace("http://localhost", "https://localhost"),
+        site.replace("https://", "http://"),
+        site.replace("relay.example", "relay.localhost"),
+        site.replace("14749", "443"),
+        site.replace("14749", "1443"),
+        site.replace("[auth]\nadmin_rp_id = \"relay.example\"", ""),
+    ] {
+        assert!(parse(&invalid).is_err());
+    }
+}
+
+#[test]
 fn websocket_limits_are_opt_in_and_bounded() {
     let example = include_str!("../../config.example.toml");
     let config = super::Config::parse(example).unwrap();
     assert!(!config.server.text_websocket_qualification);
     let limits = config.server.text_websocket_limits;
-    assert_eq!((limits.per_worker, limits.per_workspace), (384, 48));
+    assert_eq!((limits.per_worker, limits.per_workspace), (2048, 2048));
 
-    let base = example
-        .lines()
-        .filter(|line| !line.starts_with("text_websocket_limits ="))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let config = super::Config::parse(&base).unwrap();
-    let limits = config.server.text_websocket_limits;
-    assert_eq!((limits.per_worker, limits.per_workspace), (32, 20));
+    for (field, expected) in [
+        ("per_worker = 32", (32, 32)),
+        ("per_workspace = 8", (2048, 8)),
+    ] {
+        let input = example.replace(
+            "[server]",
+            &format!("[server]\ntext_websocket_limits = {{ {field} }}"),
+        );
+        let limits = super::Config::parse(&input)
+            .unwrap()
+            .server
+            .text_websocket_limits;
+        assert_eq!((limits.per_worker, limits.per_workspace), expected);
+    }
 
     for (worker, workspace) in [
         (1000, 100),
@@ -27,7 +63,7 @@ fn websocket_limits_are_opt_in_and_bounded() {
         (10, 11),
         (2049, 1),
     ] {
-        let input = base.replace(
+        let input = example.replace(
             "[server]",
             &format!("[server]\ntext_websocket_limits = {{ per_worker = {worker}, per_workspace = {workspace} }}"),
         );

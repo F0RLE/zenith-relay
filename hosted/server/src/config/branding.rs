@@ -19,7 +19,7 @@ pub struct Branding {
 impl Default for Branding {
     fn default() -> Self {
         Self {
-            name: "Relay Hosted".into(),
+            name: "Relay".into(),
             logo: None,
         }
     }
@@ -190,16 +190,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_to_relay_hosted_and_the_builtin_mark() {
+    fn defaults_to_relay_and_the_builtin_mark() {
         let sample = include_str!("../../config.example.toml");
-        let without_name = sample.replace("name = \"Relay Hosted\"", "");
+        let without_name = sample.replace("name = \"Relay\"", "");
         for config in [
             sample.to_owned(),
             without_name.clone(),
             without_name.replace("[branding]", ""),
         ] {
             let brand = crate::config::Config::parse(&config).unwrap().branding;
-            assert_eq!(brand.name, "Relay Hosted");
+            assert_eq!(brand.name, "Relay");
             assert!(brand.logo.is_none());
         }
     }

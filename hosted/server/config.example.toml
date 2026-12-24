@@ -5,18 +5,40 @@ public_origin = "http://localhost:1443"
 # landing_activity = true
 # With HTTPS and the transfer worker routed at the TLS edge, enable Add API connection.
 # web_api_intake = true
-# On local HTTPS qualification only, with the separate qualifier running.
-# web_model_checks = true
+# With the catalog worker running. Direct remote sources require explicit HTTPS pins.
+# source_catalog_refresh = true
+# Optional on the approved route: OpenRouter key, Moonshot wallet or Kimi/MiniMax quota.
+# source_balance_refresh = true
+# Private account execution on a single primary host. See README before enabling:
+# requires a public HTTPS domain, owner passkeys, private credentials and migrate --workspace.
+# account_supply_port = 14749
 # Loopback Responses WebSocket qualification for native API clients.
 # The local TLS edge has a separate opt-in.
 # text_websocket_qualification = true
-# Starting open WebSocket budget for one 4-vCPU, 8 GB VPS.
-text_websocket_limits = { per_worker = 384, per_workspace = 48 }
+# Optional additional ceilings on idle sockets (separate from active turns).
+# text_websocket_limits = { per_worker = 384, per_workspace = 48 }
 # Finish active model requests on a planned stop, up to this many seconds.
 text_drain_seconds = 180
 # Optional restriction for automatic catalog refresh while the qualifier runs.
 # Omit to read all eligible saved web API connections.
 # catalog_refresh_sources = ["7a45d6d6-f58e-4f3f-8fc8-f91b2d16559f"]
+
+# Omit for automatic sizing without an RPS cap. Uncomment the header and
+# only the ceilings needed. Run migrate with the same configuration first
+# when changing the shared workspace ceiling or queue deadline.
+# [server.limits]
+# max_concurrent_requests = 128
+# max_concurrent_per_workspace = 48
+# max_queue_requests = 96
+# max_queue_memory_mb = 256
+# max_queue_wait_seconds = 15
+# max_websocket_connections = 384
+# max_image_requests = 8
+# max_token_count_requests = 16
+# max_requests_per_second = 100
+# Optional default for omitted HTTP text output limits only. Publish the
+# ceiling to clients; it must fit the offers. Explicit caps are never trimmed.
+# adaptive_output_tokens = 4096
 
 [auth]
 admin_rp_id = "localhost"
@@ -29,13 +51,14 @@ admin_rp_id = "localhost"
 # client_id = "123456789"
 
 [database]
-max_connections = 4
+# Optional per-process pool maximum; omitted = CPU-based, 2..8 connections.
+# max_connections = 4
 connect_timeout_ms = 3000
 lock_timeout_ms = 1000
 statement_timeout_ms = 5000
 
 [branding]
-name = "Relay Hosted"
+name = "Relay"
 # Optional static SVG or PNG in branding/ next to this file (see README.md).
 # logo = "logo.svg"
 
@@ -46,19 +69,26 @@ name = "Relay Hosted"
 # refunds = "https://docs.example.org/refunds"
 # support = "https://docs.example.org/support"
 
-# Opt in to anonymous prices for active, published offers. Never exposes purchase rates.
+# Optional reviewed public texts for /legal, keyed by terms, privacy or refunds.
+# [policies.documents]
+# privacy = """Replace with this operator's approved plain text."""
+
+# Optional public pricing and status. Neither exposes purchase rates or sources.
 # [public_pricing]
-# enabled = true
+# enabled = true # Publish active text prices and link /status for the same catalog.
+# Omit status_models for automatic status. An explicit [] disables it.
 # Verified rates for the exact model, in USD per 1M tokens. Also used by owner draft calculations,
 # even when anonymous prices are disabled.
 # [public_pricing.official."your-model-id"]
 # input = "2"
-# cached = "0.5" # Optional; otherwise the draft calculation preserves its current cache read rate.
+# cached = "0.5" # Required for the first offer at official prices; otherwise preserve an existing rate.
 # output = "10"
 # source = "https://provider.example.org/pricing"
 # expires_at_s = 1800000000 # Unix time in seconds; replace with the verified comparison's expiry.
+# Optional verified input/output pairs for matching customer bands, under the same source and expiry.
+# bands = [{ after = 128000, input = "4", output = "15" }]
 
-# Optional email sign-in. Register this site as a public OIDC client
+# Optional external sign-in. Register this site as a public OIDC client
 # (RS256, code + PKCE S256, token_endpoint_auth_method=none).
 # Redirect: <public_origin>/api/hosted/v1/auth/customer/<id>/callback
 # With Google or Telegram already configured, use their customer_federation id.
@@ -72,9 +102,9 @@ name = "Relay Hosted"
 # show_as_email = true # Label this method Email if the provider accepts email sign-in.
 # password_reset_url = "https://identity.example.org/reset-password" # Optional; on the issuer origin.
 
-# Optional customer Google and Telegram sign-in (HTTPS only). Keep this UUID
+# Optional customer Google, Telegram and email sign-in (HTTPS only). Keep this UUID
 # stable. With an existing [customer_oidc], keep it and use its id below.
-# Each enabled method needs its own customer client and private secret file:
+# Google and Telegram each need a customer client and a private secret file:
 # ZENITH_RELAY_HOSTED_CUSTOMER_GOOGLE_SECRET_FILE
 # ZENITH_RELAY_HOSTED_CUSTOMER_TELEGRAM_SECRET_FILE
 # [customer_federation]
@@ -83,13 +113,68 @@ name = "Relay Hosted"
 # client_id = "example.apps.googleusercontent.com"
 # [customer_federation.telegram]
 # client_id = "123456789"
+# [customer_federation.email]
+# delivery = "smtp" # Use "preview" only in a localhost development build.
+# host = "smtp.example.org"
+# from = "relay@example.org"
+# username = "relay@example.org"
+# starttls = false # Implicit TLS on 465; true requires STARTTLS on 587.
+# port = 465 # Optional transport port override.
+# ZENITH_RELAY_HOSTED_CUSTOMER_SMTP_PASSWORD_FILE points to the private password file.
 
-# Optional direct HTTPS text route for a closed qualification installation.
+# Optional manual referral payouts. Add only the routes you can pay.
+# [[referral_payouts]]
+# preset = "usdt-tron" # USDT on Tron (TRC20), fixed USD conversion at 1:1 by default.
+# fee_micro_usd = 3000000 # Example: USD 3.00, not a live network fee.
+# fee_payer = "recipient" # "operator" pays it separately.
+
+# Optional direct issuer pins, separate from inference routes. Configure the
+# same pins in control, transfers and text. Use your own public OAuth app ID
+# for Hugging Face; partner OAuth entries may omit client_id to use the pinned
+# public client ID.
+# [network]
+# openrouter_auth_ipv4 = "<reviewed public IPv4 of openrouter.ai>"
+# huggingface_device = { client_id = "<public OAuth app ID>", ipv4 = "<reviewed public IPv4 of huggingface.co>", include_profile = false }
+# vertex_auth_ipv4 = "<reviewed public IPv4 of oauth2.googleapis.com>"
+# Kimi Code and MiniMax Plan are enabled by default; exclude them with
+# [network.auth] if needed. subscription_extra_usage_disabled is legacy and
+# accepted for compatibility, but no longer gates plan keys.
+# subscription_extra_usage_disabled = []
+
+# Optional legacy opt-outs. Omit this section for normal setup.
+# [network.auth]
+# claude = false
+
+# The application and reviewed pins are sufficient for inference.
+# Browser redirect_uri defaults to http://127.0.0.1:53218/callback.
+# extra_usage_disabled is a legacy declaration accepted for compatibility;
+# inference no longer requires it. Use access = "sign_in" for verification only.
+# Kimi and Grok Build verify accounts automatically with the required pins.
+# For Kimi add the matching api.kimi.ai or api.kimi.com profile pin; set
+# verify_account = true inside application to reject a missing profile pin.
+# [[network.partner_oauth]]
+# application = { provider = "kimi_ai" }
+# pins = { "auth.kimi.ai" = "<reviewed public IPv4>" }
+# [[network.partner_oauth]]
+# application = { provider = "antigravity" }
+# pins = { "oauth2.googleapis.com" = "<reviewed IPv4>", "www.googleapis.com" = "<reviewed IPv4>" }
+# For inference include a third pin for cloudcode-pa.googleapis.com.
+# [[network.partner_oauth]]
+# application = { provider = "devin" }
+# pins = { "api.devin.ai" = "<reviewed public IPv4>" }
+
+# Optional HTTPS text route for a closed qualification installation.
 # Pin the exact source and reviewed public IPv4 address on port 443.
 # [[network.outbound_policy.text_sources]]
 # source = "<vault source UUID>"
 # endpoint = "https://provider.example.org/v1"
 # ipv4 = "<reviewed public IPv4 address>"
+# Choose at most one of these options. Default: direct from the primary.
+# Allow a newly enrolled worker to carry supplier TLS to the reviewed IP:
+# worker_egress = true
+# Or use the exact saved HTTPS proxy revision. Do not put credentials here.
+# proxy = { host = "proxy.example.org", port = 8443, ipv4 = "<reviewed proxy IPv4>", revision = 1 }
+# Optionally add ceiling = 8 inside the proxy table to cap automatic concurrency.
 
 # Optional owner capture. Unset event, byte or rate caps disable it.
 # [diagnostics.capture]

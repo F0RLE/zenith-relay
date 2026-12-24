@@ -31,6 +31,7 @@ fn pg() -> Primary {
         system_id: i64::MIN + 53,
         version: 18,
         timeline: TIMELINE.to_owned(),
+        segment_bytes: 16 << 20,
         wal_file: Some(WAL.to_owned()),
         wal_at: Some(5_000),
         oldest_pending: None,
@@ -52,7 +53,15 @@ fn evidence_is_bound_to_the_selected_repository_and_current_database_history() {
     let correct = stanza(&pg, 5_000);
     let result = info(correct.clone(), &pg).unwrap();
     assert_eq!(result.archive_id(), "18-9");
-    assert_eq!(result.backup(5_000, TIMELINE), Some((LABEL, 4_990)));
+    assert_eq!(
+        result.backup(5_000, TIMELINE),
+        Some(BackupPoint {
+            label: LABEL,
+            at: 4_990,
+            start: WAL,
+            stop: WAL,
+        })
+    );
     for (path, value) in [
         ("/name", json!("wrong-stanza")),
         ("/status/code", json!(99)),
@@ -115,7 +124,12 @@ fn only_completed_successes_on_the_active_timeline_count() {
     fixture["backup"] = json!([newer, good]);
     assert_eq!(
         info(fixture, &pg).unwrap().backup(5_000, TIMELINE),
-        Some(("20261122-110000F_20261122-130000I", 4_995))
+        Some(BackupPoint {
+            label: "20261122-110000F_20261122-130000I",
+            at: 4_995,
+            start: WAL,
+            stop: WAL,
+        })
     );
 }
 
@@ -127,7 +141,10 @@ fn repository_listing_requires_the_exact_nonempty_wal_object() {
     let key = format!("{WAL}-{}.zst", "c".repeat(40));
     let other = format!("000000010000000000000043-{}.zst", "c".repeat(40));
     let file = json!({"type": "file", "size": 123, "time": 4995});
-    let result = |value: Value| segment_time(&serde_json::from_value(value).unwrap(), WAL);
+    let result = |value: Value| {
+        let files = serde_json::from_value(value).unwrap();
+        listed(&files, &WAL[..16], 0x42, 0x42, 5_000).map(|(_, _, at)| at)
+    };
     assert_eq!(result(json!({key.clone(): file})), Some(4_995));
     assert_eq!(result(json!({other: file})), None);
     assert_eq!(result(json!({format!("{WAL}.partial"): file})), None);
@@ -145,9 +162,63 @@ fn repository_listing_requires_the_exact_nonempty_wal_object() {
     assert_eq!(epoch(5_001, 5_000), None);
 }
 
+#[test]
+fn archive_range_uses_the_primary_segment_size_and_does_not_cross_timelines() {
+    for (mib, last) in [(1, 4095), (16, 255), (64, 63), (1024, 3)] {
+        let start = format!("000000010000000A{:08X}", last - 1);
+        let wal = "000000010000000B00000001";
+        let range = WalRange::new(&start, &start, wal, mib << 20).unwrap();
+        assert_eq!(
+            range.directories().collect::<Vec<_>>(),
+            [
+                ("000000010000000A".to_owned(), last - 1, last),
+                ("000000010000000B".to_owned(), 0, 1)
+            ]
+        );
+    }
+    for invalid in [0, -1, 3 << 20, 2048 << 20] {
+        assert!(WalRange::new(WAL, WAL, WAL, invalid).is_none());
+    }
+    for bad in [
+        "000000020000000000000042",
+        "000000010000000000000100",
+        "000000010000000000000043",
+        "short",
+    ] {
+        assert!(WalRange::new(WAL, bad, WAL, 16 << 20).is_none());
+    }
+}
+
+#[test]
+fn missing_duplicate_or_unusable_middle_segments_invalidate_a_fresh_tail() {
+    let prefix = &WAL[..16];
+    let name = |index: u32| format!("{prefix}{index:08X}-{}.gz", "b".repeat(40));
+    let file = json!({"type":"file", "size":123, "time":4995});
+    let valid = |entries: Value| {
+        let files = serde_json::from_value(entries).unwrap();
+        listed(&files, prefix, 0x40, 0x42, 5_000).is_some()
+    };
+    let mut entries = json!({name(0x40):file, name(0x42):file, name(0x43):file});
+    assert!(!valid(entries.clone()));
+    for bad in [
+        json!({"type":"file","size":0,"time":4995}),
+        json!({"type":"file","size":123,"time":5100}),
+        json!({"type":"path","size":123,"time":4995}),
+    ] {
+        entries[name(0x41)] = bad;
+        assert!(!valid(entries.clone()));
+    }
+    entries[name(0x41)] = file.clone();
+    assert!(valid(entries.clone()));
+    entries[format!("{prefix}00000041-{}.zst", "c".repeat(40))] = file;
+    assert!(!valid(entries));
+}
+
 #[tokio::test]
 async fn private_scrape_omits_unknown_and_stale_values() {
-    let (send, receive) = watch::channel(None);
+    let (send, db) = watch::channel(None);
+    let (files, accounts) = watch::channel(None);
+    let receive = Sample { db, accounts };
     let mut headers = HeaderMap::new();
     headers.insert(header::HOST, "relay.example.invalid".parse().unwrap());
     assert_eq!(
@@ -193,7 +264,15 @@ async fn private_scrape_omits_unknown_and_stale_values() {
             ..Delivery::default()
         },
     }));
+    files.send_replace(Some((time::Instant::now(), 4_983)));
+    let bytes = body(scrape(State(receive.clone()), headers.clone()).await).await;
+    assert_eq!(
+        bytes.as_ref(),
+        b"# TYPE relay_hosted_account_checkpoint_timestamp_seconds gauge\n\
+          relay_hosted_account_checkpoint_timestamp_seconds 4983\n"
+    );
+    files.send_replace(Some((stale, 4_983)));
     assert!(body(scrape(State(receive), headers).await).await.is_empty());
 }
 
-mod postgres;
+pub(super) mod postgres;
