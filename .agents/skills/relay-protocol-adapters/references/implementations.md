@@ -12,10 +12,10 @@ provider guarantees or model-quality evidence. Relay's changes were independent;
 check file-specific licensing and attribution before reusing anything. A client
 serializer's omissions or a proxy's retry policy do not define Relay behavior.
 
-Use the [Relay contract](../../../../docs/project/PLANNING.md#protocol-adapters)
+Use the [Relay contract](../../../../docs/architecture/PROTOCOLS.md#protocol-adapters)
 and [acceptance matrix](acceptance.md). Keep the shared codecs and volatile
 conversion store; Hosted native bindings have their own
-[server contract](../../../../hosted/server/README.md#gemini-text-continuation).
+[server contract](../../../../hosted/server/EXECUTION.md#gemini-text-continuation).
 Do not chase parity with paid external judging, identity or TLS spoofing,
 credential mixing, or replay after unknown execution.
 

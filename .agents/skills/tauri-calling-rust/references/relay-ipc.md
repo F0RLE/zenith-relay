@@ -46,7 +46,7 @@ rethrows the original rejection. Keep Hosted HTTP calls out of these wrappers.
 
 For a changed command, check registration, serialized arguments/results,
 Rust-side validation, and the affected error/conflict branch. Start with
-[IPC wrapper tests](../../../../desktop/frontend/tests/ipcCommands.test.ts) for
+[IPC wrapper tests](../../../../desktop/frontend/tests/unit/runtime/ipcCommands.test.ts) for
 registration and browser mocks; check the specific command's argument shape
 separately. A mock cannot prove native credential-store or profile behavior.
 

@@ -12,8 +12,8 @@ dynamic-client integration rather than native Codex authentication.
 
 ## Choose the affected boundary
 
-[PLANNING.md](../../../docs/project/PLANNING.md#connections-discovery-and-metadata)
-owns Relay's maintained integration contract; [ROADMAP.md](../../../docs/project/ROADMAP.md#future-connectors)
+[Core and Desktop](../../../docs/architecture/CONNECTION_LIFECYCLE.md#connections-discovery-and-metadata)
+owns Relay's maintained integration contract; the [Desktop roadmap](../../../docs/roadmaps/DESKTOP.md#future-connectors)
 separates unfinished acceptance from implemented behavior.
 
 - For registration, callback, import, or reauthentication, combine this skill
@@ -53,7 +53,7 @@ permission grant. Keep findings in chat unless an existing contract needs updati
   email equality does not merge registrations or establish workspace identity.
   Use the bootstrap client only for initial registration, never token exchange.
   For an imported registration, follow Relay's
-  [fresh sign-in rule](../../../docs/project/PLANNING.md#account-bundles-and-linked-authorizations)
+  [fresh sign-in rule](../../../docs/architecture/CONNECTION_LIFECYCLE.md#account-bundles-and-linked-authorizations)
   before any use of the plan.
 - Preserve an issued registration across a failed code exchange without making
   an unverified account active. Bind callbacks and any login hints to the selected
@@ -108,6 +108,5 @@ Do not run generation, change account state, or restart the installed Relay
 without task authorization. Measure authentication latency, generation latency,
 wire bytes, token usage, and cache hits separately when optimizing.
 
-Report verified behavior, intentional differences, and remaining live acceptance.
-Skill/documentation changes need frontmatter, links, selection-case structure,
-and diff checks rather than an application rebuild or provider request.
+If live sign-in is unavailable, use synthetic callbacks to check local handling.
+Keep provider consent and plan access unverified until tested with that grant.

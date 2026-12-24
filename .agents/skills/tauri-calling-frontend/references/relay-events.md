@@ -42,7 +42,7 @@ The cleanup rejects further delivery immediately and still releases a late
 listener. Use this helper for best-effort notifications with a refresh fallback.
 Operations that depend on registration must await the typed listener directly.
 
-Start with [subscription tests](../../../../desktop/frontend/tests/eventSubscription.test.ts)
+Start with [subscription tests](../../../../desktop/frontend/tests/unit/runtime/eventSubscription.test.ts)
 for cleanup, late registration and failure. When changing an effect, check
 remounts; for progress, check that closing or replacing a session ignores late
 events.

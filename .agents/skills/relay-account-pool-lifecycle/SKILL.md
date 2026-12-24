@@ -8,11 +8,11 @@ description: Review or change Relay pool membership, renewal, quota, dispatch ow
 Integrate saved provider accounts with Relay's existing scheduler and credential
 authority. The paths below cover Desktop and shared core. Hosted API-source
 admission and purchase limits follow the
-[Hosted server contract](../../../hosted/server/README.md#pool-members-and-activity),
+[Hosted server contract](../../../hosted/server/SUPPLY.md#pool-members-and-activity),
 not Desktop account quota policy.
 
 Read the affected contracts in
-[PLANNING.md](../../../docs/project/PLANNING.md#pool-and-execution).
+[pool and execution](../../../docs/architecture/ROUTING.md#pool-and-execution).
 For a new login/import method use the
 [account connector skill](../relay-account-connectors/SKILL.md).
 For additional implementations read the relevant
@@ -44,10 +44,9 @@ For additional implementations read the relevant
   A linked Desktop card has one selected route with separate grants and quota
   evidence. Route changes use the existing dispatch fences and retarget compatible
   automation selectors atomically; they never move continuation IDs.
-- Do not infer access or quota from a sort rank. In automatic rotation, unreported
-  SIWC plans have their own priority; linked quota is reference evidence, not a
-  new grant or direct reading. See
-  [plan priority tests](../../../crates/relay-core/src/scheduler/selection/tests/plan_priority.rs).
+- Do not infer access or quota from a sort rank or a missing plan. Linked quota
+  is reference evidence, not a new grant or direct reading. See
+  [rotation and member selection](../../../docs/architecture/ROUTING.md#rotation-and-member-selection).
 - Operator caps live in [quota limits](../../../crates/relay-core/src/quota/limits.rs)
   and the [Desktop mutation](../../../desktop/src-tauri/src/local_pool/accounts/mutations/quota_limits.rs).
   Use basis points for each confirmed 5-hour or weekly window; 100% removes
@@ -82,11 +81,10 @@ For additional implementations read the relevant
 
 ## Establish acceptance
 
-Use [acceptance.md](references/acceptance.md) for the affected transitions.
-Inspect existing coverage; run or extend checks only within task and harness
-permissions. Use synthetic accounts and provider responses.
+Use [acceptance.md](references/acceptance.md) with synthetic accounts and
+provider responses. For a blocked dispatch, verify which eligibility check
+excluded the account and whether the original continuation owner was retained.
 
 Use [relay-protocol-adapters](../relay-protocol-adapters/SKILL.md) only when the
 account route changes a conversation conversion. Update existing contracts and
-Help for implemented changes, and report reference revisions, deliberate
-differences, performed checks, and any remaining live acceptance.
+Help for implemented changes.

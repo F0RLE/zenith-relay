@@ -3,7 +3,7 @@
 Before changing behavior, check the documentation and SDK types for the affected
 endpoint, version, grant and transport.
 Official sources define the upstream contract; Relay behavior belongs in
-[Protocol adapters](../../../../docs/project/PLANNING.md#protocol-adapters)
+[Protocol adapters](../../../../docs/architecture/PROTOCOLS.md#protocol-adapters)
 and the [Hosted inference spec](../../../../hosted/server/inference.openapi.yaml).
 Use [acceptance.md](acceptance.md) for tests, not as evidence of upstream support.
 
@@ -56,33 +56,50 @@ Use [acceptance.md](acceptance.md) for tests, not as evidence of upstream suppor
 
 ## OpenAI model migrations
 
-Public API guidance checked on **2026-11-21**:
-[latest model](https://developers.openai.com/api/docs/guides/latest-model),
+Check the [latest guide](https://developers.openai.com/api/docs/guides/latest-model)
+against the requested version. Shared public API references:
 [unchanged prefixes](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged),
 [reasoning](https://developers.openai.com/api/docs/guides/reasoning), and
 [prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching).
 Use the [acceptance matrix](acceptance.md#openai-migration-acceptance) and
-[Desktop roadmap](../../../../docs/project/ROADMAP.md#model-provider-and-harness-compatibility).
+[Desktop roadmap](../../../../docs/roadmaps/DESKTOP.md#model-provider-and-harness-compatibility).
 Subscription entitlement and SIWC/Codex/BPS restrictions require their own evidence.
 
 ### Endpoint and parameter selection
 
-- Resolve the exact discovered model, authorization and upstream endpoint. The
-  guide reviewed above covered `gpt-6.2-astra` and `gpt-6.2-sol`; do not replace catalog
-  discovery or another provider's capabilities with a hardcoded family rule.
-- GPT-6.2 Astra/Sol support Chat Completions for text, but their tool calling
-  requires Responses. An application using a foreign client format still needs
-  a compatible Responses upstream and qualified conversion for its tool cycle.
-- For a new integration, OpenAI recommends `medium` reasoning. Migration from
-  `none`/`minimal` uses a supported effort such as `low`. Relay preserves explicit
-  requests and rejects unsupported values.
-  Keep Responses `reasoning.effort` distinct from Chat `reasoning_effort`.
-- For these models, omit `temperature`, `top_p`, `logprobs` and `top_logprobs`
-  from new Chat requests. In Responses, omit `temperature`, `top_p` and
-  `top_logprobs`, and remove `message.output_text.logprobs` from `include`.
-  Relay must preserve supported intent or return a specific incompatibility,
-  not silently strip meaningful options. Check tiers, regions and retention
-  eligibility against the exact model/organization contract.
+Use the discovered model, grant and upstream endpoint, not a hardcoded family
+rule. Check tiers, regions and retention for the exact model and organization.
+Keep Responses `reasoning.effort` distinct from Chat `reasoning_effort`.
+Client migration advice is not permission for Relay to rewrite a request.
+Preserve supported intent or return a specific incompatibility.
+
+**[GPT-6.3 Astra migration](https://developers.openai.com/api/docs/guides/latest-model/gpt-6.3-astra.md)**
+(`gpt-6.3-astra`, checked 2026-12-12):
+
+- Keep supported tools and fixed effort (`low`, `medium`, `high`, `xhigh`, `max`).
+  The [model page](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+  lists both Chat and Responses; verify tools for the selected endpoint.
+- Pro (`reasoning.mode: "pro"`) and `service_tier: "ultrafast"` are unsupported.
+  A client migrating a Responses request can omit `mode` and choose `fast` or
+  omit the tier for the project default. Never make either choice silently.
+- [Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning)
+  is a separate Responses beta: `reasoning.experimental.persistent.deadline`
+  is `"24h"`, the hosted `clock` tool is required and fixed effort must be absent.
+  Do not inject a default effort or treat persistence as `max`.
+- Qualify [audio input](https://developers.openai.com/api/docs/guides/audio-understanding)
+  (`input_audio`) and [video understanding](https://developers.openai.com/api/docs/guides/tools-video-understanding)
+  (`input_video_reference` with `video_read`) independently for each route.
+
+**[GPT-6.2 Astra/Sol migration](https://developers.openai.com/api/docs/guides/latest-model/gpt-6.2-astra.md)**
+(`gpt-6.2-astra`, `gpt-6.2-sol`):
+
+- Chat Completions supports text; tool calling requires a Responses upstream
+  and a qualified conversion for foreign client formats.
+- For new integrations start with `medium`; clients migrating from `none` or
+  `minimal` can choose `low`.
+- Omit `temperature`, `top_p`, `logprobs` and `top_logprobs` from new Chat
+  requests. In Responses, omit `temperature`, `top_p` and `top_logprobs`,
+  and remove `message.output_text.logprobs` from `include`.
 
 ### Continuation without rewriting history
 
@@ -168,7 +185,7 @@ newest-version labels.
 
 ## Application profiles
 
-See [Relay's profile contract](../../../../docs/project/PLANNING.md#application-profiles)
+See [Relay's profile contract](../../../../docs/architecture/APPLICATIONS.md#application-profiles)
 for projection, admission and recovery.
 
 - **OpenCode:** [Model configuration](https://github.com/anomalyco/opencode/blob/ba06ff9e0bf2dcefbbbc3a1d6094f3572d77c84e/packages/web/src/content/docs/models.mdx)

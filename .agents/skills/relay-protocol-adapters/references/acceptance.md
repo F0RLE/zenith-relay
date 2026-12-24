@@ -149,8 +149,14 @@ state. Retry policy still requires a known not-sent or pre-execution rejection.
 Use the [current migration contract](contracts.md#openai-model-migrations), not
 model naming or a successful text request, to qualify a route:
 
-- Cover GPT-6.2 tool cycles through Responses upstreams in JSON/SSE; Chat-only
-  upstreams must not acquire tool support from the client format or group name.
+- Test the tool call, result and next turn in JSON/SSE for the exact endpoint.
+  GPT-6.2 tools require Responses. Neither a group name nor a Chat text reply
+  establishes tool support for another model or transport.
+- For GPT-6.3 Astra, check a supported fixed effort and an explicit Fast request.
+  Pro and Ultrafast must surface as incompatibilities, not silent substitutions.
+  For persistent requests, check the deadline, hosted `clock` and absence of
+  injected effort; reject a conflicting fixed effort. Check audio and video
+  separately when affected, including routes that cannot carry the input or tool.
 - Check supported effort and unsupported sampling/logprob options without
   silent downgrades; preserve model-specific catalog and explicit exclusions.
 - Replay `configuration_update`, `additional_tools`, original tool results and

@@ -16,7 +16,6 @@ and inspected revision.
 | Account catalog and completed inference | [Models and inference](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference) |
 | Allowed request options, tools, inputs, and continuation | [Preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) |
 | Permission refusal, usage limits, routing, and refresh errors | [Errors and recovery](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery) |
-| Using an app-server with a SIWC grant | [Codex app-server](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server) |
 | Sign-in and usage controls | [UI/UX guidelines](https://developers.openai.com/siwc/ui-ux-guidelines) |
 
 Use the general Responses, prompt-caching, reasoning, or WebSocket documentation

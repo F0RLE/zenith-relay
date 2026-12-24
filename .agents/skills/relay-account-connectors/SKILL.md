@@ -9,7 +9,7 @@ Implement a supported provider account connection from authorization through
 durable credential storage. Successful sign-in and pool admission are separate
 operations.
 
-Use [PLANNING.md](../../../docs/project/PLANNING.md#connections-discovery-and-metadata)
+Use [connections and discovery](../../../docs/architecture/CONNECTION_LIFECYCLE.md#connections-discovery-and-metadata)
 for the current contract and
 [CONTRIBUTING.md](../../../docs/CONTRIBUTING.md#account-connector-references) for
 development guidance. For provider API work, also follow its official contract
@@ -67,7 +67,7 @@ workflow.
 
 ## Account bundles
 
-Use the [bundle and linked-authorization contract](../../../docs/project/PLANNING.md#account-bundles-and-linked-authorizations).
+Use the [bundle and linked-authorization contract](../../../docs/architecture/CONNECTION_LIFECYCLE.md#account-bundles-and-linked-authorizations).
 The shared [import](../../../crates/relay-core/src/accounts/import/) and
 [export](../../../crates/relay-core/src/accounts/export/) codecs own the document.
 Desktop [import sessions](../../../desktop/src-tauri/src/local_pool/accounts/import_session/)
@@ -76,26 +76,26 @@ own preview/confirm, proxy selection and reconciliation;
 [protected transfer](../../../desktop/src-tauri/src/local_pool/accounts/protected_transfer.rs)
 wraps the document without changing its grant semantics.
 
-- Export each selected connection's own credentials and the group's saved
-  notes. On import, group/selection hints can narrow admission but cannot link
+- Export each selected connection's own credentials. Include the group's saved
+  notes only by opt-in. On import, group/selection hints can narrow admission but cannot link
   grants, switch an existing card or override a saved proxy.
 - An imported SIWC registration needs fresh authorization before token use,
   refresh, discovery or admission. Do not treat a copied refresh grant as a
   second active session.
 - Hosted [development preview](../../../hosted/web/README.md) creates synthetic
-  rows; [server-backed Accounts](../../../hosted/web/src/features/owner/SavedConnections.tsx)
-  can inspect a file, not onboard OAuth grants. The
-  [Desktop-to-Hosted API source copy](../../../hosted/server/README.md#copy-desktop-api-sources)
+  rows. The [local account workspace](../../../hosted/server/SUPPLY.md#local-account-workspace)
+  is an opt-in localhost development build. Test [standard Hosted sign-in](../../../hosted/server/SUPPLY.md#server-account-supply)
+  separately, including the configured issuer, owner approval and vault.
+  [Desktop-to-Hosted API source copy](../../../hosted/server/SUPPLY.md#copy-desktop-api-sources)
   is a separate operation.
 
 ## Establish acceptance
 
 Use [acceptance.md](references/acceptance.md) for the affected login or import
-path. Inspect existing coverage; run or extend checks only within task and
-harness permissions. Report local checks and live-provider acceptance separately.
+path. Check which grant was saved and which account changed, not just whether
+the callback succeeded.
 
 When pool execution or renewal changes, use the
 [pool lifecycle skill](../relay-account-pool-lifecycle/SKILL.md).
 Update the existing contract and localized Help only for implemented behavior.
-Report adopted behavior, intentional differences, source revisions, and actual
-checks; preserve source attribution and license terms for reused code.
+Preserve source attribution and license terms for reused code.

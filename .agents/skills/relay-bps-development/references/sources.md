@@ -8,7 +8,7 @@ historical evidence and must not be presented as a permanently current release.
 
 ## Local owners and official comparison contracts
 
-- [Relay BPS contract](../../../../docs/project/BASIS_POINTS.md): executor,
+- [Relay BPS contract](../../../../docs/architecture/BASIS_POINTS.md): executor,
   native-envelope replay, catalogs/discovery, attachments, authorization,
   diagnostics, and capability limits. Current source and focused tests establish
   Relay behavior; this source map does not replace them.
@@ -173,7 +173,7 @@ unestablished. Use the documents for comparison, not unqualified code reuse.
 - **Request gzip/zstd:** require evidence for the exact BPS generation endpoint.
   `Accept-Encoding`, a 401/422, response decompression, telemetry gzip, and native
   Codex compression are insufficient. Follow Relay's
-  [request-encoding contract](../../../../docs/project/BASIS_POINTS.md#http-request-encoding).
+  [request-encoding contract](../../../../docs/architecture/BASIS_POINTS.md#http-request-encoding).
 - **Context and cache:** distinguish compact tool descriptions, stable-prefix
   cache reuse, and semantic/history compaction. Preserve images, executable
   schemas, call identities, and opaque state; smaller JSON alone proves none of

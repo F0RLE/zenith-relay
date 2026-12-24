@@ -12,7 +12,7 @@ ChatGPT Office add-ins, not a model name or a synonym for the public Responses A
 
 ## Start at the right owner
 
-- [BASIS_POINTS.md](../../../docs/project/BASIS_POINTS.md) owns Relay's executor
+- [Basis Points](../../../docs/architecture/BASIS_POINTS.md) owns Relay's executor
   contract. Read the affected section rather than copying it into this skill.
 - Follow the [executor](../../../crates/relay-core/src/gateway/execution/basis_points/)
   for catalog, history, dispatch and native envelope replay, and the
@@ -23,7 +23,7 @@ ChatGPT Office add-ins, not a model name or a synonym for the public Responses A
   [standalone BPS image executor](../../../crates/relay-core/src/gateway/images/basis_points.rs).
   The latter is feature-gated; client assets or an image ID in a saved catalog
   do not qualify an image route. Use the
-  [image and attachment contract](../../../docs/project/BASIS_POINTS.md#attachments-capability-limits-and-authorization-failures).
+  [image and attachment contract](../../../docs/architecture/BASIS_POINTS.md#attachments-capability-limits-and-authorization-failures).
 - Use the [protocol skill](../relay-protocol-adapters/SKILL.md) when changing
   request/response conversion, streaming, or tool-result continuation. This
   skill adds BPS source discovery, not a second conversion methodology.
@@ -85,6 +85,5 @@ change, compare the relevant synthetic regression before and after; qualify the
 complete call/result/next-turn cycle when that boundary changes. Measure bytes,
 tokens, cache hits, and latency separately on comparable inputs.
 
-Report what the sources actually establish, intentional differences, performed
-checks, and any remaining live-acceptance gap. Documentation-only work needs
-frontmatter, reference, selection-case, and diff checks, not a provider generation.
+For research alone, say which claims the sources establish and which still
+need BPS-specific evidence. A missing source is not permission for a live probe.

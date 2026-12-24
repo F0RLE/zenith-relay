@@ -12,8 +12,8 @@ affected operation and transport instead.
 
 Follow the official provider contract workflow in
 [CONTRIBUTING.md](../../../docs/CONTRIBUTING.md#api-and-protocol-references).
-Use the affected [PLANNING.md](../../../docs/project/PLANNING.md) contract;
-consult [ROADMAP.md](../../../docs/project/ROADMAP.md) when the task concerns
+Use the affected [Core and Desktop](../../../docs/architecture/CORE_AND_DESKTOP.md) contract;
+consult the [Desktop roadmap](../../../docs/roadmaps/DESKTOP.md) when the task concerns
 unfinished capability or acceptance, not as a prerequisite for every fix.
 
 ## Trace the failing contract
@@ -37,8 +37,8 @@ unfinished capability or acceptance, not as a prerequisite for every fix.
 - Read the exact endpoint's [official contract](references/contracts.md) first.
   For undocumented account transports, mark observed behavior explicitly.
   OpenAI model upgrades also use the maintained
-  [migration contract](references/contracts.md#openai-model-migrations), including
-  endpoint-specific tools, append-only updates, reasoning and cache-write usage.
+  [migration contract](references/contracts.md#openai-model-migrations) for the
+  requested model, not the default model in a rolling guide.
   Use [implementations.md](references/implementations.md) only for a targeted
   implementation comparison; record its inspected SHA and file paths if used.
   For BPS-specific source discovery, use
@@ -72,7 +72,7 @@ Keep these distinctions explicit:
   Distinguish saved native state from supplied history and foreign opaque data.
   Keep the shared `AdapterContinuationState` and `AdapterContinuationStore`;
   do not reintroduce protocol-specific aliases or stores for the same state.
-- Hosted [Gemini continuation](../../../hosted/server/README.md#gemini-text-continuation)
+- Hosted [Gemini continuation](../../../hosted/server/EXECUTION.md#gemini-text-continuation)
   persists a bounded, keyed binding in PostgreSQL, not the token or request body.
   Resume only on its eligible original route; this is not WebSocket recovery.
   [Responses cache affinity](../../../hosted/server/src/inference/cache_affinity.rs)
@@ -91,11 +91,7 @@ portable text/tool representation.
 ## Establish acceptance
 
 Use [acceptance.md](references/acceptance.md) for the affected protocol pair.
-Inspect existing coverage first; run or extend checks only within task and
-harness permissions. Use synthetic conversations and signatures, never real
-prompts, credentials, or captured provider bodies.
-
-Report the reference revisions, adopted behavior, intentional differences,
-and checks actually performed. Distinguish static review, automated checks,
-and live provider acceptance. Preserve source attribution and applicable
-license notices when copying or adapting code.
+Check the outbound request and the client-visible result: a successful reply
+can hide a dropped option. Use synthetic conversations and signatures, never
+real prompts, credentials, or captured provider bodies. Preserve attribution
+and license notices when copying or adapting code.
