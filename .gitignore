@@ -4,6 +4,8 @@ dist/
 target/
 /.build/
 /desktop/frontend/.build/
+/desktop/frontend/.vite/
+/hosted/web/.vite/
 /desktop/src-tauri/gen/
 /windows/
 *.pdb
@@ -12,6 +14,7 @@ target/
 # Browser tests and captures
 test-results/
 /desktop/frontend/test-results-*/
+/hosted/web/test-results-*/
 playwright-report/
 blob-report/
 .playwright-cli/
@@ -19,12 +22,20 @@ blob-report/
 /desktop/frontend/output/
 /hosted/web/output/
 
+# Personal editor and MCP configuration
+/.codex/
+/.serena/
+/.mcp.json
+.idea/
+.vs/
+.vscode/
+
 # Private local development data
 /.dev-data/
 .relay/
-/desktop/frontend/.env
-/desktop/frontend/.env.*
-!/desktop/frontend/.env.example
+.env
+.env.*
+!.env.example
 
 *.log
 *.tmp
