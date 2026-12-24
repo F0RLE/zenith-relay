@@ -25,6 +25,10 @@ slot_ports() {
     esac
 }
 
+slot_text_port() {
+    case $1 in blue) echo 1444 ;; green) echo 1446 ;; *) return 1 ;; esac
+}
+
 rollout_read() {
     local marker
     local file="$rollout_dir/${1:-active.caddy}"
@@ -54,8 +58,37 @@ rollout_assets() {
 }
 
 rollout_render() {
-    local slot=$1 ref=$2 prior=$3 file=$4 temp fallback web_port transfer_port
+    local slot=$1 ref=$2 prior=$3 file=$4 temp fallback web_port transfer_port text_port text_proxy= text_metrics=
     slot_ports "$slot" || return
+    if declare -F ops_inference_port >/dev/null; then
+        text_port=$(ops_inference_port "$slot" "$ref") || return
+        if [[ -n $text_port ]]; then
+            [[ $text_port =~ ^[1-9][0-9]{0,4}$ ]] && ((text_port<=65535)) || return 1
+            text_proxy=$(cat <<EOF
+	reverse_proxy @text_backend 127.0.0.1:$text_port {
+		lb_retries 0
+		transport http {
+			compression off
+		}
+		header_up -Cookie
+		header_up -X-Relay-CSRF
+		header_down -Set-Cookie
+	}
+EOF
+            ) || return
+            text_metrics=$(cat <<EOF
+			handle /text/metrics {
+				rewrite * /metrics
+				reverse_proxy 127.0.0.1:$text_port {
+					header_up Host 127.0.0.1:$text_port
+					header_up -Cookie
+					header_up -Authorization
+				}
+			}
+EOF
+            ) || return
+        fi
+    fi
     fallback=$prior
     [[ $fallback != - ]] || fallback=$ref
     temp=$(mktemp "$rollout_dir/.routes.XXXXXXXX") || return
@@ -66,6 +99,15 @@ rollout_render() {
 		header_up -Cookie
 		header_up -X-Relay-CSRF
 	}
+}
+(relay-copy) {
+	reverse_proxy @copy_status 127.0.0.1:$transfer_port
+	reverse_proxy @copy_commit 127.0.0.1:$transfer_port {
+		lb_retries 0
+	}
+}
+(relay-inference) {
+$text_proxy
 }
 (relay-route-marker) {
 	header /api/hosted/v1/public/config X-Relay-Installation "{\$RELAY_HOSTED_EDGE_ID}"
@@ -96,6 +138,7 @@ rollout_render() {
 					header_up -Authorization
 				}
 			}
+$text_metrics
 		}
 		respond 404
 	}
@@ -191,7 +234,10 @@ rollout_transfers_ready() {
     rollout_probe "http://127.0.0.1:$transfer_port/health/ready"
 }
 
-ops_ready() { ops_web_ready "$1" && ops_transfers_ready "$1"; }
+ops_ready() {
+    ops_web_ready "$1" && ops_transfers_ready "$1" &&
+        { ! declare -F ops_inference_ready >/dev/null || ops_inference_ready "$1"; }
+}
 
 rollout_atomic_file() {
     local source=$1 dest=$2 mode=${3:-0644} temp dir=${2%/*}
@@ -384,6 +430,9 @@ rollout_status() {
     else echo 'Website: not ready'; status=1; fi
     if ops_transfers_ready "$active"; then echo 'Transfers: ready'
     else echo 'Transfers: not ready'; status=1; fi
+    if declare -F ops_inference_status >/dev/null; then
+        ops_inference_status "$active" || status=1
+    fi
     if [[ ${layout:-2} == 2 ]]; then
         if ops_recovery_ready; then echo 'Recovery: ready'
         else echo 'Recovery: not ready'; status=1; fi

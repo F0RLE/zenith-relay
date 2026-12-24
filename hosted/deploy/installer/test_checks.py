@@ -106,7 +106,9 @@ class InstallerChecks(unittest.TestCase):
             bootstrap.migrate()
             read.assert_called_once_with(bootstrap.MIGRATOR_URL_FILE)
             run.assert_called_once()
-            self.assertEqual(run.call_args.args[0], [bootstrap.ROOT / "server/zenith-relay-hosted", "migrate"])
+            self.assertEqual(run.call_args.args[0], [
+                bootstrap.ROOT / "server/zenith-relay-hosted", "migrate", "--workspace",
+            ])
             self.assertEqual(run.call_args.kwargs["env"][setting], str(bootstrap.MIGRATOR_URL_FILE))
             execve.assert_called_once()
             binary, args, env = execve.call_args.args
@@ -117,6 +119,24 @@ class InstallerChecks(unittest.TestCase):
             ])
             self.assertEqual({key: env[key] for key in account}, account)
             self.assertNotIn(account["PGPASSWORD"], args)
+            execve.reset_mock()
+            bootstrap.migrate(text_api=True)
+            _, enabled_args, _ = execve.call_args.args
+            self.assertEqual(enabled_args[:len(args)], args)
+            self.assertEqual(enabled_args[len(args):], [
+                "-v", f"inference_role=relay_inference_{suffix}", "-f",
+                str(bootstrap.ROOT / "server/inference-grants.sql"),
+                "-v", f"qualification_role=relay_qualification_{suffix}", "-f",
+                str(bootstrap.ROOT / "server/qualification-grants.sql"),
+            ])
+
+    def test_compose_text_roles_do_not_extend_external_native_profiles(self):
+        self.assertEqual(set(db.FILES), {"migrator", "runtime", "setup", "vault"})
+        self.assertEqual(bootstrap.credential_files(False), db.FILES)
+        self.assertEqual(bootstrap.credential_files(True).keys() - db.FILES.keys(), {"inference", "qualification"})
+        with patch.dict(os.environ, {"RELAY_HOSTED_TEXT_API": "invalid"}):
+            with self.assertRaises(ValueError):
+                bootstrap.text_enabled()
 
     def test_local_role_creation_sends_a_scram_verifier_not_the_password(self):
         password = "synthetic-test-password"
@@ -135,14 +155,17 @@ class InstallerChecks(unittest.TestCase):
             root = preflight.Path(directory)
             suffix = "0123456789abcdef"
             ca = "/run/relay/postgres-ca.crt"
+            files = bootstrap.credential_files(True)
             before = os.umask(0)
             try:
-                db.credentials(root, suffix, 5432, "", host="db", sslrootcert=ca)
+                db.credentials(root, suffix, 5432, "", host="db", sslrootcert=ca, files=files)
             finally:
                 os.umask(before)
-            sql, port = db.provision_sql(root, "db", sslrootcert=ca)
+            sql, port = db.provision_sql(root, "db", sslrootcert=ca, files=files)
             self.assertEqual(port, "5432")
-            for role, filename in db.FILES.items():
+            self.assertTrue((root / "inference/db-url").is_file())
+            self.assertTrue((root / "qualifier/db-url").is_file())
+            for role, filename in files.items():
                 path = root / filename
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
                 _, env = db.read_url(path)
@@ -154,7 +177,7 @@ class InstallerChecks(unittest.TestCase):
                 self.assertNotIn(env["PGPASSWORD"], sql)
             self.assertIn(f"REVOKE ALL ON DATABASE relay_{suffix} FROM PUBLIC", sql)
             with self.assertRaises(ValueError):
-                db.provision_sql(root, "db", sslrootcert="/other-ca.crt")
+                db.provision_sql(root, "db", sslrootcert="/other-ca.crt", files=files)
             path = root / db.FILES["runtime"]
             url = path.read_text(encoding="ascii").split("?", 1)[0]
             path.write_text(f"{url}?sslmode=disable\n", encoding="ascii")

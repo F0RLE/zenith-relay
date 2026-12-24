@@ -3,8 +3,10 @@ scrape_configs:
     metrics_path: /metrics
     scrape_timeout: 2s
     follow_redirects: false
-    sample_limit: 16
-    body_size_limit: 8KiB
+    # The full response includes routing histograms before metric filtering.
+    # The retained series include one counter per admission refusal reason.
+    sample_limit: 64
+    body_size_limit: 128KiB
     target_limit: 3
     static_configs:
       - targets: ['127.0.0.1:1443']
@@ -16,4 +18,4 @@ scrape_configs:
     metric_relabel_configs:
       - source_labels: [__name__]
         action: keep
-        regex: 'relay_hosted_(storage_ready|job_state|settlement_overdue|websocket_(connections|connection_limit|upgrade_busy_total|bridge_history_bytes)|text_requests_active)'
+        regex: 'relay_hosted_(storage_ready|disk_used_percent|job_state|settlement_overdue|recovery_(outstanding|blocked|quarantined|oldest_seconds|processed_total|retries_total)|websocket_(connections|connection_limit|upgrade_busy_total|bridge_history(_limit)?_bytes)|text_(requests_active|request_limit|working|waiting|queue_credit|queue_limit(_bytes)?|workspace_limit|auth_limit|auth_pending|image_limit|count_limit|refused_total))'

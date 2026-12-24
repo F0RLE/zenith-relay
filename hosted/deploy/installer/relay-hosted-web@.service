@@ -27,6 +27,8 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+CacheDirectory=relay-hosted-reference-%i
+CacheDirectoryMode=0700
 InaccessiblePaths=/etc/relay-hosted/credentials/api /etc/relay-hosted/credentials/setup /etc/relay-hosted/credentials/migrator @DATA@/vault
 
 [Install]

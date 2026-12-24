@@ -2,6 +2,30 @@ rule_files: [backup-alerts.yml]
 evaluation_interval: 15s
 
 tests:
+  - name: a fresh archive tail does not refresh the account checkpoint
+    interval: 15s
+    input_series:
+      - series: 'up{job="relay_hosted_backup",instance="backup",account_backup="required"}'
+        values: '1x60'
+      - series: 'relay_hosted_wal_archived_timestamp_seconds{job="relay_hosted_backup",instance="backup",account_backup="required"}'
+        values: '0+15x60'
+      - series: 'relay_hosted_account_checkpoint_timestamp_seconds{job="relay_hosted_backup",instance="backup",account_backup="required"}'
+        values: '0 15x48 750x10'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: RelayHostedAccountCheckpointUnverified
+        exp_alerts: []
+      - eval_time: 12m15s
+        alertname: RelayHostedAccountCheckpointUnverified
+        exp_alerts:
+          - exp_labels: { instance: backup, severity: page, job: relay_hosted_backup, account_backup: required }
+            exp_annotations:
+              summary: 'Relay Hosted account checkpoint stale or unverified'
+              runbook: 'Relay Hosted server guide: Backup delivery alerts'
+      - eval_time: 12m30s
+        alertname: RelayHostedAccountCheckpointUnverified
+        exp_alerts: []
+
   - name: a delayed queue fires even while the newest WAL is delivered
     interval: 15s
     input_series:

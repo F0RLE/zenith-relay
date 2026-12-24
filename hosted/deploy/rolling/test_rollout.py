@@ -20,6 +20,13 @@ OLD, NEW, UNSUPPORTED = ("a" * 64, "b" * 64, "c" * 64)
 CONFIG = "/api/hosted/v1/public/config"
 STREAM = "/api/hosted/v1/test-stream"
 INTAKE = "/api/hosted/v1/transfer/intake/00000000-0000-0000-0000-000000000001"
+COPY_STATUS = "/api/hosted/v1/transfer/status"
+COPY_COMMIT = "/api/hosted/v1/transfer/commit"
+TEXT_MODELS = "/v1/models"
+TEXT_RESPONSE = "/v1/responses"
+IMAGE_MODELS = "/v1/images/models"
+IMAGE_WRITES = ("/v1/images/generations", "/v1/images/edits")
+PRIVATE_IMAGE = "/v1/account-image"
 
 
 def free_port():
@@ -38,8 +45,16 @@ def upstream(label, release, offline=None):
             if offline and offline.is_set():
                 self.close_connection = True
                 return
-            if self.path not in (CONFIG, STREAM, "/health/ready", "/docs", "/metrics"):
+            if self.path not in (CONFIG, STREAM, "/health/ready", "/docs", "/metrics", COPY_STATUS, TEXT_MODELS, IMAGE_MODELS):
                 self.send_error(404)
+                return
+            if self.path in (TEXT_MODELS, IMAGE_MODELS) and (
+                self.headers.get("Authorization") != "Bearer fixture" or self.headers.get("Cookie")
+            ):
+                self.send_error(401)
+                return
+            if self.path == COPY_STATUS and self.headers.get("Authorization") != "Bearer fixture":
+                self.send_error(401)
                 return
             if self.path == "/metrics" and (
                 self.headers["Host"] != f"127.0.0.1:{self.server.server_port}"
@@ -58,10 +73,19 @@ def upstream(label, release, offline=None):
                 self.wfile.write(b"finished\n")
 
         def do_POST(self):
-            if self.path != INTAKE or self.headers.get("Cookie") or self.headers.get("X-Relay-CSRF"):
+            # Accept the private path here so a 404 must come from the edge.
+            if self.path not in (INTAKE, COPY_COMMIT, TEXT_RESPONSE, *IMAGE_WRITES, PRIVATE_IMAGE):
+                self.send_error(404)
+                return
+            if self.path != INTAKE and self.headers.get("Authorization") != "Bearer fixture":
+                self.send_error(401)
+                return
+            if self.headers.get("Cookie") or self.headers.get("X-Relay-CSRF"):
                 self.send_error(400)
                 return
             self.send_response(200)
+            if self.path in (TEXT_RESPONSE, *IMAGE_WRITES):
+                self.send_header("Set-Cookie", "fixture=must-not-pass")
             self.end_headers()
             self.wfile.write(label.encode())
 
@@ -75,11 +99,13 @@ def upstream(label, release, offline=None):
             thread.join(5)
 
 
-def fetch(port, path, method="GET", headers=None):
+def fetch(port, path, method="GET", headers=None, check=None):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
     try:
         connection.request(method, path, headers={"Host": f"localhost:{port}", **(headers or {})})
         response = connection.getresponse()
+        if check:
+            check(response)
         return response.status, response.getheader("X-Relay-Slot"), response.read()
     finally:
         connection.close()
@@ -149,6 +175,8 @@ def exercise(env, root, port, release, offline, transfer_offline):
             if os.name != "nt":
                 run("admin-ready")
             assert metrics("/control/metrics") == (200, None, b"blue\n")
+            assert fetch(port, TEXT_MODELS)[0] == 404
+            assert fetch(port, IMAGE_MODELS)[0] == 404
             stream.request("GET", STREAM, headers={"Host": f"localhost:{port}"})
             accepted = stream.getresponse()
             assert accepted.status == 200 and accepted.readline() == b"blue\n"
@@ -170,12 +198,31 @@ def exercise(env, root, port, release, offline, transfer_offline):
             assert fetch(port, INTAKE, "POST", {"Cookie": "fixture=x", "X-Relay-CSRF": "fixture"}) == (
                 200, None, b"green-transfer"
             )
-            assert fetch(port, "/v1/responses")[0] == 404
+            assert fetch(port, COPY_STATUS, headers={"Authorization": "Bearer fixture"}) == (
+                200, None, b"green-transfer\n"
+            )
+            assert fetch(port, COPY_COMMIT, "POST", {"Authorization": "Bearer fixture"}) == (
+                200, None, b"green-transfer"
+            )
+            assert fetch(port, COPY_COMMIT, "POST", {"Authorization": "Bearer fixture", "Cookie": "fixture=x"})[0] == 400
+            assert fetch(port, COPY_STATUS, "POST")[0] == 404
+            text_headers = {"Authorization": "Bearer fixture", "Cookie": "fixture=x", "X-Relay-CSRF": "fixture"}
+            for path in (TEXT_MODELS, IMAGE_MODELS):
+                assert fetch(port, path, headers=text_headers) == (200, None, b"green-text\n")
+
+            def no_cookie(response):
+                assert response.getheader("Set-Cookie") is None
+
+            for path in (TEXT_RESPONSE, *IMAGE_WRITES):
+                assert fetch(port, path, "POST", text_headers, check=no_cookie) == (200, None, b"green-text")
+                assert fetch(port, path)[0] == 404
+            assert fetch(port, PRIVATE_IMAGE, "POST", text_headers)[0] == 404
             assert fetch(port, STREAM, headers={"Connection": "Upgrade", "Upgrade": "websocket"})[0] == 405
-            for path in ("/health/ready", "/metrics", "/control/metrics", "/transfers/metrics", "/route"):
+            for path in ("/health/ready", "/metrics", "/control/metrics", "/transfers/metrics", "/text/metrics", "/route"):
                 assert fetch(port, path)[0] == 404, path
             assert metrics("/control/metrics") == (200, None, b"green\n")
             assert metrics("/transfers/metrics") == (200, None, b"green-transfer\n")
+            assert metrics("/text/metrics") == (200, None, b"green-text\n")
             assert metrics("/transfers/metrics", method="POST")[0] == 404
             assert metrics(CONFIG)[0] == 404
             assert "Recovery: ready" in run("status").stdout
@@ -245,6 +292,8 @@ def exercise(env, root, port, release, offline, transfer_offline):
             assert fetch(port, CONFIG)[:2] == (502, "green")
             run("rollback")
             assert fetch(port, CONFIG) == (200, "blue", b"blue\n")
+            assert fetch(port, TEXT_MODELS, headers=text_headers)[0] == 404
+            assert metrics("/text/metrics")[0] == 404
             assert fetch(port, f"/assets/{NEW}.js") == (200, None, f"{NEW}\n".encode())
         finally:
             release.set()
@@ -261,7 +310,8 @@ def main():
     with (tempfile.TemporaryDirectory(prefix="relay-roll-") as directory,
           upstream("blue", release) as blue, upstream("green", release, offline) as green,
           upstream("blue-transfer", release) as transfer_blue,
-          upstream("green-transfer", release, transfer_offline) as transfer_green):
+          upstream("green-transfer", release, transfer_offline) as transfer_green,
+          upstream("green-text", release) as text_green):
         root = Path(directory).resolve()
         (root / "tls").mkdir()
         port = free_port()
@@ -270,6 +320,7 @@ def main():
         env = dict(os.environ, TEST_CADDY=CADDY, TEST_PROBE_PORT=probe_port, TEST_CADDYFILE=CADDYFILE,
                    TEST_EDGE_PORT=str(port), TEST_BLUE_WEB=str(blue), TEST_GREEN_WEB=str(green),
                    TEST_BLUE_TRANSFER=str(transfer_blue), TEST_GREEN_TRANSFER=str(transfer_green),
+                   TEST_GREEN_TEXT=str(text_green),
                    TEST_UNSUPPORTED=UNSUPPORTED, RELAY_HOSTED_EDGE_ADMIN=admin,
                    RELAY_HOSTED_EDGE_ROUTE=(root / "active.caddy").as_posix(),
                    RELAY_HOSTED_EDGE_STORAGE=(root / "tls").as_posix(), RELAY_HOSTED_EDGE_ID="rolling-fixture",
@@ -277,7 +328,7 @@ def main():
                    RELAY_HOSTED_PROBE_PORT=probe_port,
                    RELAY_HOSTED_HTTP_PORT=str(port), XDG_CONFIG_HOME=root.as_posix())
         exercise(env, root, port, release, offline, transfer_offline)
-    print("Rolling edge: traffic, accepted stream, assets, private probes, post-promotion failure, SIGKILL, boot and rollback.")
+    print("Rolling edge: traffic, accepted stream, assets, transfers, text API, private probes, failure, SIGKILL, boot and rollback.")
 
 
 if __name__ == "__main__":

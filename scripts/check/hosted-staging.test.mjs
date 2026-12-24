@@ -17,18 +17,17 @@ const check = (name, suite, app = "github-actions") => ({
   name, head_sha: head, status: "completed", conclusion: "success",
   app: { slug: app }, check_suite: { id: suite },
 });
-const runs = [run("build.yml", 1), run("hosted-installer.yml", 2)];
+const runs = [run("build.yml", 1)];
 const checks = [
   check("Check", 11), check("Release context", 13), check("CodeQL", 14, "github-advanced-security"),
   ...["actions", "javascript-typescript", "python", "rust"].map((name) => check(`Analyze (${name})`, 15)),
-  check("Hosted packages (amd64)", 12),
 ];
 
 test("selects the Ubuntu installer run for the current PR candidate", () => {
   expect(repositorySlug("https://github.com/example/relay.git")).toBe(repo);
   expect(repositorySlug("git@github.com:example/relay.git")).toBe(repo);
   expect(() => repositorySlug("https://example.com/example/relay.git")).toThrow("github.com");
-  expect(selectInstaller(target, runs, checks)).toBe(2);
+  expect(selectInstaller(target, runs, checks)).toBe(1);
 });
 
 test("rejects foreign, stale, manually built and superseded packages", () => {
@@ -38,21 +37,22 @@ test("rejects foreign, stale, manually built and superseded packages", () => {
     { pull_requests: [{ number: target.number, head: { sha: head }, base: { sha: head } }] },
     { event: "workflow_dispatch" },
   ]) {
-    expect(() => selectInstaller(target, [runs[0], { ...runs[1], ...changed }], checks))
-      .toThrow("Build Hosted installers");
+    expect(() => selectInstaller(target, [{ ...runs[0], ...changed }], checks))
+      .toThrow("Build is not green");
   }
-  const newer = { ...runs[1], id: 3, run_number: 3, status: "in_progress", conclusion: null };
-  expect(() => selectInstaller(target, [...runs, newer], checks)).toThrow("Build Hosted installers");
+  const newer = { ...runs[0], id: 3, run_number: 3, status: "in_progress", conclusion: null };
+  expect(() => selectInstaller(target, [...runs, newer], checks)).toThrow("Build is not green");
 });
 
 test("requires current green CI, metadata and security checks", () => {
-  for (const name of ["Check", "Release context", "Analyze (rust)", "CodeQL", "Hosted packages (amd64)"]) {
+  for (const name of ["Check", "Release context", "Analyze (rust)", "CodeQL"]) {
     expect(() => selectInstaller(target, runs, checks.filter((check) => check.name !== name))).toThrow(name);
     expect(() => selectInstaller(target, runs, checks.map((check) =>
       check.name === name ? { ...check, conclusion: "failure" } : check))).toThrow(name);
   }
   const unrelated = checks.map((check) => check.name === "Check" ? { ...check, check_suite: { id: 77 } } : check);
   expect(() => selectInstaller(target, runs, unrelated)).toThrow("Check");
+  expect(() => selectInstaller(target, [run("hosted-installer.yml", 2)], checks)).toThrow("Build is not green");
 });
 
 test("requires a unique, unexpired, checksummed artifact and verifies the exact bytes", () => {

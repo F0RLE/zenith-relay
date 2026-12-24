@@ -16,6 +16,32 @@ const base = port => `http://127.0.0.1:${port}`;
 const address = port => `127.0.0.1:${port}`;
 const ok = (body, type) => new Response(body, { headers: { "content-type": type } });
 
+test("worker scrapes keep pressure and refusal metrics after routing starts", async () => {
+  const yaml = await readFile(new URL("worker-scrapes.yml", configs), "utf8");
+  const [job] = Bun.YAML.parse(yaml).scrape_configs;
+  const keep = job.metric_relabel_configs.find(rule => rule.action === "keep");
+  const accepted = new RegExp(`^(?:${keep.regex})$`);
+  const singleSeries = [
+    "storage_ready", "disk_used_percent", "job_state", "recovery_outstanding",
+    "recovery_blocked", "recovery_quarantined", "recovery_oldest_seconds",
+    "recovery_processed_total", "recovery_retries_total", "websocket_connections",
+    "websocket_connection_limit", "websocket_upgrade_busy_total",
+    "websocket_bridge_history_bytes", "websocket_bridge_history_limit_bytes",
+    "text_requests_active", "text_request_limit", "text_working", "text_waiting",
+    "text_queue_credit", "text_queue_limit", "text_queue_limit_bytes", "text_workspace_limit",
+    "text_auth_limit", "text_auth_pending", "text_image_limit", "text_count_limit",
+  ];
+  for (const name of [...singleSeries, "settlement_overdue", "text_refused_total"]) {
+    expect(`relay_hosted_${name}`).toMatch(accepted);
+  }
+  expect("relay_hosted_text_routing_seconds_bucket").not.toMatch(accepted);
+  // Two settlement stages and sixteen distinct refusal reasons on the text worker.
+  expect(job.sample_limit).toBeGreaterThanOrEqual(singleSeries.length + 2 + 16);
+  // Filtering the 19 stage histograms does not shrink the HTTP response.
+  const kib = /^(\d+)KiB$/.exec(job.body_size_limit);
+  expect(Number(kib?.[1])).toBeGreaterThanOrEqual(64);
+});
+
 async function waitFor(check, ms, description) {
   const start = performance.now();
   while (performance.now() - start < ms) {

@@ -1,5 +1,7 @@
 FROM ubuntu:24.04
 
+LABEL org.zenith-relay.hosted.text-api=true
+
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         acl ca-certificates caddy curl libssl3t64 libzstd1 openssl postgresql-client-16 python3 util-linux \

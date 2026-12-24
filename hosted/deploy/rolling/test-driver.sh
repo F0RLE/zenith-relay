@@ -61,6 +61,12 @@ ops_web_ready() {
     rollout_web_ready "$1"
 }
 ops_transfers_ready() { rollout_transfers_ready "$1"; }
+ops_inference_port() {
+    if [[ $1 == green ]]; then printf '%s\n' "$TEST_GREEN_TEXT"; fi
+}
+ops_inference_ready() {
+    [[ $1 != green ]] || rollout_probe "http://127.0.0.1:$TEST_GREEN_TEXT/health/ready"
+}
 ops_stop() {
     printf 'stop %s\n' "$1" >> operations
     rm -f -- "release-$1"

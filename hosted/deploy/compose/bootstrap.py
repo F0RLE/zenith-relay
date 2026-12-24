@@ -1,4 +1,4 @@
-"""Prepare the closed Compose installation with separate database logins."""
+"""Prepare the Compose installation with separate database logins."""
 import os
 import re
 import secrets
@@ -19,6 +19,18 @@ DB_CA = "/run/relay/postgres-ca.crt"
 MIGRATOR_URL_FILE = Path("/run/relay/credentials/db-url")
 POSTGRES_UID = 999  # postgres:16-bookworm
 CREDS = {"web": 10001, "api": 10002, "setup": 10003, "migrator": 10005}
+TEXT_FILES = {"inference": "inference/db-url", "qualification": "qualifier/db-url"}
+
+
+def text_enabled():
+    value = os.environ.get("RELAY_HOSTED_TEXT_API", "false")
+    if value not in ("true", "false"):
+        raise ValueError("Invalid text API mode.")
+    return value == "true"
+
+
+def credential_files(text_api):
+    return db.FILES | TEXT_FILES if text_api else db.FILES
 
 
 def own(path, uid, mode):
@@ -71,11 +83,14 @@ def check_db_tls(data):
         raise ValueError
 
 
-def prepare(hostname, suffix):
+def prepare(hostname, suffix, text_api):
     config = (ROOT / "server/config.example.toml").read_text(encoding="utf-8")
     config = config.replace('public_origin = "http://localhost:1443"', f'public_origin = "https://{hostname}"')
     config = config.replace('admin_rp_id = "localhost"', f'admin_rp_id = "{hostname}"')
     config = config.replace("# web_api_intake = true", "web_api_intake = true")
+    if text_api:
+        config = config.replace("# source_catalog_refresh = true", "source_catalog_refresh = true")
+    files = credential_files(text_api)
     identity = f"{hostname}\n{suffix}\n"
     target = STATE / "data"
     if target.exists():
@@ -84,6 +99,8 @@ def prepare(hostname, suffix):
         if (STATE / "database-ready").exists() and not (target / "postgres/PG_VERSION").is_file():
             raise ValueError("PostgreSQL data is missing. Restore it before restarting Relay.")
         check_db_tls(target)
+        if not all((target / relative).is_file() for relative in files.values()):
+            raise ValueError("Installation credentials are missing.")
         return
     if (STATE / "database-ready").exists():
         raise ValueError("Installation data is missing. Restore it before restarting Relay.")
@@ -95,8 +112,9 @@ def prepare(hostname, suffix):
         settings.write_text(config, encoding="utf-8")
         settings.chmod(0o644)
         prepare_db_tls(data)
-        db.credentials(data, suffix, 5432, "", host=DB_HOST, sslrootcert=DB_CA)
-        for name, uid in CREDS.items():
+        db.credentials(data, suffix, 5432, "", host=DB_HOST, sslrootcert=DB_CA, files=files)
+        owners = CREDS | {"inference": CREDS["api"], "qualifier": CREDS["api"]} if text_api else CREDS
+        for name, uid in owners.items():
             directory = data / name
             own(directory, uid, 0o700)
             for file in directory.iterdir():
@@ -140,19 +158,24 @@ def prepare_edge():
         subprocess.run(["setfacl", "-m", f"u:10004:{mode}", "--", target], check=True)
 
 
-def migrate():
+def migrate(text_api=False):
     expected = suffix(os.environ["RELAY_HOSTED_ID"])
     _, account = db.read_url(MIGRATOR_URL_FILE)
     if (account["PGUSER"], account["PGDATABASE"], account["PGHOST"], account.get("PGSSLROOTCERT")) != (
             f"relay_migrator_{expected}", f"relay_{expected}", DB_HOST, DB_CA):
         raise ValueError("Migrator credentials do not belong to this installation.")
-    subprocess.run([ROOT / "server/zenith-relay-hosted", "migrate"], check=True, env={
+    subprocess.run([ROOT / "server/zenith-relay-hosted", "migrate", "--workspace"], check=True, env={
         **os.environ, "ZENITH_RELAY_HOSTED_DATABASE_URL_FILE": str(MIGRATOR_URL_FILE),
     })
-    db.exec_psql(account, [
+    grants = [
         "-1", "-v", f"runtime_role=relay_runtime_{expected}", "-v", f"setup_role=relay_setup_{expected}",
         "-v", f"vault_role=relay_vault_{expected}", "-f", str(ROOT / "deploy/installer/grants.sql"),
-    ])
+    ]
+    if text_api:
+        for role in TEXT_FILES:
+            grants.extend(("-v", f"{role}_role=relay_{role}_{expected}",
+                           "-f", str(ROOT / f"server/{role}-grants.sql")))
+    db.exec_psql(account, grants)
 
 
 if __name__ == "__main__":
@@ -162,16 +185,17 @@ if __name__ == "__main__":
             case ["domain", value]:
                 print(domain(value))
             case ["prepare", hostname, installation]:
-                prepare(domain(hostname), suffix(installation))
+                prepare(domain(hostname), suffix(installation), text_enabled())
             case ["prepare-edge"]:
                 prepare_edge()
             case ["check-db-tls"]:
                 check_db_tls(STATE / "data")
             case ["provision"]:
-                sql, _ = db.provision_sql(STATE / "data", DB_HOST, sslrootcert=DB_CA)
+                sql, _ = db.provision_sql(STATE / "data", DB_HOST, sslrootcert=DB_CA,
+                                          files=credential_files(text_enabled()))
                 sys.stdout.write(sql)
             case ["migrate"]:
-                migrate()
+                migrate(text_enabled())
             case _:
                 raise ValueError("Invalid Compose bootstrap command.")
     except (OSError, ValueError, subprocess.SubprocessError, KeyError):

@@ -31,7 +31,20 @@ http://127.0.0.1:{$RELAY_HOSTED_PROBE_PORT:1450} {
 	route {
 		@connect method CONNECT
 		respond @connect 405
-		@upgrade header Upgrade *
+		@worker_link {
+			method GET
+			path /api/hosted/v1/worker/link
+			header_regexp Upgrade (?i)^websocket$
+			header !Origin
+			header !Cookie
+			header !Authorization
+			header !Sec-WebSocket-Protocol
+		}
+		vars @worker_link relay_text enabled
+		@upgrade {
+			header Upgrade *
+			not vars {http.vars.relay_text} enabled
+		}
 		respond @upgrade 405
 
 		request_header -Forwarded
@@ -44,18 +57,64 @@ http://127.0.0.1:{$RELAY_HOSTED_PROBE_PORT:1450} {
 		}
 		@intake {
 			method POST
-			path_regexp ^/api/hosted/v1/transfer/intake/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$
+			path_regexp ^/api/hosted/v1/transfer/(intake|proxies)/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$
+		}
+		@source_intake {
+			method POST
+			path /api/hosted/v1/transfer/intake/*
+			not header X-Relay-Authorization vertex
+		}
+		@vertex_intake {
+			method POST
+			path /api/hosted/v1/transfer/intake/*
+			header X-Relay-Authorization vertex
+		}
+		@copy_status {
+			method GET
+			path /api/hosted/v1/transfer/status
+		}
+		@copy_commit {
+			method POST
+			path /api/hosted/v1/transfer/commit
 		}
 		request_body @intake {
+			max_size 65536
+		}
+		request_body @source_intake {
+			max_size 3073
+		}
+		request_body @vertex_intake {
+			max_size 32799
+		}
+		request_body @copy_commit {
 			max_size 3073
 		}
 		import relay-intake
+		import relay-copy
+
+		@text_write {
+			method POST
+			path_regexp ^/(v1/(responses(/input_tokens)?|chat/completions|messages(/count_tokens)?|interactions|images/(generations|edits))|v1beta/(interactions|cachedContents|models/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}:(generateContent|streamGenerateContent|countTokens)))$
+		}
+		@text_read {
+			method GET
+			path_regexp ^/(v1/(images/)?models|api/hosted/v1/requests/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/status|v1beta/cachedContents(/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})?)$
+		}
+		@cache_change {
+			method PATCH DELETE
+			path_regexp ^/v1beta/cachedContents/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$
+		}
+		vars @text_write relay_text enabled
+		vars @text_read relay_text enabled
+		vars @cache_change relay_text enabled
+		@text_backend vars {http.vars.relay_text} enabled
+		import relay-inference
 
 		@reserved path /setup/* /api/hosted/v1/setup /api/hosted/v1/setup/* /api/hosted/v1/transfer /api/hosted/v1/transfer/* /api/hosted/v1/requests /api/hosted/v1/requests/*
 		respond @reserved 404
 
 		import relay-route-marker
-		@control path / /docs /legal /login /app /app/* /admin /admin/* /assets/* /fonts/* /api/hosted/v1/*
+		@control path / /docs /legal /status /login /login/email /app /app/* /admin /admin/* /assets/* /fonts/* /api/hosted/v1/*
 		import relay-control
 		respond 404
 	}

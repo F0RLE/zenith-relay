@@ -41,6 +41,20 @@ groups:
         annotations:
           summary: 'Relay Hosted database backup stale or unverified'
           runbook: 'Relay Hosted server guide: Backup delivery alerts'
+      - alert: RelayHostedAccountCheckpointUnverified
+        expr: |
+          up{job="relay_hosted_backup",account_backup="required"} unless (
+            (relay_hosted_account_checkpoint_timestamp_seconds{job="relay_hosted_backup"} > 0)
+            and (relay_hosted_account_checkpoint_timestamp_seconds{job="relay_hosted_backup"} <= time())
+            and (time() - relay_hosted_account_checkpoint_timestamp_seconds{job="relay_hosted_backup"} < 600)
+            and (time() - timestamp(relay_hosted_account_checkpoint_timestamp_seconds{job="relay_hosted_backup"}) < 45)
+            and relay_hosted:backup_scraped
+          )
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: 'Relay Hosted account checkpoint stale or unverified'
+          runbook: 'Relay Hosted server guide: Backup delivery alerts'
       - alert: RelayHostedWalUnverified
         expr: |
           relay_hosted:backup_expected unless on (instance)

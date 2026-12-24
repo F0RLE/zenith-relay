@@ -10,8 +10,9 @@ import { buildHosted, parseArgs } from "../../hosted/deploy/build.mjs";
 
 const revision = "ab".repeat(20);
 const program = process.platform === "win32" ? "zenith-relay-hosted.exe" : "zenith-relay-hosted";
-const systemdFiles = ["relay-hosted-api@.service", "relay-hosted-users.conf",
-  "relay-hosted-web.service", "relay-hosted.target"];
+const systemdFiles = ["relay-hosted-account-backup.service", "relay-hosted-account-backup.timer",
+  "relay-hosted-api@.service", "relay-hosted-backup.service",
+  "relay-hosted-backup.timer", "relay-hosted-users.conf", "relay-hosted-web.service", "relay-hosted.target"];
 
 function systemdFile(name) {
   return readFileSync(new URL(`../../hosted/deploy/systemd/${name}`, import.meta.url), "utf8");
@@ -89,6 +90,7 @@ function withFixture(check, { webFault, changedRevision = false, dirty = false }
         "index.html": { file: "assets/app.js", isEntry: true, assets: ["assets/inference.openapi-example.yaml"] },
       };
       if (webFault === "extra") writeFileSync(join(dist, "fonts", "debug.log"), "synthetic development log");
+      if (webFault === "unexpected-entry") webManifest["src/unexpected.tsx"] = { file: "assets/unexpected.js", isEntry: true };
       if (webFault === "preview") webManifest["src/preview/PreviewApp.tsx"] = { file: "assets/preview.js" };
       if (webFault === "map") webManifest["index.html"].assets.push("assets/app.js.map");
       if (webFault === "missing") webManifest["index.html"].css = ["assets/missing.css"];
@@ -204,6 +206,55 @@ test("systemd supervises site and API independently and gives API turns time to 
   expect(stopSeconds).toBeGreaterThan(drainSeconds);
 });
 
+test("the primary backup job is opt-in, separate from Relay and uses the encrypted archive configuration", () => {
+  const job = systemdFile("relay-hosted-backup.service");
+  const timer = systemdFile("relay-hosted-backup.timer");
+  expect(job).toContain("User=postgres");
+  expect(job).toContain("UMask=0077");
+  expect(job).toContain("7) kind=full;; [1-6]) kind=diff;;");
+  expect(timer).toContain("OnCalendar=*-*-* 02:00:00 UTC");
+  expect(timer).toContain("Persistent=true");
+  expect(timer).toContain("WantedBy=timers.target");
+  expect(job + timer).not.toMatch(/relay-hosted\.target|Environment=|accounts\.key/);
+  const read = name => readFileSync(new URL(`../../hosted/deploy/backup/${name}`, import.meta.url), "utf8");
+  const repo = read("pgbackrest.conf"), archive = read("postgresql-archive.conf");
+  for (const unit of [job, archive]) {
+    expect(unit).toContain("--config=/etc/relay-hosted/pgbackrest.conf --stanza=relay-hosted");
+  }
+  for (const setting of ["[relay-hosted]", "repo1-type=s3", "repo1-storage-verify-tls=y",
+    "repo1-cipher-type=aes-256-cbc", "repo1-retention-full-type=time", "repo1-retention-full=30",
+    "repo1-retention-archive-type=full", "archive-async=n", "archive-check=y"]) {
+    expect(repo.split(/\r?\n/)).toContain(setting);
+  }
+  expect(archive).toContain("archive_timeout = '240s'");
+  expect(archive).toContain('archive-push "%p"');
+});
+
+test("account backup requires separate mounts for encrypted files and trusted receipts", () => {
+  const job = systemdFile("relay-hosted-account-backup.service");
+  const timer = systemdFile("relay-hosted-account-backup.timer");
+  const mount = "/mnt/relay-account-checkpoints";
+  const receipts = "/mnt/relay-account-receipts";
+  for (const directive of ["RequiresMountsFor", "AssertPathIsMountPoint", "ReadWritePaths"]) {
+    for (const path of [mount, receipts]) {
+      expect(job.split(/\r?\n/)).toContain(`${directive}=${path}`);
+    }
+  }
+  expect(job).toContain("User=relay-hosted-snapshot");
+  expect(job).toContain("UMask=0077");
+  expect(job).toContain("--receipt-dir " + receipts + "/${RELAY_INSTALLATION}");
+  expect(job).not.toContain("StateDirectory=");
+  expect(job).toContain("ProtectSystem=strict");
+  expect(job).toContain("backup-accounts");
+  expect(job).toContain("--backup-dir " + mount + "/${RELAY_INSTALLATION}/${INVOCATION_ID}");
+  expect(job).toContain("--publish --pgbackrest /usr/bin/pgbackrest --repo-config %d/reader.conf");
+  expect(job).toContain("--stanza relay-hosted --repo 1");
+  expect(job + timer).not.toMatch(/relay-hosted\.target|--online|accounts\.key|dispatch\.key|server\.pk8|pgbackrest\.conf/);
+  expect(timer).toContain("OnCalendar=*-*-* *:00/4:00 UTC");
+  expect(timer).toContain("Persistent=true");
+  expect(timer).toContain("WantedBy=timers.target");
+});
+
 test.skipIf(process.platform !== "linux" || !Bun.which("systemd-analyze") || !Bun.which("systemd-sysusers"))(
   "Linux validates the systemd units and user definitions without installing them", () => {
     withFixture(({ root }) => {
@@ -214,7 +265,7 @@ test.skipIf(process.platform !== "linux" || !Bun.which("systemd-analyze") || !Bu
         if (result.status !== 0) throw new Error(`${command}: ${result.stderr || result.stdout}`);
       };
       // Use the host's executable for offline unit validation, keeping the actual arguments.
-      for (const name of ["relay-hosted-web.service", "relay-hosted-api@.service"]) {
+      for (const name of ["relay-hosted-web.service", "relay-hosted-api@.service", "relay-hosted-account-backup.service"]) {
         writeFileSync(join(dir, name), systemdFile(name).replace(/^ExecStart=\S+/m, "ExecStart=/bin/true"));
       }
       const installerFiles = [
@@ -233,6 +284,8 @@ test.skipIf(process.platform !== "linux" || !Bun.which("systemd-analyze") || !Bu
       const api = join(dir, "relay-hosted-api@.service");
       run("systemd-analyze", ["verify", "--man=no", "--recursive-errors=no",
         join(dir, "relay-hosted.target"), join(dir, "relay-hosted-web.service"),
+        join(dir, "relay-hosted-backup.service"), join(dir, "relay-hosted-backup.timer"),
+        join(dir, "relay-hosted-account-backup.service"), join(dir, "relay-hosted-account-backup.timer"),
         `${api}:relay-hosted-api@1444.service`, ...installerFiles.map(name => {
           const path = join(dir, name);
           return name.includes("@.") ? `${path}:${name.replace("@.", "@blue.")}` : path;
@@ -246,6 +299,7 @@ test.skipIf(process.platform !== "linux" || !Bun.which("systemd-analyze") || !Bu
 test.each([
   [{ webFault: "build" }, "synthetic web build failure"],
   [{ webFault: "extra" }, "Unexpected Hosted web file: fonts/debug.log"],
+  [{ webFault: "unexpected-entry" }, "Unexpected Hosted web entry: src/unexpected.tsx"],
   [{ webFault: "preview" }, "Unexpected Hosted web entry: src/preview/PreviewApp.tsx"],
   [{ webFault: "map" }, "Invalid Hosted web asset path"],
   [{ webFault: "missing" }, "Missing Hosted web file: assets/missing.css"],

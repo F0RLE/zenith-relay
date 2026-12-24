@@ -5,6 +5,7 @@ import {
   readdirSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { acquireActivity } from "../../scripts/lib/activity.mjs";
 import { repoRoot } from "../../scripts/lib/rust-env.mjs";
 import { packRun, requireInstallerTarget } from "./installer/pack.mjs";
 
@@ -27,11 +28,13 @@ const monitoringConfigs = [
 ];
 const systemdConfigs = [
   "relay-hosted.target", "relay-hosted-web.service", "relay-hosted-api@.service",
-  "relay-hosted-users.conf",
+  "relay-hosted-users.conf", "relay-hosted-backup.service", "relay-hosted-backup.timer",
+  "relay-hosted-account-backup.service", "relay-hosted-account-backup.timer",
 ];
 const installerFiles = [
   "Caddyfile", "db.py", "grants.sql", "install.sh", "manage.sh", "preflight.py", "users.conf",
   "relay-hosted-edge.service", "relay-hosted-recover.service", "relay-hosted-recover.timer",
+  "relay-hosted-qualifier@.service", "relay-hosted-text@.service",
   "relay-hosted-setup.service", "relay-hosted-transfers@.service", "relay-hosted-web@.service",
 ];
 const usage = "Usage: bun run hosted:build [--with-web | --installer]";
@@ -62,12 +65,12 @@ function checkout(run, root) {
   };
 }
 
-function executableFromBuild(output, manifest) {
+function executableFromBuild(output, manifest, name = binary) {
   const paths = new Set();
   for (const line of output.split(/\r?\n/)) {
     if (!line.startsWith("{")) continue;
     const row = JSON.parse(line);
-    if (row.reason === "compiler-artifact" && row.target?.name === binary
+    if (row.reason === "compiler-artifact" && row.target?.name === name
       && row.target.kind.includes("bin") && isAbsolute(row.executable ?? "")
       && resolve(row.manifest_path) === manifest) paths.add(resolve(row.executable));
   }
@@ -104,7 +107,7 @@ function sha256(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function checkWebBuild(dist) {
+export function checkWebBuild(dist) {
   const manifestName = ".vite/manifest.json";
   const files = new Set(bundleFiles(dist));
   if (!files.has(manifestName)) throw new Error("Missing Hosted web build manifest.");
@@ -184,6 +187,15 @@ function stageBundle({ root, run, withWeb, installer, initial, executable, bundl
     copyFile(join(deploySource, "backup", name), join(backupDir, name));
   }
   if (installer) {
+    const worker = "zenith-relay-worker";
+    const manifest = join(root, "hosted", "worker", "Cargo.toml");
+    const built = run(process.execPath, [
+      "scripts/build/cargo.mjs", "build", "--locked", "--release", "--manifest-path", manifest,
+      "--bin", worker, "--message-format=json-render-diagnostics",
+    ], { cwd: root, capture: true });
+    const standalone = join(serverDir, worker);
+    copyFile(executableFromBuild(built, manifest, worker), standalone);
+    run(standalone, ["--help"], { cwd: serverDir, capture: true });
     const installerDir = makeDirectory(join(deployDir, "installer"));
     for (const name of installerFiles) {
       copyFile(join(deploySource, "installer", name), join(installerDir, name));
@@ -225,6 +237,7 @@ if (import.meta.main) {
     const args = parseArgs(process.argv.slice(2));
     if (args.help) console.log(usage);
     else {
+      acquireActivity("build");
       const { bundle, digest, dirty, artifact } = buildHosted(args);
       console.log(`Hosted bundle: ${bundle}\nSHA256SUMS digest: ${digest}`);
       if (artifact) console.log(`Installer: ${artifact.path}\nInstaller SHA-256: ${artifact.sha256}`);

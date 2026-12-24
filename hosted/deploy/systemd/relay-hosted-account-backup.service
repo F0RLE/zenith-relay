@@ -1,0 +1,30 @@
+[Unit]
+Description=Publish an encrypted Relay account inventory at a verified WAL point
+Wants=network-online.target
+After=network-online.target postgresql.service
+RequiresMountsFor=/mnt/relay-account-checkpoints
+RequiresMountsFor=/mnt/relay-account-receipts
+AssertPathIsMountPoint=/mnt/relay-account-checkpoints
+AssertPathIsMountPoint=/mnt/relay-account-receipts
+
+[Service]
+Type=oneshot
+User=relay-hosted-snapshot
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ReadWritePaths=/mnt/relay-account-checkpoints
+ReadWritePaths=/mnt/relay-account-receipts
+TimeoutStartSec=220s
+EnvironmentFile=/etc/relay-hosted/account-backup.env
+Environment=ZENITH_RELAY_HOSTED_CONFIG=/etc/relay-hosted/config.toml
+LoadCredential=db-url:/etc/relay-hosted/account-backup/db-url
+LoadCredential=reader.conf:/etc/relay-hosted/account-backup/reader.conf
+Environment=ZENITH_RELAY_HOSTED_DATABASE_URL_FILE=%d/db-url
+ExecStart=/opt/relay-hosted/current/server/zenith-relay-hosted backup-accounts \
+    --installation ${RELAY_INSTALLATION} \
+    --backup-dir /mnt/relay-account-checkpoints/${RELAY_INSTALLATION}/${INVOCATION_ID} \
+    --publish --pgbackrest /usr/bin/pgbackrest --repo-config %d/reader.conf \
+    --stanza relay-hosted --repo 1 --receipt-dir /mnt/relay-account-receipts/${RELAY_INSTALLATION}

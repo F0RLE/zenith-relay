@@ -1,0 +1,30 @@
+[Unit]
+Description=Relay Hosted model checks (%i)
+Wants=network-online.target
+After=network-online.target
+PartOf=relay-hosted.target
+StartLimitIntervalSec=30s
+StartLimitBurst=8
+
+[Service]
+Type=exec
+User=relay-hosted-api
+WorkingDirectory=/opt/relay-hosted/slots/%i
+Environment=ZENITH_RELAY_HOSTED_CONFIG=/etc/relay-hosted/config.toml
+Environment=ZENITH_RELAY_HOSTED_DATABASE_URL_FILE=/etc/relay-hosted/credentials/api/qualifier-db-url
+Environment=ZENITH_RELAY_HOSTED_VAULT_DATABASE_URL_FILE=/etc/relay-hosted/credentials/api/vault-db-url
+Environment=ZENITH_RELAY_HOSTED_VAULT_KEY_FILE=/etc/relay-hosted/credentials/api/vault-key
+ExecStartPre=/opt/relay-hosted/slots/%i/server/zenith-relay-hosted qualify-text --check-watch --vault-dir @DATA@/vault
+ExecStart=/opt/relay-hosted/slots/%i/server/zenith-relay-hosted qualify-text --watch --vault-dir @DATA@/vault
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+InaccessiblePaths=/etc/relay-hosted/credentials/web /etc/relay-hosted/credentials/setup /etc/relay-hosted/credentials/migrator
+InaccessiblePaths=-/etc/relay-hosted/credentials/api/db-url
+
+[Install]
+WantedBy=relay-hosted.target

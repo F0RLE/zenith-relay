@@ -9,6 +9,14 @@ fail() { printf 'Relay: %s\n' "$*" >&2; exit 1; }
 . /etc/relay/rollout.sh
 ops_web_ready() { rollout_web_ready "$1"; }
 ops_transfers_ready() { rollout_transfers_ready "$1"; }
+ops_inference_ready() {
+    # Restoring the request route does not depend on the asynchronous model-check queue.
+    if [[ ${RELAY_HOSTED_TEXT_API:-false} == true ]]; then
+        local port
+        port=$(slot_text_port "$1") &&
+            rollout_probe "http://127.0.0.1:$port/health/ready"
+    fi
+}
 ops_route_headers() { rollout_route_headers; }
 ops_reload() (
     # docker exec may outlive the calling shell. Serialize at the actual Caddy client.

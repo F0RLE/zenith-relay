@@ -1,0 +1,15 @@
+[Unit]
+Description=Back up the Relay PostgreSQL primary to the configured repository
+Wants=network-online.target
+After=network-online.target postgresql.service
+AssertPathExists=/etc/relay-hosted/pgbackrest.conf
+
+[Service]
+Type=oneshot
+User=postgres
+UMask=0077
+NoNewPrivileges=true
+ProtectHome=true
+TimeoutStartSec=infinity
+# One job for both schedules, including catch-up after downtime.
+ExecStart=:/bin/sh -ec 'day=$(/usr/bin/date -u +%%u); case "$day" in 7) kind=full;; [1-6]) kind=diff;; *) exit 1;; esac; exec /usr/bin/pgbackrest --config=/etc/relay-hosted/pgbackrest.conf --stanza=relay-hosted --type="$kind" backup'

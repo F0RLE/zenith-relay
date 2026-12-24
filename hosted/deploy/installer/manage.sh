@@ -10,6 +10,7 @@ native_paths() {
     maintenance="$prefix/maintenance-pending"
     unit_dir=/etc/systemd/system
     units=(relay-hosted.target relay-hosted-web@.service relay-hosted-transfers@.service
+        relay-hosted-text@.service relay-hosted-qualifier@.service
         relay-hosted-edge.service relay-hosted-setup.service relay-hosted-recover.service relay-hosted-recover.timer)
 }
 
@@ -88,11 +89,24 @@ native_point_slot() {
     fi
 }
 
+ops_inference_port() {
+    # Old releases and control-only installations can still be selected.
+    if [[ $layout != 2 || ! -f $prefix/releases/$2/deploy/installer/relay-hosted-text@.service ||
+        ! -f $credentials/api/db-url || ! -f $credentials/api/qualifier-db-url ]]; then return 0; fi
+    slot_text_port "$1"
+}
+
 ops_start() {
     local slot=$1
     native_point_slot "$slot" "$2" || return
-    systemctl reset-failed "relay-hosted-web@$slot" "relay-hosted-transfers@$slot" 2>/dev/null || true
-    systemctl enable --quiet --now "relay-hosted-web@$slot.service" "relay-hosted-transfers@$slot.service" &&
+    local port
+    local -a services=("relay-hosted-web@$slot.service" "relay-hosted-transfers@$slot.service")
+    port=$(ops_inference_port "$slot" "$2") || return
+    if [[ -n $port ]]; then
+        services+=("relay-hosted-text@$slot.service" "relay-hosted-qualifier@$slot.service")
+    fi
+    systemctl reset-failed "${services[@]}" 2>/dev/null || true
+    systemctl enable --quiet --now "${services[@]}" &&
         sync -f /etc/systemd/system
 }
 
@@ -113,6 +127,29 @@ ops_transfers_ready() {
         rollout_transfers_ready "$1"
 }
 
+native_inference_port() {
+    local release
+    release=$(readlink -- "$prefix/slots/$1") || return
+    ops_inference_port "$1" "${release##*/}"
+}
+
+ops_inference_ready() {
+    local port
+    port=$(native_inference_port "$1") || return
+    [[ -z $port ]] ||
+        { native_listener "$port" "relay-hosted-text@$1.service" &&
+          rollout_probe "http://127.0.0.1:$port/health/ready" &&
+          systemctl is-active --quiet "relay-hosted-qualifier@$1.service"; }
+}
+
+ops_inference_status() {
+    local port
+    port=$(native_inference_port "$1") || return
+    if [[ -z $port ]]; then echo 'Text API and model checks: not configured'
+    elif ops_inference_ready "$1"; then echo 'Text API and model checks: ready'
+    else echo 'Text API or model checks: not ready'; return 1; fi
+}
+
 native_listener() {
     local pid sockets
     pid=$(systemctl show --property=MainPID --value "$2") && [[ $pid =~ ^[1-9][0-9]*$ ]] &&
@@ -121,8 +158,11 @@ native_listener() {
 }
 
 ops_stop() {
-    systemctl stop "relay-hosted-web@$1.service" "relay-hosted-transfers@$1.service" &&
-        systemctl disable --quiet "relay-hosted-web@$1.service" "relay-hosted-transfers@$1.service"
+    local -a services=("relay-hosted-web@$1.service" "relay-hosted-transfers@$1.service")
+    if [[ -f $unit_dir/relay-hosted-text@.service && -f $unit_dir/relay-hosted-qualifier@.service ]]; then
+        services+=("relay-hosted-text@$1.service" "relay-hosted-qualifier@$1.service")
+    fi
+    systemctl stop "${services[@]}" && systemctl disable --quiet "${services[@]}"
 }
 
 ops_gc() {
@@ -144,10 +184,12 @@ native_download_edge() (
 )
 
 native_ports() {
-    local slot web_port transfer_port
+    local slot web_port transfer_port text_port
     for slot in blue green; do
         slot_ports "$slot"
+        text_port=$(slot_text_port "$slot") || return
         printf '%s\n' "RELAY_WEB_BIND=127.0.0.1:$web_port" "RELAY_TRANSFER_BIND=127.0.0.1:$transfer_port" \
+            "RELAY_TEXT_BIND=127.0.0.1:$text_port" \
             > "$prefix/slots/$slot.env" || return
     done
 }
@@ -167,7 +209,9 @@ native_verify_units() {
         "$unit_dir/relay-hosted.target" "$unit_dir/relay-hosted-edge.service" "$unit_dir/relay-hosted-setup.service" \
         "$unit_dir/relay-hosted-recover.timer" "$unit_dir/relay-hosted-recover.service" \
         "$unit_dir/relay-hosted-web@.service:relay-hosted-web@blue.service" \
-        "$unit_dir/relay-hosted-transfers@.service:relay-hosted-transfers@blue.service"
+        "$unit_dir/relay-hosted-transfers@.service:relay-hosted-transfers@blue.service" \
+        "$unit_dir/relay-hosted-text@.service:relay-hosted-text@blue.service" \
+        "$unit_dir/relay-hosted-qualifier@.service:relay-hosted-qualifier@blue.service"
 }
 
 native_read_layout() {

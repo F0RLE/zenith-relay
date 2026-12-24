@@ -66,27 +66,79 @@ x-web: &web
       read_only: true
       bind: *private-bind
 
-x-transfers: &transfers
+x-vault-service: &vault-service
   <<: *relay
   user: "10002:10002"
   restart: unless-stopped
-  stop_grace_period: 70s
   network_mode: service:ingress
-  environment:
-    ZENITH_RELAY_HOSTED_CONFIG: /etc/relay/config.toml
-    ZENITH_RELAY_HOSTED_DATABASE_URL_FILE: /run/relay/credentials/vault-db-url
-    ZENITH_RELAY_HOSTED_VAULT_KEY_FILE: /run/relay/credentials/vault-key
   volumes:
     - *config
     - *db-trust
-    - type: bind
+    - &vault-credentials
       source: ./.relay/data/api
       target: /run/relay/credentials
+      type: bind
       read_only: true
       bind: *private-bind
-    - type: bind
+    - &vault
       source: ./.relay/data/vault
       target: /var/lib/relay-vault
+      type: bind
+      bind: *private-bind
+
+x-vault-env: &vault-env
+  ZENITH_RELAY_HOSTED_CONFIG: /etc/relay/config.toml
+  ZENITH_RELAY_HOSTED_VAULT_KEY_FILE: /run/relay/credentials/vault-key
+
+x-transfers: &transfers
+  <<: *vault-service
+  stop_grace_period: 70s
+  environment:
+    <<: *vault-env
+    ZENITH_RELAY_HOSTED_DATABASE_URL_FILE: /run/relay/credentials/vault-db-url
+
+x-vault-reader-env: &vault-reader-env
+  <<: *vault-env
+  ZENITH_RELAY_HOSTED_DATABASE_URL_FILE: /run/relay/role/db-url
+  ZENITH_RELAY_HOSTED_VAULT_DATABASE_URL_FILE: /run/relay/credentials/vault-db-url
+
+x-text: &text
+  <<: *vault-service
+  # Allow the full configured text_drain_seconds range on a planned stop.
+  stop_grace_period: 3610s
+  environment: *vault-reader-env
+  volumes:
+    - *config
+    - *db-trust
+    - *vault-credentials
+    - &vault-readonly
+      <<: *vault
+      read_only: true
+    - type: bind
+      source: ./.relay/data/inference
+      target: /run/relay/role
+      read_only: true
+      bind: *private-bind
+
+x-qualifier: &qualifier
+  <<: *vault-service
+  stop_grace_period: 10s
+  environment: *vault-reader-env
+  command: [qualify-text, --watch, --vault-dir, /var/lib/relay-vault]
+  healthcheck:
+    test: [CMD, /opt/relay/server/zenith-relay-hosted, qualify-text, --check-watch, --vault-dir, /var/lib/relay-vault]
+    interval: 20s
+    timeout: 10s
+    retries: 1
+  volumes:
+    - *config
+    - *db-trust
+    - *vault-credentials
+    - *vault-readonly
+    - type: bind
+      source: ./.relay/data/qualifier
+      target: /run/relay/role
+      read_only: true
       bind: *private-bind
 
 x-edge-env: &edge-env
@@ -147,6 +199,7 @@ services:
     entrypoint: [python3, deploy/compose/bootstrap.py, migrate]
     environment:
       RELAY_HOSTED_ID: ${RELAY_HOSTED_ID:?Run install.sh}
+      RELAY_HOSTED_TEXT_API: ${RELAY_HOSTED_TEXT_API:-false}
       ZENITH_RELAY_HOSTED_CONFIG: /etc/relay/config.toml
       ZENITH_RELAY_HOSTED_DATABASE_URL_FILE: /run/relay/credentials/db-url
     volumes:
@@ -187,6 +240,28 @@ services:
     image: ${RELAY_HOSTED_IMAGE_GREEN:-${RELAY_HOSTED_IMAGE}}
     profiles: [green]
     command: [serve-transfers, --bind, "127.0.0.1:1447", --vault-dir, /var/lib/relay-vault]
+
+  text-blue:
+    <<: *text
+    image: ${RELAY_HOSTED_IMAGE_BLUE:-${RELAY_HOSTED_IMAGE}}
+    profiles: [text-blue]
+    command: [serve-text, --bind, "127.0.0.1:1444", --vault-dir, /var/lib/relay-vault]
+
+  text-green:
+    <<: *text
+    image: ${RELAY_HOSTED_IMAGE_GREEN:-${RELAY_HOSTED_IMAGE}}
+    profiles: [text-green]
+    command: [serve-text, --bind, "127.0.0.1:1446", --vault-dir, /var/lib/relay-vault]
+
+  qualifier-blue:
+    <<: *qualifier
+    image: ${RELAY_HOSTED_IMAGE_BLUE:-${RELAY_HOSTED_IMAGE}}
+    profiles: [text-blue]
+
+  qualifier-green:
+    <<: *qualifier
+    image: ${RELAY_HOSTED_IMAGE_GREEN:-${RELAY_HOSTED_IMAGE}}
+    profiles: [text-green]
 
   ingress:
     <<: *relay
@@ -245,7 +320,9 @@ services:
     stop_grace_period: 5s
     network_mode: service:ingress
     entrypoint: [/bin/bash, /opt/relay/deploy/compose/recover.sh]
-    environment: *edge-env
+    environment:
+      <<: *edge-env
+      RELAY_HOSTED_TEXT_API: ${RELAY_HOSTED_TEXT_API:-false}
     volumes:
       - *edge-config
       - *rollout-script

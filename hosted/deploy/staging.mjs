@@ -46,29 +46,23 @@ function requireCheck(checks, name, app, head, suite) {
 
 export function selectInstaller(target, runs, checks) {
   const { repo, number, branch, head, base } = target;
-  const requiredRun = (path, label) => {
-    const run = runs.filter((entry) => entry.path === `.github/workflows/${path}`
-      && entry.event === "pull_request" && entry.head_sha === head && entry.head_branch === branch
-      && sameRepo(entry.repository?.full_name, repo) && sameRepo(entry.head_repository?.full_name, repo)
-      && entry.pull_requests?.some((pr) => pr.number === number && pr.head?.sha === head && pr.base?.sha === base))
-      .sort((a, b) => b.run_number - a.run_number)[0];
-    if (!Number.isSafeInteger(run?.id) || !Number.isSafeInteger(run.check_suite_id)
-      || run.status !== "completed" || run.conclusion !== "success") {
-      throw new Error(`${label} is not green for the current pull request.`);
-    }
-    return run;
-  };
-
-  const build = requiredRun("build.yml", "Build");
+  const build = runs.filter((entry) => entry.path === ".github/workflows/build.yml"
+    && entry.event === "pull_request" && entry.head_sha === head && entry.head_branch === branch
+    && sameRepo(entry.repository?.full_name, repo) && sameRepo(entry.head_repository?.full_name, repo)
+    && entry.pull_requests?.some((pr) => pr.number === number && pr.head?.sha === head && pr.base?.sha === base))
+    .sort((a, b) => b.run_number - a.run_number)[0];
+  if (!Number.isSafeInteger(build?.id) || !Number.isSafeInteger(build.check_suite_id)
+    || build.status !== "completed" || build.conclusion !== "success") {
+    throw new Error("Build is not green for the current pull request.");
+  }
   requireCheck(checks, "Check", "github-actions", head, build.check_suite_id);
   requireCheck(checks, "Release context", "github-actions", head);
   requireCheck(checks, "CodeQL", "github-advanced-security", head);
   for (const language of ["actions", "javascript-typescript", "python", "rust"]) {
     requireCheck(checks, `Analyze (${language})`, "github-actions", head);
   }
-  const installer = requiredRun("hosted-installer.yml", "Build Hosted installers");
-  requireCheck(checks, "Hosted packages (amd64)", "github-actions", head, installer.check_suite_id);
-  return installer.id;
+  // Check includes the packaging jobs when applicable; selectArchive requires their artifact from this run.
+  return build.id;
 }
 
 export function selectArchive(artifacts, target, run) {

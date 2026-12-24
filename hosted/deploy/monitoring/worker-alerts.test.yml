@@ -2,6 +2,28 @@ rule_files: [worker-alerts.yml]
 evaluation_interval: 15s
 
 tests:
+  - name: disk pressure starts at 70 percent and clears after space is restored
+    interval: 15s
+    input_series:
+      - series: 'relay_hosted_disk_used_percent{job="relay_hosted_workers",instance="text"}'
+        values: '69 70 80 90 69'
+    alert_rule_test:
+      - eval_time: 0s
+        alertname: RelayHostedDiskPressure
+        exp_alerts: []
+      - eval_time: 15s
+        alertname: RelayHostedDiskPressure
+        exp_alerts: &pressure
+          - exp_labels: { instance: text, severity: page }
+            exp_annotations:
+              summary: 'Relay Hosted text monitored filesystem at least 70% occupied'
+              runbook: 'Relay Hosted server guide: Private worker alerts'
+      - eval_time: 45s
+        alertname: RelayHostedDiskPressure
+        exp_alerts: *pressure
+      - eval_time: 1m
+        alertname: RelayHostedDiskPressure
+        exp_alerts: []
   - name: overdue work stays open through storage loss and resumes only with fresh evidence
     interval: 15s
     input_series:

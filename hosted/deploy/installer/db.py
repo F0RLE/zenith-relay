@@ -97,12 +97,12 @@ def create_secret(path, value):
         out.write(value)
 
 
-def credentials(dest, suffix, port, directory, *, host="127.0.0.1", sslrootcert=None):
+def credentials(dest, suffix, port, directory, *, host="127.0.0.1", sslrootcert=None, files=FILES):
     if not re.fullmatch(r"[0-9a-f]{16}", suffix) or not 1 <= int(port) <= 65535:
         raise ValueError
     accounts = profile(directory) if directory else None
     query = f"sslmode=verify-full&sslrootcert={sslrootcert}" if sslrootcert else "sslmode=disable"
-    for role, relative in FILES.items():
+    for role, relative in files.items():
         path = dest / relative
         path.parent.mkdir(mode=0o700)
         if accounts:
@@ -124,8 +124,8 @@ def scram(password):
     return f"SCRAM-SHA-256$4096:{salt64}${stored64}:{server64}"
 
 
-def provision_sql(directory, host, *, sslrootcert=None):
-    roles = {role: read_url(directory / relative)[1] for role, relative in FILES.items()}
+def provision_sql(directory, host, *, sslrootcert=None, files=FILES):
+    roles = {role: read_url(directory / relative)[1] for role, relative in files.items()}
     migrator = roles["migrator"]
     database = migrator["PGDATABASE"]
     mode = "verify-full" if sslrootcert else "disable"
@@ -147,14 +147,14 @@ def provision_sql(directory, host, *, sslrootcert=None):
             f"SELECT 'CREATE ROLE {user} LOGIN PASSWORD ''{verifier}''' "
             f"WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname='{user}') \\gexec"
         ]
-    runtime, setup, vault = (roles[name]["PGUSER"] for name in ("runtime", "setup", "vault"))
+    readers = ", ".join(env["PGUSER"] for role, env in roles.items() if role != "migrator")
     statements += [
         "COMMIT;",
         f"SELECT 'CREATE DATABASE {database} TEMPLATE template0' "
         f"WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname='{database}') \\gexec",
         f"REVOKE ALL ON DATABASE {database} FROM PUBLIC;",
         f"GRANT CONNECT, CREATE ON DATABASE {database} TO {migrator['PGUSER']};",
-        f"GRANT CONNECT ON DATABASE {database} TO {runtime}, {setup}, {vault};",
+        f"GRANT CONNECT ON DATABASE {database} TO {readers};",
     ]
     return "\n".join(statements) + "\n", migrator["PGPORT"]
 

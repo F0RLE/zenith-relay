@@ -307,7 +307,7 @@ fi
 
 step 'Applying migrations and verifying the vault'
 ZENITH_RELAY_HOSTED_CONFIG="$config/config.toml" ZENITH_RELAY_HOSTED_DATABASE_URL_FILE="$credentials/migrator/db-url" \
-    "$app/server/zenith-relay-hosted" migrate
+    "$app/server/zenith-relay-hosted" migrate --workspace
 db -1 -v "runtime_role=$runtime" -v "setup_role=$setup" -v "vault_role=$vault" \
     -f "$app/deploy/installer/grants.sql"
 runuser -u relay-hosted-api -- env ZENITH_RELAY_HOSTED_CONFIG="$config/config.toml" \

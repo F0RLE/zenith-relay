@@ -26,6 +26,12 @@ groups:
           (relay_hosted_settlement_overdue{job="relay_hosted_workers",instance="text"} == 0)
           and (time() - timestamp(relay_hosted_settlement_overdue{job="relay_hosted_workers",instance="text"}) < 45)
           and on (instance) relay_hosted:worker_ready
+      - alert: RelayHostedDiskPressure
+        expr: max by (instance) (relay_hosted_disk_used_percent{job="relay_hosted_workers"}) >= 70
+        labels: { severity: page }
+        annotations:
+          summary: 'Relay Hosted {{ $labels.instance }} monitored filesystem at least 70% occupied'
+          runbook: 'Relay Hosted server guide: Private worker alerts'
       - alert: RelayHostedRuntimeUnverified
         expr: relay_hosted:worker_expected unless on (instance) relay_hosted:worker_ready
         for: 2m

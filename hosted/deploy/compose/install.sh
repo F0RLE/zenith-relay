@@ -5,14 +5,15 @@ export LC_ALL=C
 unset CDPATH
 
 fail() { printf 'Relay: %s\n' "$*" >&2; exit 1; }
-domain='' start_only=false mode=install candidate='' installed=''
+domain='' start_only=false request_text_api=false text_api=false mode=install candidate='' installed=''
 case ${1:-} in
     -h|--help)
-        printf '%s\n' 'Usage: bash install.sh [--domain DOMAIN] [--start-only]' \
+        printf '%s\n' 'Usage: bash install.sh [--domain DOMAIN] [--text-api] [--start-only]' \
             '       bash install.sh --check | --status | --rollback | --recover' \
             '       bash install.sh --update NEW_PACKAGE_DIRECTORY' \
             '       bash NEW_PACKAGE/install.sh --maintain INSTALLED_DIRECTORY' \
-            '--start-only starts the stack without opening first-owner setup.'
+            '--start-only starts the stack without opening first-owner setup.' \
+            '--text-api enables the text API and model checks for a new installation.'
         exit 0 ;;
     --check|--status|--rollback|--recover)
         [[ $# == 1 ]] || fail "Use $1 alone."
@@ -36,6 +37,7 @@ while (($#)); do
             domain=$2
             shift ;;
         --start-only) start_only=true ;;
+        --text-api) request_text_api=true ;;
         *) fail "Unknown option: $1. Use --help." ;;
     esac
     shift
@@ -129,7 +131,7 @@ load_release() {
 }
 
 bootstrap() {
-    docker run --rm --network none --user 0:0 -v "$state:/state:z" \
+    docker run --rm --network none --user 0:0 -e "RELAY_HOSTED_TEXT_API=$text_api" -v "$state:/state:z" \
         --entrypoint python3 "$base_image" deploy/compose/bootstrap.py "$@"
 }
 env_file="$state/compose.env"
@@ -137,11 +139,14 @@ load_settings() {
     local file=$env_file saved
     [[ -f $file && ! -L $file ]] || fail 'Invalid saved installation settings.'
     mapfile -t saved < "$file"
-    [[ ${#saved[@]} == 4 && ${saved[1]} == RELAY_HOSTED_DOMAIN=* &&
+    [[ ( ${#saved[@]} == 4 || ${#saved[@]} == 5 && ${saved[4]} == RELAY_HOSTED_TEXT_API=true ) &&
+        ${saved[1]} == RELAY_HOSTED_DOMAIN=* &&
         ${saved[2]} =~ ^RELAY_HOSTED_LAYOUT=[12]$ && ${saved[3]} =~ ^RELAY_HOSTED_ID=([a-f0-9]{32})$ ]] ||
         fail 'This installation does not use the rolling layout.'
     id=${BASH_REMATCH[1]}
     layout=${saved[2]#*=}
+    text_api=false
+    if [[ ${#saved[@]} == 5 ]]; then text_api=true; fi
     base_image=${saved[0]#*=}
     initial=${base_image##*:slot-}
     [[ ${saved[0]} == RELAY_HOSTED_IMAGE=* && $initial =~ ^[a-f0-9]{64}$ &&
@@ -149,13 +154,14 @@ load_settings() {
     local saved_domain=${saved[1]#*=}
     [[ -z $domain || ${domain,,} == "$saved_domain" ]] || fail 'The installation has a different domain.'
     domain=$saved_domain
-    export RELAY_HOSTED_IMAGE="$base_image" RELAY_HOSTED_DOMAIN="$domain" RELAY_HOSTED_ID="$id"
+    export RELAY_HOSTED_IMAGE="$base_image" RELAY_HOSTED_DOMAIN="$domain" RELAY_HOSTED_ID="$id" RELAY_HOSTED_TEXT_API="$text_api"
 }
 write_settings() {
     local temporary
+    local -a settings=("RELAY_HOSTED_IMAGE=$base_image" "RELAY_HOSTED_DOMAIN=$domain" "RELAY_HOSTED_LAYOUT=$layout" "RELAY_HOSTED_ID=$id")
+    if $text_api; then settings+=("RELAY_HOSTED_TEXT_API=true"); fi
     temporary=$(mktemp "$state/.compose.env.XXXXXXXX") &&
-        printf '%s\n' "RELAY_HOSTED_IMAGE=$base_image" "RELAY_HOSTED_DOMAIN=$domain" \
-            "RELAY_HOSTED_LAYOUT=$layout" "RELAY_HOSTED_ID=$id" > "$temporary" &&
+        printf '%s\n' "${settings[@]}" > "$temporary" &&
         mv -T -- "$temporary" "$env_file" && sync -f "$state" &&
         load_settings
 }
@@ -166,11 +172,15 @@ if [[ -e $maintenance || -L $maintenance ]]; then
     load_settings
 elif [[ -e $env_file || -L $env_file ]]; then
     load_settings
+    if $request_text_api && ! $text_api; then
+        fail 'This installation was created without --text-api. Its mode was not changed.'
+    fi
 else
     [[ $mode == install && ! -e $state/data && ! -L $state/data && ! -e $state/database-ready ]] ||
         fail 'Restore the existing .relay/compose.env before restarting.'
     id=$(tr -d '-' < /proc/sys/kernel/random/uuid)
     layout=2
+    text_api=$request_text_api
     verify_package "$package_dir"
     load_release "$package_dir"
     base_image=$(image_ref "$loaded")
@@ -199,6 +209,11 @@ select_ingress() {
     if grep -Fxq ingress <<< "$services"; then ingress=ingress; fi
 }
 owner_compose() { compose --profile owner "$@"; }
+slot_compose() {
+    local slot=$1
+    shift
+    compose --profile "$slot" --profile "text-$slot" "$@"
+}
 db_owner() {
     compose exec -T -u postgres db psql -XAtqw -v ON_ERROR_STOP=1 \
         -d "relay_${id:0:16}" -c 'SELECT setup_state FROM relay_hosted.installations WHERE singleton'
@@ -224,10 +239,16 @@ ops_reload() {
         compose exec -T edge /bin/bash /opt/relay/deploy/compose/recover.sh --reload "$1"
     fi
 }
+check_text_image() {
+    if ! $text_api; then return 0; fi
+    [[ $(docker image inspect --format '{{index .Config.Labels "org.zenith-relay.hosted.text-api"}}' "$1") == true ]] ||
+        { echo 'Relay: This image does not support the installed text API mode.' >&2; return 1; }
+}
 ops_check() (
     export RELAY_HOSTED_IMAGE_BLUE
     RELAY_HOSTED_IMAGE_BLUE=$(image_ref "$1")
     [[ $(image_id "$RELAY_HOSTED_IMAGE_BLUE") == "sha256:$1" ]] &&
+        check_text_image "$RELAY_HOSTED_IMAGE_BLUE" &&
         compose run --rm --no-deps -T web-blue upgrade-check --exact
 )
 ops_assets() {
@@ -237,18 +258,29 @@ ops_assets() {
 }
 ops_matches() {
     local slot=$1 ref=$2 service container
-    for service in "web-$slot" "transfers-$slot"; do
-        container=$(compose --profile "$slot" ps -a -q "$service") || return
+    local -a services
+    select_slot_services "$slot"
+    for service in "${services[@]}"; do
+        container=$(slot_compose "$slot" ps -a -q "$service") || return
         [[ -n $container && $(docker inspect --format '{{.Image}}' "$container") == "sha256:$ref" ]] || return 1
     done
+}
+select_slot_services() {
+    services=("web-$1" "transfers-$1")
+    if $text_api; then services+=("text-$1" "qualifier-$1"); fi
 }
 ops_start() (
     local slot=$1 ref=$2 tag
     tag=$(image_ref "$ref")
-    [[ $(image_id "$tag") == "sha256:$ref" ]] || return 1
+    [[ $(image_id "$tag") == "sha256:$ref" ]] && check_text_image "$tag" || return 1
     export "RELAY_HOSTED_IMAGE_${slot^^}=$tag"
-    compose up -d --no-deps --pull never --no-recreate "web-$slot" "transfers-$slot" &&
-        ops_matches "$slot" "$ref"
+    slot_compose "$slot" up -d --no-deps --pull never --no-recreate "web-$slot" "transfers-$slot" || return
+    if $text_api; then
+        # The transfer worker initializes the vault before either read-only mount opens it.
+        wait_for 30 ops_transfers_ready "$slot" &&
+            slot_compose "$slot" up -d --no-deps --pull never --no-recreate "text-$slot" "qualifier-$slot" || return
+    fi
+    ops_matches "$slot" "$ref"
 )
 ops_web_ready() {
     local web_port transfer_port
@@ -263,9 +295,28 @@ ops_transfers_ready() {
     [[ -n $(compose --profile "$1" ps --status running -q "transfers-$1") ]] &&
         compose_probe "http://127.0.0.1:$transfer_port/health/ready"
 }
+ops_inference_port() {
+    if $text_api; then slot_text_port "$1"; fi
+}
+ops_inference_ready() {
+    if ! $text_api; then return 0; fi
+    local port qualifier
+    port=$(ops_inference_port "$1") || return
+    qualifier=$(slot_compose "$1" ps --status running -q "qualifier-$1") || return
+    [[ -n $qualifier && $(docker inspect --format '{{.State.Health.Status}}' "$qualifier") == healthy &&
+        -n $(slot_compose "$1" ps --status running -q "text-$1") ]] &&
+        compose_probe "http://127.0.0.1:$port/health/ready"
+}
+ops_inference_status() {
+    if ! $text_api; then echo 'Text API and model checks: not configured'
+    elif ops_inference_ready "$1"; then echo 'Text API and model checks: ready'
+    else echo 'Text API or model checks: not ready'; return 1; fi
+}
 ops_stop() {
-    compose --profile "$1" stop "web-$1" "transfers-$1" &&
-        compose --profile "$1" rm -f "web-$1" "transfers-$1" </dev/null
+    local -a services
+    select_slot_services "$1"
+    slot_compose "$1" stop "${services[@]}" &&
+        slot_compose "$1" rm -f "${services[@]}" </dev/null
 }
 ops_gc() {
     local ref tag tags
@@ -308,6 +359,8 @@ stop_edge_stack() {
     # Drain HTTPS before stopping workers and remove the namespace owner last.
     stop_project_service recovery 5 && stop_project_service setup 7 &&
         stop_project_service edge 65 keep &&
+        stop_project_service qualifier-blue 10 && stop_project_service qualifier-green 10 &&
+        stop_project_service text-blue 3610 && stop_project_service text-green 3610 &&
         stop_project_service web-blue 70 && stop_project_service transfers-blue 70 &&
         stop_project_service web-green 70 && stop_project_service transfers-green 70 &&
         stop_project_service edge - && stop_project_service ingress 5

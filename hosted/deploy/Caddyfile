@@ -57,9 +57,20 @@
 }
 
 (relay_text) {
+	@worker_link {
+		method GET
+		path /api/hosted/v1/worker/link
+		header_regexp Upgrade (?i)^websocket$
+		header !Origin
+		header !Cookie
+		header !Authorization
+		header !Sec-WebSocket-Protocol
+	}
+	vars @worker_link relay_socket enabled
+	vars @worker_link relay_text enabled
 	@text_write {
 		method POST
-		path_regexp ^/(v1/(responses(/input_tokens)?|messages(/count_tokens)?|images/(generations|edits))|v1beta/(cachedContents|models/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}:(generateContent|streamGenerateContent|countTokens)))$
+		path_regexp ^/(v1/(responses(/input_tokens)?|chat/completions|messages(/count_tokens)?|interactions|images/(generations|edits))|v1beta/(interactions|cachedContents|models/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}:(generateContent|streamGenerateContent|countTokens)))$
 	}
 	@text_read {
 		method GET
@@ -85,6 +96,7 @@
 		header !Idempotency-Key
 	}
 	vars @responses_socket relay_text enabled
+	vars @responses_socket relay_socket enabled
 }
 
 (relay_transfers) {
@@ -95,12 +107,30 @@
 	@transfer_write {
 		method POST
 		path_regexp ^/api/hosted/v1/transfer/(commit|intake/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$
+		not header X-Relay-Authorization vertex
+	}
+	@vertex_intake {
+		method POST
+		path_regexp ^/api/hosted/v1/transfer/intake/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$
+		header X-Relay-Authorization vertex
+	}
+	@proxy_import {
+		method POST
+		path_regexp ^/api/hosted/v1/transfer/proxies/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$
 	}
 	request_body @transfer_write {
 		max_size 3073
 	}
+	request_body @vertex_intake {
+		max_size 32799
+	}
+	request_body @proxy_import {
+		max_size 65536
+	}
 	import relay_proxy @transfer_read {$RELAY_EDGE_TRANSFER_PORT:1445}
 	import relay_proxy @transfer_write {$RELAY_EDGE_TRANSFER_PORT:1445}
+	import relay_proxy @vertex_intake {$RELAY_EDGE_TRANSFER_PORT:1445}
+	import relay_proxy @proxy_import {$RELAY_EDGE_TRANSFER_PORT:1445}
 }
 
 https://localhost:{$RELAY_EDGE_PORT:1440} {
@@ -118,13 +148,13 @@ https://localhost:{$RELAY_EDGE_PORT:1440} {
 		request_header -X-Real-IP
 
 		import {$RELAY_EDGE_TEXT_WEBSOCKET_ROUTES:relay_disabled}
+		import {$RELAY_EDGE_TEXT_ROUTES:relay_disabled}
 		@unlisted_upgrade {
 			header Upgrade *
-			not vars {http.vars.relay_text} enabled
+			not vars {http.vars.relay_socket} enabled
 		}
 		error @unlisted_upgrade 405
 
-		import {$RELAY_EDGE_TEXT_ROUTES:relay_disabled}
 		# One handler keeps readiness probes shared across every model API route.
 		@text_backend vars {http.vars.relay_text} enabled
 		import relay_text_proxy @text_backend
@@ -136,7 +166,7 @@ https://localhost:{$RELAY_EDGE_PORT:1440} {
 			path /api/hosted/v1/transfer /api/hosted/v1/transfer/*
 		}
 		error @reserved 404
-		@control path / /docs /legal /login /app /app/* /admin /admin/* /assets/* /fonts/* /api/hosted/v1/*
+		@control path / /docs /legal /status /login /login/email /app /app/* /admin /admin/* /assets/* /fonts/* /api/hosted/v1/*
 		import relay_proxy @control {$RELAY_EDGE_CONTROL_PORT:1443}
 		error 404
 	}
@@ -148,6 +178,6 @@ https://localhost:{$RELAY_EDGE_PORT:1440} {
 			X-Content-Type-Options nosniff
 			X-Should-Retry false
 		}
-		respond `{"error":{"type":"relay_error","code":"relay_edge_refused","message":"Request not served by the public proxy."}}` {err.status_code}
+		respond `{"error":{"type":"relay_error","code":"relay_edge_refused","message":"The proxy could not return a usable response. Check the original operation before resending. Keep the same idempotency key if one was used."}}` {err.status_code}
 	}
 }

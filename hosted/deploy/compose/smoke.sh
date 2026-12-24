@@ -2,10 +2,13 @@
 set -euo pipefail
 umask 077
 
-[[ $# == 2 && ${GITHUB_ACTIONS:-} == true && ${RUNNER_OS:-} == Linux ]] ||
+[[ ( $# == 2 || $# == 3 && $3 == --text-api ) && ${GITHUB_ACTIONS:-} == true && ${RUNNER_OS:-} == Linux ]] ||
     { echo 'Run this fixture on the disposable Linux CI runner.' >&2; exit 2; }
 package=$(cd -- "$1" && pwd -P)
 candidate=$(cd -- "$2" && pwd -P)
+text_options=()
+models_status=404
+if [[ ${3:-} == --text-api ]]; then text_options=(--text-api); models_status=401; fi
 repo=$(cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 # shellcheck source=hosted/deploy/rolling/smoke-common.sh
 . "$repo/hosted/deploy/rolling/smoke-common.sh"
@@ -59,7 +62,7 @@ image=$(sed -n '2p' release-info)
 if docker image inspect "$image" >/dev/null 2>&1; then docker image rm "$image"; fi
 domain=relay-ci.test
 origin="https://$domain"
-bash install.sh --domain "$domain" --start-only
+bash install.sh --domain "$domain" --start-only "${text_options[@]}"
 cert="$fixture/root.crt"
 export CURL_CA_BUNDLE="$cert"
 https=(curl --disable --silent --show-error --noproxy '*' --max-time 5
@@ -76,9 +79,25 @@ python3 -c 'import json; assert json.load(open("public.json"))["data"]["registra
 redirect=$(curl --disable --silent --show-error --noproxy '*' --max-time 5 \
     --resolve "$domain:80:127.0.0.1" --output /dev/null --write-out '%{redirect_url}' "http://$domain/docs")
 [[ $redirect == "$origin/docs" ]]
-for path in /v1/models /health/ready /metrics /transfers/metrics /setup/owner /setup/recovery /api/hosted/v1/transfer/status; do
+for path in /health/ready /metrics /transfers/metrics /text/metrics /setup/owner /setup/recovery /api/hosted/v1/transfer/status; do
     [[ $(status "$origin$path") == 404 ]]
 done
+[[ $(status "$origin/v1/models") == "$models_status" ]]
+if ((${#text_options[@]})); then
+    grep -qx 'RELAY_HOSTED_TEXT_API=true' .relay/compose.env
+    bash install.sh --status > "$fixture/ready"
+    grep -qx 'Text API and model checks: ready' "$fixture/ready"
+    compose exec -T edge curl -fsS http://127.0.0.1:1450/text/metrics > "$fixture/text.metrics"
+    grep -qx 'relay_hosted_storage_ready 1' "$fixture/text.metrics"
+    for service in text-blue qualifier-blue; do
+        compose exec -T "$service" test -r /run/relay/role/db-url
+        compose exec -T "$service" test ! -w /var/lib/relay-vault
+        [[ -z $(docker port "$(compose ps -q "$service")") ]]
+    done
+else
+    [[ -z $(compose ps -a -q text-blue qualifier-blue) ]]
+    ! grep -q '^RELAY_HOSTED_TEXT_API=' .relay/compose.env
+fi
 [[ -z $(docker port "$(compose ps -q db)") ]]
 compose exec -T web-blue test ! -e /run/relay/credentials/vault-key
 compose exec -T web-blue test ! -e /run/relay/postgres-tls/server.key
@@ -167,6 +186,19 @@ green_web=$(compose ps -q web-green)
 green_transfers=$(compose ps -q transfers-green)
 [[ $(docker inspect --format '{{.Image}}' "$green_web") == "$new_ref" &&
     $(docker inspect --format '{{.Image}}' "$green_transfers") == "$new_ref" ]]
+if ((${#text_options[@]})); then
+    [[ -z $(compose ps -a -q text-blue qualifier-blue) ]]
+    for service in text-green qualifier-green; do
+        [[ $(docker inspect --format '{{.Image}}' "$(compose ps -q "$service")") == "$new_ref" ]]
+    done
+    [[ $(status "$origin/v1/models") == 401 ]]
+    compose stop qualifier-green
+    if bash install.sh --status > "$fixture/unready"; then exit 1; fi
+    grep -qx 'Text API or model checks: not ready' "$fixture/unready"
+    [[ $(status "$origin/v1/models") == 401 ]]
+    compose start qualifier-green
+    wait_for_fixture 40 bash install.sh --status
+fi
 compose exec -T edge curl -fsS http://127.0.0.1:1450/transfers/metrics > "$fixture/transfers.metrics"
 grep -qx 'relay_hosted_storage_ready 1' "$fixture/transfers.metrics"
 compose stop transfers-green
@@ -255,6 +287,20 @@ cmp -s before.env .relay/compose.env
 [[ $(active_slot) == green && $(compose ps -q db) == "$db_id" ]]
 [[ ! -e .relay/maintenance-pending ]]
 owner_read > "$fixture/owner.after"
+
+if ((${#text_options[@]})); then
+    observe_start
+    bash install.sh --rollback
+    observe_stop
+    [[ $(active_slot) == blue && $(status "$origin/v1/models") == 401 ]]
+    [[ -z $(compose ps -a -q text-green qualifier-green) ]]
+    for service in text-blue qualifier-blue; do
+        [[ $(docker inspect --format '{{.Image}}' "$(compose ps -q "$service")") == "$old_ref" ]]
+    done
+    owner_logout
+    echo 'Compose text smoke passed: scoped workers, private metrics, update, crash recovery, restart and rollback.'
+    exit 0
+fi
 
 # Recreate the layout 1 deployment state with the same database and running release.
 compose stop recovery edge

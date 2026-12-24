@@ -24,6 +24,7 @@ ProtectHome=yes
 PrivateTmp=yes
 ReadWritePaths=@DATA@/vault
 InaccessiblePaths=/etc/relay-hosted/credentials/web /etc/relay-hosted/credentials/setup /etc/relay-hosted/credentials/migrator
+InaccessiblePaths=-/etc/relay-hosted/credentials/api/db-url -/etc/relay-hosted/credentials/api/qualifier-db-url
 
 [Install]
 WantedBy=relay-hosted.target

@@ -34,7 +34,7 @@ finish_setup() {
     setup_code_from_link "$log" > "$fixture/setup.code"
     openssl s_client -servername "$domain" -connect 127.0.0.1:443 </dev/null 2>/dev/null |
         openssl x509 -out "$fixture/leaf.crt"
-    NO_PROXY="${NO_PROXY:-},$domain" bun "$repo/hosted/web/tests/installer-owner.mjs" \
+    NO_PROXY="${NO_PROXY:-},$domain" bun "$repo/hosted/web/tests/integration/installer-owner.mjs" \
         "$origin" "$fixture/setup.code" "$fixture/leaf.crt" "$fixture"
     wait "$installer_pid"
     installer_pid=
