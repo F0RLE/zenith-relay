@@ -71,16 +71,68 @@ async fn pricing_fixture() -> OwnerFixture {
     f
 }
 
-async fn plan_alpha(f: &OwnerFixture) {
-    f.send(
-        ALPHA,
-        &manual(
-            "0",
-            rates("10.000000000000", "0.400000000000", "20.000000000000"),
-        ),
-        StatusCode::OK,
+async fn qualify_price_sources(f: &OwnerFixture) {
+    sqlx::raw_sql(
+        "WITH frames AS (
+             SELECT id,convert_to('ZHV1'||repeat(marker,32),'UTF8') AS ciphertext
+             FROM relay_hosted.installations CROSS JOIN (VALUES ('a'),('b')) AS v(marker)
+         )
+         INSERT INTO relay_hosted.vault_recovery_frames(installation_id,manifest_digest,ciphertext)
+         SELECT id,sha256(ciphertext),ciphertext FROM frames;
+         INSERT INTO relay_hosted.vault_bindings(installation_id,key_version,marker_digest)
+         SELECT installation_id,1,manifest_digest FROM relay_hosted.vault_recovery_frames
+         WHERE ciphertext=convert_to('ZHV1'||repeat('a',32),'UTF8');
+         INSERT INTO relay_hosted.connection_secret_slots
+         SELECT s.installation_id,i.source_id,'provider',i.provider_revision,gen_random_uuid(),f.manifest_digest
+         FROM relay_hosted.text_inventory i JOIN relay_hosted.service_control s ON i.scope_id=s.qualification_scope_ref
+         JOIN relay_hosted.vault_recovery_frames f ON f.installation_id=s.installation_id
+             AND f.ciphertext=convert_to('ZHV1'||repeat('b',32),'UTF8');
+         UPDATE relay_hosted.text_model_rules SET admitted=true WHERE model='fixture-outside';",
     )
-    .await;
+    .execute(&f.boot)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn model_pool_access_http_requires_the_owner_session_and_current_revision() {
+    let f = pricing_fixture().await;
+    let path = "pools/model-access";
+    let pause = json!({"model":"fixture-alpha","expected_revision":"0","enabled":false});
+    let response = f
+        .post(path, &pause)
+        .header(header::COOKIE, &f.cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let denied = f
+        .post(path, &pause)
+        .header("x-relay-csrf", &f.csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let before = snapshot(&f.boot, PUBLICATIONS).await;
+    let paused = f.send(path, &pause, StatusCode::OK).await["data"].clone();
+    assert_eq!(paused, json!({"enabled":false,"revision":"1"}));
+    let stale = json!({"model":"fixture-alpha","expected_revision":"0","enabled":true});
+    let conflict = f.send(path, &stale, StatusCode::CONFLICT).await;
+    assert_eq!(conflict["error"]["code"], "model_pool_access_changed");
+    assert_eq!(snapshot(&f.boot, PUBLICATIONS).await, before);
+}
+
+async fn plan_alpha(f: &OwnerFixture) {
+    assert_eq!(
+        fixture_save(
+            f,
+            ALPHA,
+            rates("10.000000000000", "0.400000000000", "20.000000000000")
+        )
+        .await,
+        "applied"
+    );
     sqlx::query(
         "INSERT INTO relay_hosted.text_publication_plans(id,installation_id,model,basis_revision,scope_id,rates,sale_review_revision,
             reason,actor_id,confirmer,announced_at,effective_at,audience)
@@ -91,10 +143,254 @@ async fn plan_alpha(f: &OwnerFixture) {
     ).execute(&f.boot).await.unwrap();
 }
 
+async fn fixture_save(f: &OwnerFixture, path: &str, rates: Value) -> String {
+    let item: Uuid = path.rsplit('/').next().unwrap().parse().unwrap();
+    sqlx::query_scalar(
+        "SELECT relay_hosted.change_text_rule($1,$2,$3,$4,0,'save',$5,NULL,NULL,NULL,NULL,NULL,NULL)",
+    )
+    .bind(&f.origin)
+    .bind(f.tag.as_ref())
+    .bind(item)
+    .bind(Uuid::new_v4())
+    .bind(rates)
+    .fetch_one(&f.boot)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
-async fn publisher_price_drafts_are_exact_atomic_and_leave_publication_unchanged() {
+async fn a_reviewed_catalog_discount_can_supply_a_draft_but_not_enable_a_route() {
+    use zenith_relay_core::pricing::{PricingCacheEnvelope, PricingCacheStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let envelope = PricingCacheEnvelope::new(
+        json!({"fixture-outside": {
+            "litellm_provider": "openai", "input_cost_per_token": "0.000008",
+            "cache_read_input_token_cost": "0.0000004", "output_cost_per_token": "0.00004"
+        }}),
+        "fixture".into(),
+        zenith_relay_core::unix_time_ms(),
+    )
+    .unwrap();
+    PricingCacheStore::new(dir.path().join("litellm-prices.json"))
+        .write(&envelope)
+        .unwrap();
+    let catalogs = catalog::reference::Catalogs::open(dir.path());
+    let f = owner_fixture_with_catalogs(Default::default(), Some(catalogs)).await;
+    sqlx::raw_sql(include_str!("price_drafts.sql"))
+        .execute(&f.boot)
+        .await
+        .unwrap();
+    qualify_price_sources(&f).await;
+    let access =
+        json!({"models":[{"model":"fixture-outside","expected_revision":"0"}],"enabled":true});
+    let before = snapshot(&f.boot, PUBLICATIONS).await;
+    let denied = f
+        .send("pools/model-access", &access, StatusCode::CONFLICT)
+        .await;
+    assert_eq!(denied["error"]["code"], "model_price_required");
+    let mut body = json!({"publisher":"openai","discount_bps":9750});
+    let official = f.send(PREVIEW, &body, StatusCode::OK).await;
+    assert_eq!(
+        row(&official, "fixture-outside")["reason"],
+        "missing_reference"
+    );
+    body["include_catalog"] = json!(true);
+    let quote = f.send(PREVIEW, &body, StatusCode::OK).await;
+    let draft = row(&quote, "fixture-outside");
+    assert_eq!(draft["catalog_base"], true);
+    assert_eq!(
+        draft["rates"],
+        rates("0.200000000000", "0.010000000000", "1.000000000000")
+    );
+    body["expected_revision"] = official["data"]["revision"].clone();
+    f.send(PATH, &body, StatusCode::CONFLICT).await;
+    body["expected_revision"] = quote["data"]["revision"].clone();
+    f.send(PUBLISH, &body, StatusCode::BAD_REQUEST).await;
+    assert_eq!(
+        f.send(PATH, &body, StatusCode::OK).await["data"]["saved"],
+        1
+    );
+    assert_eq!(snapshot(&f.boot, PUBLICATIONS).await, before);
+    f.send("pools/model-access", &access, StatusCode::OK).await;
+    let listed = snapshot(
+        &f.boot,
+        "SELECT relay_hosted.text_rates(o) FROM relay_hosted.active_text_listings l
+        JOIN relay_hosted.text_offers o USING(id) WHERE l.model='fixture-outside'",
+    )
+    .await;
+    assert_eq!(listed, draft["rates"]);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn catalog_switch_uses_default_off_and_rolls_back_a_conflicting_group() {
+    const ACCESS: &str = "pools/model-access";
     let f = pricing_fixture().await;
+    qualify_price_sources(&f).await;
+    let choices = || {
+        snapshot(&f.boot,
+        "SELECT coalesce(jsonb_agg(model ORDER BY model),'[]') FROM relay_hosted.installations h
+         JOIN relay_hosted.service_control c ON c.installation_id=h.id
+         CROSS JOIN LATERAL relay_hosted.key_model_choices(h.public_origin,c.qualification_scope_ref) x(model)")
+    };
+    let batch = |models: &[&str], revision: &str, enabled| {
+        json!({
+            "models": models.iter().map(|model| json!({"model":model,"expected_revision":revision})).collect::<Vec<_>>(),
+            "enabled": enabled,
+        })
+    };
+    assert_eq!(
+        choices().await,
+        json!(["fixture-alpha", "fixture-beta", "fixture-other"])
+    );
+    let no_price = f
+        .send(
+            ACCESS,
+            &batch(&["fixture-no-cache"], "0", true),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    assert_eq!(no_price["error"]["code"], "model_price_required");
+    let start = snapshot(&f.boot, PUBLICATIONS).await;
+    f.send(
+        ACCESS,
+        &batch(&["fixture-outside", "missing-model"], "0", true),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(snapshot(&f.boot, PUBLICATIONS).await, start);
+    assert_eq!(
+        snapshot(
+            &f.boot,
+            "SELECT to_jsonb(count(*)) FROM relay_hosted.text_pool_model_access"
+        )
+        .await,
+        0
+    );
+    let enabled = f
+        .send(
+            ACCESS,
+            &batch(&["fixture-outside"], "0", true),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(
+        enabled["data"]["items"],
+        json!([{"model":"fixture-outside","revision":"1","enabled":true}])
+    );
+    assert_eq!(
+        choices().await,
+        json!([
+            "fixture-alpha",
+            "fixture-beta",
+            "fixture-other",
+            "fixture-outside"
+        ])
+    );
+    let before_pause = snapshot(&f.boot, PUBLICATIONS).await;
+    f.send(
+        ACCESS,
+        &batch(&["fixture-outside"], "1", false),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        choices().await,
+        json!(["fixture-alpha", "fixture-beta", "fixture-other"])
+    );
+    f.send(
+        ACCESS,
+        &batch(&["fixture-outside"], "2", true),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(snapshot(&f.boot, PUBLICATIONS).await, before_pause);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn saving_a_higher_price_announces_it_without_repricing_the_live_offer() {
+    let f = pricing_fixture().await;
+    qualify_price_sources(&f).await;
+    let next = rates("4.000000000000", "0.400000000000", "5.000000000000");
+    let command = manual("0", next.clone());
+    let before = snapshot(&f.boot, PUBLICATIONS).await;
+    f.send(ALPHA, &command, StatusCode::OK).await;
+    let after = snapshot(&f.boot, PUBLICATIONS).await;
+    assert_eq!(after[0], before[0]);
+    assert_eq!(after[2], before[2]);
+    assert_eq!(after[1].as_array().unwrap().len(), 1);
+    assert_eq!(after[1][0]["rates"], next);
+    let has_notice: bool = sqlx::query_scalar(
+        "SELECT effective_at>=announced_at+interval '24 hours' FROM relay_hosted.text_publication_plans",
+    )
+    .fetch_one(&f.boot)
+    .await
+    .unwrap();
+    assert!(has_notice);
+    f.send(ALPHA, &command, StatusCode::OK).await;
+    assert_eq!(snapshot(&f.boot, PUBLICATIONS).await, after);
+    f.send(
+        ALPHA,
+        &manual("1", rates("5", "0.4", "5")),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(snapshot(&f.boot, PUBLICATIONS).await, after);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn official_default_publishes_only_the_reviewed_first_offer() {
+    let f = pricing_fixture().await;
+    qualify_price_sources(&f).await;
+    let request = json!({"model":"fixture-outside","discount_bps":0});
+    let preview = f.send(PREVIEW, &request, StatusCode::OK).await;
+    assert_eq!(preview["data"]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        row(&preview, "fixture-outside")["rates"],
+        rates("2.000000000000", "0.500000000000", "8.000000000000")
+    );
+    assert_eq!(row(&preview, "fixture-outside")["publication"], "ready");
+    let mut command = request.clone();
+    command["expected_revision"] = preview["data"]["revision"].clone();
+    let mut changed = command.clone();
+    changed["model"] = json!("fixture-no-cache");
+    f.send(PUBLISH, &changed, StatusCode::CONFLICT).await;
+    assert_eq!(
+        f.send(PUBLISH, &command, StatusCode::OK).await["data"]["published"],
+        1
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM relay_hosted.text_offers WHERE model='fixture-outside' AND (input_rate,cached_rate,output_rate)=(2,.5,8)")
+        .fetch_one(&f.boot).await.unwrap();
+    assert_eq!(rows, 1);
+    f.send(PREVIEW, &request, StatusCode::CONFLICT).await;
+    f.send(
+        PREVIEW,
+        &json!({"model":"fixture-alpha","publisher":"openai","discount_bps":0}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let missing = f
+        .send(
+            PREVIEW,
+            &json!({"model":"fixture-no-cache","discount_bps":0}),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(
+        row(&missing, "fixture-no-cache")["reason"],
+        "missing_cache_read"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn publisher_prices_save_atomically_without_enabling_new_models_or_replacing_notices() {
+    let f = pricing_fixture().await;
+    qualify_price_sources(&f).await;
     plan_alpha(&f).await;
     let command = json!({"publisher":"openai", "discount_bps":9500});
     let preview = f.post(PREVIEW, &command);
@@ -134,7 +430,8 @@ async fn publisher_price_drafts_are_exact_atomic_and_leave_publication_unchanged
     let alpha = rates("0.100000000000", "0.025000000000", "0.400000000000");
     let beta = rates("0.600000000000", "0.400000000000", "1.200000000000");
     assert_eq!(row(&preview, "fixture-alpha")["rates"], alpha);
-    assert_eq!(row(&preview, "fixture-alpha")["replaces_draft"], true);
+    assert_eq!(row(&preview, "fixture-alpha")["replaces_draft"], false);
+    assert_eq!(row(&preview, "fixture-alpha")["save_draft"], false);
     assert_eq!(row(&preview, "fixture-alpha")["below_cost"], true);
     assert_eq!(row(&preview, "fixture-alpha")["keeps_cache_read"], false);
     assert_eq!(row(&preview, "fixture-beta")["rates"], beta);
@@ -144,17 +441,16 @@ async fn publisher_price_drafts_are_exact_atomic_and_leave_publication_unchanged
         ("fixture-missing", "missing_reference"),
         ("fixture-expired", "missing_reference"),
         ("fixture-no-cache", "missing_cache_read"),
-        ("fixture-outside", "outside_pool"),
     ] {
         assert_eq!(row(&preview, model)["reason"], reason);
     }
     assert_eq!(snapshot(&f.boot, DRAFTS).await, drafts_before);
 
     f.send(
-        ALPHA,
+        FIRST,
         &manual(
-            "1",
-            rates("7.000000000000", "0.500000000000", "5.000000000000"),
+            "0",
+            rates("0.900000000000", "0.800000000000", "0.900000000000"),
         ),
         StatusCode::OK,
     )
@@ -179,8 +475,8 @@ async fn publisher_price_drafts_are_exact_atomic_and_leave_publication_unchanged
     sqlx::raw_sql(
         "CREATE FUNCTION relay_hosted.test_price_batch_rollback() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
-                IF NEW.model='fixture-beta' THEN
-                    IF NOT EXISTS(SELECT FROM relay_hosted.text_sale_reviews WHERE model='fixture-alpha' AND revision=3)
+                IF NEW.model='fixture-outside' THEN
+                    IF NOT EXISTS(SELECT FROM relay_hosted.text_sale_reviews WHERE model='fixture-beta' AND revision=1)
                         THEN RAISE EXCEPTION 'incomplete fixture order'; END IF;
                     RAISE EXCEPTION 'fixture rollback' USING ERRCODE='40001';
                 END IF;
@@ -198,24 +494,68 @@ async fn publisher_price_drafts_are_exact_atomic_and_leave_publication_unchanged
 
     let done = f.send(PATH, &saving, StatusCode::OK).await;
     assert_eq!(done["data"]["saved"], 2);
-    assert_eq!(snapshot(&f.boot, PUBLICATIONS).await, active_before);
+    let after = snapshot(&f.boot, PUBLICATIONS).await;
+    assert_eq!(after[1], active_before[1]);
+    assert_eq!(
+        snapshot(
+            &f.boot,
+            "SELECT jsonb_object_agg(o.model,relay_hosted.text_rates(o))
+        FROM relay_hosted.active_text_listings l JOIN relay_hosted.text_offers o USING(id)
+        WHERE o.model IN ('fixture-beta','fixture-outside')"
+        )
+        .await,
+        json!({"fixture-beta":beta})
+    );
     assert_eq!(
         snapshot(
             &f.boot,
             "SELECT jsonb_object_agg(model,rates) FROM relay_hosted.latest_text_sale_review"
         )
         .await,
-        json!({"fixture-alpha":alpha,"fixture-beta":beta})
+        json!({"fixture-alpha":rates("10.000000000000","0.400000000000","20.000000000000"),
+            "fixture-beta":beta,"fixture-outside":alpha})
     );
     f.send(PATH, &saving, StatusCode::CONFLICT).await;
     let unchanged = f.send(PREVIEW, &command, StatusCode::OK).await;
-    for (model, status) in [
-        ("fixture-alpha", "pending_change"),
-        ("fixture-beta", "supply_required"),
-    ] {
-        assert_eq!(row(&unchanged, model)["save_draft"], false);
-        assert_eq!(row(&unchanged, model)["publication"], status);
-    }
+    assert_eq!(
+        row(&unchanged, "fixture-alpha")["publication"],
+        "pending_change"
+    );
+    assert_eq!(row(&unchanged, "fixture-beta")["reason"], "unchanged");
+    assert_eq!(row(&unchanged, "fixture-outside")["save_draft"], false);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn publisher_preview_requires_an_affordable_source_across_all_context_bands() {
+    let f = pricing_fixture().await;
+    qualify_price_sources(&f).await;
+    let command = json!({"publisher":"openai", "discount_bps":9500});
+    let preview = f.send(PREVIEW, &command, StatusCode::OK).await;
+    assert_eq!(
+        row(&preview, "fixture-alpha")["publication"],
+        "supply_required"
+    );
+    assert_eq!(row(&preview, "fixture-outside")["publication"], "ready");
+    f.send(
+        FIRST,
+        &json!({
+            "operation_id":Uuid::new_v4(),"expected_revision":"0","action":"purchase_save",
+            "purchase_terms":{"input":"0.1","output":"0.25","cached":"0.01",
+                "bands":[{"after":500,"rates":{"output":"0.41"}}]}
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let changed = f.send(PREVIEW, &command, StatusCode::OK).await;
+    let outside = row(&changed, "fixture-outside");
+    assert_eq!(outside["publication"], "supply_required");
+    assert_eq!(outside["below_cost"], true);
+    assert_eq!(row(&changed, "fixture-beta")["publication"], "ready");
+    let before = snapshot(&f.boot, PUBLICATIONS).await;
+    f.send(PUBLISH, &batch_command(&preview), StatusCode::CONFLICT)
+        .await;
+    assert_eq!(snapshot(&f.boot, PUBLICATIONS).await, before);
 }
 
 #[tokio::test]
@@ -235,32 +575,18 @@ async fn publisher_price_publication_uses_the_owner_session_and_is_atomic() {
     .execute(&f.boot)
     .await
     .unwrap();
-    sqlx::raw_sql(
-        "WITH frames AS (
-             SELECT id,convert_to('ZHV1'||repeat(marker,32),'UTF8') AS ciphertext
-             FROM relay_hosted.installations CROSS JOIN (VALUES ('a'),('b')) AS v(marker)
-         )
-         INSERT INTO relay_hosted.vault_recovery_frames(installation_id,manifest_digest,ciphertext)
-         SELECT id,sha256(ciphertext),ciphertext FROM frames;
-         INSERT INTO relay_hosted.vault_bindings(installation_id,key_version,marker_digest)
-         SELECT installation_id,1,manifest_digest FROM relay_hosted.vault_recovery_frames
-         WHERE ciphertext=convert_to('ZHV1'||repeat('a',32),'UTF8');
-         INSERT INTO relay_hosted.connection_secret_slots
-         SELECT s.installation_id,i.source_id,'provider',i.provider_revision,gen_random_uuid(),f.manifest_digest
-         FROM relay_hosted.text_inventory i JOIN relay_hosted.service_control s ON i.scope_id=s.qualification_scope_ref
-         JOIN relay_hosted.vault_recovery_frames f ON f.installation_id=s.installation_id
-             AND f.ciphertext=convert_to('ZHV1'||repeat('b',32),'UTF8');
-         UPDATE relay_hosted.text_model_rules SET admitted=true WHERE model='fixture-outside';
-         UPDATE relay_hosted.reference_publishers SET publisher='openai' WHERE model='fixture-other';",
-    ).execute(&f.boot).await.unwrap();
+    qualify_price_sources(&f).await;
+    sqlx::query("UPDATE relay_hosted.reference_publishers SET publisher='openai' WHERE model='fixture-other'")
+        .execute(&f.boot)
+        .await
+        .unwrap();
 
     let beta = rates("0.600000000000", "0.400000000000", "1.200000000000");
-    f.send(BETA, &manual("0", beta.clone()), StatusCode::OK)
-        .await;
+    assert_eq!(fixture_save(&f, BETA, beta.clone()).await, "applied");
     let command = json!({"publisher":"openai", "discount_bps":9500});
     let preview = f.send(PREVIEW, &command, StatusCode::OK).await;
     for (model, state, save) in [
-        ("fixture-alpha", "pending_change", true),
+        ("fixture-alpha", "pending_change", false),
         ("fixture-beta", "ready", false),
         ("fixture-outside", "ready", true),
         ("fixture-other", "notice_required", true),

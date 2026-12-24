@@ -7,6 +7,7 @@ use sqlx::{
     postgres::{PgArguments, PgRow},
     query::QueryScalar,
 };
+use uuid::Uuid;
 
 type Query<'q, T = Value> = QueryScalar<'q, Postgres, Option<T>, PgArguments>;
 
@@ -39,6 +40,18 @@ impl<'a> OwnerProjection<'a> {
         bind: impl FnOnce(Query<'q>) -> Query<'q>,
     ) -> http::ResponseResult<Value> {
         self.fetch_scalar(statement, bind).await
+    }
+
+    pub(super) async fn source_response(
+        &self,
+        statement: &'static str,
+        source: Uuid,
+    ) -> http::ResponseResult {
+        let view = self.fetch(statement, |query| query.bind(source)).await?;
+        if view.get("source_id").is_none() {
+            return Err(http::not_found().await.into());
+        }
+        Ok(http::success(view))
     }
 
     pub(super) async fn fetch_scalar<'q, T: Send + Unpin>(

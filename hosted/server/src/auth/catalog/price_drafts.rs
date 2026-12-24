@@ -1,14 +1,18 @@
 use super::*;
-use crate::config::PublicPricing;
 use std::{collections::BTreeMap, time::SystemTime};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RequestDrafts {
+    #[serde(default)]
     publisher: String,
+    model: Option<String>,
     discount_bps: u16,
+    #[serde(default)]
+    include_catalog: bool,
     #[serde(default, deserialize_with = "supplied_revision")]
     expected_revision: Option<revision::Digest>,
+    timing: Option<publications::PriceTiming>,
 }
 
 fn supplied_revision<'de, D: serde::Deserializer<'de>>(
@@ -22,13 +26,23 @@ impl RequestDrafts {
         let publisher_char = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
         self.discount_bps <= 10_000
             && self.expected_revision.is_some() == revision_required
-            && (1..=64).contains(&self.publisher.len())
-            && self.publisher != "other"
-            && publisher_char(self.publisher.as_bytes()[0])
-            && self
-                .publisher
-                .bytes()
-                .all(|b| publisher_char(b) || b"-_".contains(&b))
+            && match &self.model {
+                Some(model) => {
+                    self.publisher.is_empty()
+                        && !self.include_catalog
+                        && self.discount_bps == 0
+                        && zenith_relay_core::is_hosted_model_id(model)
+                }
+                None => {
+                    (1..=64).contains(&self.publisher.len())
+                        && self.publisher != "other"
+                        && publisher_char(self.publisher.as_bytes()[0])
+                        && self
+                            .publisher
+                            .bytes()
+                            .all(|b| publisher_char(b) || b"-_".contains(&b))
+                }
+            }
     }
 }
 
@@ -50,11 +64,47 @@ struct Candidate {
     revision: String,
     admitted: bool,
     enabled: bool,
+    pool_access: PoolAccess,
     ready: bool,
     supply_ready: bool,
+    wire: String,
+    supplier_price: Option<SupplierPrice>,
     sale_rule: SaleRule,
-    purchase: Option<Prices>,
+    purchase_terms: Option<TextPriceTerms>,
+    effective_terms: Option<TextPriceTerms>,
     draft: Option<Prices>,
+}
+
+#[derive(Deserialize)]
+struct SupplierPrice {
+    available: bool,
+}
+
+// The group editor changes only the three base rates. A flat retail price
+// must still cover every purchase band, including retained cache-write rates.
+fn above_flat_price(
+    cost: &TextPriceTerms,
+    rates: Prices,
+    retained: Option<&TextPriceTerms>,
+) -> bool {
+    std::iter::once(cost)
+        .chain(cost.bands.iter().map(|b| &b.rates))
+        .any(|p| {
+            p.input.is_some_and(|r| r > rates.input)
+                || p.cached.is_some_and(|r| r > rates.cached)
+                || p.output.is_some_and(|r| r > rates.output)
+                || p.short
+                    .zip(retained.and_then(|v| v.short))
+                    .is_some_and(|(a, b)| a > b)
+                || p.long
+                    .zip(retained.and_then(|v| v.long))
+                    .is_some_and(|(a, b)| a > b)
+        })
+}
+
+#[derive(Deserialize)]
+struct PoolAccess {
+    enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +143,8 @@ struct Row {
 enum Outcome {
     Draft {
         rates: Prices,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        catalog_base: Option<bool>,
         replaces_draft: bool,
         below_cost: bool,
         keeps_cache_read: bool,
@@ -133,6 +185,7 @@ struct Change {
     save_draft: bool,
     publication: Option<Publish>,
     pending: Option<Uuid>,
+    increase: bool,
 }
 
 #[derive(Serialize)]
@@ -159,6 +212,7 @@ struct Plan {
 
 enum Failure {
     Invalid,
+    Past,
     Denied,
     Changed,
     Unavailable,
@@ -167,10 +221,11 @@ enum Failure {
 impl Failure {
     fn response(self) -> Response {
         match self {
+            Self::Past => publications::PRICE_TIME_PAST.response(),
             Self::Invalid => http::error(
                 StatusCode::BAD_REQUEST,
                 "invalid_price_drafts",
-                "Invalid publisher or discount.",
+                "Invalid pricing scope or discount.",
             ),
             Self::Denied => denied(),
             Self::Changed => http::error(
@@ -203,9 +258,8 @@ fn plan(
     inventory: Inventory,
     candidates: &[Candidate],
     publications: Publications,
-    pricing: &PublicPricing,
+    references: &RetailReferences<'_>,
     request: &RequestDrafts,
-    now: u64,
 ) -> Result<Plan, Failure> {
     if inventory.items.len() > 128 || candidates.len() > 128 || publications.items.len() > 160 {
         return Err(Failure::Unavailable);
@@ -223,18 +277,31 @@ fn plan(
     for item in inventory
         .items
         .into_iter()
-        .filter(|item| item.publisher.as_deref() == Some(request.publisher.as_str()))
+        .filter(|item| match &request.model {
+            Some(model) => item.model == *model,
+            None => item.publisher.as_deref() == Some(request.publisher.as_str()),
+        })
     {
         let candidates = by_model
             .get(item.model.as_str())
             .map_or(&[][..], Vec::as_slice);
+        let publication = published.get(&item.model);
+        // A default is for first publication only; it cannot replace any
+        // manual draft, markup review, or published revision.
+        if request.model.is_some()
+            && (publication.is_some()
+                || candidates
+                    .iter()
+                    .any(|rule| rule.draft.is_some() || rule.sale_rule.mode != "fixed"))
+        {
+            return Err(Failure::Changed);
+        }
         let outcome = match quote(
             &item.model,
             candidates,
-            published.get(&item.model),
-            pricing,
+            publication,
+            references,
             request.discount_bps,
-            now,
         )? {
             Ok((outcome, change)) => {
                 plan.changes.push(change);
@@ -255,11 +322,10 @@ fn quote(
     model: &str,
     candidates: &[&Candidate],
     published: Option<&Publication>,
-    pricing: &PublicPricing,
+    references: &RetailReferences<'_>,
     bps: u16,
-    now: u64,
 ) -> Result<Result<(Outcome, Change), Skip>, Failure> {
-    let Some(reference) = pricing.reference(model, now) else {
+    let Some(reference) = references.get(model) else {
         return Ok(Err(Skip::MissingReference));
     };
     // Prefer the admitted live anchor. Saving a sale review is model-wide,
@@ -288,10 +354,29 @@ fn quote(
         output: discounted(reference.output)?,
     };
     let fixed = basis.sale_rule.mode == "fixed";
-    let save_draft = !fixed || prior != Some(rates);
     let pending = published
         .and_then(|item| item.pending.as_ref())
         .map(|p| p.id);
+    let retained = basis.effective_terms.as_ref();
+    let mut affordable = false;
+    let mut below_cost = false;
+    for rule in candidates
+        .iter()
+        .filter(|rule| rule.admitted && rule.wire == basis.wire)
+    {
+        let Some(cost) = &rule.purchase_terms else {
+            continue;
+        };
+        if above_flat_price(cost, rates, retained) {
+            below_cost = true;
+        } else if rule
+            .supplier_price
+            .as_ref()
+            .is_some_and(|price| price.available)
+        {
+            affordable = true;
+        }
+    }
     let publication = if pending.is_some() {
         PublicationStatus::PendingChange
     } else if basis.enabled && effective == Some(rates) {
@@ -299,6 +384,8 @@ fn quote(
     } else if published.is_some_and(|item| rates.any_rate_above(item.rates)) {
         PublicationStatus::NoticeRequired
     } else if !basis.supply_ready
+        || !affordable
+        || retained.is_some_and(|terms| !terms.bands.is_empty())
         || candidates
             .iter()
             .any(|rule| rule.enabled && rule.id != basis.id)
@@ -307,13 +394,12 @@ fn quote(
     } else {
         PublicationStatus::Ready
     };
+    let save_draft = pending.is_none()
+        && (!basis.pool_access.enabled || basis.supply_ready)
+        && (!fixed || prior != Some(rates));
     if !save_draft && publication == PublicationStatus::AlreadyLive {
         return Ok(Err(Skip::Unchanged));
     }
-    let below_cost = candidates
-        .iter()
-        .filter(|rule| rule.admitted)
-        .any(|rule| rule.purchase.is_some_and(|cost| cost.any_rate_above(rates)));
     let publish = if publication == PublicationStatus::Ready {
         Some(Publish {
             head_revision: published
@@ -327,6 +413,7 @@ fn quote(
     Ok(Ok((
         Outcome::Draft {
             rates,
+            catalog_base: reference.source.is_none().then_some(true),
             replaces_draft: save_draft
                 && basis.draft.is_some()
                 && (!fixed || basis.draft != effective),
@@ -344,6 +431,9 @@ fn quote(
             save_draft,
             publication: publish,
             pending,
+            increase: basis.enabled
+                && basis.pool_access.enabled
+                && publication == PublicationStatus::NoticeRequired,
         },
     )))
 }
@@ -373,14 +463,8 @@ async fn load<'e>(
     else {
         return Err(Failure::Denied);
     };
-    plan(
-        inventory,
-        &candidates,
-        publications,
-        &s.public_pricing,
-        request,
-        now_s()?,
-    )
+    let references = RetailReferences::snapshot(s, request.include_catalog, now_s()?);
+    plan(inventory, &candidates, publications, &references, request)
 }
 
 fn preview_revision(
@@ -391,11 +475,15 @@ fn preview_revision(
 ) -> Result<String, Failure> {
     let admin = s.auth.as_ref().ok_or(Failure::Denied)?;
     let mut signed = hmac::Context::with_key(&admin.key);
-    signed.update(b"model-price-drafts-v2");
+    signed.update(b"model-price-drafts-v3");
+    if request.include_catalog {
+        signed.update(b":reviewed-catalog");
+    }
     signed.update(tag.as_ref());
     signed.update(
         &serde_json::to_vec(&(
             &request.publisher,
+            &request.model,
             request.discount_bps,
             &plan.rows,
             &plan.changes,
@@ -437,21 +525,32 @@ async fn apply(s: &App, tag: &hmac::Tag, request: &RequestDrafts) -> Result<Valu
     if changes.is_empty() {
         return Err(Failure::Changed);
     }
+    let timing = request
+        .timing
+        .as_ref()
+        .map(publications::PriceTiming::values);
     let writes = changes.iter().map(|change| json!({
         "model": change.model, "item": change.item, "op": Uuid::new_v4(), "revision": change.revision, "rates": change.rates,
+        "timed": timing.is_some() && change.increase,
     })).collect::<Vec<_>>();
     let outcomes: Vec<String> = sqlx::query_scalar(
-        "SELECT relay_hosted.change_text_rule($1,$2,item,op,revision,'save',rates,NULL,NULL,NULL,NULL,NULL,NULL)
+        "SELECT CASE WHEN timed THEN relay_hosted.choose_catalog_price($1,$2,item,op,revision,rates,NULL,NULL,$4,$5,'save')
+           ELSE relay_hosted.change_catalog_price($1,$2,item,op,revision,'save',rates) END
          FROM (SELECT * FROM jsonb_to_recordset($3)
-             AS changes(model text,item uuid,op uuid,revision bigint,rates jsonb) ORDER BY model COLLATE \"C\") batch",
+             AS changes(model text,item uuid,op uuid,revision bigint,rates jsonb,timed boolean) ORDER BY model COLLATE \"C\") batch",
     )
     .bind(&s.origin)
     .bind(tag.as_ref())
     .bind(json!(writes))
+    .bind(timing.and_then(|(time, _)| time))
+    .bind(timing.map(|(_, notify)| notify))
     .fetch_all(&mut *tx)
     .await?;
     if outcomes.iter().any(|result| result == "denied") {
         return Err(Failure::Denied);
+    }
+    if outcomes.iter().any(|result| result == "past") {
+        return Err(Failure::Past);
     }
     let now = now_s()?;
     if outcomes.len() != changes.len()
@@ -556,7 +655,11 @@ async fn handle(s: App, query: Option<String>, req: Request, operation: Operatio
     let revision_required = !matches!(operation, Operation::Preview);
     let Some(request) = crate::setup::credential::<RequestDrafts>(req)
         .await
-        .filter(|request| request.valid(revision_required))
+        .filter(|request| {
+            request.valid(revision_required)
+                && (request.timing.is_none() || matches!(operation, Operation::Save))
+                && !(request.include_catalog && matches!(operation, Operation::Publish))
+        })
     else {
         return Failure::Invalid.response();
     };

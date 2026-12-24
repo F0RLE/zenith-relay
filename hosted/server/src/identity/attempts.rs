@@ -19,10 +19,14 @@ const MAX_EXCHANGES: usize = 4;
 const RETRY_SOON: Duration = Duration::from_secs(1);
 type Browser = [u8; 32];
 
-pub(crate) struct Pending<T> {
-    state: Token,
+pub(crate) struct OidcExchange {
     pub nonce: Nonce,
     pub verifier: PkceCodeVerifier,
+}
+
+pub(crate) struct Pending<T, P> {
+    state: Token,
+    pub proof: P,
     pub fence: Fence,
     pub context: T,
     pub review_only: bool,
@@ -74,19 +78,19 @@ impl Fence {
     }
 }
 
-struct Book<T> {
+struct Book<T, P> {
     starts: VecDeque<(Instant, Browser)>,
     preparing: HashMap<Browser, bool>,
-    pending: HashMap<Browser, Pending<T>>,
+    pending: HashMap<Browser, Pending<T, P>>,
     live: HashMap<Browser, (Instant, watch::Sender<()>)>,
 }
 
-pub(crate) struct Attempts<T> {
-    book: Mutex<Book<T>>,
+pub(crate) struct Attempts<T, P = OidcExchange> {
+    book: Mutex<Book<T, P>>,
     exchanges: Semaphore,
 }
 
-impl<T> Default for Attempts<T> {
+impl<T, P> Default for Attempts<T, P> {
     fn default() -> Self {
         Self {
             book: Mutex::new(Book {
@@ -100,19 +104,18 @@ impl<T> Default for Attempts<T> {
     }
 }
 
-pub(crate) struct Start<'a, T> {
-    book: &'a Mutex<Book<T>>,
+pub(crate) struct Start<'a, T, P = OidcExchange> {
+    book: &'a Mutex<Book<T, P>>,
     pub cookie: Token,
     until: Instant,
 }
 
-impl<T> Start<'_, T> {
+impl<T, P> Start<'_, T, P> {
     pub fn issue(
         &self,
         now: impl FnOnce() -> Instant,
         state: Token,
-        nonce: Nonce,
-        verifier: PkceCodeVerifier,
+        proof: P,
         context: T,
         review_only: bool,
     ) -> bool {
@@ -127,8 +130,7 @@ impl<T> Start<'_, T> {
             *self.cookie,
             Pending {
                 state,
-                nonce,
-                verifier,
+                proof,
                 fence: Fence {
                     until: self.until,
                     cancelled,
@@ -141,7 +143,7 @@ impl<T> Start<'_, T> {
     }
 }
 
-impl<T> Drop for Start<'_, T> {
+impl<T, P> Drop for Start<'_, T, P> {
     fn drop(&mut self) {
         self.book.lock().unwrap().preparing.remove(&*self.cookie);
     }
@@ -152,13 +154,15 @@ pub(crate) enum ClaimError {
     Busy { review_only: bool },
 }
 
-impl<T> Attempts<T> {
+type Claim<'a, T, P> = Result<(Pending<T, P>, Option<SemaphorePermit<'a>>), ClaimError>;
+
+impl<T, P> Attempts<T, P> {
     pub fn start(
         &self,
         previous: Option<Token>,
         fresh: Token,
         now: impl FnOnce() -> Instant,
-    ) -> Result<Start<'_, T>, Duration> {
+    ) -> Result<Start<'_, T, P>, Duration> {
         let mut book = self.book.lock().unwrap();
         let now = now();
         while book.starts.front().is_some_and(|(at, _)| *at + LIFE <= now) {
@@ -201,7 +205,7 @@ impl<T> Attempts<T> {
         state: &Token,
         exchange: bool,
         now: impl FnOnce() -> Instant,
-    ) -> Result<(Pending<T>, Option<SemaphorePermit<'_>>), ClaimError> {
+    ) -> Claim<'_, T, P> {
         self.claim_matching(cookie, state, exchange, |_| true, now)
     }
 
@@ -212,7 +216,7 @@ impl<T> Attempts<T> {
         exchange: bool,
         matches_context: impl FnOnce(&T) -> bool,
         now: impl FnOnce() -> Instant,
-    ) -> Result<(Pending<T>, Option<SemaphorePermit<'_>>), ClaimError> {
+    ) -> Claim<'_, T, P> {
         let mut book = self.book.lock().unwrap();
         let now = now();
         let Some(pending) = book

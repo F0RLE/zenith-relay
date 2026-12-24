@@ -50,8 +50,10 @@ fn cancelling_the_owner_attempt_invalidates_its_unconsumed_finish_ticket() {
         assert!(start.issue(
             Instant::now,
             token(n + 2),
-            Nonce::new("fixture".into()),
-            oidc::PkceCodeVerifier::new("fixture".into()),
+            attempts::OidcExchange {
+                nonce: Nonce::new("fixture".into()),
+                verifier: oidc::PkceCodeVerifier::new("fixture".into()),
+            },
             flow,
             false,
         ));
@@ -218,7 +220,7 @@ async fn linked_owner_methods_share_totp_and_recovery_policy() {
         .unwrap();
         let mut browser = Command::new("bun")
             .current_dir(&web)
-            .args(["tests/owner-passkey.mjs", &origin])
+            .args(["tests/integration/owner-passkey.mjs", &origin])
             .arg(code)
             .arg("owner-federation")
             .spawn()

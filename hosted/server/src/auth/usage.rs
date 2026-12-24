@@ -1,5 +1,8 @@
 use super::*;
-use axum::extract::{Path, RawQuery};
+use axum::{
+    Extension,
+    extract::{Path, RawQuery},
+};
 use serde::Deserialize;
 use serde_json::Value;
 use url::form_urlencoded;
@@ -23,16 +26,21 @@ struct Filter {
     severity: Option<String>,
     code: Option<String>,
     before: Option<Uuid>,
+    issues: Option<bool>,
 }
 
 pub(super) fn page_target(target: &str) -> bool {
     if matches!(
         target,
         super::service::SETUP_PAGE
+            | super::service::SERVICE_PAGE
             | super::PROFILE_PAGE
             | "/admin/referrals"
+            | "/admin/economics"
             | "/admin/models"
             | "/admin/pools?tab=models"
+            | "/admin/overview?tab=workers"
+            | "/admin/pools?tab=workers"
             | "/admin/connections"
             | "/admin/connections?tab=accounts"
             | "/admin/connections?tab=api"
@@ -66,6 +74,7 @@ pub(super) fn page_target(target: &str) -> bool {
             }
             tab = true;
         } else if name == "before"
+            || name == "issues"
             || value.is_empty()
             || !value
                 .bytes()
@@ -155,34 +164,104 @@ pub(super) async fn errors(
 async fn list(s: &App, h: &HeaderMap, raw: Option<String>, errors: bool) -> http::ResponseResult {
     let owner = OwnerProjection::new(s, h)?;
     let f = http::parse_bounded_query::<Filter>(raw.as_deref(), 1024).map_err(|_| invalid())?;
+    if f.issues.is_some() {
+        return Err(invalid().into());
+    }
+    read(owner, f, errors, false).await
+}
+
+pub(super) async fn export(
+    State(s): State<App>,
+    h: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> http::ResponseResult {
+    let owner = OwnerProjection::new(&s, &h)?;
+    let f = http::parse_bounded_query::<Filter>(raw.as_deref(), 1024).map_err(|_| invalid())?;
+    if f.before.is_some() {
+        return Err(invalid().into());
+    }
+    let issues = f.issues.unwrap_or(false);
+    read(owner, f, issues, true).await
+}
+
+async fn read(
+    owner: OwnerProjection<'_>,
+    f: Filter,
+    errors: bool,
+    export: bool,
+) -> http::ResponseResult {
+    let _slot = if export {
+        authorize_usage(&owner).await?;
+        Some(http::usage_export::permit(None, http::usage_export::Format::Json).await?)
+    } else {
+        None
+    };
+    let statement = if export {
+        db::current_installation_query!(closed
+            "relay_hosted.owner_request_export($1,$4,$5,$6,$7,
+                ROW($8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)::relay_hosted.owner_request_filter,$19)")
+    } else {
+        db::current_installation_query!(closed
+            "relay_hosted.owner_request_page($1,$4,$5,$6,$7,
+                ROW($8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)::relay_hosted.owner_request_filter,$19,$20)")
+    };
     let view = owner
-        .fetch(
-            db::current_installation_query!(closed
-                "relay_hosted.owner_request_page($1,$4,$5,$6,$7,
-                ROW($8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)::relay_hosted.owner_request_filter,$19,$20)"
-            ),
-            |query| {
-                query
-                    .bind(f.hours)
-                    .bind(f.from_ms)
-                    .bind(f.to_ms)
-                    .bind(f.model)
-                    .bind(f.workspace_id)
-                    .bind(f.key_id)
-                    .bind(f.source_id)
-                    .bind(f.execution)
-                    .bind(f.accounting)
-                    .bind(f.stage)
-                    .bind(f.origin)
-                    .bind(f.category)
-                    .bind(f.severity)
-                    .bind(f.code)
-                    .bind(f.before)
-                    .bind(errors)
-            },
+        .fetch(statement, |query| {
+            let query = query
+                .bind(f.hours)
+                .bind(f.from_ms)
+                .bind(f.to_ms)
+                .bind(f.model)
+                .bind(f.workspace_id)
+                .bind(f.key_id)
+                .bind(f.source_id)
+                .bind(f.execution)
+                .bind(f.accounting)
+                .bind(f.stage)
+                .bind(f.origin)
+                .bind(f.category)
+                .bind(f.severity)
+                .bind(&f.code);
+            if export {
+                query.bind(errors)
+            } else {
+                query.bind(f.before).bind(errors)
+            }
+        })
+        .await?;
+    if export && view.get("error").is_none() {
+        return http::usage_export::response(view, true);
+    }
+    if view["error"].as_str() == Some("report_too_large") {
+        return Err(http::usage_export::too_large().into());
+    }
+    Ok(respond(view).await)
+}
+
+async fn check_updates(s: &App, h: &HeaderMap) -> http::ResponseResult<()> {
+    authorize_usage(&OwnerProjection::new(s, h)?).await
+}
+
+async fn authorize_usage(owner: &OwnerProjection<'_>) -> http::ResponseResult<()> {
+    owner
+        .fetch_scalar::<bool>(
+            db::current_installation_query!(closed "relay_hosted.owner_usage_signal($1,$4)"),
+            std::convert::identity,
         )
         .await?;
-    Ok(respond(view).await)
+    Ok(())
+}
+
+pub(super) async fn updates(
+    State(s): State<App>,
+    Extension(updates): Extension<Arc<http::UsageUpdates>>,
+    h: HeaderMap,
+) -> http::ResponseResult {
+    check_updates(&s, &h).await?;
+    updates.response(None, move || {
+        let (s, h) = (s.clone(), h.clone());
+        async move { check_updates(&s, &h).await }
+    })
 }
 
 pub(super) async fn detail(
@@ -239,6 +318,8 @@ mod tests {
         );
         assert!(after_sign_in(&format!("{query}&return=%2Fadmin%2Fusage")).is_none());
         for target in [
+            "/admin/overview?tab=workers",
+            "/admin/pools?tab=workers",
             "/admin/connections",
             "/admin/connections?tab=accounts",
             "/admin/connections?tab=api",
@@ -264,6 +345,7 @@ mod tests {
             "/admin/referrals?unexpected=value",
             "/admin/models?unexpected=value",
             "/admin/pools?tab=models&unexpected=value",
+            "/admin/overview?tab=workers&unexpected=value",
             "/admin/pools?tab=models&tab=members",
             "/admin/connections?tab=api&tab=trash",
             "/admin/connections?tab=accounts&next=//other.example",

@@ -77,19 +77,15 @@ fn invalid() -> Response {
 
 pub(super) async fn read(
     State(s): State<App>,
-    Path(id): Path<Uuid>,
+    http::PathId(id): http::PathId,
     h: HeaderMap,
 ) -> http::ResponseResult {
-    let view = OwnerProjection::new(&s, &h)?
-        .fetch(
+    OwnerProjection::new(&s, &h)?
+        .source_response(
             db::current_installation_query!(closed "relay_hosted.owner_purchase_limit($1,$4,$5)"),
-            |query| query.bind(id),
+            id,
         )
-        .await?;
-    if view.get("source_id").is_none() {
-        return Err(http::not_found().await.into());
-    }
-    Ok(http::success(view))
+        .await
 }
 
 pub(super) async fn change(State(s): State<App>, Path(id): Path<String>, req: Request) -> Response {

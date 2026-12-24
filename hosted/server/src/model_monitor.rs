@@ -6,6 +6,7 @@ use sqlx::{PgPool, types::Json};
 use std::{collections::HashSet, net::SocketAddr, time::Duration};
 use uuid::Uuid;
 
+const MAX_TARGETS: usize = 128;
 const CAPACITY: usize = 64;
 const SLOT_SECONDS: i64 = 1800;
 
@@ -57,7 +58,7 @@ async fn collect_slots(
     .await
     .map_err(|_| "model monitor targets unavailable or over capacity")?;
     let mut unique = HashSet::new();
-    if targets.items.len() > CAPACITY
+    if targets.items.len() > MAX_TARGETS
         || targets.items.iter().any(|t| {
             t.publication_id.is_nil() || t.published_at_ms < 0 || !unique.insert(t.publication_id)
         })
@@ -75,10 +76,10 @@ async fn collect_slots(
             .filter(|t| t.published_at_ms <= slot * 1000)
             .map(|t| t.publication_id)
             .collect();
-        if ids.is_empty() {
-            continue;
+        let mut states = Vec::with_capacity(ids.len());
+        for batch in ids.chunks(CAPACITY) {
+            states.extend(transport.read_slot(slot, batch).await?);
         }
-        let states = transport.read_slot(slot, &ids).await?;
         for (id, state) in ids.into_iter().zip(states) {
             let Some(state) = state else {
                 summary.unobserved += 1;

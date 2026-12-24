@@ -8,6 +8,8 @@ use uuid::Uuid;
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Save { title: String, message: String },
+    Amend { title: String, message: String },
+    Retract {},
     Publish {},
     Discard {},
 }
@@ -37,7 +39,8 @@ impl Change {
             return None;
         }
         match &mut command.command {
-            Action::Save { title, message } => {
+            Action::Amend { .. } if command.expected_revision == 0 => return None,
+            Action::Save { title, message } | Action::Amend { title, message } => {
                 *title = plain(title, 120, false)?.into();
                 *message = plain(message, 4000, true)?.into();
             }
@@ -50,6 +53,8 @@ impl Change {
     async fn apply(&self, s: &App, tag: &hmac::Tag) -> sqlx::Result<String> {
         let (verb, title, message) = match &self.command.command {
             Action::Save { title, message } => ("save", Some(title), Some(message)),
+            Action::Amend { title, message } => ("amend", Some(title), Some(message)),
+            Action::Retract {} => ("retract", None, None),
             Action::Publish {} => ("publish", None, None),
             Action::Discard {} => ("discard", None, None),
         };
@@ -93,6 +98,32 @@ pub(super) async fn list(State(s): State<App>, headers: HeaderMap) -> Response {
         None,
     )
     .await
+}
+
+pub(super) async fn inbox(State(s): State<App>, headers: HeaderMap) -> Response {
+    owner_projection(
+        &s,
+        &headers,
+        db::current_installation_query!(closed "relay_hosted.owner_inbox_notices($1,$4)"),
+        None,
+    )
+    .await
+}
+
+pub(super) async fn mark_inbox(State(s): State<App>, req: Request) -> http::ResponseResult {
+    let (tag, selection) = confirmation::prepare_closed_change(&s, req, |req| async {
+        crate::notifications::selection(req)
+            .await
+            .ok_or_else(crate::notifications::invalid)
+    })
+    .await?;
+    let result = sqlx::query_scalar("SELECT relay_hosted.read_owner_inbox_notices($1,$2,$3)")
+        .bind(&s.origin)
+        .bind(tag.as_ref())
+        .bind(selection.ids)
+        .fetch_one(&s.pool)
+        .await;
+    Ok(crate::notifications::mark_response(result, denied).await)
 }
 
 pub(super) async fn change(
@@ -141,6 +172,8 @@ mod tests {
             json!({"action":"save","title":"valid","message":"valid","recipient":"irrelevant"}),
             json!({"action":"publish","title":"never published directly"}),
             json!({"action":"discard","workspace":"not a caller field"}),
+            json!({"action":"amend","title":"no body"}),
+            json!({"action":"retract","message":"not allowed"}),
         ] {
             assert!(
                 serde_json::from_value::<Command>(json!({

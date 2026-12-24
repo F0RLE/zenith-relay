@@ -17,7 +17,20 @@ use uuid::Uuid;
 pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/api/hosted/v1/account", get(read))
+        .route("/api/hosted/v1/account/setup", get(first_setup))
         .route("/api/hosted/v1/account/profile", patch(update))
+}
+
+async fn first_setup(State(s): State<App>, headers: HeaderMap) -> http::ResponseResult {
+    let auth = credential(&s, &headers, false)?;
+    let state: serde_json::Value = auth
+        .closed_read(
+            &s.pool,
+            db::current_installation_query!(closed "relay_hosted.customer_first_setup($1,$4,$5,$6)"),
+            std::convert::identity,
+        )
+        .await?;
+    Ok(http::success(state))
 }
 
 #[derive(sqlx::FromRow)]
@@ -28,7 +41,9 @@ struct Account {
     refund_reserved: i64,
     mode: String,
     display_name: Option<String>,
+    email_name: Option<String>,
     login_method: Option<String>,
+    api_enabled: bool,
 }
 
 async fn read(State(s): State<App>, headers: HeaderMap) -> Response {
@@ -40,7 +55,10 @@ async fn read(State(s): State<App>, headers: HeaderMap) -> Response {
     }
     let auth = CustomerCredential::new(&s.origin, c, &token);
     let result = auth
-        .query_as::<Account>("SELECT * FROM relay_hosted.customer_account_snapshot($1,$2,$3,$4)")
+        .query_as::<Account>(
+            "SELECT a.*,relay_hosted.customer_api_enabled($1) AS api_enabled \
+             FROM relay_hosted.customer_account_snapshot($1,$2,$3,$4) a",
+        )
         .fetch_optional(&s.pool)
         .await;
     match result {
@@ -48,8 +66,10 @@ async fn read(State(s): State<App>, headers: HeaderMap) -> Response {
             "workspace_id": a.workspace_id,
             "csrf_token": hex::encode(c.tag(b"customer-csrf-v1", &token)),
             "service_mode": a.mode,
+            "api_enabled": a.api_enabled,
             "owner_session_active": owner_session_active(&s, &headers).await,
             "display_name": a.display_name,
+            "email_name": a.email_name,
             "password_reset_url": c.password_reset_url(a.login_method.as_deref()),
             "wallet": {
                 "currency": "USD", "precision": 6,
@@ -70,7 +90,7 @@ struct ProfileUpdate {
     display_name: String,
 }
 
-fn display_name(raw: &str) -> Result<Option<&str>, ()> {
+pub(super) fn display_name(raw: &str) -> Result<Option<&str>, ()> {
     if raw.chars().any(|c| {
         c.is_control()
             || matches!(
@@ -85,6 +105,17 @@ fn display_name(raw: &str) -> Result<Option<&str>, ()> {
         return Err(());
     }
     Ok((!name.is_empty()).then_some(name))
+}
+
+pub(super) fn email_display_name(email: &str) -> Option<&str> {
+    let (name, domain) = email.split_once('@')?;
+    if domain.is_empty()
+        || domain.contains('@')
+        || email.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    display_name(name).ok().flatten()
 }
 
 async fn update(State(s): State<App>, request: Request) -> Response {

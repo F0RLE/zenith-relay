@@ -18,8 +18,10 @@ async fn verified_callback(app: &App, method: Method) -> HeaderMap {
     assert!(start.issue(
         Instant::now,
         state.clone(),
-        Nonce::new("fixture".into()),
-        oidc::PkceCodeVerifier::new("fixture".into()),
+        attempts::OidcExchange {
+            nonce: Nonce::new("fixture".into()),
+            verifier: oidc::PkceCodeVerifier::new("fixture".into()),
+        },
         Flow {
             method,
             intent: Intent::SignIn(login, "/admin/overview".into()),

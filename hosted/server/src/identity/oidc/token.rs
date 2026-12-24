@@ -4,9 +4,10 @@ use jsonwebtoken::{
     jwk::{AlgorithmParameters, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse},
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -25,10 +26,52 @@ struct Claims {
     nbf: Option<u64>,
     nonce: Option<String>,
     azp: Option<String>,
-    // These claims are required only for linking the configured email method.
+    name: Option<Value>,
     email: Option<Value>,
     email_verified: Option<Value>,
     auth_time: Option<Value>,
+}
+
+impl Claims {
+    fn verified_email(&self) -> Option<&str> {
+        if self.email_verified.as_ref()?.as_bool()? {
+            self.email.as_ref()?.as_str()
+        } else {
+            None
+        }
+    }
+}
+
+pub(in crate::identity) struct VerifiedIdentity {
+    pub subject: Zeroizing<String>,
+    pub profile_name: Option<String>,
+    pub email_name: Option<String>,
+}
+
+pub(super) fn read_rsa_keys(body: &[u8]) -> Result<JwkSet, Failure> {
+    use Failure::Unavailable;
+    #[derive(Deserialize)]
+    struct KeySet<'a> {
+        #[serde(borrow)]
+        keys: Vec<&'a RawValue>,
+    }
+    #[derive(Deserialize)]
+    struct KeyType {
+        kty: String,
+    }
+    let set: KeySet<'_> = serde_json::from_slice(body).map_err(|_| Unavailable)?;
+    if set.keys.is_empty() || set.keys.len() > 32 {
+        return Err(Unavailable);
+    }
+    let mut keys = Vec::new();
+    for raw in set.keys {
+        let kind: KeyType = serde_json::from_str(raw.get()).map_err(|_| Unavailable)?;
+        // Providers may advertise curves the verifier cannot deserialize.
+        if kind.kty == "RSA" {
+            keys.push(serde_json::from_str(raw.get()).map_err(|_| Unavailable)?);
+        }
+    }
+    Ok(JwkSet { keys })
 }
 
 #[cfg(test)]
@@ -39,17 +82,18 @@ fn subject(
     client: &str,
     nonce: &str,
 ) -> Result<String, Failure> {
-    subject_with_nonce(token, keys, &[issuer], client, Some(nonce), None)
+    verify_identity(token, keys, &[issuer], client, Some(nonce), None)
+        .map(|proof| proof.subject.to_string())
 }
 
-pub(super) fn subject_with_nonce(
+pub(super) fn verify_identity(
     token: &str,
     keys: &JwkSet,
     issuers: &[&str],
     client: &str,
     nonce: Option<&str>,
     email_since: Option<u64>,
-) -> Result<String, Failure> {
+) -> Result<VerifiedIdentity, Failure> {
     use Failure::Denied;
     let header = decode_header(token).map_err(|_| Denied)?;
     if header.alg != Algorithm::RS256 || header.crit.as_ref().is_some_and(|v| !v.is_empty()) {
@@ -109,12 +153,9 @@ pub(super) fn subject_with_nonce(
                 .is_some_and(|actual| bool::from(actual.as_bytes().ct_eq(expected.as_bytes())))
         })
         || email_since.is_some_and(|since| {
-            claims.email_verified.as_ref().and_then(Value::as_bool) != Some(true)
-                || !claims
-                    .email
-                    .as_ref()
-                    .and_then(Value::as_str)
-                    .is_some_and(|email| !email.trim().is_empty())
+            !claims
+                .verified_email()
+                .is_some_and(|email| !email.trim().is_empty())
                 || !claims
                     .auth_time
                     .as_ref()
@@ -131,7 +172,21 @@ pub(super) fn subject_with_nonce(
     {
         return Err(Denied);
     }
-    Ok(claims.sub)
+    let profile_name = claims
+        .name
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(|name| super::super::account::display_name(name).ok().flatten())
+        .map(str::to_owned);
+    let email_name = claims
+        .verified_email()
+        .and_then(super::super::account::email_display_name)
+        .map(str::to_owned);
+    Ok(VerifiedIdentity {
+        subject: Zeroizing::new(claims.sub),
+        profile_name,
+        email_name,
+    })
 }
 
 #[cfg(test)]

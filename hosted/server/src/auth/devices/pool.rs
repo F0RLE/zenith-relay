@@ -1,5 +1,4 @@
 use super::*;
-use axum::extract::Path;
 use zenith_relay_hosted_device::PoolChange;
 
 pub(in crate::auth) async fn connections(
@@ -44,7 +43,7 @@ pub(in crate::auth) async fn prepare(State(s): State<App>, req: Request) -> Resp
 
 pub(in crate::auth) async fn review(
     State(s): State<App>,
-    Path(op): Path<Uuid>,
+    http::PathId(op): http::PathId,
     headers: HeaderMap,
 ) -> http::ResponseResult {
     let review = OwnerProjection::new(&s, &headers)?

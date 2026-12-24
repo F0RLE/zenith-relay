@@ -22,7 +22,8 @@ WITH items AS (
     RETURNING id,scope_id,model
 ), purchase AS (
     INSERT INTO relay_hosted.text_purchase_rates(item,revision,input_rate,cached_rate,output_rate)
-    SELECT id,1,.2,.01,.25 FROM items WHERE model IN ('fixture-alpha','fixture-beta','fixture-outside','fixture-other')
+    SELECT id,1,CASE WHEN model='fixture-outside' THEN .1 ELSE .2 END,.01,.25
+    FROM items WHERE model IN ('fixture-alpha','fixture-beta','fixture-outside','fixture-other')
     RETURNING item,revision
 )
 INSERT INTO relay_hosted.text_model_rules(id,scope_id,model,admitted,purchase_revision)

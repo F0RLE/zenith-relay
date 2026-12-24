@@ -7,6 +7,7 @@ struct Facts {
     mode: String,
     revision: i64,
     observed_at_ms: i64,
+    runtime_workspace: bool,
     scope_checked_at_ms: Option<i64>,
     scope_valid_until_ms: Option<i64>,
     scope_binding_matches: bool,
@@ -63,6 +64,17 @@ pub(in crate::auth) async fn read(
         )
         .await?;
     let stamp = facts.observed_at_ms;
+    if facts.runtime_workspace {
+        return Ok(http::success(json!({
+            "mode": facts.mode,
+            "revision": facts.revision.to_string(),
+            "schema_version": db::schema_version(),
+            "observed_at_ms": stamp,
+            "identity_configured": customer.is_some(),
+            "runtime_workspace": true,
+            "checks": [],
+        })));
+    }
     let mut scope = if customer.is_none() {
         Check::new("test_access", "not_configured", "identity_missing")
     } else if !facts.scope_binding_matches {

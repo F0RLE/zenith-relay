@@ -256,8 +256,10 @@ fn authorize(
     if !start.issue(
         Instant::now,
         state,
-        nonce.unwrap_or_else(Nonce::new_random),
-        verifier,
+        attempts::OidcExchange {
+            nonce: nonce.unwrap_or_else(Nonce::new_random),
+            verifier,
+        },
         Flow {
             method: p.method,
             intent,
@@ -311,10 +313,10 @@ async fn callback(
     let Some(code) = code else {
         return failure();
     };
-    let nonce = p.method.uses_nonce().then_some(pending.nonce);
+    let nonce = p.method.uses_nonce().then_some(pending.proof.nonce);
     let Some(Ok(subject)) = pending
         .fence
-        .run(p.wire.subject(&code, pending.verifier, nonce))
+        .run(p.wire.subject(&code, pending.proof.verifier, nonce))
         .await
     else {
         return failure();

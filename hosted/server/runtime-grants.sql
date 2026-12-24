@@ -1,5 +1,11 @@
 REVOKE EXECUTE ON FUNCTION relay_hosted.customer_request_history(text,uuid,bytea,bytea,text,integer,uuid,uuid),
     relay_hosted.quote_checkout_terms(text,uuid,bytea,bytea,uuid,bigint) FROM :"runtime_role";
+GRANT EXECUTE ON FUNCTION relay_hosted.owner_source_probe(text,bytea,uuid),
+    relay_hosted.save_source_probe(text,bytea,uuid,bigint,integer) TO :"runtime_role";
+REVOKE EXECUTE ON FUNCTION relay_hosted.economics_totals(text,bytea,date) FROM :"runtime_role";
+GRANT EXECUTE ON FUNCTION relay_hosted.owner_economics(text,bytea,date),relay_hosted.owner_tariff_impact(text,bytea,uuid),
+    relay_hosted.record_subscription_expense(text,bytea,uuid,date,bigint,uuid,boolean),
+    relay_hosted.record_subscription_expense(text,bytea,uuid,date,bigint) TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION relay_hosted.owner_login_context(text),
     relay_hosted.owner_verifier(text,uuid,bytea,bigint,bigint),
     relay_hosted.complete_first_owner_login(text,bytea,bytea),
@@ -24,11 +30,12 @@ GRANT EXECUTE ON FUNCTION relay_hosted.owner_identity_login_context(text,text,by
     relay_hosted.change_owner_identity_link(text,bytea,uuid,text,bytea,bytea,uuid,bigint)
     TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION
-    relay_hosted.change_source_serving(text,bytea,uuid,uuid,bigint,text,bytea,bigint,bigint,boolean,boolean,bigint,boolean),
+    relay_hosted.change_source_serving(text,bytea,uuid,uuid,bigint,text,boolean),
     relay_hosted.owner_member_models(text,bytea,uuid),
     relay_hosted.change_member_models(text,bytea,uuid,uuid,uuid,bigint,bigint,jsonb),
     relay_hosted.owner_pool_rotation(text,bytea),
-    relay_hosted.change_pool_rotation(text,bytea,uuid,uuid,text,text,uuid[])
+    relay_hosted.change_pool_rotation(text,bytea,uuid,uuid,text,text,uuid[]),
+    relay_hosted.change_pool_rotation(text,bytea,uuid,uuid,text,text,uuid[],jsonb)
     TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION relay_hosted.owner_operations_status(text,bytea),
     relay_hosted.owner_operations_events(text,bytea,bigint),
@@ -42,30 +49,42 @@ GRANT EXECUTE ON FUNCTION relay_hosted.owner_diagnostic_captures(text,bytea,uuid
     relay_hosted.sweep_diagnostic_capture(),relay_hosted.prune_diagnostic_captures(),
     relay_hosted.prune_capture_events(),relay_hosted.reset_owner_browser_sessions(text) TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION relay_hosted.customer_login_context(text,uuid,bytea,bigint,bigint,boolean),
+    relay_hosted.customer_registration_open(text,uuid,bytea),
     relay_hosted.customer_binding_matches(uuid,text,text,bytea),
     relay_hosted.finish_customer_login(text,uuid,text,text,bytea,bytea,bigint,bigint,bytea,uuid,boolean,uuid,integer,bytea),
-    relay_hosted.complete_customer_proof(text,uuid,text,text,bytea,bytea,text,bigint,bigint,bytea,uuid,boolean,uuid,integer,bytea),
+    relay_hosted.complete_customer_proof(text,uuid,text,text,bytea,bytea,text,bigint,bigint,bytea,uuid,boolean,uuid,integer,bytea,text,text),
     relay_hosted.read_customer_login_methods(text,uuid,bytea,bytea),
     relay_hosted.link_customer_login_method(text,uuid,bytea,bytea,text,bytea,bigint,bigint),
+    relay_hosted.remember_customer_email(uuid,bytea,bytea),
     relay_hosted.read_customer_referrals(text,uuid,bytea,bytea,integer),
     relay_hosted.redeem_customer_referral(text,uuid,bytea,bytea,uuid,bigint,text,bigint,bigint),
-    relay_hosted.owner_referrals(text,bytea),
-    relay_hosted.change_owner_referrals(text,bytea,uuid,text,uuid,text,bigint,uuid,bytea,bigint,bigint,boolean,boolean,bigint),
+    relay_hosted.request_referral_payout(text,uuid,bytea,bytea,uuid,bigint,text,text,bigint,text,jsonb),
+    relay_hosted.owner_referrals(text,bytea,boolean,integer),
+    relay_hosted.change_owner_referrals(text,bytea,uuid,text,uuid,bigint,text,bytea,bigint,bigint,boolean,boolean,bigint),
     relay_hosted.customer_totp_status(text,uuid,bytea,bytea),
-    relay_hosted.prepare_customer_totp(text,uuid,bytea,bytea,uuid,bytea,bytea),
+    relay_hosted.customer_totp_method(text,uuid,bytea,bytea,text[]),
+    relay_hosted.prepare_customer_totp(text,uuid,bytea,bytea,uuid,bytea,bytea,text,bytea,bigint,bigint),
     relay_hosted.claim_customer_totp_change(text,uuid,bytea,bytea,boolean),
     relay_hosted.apply_customer_totp_change(text,uuid,bytea,bytea,uuid,boolean,bigint,bytea),
     relay_hosted.claim_customer_totp_login(text,bytea,uuid),
     relay_hosted.complete_customer_totp_login(text,bytea,uuid,bytea,uuid,bigint,bytea),
     relay_hosted.customer_account(text,uuid,bytea,bytea),relay_hosted.end_customer_session(bytea),
-    relay_hosted.read_customer_sessions(text,uuid,bytea,bytea),relay_hosted.revoke_customer_session(text,uuid,bytea,bytea,uuid),
     relay_hosted.owner_service_view(text,bytea),
     relay_hosted.transition_customer_scope(text,bytea,uuid,bigint,text,text,uuid[],uuid,bytea,
         bytea,bigint,bigint,boolean,boolean,bigint) TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION relay_hosted.read_customer_keys(text,uuid,bytea,bytea,uuid,uuid),
-    relay_hosted.issue_customer_key(text,uuid,bytea,bytea,uuid,text,uuid,bigint,uuid,bytea),
+    relay_hosted.issue_customer_key(text,uuid,bytea,bytea,uuid,text,uuid,bigint,uuid,bytea,text[],bigint,uuid),
+    relay_hosted.change_customer_key_budget(text,uuid,bytea,bytea,uuid,bigint,bigint),
+    relay_hosted.read_customer_key_models(text,uuid,bytea,bytea),
+    relay_hosted.change_customer_key_models(text,uuid,bytea,bytea,uuid,bigint,text[]),
     relay_hosted.revoke_customer_key(text,uuid,bytea,bytea,uuid),
-    relay_hosted.set_customer_key_paused(text,uuid,bytea,bytea,uuid,boolean) TO :"runtime_role";
+    relay_hosted.set_customer_key_paused(text,uuid,bytea,bytea,uuid,boolean),
+    relay_hosted.customer_api_enabled(text),relay_hosted.owner_customer_api(text,bytea,boolean),
+    relay_hosted.owner_workers(text,bytea),
+    relay_hosted.owner_executor_load(text,bytea),
+    relay_hosted.change_worker(text,bytea,uuid,uuid,bigint,text,text,integer,bytea,bytea,bigint,bigint,boolean,boolean,bigint),
+    relay_hosted.open_local_customer(text,bytea,uuid,bytea,bytea,bytea,uuid,bytea),
+    relay_hosted.release_local_customer_binding(text) TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION relay_hosted.owner_customer_case(text,bytea,uuid),
     relay_hosted.change_customer_access(text,bytea,uuid,uuid,bigint,text,text,bytea,bigint,bigint,boolean,boolean,bigint)
     TO :"runtime_role";
@@ -81,6 +100,7 @@ GRANT EXECUTE ON FUNCTION relay_hosted.owner_checkout_builder(text,bytea),
         bytea,bigint,bigint,boolean,boolean,bigint) TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION relay_hosted.customer_wallet(text,uuid,bytea,bytea),
     relay_hosted.customer_account_snapshot(text,uuid,bytea,bytea),
+    relay_hosted.customer_first_setup(text,uuid,bytea,bytea),
     relay_hosted.set_customer_display_name(text,uuid,bytea,bytea,text),
     relay_hosted.request_payment_refund(text,uuid,bytea,bytea,uuid,uuid,bigint),
     relay_hosted.owner_refund_cases(text,bytea,uuid,uuid),
@@ -92,14 +112,49 @@ GRANT EXECUTE ON FUNCTION relay_hosted.owner_service_notices(text,bytea),
     relay_hosted.change_service_notice(text,bytea,uuid,uuid,integer,text,text,text),
     relay_hosted.customer_service_notices(text,uuid,bytea,bytea),
     relay_hosted.read_service_notices(text,uuid,bytea,bytea,uuid[]),
+    relay_hosted.customer_notifications(text,uuid,bytea,bytea),
+    relay_hosted.read_customer_notifications(text,uuid,bytea,bytea,uuid[]),
+    relay_hosted.owner_referral_notices(text,bytea),relay_hosted.read_owner_referral_notices(text,bytea,uuid[]),
+    relay_hosted.owner_inbox_notices(text,bytea),relay_hosted.read_owner_inbox_notices(text,bytea,uuid[]),
     relay_hosted.prune_service_notices() TO :"runtime_role";
-GRANT EXECUTE ON FUNCTION relay_hosted.start_usage_report(text,uuid,bytea,bytea,integer),
+GRANT EXECUTE ON FUNCTION relay_hosted.start_usage_report(text,uuid,bytea,bytea,integer,boolean),
     relay_hosted.read_usage_report(text,uuid,bytea,bytea,uuid,relay_hosted.usage_filter,uuid,uuid,text),
-    relay_hosted.prune_usage_reports() TO :"runtime_role";
+    relay_hosted.owner_usage_signal(text,bytea),relay_hosted.customer_usage_signal(text,uuid,bytea,bytea),
+    relay_hosted.start_usage_snapshot(text,uuid,bytea,bytea,integer,boolean,boolean),
+    relay_hosted.pin_usage_report(text,uuid,bytea,bytea,uuid),
+    relay_hosted.owner_request_export(text,bytea,integer,bigint,bigint,relay_hosted.owner_request_filter,boolean),
+    relay_hosted.customer_usage_export(text,uuid,bytea,bytea,uuid,relay_hosted.usage_filter),
+    relay_hosted.prune_usage_reports(),relay_hosted.maintain_usage_periods() TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION relay_hosted.owner_text_rules(text,bytea),
     relay_hosted.owner_pool_activity(text,bytea),
     relay_hosted.owner_model_display_order(text,bytea),
-    relay_hosted.change_model_display_order(text,bytea,text,text[]),
+    relay_hosted.owner_model_display_order(text,bytea,jsonb),
+    relay_hosted.change_model_display_order(text,bytea,text,text[],jsonb),
+    relay_hosted.change_text_pool_model_access(text,bytea,text,bigint,boolean),
+    relay_hosted.change_catalog_model_access(text,bytea,text,bigint,boolean,jsonb,bigint),
+    relay_hosted.server_account_enabled(text,text),
+    relay_hosted.bind_server_account_store(text,text,uuid),
+    relay_hosted.reserve_account_edit(text,bytea,uuid,uuid,bytea),
+    relay_hosted.read_account_edit(text,bytea,uuid,uuid),
+    relay_hosted.commit_account_edit(text,bytea,uuid,uuid),
+    relay_hosted.recover_account_edit(text,uuid,uuid),
+    relay_hosted.account_edit_publications(text,bytea,text[]),
+    relay_hosted.refresh_local_account_supply(text,uuid[]),
+    relay_hosted.refresh_local_account_supply(text,uuid[],uuid[]),
+    relay_hosted.refresh_local_account_supply(text,jsonb),
+    relay_hosted.local_account_pool_models(text,bytea),
+    relay_hosted.activate_local_account_pool(text,bytea,text,text,jsonb),
+    relay_hosted.refresh_local_account_catalog(text,jsonb),
+    relay_hosted.register_local_account_source(text,bytea,uuid,text,text,uuid,bigint),
+    relay_hosted.consume_local_account_send(text,uuid,uuid),
+    relay_hosted.stage_account_images(text,bytea,uuid,text,text,bigint),
+    relay_hosted.refresh_account_images(text,uuid[],uuid[]),
+    relay_hosted.consume_account_image(text,uuid,uuid,text,text,text),
+    relay_hosted.owner_catalog_rules(text,bytea),
+    relay_hosted.use_local_account_price(text,bytea,uuid,uuid,text,bigint,uuid,jsonb),
+    relay_hosted.publish_initial_supplier(text,bytea,uuid,uuid,bigint,jsonb),
+    relay_hosted.activate_local_account_supply(text,bytea,uuid,uuid,text,text,jsonb,bigint),
+    relay_hosted.change_catalog_price(text,bytea,uuid,uuid,bigint,text,jsonb),
     relay_hosted.change_text_rule(text,bytea,uuid,uuid,bigint,text,jsonb,bytea,bigint,bigint,boolean,boolean,bigint),
     relay_hosted.publish_text_price_batch(text,bytea,jsonb),
     relay_hosted.owner_text_price_inputs(text,bytea,uuid,boolean),
@@ -108,21 +163,40 @@ GRANT EXECUTE ON FUNCTION relay_hosted.owner_text_rules(text,bytea),
     relay_hosted.owner_text_supply(text,bytea,uuid),
     relay_hosted.change_text_supply_policy(text,bytea,uuid,uuid,bigint,text,uuid[]),
     relay_hosted.customer_text_models(text,uuid,bytea,bytea) TO :"runtime_role";
-GRANT EXECUTE ON FUNCTION relay_hosted.public_text_models(text), relay_hosted.public_text_models(text, boolean) TO :"runtime_role";
+GRANT EXECUTE ON FUNCTION relay_hosted.public_text_models(text),
+    relay_hosted.public_model_status(text,text[]),
+    relay_hosted.public_model_status(text,text[],integer) TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION relay_hosted.public_landing_activity(text) TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION relay_hosted.owner_model_publications(text,bytea),
     relay_hosted.change_model_publication_plan(text,bytea,uuid,text,bigint,text,uuid,bigint,jsonb,text,uuid,bigint,boolean),
+    relay_hosted.retime_model_price(text,bytea,uuid,text,bigint,uuid,bigint,boolean,boolean),
+    relay_hosted.choose_catalog_price(text,bytea,uuid,uuid,bigint,jsonb,uuid,text,bigint,boolean,text),
     relay_hosted.due_model_publications(text),relay_hosted.apply_model_publication(text,uuid) TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION relay_hosted.owner_connections(text,bytea,uuid) TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION relay_hosted.owner_connections(text,bytea,uuid,text) TO :"runtime_role";
+GRANT EXECUTE ON FUNCTION relay_hosted.owner_proxies(text,bytea),
+    relay_hosted.approve_owner_proxy_import(text,bytea,uuid,bytea,bytea),
+    relay_hosted.change_owner_proxies(text,bytea,uuid[],text) TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION relay_hosted.approve_web_source(text,bytea,uuid,text,text,text[],boolean,bytea,bytea),
+    relay_hosted.approve_subscription_key(text,bytea,uuid,text,text,text[],bytea,bytea,text,uuid,bigint),
+    relay_hosted.approve_web_source_edit(text,bytea,uuid,text,text,bytea,bytea,uuid,bigint,text),
+    relay_hosted.owner_source_configuration(text,bytea,uuid),
+    relay_hosted.owner_source_generation(text,bytea,uuid),
+    relay_hosted.owner_source_model_observation(text,bytea,uuid,text),
+    relay_hosted.save_source_generation(text,bytea,uuid,bigint,jsonb),
+    relay_hosted.queue_web_catalog_refresh(text,bytea,uuid),
     relay_hosted.web_source_receipt(text,bytea,uuid),
     relay_hosted.cancel_web_source(text,bytea,uuid),
     relay_hosted.prune_web_source_intakes() TO :"runtime_role";
-GRANT EXECUTE ON FUNCTION relay_hosted.approve_web_model_check(text,bytea,uuid,uuid,bigint,jsonb),
-    relay_hosted.owner_web_model_check(text,bytea,uuid,uuid) TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION relay_hosted.owner_purchase_limit(text,bytea,uuid),
     relay_hosted.change_purchase_limit(text,bytea,uuid,uuid,bigint,bigint) TO :"runtime_role";
+GRANT EXECUTE ON FUNCTION relay_hosted.desktop_access(text,bytea),
+    relay_hosted.desktop_authorized(text,bytea,uuid),
+    relay_hosted.mark_desktop_sign_in(text,bytea,uuid),
+    relay_hosted.change_desktop_trust(text,bytea,uuid,text,uuid,bytea,bytea,bigint,bigint,boolean,boolean,bigint),
+    relay_hosted.issue_desktop_challenge(text,bytea,jsonb),
+    relay_hosted.take_desktop_challenge(text,bytea,uuid),
+    relay_hosted.bind_desktop_upload(text,bytea,uuid,uuid,boolean,bytea,bytea) TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION relay_hosted.owner_devices(text,bytea),
     relay_hosted.change_device(text,bytea,uuid,uuid,bigint,text,text,bytea,text[],boolean,bytea,bigint,bigint,boolean,boolean,bigint),
     relay_hosted.device_connections(text,uuid,uuid,bytea,uuid),
@@ -139,3 +213,12 @@ GRANT EXECUTE ON FUNCTION
     relay_hosted.review_source_copy(text,bytea,uuid,uuid,uuid,uuid,jsonb,bytea,bytea,bigint,bytea,bigint,bigint,boolean,boolean,bigint),
     relay_hosted.cancel_source_copy(text,bytea,uuid,uuid,uuid,uuid,jsonb,bytea,bytea,bigint)
     TO :"runtime_role";
+GRANT EXECUTE ON FUNCTION relay_hosted.read_owner_profile(text,bytea,uuid,bytea,bytea),
+    relay_hosted.set_owner_profile_name(text,bytea,uuid,bytea,bytea,text),
+    relay_hosted.link_owner_profile_method(text,bytea,uuid,text,text,bytea,text,bytea,bigint,bigint,text),
+    relay_hosted.unlink_owner_profile_method(text,bytea,text),
+    relay_hosted.owner_profile_sign_in(text,uuid,bytea,text,bytea),
+    relay_hosted.open_owner_customer_profile(text,bytea,uuid,text,text,bytea,bytea,uuid,bytea,bytea,bytea,bytea),
+    relay_hosted.record_profile_device(bytea,boolean,jsonb),
+    relay_hosted.owner_profile_sessions(text,bytea,uuid,bytea,bytea,bytea),
+    relay_hosted.end_profile_session(text,bytea,uuid,bytea,bytea,bytea,uuid,boolean) TO :"runtime_role";

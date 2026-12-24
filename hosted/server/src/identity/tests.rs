@@ -24,7 +24,12 @@ use zeroize::Zeroizing;
 
 #[cfg(feature = "caddy-tests")]
 mod edge_roles;
+#[cfg(feature = "local-account-workspace")]
+mod email_links;
 mod history;
+mod owner_profile;
+mod referral_payouts;
+mod totp_proofs;
 
 const SECRET: &str = "synthetic-login-client-secret";
 const GOOGLE: &str = "customer-test.apps.googleusercontent.com";
@@ -47,6 +52,19 @@ struct Issuer {
 struct ExchangePause {
     entered: Notify,
     release: Notify,
+}
+
+fn gzip_json(value: &Value) -> Response {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    serde_json::to_writer(&mut encoder, value).unwrap();
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CONTENT_ENCODING, "gzip"),
+        ],
+        encoder.finish().unwrap(),
+    )
+        .into_response()
 }
 
 async fn exchange(
@@ -117,6 +135,18 @@ async fn exchange(
     if client != TELEGRAM {
         claims["nonce"] = json!(nonce);
     }
+    if matches!(client, GOOGLE | TELEGRAM) {
+        match subject {
+            "first" | "linked-to-email" => {
+                claims["name"] = json!("　Алекс 李 ");
+                claims["email_verified"] = json!(true);
+            }
+            "verified-email-only" => claims["email_verified"] = json!(true),
+            "invalid-name" => claims["name"] = json!("Алекс\u{202e}李"),
+            "non-text-name" => claims["name"] = json!({"full":"Алекс 李"}),
+            _ => (),
+        }
+    }
     if client == EMAIL {
         if subject != "missing-email-claims" {
             claims["email_verified"] = json!(subject != "unverified-email");
@@ -129,7 +159,12 @@ async fn exchange(
     }
     let mut head = Header::new(Algorithm::RS256);
     head.kid = Some("fixture".into());
-    Json(json!({"id_token":encode(&head, &claims, &issuer.key).unwrap()})).into_response()
+    let response = json!({"id_token":encode(&head, &claims, &issuer.key).unwrap()});
+    if client == TELEGRAM {
+        gzip_json(&response)
+    } else {
+        Json(response).into_response()
+    }
 }
 
 struct Attempt {
@@ -207,13 +242,42 @@ impl Site {
         let value = response.json::<Value>().await.unwrap();
         let url = Url::parse(value["data"]["authorization_url"].as_str().unwrap()).unwrap();
         let mut params: HashMap<_, _> = url.query_pairs().into_owned().collect();
-        let email_link = principal.is_some() && NamedProvider::parse(method).is_none();
+        let email_login = NamedProvider::parse(method).is_none();
+        let email_link = principal.is_some() && email_login;
+        let email_profile = email_login && query != "?purpose=review";
+        let sign_in_profile =
+            query == "?purpose=owner-link" || principal.is_none() && query != "?purpose=review";
         assert_eq!(
             params["scope"],
-            if method == "google" || email_link {
-                "openid email"
+            match method {
+                "google" if sign_in_profile => "openid profile email",
+                "telegram" if sign_in_profile => "openid profile",
+                "google" => "openid email",
+                _ if email_profile => "openid email",
+                _ => "openid",
+            }
+        );
+        if method == "telegram" {
+            assert_eq!(
+                url.origin().ascii_serialization(),
+                "https://oauth.telegram.org"
+            );
+            assert_eq!(url.path(), "/auth");
+            assert_eq!(params["response_type"], "code");
+            assert_eq!(params["client_id"], TELEGRAM);
+        }
+        assert_eq!(
+            params
+                .get("claims")
+                .map(|claims| serde_json::from_str::<Value>(claims).unwrap()),
+            if email_link {
+                Some(
+                    json!({"id_token":{"email":{"essential":true},"email_verified":{"essential":true}}}),
+                )
+            } else if email_profile {
+                Some(json!({"id_token":{"email":null,"email_verified":null}}))
             } else {
-                "openid"
+                None
             }
         );
         assert_eq!(
@@ -292,13 +356,211 @@ async fn customer_methods_link_only_with_both_proofs_and_reuse_one_workspace() {
     with_control_site(check_methods).await;
 }
 
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn sign_in_reports_only_matched_provider_errors_and_preserves_the_destination() {
+    with_control_site(async |site, _, issuer, _, _| {
+        for (method, fields, expected) in [
+            ("google", "error=access_denied", "cancelled"),
+            (
+                "telegram",
+                "error=temporarily_unavailable",
+                "provider-unavailable",
+            ),
+            ("google", "error=access_denied&code=conflict", "denied"),
+            ("google", "error=access_denied&iss=other", "denied"),
+            (
+                "telegram",
+                "error=unknown&error_description=private",
+                "denied",
+            ),
+        ] {
+            let attempt = site.start_with_query(method, None, "?next=keys").await;
+            let path = format!(
+                "auth/customer/{method}/callback?state={}&{fields}",
+                attempt.state
+            );
+            let response = site.get(&path).send().await.unwrap();
+            assert_eq!(location(&response), "/login#browser");
+            let callback = || site.get(&path).header(header::COOKIE, &attempt.cookie);
+            let response = callback().send().await.unwrap();
+            assert_eq!(location(&response), format!("/login?next=keys#{expected}"));
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+            assert_eq!(
+                location(&callback().send().await.unwrap()),
+                "/login#expired"
+            );
+        }
+        assert_eq!(issuer.exchanges.load(Ordering::Relaxed), 0);
+        let attempt = site.start("google", None).await;
+        let rejected = site
+            .get("auth/customer/google/callback")
+            .header(header::COOKIE, &attempt.cookie)
+            .query(&[("state", attempt.state.as_str()), ("code", "invalid")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(location(&rejected), "/login#verification-failed");
+        assert!(!rejected.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(issuer.exchanges.load(Ordering::Relaxed), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn sign_in_creates_one_workspace_per_verified_identity_when_open() {
+    with_control_site(async |site, boot, _, _, realm| {
+        let row_counts = || {
+            sqlx::query_as::<_, (i64, i64, i64)>(
+                "SELECT (SELECT count(*) FROM relay_hosted.workspaces),
+                        (SELECT count(*) FROM relay_hosted.qualification_subjects),
+                        (SELECT count(*) FROM relay_hosted.customer_sessions)",
+            )
+            .fetch_one(boot)
+        };
+        let review = site.start_with_query("telegram", None, "?purpose=review").await;
+        let review = site.callback("telegram", &review, "review-only").await;
+        assert!(location(&review).starts_with("/login?review=1#review="));
+        assert!(!review.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(row_counts().await.unwrap(), (0, 0, 0));
+        db::enable_runtime_workspace(boot, &site.url).await.unwrap();
+
+        let inviter = site.sign_in("google", "first").await;
+        assert_eq!(location(&inviter), "/app/overview");
+        let inviter = cookie(&inviter, SESSION);
+        let inviter_workspace = site.account(&inviter).await["workspace_id"].clone();
+        let referrals = |session: &str| {
+            site.get("account/referrals")
+                .header(header::COOKIE, session)
+                .send()
+        };
+        let invite = referrals(&inviter).await.unwrap().json::<Value>().await.unwrap();
+        let code = invite["data"]["code"].as_str().unwrap();
+        let query = format!("?ref={code}&next=keys");
+
+        let first = site.start_with_query("telegram", None, &query).await;
+        let second = site.start_with_query("telegram", None, &query).await;
+        let (invited, repeat) = tokio::join!(
+            site.callback("telegram", &first, "first"),
+            site.callback("telegram", &second, "first"),
+        );
+        assert_eq!(location(&invited), "/app/keys");
+        assert_eq!(location(&repeat), "/app/keys");
+        let invited = cookie(&invited, SESSION);
+        let invited_account = site.account(&invited).await;
+        assert_eq!(invited_account["display_name"], "Алекс 李");
+        assert!(invited_account["email_name"].is_null());
+        assert_eq!(invited_account["wallet"]["available_micro_usd"], "0");
+        assert_eq!(invited_account["wallet"]["reserved_micro_usd"], "0");
+        let invited_workspace = invited_account["workspace_id"].clone();
+        assert_eq!(site.account(&cookie(&repeat, SESSION)).await["workspace_id"], invited_workspace);
+        assert_ne!(invited_workspace, inviter_workspace, "matching profile names and subjects across providers do not merge accounts");
+        assert_eq!(row_counts().await.unwrap(), (2, 2, 3));
+
+        let invite = referrals(&inviter).await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(invite["data"]["invited"], 1);
+        let invite = referrals(&invited).await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(invite["data"]["welcome"]["bonus_bps"], 500);
+        let other_code = invite["data"]["code"].as_str().unwrap();
+        assert_ne!(other_code, code);
+        let legacy = format!("?purpose=register&ref={other_code}&next=keys");
+        let repeat = site.start_with_query("google", None, &legacy).await;
+        let repeat = site.callback("google", &repeat, "first").await;
+        assert_eq!(location(&repeat), "/app/keys");
+        let repeat = cookie(&repeat, SESSION);
+        assert_eq!(site.account(&repeat).await["workspace_id"], inviter_workspace);
+        let invite = referrals(&repeat).await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(invite["data"]["code"], code);
+        assert!(invite["data"]["welcome"].is_null());
+
+        let email_method = realm.to_string();
+        let first_email = site.sign_in(&email_method, "first").await;
+        assert_eq!(location(&first_email), "/app/overview");
+        let email_workspace = site.account(&cookie(&first_email, SESSION)).await["workspace_id"].clone();
+        assert_ne!(email_workspace, inviter_workspace);
+        assert_ne!(email_workspace, invited_workspace);
+        let repeat_email = site.sign_in(&email_method, "first").await;
+        assert_eq!(location(&repeat_email), "/app/overview");
+        assert_eq!(site.account(&cookie(&repeat_email, SESSION)).await["workspace_id"], email_workspace);
+        assert_eq!(row_counts().await.unwrap(), (3, 3, 6));
+
+        let in_flight = site.start_with_query("telegram", None, &query).await;
+        sqlx::query("UPDATE relay_hosted.service_control SET mode='maintenance',qualification_scope_ref=NULL,revision=revision+1")
+            .execute(boot).await.unwrap();
+        let stale = site.callback("telegram", &in_flight, "new").await;
+        assert_eq!(location(&stale), format!("/login{query}#expired"));
+        let closed = site.start_with_query("telegram", None, &query).await;
+        let closed = site.callback("telegram", &closed, "new").await;
+        assert_eq!(location(&closed), format!("/login{query}#registration-closed"));
+        assert!(!closed.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(row_counts().await.unwrap(), (3, 3, 6));
+        let returning = site.sign_in("telegram", "first").await;
+        assert_eq!(location(&returning), "/app/overview");
+        let returning = cookie(&returning, SESSION);
+        assert_eq!(site.account(&returning).await["workspace_id"], invited_workspace);
+        let invite = referrals(&returning).await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(invite["data"]["code"], other_code);
+        assert_eq!(row_counts().await.unwrap(), (3, 3, 7));
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn social_sign_in_accepts_missing_and_invalid_names() {
+    with_control_site(async |site, boot, _, _, _| {
+        db::enable_runtime_workspace(boot, &site.url).await.unwrap();
+        for method in ["google", "telegram"] {
+            for (subject, expected) in [
+                (
+                    "verified-email-only",
+                    (method == "google").then_some("unused"),
+                ),
+                ("missing-name", None),
+                ("invalid-name", None),
+                ("non-text-name", None),
+            ] {
+                let signed_in = site.sign_in(method, subject).await;
+                assert_eq!(location(&signed_in), "/app/overview", "{method}/{subject}");
+                let account = site.account(&cookie(&signed_in, SESSION)).await;
+                assert_eq!(
+                    account["display_name"].as_str(),
+                    expected,
+                    "{method}/{subject}"
+                );
+                assert!(account["email_name"].is_null());
+            }
+        }
+    })
+    .await;
+}
+
 async fn with_control_site(check: impl AsyncFnOnce(&Site, &PgPool, &Issuer, Uuid, Uuid)) {
+    with_configured_site(|_| {}, check).await;
+}
+
+async fn with_configured_site(
+    customize: impl FnOnce(&mut Customer),
+    check: impl AsyncFnOnce(&Site, &PgPool, &Issuer, Uuid, Uuid),
+) {
+    serve_fixture(
+        async |state, _, _| customize(state.customer.as_mut().unwrap()),
+        async |site, boot, issuer, owner, realm, ()| check(site, boot, issuer, owner, realm).await,
+    )
+    .await;
+}
+
+async fn serve_fixture<T>(
+    customize: impl AsyncFnOnce(&mut http::StateData, &PgPool, Uuid) -> T,
+    check: impl AsyncFnOnce(&Site, &PgPool, &Issuer, Uuid, Uuid, T),
+) {
     let cluster = cluster::Cluster::new();
     let boot = PgPool::connect(&cluster.dsn("fixture_boot")).await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let (state, issuer_listener, mock, issuer, owner) =
+    let (mut state, issuer_listener, mock, issuer, owner) =
         control_fixture(&cluster, &boot, &origin).await;
+    let fixture = customize(&mut state, &boot, owner).await;
     let realm = state.customer.as_ref().unwrap().provider_id();
     let router = http::router(state, None).unwrap();
     let site = Site {
@@ -313,7 +575,7 @@ async fn with_control_site(check: impl AsyncFnOnce(&Site, &PgPool, &Issuer, Uuid
     tokio::select! {
         result = axum::serve(issuer_listener, mock) => panic!("fixture token server stopped: {result:?}"),
         result = axum::serve(listener, router) => panic!("fixture Relay stopped: {result:?}"),
-        _ = check(&site, &boot, &issuer, owner, realm) => (),
+        _ = check(&site, &boot, &issuer, owner, realm, fixture) => (),
     }
 }
 
@@ -362,6 +624,17 @@ async fn control_fixture(
             "/jwks",
             get(|State(issuer): State<Arc<Issuer>>| async move { Json(issuer.keys.clone()) }),
         )
+        .route(
+            "/telegram/jwks",
+            get(|State(issuer): State<Arc<Issuer>>| async move {
+                let mut keys = issuer.keys.clone();
+                keys["keys"].as_array_mut().unwrap().push(json!({
+                    "kty":"EC", "alg":"ES256K", "crv":"secp256k1", "kid":"unused",
+                    "use":"sig", "x":"AQ", "y":"Ag",
+                }));
+                gzip_json(&keys)
+            }),
+        )
         .with_state(issuer.clone());
     let mut providers: Vec<_> = [
         (NamedProvider::Google, GOOGLE, 81),
@@ -371,7 +644,11 @@ async fn control_fixture(
     .map(|(method, client, tag)| {
         let mut registration = method.registration(client);
         registration.token_endpoint = format!("{endpoint}/{}/token", method.name());
-        registration.jwks_uri = format!("{endpoint}/jwks");
+        registration.jwks_uri = if method == NamedProvider::Telegram {
+            format!("{endpoint}/telegram/jwks")
+        } else {
+            format!("{endpoint}/jwks")
+        };
         let redirect = format!("{origin}{API}/auth/customer/{}/callback", method.name());
         let wire = oidc::Wire::new(
             registration,
@@ -403,6 +680,8 @@ async fn control_fixture(
     .unwrap();
     providers.push(Provider::Custom(Box::new(email)));
     let customer = Customer {
+        #[cfg(feature = "local-account-workspace")]
+        local_subject: None,
         realm: Realm {
             id: realm,
             issuer: format!("{origin}/identity/customer"),
@@ -414,8 +693,10 @@ async fn control_fixture(
         challenge_key: hmac::Key::new(hmac::HMAC_SHA256, &[81; 32]),
         browser_instance: Uuid::new_v4(),
         attempts: Attempts::default(),
-        links: linking::Links::default(),
-        referral_bps: 0,
+        email: None,
+        confirmations: Confirmations::default(),
+        referral_bps: 500,
+        referral_payouts: Default::default(),
         totp_key: totp::Key::derive(&[71; 32]),
     };
     (
@@ -475,7 +756,7 @@ async fn check_methods(site: &Site, boot: &PgPool, issuer: &Issuer, owner: Uuid,
     let proof = site.start("google", None).await;
     assert_eq!(
         location(&site.callback("telegram", &proof, "first").await),
-        "/login#denied"
+        "/login#expired"
     );
     assert_eq!(issuer.exchanges.load(Ordering::Relaxed), 0);
     let review = site.callback("google", &proof, "first").await;
@@ -503,6 +784,7 @@ async fn check_methods(site: &Site, boot: &PgPool, issuer: &Issuer, owner: Uuid,
     let account = site.account(&session).await;
     let csrf = account["csrf_token"].as_str().unwrap();
     assert!(account["password_reset_url"].is_null());
+    assert!(account["email_name"].is_null());
     let rename = |session: &str| {
         site.client
             .patch(format!("{}{API}/account/profile", site.url))
@@ -545,7 +827,7 @@ async fn check_methods(site: &Site, boot: &PgPool, issuer: &Issuer, owner: Uuid,
             StatusCode::BAD_REQUEST
         );
     }
-    assert!(site.account(&session).await["display_name"].is_null());
+    assert_eq!(site.account(&session).await["display_name"], "Алекс 李");
     let renamed = rename(&session)
         .header(header::ORIGIN, &site.url)
         .header("x-relay-csrf", csrf)
@@ -590,6 +872,7 @@ async fn check_methods(site: &Site, boot: &PgPool, issuer: &Issuer, owner: Uuid,
     assert_eq!(location(&signed_in), "/app/keys");
     let another_session = cookie(&signed_in, SESSION);
     let another_account = site.account(&another_session).await;
+    assert_eq!(another_account["display_name"], "Мария 李");
     let another_csrf = another_account["csrf_token"].as_str().unwrap();
     let proof = site.start("telegram", Some((&session, csrf))).await;
     let linked = site.callback("telegram", &proof, "first").await;
@@ -649,6 +932,19 @@ async fn check_methods(site: &Site, boot: &PgPool, issuer: &Issuer, owner: Uuid,
     assert!(linked_account["password_reset_url"].is_null());
     check_email_link(site, &email_method, &session, &account, &another_session).await;
     check_logout_during_sign_in(site, boot, issuer).await;
+    rename(&session)
+        .header(header::ORIGIN, &site.url)
+        .header("x-relay-csrf", csrf)
+        .json(&json!({"display_name": ""}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let returning = site.sign_in("google", "first").await;
+    assert!(site.account(&cookie(&returning, SESSION)).await["display_name"].is_null());
+    let returning = site.sign_in("telegram", "first").await;
+    assert!(site.account(&cookie(&returning, SESSION)).await["display_name"].is_null());
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM relay_hosted.workspaces")
             .fetch_one(boot)
@@ -727,7 +1023,7 @@ async fn check_logout_during_sign_in(site: &Site, boot: &PgPool, issuer: &Issuer
             }
         };
         let (late, ()) = tokio::join!(site.callback("google", &attempt, "first"), cancel);
-        assert_eq!(location(&late), "/login#denied");
+        assert_eq!(location(&late), "/login#expired");
         assert!(!late.headers().contains_key(header::SET_COOKIE));
         assert_eq!(
             site.get("account")
@@ -840,6 +1136,7 @@ async fn check_email_link(
     let via_email = site.account(&cookie(&email, SESSION)).await;
     assert_eq!(via_email["workspace_id"], account["workspace_id"]);
     assert_eq!(via_email["display_name"], "Мария 李");
+    assert_eq!(via_email["email_name"], "unused");
     assert_eq!(via_email["password_reset_url"], PASSWORD_RESET);
     assert!(site.account(session).await["password_reset_url"].is_null());
 }
@@ -850,6 +1147,8 @@ async fn check_password_recovery(site: &Site, email_method: &str) {
     let session = cookie(&signed_in, SESSION);
     let account = site.account(&session).await;
     assert_eq!(account["password_reset_url"], PASSWORD_RESET);
+    assert_eq!(account["email_name"], "unused");
+    assert!(account["display_name"].is_null());
 
     let csrf = account["csrf_token"].as_str().unwrap();
     let proof = site.start("google", Some((&session, csrf))).await;
@@ -862,7 +1161,9 @@ async fn check_password_recovery(site: &Site, email_method: &str) {
     let google = site.sign_in("google", "linked-to-email").await;
     let other = site.account(&cookie(&google, SESSION)).await;
     assert_eq!(other["workspace_id"], account["workspace_id"]);
+    assert!(other["display_name"].is_null());
     assert!(other["password_reset_url"].is_null());
+    assert!(other["email_name"].is_null());
     assert_eq!(
         site.account(&session).await["password_reset_url"],
         PASSWORD_RESET

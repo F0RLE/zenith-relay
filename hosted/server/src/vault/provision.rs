@@ -1,4 +1,6 @@
+use super::shared_proxy::ReusedProxy;
 use super::{Error, Purpose, Result, Vault, files, lock};
+use crate::outbound::valid_metered_key;
 use sqlx::{Postgres, Transaction};
 use std::path::Path;
 use subtle::ConstantTimeEq;
@@ -12,17 +14,19 @@ pub enum ImportRoute<T> {
 
 pub(super) enum ProxyInput<'a> {
     Private(&'a [u8]),
-    Shared {
+    SharedUpload {
         device: Uuid,
         binding: Uuid,
         url: &'a [u8],
     },
+    Reused(ReusedProxy),
 }
 
 impl ProxyInput<'_> {
     fn url(&self) -> &[u8] {
         match self {
-            Self::Private(url) | Self::Shared { url, .. } => url,
+            Self::Private(url) | Self::SharedUpload { url, .. } => url,
+            Self::Reused(proxy) => proxy.url(),
         }
     }
 }
@@ -31,6 +35,15 @@ impl ProxyInput<'_> {
 pub enum ProvisionResult {
     Created,
     PreviouslyCommitted,
+}
+
+pub(super) fn normalize_proxy_secret(value: &str) -> Result<Zeroizing<String>> {
+    if value.trim() != value {
+        return Err(Error::Invalid);
+    }
+    zenith_relay_core::normalize_proxy_url(value)
+        .map(Zeroizing::new)
+        .map_err(|_| Error::Invalid)
 }
 
 impl Vault {
@@ -65,16 +78,12 @@ impl Vault {
             ImportRoute::Direct => None,
             ImportRoute::Proxy(bytes) => {
                 let value = std::str::from_utf8(bytes).map_err(|_| Error::Invalid)?;
-                if value.trim() != value {
-                    return Err(Error::Invalid);
-                }
-                Some(Zeroizing::new(
-                    zenith_relay_core::normalize_proxy_url(value).map_err(|_| Error::Invalid)?,
-                ))
+                Some(normalize_proxy_secret(value)?)
             }
         };
         let proxy = proxy.as_ref().map(|p| ProxyInput::Private(p.as_bytes()));
         let mut tx = lock(&self.pool, true).await?;
+        self.verify_marker()?;
         let result = self
             .stage_api(&mut tx, operation, source, provider, proxy)
             .await?;
@@ -84,7 +93,7 @@ impl Vault {
         Ok(result)
     }
 
-    /// Caller owns the exclusive vault lock and the transaction, including its receipt.
+    /// Caller holds the exclusive vault lock and has verified the storage marker.
     pub(super) async fn stage_api(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -93,14 +102,23 @@ impl Vault {
         provider: &[u8],
         proxy: Option<ProxyInput<'_>>,
     ) -> Result<ProvisionResult> {
-        if operation.is_nil()
-            || source.is_nil()
-            || !(1..=1024).contains(&provider.len())
-            || !provider.iter().all(u8::is_ascii_graphic)
-        {
+        if operation.is_nil() || source.is_nil() || !valid_metered_key(provider) {
             return Err(Error::Invalid);
         }
-        self.files.bind_marker(Some(&self.marker))?;
+        self.stage_validated(tx, operation, source, provider, proxy)
+            .await
+    }
+
+    /// Only the static-key validator and the issuer-bound grant writer can
+    /// reach this shared encrypted-slot and idempotency transaction.
+    pub(super) async fn stage_validated(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        operation: Uuid,
+        source: Uuid,
+        provider: &[u8],
+        proxy: Option<ProxyInput<'_>>,
+    ) -> Result<ProvisionResult> {
         let tag = self.files.provision_tag(
             operation,
             source,
@@ -123,27 +141,38 @@ impl Vault {
                 Err(Error::Conflict)
             };
         }
-        for purpose in [Purpose::Provider, Purpose::Proxy] {
-            // A direct import must not adopt an unrelated existing proxy or a revoked slot.
-            if self.slot(tx, source, purpose).await?.is_some() {
-                return Err(Error::Conflict);
-            }
+        // Even a direct import must reject an unrelated or revoked proxy slot.
+        let occupied: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM relay_hosted.connection_secret_slots
+             WHERE (installation_id,connection_id)=($1,$2))",
+        )
+        .bind(self.installation)
+        .bind(source)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|_| Error::Database)?;
+        if occupied {
+            return Err(Error::Conflict);
         }
         match &proxy {
             Some(ProxyInput::Private(url)) => {
-                self.put_slot(tx, source, Purpose::Proxy, 0, url).await?;
+                self.write_private_slot(tx, source, Purpose::Proxy, 1, url)
+                    .await?;
             }
-            Some(ProxyInput::Shared {
+            Some(ProxyInput::SharedUpload {
                 device,
                 binding,
                 url,
             }) => {
-                self.attach_shared_proxy(tx, source, *device, *binding, url)
-                    .await?
+                self.attach_uploaded_proxy(tx, source, *device, *binding, url)
+                    .await?;
+            }
+            Some(ProxyInput::Reused(proxy)) => {
+                self.link_reused_proxy(tx, source, proxy).await?;
             }
             None => (),
         }
-        self.put_slot(tx, source, Purpose::Provider, 0, provider)
+        self.write_private_slot(tx, source, Purpose::Provider, 1, provider)
             .await?;
         sqlx::query(
             "INSERT INTO relay_hosted.static_source_provisions
@@ -158,5 +187,26 @@ impl Vault {
         .await
         .map_err(|_| Error::Database)?;
         Ok(ProvisionResult::Created)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_secret_normalizes_supported_urls_without_trimming_the_input() {
+        let canonical = "http://proxy.example:8080/";
+        for value in ["proxy.example:8080", canonical] {
+            assert!(normalize_proxy_secret(value).is_ok_and(|url| url.as_str() == canonical));
+        }
+        for value in [
+            "",
+            " proxy.example:8080",
+            "proxy.example:8080\n",
+            "socks5://proxy.example:8080",
+        ] {
+            assert!(matches!(normalize_proxy_secret(value), Err(Error::Invalid)));
+        }
     }
 }

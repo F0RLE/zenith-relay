@@ -8,6 +8,14 @@ enum Mode {
     Failover,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SourceLimits {
+    source_id: Uuid,
+    max_concurrency: u32,
+    requests_per_minute: u32,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Change {
@@ -16,18 +24,32 @@ struct Change {
     expected_revision: revision::Digest,
     mode: Mode,
     member_order: Vec<Uuid>,
+    #[serde(default)]
+    limits: Vec<SourceLimits>,
 }
 
 impl Change {
     fn valid(&self) -> bool {
+        let mut seen = BTreeSet::new();
         !self.operation_id.is_nil()
             && !self.scope_id.is_nil()
             && (matches!(self.mode, Mode::Automatic) || !self.member_order.is_empty())
             && valid_member_order(&self.member_order)
+            && self.limits.len() <= self.member_order.len()
+            && self.limits.iter().all(|limit| {
+                self.member_order.contains(&limit.source_id)
+                    && seen.insert(limit.source_id)
+                    && limit.max_concurrency <= crate::inference::API_WINDOW_MAX
+                    && zenith_relay_core::PoolRoutingMember::validate_limits(
+                        limit.max_concurrency,
+                        limit.requests_per_minute,
+                    )
+                    .is_ok()
+            })
     }
 
     fn query<'q>(&'q self, s: &'q App, tag: &'q hmac::Tag) -> ChangeQuery<'q> {
-        sqlx::query_scalar("SELECT relay_hosted.change_pool_rotation($1,$2,$3,$4,$5,$6,$7)")
+        sqlx::query_scalar("SELECT relay_hosted.change_pool_rotation($1,$2,$3,$4,$5,$6,$7,$8)")
             .bind(&s.origin)
             .bind(tag.as_ref())
             .bind(self.operation_id)
@@ -39,6 +61,7 @@ impl Change {
                 Mode::Failover => "failover",
             })
             .bind(&self.member_order)
+            .bind(sqlx::types::Json(&self.limits))
     }
 }
 

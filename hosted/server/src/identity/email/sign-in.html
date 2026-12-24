@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="{lang}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>{title}</title>
+  <style>
+    @media screen and (max-width: 480px) {{
+      .mail-title {{ font-size: 22px !important; }}
+    }}
+  </style>
+</head>
+<body style="margin:0;background:#f4f3ee;color:#202b29;font-family:'Segoe UI',Arial,sans-serif">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f4f3ee">
+    <tr><td align="center" style="padding:14px 12px">
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:528px;text-align:center">
+        <tr><td align="center" style="padding:14px 16px;background:{accent};color:#f0f2dc;font-size:20px;font-weight:bold;border-radius:12px 12px 0 0;overflow-wrap:anywhere">
+          {brand}
+        </td></tr>
+        <tr><td align="center" style="padding:20px 16px 16px;background:#fffefa;border:1px solid #dce1d8;border-top:0;border-radius:0 0 12px 12px">
+          <h1 class="mail-title" style="margin:0 0 10px;font-size:24px;line-height:1.2;letter-spacing:-0.025em">{title}</h1>
+          <p style="margin:0 0 18px;color:#46534e;font-size:16px;line-height:1.5">{intro}</p>
+          <table role="presentation" align="center" cellspacing="0" cellpadding="0" style="margin:0 auto"><tr>
+            <td bgcolor="{accent}" style="border-radius:8px">
+              <a href="{url}" target="_blank" rel="noreferrer" style="display:inline-block;padding:14px 18px;color:#fffefa;font-size:16px;font-weight:bold;text-decoration:none">{action}</a>
+            </td>
+          </tr></table>
+          <p style="margin:10px 0 0;color:#46534e;font-size:14px;line-height:1.45">{expiry}</p>
+        </td></tr>
+        <tr><td align="center" style="padding:12px 2px 0;color:#46534e;font-size:13px;line-height:1.5">{ignore}</td></tr>
+      </table>
+    </td></tr>
+  </table>
+</body>
+</html>

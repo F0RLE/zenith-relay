@@ -7,6 +7,7 @@ use ring::hmac;
 use serde::Deserialize;
 use url::{Host, Url};
 use uuid::Uuid;
+pub(super) use wire::{CallbackError, RequestedClaims, callback_fields_with};
 pub(crate) use wire::{Failure, Registration, TokenAuth, Wire, callback_fields};
 
 #[derive(Clone, Deserialize)]
@@ -135,8 +136,16 @@ impl Provider {
         state: &str,
         nonce: &Nonce,
         email_link: bool,
+        profile: bool,
     ) -> (Url, PkceCodeVerifier) {
-        self.wire.authorize_for(state, Some(nonce), email_link)
+        let claims = if email_link {
+            RequestedClaims::FreshEmail
+        } else if profile && self.settings.show_as_email {
+            RequestedClaims::Email
+        } else {
+            RequestedClaims::Default
+        };
+        self.wire.authorize_for(state, Some(nonce), claims)
     }
 
     pub async fn subject(
@@ -146,12 +155,21 @@ impl Provider {
         nonce: Nonce,
         realm_binding: &[u8; 32],
         email_since: Option<u64>,
-    ) -> Result<[u8; 32], Failure> {
-        let sub = self
+    ) -> Result<super::providers::VerifiedProof, Failure> {
+        let proof = self
             .wire
-            .verify_subject(code, verifier, Some(nonce), email_since)
+            .verify_identity(code, verifier, Some(nonce), email_since)
             .await?;
-        Ok(self.subject_digest(&sub, realm_binding))
+        Ok(super::providers::VerifiedProof {
+            digest: self.subject_digest(&proof.subject, realm_binding),
+            mail_recipient: None,
+            display_name: None,
+            email_name: if self.settings.show_as_email {
+                proof.email_name
+            } else {
+                None
+            },
+        })
     }
 
     fn subject_digest(&self, sub: &str, realm_binding: &[u8; 32]) -> [u8; 32] {

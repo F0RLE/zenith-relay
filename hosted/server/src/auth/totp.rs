@@ -2,7 +2,6 @@
 use super::*;
 use crate::authenticator::{self, SEED_BYTES};
 use axum::extract::Path;
-use confirmation::Context;
 use ring::rand::SecureRandom;
 use serde::Deserialize;
 use serde_json::json;
@@ -64,11 +63,8 @@ impl Key {
             .ok()
     }
 
-    fn open(&self, s: &App, owner: Uuid, factor: Uuid, seed: &[u8]) -> Option<Totp> {
-        let context = context(&s.origin, owner, factor);
-        let plain = Envelope::Hosted(&context).open(&self.0, seed).ok()?;
-        let secret: &[u8; SEED_BYTES] = plain.as_slice().try_into().ok()?;
-        authenticator::verifier(secret)
+    fn open(&self, s: &App, owner: Uuid, factor: Uuid, sealed: &[u8]) -> Option<Totp> {
+        authenticator::open_verifier(&self.0, &context(&s.origin, owner, factor), sealed)
     }
 }
 
@@ -164,7 +160,6 @@ enum Intent {
 pub(super) struct Enrollment {
     previous: Option<Uuid>,
     replacement: Option<Replacement>,
-    checks: CodeChecks,
 }
 
 struct Replacement {
@@ -203,13 +198,19 @@ pub(super) async fn read(State(s): State<App>, headers: HeaderMap) -> http::Resp
     ))
 }
 
+fn change_context<'a>(
+    s: &'a App,
+    headers: &HeaderMap,
+) -> http::ResponseResult<(&'a Admin, &'a Key, hmac::Tag)> {
+    let (admin, tag) = owner_mutation_context(s, headers).map_err(OwnerMutationError::response)?;
+    let key = admin.totp.as_ref().ok_or_else(unavailable)?;
+    Ok((admin, key, tag))
+}
+
 pub(super) async fn options(State(s): State<App>, req: Request) -> Response {
-    let (admin, tag) = match owner_mutation_context(&s, req.headers()) {
-        Ok(proof) => proof,
-        Err(e) => return e.response(),
-    };
-    let Some(key) = &admin.totp else {
-        return unavailable();
+    let (admin, key, tag) = match change_context(&s, req.headers()) {
+        Ok(context) => context,
+        Err(response) => return response.into_response(),
     };
     let Some(intent) = crate::setup::credential::<Intent>(req).await else {
         return http::error(
@@ -257,12 +258,11 @@ pub(super) async fn options(State(s): State<App>, req: Request) -> Response {
     if ctx.timeout().is_none() {
         return expired();
     }
-    let id = admin.totp_enrollments.issue(
+    let id = admin.totp_enrollments.issue_code(
         ctx,
         Enrollment {
             previous,
             replacement,
-            checks: CodeChecks::default(),
         },
     );
     http::success(json!({
@@ -271,28 +271,20 @@ pub(super) async fn options(State(s): State<App>, req: Request) -> Response {
 }
 
 pub(super) async fn apply(State(s): State<App>, Path(id): Path<String>, req: Request) -> Response {
-    let (admin, tag) = match owner_mutation_context(&s, req.headers()) {
-        Ok(proof) => proof,
-        Err(e) => return e.response(),
-    };
-    let Some(key) = &admin.totp else {
-        return unavailable();
+    let (admin, key, tag) = match change_context(&s, req.headers()) {
+        Ok(context) => context,
+        Err(response) => return response.into_response(),
     };
     let Ok(id) = Uuid::parse_str(&id) else {
         return expired();
     };
-    let Some((ctx, flow)) = admin.totp_enrollments.take(id, &tag, Instant::now()) else {
+    let Some((ctx, attempt)) = admin.totp_enrollments.take(id, &tag, Instant::now()) else {
         return expired();
     };
-    let retry = |ctx: Context, mut flow: Enrollment| {
-        if !flow.checks.retry_after_failure() {
-            return limited();
-        }
-        admin.totp_enrollments.retain(id, ctx, flow);
-        invalid()
-    };
+    let retry = |ctx, attempt| admin.totp_enrollments.reject_code(id, ctx, attempt);
+    let flow = &attempt.state;
     let Some(codes) = crate::setup::credential::<Codes>(req).await else {
-        return retry(ctx, flow);
+        return retry(ctx, attempt);
     };
     if ctx.timeout().is_none() {
         return expired();
@@ -305,11 +297,11 @@ pub(super) async fn apply(State(s): State<App>, Path(id): Path<String>, req: Req
     let current_step = match (flow.previous, &codes.current_code) {
         (Some(factor), Some(code)) => match check_current(&s, key, ctx.owner, factor, code).await {
             Ok(Some(step)) => Some(step),
-            Ok(None) => return retry(ctx, flow),
+            Ok(None) => return retry(ctx, attempt),
             Err(response) => return response.into_response(),
         },
         (None, None) => None,
-        _ => return retry(ctx, flow),
+        _ => return retry(ctx, attempt),
     };
     let new_step = match (&flow.replacement, &codes.new_code) {
         (Some(proposed), Some(code)) => {
@@ -321,11 +313,11 @@ pub(super) async fn apply(State(s): State<App>, Path(id): Path<String>, req: Req
             };
             match authenticator::verified_step(&totp, &code.0, now.as_secs()) {
                 Some(step) => Some(step),
-                None => return retry(ctx, flow),
+                None => return retry(ctx, attempt),
             }
         }
         (None, None) => None,
-        _ => return retry(ctx, flow),
+        _ => return retry(ctx, attempt),
     };
     let approval_id = match confirmation::issue(
         &s,
@@ -337,7 +329,9 @@ pub(super) async fn apply(State(s): State<App>, Path(id): Path<String>, req: Req
     .await
     {
         Ok(id) => id,
-        Err(response) if response.status() == StatusCode::BAD_REQUEST => return retry(ctx, flow),
+        Err(response) if response.status() == StatusCode::BAD_REQUEST => {
+            return retry(ctx, attempt);
+        }
         Err(response) => return response.into_response(),
     };
     let applied = sqlx::query_scalar::<_, String>(
@@ -364,7 +358,7 @@ pub(super) async fn apply(State(s): State<App>, Path(id): Path<String>, req: Req
         Ok("denied") => denied(),
         Ok("expired") => expired(),
         Ok("changed") => changed(),
-        Ok("invalid") => retry(ctx, flow),
+        Ok("invalid") => retry(ctx, attempt),
         _ => unavailable(),
     }
 }

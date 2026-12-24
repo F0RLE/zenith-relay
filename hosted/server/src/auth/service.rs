@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 pub(super) mod readiness;
 pub(super) const SETUP_PAGE: &str = "/admin/operations/setup";
+pub(super) const SERVICE_PAGE: &str = "/admin/service";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +65,47 @@ pub(super) async fn read(State(s): State<App>, headers: HeaderMap) -> http::Resp
     Ok(http::success(json!({
         "mode":mode,"revision":revision.to_string(),"identity_configured":s.customer.is_some(),
     })))
+}
+
+pub(super) async fn read_api_access(
+    State(s): State<App>,
+    headers: HeaderMap,
+) -> http::ResponseResult {
+    let cookie = OwnerCookie::read(&s, &headers).map_err(|_| denied())?;
+    api_access(&s, &cookie.session_tag(), None).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiAccess {
+    enabled: bool,
+}
+
+pub(super) async fn change_api_access(State(s): State<App>, req: Request) -> http::ResponseResult {
+    let tag = owner_mutation(&s, req.headers()).map_err(|error| error.response())?;
+    let change = crate::setup::credential::<ApiAccess>(req)
+        .await
+        .ok_or_else(|| {
+            http::error(
+                StatusCode::BAD_REQUEST,
+                "invalid_api_access",
+                "Expected a boolean enabled setting.",
+            )
+        })?;
+    api_access(&s, &tag, Some(change.enabled)).await
+}
+
+async fn api_access(s: &App, tag: &hmac::Tag, enabled: Option<bool>) -> http::ResponseResult {
+    let result: Option<bool> =
+        sqlx::query_scalar("SELECT relay_hosted.owner_customer_api($1,$2,$3)")
+            .bind(&s.origin)
+            .bind(tag.as_ref())
+            .bind(enabled)
+            .fetch_one(&s.pool)
+            .await
+            .map_err(|_| unavailable())?;
+    let enabled = result.ok_or_else(denied)?;
+    Ok(http::success(json!({"enabled":enabled})))
 }
 
 pub(super) async fn submit(s: App, req: Request, submission: Submission) -> http::ResponseResult {

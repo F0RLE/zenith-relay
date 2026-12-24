@@ -4,7 +4,7 @@ use zeroize::Zeroizing;
 
 pub(crate) type Token = Zeroizing<[u8; 32]>;
 pub(super) const ATTEMPT: &str = "__Host-relay_admin_attempt";
-pub(super) const SESSION: &str = "__Host-relay_admin";
+pub(super) const SESSION: &str = zenith_relay_core::accounts::handoff::SESSION_COOKIE;
 pub(crate) const FIRST_OWNER: &str = "__Host-relay_first_owner";
 pub(crate) const FIRST_OWNER_SECONDS: u32 = 90;
 
@@ -19,9 +19,9 @@ pub(crate) fn first_owner_proof(token: &Token) -> ring::digest::Digest {
 }
 
 pub(crate) fn one<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next()?.to_str().ok()?;
-    values.next().is_none().then_some(value)
+    zenith_relay_core::single_header(headers, name)?
+        .to_str()
+        .ok()
 }
 
 pub(crate) fn same_origin(headers: &HeaderMap, origin: &str) -> bool {

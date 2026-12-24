@@ -191,6 +191,7 @@ pub(super) async fn verify(State(s): State<App>, req: Request) -> Response {
         return denied();
     };
     let previous = browser::cookie(req.headers(), SESSION);
+    let device = SessionDevice::read(req.headers());
     let Some(credential) = crate::setup::credential::<PublicKeyCredential>(req).await else {
         return denied();
     };
@@ -262,7 +263,12 @@ pub(super) async fn verify(State(s): State<App>, req: Request) -> Response {
         return unavailable();
     }
     match issued {
-        Ok(Some((None, _))) => signed_in(&session),
+        Ok(Some((None, _))) => {
+            device
+                .record(&s.pool, &admin.session_tag(&session), true)
+                .await;
+            signed_in(&session)
+        }
         Ok(Some((Some(factor), deadline_ms))) => require_second_factor(
             admin,
             user,
@@ -363,6 +369,9 @@ pub(super) async fn first_owner(State(s): State<App>, headers: HeaderMap) -> Res
         return unavailable();
     }
     let mut response = if issued {
+        SessionDevice::read(&headers)
+            .record(&s.pool, &admin.session_tag(&session), true)
+            .await;
         signed_in(&session)
     } else {
         denied()
@@ -411,6 +420,7 @@ pub(super) async fn second_factor(State(s): State<App>, req: Request) -> Respons
         }
     };
     let previous = browser::cookie(req.headers(), SESSION);
+    let device = SessionDevice::read(req.headers());
     let Some(totp::LoginCode { code }) = crate::setup::credential(req).await else {
         return retry(first);
     };
@@ -461,7 +471,12 @@ pub(super) async fn second_factor(State(s): State<App>, req: Request) -> Respons
         return unavailable();
     }
     match outcome.as_deref() {
-        Ok("signed_in") => signed_in(&session),
+        Ok("signed_in") => {
+            device
+                .record(&s.pool, &admin.session_tag(&session), true)
+                .await;
+            signed_in(&session)
+        }
         Ok("invalid") => retry(first),
         Ok("expired") => totp::expired(),
         _ => unavailable(),

@@ -1,118 +1,9 @@
 use super::*;
-use std::{collections::HashMap, sync::Mutex};
 
-const TICKET: &str = "__Host-relay_customer_link";
-const TICKET_LIFE: Duration = Duration::from_secs(60);
-const MAX_TICKETS: usize = 64;
-
-#[derive(Default)]
-pub(super) struct Links(Mutex<HashMap<[u8; 32], Ticket>>);
-
-struct Ticket {
-    confirmation: Uuid,
-    method: ProofMethod,
-    session: hmac::Tag,
-    context: LoginContext,
-    until: Instant,
-    subject: [u8; 32],
-}
-
-impl Ticket {
-    fn matches(&self, session: &hmac::Tag, confirmation: Uuid) -> bool {
-        self.confirmation == confirmation
-            && self.until > Instant::now()
-            && bool::from(self.session.as_ref().ct_eq(session.as_ref()))
-    }
-}
-
-impl Links {
-    pub(super) fn verified(
-        &self,
-        method: ProofMethod,
-        session: hmac::Tag,
-        context: LoginContext,
-        attempt_end: Instant,
-        subject: [u8; 32],
-    ) -> Response {
-        let Some(token) = browser::random() else {
-            return redirect("unavailable");
-        };
-        let now = Instant::now();
-        let mut entries = self.0.lock().unwrap();
-        entries.retain(|_, ticket| ticket.until > now);
-        let until = attempt_end.min(now + TICKET_LIFE);
-        if entries.len() >= MAX_TICKETS || until <= now {
-            return redirect("unavailable");
-        }
-        let confirmation = Uuid::new_v4();
-        entries.insert(
-            *token,
-            Ticket {
-                confirmation,
-                method,
-                session,
-                context,
-                until,
-                subject,
-            },
-        );
-        // The URL selects the proof shown in this tab; only the cookie and original session authorize it.
-        let mut response = Redirect::to(&format!(
-            "/app/profile?login_link=finish&link_confirmation={confirmation}#security"
-        ))
-        .into_response();
-        browser::set(
-            &mut response,
-            TICKET,
-            Some(&token),
-            TICKET_LIFE.as_secs() as u32,
-        );
-        response
-    }
-
-    pub(super) fn clear(&self, headers: &HeaderMap, response: &mut Response) {
-        if let Some(token) = browser::cookie(headers, TICKET) {
-            self.0.lock().unwrap().remove(&*token);
-            browser::set(response, TICKET, None, 0);
-        }
-    }
-
-    fn pending(
-        &self,
-        headers: &HeaderMap,
-        session: &hmac::Tag,
-        confirmation: Uuid,
-    ) -> Option<&'static str> {
-        let token = browser::cookie(headers, TICKET)?;
-        self.0
-            .lock()
-            .unwrap()
-            .get(&*token)
-            .filter(|ticket| ticket.matches(session, confirmation))
-            .map(|ticket| ticket.method.name())
-    }
-
-    fn take(&self, headers: &HeaderMap, session: &hmac::Tag, confirmation: Uuid) -> Option<Ticket> {
-        let token = browser::cookie(headers, TICKET)?;
-        let mut entries = self.0.lock().unwrap();
-        if !entries
-            .get(&*token)
-            .is_some_and(|ticket| ticket.matches(session, confirmation))
-        {
-            return None;
-        }
-        entries.remove(&*token)
-    }
-}
-
-fn confirmation(query: Option<&str>) -> Option<Uuid> {
+pub(super) fn confirmation(query: Option<&str>) -> Option<Uuid> {
     query
         .and_then(|query| query.strip_prefix("confirmation="))
         .and_then(|id| Uuid::try_parse(id).ok())
-}
-
-pub(super) fn redirect(result: &str) -> Response {
-    Redirect::to(&format!("/app/profile?login_link={result}#security")).into_response()
 }
 
 pub(super) fn routes() -> Router<App> {
@@ -181,9 +72,11 @@ async fn read(State(s): State<App>, headers: HeaderMap, RawQuery(query): RawQuer
     };
     match status(&s, &auth).await {
         Ok(status) => {
-            let links = &s.customer.as_ref().expect("customer credential").links;
-            let pending = confirmation(query.as_deref())
-                .and_then(|id| links.pending(&headers, auth.session_tag(), id));
+            let c = s.customer.as_ref().expect("customer credential");
+            let pending = confirmation(query.as_deref()).and_then(|id| {
+                c.confirmations
+                    .pending_method(Action::Link, &headers, auth.session_tag(), id)
+            });
             http::success(
                 json!({"linked":status.methods,"recent_login":status.fresh,"pending":pending}),
             )
@@ -197,34 +90,44 @@ async fn finish(State(s): State<App>, headers: HeaderMap, RawQuery(query): RawQu
         Ok(auth) => auth,
         Err(error) => return error.response(),
     };
-    let links = &s.customer.as_ref().expect("customer credential").links;
-    let Some(ticket) =
-        confirmation(query.as_deref()).and_then(|id| links.take(&headers, auth.session_tag(), id))
-    else {
+    let c = s.customer.as_ref().expect("customer credential");
+    let Some(ticket) = confirmation(query.as_deref()).and_then(|id| {
+        c.confirmations
+            .take(&headers, Action::Link, auth.session_tag(), id)
+    }) else {
         return expired();
     };
-    let result = auth
-        .query_scalar::<String>(
-            "SELECT relay_hosted.link_customer_login_method($1,$2,$3,$4,$5,$6,$7,$8)",
-        )
-        .bind(ticket.method.name())
-        .bind(ticket.subject.as_slice())
-        .bind(ticket.context.revision)
-        .bind(ticket.context.deadline_ms)
-        .fetch_one(&s.pool)
+    let result = ticket
+        .fence
+        .write(&s.pool, async |tx| {
+            let outcome = auth
+                .query_scalar::<String>(
+                    "SELECT relay_hosted.link_customer_login_method($1,$2,$3,$4,$5,$6,$7,$8)",
+                )
+                .bind(ticket.method.name())
+                .bind(ticket.proof.digest.as_slice())
+                .bind(ticket.context.revision)
+                .bind(ticket.context.deadline_ms)
+                .fetch_one(&mut *tx)
+                .await?;
+            if outcome == "linked" {
+                email::remember(tx, c.provider_id(), &ticket.proof).await?;
+            }
+            Ok(outcome)
+        })
         .await;
-    let mut response = match result.as_deref() {
-        Ok("linked") => http::success(json!({"linked":ticket.method.name()})),
-        Ok("recent_login") => recent_login(),
-        Ok("conflict") => conflict(),
-        Ok("denied") => expired(),
+    let mut response = match result.as_ref().map(|row| row.as_deref()) {
+        Some(Ok("linked")) => http::success(json!({"linked":ticket.method.name()})),
+        Some(Ok("recent_login")) => recent_login(),
+        Some(Ok("conflict")) => conflict(),
+        Some(Ok("denied")) | None => expired(),
         _ => unavailable(),
     };
-    browser::set(&mut response, TICKET, None, 0);
+    browser::set(&mut response, confirmation::COOKIE, None, 0);
     response
 }
 
-fn conflict() -> Response {
+pub(super) fn conflict() -> Response {
     http::error(
         StatusCode::CONFLICT,
         "customer_login_method_conflict",
@@ -232,7 +135,7 @@ fn conflict() -> Response {
     )
 }
 
-fn recent_login() -> Response {
+pub(super) fn recent_login() -> Response {
     http::error(
         StatusCode::CONFLICT,
         "customer_recent_login_required",
@@ -240,7 +143,7 @@ fn recent_login() -> Response {
     )
 }
 
-fn expired() -> Response {
+pub(super) fn expired() -> Response {
     http::error(
         StatusCode::CONFLICT,
         "customer_login_link_expired",

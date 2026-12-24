@@ -64,7 +64,7 @@ impl<T> Attempts<T> {
         id
     }
 
-    pub(super) fn retain(&self, id: Uuid, ctx: Context, step: T) {
+    fn retain(&self, id: Uuid, ctx: Context, step: T) {
         let now = Instant::now();
         let mut book = self.0.lock().unwrap();
         book.pending.retain(|_, (c, _)| c.until > now);
@@ -80,6 +80,38 @@ impl<T> Attempts<T> {
             return None;
         }
         book.pending.remove(&id).filter(|(ctx, _)| ctx.until > now)
+    }
+}
+
+pub(super) struct CodeAttempt<T> {
+    pub(super) state: T,
+    checks: totp::CodeChecks,
+}
+
+pub(super) type CodeAttempts<T> = Attempts<CodeAttempt<T>>;
+
+impl<T> CodeAttempts<T> {
+    pub(super) fn issue_code(&self, ctx: Context, state: T) -> Uuid {
+        self.issue(
+            ctx,
+            CodeAttempt {
+                state,
+                checks: totp::CodeChecks::default(),
+            },
+        )
+    }
+
+    pub(super) fn reject_code(
+        &self,
+        id: Uuid,
+        ctx: Context,
+        mut attempt: CodeAttempt<T>,
+    ) -> Response {
+        if !attempt.checks.retry_after_failure() {
+            return totp::limited();
+        }
+        self.retain(id, ctx, attempt);
+        totp::invalid()
     }
 }
 
@@ -117,14 +149,13 @@ pub(super) struct Pending<T> {
     command: T,
     factor: Option<Uuid>,
     code_required: bool,
-    checks: totp::CodeChecks,
 }
 
 pub(super) trait OwnerAction {
     fn audit(&self) -> (&'static str, Option<Uuid>);
 }
 
-pub(super) type CommandAttempts<T> = Attempts<Pending<T>>;
+pub(super) type CommandAttempts<T> = CodeAttempts<Pending<T>>;
 
 /// A pending command has one store for both issuance and verification.
 pub(super) trait StoredAction: OwnerAction + Sized {
@@ -249,13 +280,12 @@ pub(super) async fn start<T: StoredAction>(s: &App, tag: hmac::Tag, command: T) 
         return totp::limited();
     }
     let code_required = !recent;
-    let confirmation_id = attempts.issue(
+    let confirmation_id = attempts.issue_code(
         ctx,
         Pending {
             command,
             factor,
             code_required,
-            checks: totp::CodeChecks::default(),
         },
     );
     let method = if code_required {
@@ -306,18 +336,13 @@ pub(super) async fn verify<T: StoredAction>(
     let (admin, tag) = owner_mutation_context(s, req.headers()).map_err(VerifyError::Session)?;
     let id = Uuid::parse_str(id).map_err(|_| VerifyError::Expired)?;
     let attempts = T::attempts(admin);
-    let (ctx, pending) = attempts
+    let (ctx, attempt) = attempts
         .take(id, &tag, Instant::now())
         .ok_or(VerifyError::Expired)?;
-    let retry = |ctx: Context, mut pending: Pending<T>| {
-        if !pending.checks.retry_after_failure() {
-            return VerifyError::Response(totp::limited().into());
-        }
-        attempts.retain(id, ctx, pending);
-        VerifyError::Response(totp::invalid().into())
-    };
+    let retry = |ctx, attempt| VerifyError::Response(attempts.reject_code(id, ctx, attempt).into());
+    let pending = &attempt.state;
     let Some(proof) = setup::credential::<CodeProof>(req).await else {
-        return Err(retry(ctx, pending));
+        return Err(retry(ctx, attempt));
     };
     db::closed_setup(&s.pool, &s.origin)
         .await
@@ -340,21 +365,21 @@ pub(super) async fn verify<T: StoredAction>(
                 .map_err(VerifyError::Response)?
             {
                 Some(step) => Some(step),
-                None => return Err(retry(ctx, pending)),
+                None => return Err(retry(ctx, attempt)),
             }
         }
         (false, _, None) => None,
-        _ => return Err(retry(ctx, pending)),
+        _ => return Err(retry(ctx, attempt)),
     };
     let approval_id = match issue(s, &ctx, pending.factor, step, pending.command.audit()).await {
         Ok(id) => id,
         Err(response) if response.status() == StatusCode::BAD_REQUEST => {
-            return Err(retry(ctx, pending));
+            return Err(retry(ctx, attempt));
         }
         Err(response) => return Err(VerifyError::Response(response)),
     };
     Ok((
-        pending.command,
+        attempt.state.command,
         Approval {
             id: approval_id,
             context: ctx,
@@ -695,5 +720,34 @@ mod tests {
         }
         assert!(!attempts.reserve(now + LIFE - Duration::from_millis(1)));
         assert!(attempts.reserve(now + LIFE));
+    }
+
+    #[test]
+    fn rejected_codes_keep_the_same_challenge_until_the_budget_is_spent() {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &[7; 32]);
+        let session = hmac::sign(&key, b"owner-session");
+        let other = hmac::sign(&key, b"another-session");
+        let attempts = CodeAttempts::default();
+        let now = Instant::now();
+        let owner = Uuid::new_v4();
+        let id = attempts.issue_code(Context::session(session, owner, 100, now), "verify");
+
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            assert!(attempts.take(id, &other, now).is_none());
+            let (ctx, attempt) = attempts.take(id, &session, now).unwrap();
+            assert_eq!(
+                (ctx.owner, ctx.deadline_ms, ctx.until),
+                (owner, 100, now + LIFE)
+            );
+            assert_eq!(attempt.state, "verify");
+            assert_eq!(attempts.reject_code(id, ctx, attempt).status(), status);
+        }
+        assert!(attempts.take(id, &session, now).is_none());
     }
 }

@@ -71,7 +71,7 @@ impl Change {
 
 pub(in crate::auth) async fn read(
     State(s): State<App>,
-    Path(source): Path<Uuid>,
+    http::PathId(source): http::PathId,
     RawQuery(query): RawQuery,
     h: HeaderMap,
 ) -> http::ResponseResult {
@@ -93,7 +93,7 @@ pub(in crate::auth) async fn read(
 
 pub(in crate::auth) async fn change(
     State(s): State<App>,
-    Path(source): Path<Uuid>,
+    http::PathId(source): http::PathId,
     RawQuery(query): RawQuery,
     req: Request,
 ) -> http::ResponseResult {

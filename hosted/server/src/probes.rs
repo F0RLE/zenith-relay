@@ -2,7 +2,7 @@
 mod metrics;
 pub(crate) use metrics::loopback_host;
 
-use crate::{db, inference::SocketBudget, vault::Vault};
+use crate::{db, inference::TextProbes, vault::Vault};
 use axum::{Router, extract::State, http::StatusCode, routing::get};
 use sqlx::PgPool;
 use std::{sync::Arc, time::Duration};
@@ -10,7 +10,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 pub(crate) enum Stores {
     Control(PgPool),
-    Text(PgPool, Vault, Option<Arc<SocketBudget>>),
+    Text(Vault, TextProbes),
     Transfers(Vault),
 }
 
@@ -57,9 +57,10 @@ impl Readiness {
 
     async fn check_stores(&self, slot: Arc<OwnedSemaphorePermit>) -> bool {
         let vault = match &self.stores {
-            Stores::Control(pool) => return db::storage_ready(pool, &self.origin).await,
-            Stores::Text(pool, vault, _) => {
-                if !db::storage_ready(pool, &self.origin).await {
+            Stores::Control(pool) => return db::storage_ready(pool, &self.origin, None).await,
+            Stores::Text(vault, probes) => {
+                let ready = db::storage_ready(&probes.db.pool, &self.origin, None);
+                if !probes.db.limited(ready).await {
                     return false;
                 }
                 vault

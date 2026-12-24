@@ -1,6 +1,5 @@
 use super::*;
-use axum::extract::Path;
-use confirmation::{Execution, Mutation, MutationRejection, Outcome, Submission};
+use confirmation::MutationRejection;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -36,23 +35,11 @@ struct RequestChange {
     action: Action,
 }
 
-pub(super) struct Change {
+struct Change {
     source: Uuid,
     operation_id: Uuid,
     revision: i64,
     action: Action,
-}
-
-impl confirmation::OwnerAction for Change {
-    fn audit(&self) -> (&'static str, Option<Uuid>) {
-        ("source_remove", Some(self.operation_id))
-    }
-}
-
-impl confirmation::StoredAction for Change {
-    fn attempts(admin: &Admin) -> &confirmation::CommandAttempts<Self> {
-        &admin.source_removals
-    }
 }
 
 impl Change {
@@ -68,37 +55,18 @@ impl Change {
         })
     }
 
-    async fn execute_sql(
-        &self,
-        s: &App,
-        proof: Execution<'_>,
-        receipt_only: bool,
-    ) -> sqlx::Result<String> {
-        proof.query(
-            &s.origin,
-            "SELECT relay_hosted.change_source_serving($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
-            |query| {
-                query
-                    .bind(self.source)
-                    .bind(self.operation_id)
-                    .bind(self.revision)
-                    .bind(self.action.as_str())
-            },
-        )
-        .bind(receipt_only)
-        .fetch_one(&s.pool)
-        .await
-    }
-}
-
-impl Mutation for Change {
-    type Data = String;
-
-    async fn execute(&self, s: &App, proof: Execution<'_>) -> Outcome<String> {
-        self.execute_sql(s, proof, false).await.into()
-    }
-
-    async fn respond(&self, result: sqlx::Result<String>) -> Response {
+    async fn execute(self, s: &App, tag: hmac::Tag, receipt_only: bool) -> Response {
+        let result =
+            sqlx::query_scalar("SELECT relay_hosted.change_source_serving($1,$2,$3,$4,$5,$6,$7)")
+                .bind(&s.origin)
+                .bind(tag.as_ref())
+                .bind(self.source)
+                .bind(self.operation_id)
+                .bind(self.revision)
+                .bind(self.action.as_str())
+                .bind(receipt_only)
+                .fetch_one(&s.pool)
+                .await;
         confirmation::mutation_response(result, self.operation_id, invalid, |code| {
             Some(match code {
                 "missing" => MutationRejection::Missing,
@@ -120,23 +88,20 @@ impl Mutation for Change {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    Change,
-    Receipt,
-    Options,
+pub(super) async fn change(
+    State(s): State<App>,
+    http::PathId(id): http::PathId,
+    req: Request,
+) -> Response {
+    submit(&s, id, req, false).await
 }
 
-pub(super) async fn change(State(s): State<App>, Path(id): Path<Uuid>, req: Request) -> Response {
-    submit(&s, id, req, Mode::Change).await
-}
-
-pub(super) async fn receipt(State(s): State<App>, Path(id): Path<Uuid>, req: Request) -> Response {
-    submit(&s, id, req, Mode::Receipt).await
-}
-
-pub(super) async fn options(State(s): State<App>, Path(id): Path<Uuid>, req: Request) -> Response {
-    submit(&s, id, req, Mode::Options).await
+pub(super) async fn receipt(
+    State(s): State<App>,
+    http::PathId(id): http::PathId,
+    req: Request,
+) -> Response {
+    submit(&s, id, req, true).await
 }
 
 fn invalid() -> Response {
@@ -147,27 +112,16 @@ fn invalid() -> Response {
     )
 }
 
-async fn submit(s: &App, source: Uuid, req: Request, mode: Mode) -> Response {
-    let submission = match mode {
-        Mode::Change | Mode::Receipt => Submission::Direct,
-        Mode::Options => Submission::Options,
-    };
-    let prepared = match confirmation::prepare_closed_change(s, req, |req| async move {
+async fn submit(s: &App, source: Uuid, req: Request, receipt_only: bool) -> Response {
+    match confirmation::prepare_closed_change(s, req, |req| async move {
         crate::setup::credential(req)
             .await
             .and_then(|cmd| Change::prepare(source, cmd))
-            .filter(|c| submission != Submission::Options || matches!(c.action, Action::Remove))
             .ok_or_else(invalid)
     })
     .await
     {
-        Ok(prepared) => prepared,
-        Err(response) => return response.into_response(),
-    };
-    if mode == Mode::Receipt {
-        let (tag, change) = prepared;
-        let result = change.execute_sql(s, Execution::Session(&tag), true).await;
-        return change.respond(result).await;
+        Ok((tag, change)) => change.execute(s, tag, receipt_only).await,
+        Err(response) => response.into_response(),
     }
-    submission.run(s, prepared).await
 }

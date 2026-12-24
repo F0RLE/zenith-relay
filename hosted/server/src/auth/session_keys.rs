@@ -14,7 +14,7 @@ use std::{
 };
 use uuid::Uuid;
 
-/// Durable cookie verifiers for the installer-managed control slots.
+/// Durable cookie verifiers shared by control process lifetimes.
 pub struct BrowserSessionKeys(hkdf::Prk);
 
 impl BrowserSessionKeys {

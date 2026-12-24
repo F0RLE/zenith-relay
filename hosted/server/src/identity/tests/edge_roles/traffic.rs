@@ -66,10 +66,27 @@ pub(super) async fn publish(db: &PgPool, scope: Uuid, vault: &Vault, supplier: &
         item,
         MODEL,
         (1000, 16),
-        ["2", "1", "3"],
+        ["2", ".40", "3"],
     )
     .await;
-    text_store::publish_at(db, item, 1, None, 1, None).await;
+    let offer = text_store::publish_at(db, item, 1, None, 1, None).await;
+    // Reach the balance check on an eligible route. The previous fixture
+    // bought cached input at 1 and sold it at .40, so it had no supply.
+    let terms: (bool, bool, bool) = sqlx::query_as(
+        "SELECT relay_hosted.text_terms_fit(sale,cost),
+                relay_hosted.text_terms_fit(sale,cost || '{\"cached\":\"1\"}'::jsonb),
+                EXISTS(SELECT FROM relay_hosted.text_offer_supply(o))
+         FROM relay_hosted.text_offers o
+         JOIN relay_hosted.text_purchase_rates p ON p.item=o.inventory_id AND p.revision=1
+         CROSS JOIN LATERAL (SELECT relay_hosted.text_offer_terms(o) sale,
+                                    relay_hosted.text_purchase_terms(p) cost) terms
+         WHERE o.id=$1",
+    )
+    .bind(offer)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(terms, (true, false, true));
 }
 
 pub(super) async fn fund(boot: &PgPool, pay: &PgPool, a: Uuid, b: Uuid) {
@@ -171,7 +188,15 @@ pub(super) async fn check(
     let models = || site.client.get(format!("{}/v1/models", site.url));
     expect(models().header(header::COOKIE, &personal.session), 401).await;
     expect(models().bearer_auth(&owner_key.bearer), 200).await;
-    expect(submit(site, owner_key, "no-personal-credit", "test"), 402).await;
+    let denied = submit(site, owner_key, "no-personal-credit", "test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(
+        denied.json::<Value>().await.unwrap()["error"]["code"],
+        "relay_insufficient_balance"
+    );
     assert_eq!(supplier.calls.load(Ordering::SeqCst), 0);
     let r = submit(site, &bk, "b-paid", "test").send().await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);

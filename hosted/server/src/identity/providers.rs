@@ -1,4 +1,4 @@
-use super::oidc::{self, Failure, NamedProvider, Nonce, PkceCodeVerifier, Wire};
+use super::oidc::{self, Failure, NamedProvider, Nonce, PkceCodeVerifier, RequestedClaims, Wire};
 use crate::config::{self, Config};
 use ring::hmac;
 use serde::Deserialize;
@@ -13,6 +13,7 @@ pub struct CustomerFederationSettings {
     id: Uuid,
     google: Option<Client>,
     telegram: Option<Client>,
+    pub(super) email: Option<super::email::Settings>,
 }
 
 #[derive(Deserialize)]
@@ -38,7 +39,7 @@ impl CustomerFederationSettings {
     ) -> Result<(), &'static str> {
         if site.scheme() != "https"
             || self.id.is_nil()
-            || self.clients().next().is_none()
+            || (self.email.is_none() && self.clients().next().is_none())
             || legacy.is_some_and(|legacy| legacy.id != self.id)
             || self.clients().any(|(method, client)| {
                 !method.valid_client(client)
@@ -46,6 +47,9 @@ impl CustomerFederationSettings {
             })
         {
             return Err("invalid customer federation registration");
+        }
+        if let Some(email) = &self.email {
+            email.validate(site)?;
         }
         Ok(())
     }
@@ -69,13 +73,22 @@ pub(super) enum Provider {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProofMethod {
+    Email,
     Oidc,
     Named(NamedProvider),
+}
+
+pub(super) struct VerifiedProof {
+    pub digest: [u8; 32],
+    pub mail_recipient: Option<Vec<u8>>,
+    pub display_name: Option<String>,
+    pub email_name: Option<String>,
 }
 
 impl ProofMethod {
     pub fn name(self) -> &'static str {
         match self {
+            Self::Email => super::email::METHOD,
             Self::Oidc => "oidc",
             Self::Named(method) => method.name(),
         }
@@ -130,12 +143,18 @@ impl Provider {
         state: &str,
         nonce: &Nonce,
         email_link: bool,
+        profile: bool,
     ) -> (Url, PkceCodeVerifier) {
         match self {
-            Self::Custom(provider) => provider.authorize(state, nonce, email_link),
+            Self::Custom(provider) => provider.authorize(state, nonce, email_link, profile),
             Self::Named { method, wire, .. } => {
+                let claims = match (method, profile) {
+                    (NamedProvider::Google, true) => RequestedClaims::GoogleProfile,
+                    (NamedProvider::Telegram, true) => RequestedClaims::TelegramProfile,
+                    (_, false) => RequestedClaims::Default,
+                };
                 let (mut url, verifier) =
-                    wire.authorize(state, method.uses_nonce().then_some(nonce));
+                    wire.authorize_for(state, method.uses_nonce().then_some(nonce), claims);
                 if *method == NamedProvider::Google {
                     url.query_pairs_mut()
                         .append_pair("prompt", "select_account");
@@ -152,7 +171,7 @@ impl Provider {
         nonce: Nonce,
         realm_binding: &[u8; 32],
         email_since: Option<u64>,
-    ) -> Result<[u8; 32], Failure> {
+    ) -> Result<VerifiedProof, Failure> {
         match self {
             Self::Custom(provider) => {
                 provider
@@ -164,10 +183,18 @@ impl Provider {
                 wire,
                 subject_key,
             } => {
-                let subject = wire
-                    .subject(code, verifier, method.uses_nonce().then_some(nonce))
+                let identity = wire
+                    .verify_identity(code, verifier, method.uses_nonce().then_some(nonce), None)
                     .await?;
-                Ok(oidc::tag(subject_key, &[subject.as_bytes()]))
+                Ok(VerifiedProof {
+                    digest: oidc::tag(subject_key, &[identity.subject.as_bytes()]),
+                    mail_recipient: None,
+                    display_name: match method {
+                        NamedProvider::Google => identity.profile_name.or(identity.email_name),
+                        NamedProvider::Telegram => identity.profile_name,
+                    },
+                    email_name: None,
+                })
             }
         }
     }
@@ -238,12 +265,17 @@ pub(super) async fn configured(
         .into_iter()
         .flat_map(CustomerFederationSettings::clients)
     {
-        let variable = match method {
-            NamedProvider::Google => "ZENITH_RELAY_HOSTED_CUSTOMER_GOOGLE_SECRET_FILE",
-            NamedProvider::Telegram => "ZENITH_RELAY_HOSTED_CUSTOMER_TELEGRAM_SECRET_FILE",
+        let (variable, invalid_secret) = match method {
+            NamedProvider::Google => (
+                "ZENITH_RELAY_HOSTED_CUSTOMER_GOOGLE_SECRET_FILE",
+                "invalid private customer Google client secret file",
+            ),
+            NamedProvider::Telegram => (
+                "ZENITH_RELAY_HOSTED_CUSTOMER_TELEGRAM_SECRET_FILE",
+                "invalid private customer Telegram client secret file",
+            ),
         };
-        let secret = config::private_credential(variable, web)
-            .ok_or("invalid private customer OIDC client secret file")?;
+        let secret = config::private_credential(variable, web).ok_or(invalid_secret)?;
         let registration = method.registration(client);
         let method_key = oidc::tag(
             &hmac::Key::new(hmac::HMAC_SHA256, key),

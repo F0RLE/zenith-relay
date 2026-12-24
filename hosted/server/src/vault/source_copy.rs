@@ -1,8 +1,9 @@
-use super::{Error, ProvisionResult, Result, Vault, lock_transaction, provision::ProxyInput};
+use super::{
+    Error, ProvisionResult, Result, Vault, lock_transaction,
+    provision::{ProxyInput, normalize_proxy_secret},
+};
 use sqlx::{Postgres, Transaction};
-use uuid::Uuid;
 use zenith_relay_hosted_device::{CopyPlan, CopyProof, CopyState};
-use zeroize::Zeroizing;
 
 type Grant = (String, Option<sqlx::types::Json<CopyPlan>>, Option<Vec<u8>>);
 
@@ -22,6 +23,9 @@ async fn grant(
     proof: &CopyProof,
     applying: bool,
 ) -> Result<Option<Grant>> {
+    if !Vault::legacy_allowed(tx, origin).await? {
+        return Ok(None);
+    }
     sqlx::query_as("SELECT * FROM relay_hosted.source_copy_access($1,$2,$3,$4,$5,$6)")
         .bind(origin)
         .bind(proof.installation_id)
@@ -44,16 +48,45 @@ impl Vault {
         }
         crate::db::closed_setup(&self.pool, origin).await?;
         let ok: bool = sqlx::query_scalar("SELECT
-            has_function_privilege('relay_hosted.source_copy_access(text,uuid,uuid,uuid,bytea,boolean)','EXECUTE')
+            has_function_privilege('relay_hosted.desktop_legacy_allowed(text)','EXECUTE')
+            AND has_function_privilege('relay_hosted.desktop_upload_allowed(text,uuid,boolean)','EXECUTE')
+            AND NOT has_function_privilege('relay_hosted.desktop_authorized(text,bytea,uuid)','EXECUTE')
+            AND NOT has_function_privilege('relay_hosted.bind_desktop_upload(text,bytea,uuid,uuid,boolean,bytea,bytea)','EXECUTE')
+            AND NOT has_function_privilege('relay_hosted.mark_desktop_sign_in(text,bytea,uuid)','EXECUTE')
+            AND NOT has_function_privilege('relay_hosted.change_desktop_trust(text,bytea,uuid,text,uuid,bytea,bytea,bigint,bigint,boolean,boolean,bigint)','EXECUTE')
+            AND has_function_privilege('relay_hosted.source_copy_access(text,uuid,uuid,uuid,bytea,boolean)','EXECUTE')
             AND has_function_privilege('relay_hosted.finish_source_copy(text,uuid,uuid,uuid,bytea)','EXECUTE')
             AND has_table_privilege('relay_hosted.desktop_copy_proxies','SELECT')
             AND has_table_privilege('relay_hosted.desktop_copy_proxies','INSERT')
             AND has_function_privilege('relay_hosted.web_source_access(text,uuid,uuid,bytea)','EXECUTE')
+            AND has_function_privilege('relay_hosted.web_source_upload_plan(text,uuid,uuid,bytea)','EXECUTE')
+            AND has_function_privilege('relay_hosted.web_key_upload_plan(text,uuid,uuid,bytea)','EXECUTE')
+            AND has_function_privilege('relay_hosted.openrouter_web_authorization(text,uuid,uuid,bytea,text)','EXECUTE')
+            AND has_function_privilege('relay_hosted.web_grant_target(text,uuid,uuid,bytea)','EXECUTE')
+            AND has_function_privilege('relay_hosted.web_copilot_rebind_target(text,uuid,uuid,bytea)','EXECUTE')
+            AND has_function_privilege('relay_hosted.web_subscription_target(text,uuid,uuid,bytea)','EXECUTE')
+            AND has_function_privilege('relay_hosted.finish_partner_verification(text,uuid,uuid,bytea)','EXECUTE')
+            AND has_function_privilege('relay_hosted.prepare_web_source_edit(text,uuid,uuid,bytea,boolean)','EXECUTE')
             AND has_function_privilege('relay_hosted.finish_web_source(text,uuid,uuid,bytea)','EXECUTE')
             AND NOT has_function_privilege('relay_hosted.approve_web_source(text,bytea,uuid,text,text,text[],boolean,bytea,bytea)','EXECUTE')
+            AND NOT has_function_privilege('relay_hosted.approve_subscription_key(text,bytea,uuid,text,text,text[],bytea,bytea,text,uuid,bigint)','EXECUTE')
+            AND NOT has_function_privilege('relay_hosted.approve_web_source_edit(text,bytea,uuid,text,text,bytea,bytea,uuid,bigint,text)','EXECUTE')
+            AND NOT has_function_privilege('relay_hosted.owner_source_configuration(text,bytea,uuid)','EXECUTE')
             AND NOT has_function_privilege('relay_hosted.web_source_receipt(text,bytea,uuid)','EXECUTE')
             AND NOT has_any_column_privilege('relay_hosted.web_source_intakes','SELECT,INSERT,UPDATE')
             AND NOT has_table_privilege('relay_hosted.web_source_intakes','DELETE,TRUNCATE')
+            AND has_function_privilege('relay_hosted.take_owner_proxy_import(text,uuid,uuid,bytea)','EXECUTE')
+            AND has_table_privilege('relay_hosted.owner_saved_proxies','SELECT')
+            AND has_table_privilege('relay_hosted.owner_saved_proxies','INSERT')
+            AND has_table_privilege('relay_hosted.owner_proxy_sources','INSERT')
+            AND NOT has_function_privilege('relay_hosted.approve_owner_proxy_import(text,bytea,uuid,bytea,bytea)','EXECUTE')
+            AND NOT has_function_privilege('relay_hosted.change_owner_proxies(text,bytea,uuid[],text)','EXECUTE')
+            AND NOT has_any_column_privilege('relay_hosted.owner_proxy_imports','SELECT,INSERT,UPDATE')
+            AND NOT has_table_privilege('relay_hosted.owner_proxy_imports','DELETE,TRUNCATE')
+            AND NOT has_any_column_privilege('relay_hosted.owner_saved_proxies','UPDATE')
+            AND NOT has_table_privilege('relay_hosted.owner_saved_proxies','DELETE,TRUNCATE')
+            AND NOT has_any_column_privilege('relay_hosted.owner_proxy_sources','UPDATE')
+            AND NOT has_table_privilege('relay_hosted.owner_proxy_sources','DELETE,TRUNCATE')
             AND NOT has_function_privilege('relay_hosted.review_source_copy(text,bytea,uuid,uuid,uuid,uuid,jsonb,bytea,bytea,bigint,bytea,bigint,bigint,boolean,boolean,bigint)','EXECUTE')
             AND NOT has_function_privilege('relay_hosted.cancel_source_copy(text,bytea,uuid,uuid,uuid,uuid,jsonb,bytea,bytea,bigint)','EXECUTE')
             AND NOT has_any_column_privilege('relay_hosted.desktop_source_copies','SELECT,INSERT,UPDATE')
@@ -85,9 +118,8 @@ impl Vault {
         let reuse_proxy = if let (CopyState::Approved, Some(plan)) = (state, row.1)
             && let Some(binding) = plan.proxy.as_ref().and_then(|p| p.binding_id)
         {
-            self.active_proxy_copy(&mut tx, proof.device_id, binding)
+            self.has_active_proxy_copy(&mut tx, proof.device_id, binding)
                 .await?
-                .is_some()
         } else {
             false
         };
@@ -106,9 +138,7 @@ impl Vault {
         }
         let proxy = proxy
             .map(|raw| {
-                let normalized = Zeroizing::new(
-                    zenith_relay_core::normalize_proxy_url(raw).map_err(|_| Error::Invalid)?,
-                );
+                let normalized = normalize_proxy_secret(raw)?;
                 (normalized.as_str() == raw)
                     .then_some(normalized)
                     .ok_or(Error::Invalid)
@@ -144,30 +174,25 @@ impl Vault {
         if current != Some(CopyState::Approved) {
             return Ok(current);
         }
-        let saved = if let Some(binding) = binding.filter(|_| reuse) {
-            self.files.bind_marker(Some(&self.marker))?;
-            let saved = self
-                .read_proxy_copy(&mut tx, proof.device_id, binding)
-                .await?;
-            let url = std::str::from_utf8(&saved).map_err(|_| Error::Storage)?;
-            if !proof.matches_payload(&plan, &tag, provider, Some(url)) {
-                return Err(Error::Conflict);
+        self.verify_marker()?;
+        let proxy = match (binding, proxy) {
+            (Some(binding), None) => {
+                let saved = self
+                    .reuse_proxy_copy(&mut tx, proof.device_id, binding)
+                    .await?;
+                let url = std::str::from_utf8(saved.url()).map_err(|_| Error::Storage)?;
+                if !proof.matches_payload(&plan, &tag, provider, Some(url)) {
+                    return Err(Error::Conflict);
+                }
+                Some(ProxyInput::Reused(saved))
             }
-            Some(saved)
-        } else {
-            None
-        };
-        let proxy = proxy
-            .map(str::as_bytes)
-            .or_else(|| saved.as_deref().map(Vec::as_slice));
-        let proxy = proxy.map(|url| match binding {
-            Some(binding) => ProxyInput::Shared {
+            (Some(binding), Some(url)) => Some(ProxyInput::SharedUpload {
                 device: proof.device_id,
                 binding,
-                url,
-            },
-            None => ProxyInput::Private(url),
-        });
+                url: url.as_bytes(),
+            }),
+            (None, proxy) => proxy.map(|url| ProxyInput::Private(url.as_bytes())),
+        };
         let result = self
             .stage_api(
                 &mut tx,
@@ -195,27 +220,5 @@ impl Vault {
         }
         tx.commit().await.map_err(|_| Error::Database)?;
         Ok(Some(CopyState::Committed))
-    }
-
-    pub(crate) async fn check_saved_route(
-        &self,
-        source: Uuid,
-        endpoint: &str,
-        proxied: bool,
-    ) -> Result<()> {
-        let matches: bool =
-            sqlx::query_scalar("SELECT relay_hosted.source_copy_route($1,$2,$3,$4)")
-                .bind(self.installation)
-                .bind(source)
-                .bind(endpoint)
-                .bind(proxied)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|_| Error::Database)?;
-        if matches {
-            Ok(())
-        } else {
-            Err(Error::Conflict)
-        }
     }
 }

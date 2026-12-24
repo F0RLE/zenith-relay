@@ -1,5 +1,5 @@
 use crate::file_mode;
-use atomicwrites::{AtomicFile, DisallowOverwrite};
+use atomicwrites::{AtomicFile, DisallowOverwrite, OverwriteBehavior};
 use ring::digest::{SHA256, digest};
 use ring::{hkdf, hmac};
 use std::{
@@ -23,7 +23,7 @@ fn private(meta: &Metadata) -> bool {
     !regular_file::is_link_or_reparse_point(meta) && file_mode::owner_only(meta)
 }
 
-fn safe_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn safe_path(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return Err(Error::Storage);
     }
@@ -40,7 +40,7 @@ fn safe_path(path: &Path) -> Result<PathBuf> {
     path.canonicalize().map_err(|_| Error::Storage)
 }
 
-fn read_private(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn read_private(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
     let limit = max as u64;
     let (file, metadata) = regular_file::open(path, limit).map_err(|_| Error::Storage)?;
     if !file_mode::owner_only(&metadata) {
@@ -101,6 +101,21 @@ impl Files {
         tag.update(device.as_bytes());
         tag.update(binding.as_bytes());
         tag.update(route);
+        Ok(tag.sign())
+    }
+
+    pub(super) fn saved_proxy_tag(&self, route: &[u8]) -> Result<[u8; 32]> {
+        let mut tag = self.secret_tag(b"relay-hosted:saved-proxy:v1")?;
+        tag.update(route);
+        Ok(tag.sign().as_ref().try_into().expect("HMAC-SHA256"))
+    }
+
+    pub(super) fn grant_capacity_tag(
+        &self,
+        resource: &zenith_relay_core::providers::connectors::GrantCapacity,
+    ) -> Result<hmac::Tag> {
+        let mut tag = self.secret_tag(b"relay-hosted:grant-capacity:v1")?;
+        tag.update(resource.as_bytes());
         Ok(tag.sign())
     }
 
@@ -194,6 +209,38 @@ impl Files {
         Envelope::Hosted(aad)
             .open(&self.key, frame)
             .map_err(|_| Error::Storage)
+    }
+
+    fn renewal_context(&self, binding: &[u8; 32], expires: u64) -> Vec<u8> {
+        [
+            &b"relay-hosted:vertex-renewal:v1"[..],
+            self.installation.as_bytes(),
+            binding,
+            &expires.to_be_bytes(),
+        ]
+        .concat()
+    }
+
+    pub(super) fn seal_renewal(
+        &self,
+        binding: &[u8; 32],
+        expires: u64,
+        token: &str,
+    ) -> Result<Vec<u8>> {
+        Envelope::Hosted(&self.renewal_context(binding, expires))
+            .seal(&self.key, token.as_bytes())
+            .map_err(|_| Error::Storage)
+    }
+
+    pub(super) fn open_renewal(
+        &self,
+        binding: &[u8; 32],
+        expires: u64,
+        frame: &[u8],
+    ) -> Result<Zeroizing<String>> {
+        let bytes = self.open_frame(&self.renewal_context(binding, expires), frame)?;
+        let token = std::str::from_utf8(&bytes).map_err(|_| Error::Storage)?;
+        Ok(Zeroizing::new(token.to_owned()))
     }
 
     pub(super) fn verified_marker(&self, expected: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>> {
@@ -353,6 +400,12 @@ fn snapshot_path(output: &Path) -> Result<PathBuf> {
     Ok(parent.join(output.file_name().ok_or(Error::Storage)?))
 }
 
+pub(crate) fn new_private_snapshot(output: &Path) -> Result<PathBuf> {
+    let path = snapshot_path(output)?;
+    create_private_dir(&path)?;
+    Ok(path)
+}
+
 fn create_private_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     let builder = {
@@ -367,6 +420,10 @@ fn create_private_dir(path: &Path) -> Result<()> {
 }
 
 fn write_sealed(path: &Path, frame: &[u8]) -> Result<()> {
+    write_private(path, frame, DisallowOverwrite)
+}
+
+pub(crate) fn write_private(path: &Path, bytes: &[u8], overwrite: OverwriteBehavior) -> Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -374,8 +431,8 @@ fn write_sealed(path: &Path, frame: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    AtomicFile::new(path, DisallowOverwrite)
-        .write_with_options(|f| f.write_all(frame), options)
+    AtomicFile::new(path, overwrite)
+        .write_with_options(|f| f.write_all(bytes), options)
         .map_err(|_| Error::Storage)
 }
 

@@ -63,7 +63,7 @@ impl Change {
 
 pub(in crate::auth) async fn read(
     State(s): State<App>,
-    Path(id): Path<Uuid>,
+    http::PathId(id): http::PathId,
     headers: HeaderMap,
 ) -> http::ResponseResult {
     read_rule_settings(
@@ -77,7 +77,7 @@ pub(in crate::auth) async fn read(
 
 pub(in crate::auth) async fn change(
     State(s): State<App>,
-    Path(id): Path<Uuid>,
+    http::PathId(id): http::PathId,
     RawQuery(query): RawQuery,
     req: Request,
 ) -> Response {

@@ -171,6 +171,7 @@ async fn owner_cabinet(
     expect(admin_change().bearer_auth(&key.bearer), 401).await;
     expect(site.get("account").bearer_auth(&key.bearer), 401).await;
     expect(personal.read(site, "admin/pools/model-rules"), 200).await;
+    check_api_pause(site, &personal, &key, owner_csrf).await;
     let signed_out = logout()
         .header("x-relay-csrf", owner_csrf)
         .send()
@@ -199,6 +200,38 @@ async fn owner_cabinet(
     assert_eq!(uuid(&account["workspace_id"]), personal.space);
     personal.assert_only_key(site, &key).await;
     (personal, key)
+}
+
+async fn check_api_pause(site: &Site, customer: &Cabinet, key: &Key, owner_csrf: &str) {
+    let set = |enabled| {
+        site.client
+            .patch(format!("{}{API}/admin/api-access", site.url))
+            .header(header::ORIGIN, &site.url)
+            .header(header::COOKIE, &customer.session)
+            .header("x-relay-csrf", owner_csrf)
+            .json(&json!({"enabled":enabled}))
+    };
+    let catalog = || {
+        site.client
+            .get(format!("{}/v1/models", site.url))
+            .bearer_auth(&key.bearer)
+    };
+    expect(catalog(), 200).await;
+    assert_eq!(data(set(false)).await["enabled"], false);
+    expect(catalog(), 401).await;
+    expect(
+        site.client
+            .post(format!("{}/v1/responses", site.url))
+            .bearer_auth(&key.bearer)
+            .json(&json!({"model":"fixture-text","input":"Test"})),
+        401,
+    )
+    .await;
+    expect(customer.mutation(new_key(site)), 409).await;
+    assert_eq!(site.account(&customer.session).await["api_enabled"], false);
+    customer.assert_only_key(site, key).await;
+    assert_eq!(data(set(true)).await["enabled"], true);
+    expect(catalog(), 200).await;
 }
 
 #[tokio::test]

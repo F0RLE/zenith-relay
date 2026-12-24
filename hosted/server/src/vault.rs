@@ -1,13 +1,21 @@
 //! Private connection storage. Only the transfer worker accepts browser source secrets.
 mod files;
+mod grants;
+pub(crate) use files::{new_private_snapshot, read_private, safe_path, write_private};
 mod provision;
+mod read;
 mod recovery;
+mod saved_proxies;
 mod shared_proxy;
 mod source_copy;
 mod source_intake;
+mod web_upload;
 pub(crate) use files::read_operator_key;
 pub use provision::{ImportRoute, ProvisionResult};
+pub(crate) use read::SourceReadError;
 pub use recovery::{backup, check_restore, restore_archive, seed_recovery};
+pub(crate) use saved_proxies::ProxyImport;
+pub(crate) use web_upload::WebUpload;
 
 use files::Files;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -36,6 +44,9 @@ pub enum Error {
     Bind,
     Role,
     Storage,
+    ProviderUnavailable,
+    GrantRejected,
+    RenewalUnconfirmed,
     RecoverySeedRequired,
     Stale,
     Invalid,
@@ -49,6 +60,9 @@ impl Error {
             Self::Bind => "vault binding could not be committed",
             Self::Role => "a separate vault database role is required",
             Self::Storage => "vault key or protected storage unavailable",
+            Self::ProviderUnavailable => "provider authorization temporarily unavailable",
+            Self::GrantRejected => "provider grant rejected; sign in again",
+            Self::RenewalUnconfirmed => "provider renewal unconfirmed; sign in again",
             Self::RecoverySeedRequired => "vault recovery archive needs seeding in maintenance",
             Self::Stale => "secret revision is no longer current",
             Self::Invalid => "invalid secret or revision",
@@ -89,6 +103,7 @@ pub struct Vault {
     pool: PgPool,
     installation: Uuid,
     marker: [u8; 32],
+    grants: std::sync::Arc<grants::Issuers>,
 }
 
 async fn lock(pool: &PgPool, exclusive: bool) -> Result<Transaction<'_, Postgres>> {
@@ -112,6 +127,35 @@ async fn lock_transaction(tx: &mut Transaction<'_, Postgres>, exclusive: bool) -
 }
 
 impl Vault {
+    pub(crate) fn storage_root(&self) -> &Path {
+        &self.files.root
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn local_fixture(
+        cluster: &crate::test_cluster::Cluster,
+        admin: &PgPool,
+        origin: &str,
+    ) -> Self {
+        cluster.create_logins(admin, &["test_vault"]).await;
+        let grants = include_str!("../vault-grants.sql").replace(":\"vault_role\"", "test_vault");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(grants))
+            .execute(admin)
+            .await
+            .unwrap();
+        let key = cluster.temp.path().join("key");
+        let root = cluster.temp.path().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        files::write_private(&key, &[91; 32], atomicwrites::DisallowOverwrite).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let db = PgPool::connect(&cluster.dsn("test_vault")).await.unwrap();
+        Self::open(&db, origin, &root, &key).await.unwrap()
+    }
+
     pub async fn open(pool: &PgPool, origin: &str, root: &Path, key: &Path) -> Result<Self> {
         crate::db::closed_setup(pool, origin)
             .await
@@ -127,6 +171,10 @@ impl Vault {
                 has_function_privilege('relay_hosted.post_verified_payment(uuid,text,text,text,bigint)','EXECUTE') OR
                 has_any_column_privilege('relay_hosted.admin_credentials','SELECT') OR
                 has_table_privilege('relay_hosted.connection_secret_slots','DELETE, TRUNCATE') OR
+                has_any_column_privilege('relay_hosted.source_grant_capacity','UPDATE') OR
+                has_table_privilege('relay_hosted.source_grant_capacity','DELETE, TRUNCATE') OR
+                has_table_privilege('relay_hosted.partner_renewals','DELETE, TRUNCATE') OR
+                has_column_privilege('relay_hosted.partner_renewals','revision','UPDATE') OR
                 has_table_privilege('relay_hosted.vault_bindings','DELETE, TRUNCATE') OR
                 has_any_column_privilege('relay_hosted.vault_bindings','UPDATE') OR
                 has_column_privilege('relay_hosted.vault_recovery_frames','ciphertext','SELECT') OR
@@ -188,31 +236,25 @@ impl Vault {
             pool: pool.clone(),
             installation,
             marker: digest,
+            grants: Default::default(),
         })
     }
 
     pub(crate) async fn storage_binding_ready(&self, origin: &str) -> bool {
-        crate::db::storage_ready(&self.pool, origin).await
-            && matches!(
-                sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS (
-                        SELECT FROM relay_hosted.vault_bindings v
-                        JOIN relay_hosted.installations i ON i.id=v.installation_id
-                        WHERE i.singleton AND i.public_origin=$1 AND i.id=$2
-                        AND v.key_version=1 AND v.marker_digest=$3
-                    )",
-                )
-                .bind(origin)
-                .bind(self.installation)
-                .bind(self.marker.as_slice())
-                .fetch_one(&self.pool)
-                .await,
-                Ok(true)
-            )
+        crate::db::storage_ready(
+            &self.pool,
+            origin,
+            Some((self.installation, self.marker.as_slice())),
+        )
+        .await
     }
 
     pub(crate) fn storage_marker_ready(&self) -> bool {
-        self.files.verify_marker(&self.marker).is_ok()
+        self.verify_marker().is_ok()
+    }
+
+    fn verify_marker(&self) -> Result<()> {
+        self.files.verify_marker(&self.marker)
     }
 
     async fn slot(
@@ -244,7 +286,7 @@ impl Vault {
             return Err(Error::Invalid);
         }
         let mut tx = lock(&self.pool, true).await?;
-        self.files.bind_marker(Some(&self.marker))?;
+        self.verify_marker()?;
         let next = self.put_slot(&mut tx, id, purpose, expected, data).await?;
         // An ambiguous commit must not delete either candidate generation.
         tx.commit().await.map_err(|_| Error::Database)?;
@@ -268,21 +310,36 @@ impl Vault {
                     && slot.shared_proxy_id.is_none() => {}
             _ => return Err(Error::Stale),
         }
+        self.write_private_slot(tx, id, purpose, next, data).await?;
+        Ok(next)
+    }
+
+    // The caller checked the slot under the exclusive vault lock.
+    async fn write_private_slot(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+        purpose: Purpose,
+        revision: i64,
+        data: &[u8],
+    ) -> Result<()> {
         let generation = Uuid::new_v4();
         let digest = self
-            .seal_generation(tx, id, purpose, next, generation, data)
+            .seal_generation(tx, id, purpose, revision, generation, data)
             .await?;
         let changed = sqlx::query("INSERT INTO relay_hosted.connection_secret_slots
             (installation_id,connection_id,purpose,revision,generation,manifest_digest) VALUES ($1,$2,$3,$4,$5,$6)
             ON CONFLICT (installation_id,connection_id,purpose) DO UPDATE SET revision=EXCLUDED.revision,
                 generation=EXCLUDED.generation,manifest_digest=EXCLUDED.manifest_digest
-            WHERE connection_secret_slots.revision=$7 AND connection_secret_slots.generation IS NOT NULL")
-            .bind(self.installation).bind(id).bind(purpose.code()).bind(next).bind(generation)
-            .bind(digest.as_slice()).bind(expected).execute(&mut **tx).await.map_err(|_| Error::Database)?;
+            WHERE connection_secret_slots.revision=EXCLUDED.revision-1
+                AND connection_secret_slots.generation IS NOT NULL
+                AND connection_secret_slots.shared_proxy_id IS NULL")
+            .bind(self.installation).bind(id).bind(purpose.code()).bind(revision).bind(generation)
+            .bind(digest.as_slice()).execute(&mut **tx).await.map_err(|_| Error::Database)?;
         if changed.rows_affected() != 1 {
             return Err(Error::Stale);
         }
-        Ok(next)
+        Ok(())
     }
 
     async fn seal_generation(
@@ -298,24 +355,6 @@ impl Vault {
         let digest = files::digest_of(&frame);
         recovery::record_frame(tx, self.installation, &digest, &frame).await?;
         Ok(digest)
-    }
-
-    pub async fn read(
-        &self,
-        id: Uuid,
-        purpose: Purpose,
-        expected: i64,
-    ) -> Result<Zeroizing<Vec<u8>>> {
-        let mut tx = lock(&self.pool, false).await?;
-        self.files.bind_marker(Some(&self.marker))?;
-        let slot = self
-            .slot(&mut tx, id, purpose)
-            .await?
-            .filter(|slot| slot.revision == expected)
-            .ok_or(Error::Stale)?;
-        let data = slot.unseal(&self.files, id, purpose)?;
-        tx.commit().await.map_err(|_| Error::Database)?;
-        Ok(data)
     }
 
     pub async fn revoke(&self, id: Uuid, purpose: Purpose, expected: i64) -> Result<i64> {
@@ -344,7 +383,7 @@ impl Vault {
     /// Reclaim unreferenced local files; physical backup retention is managed separately.
     pub async fn collect_unreferenced(&self) -> Result<usize> {
         let mut tx = lock(&self.pool, true).await?;
-        self.files.bind_marker(Some(&self.marker))?;
+        self.verify_marker()?;
         let live = sqlx::query_scalar::<_, Uuid>(
             "SELECT DISTINCT generation FROM relay_hosted.connection_secret_slots
             WHERE installation_id=$1 AND generation IS NOT NULL LIMIT 16385",

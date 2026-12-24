@@ -1,16 +1,33 @@
 use super::*;
+use axum::http::Uri;
 use confirmation::{Execution, Submission};
 use serde::Deserialize;
 use uuid::Uuid;
 
-pub(super) async fn read(State(s): State<App>, headers: HeaderMap) -> Response {
-    owner_projection(
-        &s,
-        &headers,
-        db::current_installation_query!(closed "relay_hosted.owner_referrals($1,$4)"),
-        None,
-    )
-    .await
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct Queue {
+    paid: bool,
+    page: i32,
+}
+
+pub(super) async fn read(
+    State(s): State<App>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> http::ResponseResult {
+    let owner = OwnerProjection::new(&s, &headers)?;
+    let queue = http::parse_bounded_query::<Queue>(uri.query(), 128).map_err(|_| invalid())?;
+    if !(0..=1_000_000).contains(&queue.page) {
+        return Err(invalid().into());
+    }
+    let data = owner
+        .fetch(
+            db::current_installation_query!(closed "relay_hosted.owner_referrals($1,$4,$5,$6)"),
+            |query| query.bind(queue.paid).bind(queue.page),
+        )
+        .await?;
+    Ok(http::success(data))
 }
 
 #[derive(Deserialize)]
@@ -18,10 +35,9 @@ pub(super) async fn read(State(s): State<App>, headers: HeaderMap) -> Response {
 pub(super) struct Change {
     operation_id: Uuid,
     action: String,
-    target: Option<Uuid>,
-    method: Option<String>,
+    target: Uuid,
     value: Option<i64>,
-    reference: Option<Uuid>,
+    reference: Option<String>,
 }
 
 impl confirmation::OwnerAction for Change {
@@ -34,15 +50,14 @@ impl Change {
     pub(super) async fn execute(&self, s: &App, proof: Execution<'_>) -> sqlx::Result<String> {
         proof.query(
             &s.origin,
-            "SELECT relay_hosted.change_owner_referrals($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
+            "SELECT relay_hosted.change_owner_referrals($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
             |query| {
                 query
                     .bind(self.operation_id)
                     .bind(&self.action)
                     .bind(self.target)
-                    .bind(&self.method)
                     .bind(self.value)
-                    .bind(self.reference)
+                    .bind(self.reference.as_deref())
             },
         )
         .fetch_one(&s.pool)
@@ -94,6 +109,11 @@ fn response(result: sqlx::Result<String>, operation_id: Uuid) -> Response {
             StatusCode::CONFLICT,
             "referral_balance",
             "The reserved reward no longer covers this payout.",
+        ),
+        Ok("duplicate_reference") => http::error(
+            StatusCode::CONFLICT,
+            "referral_duplicate_reference",
+            "Transfer already recorded.",
         ),
         Ok("conflict" | "passkey_changed" | "expired") => http::error(
             StatusCode::CONFLICT,

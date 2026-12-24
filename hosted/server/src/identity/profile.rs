@@ -1,4 +1,6 @@
 use super::*;
+use crate::config::{valid_method_code, valid_wallet_text};
+use crate::db;
 use axum::extract::Request;
 use axum::response::Response;
 use serde::Deserialize;
@@ -6,48 +8,13 @@ use serde_json::{Value, json};
 
 pub(super) fn referral_rate() -> Result<i32, &'static str> {
     match std::env::var("ZENITH_RELAY_HOSTED_REFERRAL_BPS") {
-        Err(std::env::VarError::NotPresent) => Ok(0),
+        Err(std::env::VarError::NotPresent) => Ok(500),
         Ok(v) => v
             .parse()
             .ok()
             .filter(|n| matches!(n, 0 | 500))
             .ok_or("set ZENITH_RELAY_HOSTED_REFERRAL_BPS to 0 or 500"),
         Err(_) => Err("invalid referral configuration"),
-    }
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct LoginQuery {
-    pub(super) review_only: bool,
-    pub(super) invite: Option<Uuid>,
-    pub(super) target: LoginTarget,
-}
-
-pub(super) fn login_query(query: Option<&str>) -> Option<LoginQuery> {
-    let default = LoginQuery::default();
-    match query {
-        None => Some(default),
-        Some("purpose=review") => Some(LoginQuery {
-            review_only: true,
-            ..default
-        }),
-        Some("next=keys") => Some(LoginQuery {
-            target: LoginTarget::Keys,
-            ..default
-        }),
-        Some(query) => {
-            let code = query.strip_prefix("ref=")?;
-            let (code, target) = match code.strip_suffix("&next=keys") {
-                Some(code) => (code, LoginTarget::Keys),
-                None => (code, LoginTarget::Overview),
-            };
-            let id = Uuid::parse_str(code).ok()?;
-            (id.hyphenated().to_string() == code).then_some(LoginQuery {
-                invite: Some(id),
-                target,
-                ..default
-            })
-        }
     }
 }
 
@@ -63,8 +30,10 @@ struct Redeem {
     operation_id: Uuid,
     amount_micro_usd: String,
     method: String,
-    fee_micro_usd: String,
+    fee_micro_usd: Option<String>,
     due_at_s: i64,
+    terms_revision: Option<String>,
+    address: Option<String>,
 }
 
 async fn redeem(State(s): State<App>, req: Request) -> Response {
@@ -79,25 +48,73 @@ async fn redeem(State(s): State<App>, req: Request) -> Response {
     else {
         return invalid();
     };
-    let Some(fee) = http::parse_nonnegative_i64(&body.fee_micro_usd).filter(|&n| n < amount) else {
+    if body.operation_id.is_nil() {
+        return invalid();
+    }
+    if body.method == "api" {
+        if body.fee_micro_usd.as_deref() != Some("0")
+            || body.due_at_s != 0
+            || body.terms_revision.is_some()
+            || body.address.is_some()
+        {
+            return invalid();
+        }
+        if db::closed_setup(&s.pool, &s.origin).await.is_err() {
+            return unavailable();
+        }
+        return respond(
+            auth.query_scalar(
+                "SELECT relay_hosted.redeem_customer_referral($1,$2,$3,$4,$5,$6,'api',0,0)",
+            )
+            .bind(body.operation_id)
+            .bind(amount)
+            .fetch_one(&s.pool)
+            .await,
+        );
+    }
+    let (Some(revision), Some(address), Some(customer)) = (
+        body.terms_revision.as_deref(),
+        body.address.as_deref(),
+        s.customer.as_ref(),
+    ) else {
         return invalid();
     };
-    if body.operation_id.is_nil()
-        || !matches!(body.method.as_str(), "api" | "card" | "usdt")
-        || (body.method == "api" && (fee != 0 || body.due_at_s != 0))
-        || (body.method != "api" && body.due_at_s <= 0)
+    if !valid_method_code(&body.method)
+        || revision.len() != 64
+        || !revision
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || body.fee_micro_usd.is_some()
+        || body.due_at_s <= 0
+        || amount < 50_000_000
+        || amount % 10_000 != 0
     {
         return invalid();
     }
+    let selected = customer.referral_payouts.get(&body.method, revision);
+    if !valid_wallet_text(address) || selected.is_some_and(|method| !method.accepts(address)) {
+        return http::error(
+            StatusCode::BAD_REQUEST,
+            "referral_address",
+            "Invalid address for this network.",
+        );
+    }
+    if db::closed_setup(&s.pool, &s.origin).await.is_err() {
+        return unavailable();
+    }
+    // A missing current quote cannot create a request, but can acknowledge an exact committed retry.
+    let terms = selected.map(|method| sqlx::types::Json(&method.terms));
     respond(
         auth.query_scalar(
-            "SELECT relay_hosted.redeem_customer_referral($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+            "SELECT relay_hosted.request_referral_payout($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
         )
         .bind(body.operation_id)
         .bind(amount)
-        .bind(body.method)
-        .bind(fee)
+        .bind(body.method.as_str())
+        .bind(revision)
         .bind(body.due_at_s)
+        .bind(address)
+        .bind(terms)
         .fetch_one(&s.pool)
         .await,
     )
@@ -138,52 +155,11 @@ fn respond(result: sqlx::Result<String>) -> Response {
 async fn read(State(s): State<App>, headers: HeaderMap) -> http::ResponseResult {
     let auth = credential(&s, &headers, false)?;
     let customer = s.customer.as_ref().ok_or_else(denied)?;
-    let value: Value = fetch_payload(
+    let mut value: Value = auth.closed_read(
         &s.pool,
-        auth.query_scalar("SELECT relay_hosted.read_customer_referrals($1,$2,$3,$4,$5)")
-            .bind(customer.referral_bps),
-    )
-    .await?;
+        db::current_installation_query!(closed "relay_hosted.read_customer_referrals($1,$4,$5,$6,$7)"),
+        |q| q.bind(customer.referral_bps),
+    ).await?;
+    value["payout_methods"] = json!(customer.referral_payouts.terms().collect::<Vec<_>>());
     Ok(http::success(value))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn invitation_is_separate_from_review_and_accepts_only_an_opaque_code() {
-        let id = Uuid::new_v4();
-        assert_eq!(
-            login_query(Some(&format!("ref={id}"))),
-            Some(LoginQuery {
-                invite: Some(id),
-                ..LoginQuery::default()
-            })
-        );
-        assert!(login_query(Some("purpose=review")).unwrap().review_only);
-        assert_eq!(login_query(Some(&format!("ref={id}&purpose=review"))), None);
-        assert_eq!(login_query(Some("ref=wrong")), None);
-    }
-
-    #[test]
-    fn keys_is_the_only_optional_sign_in_target() {
-        assert_eq!(login_query(None).unwrap().target.cabinet(), "/app/overview");
-        assert_eq!(
-            login_query(Some("next=keys")).unwrap().target.cabinet(),
-            "/app/keys"
-        );
-        let id = Uuid::new_v4();
-        let with_invite = login_query(Some(&format!("ref={id}&next=keys"))).unwrap();
-        assert_eq!(with_invite.invite, Some(id));
-        assert_eq!(with_invite.target, LoginTarget::Keys);
-        for invalid in [
-            "next=https://example.org",
-            "next=/app/keys",
-            "next=keys&next=keys",
-            "purpose=review&next=keys",
-        ] {
-            assert_eq!(login_query(Some(invalid)), None);
-        }
-    }
 }

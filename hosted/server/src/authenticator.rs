@@ -2,6 +2,7 @@ use qrcodegen::{QrCode, QrCodeEcc};
 use serde::Serialize;
 use totp_rs::{Builder, Totp};
 use url::Url;
+use zenith_relay_vault_envelope::Envelope;
 use zeroize::Zeroizing;
 
 pub(crate) const SEED_BYTES: usize = 20;
@@ -18,6 +19,11 @@ fn builder(seed: &[u8; SEED_BYTES]) -> Builder {
 
 pub(crate) fn verifier(seed: &[u8; SEED_BYTES]) -> Option<Totp> {
     builder(seed).build().ok()
+}
+
+pub(crate) fn open_verifier(key: &[u8; 32], context: &[u8], sealed: &[u8]) -> Option<Totp> {
+    let seed = Envelope::Hosted(context).open(key, sealed).ok()?;
+    verifier(seed.as_slice().try_into().ok()?)
 }
 
 pub(crate) fn enrollment(
@@ -88,6 +94,19 @@ mod tests {
         for code in [" 287082", "28708", "２８７０８２"] {
             assert_eq!(verified_step(&totp, code, 59), None);
         }
+    }
+
+    #[test]
+    fn sealed_verifier_requires_the_original_context_and_seed_length() {
+        let key = [3; 32];
+        let context = b"synthetic-factor";
+        let envelope = Envelope::Hosted(context);
+        let sealed = envelope.seal(&key, b"12345678901234567890").unwrap();
+        let totp = open_verifier(&key, context, &sealed).unwrap();
+        assert_eq!(verified_step(&totp, "287082", 59), Some(1));
+        assert!(open_verifier(&key, b"another-factor", &sealed).is_none());
+        let short_seed = envelope.seal(&key, &[0; SEED_BYTES - 1]).unwrap();
+        assert!(open_verifier(&key, context, &short_seed).is_none());
     }
 
     #[test]

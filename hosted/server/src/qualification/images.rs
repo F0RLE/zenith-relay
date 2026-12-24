@@ -1,6 +1,6 @@
 use crate::{
     db,
-    inference::{self, images::wire},
+    inference::{self, SourceRevisions, SourceRoute, images::wire},
     outbound::OutboundPolicy,
     vault::Vault,
 };
@@ -47,7 +47,7 @@ impl<'a> Operator<'a> {
                 AND has_function_privilege('relay_hosted.record_image_purchase(text,uuid,bigint)','EXECUTE')
                 AND NOT EXISTS(SELECT FROM pg_proc WHERE pronamespace='relay_hosted'::regnamespace AND has_function_privilege(oid,'EXECUTE')
                     AND proname NOT IN ('image_check_step','withdraw_image_generation','record_image_purchase'))
-                AND NOT EXISTS(SELECT FROM pg_class WHERE relnamespace='relay_hosted'::regnamespace AND relkind IN ('r','v')
+                AND NOT EXISTS(SELECT FROM pg_class WHERE relnamespace='relay_hosted'::regnamespace AND relkind IN ('r','v','p')
                     AND (has_table_privilege(oid,'DELETE,TRUNCATE,TRIGGER') OR has_any_column_privilege(oid,'INSERT,UPDATE,REFERENCES')
                     OR (relname NOT IN ('closed_installation','_sqlx_migrations') AND has_any_column_privilege(oid,'SELECT'))))",
         ).fetch_one(pool).await.map_err(|_| "cannot verify image operator role")?;
@@ -69,34 +69,32 @@ impl<'a> Operator<'a> {
             "cannot read image qualification profile",
             "invalid image qualification profile",
         )?;
+        let revisions =
+            SourceRevisions::from_profile(p.provider_revision, p.proxy_revision, p.uses_proxy)
+                .ok_or("invalid image qualification profile")?;
         if p.operation.is_nil()
             || p.source.is_nil()
             || p.scope.is_nil()
-            || p.provider_revision < 1
-            || p.proxy_revision < 0
-            || (p.uses_proxy && p.proxy_revision == 0)
             || p.price_micro_usd <= 0
             || p.purchase_bound_micro_usd <= 0
             || !(60..=86400).contains(&p.valid_for_s)
         {
             return Err("invalid image qualification profile");
         }
-        let route = outbound_policy.text_route(p.source, &p.endpoint, p.uses_proxy)?;
-        if !p
-            .model
-            .accepts(route.endpoint(), route.direct_ipv4().is_some())
-        {
+        let route = SourceRoute::for_check(outbound_policy, p.source, &p.endpoint, revisions)?;
+        let outbound = route.outbound();
+        let ip = outbound.direct_ipv4();
+        if !p.model.accepts(outbound.endpoint(), ip.is_some()) {
             return Err("image model does not match the approved endpoint");
         }
-        let (provider, client) = inference::source(
-            vault,
-            p.source,
-            p.provider_revision,
-            p.uses_proxy.then_some(p.proxy_revision),
-            None,
-            &route,
-        )
-        .await?;
+        let (provider, client) = route.load(vault, None).await?;
+        if client.plan.is_some() {
+            return Err("image probes require a separate image authorization");
+        }
+        if client.proxy.is_some() && ip.is_some() {
+            return Err("proxied HTTPS approval is text only");
+        }
+        let client = client.client;
         let reference = if matches!(p.action, wire::Action::Edit) {
             Some(wire::InputImage::probe().map_err(|_| "cannot encode the edit probe")?)
         } else {
@@ -110,8 +108,8 @@ impl<'a> Operator<'a> {
         let req = p
             .model
             .prepare(&client, &provider, prompt, reference.as_ref(), p.preset)
-            .map_err(|_| "cannot prepare the image probe")?;
-        let claim = self.step(&p, route.direct_ipv4(), "claim", None).await?;
+            .ok_or("cannot prepare the image probe")?;
+        let claim = self.step(&p, ip, "claim", None).await?;
         if claim != "claimed" {
             return claim
                 .parse()
@@ -122,7 +120,7 @@ impl<'a> Operator<'a> {
         else {
             return Err("image probe did not return a completed image at the requested size");
         };
-        self.step(&p, route.direct_ipv4(), "publish", Some(image.dimensions))
+        self.step(&p, ip, "publish", Some(image.dimensions))
             .await?
             .parse()
             .map_err(|_| "image offer not published")

@@ -5,25 +5,19 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub(super) struct Issued {
-    pub id: Uuid,
     pub bearer: Zeroizing<String>,
     pub verifier: digest::Digest,
 }
 
-pub(super) fn mint() -> Option<Issued> {
+pub(super) fn mint(id: Uuid) -> Option<Issued> {
     let entropy = browser::random()?;
-    let id = Uuid::new_v4();
     let mut bearer = Zeroizing::new(String::with_capacity(101));
     write!(*bearer, "rlk_{}.", id.simple()).ok()?;
     for byte in entropy.iter() {
         write!(*bearer, "{byte:02x}").ok()?;
     }
     let verifier = digest::digest(&SHA256, bearer.as_bytes());
-    Some(Issued {
-        id,
-        bearer,
-        verifier,
-    })
+    Some(Issued { bearer, verifier })
 }
 
 pub(crate) fn proof(bearer: &str) -> Option<(Uuid, digest::Digest)> {
@@ -49,11 +43,14 @@ mod tests {
 
     #[test]
     fn only_the_complete_canonical_bearer_matches_its_verifier() {
-        let key = mint().unwrap();
+        let target = Uuid::new_v4();
+        let key = mint(target).unwrap();
         let (id, digest) = proof(&key.bearer).unwrap();
-        assert_eq!(id, key.id);
+        assert_eq!(id, target);
         assert_eq!(digest.as_ref(), key.verifier.as_ref());
-        assert_ne!(mint().unwrap().verifier.as_ref(), digest.as_ref());
+        let rotated = mint(target).unwrap();
+        assert_eq!(proof(&rotated.bearer).unwrap().0, target);
+        assert_ne!(rotated.verifier.as_ref(), digest.as_ref());
         assert!(proof(key.bearer.split_once('.').unwrap().0).is_none());
         assert!(proof(&key.bearer.to_uppercase()).is_none());
         assert!(proof(&hex::encode(digest)).is_none());

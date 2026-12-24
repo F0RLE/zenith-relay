@@ -8,8 +8,10 @@ fn issue(start: &Start<'_, ()>, state: u8, now: Instant, review_only: bool) -> b
     start.issue(
         || now,
         token(state),
-        Nonce::new("fixture".into()),
-        PkceCodeVerifier::new("fixture".into()),
+        OidcExchange {
+            nonce: Nonce::new("fixture".into()),
+            verifier: PkceCodeVerifier::new("fixture".into()),
+        },
         (),
         review_only,
     )

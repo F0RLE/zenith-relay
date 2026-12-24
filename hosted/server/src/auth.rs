@@ -2,10 +2,12 @@
 mod analytics;
 pub(crate) mod browser;
 mod catalog;
+pub(crate) use catalog::{TextPriceTerms, reference::RetailReferences};
 mod checkout;
 mod confirmation;
 mod connections;
 mod customer_access;
+pub(crate) mod desktop_auth;
 mod desktop_confirmation;
 mod devices;
 mod diagnostic_capture;
@@ -14,27 +16,39 @@ mod federation;
 pub use federation::OwnerOidcSettings;
 #[cfg(all(test, feature = "caddy-tests"))]
 pub(crate) use federation::tests::linked_owner_fixture;
+pub(crate) mod local_accounts;
+#[cfg(feature = "local-account-workspace")]
+pub use local_accounts::check_local_account_origin;
+pub use local_accounts::{AccountCheckpoint, AccountPoint, AccountReplica, account_checkpoint};
 mod notices;
 mod operations;
 mod owner_cookie;
 mod passkeys;
 mod payment_confirmation;
 mod projection;
+mod proxies;
 mod purchase_limit;
 mod referrals;
 mod refunds;
+mod session_device;
+pub(crate) use session_device::SessionDevice;
 mod session_keys;
 pub use session_keys::{BrowserCutover, BrowserSessionKeys};
+mod economics;
 mod service;
 mod signin;
 mod source_copy;
+mod source_generation;
 mod source_intake;
-mod source_model_check;
+mod source_probe;
 mod source_serving;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::profile_owner_fixture;
 mod totp;
 mod usage;
+mod workers;
 
 use crate::{config::Config, db, http};
 use axum::{
@@ -76,12 +90,22 @@ pub struct Admin {
     federation: federation::Federation,
     passkeys: confirmation::Attempts<passkeys::Step>,
     totp: Option<totp::Key>,
-    totp_enrollments: confirmation::Attempts<totp::Enrollment>,
+    totp_enrollments: confirmation::CodeAttempts<totp::Enrollment>,
     transitions: confirmation::CommandAttempts<service::Change>,
+    worker_changes: confirmation::CommandAttempts<workers::Change>,
+    worker_targets: String,
     payment_changes: confirmation::CommandAttempts<payment_confirmation::Command>,
-    source_removals: confirmation::CommandAttempts<source_serving::Change>,
     source_intake_enabled: bool,
-    web_model_checks: bool,
+    authorization_methods: Vec<zenith_relay_core::providers::connectors::AuthorizationMethod>,
+    openrouter_sign_in: bool,
+    huggingface_sign_in: bool,
+    vertex_sign_in: bool,
+    subscription_keys: Vec<zenith_relay_core::providers::keys::SubscriptionKey>,
+    partner_sign_ins: Vec<zenith_relay_core::providers::partner::Application>,
+    pub(crate) local_accounts: Option<Arc<local_accounts::Workspace>>,
+    model_reference: Option<Arc<catalog::reference::Catalogs>>,
+    source_catalog_refresh: bool,
+    catalog_refresh_sources: Vec<uuid::Uuid>,
     desktop_changes: confirmation::CommandAttempts<desktop_confirmation::Command>,
     capture_starts: confirmation::CommandAttempts<diagnostic_capture::Command>,
     customer_changes: confirmation::CommandAttempts<customer_access::Change>,
@@ -132,14 +156,38 @@ impl Admin {
             totp,
             totp_enrollments: confirmation::Attempts::default(),
             transitions: confirmation::Attempts::default(),
+            worker_changes: confirmation::Attempts::default(),
+            worker_targets: c.network.outbound_policy.worker_targets(),
             payment_changes: confirmation::Attempts::default(),
-            source_removals: confirmation::Attempts::default(),
             source_intake_enabled: c.server.web_api_intake,
-            web_model_checks: c.server.web_model_checks,
+            authorization_methods: c.network.authorization_methods(),
+            openrouter_sign_in: c.network.openrouter_auth_ipv4.is_some(),
+            huggingface_sign_in: c.network.huggingface_device.is_some(),
+            vertex_sign_in: c.network.vertex_auth_ipv4.is_some(),
+            subscription_keys: c.network.subscription_keys(),
+            partner_sign_ins: c
+                .network
+                .partner_oauth
+                .iter()
+                .map(|entry| entry.registration())
+                .filter(|app| crate::outbound::partner_target(app).is_some())
+                .collect(),
+            local_accounts: None,
+            model_reference: None,
+            source_catalog_refresh: c.server.source_catalog_refresh,
+            catalog_refresh_sources: c.server.catalog_refresh_sources.clone(),
             desktop_changes: confirmation::Attempts::default(),
             capture_starts: confirmation::Attempts::default(),
             customer_changes: confirmation::Attempts::default(),
         })
+    }
+
+    pub fn enable_model_reference(&mut self, dir: &std::path::Path) {
+        if self.model_reference.is_none() && dir.is_absolute() {
+            let catalogs = Arc::new(catalog::reference::Catalogs::open(dir));
+            catalogs.start();
+            self.model_reference = Some(catalogs);
+        }
     }
 }
 
@@ -185,6 +233,47 @@ fn owner_mutation(s: &App, headers: &HeaderMap) -> Result<hmac::Tag, OwnerMutati
     owner_mutation_context(s, headers).map(|(_, tag)| tag)
 }
 
+pub(crate) fn owner_profile_tag(
+    s: &App,
+    headers: &HeaderMap,
+    mutation: bool,
+) -> http::ResponseResult<hmac::Tag> {
+    if mutation {
+        return owner_mutation(s, headers).map_err(|e| e.response().into());
+    }
+    OwnerCookie::read(s, headers)
+        .map(|cookie| cookie.session_tag())
+        .map_err(|_| denied().into())
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct ProfileSignIn {
+    pub(crate) method: String,
+    owner_id: uuid::Uuid,
+    link_id: uuid::Uuid,
+    #[sqlx(flatten)]
+    epochs: signin::Epochs,
+    factor_id: uuid::Uuid,
+}
+
+pub(crate) fn profile_second_factor(s: &App, login: ProfileSignIn) -> Option<Response> {
+    let admin = s.auth.as_ref()?;
+    let deadline = login.epochs.deadline_ms;
+    Some(signin::require_second_factor(
+        admin,
+        login.owner_id,
+        signin::Source::Identity(login.link_id),
+        login.epochs,
+        login.factor_id,
+        deadline,
+        None,
+    ))
+}
+
+pub(crate) fn owner_can_use_profile_sign_in(s: &App) -> bool {
+    s.auth.as_ref().is_some_and(|admin| admin.totp.is_some())
+}
+
 fn owner_mutation_context<'a>(
     s: &'a App,
     headers: &HeaderMap,
@@ -200,6 +289,7 @@ pub(crate) fn routes() -> Router<App> {
     use confirmation::Submission::{Direct, Options};
 
     Router::new()
+        .merge(workers::routes())
         .merge(federation::routes())
         .route(
             "/api/hosted/v1/auth/admin/sign-in/options",
@@ -243,8 +333,18 @@ pub(crate) fn routes() -> Router<App> {
             "/api/hosted/v1/admin/overview/usage",
             get(analytics::overview),
         )
+        .route(
+            "/api/hosted/v1/admin/overview/economics",
+            get(economics::read).post(economics::record),
+        )
+        .route(
+            "/api/hosted/v1/admin/overview/economics/impact/{item}",
+            get(economics::impact),
+        )
         .route("/api/hosted/v1/admin/usage/requests", get(usage::requests))
         .route("/api/hosted/v1/admin/usage/errors", get(usage::errors))
+        .route("/api/hosted/v1/admin/usage/updates", get(usage::updates))
+        .route("/api/hosted/v1/admin/usage/export", get(usage::export))
         .route(
             "/api/hosted/v1/admin/usage/requests/{id}",
             get(usage::detail),
@@ -289,11 +389,21 @@ pub(crate) fn routes() -> Router<App> {
             post(confirmation::verify_mutation::<payment_confirmation::Command>),
         )
         .route("/api/hosted/v1/admin/notifications", get(notices::list))
+        .route("/api/hosted/v1/admin/inbox", get(notices::inbox))
+        .route("/api/hosted/v1/admin/inbox/read", post(notices::mark_inbox))
         .route(
             "/api/hosted/v1/admin/notifications/{id}",
             post(notices::change),
         )
         .route("/api/hosted/v1/admin/connections", get(connections::read))
+        .route(
+            "/api/hosted/v1/admin/proxies",
+            get(proxies::read).post(proxies::change),
+        )
+        .route(
+            "/api/hosted/v1/admin/proxies/import",
+            post(proxies::approve),
+        )
         .route(
             "/api/hosted/v1/admin/connections/intake",
             post(source_intake::approve),
@@ -303,8 +413,24 @@ pub(crate) fn routes() -> Router<App> {
             get(source_intake::receipt).delete(source_intake::cancel),
         )
         .route(
-            "/api/hosted/v1/admin/connections/{id}/checks",
-            get(source_model_check::read).post(source_model_check::approve),
+            "/api/hosted/v1/admin/connections/{id}/configuration",
+            get(source_intake::configuration).post(source_intake::approve_edit),
+        )
+        .route(
+            "/api/hosted/v1/admin/connections/{id}/generation",
+            get(source_generation::read).post(source_generation::save),
+        )
+        .route(
+            "/api/hosted/v1/admin/connections/{id}/probe",
+            get(source_probe::read).put(source_probe::save),
+        )
+        .route(
+            "/api/hosted/v1/admin/connections/{id}/catalog",
+            get(source_intake::catalog),
+        )
+        .route(
+            "/api/hosted/v1/admin/connections/{source}/catalog/refresh",
+            post(source_intake::refresh_catalog),
         )
         .route(
             "/api/hosted/v1/admin/connections/{id}/serving",
@@ -313,10 +439,6 @@ pub(crate) fn routes() -> Router<App> {
         .route(
             "/api/hosted/v1/admin/connections/{id}/serving/receipt",
             post(source_serving::receipt),
-        )
-        .route(
-            "/api/hosted/v1/admin/connections/{id}/serving/options",
-            post(source_serving::options),
         )
         .route(
             "/api/hosted/v1/admin/connections/{id}/purchase-limit",
@@ -379,6 +501,19 @@ pub(crate) fn routes() -> Router<App> {
             "/api/hosted/v1/admin/source-copy/cancel",
             post(source_copy::cancel),
         )
+        .route("/api/hosted/v1/admin/desktop-auth", get(desktop_auth::list))
+        .route(
+            "/api/hosted/v1/admin/desktop-auth/challenge",
+            post(desktop_auth::challenge),
+        )
+        .route(
+            "/api/hosted/v1/admin/desktop-auth/options",
+            post(desktop_auth::change),
+        )
+        .route(
+            "/api/hosted/v1/admin/desktop-auth/enable/options",
+            post(desktop_auth::enable),
+        )
         .route(
             "/api/hosted/v1/admin/desktop/confirmations/{id}/verify",
             post(desktop_confirmation::verify),
@@ -399,6 +534,14 @@ pub(crate) fn routes() -> Router<App> {
         .route(
             "/api/hosted/v1/admin/pools/model-display-order",
             get(catalog::display_order::read).put(catalog::display_order::change),
+        )
+        .route(
+            "/api/hosted/v1/admin/pools/model-access",
+            post(catalog::change_pool_access),
+        )
+        .route(
+            "/api/hosted/v1/admin/pools/model-reference",
+            get(catalog::reference::read),
         )
         .route(
             "/api/hosted/v1/admin/pools/model-price-drafts/preview",
@@ -433,12 +576,12 @@ pub(crate) fn routes() -> Router<App> {
             post(catalog::publications::receipt),
         )
         .route(
-            "/api/hosted/v1/admin/supply/confirmations/{id}/verify",
-            post(confirmation::verify_mutation::<source_serving::Change>),
-        )
-        .route(
             "/api/hosted/v1/admin/operations/service",
             get(service::read),
+        )
+        .route(
+            "/api/hosted/v1/admin/api-access",
+            get(service::read_api_access).patch(service::change_api_access),
         )
         .route(
             "/api/hosted/v1/admin/operations/readiness",
@@ -488,10 +631,15 @@ pub(crate) fn routes() -> Router<App> {
 }
 
 pub(crate) fn public_methods() -> Router<App> {
-    Router::new().route(
-        "/api/hosted/v1/auth/admin/methods",
-        get(federation::methods),
-    )
+    Router::new()
+        .route(
+            "/api/hosted/v1/auth/admin/methods",
+            get(federation::methods),
+        )
+        .route(
+            "/api/hosted/v1/auth/admin/profile-methods",
+            get(crate::identity::owner_profile::public_methods),
+        )
 }
 
 pub(crate) async fn owner_session_active(s: &http::StateData, headers: &HeaderMap) -> bool {
@@ -537,13 +685,24 @@ async fn overview(State(s): State<App>, headers: HeaderMap) -> Response {
         Err(e) => return e.into_response(),
     };
     data["csrf_token"] = cookie.csrf_token().into();
+    let Ok(Some(access)) = desktop_auth::access(&s, &cookie.session_tag()).await else {
+        return unavailable();
+    };
+    data["desktop_auth"] = access;
     data["connection_methods"] = if cookie.admin.source_intake_enabled {
         serde_json::json!(["api_key"])
     } else {
         serde_json::json!([])
     };
-    if cookie.admin.web_model_checks {
-        data["web_model_checks"] = true.into();
+    if cookie.admin.source_catalog_refresh {
+        data["source_catalog_refresh"] = true.into();
+    }
+    if cookie.admin.local_accounts.is_some() {
+        if local_accounts::local_origin(&s.origin) {
+            data["local_account_workspace"] = true.into();
+        } else {
+            data["server_account_supply"] = true.into();
+        }
     }
     http::success(data)
 }
@@ -611,10 +770,15 @@ pub(crate) fn pages(state: App, dist: &std::path::Path) -> Router<App> {
         .route_service("/admin/payments", index.clone())
         .route_service("/admin/referrals", index.clone())
         .route_service("/admin/usage", index.clone())
+        .route_service("/admin/economics", index.clone())
         .route_service("/admin/usage/requests/{id}", index.clone())
         .route_service("/admin/customers/{id}", index.clone())
-        .route_service("/admin/operations", index.clone())
+        .route(
+            "/admin/operations",
+            get(|| async { Redirect::to(PROFILE_PAGE) }),
+        )
         .route_service(service::SETUP_PAGE, index.clone())
+        .route_service(service::SERVICE_PAGE, index.clone())
         .route_service("/admin/overview", index)
         .route_layer(middleware::from_fn_with_state(state, page_gate))
 }
@@ -627,11 +791,25 @@ async fn page_gate(State(s): State<App>, req: Request, next: Next) -> Response {
     if page == "/admin/login"
         && (matches!(
             query,
-            "identity=finish" | "identity=link" | "identity=failed" | "reauth=passkey"
+            "identity=finish"
+                | "identity=link"
+                | "identity=failed"
+                | "identity=profile-code"
+                | "reauth=passkey"
         ) || query
             .strip_prefix("reauth=passkey&")
             .and_then(usage::after_reauth)
             .is_some())
+    {
+        return next.run(req).await;
+    }
+    if page == PROFILE_PAGE
+        && (matches!(
+            query,
+            "login_link=denied" | "login_link=busy" | "login_link=unavailable"
+        ) || query
+            .strip_prefix("login_link=finish&link_confirmation=")
+            .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok()))
     {
         return next.run(req).await;
     }
@@ -654,8 +832,10 @@ async fn page_gate(State(s): State<App>, req: Request, next: Next) -> Response {
                     | "/admin/referrals"
                     | PROFILE_PAGE
                     | "/admin/usage"
+                    | "/admin/economics"
                     | "/admin/operations"
                     | service::SETUP_PAGE
+                    | service::SERVICE_PAGE
             ) || page.starts_with("/admin/usage/requests/")
                 || page.starts_with("/admin/customers/") =>
         {

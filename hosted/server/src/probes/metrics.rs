@@ -17,7 +17,7 @@ pub(super) async fn scrape(State(state): State<Arc<Readiness>>, headers: HeaderM
     let mut output = String::with_capacity(640);
     output.push_str("# TYPE relay_hosted_storage_ready gauge\n");
     writeln!(output, "relay_hosted_storage_ready {}", u8::from(ready)).unwrap();
-    if let Stores::Text(_, _, Some(budget)) = &state.stores {
+    if let Stores::Text(_, budget) = &state.stores {
         budget.write_metrics(&mut output);
     }
     if ready
@@ -52,8 +52,9 @@ pub(crate) fn loopback_host(headers: &HeaderMap) -> bool {
 }
 
 async fn collect(stores: &Stores) -> Result<String, sqlx::Error> {
-    let pool = match stores {
-        Stores::Control(pool) | Stores::Text(pool, _, _) => pool,
+    let (pool, _slot) = match stores {
+        Stores::Control(pool) => (pool, None),
+        Stores::Text(_, probes) => (&probes.db.pool, Some(probes.db.slot().await)),
         Stores::Transfers(_) => return Ok(String::new()),
     };
     let mut tx = pool.begin().await?;
@@ -82,7 +83,7 @@ async fn collect(stores: &Stores) -> Result<String, sqlx::Error> {
                 }
             }
         }
-        Stores::Text(_, _, _) => {
+        Stores::Text(_, probes) => {
             let (state, hold, terminal): (Option<String>, bool, bool) =
                 sqlx::query_as("SELECT * FROM relay_hosted.monitor_text_settlement()")
                     .fetch_one(&mut *tx)
@@ -96,6 +97,30 @@ async fn collect(stores: &Stores) -> Result<String, sqlx::Error> {
                     output,
                     "relay_hosted_settlement_overdue{{stage=\"{stage}\"}} {}",
                     u8::from(overdue)
+                )
+                .unwrap();
+            }
+            let (outstanding, blocked, quarantined, oldest): (i64, i64, i64, i64) =
+                sqlx::query_as("SELECT * FROM relay_hosted.monitor_text_recovery()")
+                    .fetch_one(&mut *tx)
+                    .await?;
+            for (name, value) in [
+                ("outstanding", outstanding),
+                ("blocked", blocked),
+                ("quarantined", quarantined),
+                ("oldest_seconds", oldest),
+            ] {
+                writeln!(
+                    output,
+                    "# TYPE relay_hosted_recovery_{name} gauge\nrelay_hosted_recovery_{name} {value}"
+                )
+                .unwrap();
+            }
+            let (processed, retries) = probes.db.recovery.counters();
+            for (name, value) in [("processed", processed), ("retries", retries)] {
+                writeln!(
+                    output,
+                    "# TYPE relay_hosted_recovery_{name}_total counter\nrelay_hosted_recovery_{name}_total {value}"
                 )
                 .unwrap();
             }
