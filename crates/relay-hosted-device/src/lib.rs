@@ -1,14 +1,19 @@
 //! Native client for one owner-approved installation. The approval code is not a bearer.
+pub mod authorization;
 mod copy;
 mod inventory;
+mod loopback_ca;
 mod observations;
 mod pool;
 mod request;
+mod server;
+mod source_upload;
 pub use copy::{
     COPY_COMMIT_PATH, COPY_STATUS_PATH, CopyInput, CopyKey, CopyPlan, CopyProof, CopyProxy,
     CopyReview, CopyState, MAX_COPY_BATCH, MAX_REVIEW_CODE, valid_copy_plans,
 };
 pub use inventory::{DevicePage, SavedSource};
+pub use loopback_ca::{configure_loopback_ca, trusted_local_client, trusted_local_origin};
 pub use observations::{
     DeviceAccess, DeviceOverview, DeviceRead, DeviceUsage, Execution, GenerationRate, Overview,
     OverviewBucket, OverviewMetrics, PoolCapacity, ReadScope, UsageFilter, UsagePage, UsageRow,
@@ -20,6 +25,8 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use serde::Serialize;
+pub use server::{admin_url, discover_admin, server_origin};
+pub use source_upload::{MAX_SOURCE_UPLOAD_BYTES, split_source_upload, valid_source_provider_key};
 use url::{Host, Url};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -27,6 +34,21 @@ use zeroize::Zeroizing;
 pub const SCOPE: &str = "connections.read";
 const INVALID: &str = "invalid_device_invitation";
 pub(crate) const RESPONSE: &str = "invalid_device_response";
+
+fn allowed_origin(raw: &str) -> Option<String> {
+    if raw.len() > 512 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    let loopback = match url.host() {
+        Some(Host::Domain("localhost")) => true,
+        Some(Host::Ipv4(a)) => a.is_loopback(),
+        Some(Host::Ipv6(a)) => a.is_loopback(),
+        _ => false,
+    };
+    (url.has_host() && (url.scheme() == "https" || url.scheme() == "http" && loopback))
+        .then(|| url.origin().ascii_serialization())
+}
 
 fn id(s: &str) -> Option<Uuid> {
     Uuid::parse_str(s)
@@ -43,20 +65,7 @@ pub struct Destination {
 
 impl Destination {
     pub fn parse(raw: &str) -> Result<Self, &'static str> {
-        if raw.len() > 512 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return Err(INVALID);
-        }
-        let url = Url::parse(raw).map_err(|_| INVALID)?;
-        let origin = url.origin().ascii_serialization();
-        let local = match url.host() {
-            Some(Host::Domain("localhost")) => true,
-            Some(Host::Ipv4(a)) => a.is_loopback(),
-            Some(Host::Ipv6(a)) => a.is_loopback(),
-            _ => false,
-        };
-        if !url.has_host() || !(url.scheme() == "https" || url.scheme() == "http" && local) {
-            return Err(INVALID);
-        }
+        let origin = allowed_origin(raw).ok_or(INVALID)?;
         let (i, d) = raw
             .strip_prefix(&format!("{origin}/admin/connections#relay-device="))
             .and_then(|s| s.split_once('.'))

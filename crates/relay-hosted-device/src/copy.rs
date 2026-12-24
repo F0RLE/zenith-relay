@@ -1,4 +1,5 @@
 //! Static source copies have their own single-operation proof, not the pairing bearer.
+use super::source_upload::{MAX_COPY_PROXY_BYTES, append_source_upload, valid_source_provider_key};
 use super::{Destination, RESPONSE, decode, id};
 use reqwest::{Client, StatusCode, header};
 use ring::{
@@ -52,7 +53,7 @@ impl CopyProxy {
             || url.query().is_some()
             || url.fragment().is_some()
             || url.path() != "/"
-            || raw.len() > 2048
+            || raw.len() > MAX_COPY_PROXY_BYTES
             || !url.has_host()
             || authenticated != url.password().is_some_and(|p| !p.is_empty())
             || (!authenticated && raw != format!("{endpoint}/"))
@@ -237,8 +238,7 @@ impl CopyProof {
         if self.installation_id != plan.installation_id
             || self.device_id != plan.device_id
             || self.operation_id != plan.operation_id
-            || !(1..=1024).contains(&provider.len())
-            || !provider.bytes().all(|b| b.is_ascii_graphic())
+            || !valid_source_provider_key(provider.as_bytes())
             || route.as_ref().map(CopyProxy::route) != plan.proxy.as_ref().map(CopyProxy::route)
         {
             return None;
@@ -246,9 +246,7 @@ impl CopyProof {
         let mut payload = Zeroizing::new(b"relay-hosted-copy-payload-v1\n".to_vec());
         payload.extend(serde_json::to_vec(plan).ok()?);
         payload.push(b'\n');
-        payload.extend_from_slice(provider.as_bytes());
-        payload.push(b'\n');
-        payload.extend_from_slice(proxy.unwrap_or_default().as_bytes());
+        append_source_upload(&mut payload, provider, proxy);
         Some(payload)
     }
 
@@ -350,7 +348,7 @@ impl CopyKey {
     }
 
     pub async fn status(&self) -> Result<CopyState, &'static str> {
-        self.request(&transport()?, COPY_STATUS_PATH, None)
+        self.request(&self.transport()?, COPY_STATUS_PATH, None)
             .await
             .map(|(state, _)| state)
     }
@@ -361,7 +359,7 @@ impl CopyKey {
         &self,
         read_source: impl AsyncFnOnce() -> Result<CopyInput, &'static str>,
     ) -> Result<CopyState, &'static str> {
-        let client = transport()?;
+        let client = self.transport()?;
         self.commit_after(
             self.request(&client, COPY_STATUS_PATH, None),
             read_source,
@@ -402,9 +400,7 @@ impl CopyKey {
         }
         let proxy = if reuse_proxy { None } else { proxy };
         let mut body = Vec::with_capacity(provider.len() + 1 + proxy.map_or(0, str::len));
-        body.extend_from_slice(provider.as_bytes());
-        body.push(b'\n');
-        body.extend_from_slice(proxy.unwrap_or_default().as_bytes());
+        append_source_upload(&mut body, &provider, proxy);
         let state = send(body).await?;
         if matches!(
             state,
@@ -414,6 +410,15 @@ impl CopyKey {
         } else {
             Err(NETWORK)
         }
+    }
+
+    fn transport(&self) -> Result<Client, &'static str> {
+        let origin = Url::parse(&self.review.plan.origin).map_err(|_| INVALID)?;
+        super::request::client_builder_for(&origin, Duration::from_secs(12))
+            .map_err(|_| NETWORK)?
+            .https_only(true)
+            .build()
+            .map_err(|_| NETWORK)
     }
 
     async fn request(
@@ -458,17 +463,6 @@ impl CopyKey {
         }
         parse_reply(plan, &data)
     }
-}
-
-fn transport() -> Result<Client, &'static str> {
-    Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|_| NETWORK)
 }
 
 fn parse_reply(plan: &CopyPlan, raw: &[u8]) -> Result<(CopyState, bool), &'static str> {
