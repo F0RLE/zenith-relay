@@ -6,14 +6,15 @@ import * as display from "./values";
 export function useFormatters() {
   const { locale } = useLocale();
   return useMemo(() => ({
-    formatCompact: (value: number | bigint) => new Intl.NumberFormat(locale, { notation: "compact", maximumFractionDigits: 1 }).format(value),
-    formatPercent: (value: number, digits = 1) => new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: digits }).format(value),
+    formatCompact: (value: number | bigint) => display.formatCompact(value, locale),
+    formatPercent: (value: number, digits?: number) => display.formatPercent(value, locale, digits),
     formatInteger: (value: number | bigint | null) => display.formatInteger(value, locale),
     formatMoney: (value: bigint | null, digits = 6) => display.formatMoney(value, digits, locale),
     formatUsd: (value: bigint | null) => display.formatUsd(value, locale),
+    formatUsdCode: (value: bigint | null, digits: number) => display.formatUsdCode(value, digits, locale),
     formatTime: (iso: string) => display.formatTime(iso, locale),
     formatUtcMinute: (seconds: number) => display.formatUtcMinute(seconds, locale),
-    formatDuration: (ms: number | null, digits = 0) => display.formatDuration(ms, locale, digits),
+    formatDuration: (ms: number | null, digits = 0, unitDisplay?: "short" | "narrow") => display.formatDuration(ms, locale, digits, unitDisplay),
     formatSpeed: (value: number | null) => display.formatSpeed(value, locale),
   }), [locale]);
 }

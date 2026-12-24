@@ -32,18 +32,19 @@
   gap: var(--space-2);
   min-block-size: 44px;
 }
-.profile-setting-identity { grid-template-columns: 36px minmax(0, 1fr) fit-content(42%); padding-block: var(--space-1); }
+.profile-setting-identity {
+  grid-template-columns: 36px minmax(0, 1fr) fit-content(42%);
+  padding-block: 0 var(--space-1);
+}
 .profile-setting-icon { display: grid; place-items: center; color: var(--secondary); }
 .hosted-app .profile-setting-icon .relay-icon { inline-size: 16px; block-size: 16px; }
 .profile-setting-label { min-inline-size: 0; overflow-wrap: anywhere; text-wrap: pretty; }
 .profile-setting-label h3 { font: inherit; }
 .profile-account-name {
   display: block;
-  overflow: hidden;
   font-size: 16px;
   font-weight: 550;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.35;
 }
 .hosted-app .button.profile-setting-action {
   min-block-size: 44px;
@@ -54,8 +55,42 @@
 }
 .profile-setting-row > .profile-setting-action { justify-self: end; }
 .profile-setting-action[aria-busy="true"] { opacity: .6; cursor: progress; }
+.profile-login-section {
+  padding-block: var(--space-2) var(--space-1);
+  margin-block-end: var(--space-1);
+  border-block-end: 1px solid var(--border);
+}
+.profile-login-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-1) var(--space-2);
+}
+.profile-login-heading {
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--secondary);
+}
+.profile-login-heading h3 { margin: 0; font: inherit; font-weight: 550; }
+.profile-login-methods { list-style: none; margin: 0; padding: 0; }
+.profile-login-methods .profile-setting-row { grid-template-columns: 18px minmax(0, 1fr) fit-content(50%); }
+.profile-login-linked {
+  display: flex;
+  justify-self: end;
+  align-items: center;
+  gap: var(--space-1);
+  padding-inline: var(--space-2);
+  color: var(--accent);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.hosted-app .profile-login-linked .relay-icon { flex: none; inline-size: 14px; block-size: 14px; }
+.profile-security-panel .relay-problem { border: 0; padding-block: var(--space-3); }
 .profile-security-factor[data-enabled="true"] .profile-setting-icon { color: var(--accent); }
 .hosted-app .profile-account-exit .profile-setting-action { padding-inline-start: var(--space-1); }
+.profile-account-exit { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--space-2); }
 
 .request-dialog.customer-account-dialog { inline-size: min(26rem, calc(100% - 24px)); }
 .hosted-app .customer-account-dialog .dialog-header { min-block-size: auto; padding-block: var(--space-2); }
@@ -72,3 +107,5 @@
 .hosted-app .profile-account-dialog-actions .danger-button { background: var(--error-soft); }
 .hosted-app .profile-account-dialog-actions .danger-button:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
 .profile-account-dialog-actions .button[aria-disabled="true"] { opacity: .6; cursor: progress; }
+.profile-closure-reference { margin: 0; color: var(--secondary); font-size: 13px; }
+.profile-closure-reference dd { margin: var(--space-1) 0 0; color: var(--text); overflow-wrap: anywhere; }

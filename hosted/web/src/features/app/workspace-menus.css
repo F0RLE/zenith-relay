@@ -1,23 +1,23 @@
 /* Hosted menus carry the same pine-and-cream identity as the launcher. */
-.relay-app.hosted-app .option-menu:not([data-attached]) > .option-trigger:not(:where(.language-trigger)) {
+.relay-app.hosted-app .option-menu > .option-trigger {
   border-color: var(--border);
   outline: none;
   outline-offset: 0;
-  transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+  transition: background-color var(--motion-control) ease, border-color var(--motion-control) ease, color var(--motion-control) ease;
 }
-.relay-app.hosted-app .option-menu:not([data-attached]) > .option-trigger:not(:where(.language-trigger)):focus-visible:not([aria-expanded="true"]) {
+.relay-app.hosted-app .option-menu > .option-trigger:focus-visible:not([aria-expanded="true"]) {
   background: var(--accent-soft);
   color: var(--accent);
 }
-.hosted-app .option-menu:not([data-attached]) > .option-trigger:not(:where(.language-trigger)) > svg {
-  transition: color 160ms ease, transform 180ms cubic-bezier(.16, 1, .3, 1);
+.hosted-app .option-menu > .option-trigger > svg {
+  transition: color var(--motion-control) ease, transform 180ms cubic-bezier(.16, 1, .3, 1);
 }
-.relay-app.hosted-app .option-menu:not([data-attached]) > .option-trigger:not(:where(.language-trigger))[aria-expanded="true"] {
+.relay-app.hosted-app .option-menu > .option-trigger[aria-expanded="true"] {
   border-color: transparent;
   background: var(--pine);
   color: var(--pine-ink);
 }
-.hosted-app .option-menu:not([data-attached]) > .option-trigger:not(:where(.language-trigger))[aria-expanded="true"] > svg {
+.hosted-app .option-menu > .option-trigger[aria-expanded="true"] > svg {
   color: var(--pine-secondary);
   transform: rotate(180deg);
 }
@@ -33,7 +33,7 @@
   box-shadow: var(--overlay-lift);
   scrollbar-width: thin;
   scrollbar-color: var(--pine-secondary) var(--pine);
-  animation: hosted-menu-enter 120ms ease-out;
+  animation: hosted-menu-enter var(--motion-fast) ease-out;
 }
 .hosted-app .option-list:not(.language-menu) [role="option"] {
   min-height: 40px;
@@ -75,12 +75,12 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .hosted-app .option-list:not(.language-menu) { animation: none; }
-  .relay-app.hosted-app .option-menu:not([data-attached]) > .option-trigger:not(:where(.language-trigger)),
-  .hosted-app .option-menu:not([data-attached]) > .option-trigger:not(:where(.language-trigger)) > svg,
+  .relay-app.hosted-app .option-menu > .option-trigger,
+  .hosted-app .option-menu > .option-trigger > svg,
   .hosted-app .option-list:not(.language-menu) [role="option"] { transition: none; }
 }
 @media (forced-colors: active) {
-  .relay-app.hosted-app .option-menu:not([data-attached]) > .option-trigger:not(:where(.language-trigger))[aria-expanded="true"],
+  .relay-app.hosted-app .option-menu > .option-trigger[aria-expanded="true"],
   .hosted-app .option-list:not(.language-menu) {
     border: 1px solid ButtonText;
     background: Canvas;
@@ -88,7 +88,7 @@
     box-shadow: none;
   }
   .hosted-app .option-list:not(.language-menu) [role="option"] { color: CanvasText; }
-  .relay-app.hosted-app .option-menu:not([data-attached]) > .option-trigger:not(:where(.language-trigger)):focus-visible,
+  .relay-app.hosted-app .option-menu > .option-trigger:focus-visible,
   .hosted-app .option-list:not(.language-menu) [role="option"][data-active="true"] {
     outline: 1px solid Highlight;
     outline-offset: -1px;

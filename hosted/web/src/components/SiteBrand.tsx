@@ -1,15 +1,16 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { useLocale } from "../i18n/LocaleProvider";
 import { defaultSiteName, type InstallationBrand } from "../installation";
-import { RelayMark } from "./RelayMark";
+import { RelayMark } from "@shared/ui/RelayMark";
 import "./site-brand.css";
 
-const [defaultWordmark, defaultSuffix] = defaultSiteName.split(" ");
 const BrandContext = createContext<InstallationBrand & { onLogoError?: (url: string) => void }>({
   displayName: defaultSiteName,
 });
 
-export function SiteBrandProvider({ brand, children }: { brand: InstallationBrand; children: ReactNode }) {
+export function SiteBrandProvider({ brand, children }: {
+  brand: InstallationBrand; children: ReactNode;
+}) {
   const [failedUrl, setFailedUrl] = useState<string>();
   const logoUrl = brand.logoUrl === failedUrl ? undefined : brand.logoUrl;
   useEffect(() => {
@@ -24,7 +25,8 @@ export function SiteBrandProvider({ brand, children }: { brand: InstallationBran
       icon.setAttribute("href", stockHref);
     };
   }, [logoUrl]);
-  return <BrandContext.Provider value={{ displayName: brand.displayName, ...(logoUrl && { logoUrl }), onLogoError: setFailedUrl }}>
+  return <BrandContext.Provider value={{ displayName: brand.displayName, ...(logoUrl && { logoUrl }),
+    onLogoError: setFailedUrl }}>
     {children}
   </BrandContext.Provider>;
 }
@@ -36,7 +38,7 @@ export function useSiteBrand() {
 export function useSiteTitle(label?: string) {
   const { displayName } = useSiteBrand();
   useEffect(() => {
-    document.title = label ? `${label} · ${displayName}` : displayName;
+    document.title = [label, displayName].filter(Boolean).join(" · ");
   }, [displayName, label]);
 }
 
@@ -47,23 +49,19 @@ export function SiteMark({ className }: { className: string }) {
     : <RelayMark className={className} />;
 }
 
-export function SiteWordmark({ className, fullSize }: { className?: string | undefined; fullSize?: boolean }) {
+export function SiteWordmark({ className }: { className?: string | undefined }) {
   const { displayName } = useSiteBrand();
-  return <strong className={className} dir="auto">
-    {!fullSize && displayName === defaultSiteName ? <span className="site-wordmark">
-      <span>{defaultWordmark}</span>{" "}<span className="site-wordmark-suffix">{defaultSuffix}</span>
-    </span> : displayName}
-  </strong>;
+  return <strong className={className} dir="auto">{displayName}</strong>;
 }
 
-export function SiteHomeLink({ className, markClass, nameClass, showTooltip, fullSizeName = false }: {
-  className: string; markClass: string; nameClass?: string; showTooltip?: boolean; fullSizeName?: boolean;
+export function SiteHomeLink({ className, markClass, nameClass, showTooltip }: {
+  className: string; markClass: string; nameClass?: string; showTooltip?: boolean;
 }) {
   const { displayName } = useSiteBrand();
   const { t } = useLocale();
   const label = t("landing.home", { name: displayName });
   return <a href="/" className={className} aria-label={label} data-relay-tooltip={showTooltip ? label : undefined}>
     <SiteMark className={markClass} />
-    <SiteWordmark className={nameClass} fullSize={fullSizeName} />
+    <SiteWordmark className={nameClass} />
   </a>;
 }

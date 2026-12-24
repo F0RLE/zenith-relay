@@ -1,49 +1,47 @@
 import { lazy, Suspense } from "react";
-import { useSiteBrand, useSiteTitle } from "../../components/SiteBrand";
-import { useTheme } from "../../components/useTheme";
-import { policyKinds, type ClosedSite } from "../../api/publicConfig";
-import { useLocale } from "../../i18n/LocaleProvider";
-import { hostedApiBase } from "../../installation";
+import { useSiteBrand, useSiteTitle } from "@/components/SiteBrand";
+import { useTheme } from "@/components/useTheme";
+import { WorkspacePending } from "@/components/WorkspacePending";
+import type { ClosedSite } from "@/api/public/publicConfig";
+import { useLocale } from "@/i18n/LocaleProvider";
+import { hostedApiBase } from "@/installation";
 import { PublicFooter } from "../landing/PublicFooter";
 import { PublicHeader } from "../landing/PublicHeader";
 import { CustomerSignIn } from "./CustomerSignIn";
+import { LegalPage } from "./LegalPage";
+import { PublicModelStatus } from "./PublicModelStatus";
 import type { PublicAccessAction, PublicSignIn } from "./PublicCustomerAccess";
-import { docsHref } from "./docsLinks";
 import "./public.css";
 
 const DocsPage = lazy(async () => ({ default: (await import("./DocsPage")).DocsPage }));
 
 export function PublicPage({ kind, site, action, signIn }: {
-  kind: "guide" | "legal"; site?: ClosedSite; action?: PublicAccessAction | undefined; signIn?: PublicSignIn | undefined;
+  kind: "guide" | "legal" | "status"; site: ClosedSite; action?: PublicAccessAction | undefined; signIn?: PublicSignIn | undefined;
 }) {
   const { t } = useLocale();
   const { theme, toggleTheme } = useTheme();
-  const legal = kind === "legal";
   const { displayName: name } = useSiteBrand();
-  useSiteTitle(t(legal ? "public.legal" : "public.guide"));
-  const links = policyKinds.flatMap(key => site?.policyLinks?.[key] ? [{ key, href: site.policyLinks[key] }] : []);
-  return <div id="top" className={`relay-app landing landing-home public-reading${legal ? "" : " public-docs"}`}
+  const guide = kind === "guide";
+  const documentKey = kind === "legal" ? new URLSearchParams(location.search).get("document") : null;
+  const document = site.policyDocuments?.find(key => key === documentKey);
+  const title = t(guide ? "public.guide" : kind === "status" ? "modelStatus.title"
+    : document ? `public.policy.${document}` : "public.legal");
+  useSiteTitle(title);
+  return <div id="top" className={`relay-app landing landing-home public-reading${guide ? " public-docs" : ""}`}
     data-theme={theme} style={{ colorScheme: theme }}>
     <a className="skip-link" href="#main-content">{t("landing.skip")}</a>
-    <PublicHeader theme={theme} toggleTheme={toggleTheme} action={site ? action : { kind: "cabinet" }}
-      context={legal ? undefined : t("public.guide")} />
-    {!legal ? <Suspense fallback={<main id="main-content" className="public-reader" role="status" tabIndex={-1}>
-      {t("unavailable.connecting")}
+    <PublicHeader theme={theme} toggleTheme={toggleTheme} action={action}
+      context={guide ? title : undefined} />
+    {guide ? <Suspense fallback={<main id="main-content" className="public-reader" tabIndex={-1}>
+      <WorkspacePending />
     </main>}>
-      <DocsPage base={hostedApiBase(!site)} name={name} keysAvailable={!site || !!site.loginMethods} />
-    </Suspense> :
-    <main id="main-content" className="public-reader" tabIndex={-1}>
-      <nav aria-label={t("public.pages")} className="public-nav">
-        <a href={docsHref()}>{t("public.guide")}</a>
-        <a href="/legal" aria-current="page">{t("public.legal")}</a>
-      </nav>
-      <h1>{t("public.legal")}</h1>
-      {links.length ? <ul className="public-policy-links">{links.map(({ key, href }) =>
-        <li key={key}><a href={href} rel="noreferrer">{t(`public.policy.${key}`)}<span aria-hidden="true">↗</span></a></li>)}</ul>
-        : <p>{t("public.noPolicies")}</p>}
-    </main>}
-    {!legal && <PublicFooter />}
-    {signIn?.open && <CustomerSignIn methods={signIn.methods} invite={signIn.invite}
-      referralsEnabled={signIn.referralsEnabled} onClose={signIn.onClose} />}
+      <DocsPage base={hostedApiBase()} name={name}
+        showKeyLink={!!site.loginMethods?.length || action?.kind === "cabinet"} />
+    </Suspense> : kind === "status" ?
+    <main id="main-content" className="relay-app hosted-app public-status" data-theme={theme} tabIndex={-1}>
+      <PublicModelStatus support={site.policyLinks?.support} />
+    </main> : <LegalPage site={site} selected={document} />}
+    <PublicFooter status={site.modelStatus} current={kind} />
+    {signIn && <CustomerSignIn {...signIn} />}
   </div>;
 }

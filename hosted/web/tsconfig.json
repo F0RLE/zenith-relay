@@ -4,6 +4,11 @@
     "lib": ["DOM", "DOM.Iterable", "ES2022", "ES2023.Intl"],
     "module": "ESNext",
     "moduleResolution": "Bundler",
+    "paths": {
+      "@/*": ["./src/*"],
+      "@shared/*": ["../../shared/frontend/*"]
+    },
+    "typeRoots": ["./node_modules/@types", "./node_modules"],
     "resolveJsonModule": true,
     "jsx": "react-jsx",
     "strict": true,
@@ -17,5 +22,5 @@
     "noEmit": true,
     "types": ["vite/client"]
   },
-  "include": ["src", "vite.config.ts"]
+  "include": ["src", "vite.config.ts", "../../shared/frontend/test-fixtures"]
 }

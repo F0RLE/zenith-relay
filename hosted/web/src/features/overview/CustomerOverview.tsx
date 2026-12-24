@@ -1,36 +1,66 @@
 import { useCallback, useEffect, useState } from "react";
-import { readUsageOverview, usageLink } from "../../api/usageReport";
-import { useLocale } from "../../i18n/LocaleProvider";
-import { localInterval, reportView, useReportRead, useReportSource } from "../usage/ReportTools";
+import { pinUsageReport, readUsageOverview, usageLink } from "@/api/usage/usageReport";
+import { useLocale } from "@/i18n/LocaleProvider";
+import { localInterval, overviewReadKey, reportReadError, reportView, retainReceipt,
+  retryableReport, useReportRead, useReportSource } from "../usage/ReportTools";
+import { useUsageUpdates } from "../usage/useUsageUpdates";
 import { OverviewScreen } from "./OverviewScreen";
 
-export function CustomerOverview({ csrf }: { csrf: string }) {
+export function CustomerOverview({ csrf, url, active, navigate }: {
+  csrf: string; url: URL; active: boolean; navigate: (url: URL) => boolean;
+}) {
   const { locale } = useLocale();
-  const [view] = useState(() => reportView(true));
+  const [view] = useState(() => reportView(true, url.search));
   const [model, setModel] = useState(view?.model ?? "");
+  const [pinning, setPinning] = useState(false);
+  const [pinError, setPinError] = useState<string>();
   const source = useReportSource(view, csrf);
   const report = source.report;
   const load = useCallback((signal: AbortSignal) => readUsageOverview({ report: report!, model: model || undefined }, signal), [report, model]);
-  const { data, lastData, error } = useReportRead(report ? load : null);
-  const models = (data ?? lastData)?.models ?? [];
-  const loadedHours = data?.hours;
+  const { data, lastData, error, cause, revalidating } = useReportRead(report ? load : null, "/login",
+    report ? overviewReadKey(report, model) : undefined, true);
+  const problem = view ? source.error ?? error ?? pinError : "invalid_filter";
+  const available = retainReceipt(problem) || problem === "report_busy" ||
+    (problem === "report_not_found" && problem === pinError);
+  const displayed = available ? data ?? (source.background &&
+    lastData?.selection === model && lastData.hours === source.hours ? lastData : undefined) : undefined;
+  const models = available ? (displayed ?? lastData)?.models ?? [] : [];
+  const loadedHours = displayed?.hours;
+  const loading = source.loading || !!revalidating || (!data && !problem);
+  useUsageUpdates("customer", active && !!view && !source.pinned, loading || pinning, displayed?.totals.requests, () => {
+    setPinError(undefined);
+    source.update();
+  }, retryableReport(problem));
   useEffect(() => {
-    if (!report || !loadedHours) return;
-    const q = new URLSearchParams({ report, hours: String(loadedHours), ...(model ? { model } : {}) });
-    history.replaceState(null, "", location.pathname + "?" + q);
-  }, [report, loadedHours, model]);
-  const interval = data && localInterval(data.from, data.to, locale, true);
-  const problem = view ? source.error ?? error : "invalid_filter";
-  const loading = !data && !problem;
+    if (!active || location.pathname !== url.pathname || !report || !loadedHours) return;
+    const q = new URLSearchParams({ hours: String(loadedHours), ...(source.pinned && { report: source.pinned }), ...(model ? { model } : {}) });
+    history.replaceState(history.state, "", url.pathname + "?" + q);
+  }, [active, url, report, source.pinned, loadedHours, model]);
+  const interval = displayed && localInterval(displayed.from, displayed.to, locale, true);
   const hours = loadedHours ?? (source.pinned ? lastData?.hours : undefined) ?? source.hours;
-  function refresh(nextHours = hours) {
+  function refresh(nextHours = hours, force = false) {
+    setPinError(undefined);
     const q = new URLSearchParams({ hours: String(nextHours), ...(model ? { model } : {}) });
-    history.replaceState(null, "", location.pathname + "?" + q);
-    source.refresh(nextHours);
+    if (active && location.pathname === url.pathname) history.replaceState(null, "", url.pathname + "?" + q);
+    source.refresh(nextHours, force);
+  }
+  async function openInterval(href: string) {
+    if (pinning) return;
+    const target = new URL(href, location.href);
+    const id = target.searchParams.get("report");
+    if (source.rolling && id) {
+      setPinning(true);
+      setPinError(undefined);
+      try { await pinUsageReport(id, csrf); }
+      catch (error) { setPinError(reportReadError(error)); return; }
+      finally { setPinning(false); }
+    }
+    if (location.pathname === url.pathname) navigate(target);
   }
   const retry = view ? () => refresh() : () => location.assign("/app/overview");
   return <OverviewScreen id="customer-overview-title" interval={interval} model={model} models={models} onModelChange={setModel}
     periods={{ hours, disabled: !view || (!report && !problem), onChange: refresh }}
-    refresh={{ blocked: loading, run: retry }} data={data} error={problem}
-    intervalLink={data && report ? bucket => usageLink({ report, model: model || undefined, bucket }, data.hours) : undefined} />;
+    refresh={{ blocked: !view || loading, run: () => refresh(hours, true) }} data={displayed} error={problem} cause={source.cause ?? cause} retry={retry}
+    intervalNavigation={displayed ? { href: bucket => usageLink({ report: displayed.report, model: model || undefined, bucket }, displayed.hours),
+      open: href => { void openInterval(href); } } : undefined} />;
 }

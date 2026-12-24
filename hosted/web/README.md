@@ -1,132 +1,222 @@
 # Relay Hosted web
 
-[Russian translation](README.ru.md)
+[На русском](README.ru.md) · [Server installation](../server/README.md) ·
+[Code map](../../docs/architecture/README.md#interfaces-and-client-profiles) ·
+[Target screens](../../docs/architecture/HOSTED_WEB_TARGET.md#screen-inventory)
+
+The web app uses the Hosted server for sign-in, saved connections, requests and
+receipts. If the server is unavailable, the app reports the error.
+
+| Goal | Start here |
+| --- | --- |
+| Work against a local server | [Local development](#local-development) · [Server setup](../server/README.md#install-locally) |
+| Check what a user can do | [Public pages](#public-pages) · [Customer workspace](#customer-workspace) · [Owner workspace](#owner-workspace) |
+| Trace a request | [Live updates and charges](#live-usage-and-charges) · [Owner filters and costs](#requests-and-costs) |
+| Change the web app | [Project structure](#structure) · [Design and localization](#design-and-localization) · [Checks](#checks) |
+
+## Public pages
 
 Set the site's [name and logo](../server/README.md#name-and-logo) once in the
 server configuration. Pages, dashboards, docs and tab icons use those settings.
-Responses examples use the site's origin plus `/v1`; the development preview
-uses `https://relay.example/v1`.
-`/?client=relay` connects Relay Desktop with a customer key. `/?client=claude` opens the Claude Code CLI guide;
+Responses examples use the site's origin plus `/v1`.
+`/?client=relay` explains how to connect Relay Desktop with a customer key. `/?client=claude` opens the Claude Code CLI guide;
 `/?client=claude-desktop` shows the app’s [gateway settings](https://claude.com/docs/third-party/claude-desktop/gateway).
 Both Claude guides use the URL and key of an Anthropic Messages gateway, not the Hosted Responses endpoint.
-`/docs` covers Responses, Claude Messages and Gemini Generate Content text requests,
-with JSON/SSE examples, request status, retry rules and an OpenAPI download.
-The footer links to `/legal` for the operator's policies and support. Both pages are public.
-Use the local setup command to register the first owner's passkey in this web app.
-After setup, open `/admin` to sign in with the passkey. If you're already signed in, you'll see Overview.
-Both overviews show token breakdown, cache share, generation speed,
-posted API charges and request counts. The owner can also
-select All time over retained history.
-Select a chart interval to open the same UTC bounds in owner `/admin/usage`.
-Requests and Errors share filters; an exact request ID opens its retained
-timeline and separates the posted customer charge from the supplier valuation.
-Errors shows the observed stage and explanation when retained, with filters for
-stage, origin, category, severity and code.
-With [customer sign-in configured](../server/README.md#restricted-customer-sign-in),
-the owner can confirm a set of testers or pause access. `/login` verifies their
-identities. The signed-in cabinet uses the same sidebar and mobile drawer as
-the preview. Overview shows rolling usage. The header avatar jumps to
-Profile → Account & security. Open a dialog there to edit the name, link email,
-change the password or sign out of this browser. Password recovery opens the
-[configured provider page](../server/README.md#enable-email-sign-in) from an email session.
-Under API keys, customers can issue, replace and revoke personal keys. Copy a new key
-before closing the result. Copy the invite link and check rewards in Profile → Referrals.
-Account & security also holds 2FA and configured Google/Telegram links.
-Manage browser sessions below it.
-`/admin/connections` has **Accounts**, **API sources**, **Proxies**,
-**Automations** and **Trash**. **API sources** (`?tab=api`) lists saved sources;
-**Proxies** lists sources with saved proxy bindings, without showing credentials.
-Assign a proxy when adding or copying an API source. Provider account sign-in
-and quota automations aren't available in the server panel yet. Use the pencil to open **Models**
-with the saved route's
-[automatically refreshed catalog](../server/README.md#check-a-model-in-the-admin-panel).
-On local HTTPS with the qualifier running, use **Settings → Check model**.
-The Desktop panel in API sources lets the owner [grant or revoke scoped access](../server/README.md#pair-a-desktop).
-Overview, request history and pool review are optional pairing permissions.
-With pool review enabled, the owner [confirms a single membership change](../server/README.md#change-pool-membership-from-desktop) with a passkey in the same panel.
-In `/admin/pools` the owner [manages admitted connections](../server/README.md#pool-members-and-activity)
-and sees which ones have a request in progress. **Pool → Models** (`/admin/pools?tab=models`)
-holds catalog order, tariffs, templates, source policy and publication. `/app/models`
-renders the effective customer catalog with exact rates and copyable IDs.
-The table does not infer publishers, context or comparisons from a model ID.
-In `/admin/notifications`, the owner saves and confirms
-[in-app notices](../server/README.md#in-app-service-notices) for qualified customers,
-who see them in the header bell.
-From the customer Overview, open a chart interval to see the same report in `/app/usage`. `/app/profile`
-shows the current wallet and links each charge or correction to its request.
-The current receipt can explain a failure and offer status refresh or support
-copy. Saved reports and CSV retain only the receipt and its accounting data.
-The [report limits](../server/README.md#customer-reports)
-apply to server data, not development fixtures. Checkout remains on the
-[Hosted roadmap](../../docs/hosted/HOSTED_RELAY_ROADMAP.md).
 
-This React/TypeScript/Vite package has its own entry point, dependencies and build.
-Both frontends import presentation helpers and base styles from
-[`shared/frontend`](../../shared/frontend). Hosted web builds without Desktop.
+- `/docs` covers Responses, Chat Completions, Messages, Gemini, image requests
+  and status checks. It includes examples, retry rules and the downloadable
+  [client API schema](../server/inference.openapi.yaml). Search across text
+  and image topics by title, API path, field or error code.
+- `/legal` answers common questions and shows the operator's published
+  [documents and support links](../server/EXECUTION.md#configuration-and-http).
+  Documents with local text open in a reader with a shareable URL.
+- `/status` shows [current conditions](../server/EXECUTION.md#public-model-status) and
+  monitored availability over 24 hours or 7 days without sign-in. Paused or
+  unavailable models remain visible until withdrawn. Gray intervals lack
+  complete measurements. The page refreshes every minute while visible.
+
+## Customer workspace
+
+With [customer sign-in configured](../server/OPERATIONS.md#restricted-customer-sign-in),
+open `/login`. The customer workspace and the owner panel are separate.
+
+Visible model and status pages and landing page prices refresh every minute
+and on reconnect. Scheduled price changes trigger a read in the customer
+workspace at their deadline. Background model and status reads do not keep
+a customer signed in.
+
+- **API keys** (`/app/keys`): issue, replace or revoke personal keys. Copy a
+  new key before closing the result.
+- **Models** (`/app/models`): check the current offer, exact prices and
+  copyable IDs. The table does not infer capabilities or prices from a name.
+- **Status** (`/app/status`): check your [own requests and completions](../server/EXECUTION.md#model-status)
+  over 24 hours or 7 days. Select a model name for its current condition.
+  Opening this page does not probe providers.
+- **Usage** (`/app/usage`): search by request ID or filter by execution, model
+  and API key. Open the filters menu for protocol, transport and accounting. Download
+  CSV or JSON for all matches in the selected [report](../server/EXECUTION.md#customer-reports),
+  not just the visible page. Select a chart interval in **Overview** to inspect
+  [requests in that interval](#live-usage-and-charges).
+- **Profile** (`/app/profile`): copy the invitation link and check rewards
+  under **Referrals**. The header avatar opens **Account & security** for
+  linked methods, display name, 2FA and sign-out. Confirm a new method after
+  returning from the provider. Password recovery requires an email session
+  with a [configured provider page](../server/OPERATIONS.md#enable-email-sign-in).
+  Without a display name, the part of the verified address before `@` is used.
+
+## Owner workspace
+
+After [owner enrollment](../server/README.md#choose-an-installation), open
+`/admin` and sign in. An existing owner session opens Overview.
+The [owner profile](../server/OPERATIONS.md#owner-profile) uses the same account
+controls and also lists active sessions for both cabinets.
+
+**Overview → Servers** (`/admin/overview?tab=workers`) shows the read-only
+primary first. [Add or manage an auxiliary worker](../server/README.md#add-a-remote-worker)
+here, not in **Pool → Members**. A worker does not add a provider account.
+
+### Connections and Desktop
+
+The default tab at `/admin/connections` depends on the installation:
+
+| Configuration | Default tab | Account actions |
+| --- | --- | --- |
+| No account controller | **API sources** | No account inventory. Proxies and Trash remain available. |
+| [Server account supply](../server/SUPPLY.md#server-account-supply) | **Accounts** | Sign in using the methods the server and web app both support. No account import, export or move to Desktop. |
+| [Local development workspace](../server/SUPPLY.md#local-account-workspace) | **Accounts** | Also supports account import, eligible exports and moves in the Windows launcher. |
+
+Both account modes add **Automations**. For a local move, open the trusted
+HTTPS localhost workspace in the Windows launcher's
+embedded owner panel. Select accounts and choose **Move to Desktop**. This
+removes them from the server. Add them to the Desktop pool separately. If
+interrupted, reconnect to the same server and select **Resume account move**.
+
+**Add source** offers OpenAI, Anthropic, Google Gemini, and a custom endpoint.
+**Proxies → Import proxies** saves a list of HTTP(S) proxy addresses in the
+server vault. Search, rename, export addresses without credentials, or remove
+unused proxies there. Choose **Saved proxy** when adding an API source.
+Import does not probe the proxy or change existing routes. Hosted outbound
+policy still applies. The pencil opens **Settings** with the saved endpoint,
+protocol, and proxy status. **Generation** shows the route's
+[automatically refreshed catalog](../server/SUPPLY.md#refresh-the-api-source-catalog).
+After signing in, open `/admin/connections?tab=api#desktop-access` for
+[API source copy review](../server/SUPPLY.md#copy-desktop-api-sources) or
+to [review or revoke device access](../server/SUPPLY.md#desktop-sign-in-and-paired-devices).
+Desktop owner sign-in uses the server address, not a pairing invitation.
+Overview, request history and pool review are optional pairing permissions.
+With pool review enabled, the owner [confirms a single membership change](../server/SUPPLY.md#change-pool-membership-from-desktop) with a passkey in the same panel.
+
+### Pool and publication
+
+In `/admin/pools` the owner [manages admitted connections](../server/SUPPLY.md#pool-members-and-activity)
+and sees which ones have a request in progress. **Pool → Add** uses the Desktop
+picker. Search, plan and status filters preserve hidden selections. **Select shown**
+affects only eligible rows in view. Hosted admits accounts and API sources
+separately; changed accounts and API rules must be selected again. A new API source saved from
+**Pool → Add** stays outside the pool until a verified model is admitted separately.
+**Pool → Model rules** (`/admin/pools?tab=models`) lists each model, its
+input, output, cache read and available cache write prices, and its publication
+switch. Writes with different retention times have separate rates. Select a model for tariffs
+and sources, or the **Model** heading for search and group controls.
+While visible, the pool refreshes accounts, model rules, publications and
+open account quotes every ten seconds. Discovery never enables a new model
+or replaces a published price.
+In `/admin/notifications`, the owner saves and confirms
+[in-app notices](../server/OPERATIONS.md#in-app-service-notices) for qualified customers,
+who see them in the header bell.
+
+### Requests and costs
+
+Both overviews show tokens, cache share, generation speed and request counts.
+Customers see posted charges. Owners see [Profit](../server/EXECUTION.md#owner-economics)
+with revenue, expenses and margin, and can select **All time** over retained history.
+
+In `/admin/usage`, filter by execution, model or pool source, or select
+**Only requests with issues**. Enter an exact request ID to open the receipt.
+It shows the customer's charge or hold, available timings and tokens, and the
+main issue if known. The [owner API](../server/OPERATIONS.md#owner-usage)
+provides additional error filters, the dispatch timeline and supplier costs.
+JSON export uses the selected filters and time range.
+
+Use **+** beside Profit with all models selected to record a subscription.
+Wallet deposits are not usage revenue.
+Where **Payment methods** is available, the owner can save the minimum, suggested top-ups and
+invoice limit without a merchant. Saving these settings does not enable checkout.
+**Refunds** is in the same section.
+
+<a name="history-keys-and-navigation"></a>
+
+## Live Usage and charges
+
+In both workspaces, the first page of **Usage** follows new requests while
+visible and online. Updates pause on older pages, in request details and in
+a hidden tab. Return to the live list to catch up. A chart interval keeps its
+UTC bounds; select a rolling period to follow new requests again. **Today**
+starts at midnight UTC. Charts update separately. None of these reads runs a model.
+
+One request stays in one row. The icon shows execution, not payment.
+
+| Cost | What it means |
+| --- | --- |
+| **Held** | Funds are reserved, not spent. Hover, focus the cell or open details to see the amount. |
+| **Calculating…** | The final amount is pending, even if the response has arrived. |
+| Amount | The posted charge after credits. A confirmed release without a charge shows zero. |
+
+A fast request can appear already priced. Missing usage is not zero. Cached
+tokens count toward input; reasoning tokens count toward output.
+
+Customer report links preserve the original receipts until the report expires.
+In **Profile → Balance**, a wallet entry with a request ID can open the current
+receipt instead. It may offer a status refresh or a support reference.
 
 ## Local development
 
-From `hosted/web/`:
+Use a local Hosted server with its own PostgreSQL, vault and workers for feature
+development. Serve the regular build from the directory passed to `serve --web-dist`.
+To rebuild those files after edits, run from the repository root:
 
 ```powershell
-bun install --frozen-lockfile
-bun run dev
+bun install --cwd hosted/web --frozen-lockfile
+bun run web:dev
 ```
 
-Open `http://127.0.0.1:1441/`. After installing dependencies, `bun run web:dev`
-from the repository root starts the same server. Development uses synthetic
-fixtures; the production build excludes them and simulated authenticated sessions.
+The watcher writes `hosted/web/dist` by default. Pass
+`--outDir ABSOLUTE_DIST` when the server serves another directory, or use the
+local launcher if it already runs the watcher. Reload a browser tab after a web
+rebuild; restart the relevant local service after a Rust or config change.
+Local and remote Hosted use the same server entry and APIs. Before deployment,
+install the [release package](../server/README.md) on a separate test instance and check
+sign-in, migrations and the features being shipped. Verify the intended
+[account mode](#connections-and-desktop); a local import test does not
+exercise the standard server's private account link.
 
-## Dashboards and synthetic data
+Optionally pass `--mode local-hosted-PORT`. An open owner tab at that exact
+`https://localhost:PORT` renews its idle window. The eight-hour limit and recent
+verification window stay unchanged. In this mode the embedded Desktop owner
+panel checks for new web builds every five seconds while visible. It reloads
+the current URL once the new files are available and editors and writes are
+finished. This does not update the Desktop executable.
 
-| Entry | Sections |
-| --- | --- |
-| `/` | One scrolling page: intro, public model prices, API connection and contact |
-| `/app/overview` | Overview, Usage, Models, Status, Keys, Profile |
-| `/admin/overview` | Overview, Connections, Pool (including Models), Usage, Notifications, Profile |
+In that mode, `VITE_RELAY_LOCAL_TEST_OWNER=1` lets the embedded Desktop sign-in
+use an enrolled test owner instead of a Windows Hello prompt. The local launcher
+can also set `VITE_RELAY_LOCAL_DESKTOP_APPROVAL=1` to accept the public request
+from a verified local Desktop process. Both flags are public build settings,
+not credentials. Without the launcher and a valid proof, access stays closed.
+Browser sign-in, server verification and any second factor are unchanged.
 
-`src/features/app/routes.ts` owns dashboard routes. Unknown sections show Page
-not found. Customer and owner surfaces are separate; the customer has no role
-switch. `/preview.html?page=…` is a development-only entry to the customer UI.
-Owner Overview, Usage and request details use the same screens in development
-and on the server. Development reads the usage fixture; the server reads the
-authenticated owner API.
+The regular build reads `/api/hosted/v1/public/config` on its own origin.
+The server determines which sign-in methods and registrations are available.
+Customer `/login` and owner `/admin/login` use separate sessions. Only the
+local setup command serves `/setup/owner`. A missing or incompatible API shows
+a connection error. Do not rewrite API routes to `index.html` on a static host.
+The landing reads `/api/hosted/v1/public/models` without cookies for
+[public prices](../server/EXECUTION.md#public-model-prices).
 
-Development operations change an in-memory snapshot, not a server. Under
-**Connections → Accounts**, drop a Zenith Desktop export (`zenith.json`, v1/v2)
-onto the page or choose the file in **Import**. Preview shows masked email labels
-and sign-in methods. A page-local identity fingerprint detects repeats; matching
-names alone do not. Sessions, notes and proxy credentials are not imported. Automations
-can be edited in the preview; they do not start a countdown or reset a quota.
-Connections, pool membership and account economics use synthetic data. Adding a connection
-does not admit it to the pool; admission requires confirmation. Restoring a
-trashed connection does not rejoin the pool or resume a paused connection.
-On cards with direct 5-hour or weekly quota data, drag the quota bar to set
-the corresponding usage cap. Drag it back to 100% to remove the cap.
-Reloading resets window-local changes. Catalog edits can also reach other open
-preview tabs, as described below.
+Signing in does not enable generation. A paid request needs a route to the
+API worker, a customer key, sufficient funds and a published model.
 
-The production entry fetches `/api/hosted/v1/public/config` on its own origin.
-A closed installation shows its name and closed state; with an incompatible or
-unavailable API it shows a connection error, not a dashboard. `/login` and
-`/admin/login` use only the running server's customer and owner sessions. Only
-the separate local setup command serves `/setup/owner`. Use `serve --web-dist` for the ordinary built site; an
-external static host must not rewrite API routes to `index.html`.
-The pricing section uses `/api/hosted/v1/public/models` without cookies; see the
-[server settings](../server/README.md#public-model-prices) for opting in.
+## Catalog and pricing
 
-## Catalog and connections
-
-- Owner catalog edits synchronize between live preview tabs through
-  `BroadcastChannel`. Without it, edits stay in the current tab. Closing all tabs
-  loses them. This is not persistence, authorization or tariff publication.
-- A fresh `/app/models` preview shows the landing's illustrative price sheet.
-  Owner edits replace it with the shared catalog projection; `/preview.html?page=models`
-  opens that projection directly. Display order does not change rotation,
-  route availability or charges.
-- API connection editing affects demo data only. It does not accept provider
-  keys or make provider requests. Quota and source refresh remain unavailable
-  until API integration. Local accounts are never imported into this preview.
 - Account economics are API-equivalent estimates, not customer charges or
   provider costs. Shared quota counts once per ledger; cost recovery requires
   paired usage and purchase-price evidence. Partial totals stay approximate.
@@ -140,14 +230,11 @@ The pricing section uses `/api/hosted/v1/public/models` without cookies; see the
   maximum context or request history. Missing rates are not borrowed from another
   tier, and cache-write durations remain separate.
 
-Fixture changes and local arithmetic test presentation consistency. They do not
-implement server-side pricing, settlement, access checks or live provider support.
-
 ## Design and localization
 
-[DESIGN.md](DESIGN.md) owns current visual patterns and interactions.
-[PRODUCT.md](PRODUCT.md) describes the product scope. Local Golos Text fonts and
-their SIL OFL license are in `public/fonts`.
+See [product scope](PRODUCT.md), [visual patterns and components](DESIGN.md#overview)
+and [target interactions](../../docs/architecture/HOSTED_WEB_TARGET.md#screen-inventory).
+Local Golos Text fonts and their SIL OFL license are in `public/fonts`.
 
 English is the default and fallback; browser language does not override it.
 Russian and Simplified Chinese dictionaries load on selection or restoration of
@@ -157,69 +244,53 @@ between tabs. Late dictionary responses cannot override a newer selection.
 
 To add a language:
 
-1. Add `src/i18n/messages/<locale>.json` with the English dictionary's keys and
-   matching placeholders. Components use semantic `t("common.save")` keys.
-2. Register its code, name, short label, direction, week start and dynamic import
-   in `src/i18n/registry.ts`.
+1. Match the combined English keys and placeholders in `src/i18n/messages/<locale>.json`,
+   omitting sections supplied by `shared/frontend/i18n/<locale>.json`.
+   All three languages share `poolHealth`; English and Russian also share
+   automation and transfer errors. Translate semantic keys such as `t("common.save")` at render time.
+2. Add its code, native name, direction and week start to `src/i18n/registry.json`.
+   Set `shared` to `true` for a non-English locale with a shared dictionary.
 3. Run dictionary/unit checks and inspect long labels, dates, mobile layout,
    keyboard controls and text direction before enabling it.
+
+Edit email copy under `customer.mail.*` in the same dictionaries. The Hosted
+server embeds these messages at build time; a web-only update does not change
+sent emails.
 
 Numbers and dates follow the selected locale; stored dates remain ISO and money
 arithmetic remains integer microUSD. Identifiers and provider data are not
 translated. Keep primary documentation in English and translations in separate
 locale-specific files. URL-based language selection is not implemented.
 
-## History, keys and navigation
-
-Request history and payment history are separate. Filters and pagination operate
-on the loaded snapshot, not server pages. Overview uses rolling periods ending
-at `snapshot.asOf`; Usage's Today starts at midnight UTC. Empty chart intervals
-and unknown charges are not fabricated observations or free usage.
-
-Cached tokens are part of input; reasoning tokens are part of output. Execution
-and accounting states are independent. Hosted usage presents customer charges,
-not Desktop API-equivalent estimates. Final live charges must come from the
-authorized Hosted API, not browser calculations.
-
-Demo keys can be copied before closing the result and are not stored or put in URLs. Creation,
-reissue and revocation affect preview state only; reissue does not automatically
-revoke the old key. Demo top-ups change window-local state without calling a
-payment provider. Confirmed sign-out ends the local preview, not a server session.
-
-Diagnostics downloads an allowlisted summary without prompts, responses,
-credentials or Desktop state. Error, disconnected-backend and settlement warnings
-remain visible even where the preview does not repeat a demo label.
-
-## Separate launcher window
-
-1. Run `bun run web:dev` at the repository root.
-2. In another terminal, run `bun run app:dev`.
-3. Select Hosted, then Open Hosted demo.
-
-The development-only `hosted-preview` window uses a fixed loopback address and
-InPrivate/incognito mode, with no Desktop capabilities. Arbitrary navigation and
-new windows are blocked. Reopening focuses the existing window; closing it leaves
-the local API running. Release builds hide the button and reject the command.
-Browser tests with mocks do not establish real WebView2 acceptance.
-
 ## Structure
 
-- `src/features/`: pages, view models and presentation logic.
-- `src/components/`: shared UI and copying with a manual fallback.
+This React/TypeScript/Vite package has its own entry point, dependencies and build.
+Both frontends import presentation helpers and base styles from
+[`shared/frontend`](../../shared/frontend). Hosted web builds without Desktop.
+
+- `src/main.tsx`: the application entry.
+- `src/features/`: pages and view models. `owner/OwnerEntry.tsx` composes
+  domain folders such as `owner/accounts/`, `owner/pool/` and `owner/pricing/`.
+- `src/api/`: Hosted API clients by domain. `src/pricing/` owns Hosted sale calculations.
+- `src/components/`: Hosted-wide UI and copying with a manual fallback.
 - `src/i18n/`: locale registry, loading and dictionaries.
-- `src/preview/`: development entry, fixtures and in-memory operations.
-- `tests/unit/`: presentation, arithmetic, unknown values and data boundaries.
-- `tests/e2e/`: routes, interactions, themes, localization and responsive layout.
+- `tests/fixtures/`: synthetic examples shared by unit and browser tests.
+- `tests/unit/`: presentation, arithmetic, unknown values and data boundaries by domain.
+- `tests/e2e/application/`: server-backed renderer with mocked API responses.
+- `tests/e2e/support/`: Playwright helpers and API responses.
+- `tests/integration/`: browser scripts used by server and installation checks.
 
 ## Checks
 
-From `hosted/web/`, run `bun run test`, `bun run build` and `bun run test:e2e`.
+From `hosted/web/`, run `bun run test`, `bun run build`, `bun run test:built`
+and `bun run test:e2e`. `test:built` checks the compiled customer catalog and
+installation branding and the local embedded rebuild flow with synthetic responses.
 Chromium setup, prerequisites and targeted commands are in the
-[web preview checks](../../docs/CONTRIBUTING.md#web-preview). CI checks this
-package separately. The production preview command uses port 4174; browser tests
-use port 1442 rather than the development server's 1441.
+[Hosted web checks](../../docs/CONTRIBUTING.md#hosted-web). CI checks this
+package separately. `bun run preview` serves the compiled site on port 4174;
+Playwright starts Vite on port 1442.
 
-Future service contracts are in the [Hosted architecture](../../docs/hosted/HOSTED_RELAY_ARCHITECTURE.md)
-and [web design plan](../../docs/hosted/HOSTED_RELAY_WEB_DESIGN.md). Passing UI
+Future service contracts are in the [Hosted target architecture](../../docs/architecture/HOSTED_TARGET.md)
+and [web design plan](../../docs/architecture/HOSTED_WEB_TARGET.md). Passing UI
 checks does not complete backend, authentication, billing or installed-WebView
 acceptance.

@@ -1,23 +1,55 @@
-.language-switcher { --language-control-size: 40px; position: relative; display: inline-flex; justify-self: start; flex-shrink: 0; }
-.language-switcher .language-code { font-size: 12px; font-weight: 650; line-height: 1; }
-.landing .language-switcher .key-button.language-trigger { position: relative; display: inline-flex; align-items: center; justify-content: center; width: var(--language-control-size); min-width: var(--language-control-size); height: var(--language-control-size); min-height: var(--language-control-size); padding: 0; border: 1px solid transparent; border-radius: var(--radius-control); background: transparent; color: var(--secondary); box-shadow: none; cursor: pointer; transition: background-color 160ms ease; }
-.landing .language-switcher .key-button.language-trigger[aria-expanded="true"] { transform: none; border-color: transparent; background: var(--accent-soft, var(--subtle)); color: var(--accent); }
-.landing .language-switcher .key-button:focus-visible { background: var(--accent-soft, var(--subtle)); }
+@import "../../../../shared/frontend/styles/language-rows.css";
+
+.relay-app :is(.language-switcher, .language-menu) { --language-row-height: 40px; }
+.relay-app .language-switcher { display: inline-flex; flex: none; }
+.relay-app .language-switcher > .language-trigger {
+  display: grid; place-items: center;
+  width: var(--language-row-height); height: var(--language-row-height);
+  min-height: 0; padding: 0;
+  border: 1px solid transparent; border-radius: var(--radius-control);
+  background: transparent; color: var(--secondary);
+  font-size: 12px; font-weight: 650; line-height: 1;
+  outline: none; box-shadow: none; cursor: pointer;
+  transition: background-color 160ms ease, color 160ms ease;
+}
+.relay-app .language-switcher > .language-trigger:is([aria-expanded="true"], :focus-visible) {
+  background: var(--accent-soft); color: var(--accent);
+}
+.relay-app .language-menu {
+  --language-list-insets: calc(2 * (var(--space-1) + 1px));
+  padding: var(--space-1);
+  scrollbar-width: thin; scrollbar-color: var(--border-strong, var(--border)) transparent;
+}
+.relay-app .language-menu [role="option"] {
+  height: var(--language-row-height); min-height: 0;
+  padding: 0 var(--space-2); gap: var(--space-2);
+  border-radius: var(--radius-control);
+  font-size: 13px; line-height: 1.25; white-space: nowrap;
+}
+.relay-app .language-menu [role="option"] .option-value { overflow: hidden; text-overflow: ellipsis; }
+.relay-app .language-menu [role="option"][data-active="true"] { background: var(--subtle); }
+.relay-app .language-menu [role="option"][aria-selected="true"] { background: var(--accent-soft); color: var(--accent); }
+.relay-app:has(.language-trigger:focus-visible) .language-menu [data-active="true"] {
+  outline: 1px solid var(--accent); outline-offset: -2px;
+}
 @media (hover: hover) and (pointer: fine) {
-  .landing .language-switcher .key-button:not([aria-expanded="true"]):hover { background: var(--accent-soft, var(--subtle)); border-color: transparent; }
+  .relay-app .language-switcher > .language-trigger:hover { background: var(--accent-soft); color: var(--accent); }
+  .relay-app .language-menu [role="option"]:not([aria-selected="true"]):hover { background: var(--subtle); }
 }
 @media (max-width: 700px) {
-  .landing .language-switcher { --language-control-size: 44px; }
+  .relay-app.landing :is(.language-switcher, .language-menu) { --language-row-height: 44px; }
 }
-@media (max-width: 639px) {
-  .hosted-app .language-switcher { --language-control-size: 44px; }
-}
-@media (pointer: coarse) {
-  .language-switcher { --language-control-size: 44px; }
+@media (max-width: 639px), (pointer: coarse) {
+  .relay-app :is(.language-switcher, .language-menu) { --language-row-height: 44px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .landing .language-switcher .key-button.language-trigger { transition: none; }
+  .relay-app .language-switcher > .language-trigger { transition: none; }
 }
 @media (forced-colors: active) {
-  .landing .language-switcher .key-button.language-trigger { border-color: ButtonText; }
+  .relay-app .language-switcher > .language-trigger { border-color: ButtonText; }
+  .relay-app .language-switcher > .language-trigger:focus-visible { outline: 1px solid Highlight; outline-offset: 2px; }
+  .relay-app .language-menu { background: Canvas; box-shadow: none; }
+  .relay-app .language-menu [role="option"][aria-selected="true"] { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+  .relay-app:has(.language-trigger:focus-visible) .language-menu [data-active="true"][aria-selected="true"] { outline-color: HighlightText; }
+  .relay-app:has(.language-trigger:focus-visible) .language-menu [data-active="true"]:not([aria-selected="true"]) { outline-color: Highlight; }
 }

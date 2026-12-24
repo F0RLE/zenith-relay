@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ControlError } from "../../api/control";
-import { customerNotices, markNoticesRead } from "../../api/notices";
-import { Bell } from "../../components/Icons";
-import { useLocale } from "../../i18n/LocaleProvider";
-import { NoticeBody } from "./NoticeBody";
-import { noticeCopy } from "./noticeCopy";
+import { ControlError } from "@/api/control";
+import { customerNotices, markNoticesRead, ownerInboxNotices } from "@/api/notices";
+import { ownerLoginHref } from "@/api/owner/ownerNavigation";
+import { Bell } from "@/components/Icons";
+import { WorkspacePending } from "@/components/WorkspacePending";
+import { useLocale } from "@/i18n/LocaleProvider";
+import { FailureNotice } from "@shared/ui/FailureNotice";
+import { refreshAtPublication } from "../models/publicationTime";
+import { InboxEntry } from "./InboxEntry";
+import { inboxGroups } from "./noticeCopy";
 import { NotificationPopover } from "./NotificationPopover";
 
 type Feed = Awaited<ReturnType<typeof customerNotices>>;
@@ -13,10 +17,16 @@ export function CustomerInbox({ csrf, languageOpen }: { csrf: string; languageOp
   return <NotificationInbox languageOpen={languageOpen} load={customerNotices} markRead={ids => markNoticesRead(csrf, ids)} />;
 }
 
-export function NotificationInbox({ languageOpen, load, markRead }: {
+export function OwnerInbox({ csrf, languageOpen }: { csrf: string; languageOpen: boolean }) {
+  return <NotificationInbox owner languageOpen={languageOpen} load={ownerInboxNotices}
+    markRead={ids => markNoticesRead(csrf, ids, true)} />;
+}
+
+export function NotificationInbox({ languageOpen, load, markRead, owner = false }: {
   languageOpen: boolean;
   load: typeof customerNotices;
   markRead: (ids: string[]) => Promise<void>;
+  owner?: boolean;
 }) {
   const { t, locale } = useLocale();
   const [feed, setFeed] = useState<Feed | "loading" | "error">("loading");
@@ -36,25 +46,35 @@ export function NotificationInbox({ languageOpen, load, markRead }: {
       if (!request.signal.aborted) setFeed(items);
     }, error => {
       if (request.signal.aborted) return;
-      if (error instanceof ControlError && error.status === 401) location.replace("/login");
+      if (error instanceof ControlError && error.status === 401) location.replace(owner ? ownerLoginHref(location) : "/login");
       else setFeed("error");
     });
-  }, [load]);
+  }, [load, owner]);
   useEffect(() => {
     active.current = true;
     const visible = () => { if (!document.hidden) refresh(); };
     refresh();
     window.addEventListener("focus", visible);
     document.addEventListener("visibilitychange", visible);
+    // The owner inbox read does not extend idle authority.
+    const timer = owner ? window.setInterval(visible, 30_000) : undefined;
     return () => {
       active.current = false; pending.current?.abort();
+      window.clearInterval(timer);
       window.removeEventListener("focus", visible);
       document.removeEventListener("visibilitychange", visible);
     };
-  }, [refresh]);
+  }, [refresh, owner]);
   useEffect(() => { if (languageOpen) close(); }, [languageOpen, close]);
+  useEffect(() => {
+    if (!open || !Array.isArray(feed)) return;
+    return refreshAtPublication(feed.flatMap(({ modelChange: change }) =>
+      change?.action === "price" && change.applied === false ? [change.effective_at_s] : []), refresh);
+  }, [feed, open, refresh]);
 
-  const unread = Array.isArray(feed) ? feed.filter(n => !n.read).map(n => n.id) : [];
+  const groups = Array.isArray(feed) ? inboxGroups(feed) : [];
+  const unread = groups.flatMap(group => group.filter(n => !n.read).map(n => n.id));
+  const count = groups.filter(group => group.some(n => !n.read)).length;
   async function mark() {
     if (unread.length === 0 || marking.current) return;
     marking.current = true; setReading(true);
@@ -63,7 +83,7 @@ export function NotificationInbox({ languageOpen, load, markRead }: {
       await markRead(unread);
     } catch (error) {
       if (active.current && error instanceof ControlError && error.status === 401) {
-        setFeed("loading"); location.replace("/login");
+        setFeed("loading"); location.replace(owner ? ownerLoginHref(location) : "/login");
         reload = false;
       } else if (!(error instanceof ControlError && error.status === 404)) {
         if (active.current) setFeed("error");
@@ -78,33 +98,21 @@ export function NotificationInbox({ languageOpen, load, markRead }: {
     }
   }
   const label = !Array.isArray(feed) ? t("shell.notifications") : unread.length > 0
-    ? t("notifications.bellCount", { count: unread.length.toLocaleString(locale) }) : t("shell.notificationsNoNewNotifications");
-  const date = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
+    ? t("notifications.bellCount", { count: count.toLocaleString(locale) }) : t("shell.notificationsNoNewNotifications");
   return <>
     <button ref={anchor} type="button" className="icon-button notification-button"
-      data-language-companion inert={languageOpen} aria-hidden={languageOpen || undefined}
       data-unread={unread.length > 0} aria-label={label} aria-haspopup="dialog" aria-expanded={open}
       aria-controls={open ? "notifications-panel" : undefined}
       onClick={() => { if (open) close(); else { setOpen(true); refresh(); } }}>
       <Bell aria-hidden="true" />
     </button>
-    {open && !languageOpen && <NotificationPopover anchor={anchor} unread={unread.length} onRead={() => void mark()} reading={reading} onClose={close}>
-      {feed === "loading" ? <p className="notification-feed-state" role="status">{t("unavailable.connecting")}</p>
-        : feed === "error" ? <div className="notification-feed-state"><p role="alert">{t("notifications.loadFailed")}</p>
-          <button type="button" className="text-button" onClick={() => { anchor.current?.focus({ preventScroll: true }); refresh(); }}>{t("common.retry")}</button></div>
+    {open && !languageOpen && <NotificationPopover anchor={anchor} unread={count} onRead={() => void mark()} reading={reading} onClose={close}>
+      {feed === "loading" ? <WorkspacePending as="p" className="notification-feed-state" />
+        : feed === "error" ? <FailureNotice className="notification-feed-state" message={t("notifications.loadFailed")}>
+          <button type="button" className="text-button" onClick={() => { anchor.current?.focus({ preventScroll: true }); refresh(); }}>{t("common.retry")}</button></FailureNotice>
           : feed.length === 0 ? null
-            : <ul className="notification-feed">{feed.map(n => {
-              const { title, message } = noticeCopy(n, t, locale);
-              return <li key={n.id} className="notification-entry" data-unread={!n.read}>
-                <span className="notification-event-icon"><Bell aria-hidden="true" /></span>
-                <article className="notification-entry-content">
-                  <h3 dir="auto">{title}</h3>
-                  {!n.read && <span className="sr-only">{t("notifications.unread")}</span>}
-                  <NoticeBody message={message} plain={!!(n.suspendedModel || n.modelChange)} interactive />
-                  <time dateTime={new Date(n.publishedAt).toISOString()}>{date.format(n.publishedAt)}</time>
-                </article>
-              </li>;
-            })}</ul>}
+            : <ul className="notification-feed">{groups.map(group =>
+              <InboxEntry key={group[0]!.id} group={group} close={close} owner={owner} />)}</ul>}
     </NotificationPopover>}
   </>;
 }

@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { hasTooltipKeyboardFocus, observeHintDismissal } from "@shared/ui/observeHintDismissal";
 import { HostedTooltipBubble, openHostedTooltip, placeHostedTooltip, tooltipHoverDelayMs } from "./HostedTooltipBubble";
 
 const selector = "[data-relay-tooltip]";
@@ -21,6 +22,13 @@ function hintText(anchor: HTMLElement) {
     && (node.scrollWidth > node.clientWidth + 1 || node.scrollHeight > node.clientHeight + 1)) ? label : "";
 }
 
+function placeHint(tooltip: HTMLElement, anchor: HTMLElement) {
+  const preferred = anchor.dataset["relayTooltipPlacement"];
+  const placement = preferred === "top" || preferred === "bottom" || preferred === "left" || preferred === "right"
+    ? preferred : anchor.closest(".relay-sidebar") ? "right" : "bottom";
+  placeHostedTooltip(tooltip, anchor.getBoundingClientRect(), placement);
+}
+
 // Browser-only hints use Relay's styling. A native popover keeps them above
 // modal dialogs without bringing Desktop IPC or runtime into Hosted.
 export function HostedTooltips() {
@@ -31,37 +39,69 @@ export function HostedTooltips() {
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let held: HTMLElement | null = null;
+    let pinned = false;
     let dismissedByEscape = false;
     const cancelTimer = () => { clearTimeout(timer); timer = undefined; };
-    const hide = () => { cancelTimer(); currentAnchor.current = null; setHint(null); };
-    const activate = (target: EventTarget | null, source: "hover" | "focus" | "press") => {
+    const hide = () => { cancelTimer(); pinned = false; currentAnchor.current = null; setHint(null); };
+    const activate = (target: EventTarget | null, source: "hover" | "focus" | "press" | "hold") => {
       const anchor = findAnchor(target);
       if (!anchor || (source === "focus" && !anchor.matches(":focus-visible"))) { hide(); return; }
-      const label = hintText(anchor);
-      if (!label) { hide(); return; }
       hide();
       currentAnchor.current = anchor;
       const show = () => {
         if (!anchor.isConnected || currentAnchor.current !== anchor) return;
+        const label = hintText(anchor);
+        if (!label) { hide(); return; }
+        if (source === "hold") held = anchor;
         setHint({ anchor, label });
       };
-      if (source === "hover") timer = setTimeout(show, tooltipHoverDelayMs); else show();
+      if (source === "hover" || source === "hold") timer = setTimeout(show, tooltipHoverDelayMs); else show();
     };
     const over = (event: MouseEvent) => {
-      if (findAnchor(event.target) !== findAnchor(event.relatedTarget)) activate(event.target, "hover");
+      // Let mouseout decide whether to retain a keyboard hint when a layout
+      // change moves plain content under a stationary pointer.
+      const next = findAnchor(event.target);
+      if (next && next !== findAnchor(event.relatedTarget)) activate(next, "hover");
     };
     const out = (event: MouseEvent) => {
+      // After a touch click, Chromium can synthesize mouseout to return the
+      // pointer to its old position. Keep the held hint until the next action.
+      if (pinned) return;
       if (findAnchor(event.relatedTarget) === currentAnchor.current) return;
-      if (currentAnchor.current === document.activeElement && currentAnchor.current?.matches(":focus-visible")) return;
+      if (hasTooltipKeyboardFocus(currentAnchor.current)) return;
       hide();
     };
     // Closing a dialog with Escape can restore focus to its trigger.
     const focus = (event: FocusEvent) => {
       if (!dismissedByEscape) activate(event.target, "focus");
     };
-    const pointerdown = () => { dismissedByEscape = false; hide(); };
+    const pointerdown = (event: PointerEvent) => {
+      dismissedByEscape = false;
+      held = null;
+      hide();
+      if (event.pointerType === "touch" && findAnchor(event.target)?.dataset["relayTooltipPress"] === "hold") {
+        activate(event.target, "hold");
+      }
+    };
+    const endTouch = (event: PointerEvent) => {
+      if (event.pointerType !== "touch") return;
+      cancelTimer();
+      if (event.type === "pointercancel") { held = null; hide(); }
+    };
     const press = (event: MouseEvent) => {
-      if (findAnchor(event.target)?.hasAttribute("data-relay-tooltip-press")) activate(event.target, "press");
+      const anchor = findAnchor(event.target);
+      const mode = anchor?.dataset["relayTooltipPress"];
+      if (mode === undefined) return;
+      // A short tap or keyboard click still performs the button's usual action.
+      if (mode === "hold") {
+        if (!held || anchor !== held || !event.detail) return;
+        held = null;
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      activate(anchor, "press");
+      pinned = mode === "hold";
     };
     const keydown = (event: KeyboardEvent) => {
       dismissedByEscape = event.key === "Escape";
@@ -72,11 +112,13 @@ export function HostedTooltips() {
     document.addEventListener("focusin", focus, true);
     document.addEventListener("focusout", hide, true);
     document.addEventListener("pointerdown", pointerdown, true);
+    document.addEventListener("pointerup", endTouch, true);
+    document.addEventListener("pointercancel", endTouch, true);
     document.addEventListener("click", press, true);
     document.addEventListener("keydown", keydown, true);
-    window.addEventListener("scroll", hide, true);
-    window.addEventListener("resize", hide);
-    window.addEventListener("blur", hide);
+    const stopDismissal = observeHintDismissal(hide, currentAnchor, anchor => {
+      if (tooltipRef.current) placeHint(tooltipRef.current, anchor);
+    });
     return () => {
       cancelTimer();
       document.removeEventListener("mouseover", over, true);
@@ -84,11 +126,11 @@ export function HostedTooltips() {
       document.removeEventListener("focusin", focus, true);
       document.removeEventListener("focusout", hide, true);
       document.removeEventListener("pointerdown", pointerdown, true);
+      document.removeEventListener("pointerup", endTouch, true);
+      document.removeEventListener("pointercancel", endTouch, true);
       document.removeEventListener("click", press, true);
       document.removeEventListener("keydown", keydown, true);
-      window.removeEventListener("scroll", hide, true);
-      window.removeEventListener("resize", hide);
-      window.removeEventListener("blur", hide);
+      stopDismissal();
     };
   }, []);
 
@@ -96,11 +138,7 @@ export function HostedTooltips() {
     const tooltip = tooltipRef.current;
     if (!hint || !tooltip) return;
     openHostedTooltip(tooltip);
-    const anchor = hint.anchor.getBoundingClientRect();
-    const preferred = hint.anchor.dataset["relayTooltipPlacement"];
-    const placement = preferred === "top" || preferred === "bottom" || preferred === "left" || preferred === "right"
-      ? preferred : hint.anchor.closest(".relay-sidebar") ? "right" : "bottom";
-    placeHostedTooltip(tooltip, anchor, placement);
+    placeHint(tooltip, hint.anchor);
     const ids = new Set(hint.anchor.getAttribute("aria-describedby")?.split(/\s+/).filter(Boolean));
     if ([...ids].some(value => document.getElementById(value)?.textContent?.trim() === hint.label)) return;
     ids.add(id);

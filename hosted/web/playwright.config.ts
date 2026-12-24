@@ -24,8 +24,8 @@ export default defineConfig({
     { name: "mobile-dark", use: { viewport: { width: 320, height: 740 }, colorScheme: "dark" } },
   ],
   webServer: {
-    command: "bunx --no-install vite --host 127.0.0.1 --port 1442 --strictPort",
-    url: "http://127.0.0.1:1442/preview.html",
+    command: "bunx --no-install vite --mode e2e --host 127.0.0.1 --port 1442 --strictPort",
+    url: "http://127.0.0.1:1442/",
     reuseExistingServer: false,
   },
 });

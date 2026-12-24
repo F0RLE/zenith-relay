@@ -1,5 +1,12 @@
+import type { MessageKey } from "@/i18n/types";
+
 export type SdkLanguage = "node" | "python";
 export type ExampleFormat = "responses" | SdkLanguage;
+export const exampleLanguageLabels = {
+  curl: "docs.language.curl", powershell: "docs.language.powershell",
+  python: "docs.language.python", node: "docs.language.node", bash: "docs.language.bash",
+} as const satisfies Record<string, MessageKey>;
+
 export const sdkInstall = { node: "npm install openai", python: "pip install openai" };
 const exampleApiKey = "YOUR_API_KEY";
 export const exampleModel = "YOUR_MODEL_ID";

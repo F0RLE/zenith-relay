@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { FailureNotice } from "@shared/ui/FailureNotice";
 import { useLocale } from "../i18n/LocaleProvider";
 import { Dialog } from "./Dialog";
 
@@ -28,9 +29,7 @@ export function SignOutDialog({ area, signOut, close }: {
   return <Dialog title={t("shell.signOutOfYourAccount")} onClose={close} dismissible={!pending}
     className={owner ? "sign-out-dialog" : "customer-account-dialog"}>
     <p className={owner ? undefined : "customer-profile-note"}>{t("profile.signOutHere")}</p>
-    {status === "failed" && <p role="alert" className={owner ? "owner-profile-error" : "profile-error"}>
-      {t(owner ? "owner.logoutFailed" : "shell.signOutFailed")}
-    </p>}
+    {status === "failed" && <FailureNotice message={t("owner.logoutFailed")} />}
     <div className={owner ? "button-row" : "profile-account-dialog-actions"}>
       <button type="button" className="button quiet-button" data-initial-focus disabled={pending} onClick={close}>{t("common.cancel")}</button>
       <button type="button" className="button danger-button" aria-disabled={pending || undefined}

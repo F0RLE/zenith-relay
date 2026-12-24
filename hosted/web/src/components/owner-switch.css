@@ -1,0 +1,36 @@
+.hosted-app input.owner-member-switch[type="checkbox"] {
+  appearance: none;
+  display: block;
+  position: relative;
+  flex: none;
+  inline-size: 36px;
+  min-inline-size: 36px;
+  block-size: 22px;
+  padding: 0;
+  margin: 0;
+  border: 1px solid var(--control-border);
+  border-radius: 12px;
+  background: var(--subtle);
+  cursor: pointer;
+  transition: background-color var(--motion-toggle), border-color var(--motion-toggle);
+}
+.hosted-app input.owner-member-switch::before { content: none; }
+.hosted-app input.owner-member-switch::after {
+  content: "";
+  position: absolute;
+  inset: 3px auto auto 3px;
+  display: block;
+  inline-size: 14px;
+  block-size: 14px;
+  margin: 0;
+  border-radius: 50%;
+  background: var(--muted);
+  transition: transform var(--motion-control) var(--ease-arrive), background-color var(--motion-fast);
+}
+.hosted-app input.owner-member-switch[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
+.hosted-app input.owner-member-switch:checked::after { transform: translateX(14px); background: var(--surface); }
+.hosted-app input.owner-member-switch:indeterminate::after { transform: translateX(7px); }
+.hosted-app input.owner-member-switch:disabled { cursor: default; opacity: .65; }
+.hosted-app .owner-switch-target { display: grid; place-items: center; min-inline-size: 44px; min-block-size: 44px; cursor: pointer; }
+.hosted-app .owner-switch-target:has(:disabled, [aria-disabled="true"]) { cursor: default; }
+@media (prefers-reduced-motion: reduce) { .hosted-app input.owner-member-switch::after { transition: none; } }

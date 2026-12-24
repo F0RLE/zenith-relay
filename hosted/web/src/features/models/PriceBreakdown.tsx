@@ -1,13 +1,15 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { observeOverlayPosition } from "../../../../../shared/frontend/observeOverlayPosition";
-import { HostedTooltipBubble, openHostedTooltip, placeHostedTooltip, tooltipHoverDelayMs } from "../../components/HostedTooltipBubble";
-import { useLocale } from "../../i18n/LocaleProvider";
-import { formatModelPrice, modelRate, type ModelRates } from "./model";
+import { observeOverlayPosition } from "@shared/ui/observeOverlayPosition";
+import { priceComponents } from "@shared/pricing/pricing";
+import { HostedTooltipBubble, openHostedTooltip, placeHostedTooltip, tooltipHoverDelayMs } from "@/components/HostedTooltipBubble";
+import { useLocale } from "@/i18n/LocaleProvider";
+import { formatModelPrice, modelRate, type ModelPriceUnit, type ModelRates } from "./model";
+import { rateComponentLabel } from "./priceLabels";
 
-export type Breakdown = { label: string; unit: string; content: ReactNode };
+export type Breakdown = { label: string; description?: string; content: ReactNode };
 
 function priceTextBounds(summary: HTMLElement) {
-  // Measure the price text without the empty space in its grid columns.
+  // Measure the text without the empty space in its grid columns.
   const nodes = document.createNodeIterator(summary, NodeFilter.SHOW_TEXT);
   const range = document.createRange();
   let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
@@ -24,7 +26,18 @@ function priceTextBounds(summary: HTMLElement) {
   return left < right ? new DOMRect(left, top, right - left, bottom - top) : summary.getBoundingClientRect();
 }
 
-export function PriceBreakdown({ breakdown, children }: { breakdown: Breakdown; children: ReactNode }) {
+function modelHintPlacement(button: HTMLButtonElement, name: DOMRect, panel: HTMLElement) {
+  if (innerWidth < 640) return "top";
+  const row = button.closest("tr");
+  const copy = row?.querySelector(".customer-price-model-id .copy-icon-button");
+  const firstPrice = row?.querySelector<HTMLElement>(".price-official, .price-retail");
+  const limit = copy?.getBoundingClientRect().left ?? (firstPrice ? priceTextBounds(firstPrice).left : Infinity);
+  return name.right + panel.offsetWidth + 16 <= limit ? "right" : "top";
+}
+
+export function PriceBreakdown({ breakdown, children, anchor = "price" }: {
+  breakdown: Breakdown; children: ReactNode; anchor?: "price" | "model";
+}) {
   const id = useId();
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -33,6 +46,7 @@ export function PriceBreakdown({ breakdown, children }: { breakdown: Breakdown; 
   const pointerTimer = useRef<number | undefined>(undefined);
   const [mode, setMode] = useState<"peek" | "pinned" | null>(null);
   const open = mode !== null;
+  const style = anchor === "model" ? "price-model-hint" : "price-breakdown";
   const cancelPointerTimer = () => window.clearTimeout(pointerTimer.current);
   useEffect(() => () => window.clearTimeout(pointerTimer.current), []);
 
@@ -42,14 +56,15 @@ export function PriceBreakdown({ breakdown, children }: { breakdown: Breakdown; 
     openHostedTooltip(box);
     const scrollPane = button.closest(".relay-content");
     const place = () => {
-      const anchor = priceTextBounds(price);
+      const rect = priceTextBounds(price.querySelector<HTMLElement>(".price-pair") ?? price);
       const bounds = scrollPane?.getBoundingClientRect();
-      if (!anchor.width || anchor.bottom <= Math.max(0, bounds?.top ?? 0)
-        || anchor.top >= Math.min(innerHeight, bounds?.bottom ?? innerHeight)) {
+      if (!rect.width || rect.bottom <= Math.max(0, bounds?.top ?? 0)
+        || rect.top >= Math.min(innerHeight, bounds?.bottom ?? innerHeight)) {
         setMode(null);
         return;
       }
-      placeHostedTooltip(box, anchor, innerWidth < 640 ? "bottom" : "right");
+      const placement = anchor === "model" ? modelHintPlacement(button, rect, box) : innerWidth < 640 ? "bottom" : "right";
+      placeHostedTooltip(box, rect, placement);
     };
     place();
     const stopTracking = observeOverlayPosition(place, button, price, box);
@@ -58,9 +73,9 @@ export function PriceBreakdown({ breakdown, children }: { breakdown: Breakdown; 
       stopTracking();
       document.fonts.removeEventListener("loadingdone", place);
     };
-  }, [open, children]);
+  }, [open, children, anchor]);
 
-  return <div ref={root} className="price-breakdown"
+  return <div ref={root} className={style}
     onPointerEnter={event => {
       if (event.pointerType !== "mouse") return;
       cancelPointerTimer();
@@ -93,11 +108,15 @@ export function PriceBreakdown({ breakdown, children }: { breakdown: Breakdown; 
       if (panel.current?.contains(document.activeElement)) trigger.current?.focus({ preventScroll: true });
       setMode(null);
     }}>
-    <button ref={trigger} className="price-breakdown-trigger" type="button" aria-label={breakdown.label}
-      aria-describedby={`${id}-summary`} aria-expanded={open} aria-controls={open ? id : undefined} popoverTarget={id}
+    <button ref={trigger} className={`${style}-trigger`} type="button" aria-label={breakdown.label}
+      aria-describedby={anchor === "price" ? `${id}-summary` : undefined} aria-description={breakdown.description}
+      aria-expanded={open} aria-controls={open ? id : undefined} popoverTarget={id}
       onFocus={event => {
         if (!event.currentTarget.matches(":focus-visible")) return;
         cancelPointerTimer();
+        // Tab can arrive before native scrolling finishes, especially after a
+        // catalog retry. Place the panel only once its anchor is in view.
+        event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
         setMode(current => current ?? "peek");
       }}
       onClick={event => {
@@ -107,31 +126,24 @@ export function PriceBreakdown({ breakdown, children }: { breakdown: Breakdown; 
       }}>
       <span ref={summary} id={`${id}-summary`} className="price-breakdown-summary">{children}</span>
     </button>
-    {open && <HostedTooltipBubble ref={panel} id={id} className="price-breakdown-panel" popover="auto" role="group" detail
+    {open && <HostedTooltipBubble ref={panel} id={id} className={`${style}-panel`} popover="auto" role="group" detail
       aria-label={breakdown.label} onToggle={event => { if (event.newState === "closed") setMode(null); }}>
-      <p className="hosted-tooltip-note">{breakdown.unit}</p>
       {breakdown.content}
     </HostedTooltipBubble>}
   </div>;
 }
 
-const components = ["input", "output", "cacheRead", "cacheWrite", "cacheWrite5m", "cacheWrite1h"] as const;
-
-export function TokenTariff({ rates, nextCacheRead }: { rates: ModelRates; nextCacheRead?: string }) {
+export function TokenTariff({ rates, unit = "million" }: { rates: ModelRates; unit?: ModelPriceUnit }) {
   const { locale, t } = useLocale();
-  const published = components.flatMap(component => {
+  const published = priceComponents.flatMap(component => {
     const rate = modelRate(rates[component]);
-    const next = component === "cacheRead" ? nextCacheRead : undefined;
-    return rate === null && next === undefined ? [] : [{ component, rate, next }];
+    return rate === null ? [] : [{ component, rate }];
   });
   if (!published.length) return null;
-  return <dl className="hosted-tooltip-rows price-breakdown-rates">{published.map(({ component, rate, next }) =>
+  return <dl className="hosted-tooltip-rows price-breakdown-rates">{published.map(({ component, rate }) =>
     <div key={component} data-component={component}>
-      <dt>{component === "cacheWrite5m" || component === "cacheWrite1h"
-        ? `${t("modelCatalog.cacheWrite")} · ${t(`modelCatalog.${component}`)}` : t(`modelCatalog.${component}`)}</dt>
-      <dd><strong>{formatModelPrice(rate, locale)}</strong>
-        {next !== undefined && <small className="catalog-price-schedule">{t("modelCatalog.nextPrice", { price: formatModelPrice(next, locale) })}</small>}
-      </dd>
+      <dt>{rateComponentLabel(component, t)}</dt>
+      <dd><strong>{formatModelPrice(rate, locale, 0, unit)}</strong></dd>
     </div>
   )}</dl>;
 }

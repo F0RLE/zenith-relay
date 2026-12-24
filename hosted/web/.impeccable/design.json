@@ -40,14 +40,15 @@
       "warning": { "role": "semantic", "displayName": "Warning ink · light/dark", "canonical": "light-dark(#916013, #e2aa52)", "tonalRamp": ["oklch(15% 0.015 75)", "oklch(26% 0.035 75)", "oklch(38% 0.065 75)", "oklch(49% 0.09 75)", "oklch(61% 0.11 75)", "oklch(72% 0.09 75)", "oklch(84% 0.055 75)", "oklch(95% 0.015 75)"] },
       "notification-unread": { "role": "semantic", "displayName": "Unread bell amber · light/dark", "canonical": "light-dark(#986900, #f2c34f)", "tonalRamp": ["oklch(15% 0.015 80)", "oklch(26% 0.035 80)", "oklch(38% 0.065 80)", "oklch(49% 0.09 80)", "oklch(61% 0.11 80)", "oklch(72% 0.09 80)", "oklch(84% 0.055 80)", "oklch(95% 0.015 80)"] },
       "info": { "role": "semantic", "displayName": "Information ink · light/dark", "canonical": "light-dark(#246da8, #67b7ee)", "tonalRamp": ["oklch(15% 0.02 245)", "oklch(26% 0.04 245)", "oklch(38% 0.07 245)", "oklch(49% 0.1 245)", "oklch(61% 0.12 245)", "oklch(72% 0.09 245)", "oklch(84% 0.055 245)", "oklch(95% 0.015 245)"] },
+      "balance-action": { "role": "neutral", "displayName": "Balance action", "canonical": "#f5f6f2", "tonalRamp": ["oklch(15% 0.002 95)", "oklch(26% 0.004 95)", "oklch(38% 0.006 95)", "oklch(49% 0.008 95)", "oklch(61% 0.008 95)", "oklch(72% 0.007 95)", "oklch(84% 0.006 95)", "oklch(95% 0.004 95)"] },
+      "balance-action-ink": { "role": "neutral", "displayName": "Balance action ink", "canonical": "#123c2c", "tonalRamp": ["oklch(15% 0.02 160)", "oklch(26% 0.04 160)", "oklch(38% 0.06 160)", "oklch(49% 0.08 160)", "oklch(61% 0.09 160)", "oklch(72% 0.08 160)", "oklch(84% 0.055 160)", "oklch(95% 0.02 160)"] },
       "balance-action-hover": { "role": "neutral", "displayName": "Fixed warm-white balance hover", "canonical": "#fffefa", "tonalRamp": ["oklch(15% 0.002 95)", "oklch(26% 0.004 95)", "oklch(38% 0.006 95)", "oklch(49% 0.008 95)", "oklch(61% 0.008 95)", "oklch(72% 0.007 95)", "oklch(84% 0.006 95)", "oklch(95% 0.004 95)"] }
     },
     "typographyMeta": {
       "display": { "displayName": "Display", "purpose": "Two-part hero heading; responsive sizes and second-line ratios remain in DESIGN.md and landing.css." },
-      "headline": { "displayName": "Headline", "purpose": "FAQ section heading." },
-      "title": { "displayName": "Question", "purpose": "Visible FAQ question headings." },
+      "headline": { "displayName": "Headline", "purpose": "Public section heading below the hero." },
       "intro": { "displayName": "Intro", "purpose": "Short API explanation inside the green field." },
-      "body": { "displayName": "Answer", "purpose": "Open FAQ answers; not the inherited base size." },
+      "body": { "displayName": "Body", "purpose": "Public guide and explanatory text." },
       "label": { "displayName": "Control label", "purpose": "Regular landing action labels." },
       "base": { "displayName": "Effective inherited base", "purpose": "The later .relay-app size and line-height win for the public root; component and Hosted structural rules remain more specific." },
       "workspace-heading": { "displayName": "Hosted page heading", "purpose": "Fixed 28px operating hierarchy; not the public display ramp." },
@@ -55,13 +56,11 @@
       "workspace-title": { "displayName": "Hosted panel title", "purpose": "Common card and analytics headings; local technical/detail headings retain their own sizes." },
       "workspace-label": { "displayName": "Hosted action label", "purpose": "40px actions, rising to 44px on phones; line-height follows the original button family." },
       "workspace-navigation": { "displayName": "Visible sidebar label", "purpose": "The direct span retains structural 13px despite the 12px button declaration; weight 450, selected 600." },
-      "workspace-metric": { "displayName": "Inline overview metric", "purpose": "20px/24px, weight 550, tracking -.025em: .overview-metrics strong beside its label, without a card or fixed-height cell." },
-      "workspace-metric-mobile": { "displayName": "Phone overview metric", "purpose": "18px/24px at viewport max-width 639px, in an open two-column summary beneath the title and filters." },
-      "chart-summary": { "displayName": "Chart summary", "purpose": "23px/550 summary in the recomposed overview chart cards." },
-      "chart-summary-mobile": { "displayName": "Phone chart summary", "purpose": "20px at viewport max-width 639px; catalog phone titles also use this size step." },
-      "usage-metric": { "displayName": "Joined usage total", "purpose": "26px/32px, weight 550, tracking -.025em, in the primary row of the joined Usage summary." },
-      "usage-metric-compact": { "displayName": "Compact-container usage total", "purpose": "22px/28px at relay-page container max-width 800px; the primary grid becomes two columns and the lower sections stack." },
-      "usage-metric-mobile": { "displayName": "Phone usage total", "purpose": "20px/26px with overflow wrapping at viewport max-width 639px; exact cost amounts and uncertainty hints remain intact." },
+      "chart-token-summary": { "displayName": "Token chart summary", "purpose": "Primary total inside the token chart header." },
+      "chart-summary": { "displayName": "Chart summary", "purpose": "Total in a supporting chart header. The tokens chart uses a larger total." },
+      "chart-summary-mobile": { "displayName": "Narrow chart summary", "purpose": "Total when the chart container is narrower than 540px." },
+      "usage-metric": { "displayName": "Joined usage total", "purpose": "Primary row of the shared Usage summary." },
+      "usage-metric-mobile": { "displayName": "Narrow usage total", "purpose": "Two columns below 560px of summary width. Below 300px scale the type while preserving the exact amount." },
       "usage-detail-label": { "displayName": "Usage lower-row token label", "purpose": "11px/16px secondary-ink labels in the joined lower row, not an uppercase caption." },
       "usage-detail-value": { "displayName": "Usage lower-row value", "purpose": "14px/20px, weight 550, for token totals and speed values across desktop and phone layouts." },
       "balance-value": { "displayName": "Account balance", "purpose": "40px/1.2, weight 500, on the functional pine balance field; actual account data only." },
@@ -72,11 +71,11 @@
       "empty-heading": { "displayName": "Hosted empty-state heading", "purpose": "32px/1.2, weight 500, in the left-aligned bounded empty state." },
       "empty-heading-mobile": { "displayName": "Phone empty-state heading", "purpose": "26px at 639px; the branded state wordmark also uses the 26px step." },
       "state-heading": { "displayName": "Branded session or not-found heading", "purpose": "40px/1.15, weight 500, reducing to 32px on phones; independent hosted-entry typography remains unchanged." },
-      "dialog-title": { "displayName": "Hosted dialog title", "purpose": "Sentence-case 18px title, including the request dialog override; 16px on phones." },
-      "request-model": { "displayName": "Request receipt model", "purpose": "22px/1.4, weight 600, tracking -.02em; leading model identity beside execution status, reducing to 20px at viewport max-width 639px." },
-      "request-charge": { "displayName": "Request receipt charge", "purpose": "22px/28px, weight 600, tracking -.02em; exact posted charge first in DOM and reading order, reducing to 20px on phones without compacting the amount." },
-      "request-timing": { "displayName": "Request receipt timing", "purpose": "18px/28px, weight 500, tracking -.02em; the three quieter timing values following charge on both desktop and phone layouts." },
-      "request-token-total": { "displayName": "Request receipt token total", "purpose": "18px/28px, weight 600, tracking -.02em; left-aligned beside its label and directly above the two open token columns." },
+      "dialog-title": { "displayName": "Hosted dialog title", "purpose": "Standard dialog heading. The compact request dialog uses its own header style." },
+      "request-model": { "displayName": "Request receipt model", "purpose": "Model beside status, followed by source and time. Narrow receipts reduce both model and amount to 20px." },
+      "request-charge": { "displayName": "Request receipt amount", "purpose": "Exact net charge or a distinctly labeled pending hold, never an estimate presented as a charge." },
+      "request-timing": { "displayName": "Primary request timing", "purpose": "First timing value alongside the ledger, or below it in a narrow receipt." },
+      "request-token-total": { "displayName": "Request receipt token total", "purpose": "Total above the shared token ledger, distinct from its input and output groups." },
       "entry-heading": { "displayName": "Standalone entry heading", "purpose": "Supporting unavailable entry: 48px, reducing to 36px at 700px." },
       "code": { "displayName": "Technical monospace", "purpose": "Workspace code and keyboard text; no new global code-size rule." }
     },
@@ -88,7 +87,7 @@
     ],
     "motion": [
       { "name": "control-colors", "value": "160ms ease", "purpose": "Button background and foreground transitions." },
-      { "name": "control-movement", "value": "180ms cubic-bezier(.16, 1, .3, 1)", "purpose": "Button press and primary arrow movement; no transform under reduced motion." },
+      { "name": "control-movement", "value": "180ms cubic-bezier(.16, 1, .3, 1)", "purpose": "Primary arrow movement; no transform under reduced motion." },
       { "name": "control-shadow", "value": "180ms ease", "purpose": "Diffuse control shadow transition." },
       { "name": "theme-icon", "value": "180ms ease", "purpose": "Theme icon transform and opacity; disabled under reduced motion." },
       { "name": "request-mint", "value": "5.6s linear infinite", "purpose": "First bundle request stroke, dashoffset to -100." },
@@ -97,7 +96,7 @@
       { "name": "request-lifecycle", "value": "animation-play-state: paused", "purpose": "Initial state and whenever offscreen, document-hidden or reduced-motion is requested; reduced-motion CSS also removes animation." },
       { "name": "anchor-scroll", "value": "scroll-behavior: smooth", "purpose": "Public native browser anchor navigation; reduced motion uses auto. Hosted scrolls its existing content region natively." },
       { "name": "hosted-navigation-colors", "value": "160ms ease", "purpose": "Quiet sidebar background and foreground transitions; no decorative traffic in Hosted." },
-      { "name": "hosted-reduced-motion", "value": "transition: none !important; animation: none !important; scroll-behavior: auto !important", "purpose": "Applied to the Hosted subtree and pseudo-elements under prefers-reduced-motion; press transforms are also removed." },
+      { "name": "hosted-reduced-motion", "value": "transition: none !important; animation: none !important; scroll-behavior: auto !important", "purpose": "Applied to the Hosted subtree and pseudo-elements under prefers-reduced-motion." },
       { "name": "hosted-notification-state", "value": "notification-nudge 45s ease-in-out infinite", "purpose": "The filled unread bell moves for the first 0.9s of each cycle; read and reduced-motion states stay still." }
     ],
     "breakpoints": [
@@ -108,10 +107,10 @@
       { "name": "hosted-wide-navigation-min", "value": "1024px" },
       { "name": "hosted-phone-max", "value": "639px" },
       { "name": "hosted-header-container-range", "value": "(width > 560px) and (width < 1000px)" },
-      { "name": "hosted-usage-filter-container-min", "value": "761px" },
+      { "name": "receipt-stacked-container-max", "value": "600px" },
       { "name": "hosted-chart-pairs-and-billing-container-min", "value": "960px" },
       { "name": "hosted-usage-resource-settings-container-max", "value": "800px" },
-      { "name": "hosted-usage-filter-three-row-viewport-max", "value": "639px" }
+      { "name": "hosted-usage-filter-phone-max", "value": "639px" }
     ]
   },
   "components": [
@@ -124,11 +123,11 @@
       "css": "@font-face{font-family:'Golos Text';src:url('/fonts/GolosText-variable.ttf') format('truetype');font-weight:400 900;font-display:swap}.ds-hero-sample{padding:24px;background:var(--hero-ground,light-dark(#164c3c,#173f32))}.ds-hero-start{display:inline-flex;align-items:center;justify-content:space-between;gap:20px;min-height:54px;min-width:168px;padding:14px 24px;border:1px solid transparent;border-radius:8px;background:var(--hero-ink,#f0f2dc);color:var(--hero-ground,light-dark(#164c3c,#173f32));box-shadow:0 5px 12px #08251d28;font:550 14px/1.45 'Golos Text','Segoe UI',sans-serif;text-decoration:none;white-space:nowrap;transition:background-color 160ms ease,color 160ms ease,transform 180ms cubic-bezier(.16,1,.3,1),box-shadow 180ms ease}.ds-hero-start:visited{color:var(--hero-ground,light-dark(#164c3c,#173f32))}.ds-hero-start svg{width:18px;height:18px;transition:transform 180ms cubic-bezier(.16,1,.3,1)}.ds-hero-start:focus-visible{background:#dbe8c6;outline:2px solid var(--hero-ink,#f0f2dc);outline-offset:4px}.ds-hero-start:active{transform:translateY(1px);box-shadow:none}@media(hover:hover) and (pointer:fine){.ds-hero-start:hover{background:#dce8c8}.ds-hero-start:hover>svg{transform:translate(2px,-2px)}}@media(max-width:700px){.ds-hero-start{min-height:50px;min-width:140px;padding-inline:18px}}@media(max-width:360px){.ds-hero-start{min-width:128px}}@media(prefers-reduced-motion:reduce){.ds-hero-start,.ds-hero-start svg{transition:none}.ds-hero-start:active,.ds-hero-start:hover>svg{transform:none}}"
     },
     {
-      "name": "FAQ primary action",
+      "name": "Primary action",
       "kind": "button",
       "refersTo": "button-primary",
-      "description": "Theme-aware green action below the four open answers; same first-use destination as the hero.",
-      "html": "<a class=\"ds-primary\" href=\"/app/overview?welcome=1\">Open dashboard<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M7 7h10v10M7 17 17 7\"/></svg></a>",
+      "description": "Theme-aware primary action. The server determines whether customer entry is available.",
+      "html": "<a class=\"ds-primary\" href=\"/app/overview\">Open dashboard<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M7 7h10v10M7 17 17 7\"/></svg></a>",
       "css": "@font-face{font-family:'Golos Text';src:url('/fonts/GolosText-variable.ttf') format('truetype');font-weight:400 900;font-display:swap}.ds-primary{display:inline-flex;align-items:center;justify-content:center;gap:20px;min-height:48px;padding:12px 22px;border:1px solid transparent;border-radius:8px;background:var(--accent,light-dark(#15644d,#80b49a));color:var(--accent-ink,light-dark(#fffefa,#102018));box-shadow:0 3px 8px #102c1c12;font:550 14px/1.45 'Golos Text','Segoe UI',sans-serif;text-decoration:none;white-space:nowrap;transition:background-color 160ms ease,color 160ms ease,transform 180ms cubic-bezier(.16,1,.3,1),box-shadow 180ms ease}.ds-primary:visited{color:var(--accent-ink,light-dark(#fffefa,#102018))}.ds-primary svg{width:18px;height:18px;transition:transform 180ms cubic-bezier(.16,1,.3,1)}.ds-primary:focus-visible{background:var(--accent-hover,light-dark(#104c3b,#a0ccb3));outline:2px solid var(--accent,light-dark(#15644d,#80b49a));outline-offset:4px}.ds-primary:active{transform:translateY(1px);box-shadow:none}@media(hover:hover) and (pointer:fine){.ds-primary:hover{background:var(--accent-hover,light-dark(#104c3b,#a0ccb3))}.ds-primary:hover>svg{transform:translate(2px,-2px)}}@media(prefers-reduced-motion:reduce){.ds-primary,.ds-primary svg{transition:none}.ds-primary:active,.ds-primary:hover>svg{transform:none}}"
     },
     {
@@ -151,17 +150,9 @@
       "name": "Header language code",
       "kind": "custom",
       "refersTo": "language-picker",
-      "description": "Closed trigger. HeaderLanguageSwitcher opens the inline language rail in workspaces and on entry screens.",
+      "description": "LanguageSwitcher opens a vertical list below its fixed-size code trigger.",
       "html": "<button class=\"ds-language-code\" type=\"button\" aria-label=\"Language: Русский\">RU</button>",
       "css": "@font-face{font-family:'Golos Text';src:url('/fonts/GolosText-variable.ttf') format('truetype');font-weight:400 900;font-display:swap}.ds-language-code{display:inline-grid;place-items:center;width:40px;height:40px;padding:0;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--secondary,light-dark(#46534e,#d0cec5));font:650 12px/1 'Golos Text','Segoe UI',sans-serif;cursor:pointer}.ds-language-code:focus-visible{outline:0;background:var(--accent-soft,light-dark(#e8f0e6,#20332a));color:var(--accent,light-dark(#15644d,#80b49a))}@media(hover:hover) and (pointer:fine){.ds-language-code:hover{background:var(--accent-soft,light-dark(#e8f0e6,#20332a));color:var(--accent,light-dark(#15644d,#80b49a))}}@media(max-width:700px),(pointer:coarse){.ds-language-code{width:44px;height:44px}}@media(forced-colors:active){.ds-language-code{border-color:ButtonText}.ds-language-code:focus-visible{outline:1px solid Highlight;outline-offset:2px}}"
-    },
-    {
-      "name": "Open FAQ row",
-      "kind": "custom",
-      "refersTo": "faq-row",
-      "description": "One of four always-visible reading rows, with a seam rather than an elevated card or accordion affordance.",
-      "html": "<article class=\"ds-faq-row\"><h3>What is Relay?</h3><p>Relay lets you use AI models in your apps. You can find available models and prices in the dashboard.</p></article>",
-      "css": "@font-face{font-family:'Golos Text';src:url('/fonts/GolosText-variable.ttf') format('truetype');font-weight:400 900;font-display:swap}.ds-faq-row{padding:26px 0 28px;border-top:1px solid var(--border,light-dark(#dce1d8,#333332));color:var(--text,light-dark(#202b29,#f2f0eb));font-family:'Golos Text','Segoe UI',sans-serif}.ds-faq-row h3{margin:0;font-size:19px;font-weight:550;line-height:1.4;letter-spacing:-.015em;overflow-wrap:break-word}.ds-faq-row p{margin:12px 0 0;max-width:65ch;font-size:15px;line-height:1.75;color:var(--secondary,light-dark(#46534e,#d0cec5))}@media(max-width:700px){.ds-faq-row{padding-block:24px}.ds-faq-row h3{font-size:18px}.ds-faq-row p{font-size:14px}}"
     },
     {
       "name": "Three-bundle request weave",
@@ -220,14 +211,6 @@
       "css": "@font-face{font-family:'Golos Text';src:url('/fonts/GolosText-variable.ttf') format('truetype');font-weight:400 900;font-display:swap}.ds-hosted-status{display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border-radius:6px;color:var(--accent,light-dark(#15644d,#80b49a));background:var(--accent-soft,light-dark(#e8f0e6,#20332a));font:600 11px/1.45 'Golos Text','Segoe UI',sans-serif}.ds-hosted-status[data-status='failed']{color:var(--error,light-dark(#a52d2a,#ffa8a4));background:var(--error-soft,light-dark(#f8ebe7,#30201f))}.ds-hosted-status:is([data-status='pending'],[data-status='held'],[data-status='running']){color:var(--warning,light-dark(#916013,#e2aa52));background:color-mix(in srgb,var(--warning,light-dark(#916013,#e2aa52)) 10%,var(--surface,light-dark(#fffefa,#1b1b1b)))}"
     },
     {
-      "name": "Inline overview summary",
-      "kind": "custom",
-      "refersTo": "hosted-overview-summary",
-      "description": "Overview label/value excerpt: an open inline summary with a single bottom seam and two columns on phones. The live header groups the title, model and period controls, reserving utility space. Em dashes are specimen placeholders, not account measurements; this text-only specimen omits source icons.",
-      "html": "<dl class=\"ds-overview-summary\"><div><dt>Запросы</dt><dd><strong>—</strong></dd></div><div><dt>В работе</dt><dd><strong>—</strong></dd></div><div><dt>Модели</dt><dd><strong>—</strong></dd></div><div><dt>Ошибки</dt><dd><strong>—</strong></dd></div></dl>",
-      "css": "@font-face{font-family:'Golos Text';src:url('/fonts/GolosText-variable.ttf') format('truetype');font-weight:400 900;font-display:swap}.ds-overview-summary{display:flex;flex-wrap:wrap;align-items:center;gap:16px 32px;margin:0 0 24px;padding:4px 0 20px;border-bottom:1px solid var(--border,light-dark(#dce1d8,#333332));color:var(--text,light-dark(#202b29,#f2f0eb));font-family:'Golos Text','Segoe UI',sans-serif}.ds-overview-summary>div{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;min-width:0}.ds-overview-summary dt{font-size:12px;line-height:20px;color:var(--secondary,light-dark(#46534e,#d0cec5))}.ds-overview-summary dd{min-width:0;margin:0}.ds-overview-summary strong{font-size:20px;line-height:24px;font-weight:550;letter-spacing:-.025em;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}@media(max-width:639px){.ds-overview-summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));margin-bottom:20px;gap:12px 24px;padding-top:0}.ds-overview-summary>div{justify-content:space-between;gap:8px}.ds-overview-summary strong{font-size:18px}}"
-    },
-    {
       "name": "Flat balance action on pine",
       "kind": "button",
       "refersTo": "hosted-balance-action",
@@ -236,50 +219,50 @@
       "css": "@font-face{font-family:'Golos Text';src:url('/fonts/GolosText-variable.ttf') format('truetype');font-weight:400 900;font-display:swap}.ds-balance-action-field{padding:28px;border-radius:16px;background:var(--pine,light-dark(#164c3c,#173f32))}.ds-balance-action{width:100%;min-height:44px;padding:9px 16px;border:1px solid transparent;border-radius:8px;background:#f5f6f2;color:#123c2c;box-shadow:none;font:550 13px/1.45 'Golos Text','Segoe UI',sans-serif;cursor:pointer}.ds-balance-action:focus-visible{outline:2px solid currentColor;outline-offset:-4px}.ds-balance-action:disabled{background:rgb(255 255 255 / 8%);color:rgb(255 255 255 / 35%);cursor:not-allowed}@media(hover:hover) and (pointer:fine){.ds-balance-action:enabled:hover{background:#fffefa}}@media(prefers-reduced-motion:no-preference){.ds-balance-action:enabled:active{transform:translateY(1px)}}@media(forced-colors:active){.ds-balance-action{border-color:ButtonText}.ds-balance-action:focus-visible{outline:1px solid Highlight;outline-offset:2px}}"
     },
     {
-      "name": "Open request-token columns",
+      "name": "Request token ledger",
       "kind": "custom",
-      "refersTo": "hosted-token-column",
-      "description": "Receipt token section: a left-aligned total directly above two open columns. Labels are shipped copy and em dashes are placeholders, not account data. Existing included annotations and the mismatch notice remain in RequestTokens and are omitted from this specimen rather than restyled.",
-      "html": "<section class=\"ds-request-tokens\" aria-label=\"Токены\"><dl class=\"ds-token-total\"><div><dt>Всего токенов</dt><dd>—</dd></div></dl><div class=\"ds-token-grid\"><dl class=\"ds-token-column\"><div class=\"ds-token-heading\"><dt>Входные токены</dt><dd>—</dd><dd class=\"ds-token-charge\">—</dd></div><div class=\"ds-token-row\"><dt>Обычные входные</dt><dd>—</dd><dd class=\"ds-token-charge\">—</dd></div><div class=\"ds-token-row\"><dt>Прочитано из кэша</dt><dd>—</dd><dd class=\"ds-token-charge\">—</dd></div><div class=\"ds-token-row\"><dt>Записано в кэш</dt><dd>—</dd><dd class=\"ds-token-charge\">—</dd></div></dl><dl class=\"ds-token-column\"><div class=\"ds-token-heading\"><dt>Выходные токены</dt><dd>—</dd><dd class=\"ds-token-charge\">—</dd></div><div class=\"ds-token-row\"><dt>Видимый вывод</dt><dd>—</dd></div><div class=\"ds-token-row\"><dt>Рассуждения</dt><dd>—</dd></div></dl></div></section>",
-      "css": "@font-face{font-family:'Golos Text';src:url('/fonts/GolosText-variable.ttf') format('truetype');font-weight:400 900;font-display:swap}.ds-request-tokens{min-width:0;padding:0;border:0;border-radius:0;background:transparent;color:var(--text,light-dark(#202b29,#f2f0eb));font-family:'Golos Text','Segoe UI',sans-serif;font-size:13px;line-height:1.45}.ds-token-total{margin:0 0 12px}.ds-token-total>div{display:flex;align-items:baseline;justify-content:flex-start;flex-wrap:wrap;gap:12px}.ds-token-total dt{color:var(--text,light-dark(#202b29,#f2f0eb));font-size:14px;font-weight:500}.ds-token-total dd{margin:0;font-size:18px;font-weight:600;line-height:28px;letter-spacing:-.02em;font-variant-numeric:tabular-nums}.ds-token-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:32px}.ds-token-column{display:block;min-width:0;margin:0;padding:0;border:0;border-radius:0;background:transparent}.ds-token-heading,.ds-token-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,.55fr) minmax(0,.8fr);gap:10px;align-items:center}.ds-token-heading{min-height:40px;padding:0 0 12px;margin-bottom:4px;border-bottom:1px solid var(--border,light-dark(#dce1d8,#333332))}.ds-token-heading dt{color:var(--text,light-dark(#202b29,#f2f0eb));font-size:12px;font-weight:600}.ds-token-heading>dd{font-size:15px;font-weight:600;letter-spacing:-.025em}.ds-token-column dd{margin:0;min-width:0;white-space:normal;overflow-wrap:anywhere;text-align:right;font-variant-numeric:tabular-nums}.ds-token-row{min-height:34px;padding:4px 0;color:var(--secondary,light-dark(#46534e,#d0cec5));font-size:12px}.ds-token-row dt{font-size:12px}.ds-token-charge{color:var(--text,light-dark(#202b29,#f2f0eb));font-size:12px}@media(max-width:639px){.ds-token-grid{grid-template-columns:minmax(0,1fr);gap:20px}.ds-token-heading{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.ds-token-heading dt{grid-column:1/-1}.ds-token-heading>dd:not(.ds-token-charge){text-align:left}}"
+      "refersTo": "hosted-token-ledger",
+      "description": "One total and one ledger with aligned input and output groups. Dashes stand for missing observations. Only consistent positive totals support a split bar.",
+      "html": "<section class=\"ds-ledger\"><div>Всего токенов<strong>—</strong></div><table aria-label=\"Токены\"><tbody><tr><th scope=\"row\">Входные токены</th><td>—</td></tr><tr><th scope=\"row\">Выходные токены</th><td>—</td></tr></tbody></table></section>",
+      "css": ".ds-ledger{color:var(--text,light-dark(#202b29,#f2f0eb));font:14px/1.45 'Golos Text','Segoe UI',sans-serif;font-variant-numeric:tabular-nums}.ds-ledger div{display:flex;justify-content:space-between;align-items:baseline;gap:12px}.ds-ledger strong{font-size:18px;font-weight:600;line-height:24px}.ds-ledger table{width:100%;border-collapse:collapse;font-size:13px}.ds-ledger th{text-align:start;font-weight:550}.ds-ledger td{text-align:end;padding-block:6px}"
     }
   ],
   "narrative": {
     "northStar": "Woven graphic systems",
-    "overview": "A connection is expressed through precise, interlaced line bundles rather than a dashboard simulation. Pine green carries the public opening, workspace navigation and selected functional fields; warm paper and charcoal carry reading and operating surfaces. Golos Text and flat, quiet public/workspace controls keep the geometry approachable without textile textures or decorative 3D objects. Hosted page bodies use compact joined summaries and task-shaped compositions; owner inventory and pool use the requested Desktop-inspired card structure, adapted to Hosted controls and available source data. The marketing hero and moving traffic stay on the public landing.\n\nThis system covers the public `/` at `.landing.landing-home`, customer `/app/*` and owner `/admin/*` workspaces at `.relay-app.hosted-app`, their dialogs/help/empty states, and the separate `.relay-app.landing.hosted-entry` supporting entry. Desktop and backend behavior remain outside scope. The accepted directions live in `.impeccable/surfaces/src-features-landing-landingpage-tsx.md` and `.impeccable/surfaces/src-features-app-hostedapp-tsx.md`; the Hosted extension preserves the approved landing rather than replacing it.",
+    "overview": "A connection is expressed through precise, interlaced line bundles rather than a dashboard simulation. Pine green carries the public opening, workspace navigation and selected functional fields; warm paper and charcoal carry reading and operating surfaces. Golos Text and flat, quiet public/workspace controls keep the geometry approachable without textile textures or decorative 3D objects. Hosted page bodies use compact joined summaries and task-shaped compositions; owner inventory and pool use the requested Desktop-inspired card structure, adapted to Hosted controls and available source data. The marketing hero and moving traffic stay on the public landing.\n\nThis system covers the public `/` at `.landing.landing-home`, customer `/app/*` and owner `/admin/*` workspaces at `.relay-app.hosted-app`, their dialogs/help/empty states, and the separate `.relay-app.landing.hosted-entry` supporting entry. Desktop and backend behavior remain outside scope. The accepted directions live in `.impeccable/surfaces/src-features-landing-landingpage-tsx.md` and `.impeccable/surfaces/src-features-app-hostedshell-tsx.md`; the Hosted extension preserves the approved landing rather than replacing it.",
     "keyCharacteristics": [
       "A green field with exact, three-bundle vector geometry.",
       "Pine workspace navigation with one cream selected row.",
       "Warm light surfaces and neutral charcoal dark surroundings.",
       "Locally hosted Golos Text with separate display and operating type ramps.",
       "Constant-speed public request illustration; quiet account operations.",
-      "Compact joined summaries, open request-token columns and full-width resource rows."
+      "Compact joined summaries, a single token ledger and responsive owner resource cards."
     ],
     "rules": [
       { "name": "The Green Field Rule", "body": "Pine green owns the public hero, workspace navigation and specific functional fields such as balance and configuration; keep general reading and data surfaces neutral.", "section": "colors" },
       { "name": "The Pine Navigation Rule", "body": "Keep the sidebar pine with cream selection and keyboard focus, pale-green secondary text and no outer right border; navigation aliases reuse the pine family without changing billing fields.", "section": "colors" },
       { "name": "The Pine Menu Rule", "body": "Hosted option lists and their open triggers use pine with a persistent cream selected row. Pointer and keyboard activity use fill rather than outlines; closed-trigger borders do not brighten on hover or focus. Native focus indicators remain in system high contrast. Menus use shadow without an outer border, 12px corners, 6px padding and 40px rows, increasing to 44px on phones and coarse pointers. Preserve positioning, selection, dismissal and reduced motion. The public attached language strip is unchanged.", "section": "colors" },
       { "name": "The One Web Voice Rule", "body": "Use the local Golos Text stack across Hosted web surfaces, with distinct public and operating ramps; Desktop remains outside this system.", "section": "typography" },
-      { "name": "The Soft Control Rule", "body": "Keep information panels flat; use diffuse control lift and a separate overlay lift, with no hard keycap edge on press.", "section": "elevation" },
-      { "name": "The Single-Row Filter Rule", "body": "At 1120px of content width, Usage shows all seven selectors and search in one row with a conditional reset. Below that width, the same controls return to the extra-filter disclosure without losing values. Use short trigger labels, full option names and a visible reset focus target; close popups when their triggers become hidden.", "section": "layout" },
-      { "name": "The Compact Summary Rule", "body": "Keep Overview counts inline beneath its shared title/filter header, without a separate metrics card or analytics heading. Usage groups its headline numbers in a shared surface, with token and speed details in its lower row; request-detail metrics and token columns remain open rather than recreating nested Desktop panels.", "section": "elevation" },
+      { "name": "The Soft Control Rule", "body": "Keep information panels and controls flat and stationary on press. Reserve lift for overlays.", "section": "elevation" },
+      { "name": "The Focused Filter Rule", "body": "Keep primary Usage filters visible. Group supported secondary options behind Filters, show their active count and preserve selections when controls wrap.", "section": "layout" },
+      { "name": "The Compact Summary Rule", "body": "Keep Overview totals in their charts and Usage totals in one summary. Separate the token ledger and timings with a seam, not nested cards.", "section": "elevation" },
       { "name": "Proxy cards", "body": "Use the shared resource card grid with a two-by-two metrics body and three equal footer actions. Keep export scope in the card menu or toolbar; the preview exports addresses only.", "section": "layout" },
-      { "name": "The Measured Chart Rule", "body": "Hosted charts use a 204px token plot and 164px supporting plots, 192px/152px on phones. Use quiet dashed guides, distinct restrained series colours and readable display-only ceilings. Keep integer request ticks, microUSD money precision, missing-data gaps, zero observations and partial intervals. Remove duplicate right axes; percentage retains 0–100%. Toggle series without changing totals. One chart focus stop and the shared Relay tooltip support keyboard, pointer and touch; its pointer follows the active interval. Preserve the exact-data table and use a selected crosshair instead of an outer focus ring, except in system high contrast.", "section": "layout" }
+      { "name": "The Measured Chart Rule", "body": "Use shared Overview chart dimensions and scales. Keep a separate right axis for percentages, gaps for missing observations and exact counters for known zeroes. Toggling a series never changes totals. Preserve keyboard, pointer, touch and the accessible table.", "section": "layout" }
     ],
     "dos": [
       "Do extend the shared identity across Hosted web surfaces while preserving the approved landing and the Desktop/backend boundary.",
-      "Do use the effective light/dark cascade, local font assets and the public entry's three existing locales without implying a newly translated workspace.",
-      "Do keep four FAQ answers visible, compact language codes and both existing cabinet-entry paths.",
+      "Do use the shared theme preference, local fonts and all three locales.",
+      "Do keep public navigation compact and show entry actions only when available.",
       "Do retain keyboard-visible focus, native scrolling and a complete reduced-motion presentation.",
       "Do preserve customer/owner operations, accounting warnings, dev-only fixture isolation and detailed request information without redundant scaffold captions.",
-      "Do use each task's full Hosted page composition, including compact joined summaries, responsive chart pairs, resource rows and open request-token columns.",
+      "Do use responsive chart pairs, owner resource cards and one receipt per request.",
       "Do paginate long payment/request/group histories, keep totals scoped to the full filter and preserve uncertainty when condensing phone rows."
     ],
     "donts": [
       "Don't replace exact vector line bundles with raster illustrations, cloth textures or decorative 3D objects.",
       "Don't present illustrative request motion as live activity or add invented prices, metrics, testimonials or availability.",
       "Don't promote overridden landing, structural Desktop or legacy dialog declarations into the Hosted web system.",
-      "Don't add wheel interception, scroll snapping, hidden FAQ answers or a new navigation concept.",
+      "Don't intercept scrolling inside tall content or turn the footer into another slide.",
       "Don't add decorative traffic, continuously shaking notification bells or hero-scale typography to operating screens.",
       "Don't split the compact summaries into disconnected oversized metrics or a detached speed card, nest request-token boxes, force an always-single chart stack or restore the old Desktop page bodies under new colors."
     ]

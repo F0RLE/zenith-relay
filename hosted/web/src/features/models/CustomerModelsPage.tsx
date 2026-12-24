@@ -1,69 +1,70 @@
 import { useState } from "react";
-import { groupModels } from "../../../../../shared/frontend/modelCatalog";
-import { CopyValueButton } from "../../components/CopyButton";
-import { Models } from "../../components/Icons";
-import { OptionMenu } from "../../components/OptionMenu";
-import { useSiteBrand } from "../../components/SiteBrand";
-import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
-import { useLocale } from "../../i18n/LocaleProvider";
+import { WorkspacePending } from "@/components/WorkspacePending";
+import { CopyButton, CopyValueButton } from "@/components/CopyButton";
+import { Models } from "@/components/Icons";
+import { useSiteBrand } from "@/components/SiteBrand";
+import { WorkspaceEmpty } from "@/components/WorkspaceEmpty";
+import { useLocale } from "@/i18n/LocaleProvider";
+import { FailureNotice } from "@shared/ui/FailureNotice";
 import { CustomerModelsFrame } from "./CustomerModelsFrame";
 import { ModelContext } from "./ModelContext";
-import { modelContextRanges, modelRate, pricePresentation, selectedModelVariant, type CustomerModel } from "./model";
+import { ModelFormatHint } from "./ModelFormatHint";
+import { modelContextRanges, modelRate, pricePairPresentation, pricingAtRange, selectedModelVariant, type CustomerModel, type ModelPriceUnit } from "./model";
 import { TokenTariff } from "./PriceBreakdown";
-import { PricePager, PriceTable, type PriceRow } from "./PriceTable";
-import { usePricingPageSize } from "./PricingBlock";
-import { ModelPricePublication } from "./publicationTime";
-import "./models.css";
+import { priceChange, priceThresholds } from "./priceChange";
+import { PriceChangeSummary } from "./PriceChangeSummary";
+import { CatalogPrices } from "./PricingBlock";
+import { localPublicationTime, ModelPricePublication } from "./publicationTime";
 
 type LoadState = { kind: "loading" } | { kind: "unavailable"; retry: () => void };
 
-export function CustomerModelsPage({ models = [], state }: {
+export function CustomerModelsPage({ models = [], state, target, active = true }: {
   models?: readonly CustomerModel[];
   state?: LoadState;
+  target?: string | null;
+  active?: boolean;
 }) {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
   const { displayName } = useSiteBrand();
-  const limit = usePricingPageSize();
-  const [provider, setProvider] = useState<string>();
-  const [page, setPage] = useState<{ group: string; index: number }>();
   const [variants, setVariants] = useState<ReadonlyMap<string, string>>(() => new Map());
-  const groups = groupModels(models, { metadata: model => ({ catalogProvider: model.catalogProvider ?? model.publisher ?? null }) });
-  const group = groups.find(item => item.id === provider) ?? groups[0];
-  const hasProvider = groups.some(item => item.provider !== "other");
-  const pages = group ? Math.ceil(group.models.length / limit) : 1;
-  const index = Math.min(page && page.group === group?.id ? page.index : 0, pages - 1);
 
-  const rows: PriceRow[] = (group?.models.slice(index * limit, (index + 1) * limit) ?? []).map(model => {
+  function row(model: CustomerModel, after: number, unit: ModelPriceUnit) {
     const selected = selectedModelVariant(model, variants.get(model.id));
-    const pricing = selected ?? model;
-    const input = pricePresentation(pricing, "input"), output = pricePresentation(pricing, "output");
-    const change = model.scheduledChange?.action === "price" ? model.scheduledChange.rates : undefined;
-    const next = change && (modelRate(change.input) !== input.price || modelRate(change.output) !== output.price)
-      ? { input: change.input, output: change.output } : undefined;
-    const nextCached = change && modelRate(change.cached) !== modelRate(pricing.rates.cacheRead) ? change.cached : undefined;
+    const published = model.publishedTariff;
+    const pricing = published
+      ? pricingAtRange(model, after, published.terms, model.bandReferences, published.protocol)
+      : selected ?? model;
+    const pair = pricePairPresentation(pricing);
+    const pending = model.scheduledChange?.action === "price" ? model.scheduledChange : undefined;
+    const change = pending && published && priceChange({
+      ...pending, model: model.id, previous_terms: published.terms, protocol: published.protocol,
+    }, after);
+    const tariff = change ? <PriceChangeSummary change={change} catalogUnit={unit} />
+      : <TokenTariff rates={pricing.rates} unit={unit} />;
     const context = (model.contextTokens != null && Number.isSafeInteger(model.contextTokens) && model.contextTokens > 0)
       || Boolean(selected && modelContextRanges(model, selected.tier).some(range => range.min != null || range.max != null));
     const metadata = context || model.protocols.length > 0;
-    const hasTariff = nextCached !== undefined || Object.values(pricing.rates).some(rate => modelRate(rate) !== null);
+    const hasTariff = Boolean(change) || Object.values(pricing.rates).some(rate => modelRate(rate) !== null);
+    const copyLabel = t("modelCatalog.copyId", { name: model.name });
     return {
       model: model.id,
-      variantId: selected?.id,
-      rates: { input: input.price, output: output.price },
-      official: input.official === null && output.official === null ? null : {
-        rates: { input: input.official, output: output.official },
-        savings: { input: input.discount, output: output.discount },
-      },
-      ...(next && { next }),
+      baseOnly: after === 0 && Boolean(published?.terms.bands?.length) && !model.bandReferences?.length,
+      ...pair,
+      scheduled: !!change,
+      targeted: active && model.id === target,
       identity: <div className="customer-price-model">
         {model.name !== model.id && <strong>{model.name}</strong>}
-        <CopyValueButton text={model.id} label={t("modelCatalog.copyId", { name: model.name })} />
+        {model.formats ? <div className="customer-price-model-id">
+          <ModelFormatHint model={model.id} formats={model.formats} />
+          <CopyButton text={model.id} label={copyLabel} compact />
+        </div> : <CopyValueButton text={model.id} label={copyLabel} />}
         <ModelPricePublication model={model} />
       </div>,
       ...((hasTariff || metadata) && { breakdown: {
         label: t("modelCatalog.detailsFor", { name: model.name }),
-        unit: t("modelCatalog.tokenUnit"),
+        ...(change && { description: t("modelCatalog.priceAt", { time: localPublicationTime(change.effective_at_s, locale) }) }),
         content: <>
-          <TokenTariff rates={pricing.rates} {...(nextCached !== undefined && { nextCacheRead: nextCached })} />
+          {tariff}
           {metadata && <dl className="price-breakdown-meta">
             {context && <div><dt>{t("modelCatalog.context")}</dt><dd>
               <ModelContext model={model} selected={selected} onChange={id => setVariants(current => new Map(current).set(model.id, id))} />
@@ -73,21 +74,17 @@ export function CustomerModelsPage({ models = [], state }: {
         </>,
       } }),
     };
-  });
+  }
 
-  return <CustomerModelsFrame>{heading => group ? <>
-    {hasProvider && <div className="pricing-controls">
-      <OptionMenu label={t("modelStatus.companies")} value={group.id} triggerClassName="model-company-trigger"
-        options={groups.map(item => ({ value: item.id, label: item.provider === "other" ? t("modelCatalog.otherCompany") : item.label }))}
-        onChange={value => { if (value !== group.id) { setProvider(value); setPage(undefined); } }} />
-    </div>}
-    <PriceTable rows={rows} heading={heading} description={t("landing.priceUnit")} name={displayName} />
-    {pages > 1 && <PricePager kind="models" value={`${index + 1} / ${pages}`} atStart={index === 0}
-      atEnd={index === pages - 1} move={step => setPage({ group: group.id, index: index + step })} />}
-  </> : state ? <div className="customer-price-state">
-    {state.kind === "unavailable" ? <>
-      <p role="alert">{t("unavailable.server")}</p>
-      <button type="button" className="button" onClick={state.retry}>{t("common.retry")}</button>
-    </> : <p role="status">{t("unavailable.connecting")}</p>}
-  </div> : <WorkspaceEmpty icon={Models} title={t("modelCatalog.noModels")} />}</CustomerModelsFrame>;
+  const initialModel = models.find(m => m.id === target);
+  return <CustomerModelsFrame>{heading => models.length
+    ? <CatalogPrices key={initialModel?.id} models={models} heading={heading} name={displayName} row={row}
+      thresholds={model => priceThresholds(model.publishedTariff?.terms,
+        model.scheduledChange?.action === "price" ? model.scheduledChange.terms : undefined)}
+      initialModel={initialModel} />
+    : state ? <div className="customer-price-state">
+      {state.kind === "unavailable" ? <FailureNotice message={t("unavailable.server")}>
+        <button type="button" className="button" onClick={state.retry}>{t("common.retry")}</button>
+      </FailureNotice> : <WorkspacePending />}
+    </div> : <WorkspaceEmpty icon={Models} title={t("modelCatalog.noModels")} />}</CustomerModelsFrame>;
 }

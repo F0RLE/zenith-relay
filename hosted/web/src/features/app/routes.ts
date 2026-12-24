@@ -1,3 +1,5 @@
+import { hostedOwnerPages, ownerSectionPath } from "@shared/hosted/hostedOwnerWorkspace";
+
 export const customerMainPages = [
   { id: "overview", name: "nav.overview" },
   { id: "keys", name: "nav.keys" },
@@ -12,8 +14,17 @@ export const customerAccountPages = [
 
 export const customerPages = [...customerMainPages, ...customerAccountPages] as const;
 
+export function publicPageAt(pathname: string) {
+  return pathname === "/docs" ? "guide" : pathname === "/legal" ? "legal" : pathname === "/status" ? "status" : null;
+}
+
 export const customerKeysPath = "/app/keys";
-export const customerKeysLoginPath = "/login?next=keys";
+export function customerLoginPath(openKeys: boolean, invite: string | undefined) {
+  const query = new URLSearchParams();
+  if (openKeys) query.set("next", "keys");
+  if (invite) query.set("ref", invite);
+  return query.size ? `/login?${query}` : "/login";
+}
 export const customerProfilePath = "/app/profile";
 const customerProfileSections = ["balance", "referrals", "security"] as const;
 
@@ -29,47 +40,54 @@ export function customerWalletEntryPath(id: string): string {
   return `${customerProfilePath}?${new URLSearchParams({ id })}`;
 }
 
-export const ownerMainPages = [
-  { id: "overview", name: "nav.overview", group: "" },
-  { id: "connections", name: "nav.connections", group: "nav.resources" },
-  { id: "pools", name: "nav.pool", group: "nav.resources" },
-  { id: "usage", name: "nav.usage", group: "nav.events" },
-  { id: "notifications", name: "shell.notifications", group: "nav.events" },
-] as const;
-
-export const ownerAccountPages = [{ id: "profile", name: "nav.profile" }] as const;
-export const ownerPages = [...ownerMainPages, ...ownerAccountPages] as const;
-export const ownerWorkspaceMainPages = [...ownerMainPages, { id: "payment-methods", name: "paymentBuilder.title" }] as const;
-export const ownerProfilePath = "/admin/profile";
+export const ownerRuntimeMainPages = hostedOwnerPages.filter(page => page.area === "main" || page.area === "service");
+export const ownerAccountPages = hostedOwnerPages.filter(page => page.area === "account");
+export const ownerWorkspaceMainPages = hostedOwnerPages.filter(page => page.area !== "account");
+export const ownerProfilePath = ownerSectionPath("profile");
+export const ownerCabinetPath = `${ownerProfilePath}?open=cabinet`;
 export const readinessPage = "/admin/operations/setup";
+export const ownerServicePath = "/admin/service";
 export const ownerServicePages = [
   { id: "readiness", name: "readiness.title", href: readinessPage },
-  { id: "operations", name: "operations.title", href: "/admin/operations" },
   { id: "payments", name: "refund.title", href: "/admin/payments" },
-  { id: "referrals", name: "referral.ownerTitle", href: "/admin/referrals" },
+  ...hostedOwnerPages.filter(page => page.area === "service").map(page => ({ ...page, href: ownerSectionPath(page.id) })),
 ] as const;
-export const ownerConnectionsPath = "/admin/connections";
+export const ownerConnectionsPath = ownerSectionPath("connections");
+const accountsConnectionsTab = ["accounts", "connections.accounts"] as const;
+const apiConnectionsTab = ["api", "connections.apiProviders"] as const;
+const proxiesConnectionsTab = ["proxies", "ownerProxies.title"] as const;
+const trashConnectionsTab = ["trash", "connections.trash"] as const;
+const apiOnlyConnectionsTabs = [apiConnectionsTab, proxiesConnectionsTab, trashConnectionsTab] as const;
 export const ownerConnectionsTabs = [
-  ["accounts", "connections.accounts"],
-  ["api", "connections.apiProviders"],
-  ["proxies", "ownerProxies.title"],
+  accountsConnectionsTab,
+  apiConnectionsTab,
+  proxiesConnectionsTab,
   ["automations", "connections.automations"],
-  ["trash", "connections.trash"],
+  trashConnectionsTab,
 ] as const;
+export const savedConnectionsTabs = (accounts: boolean) => accounts ? ownerConnectionsTabs : apiOnlyConnectionsTabs;
 export type OwnerConnectionsTab = (typeof ownerConnectionsTabs)[number][0];
+export type SavedConnectionsTab = OwnerConnectionsTab;
 
 export function isOwnerConnectionsTarget(target: string) {
   return target === ownerConnectionsPath ||
     ownerConnectionsTabs.some(([id]) => target === `${ownerConnectionsPath}?tab=${id}`);
 }
 
-export const ownerPoolPath = "/admin/pools";
+export const ownerPoolPath = ownerSectionPath("pools");
 export const ownerPoolModelsPath = `${ownerPoolPath}?tab=models`;
+export const ownerOverviewPath = ownerSectionPath("overview");
+export const ownerWorkersPath = `${ownerOverviewPath}?tab=workers`;
+export const legacyOwnerWorkersPath = `${ownerPoolPath}?tab=workers`;
+export function isWorkersView(url: URL) {
+  return url.pathname === ownerOverviewPath && url.searchParams.get("tab") === "workers";
+}
 export const legacyOwnerModelsPath = "/admin/models";
-export const ownerUsagePath = "/admin/usage";
+export const legacyOwnerEconomicsPath = "/admin/economics";
+export const ownerUsagePath = ownerSectionPath("usage");
 export const ownerRequestPrefix = `${ownerUsagePath}/requests/`;
 export function ownerReportPageAt(path: string) {
-  if (path === "/admin/overview") return "overview";
+  if (path === ownerSectionPath("overview") || path === legacyOwnerEconomicsPath) return "overview";
   if (path === ownerUsagePath) return "usage";
   if (path.startsWith(ownerRequestPrefix) && /^[^/]+$/.test(path.slice(ownerRequestPrefix.length))) return "request";
 }
@@ -77,18 +95,20 @@ export function ownerReportPageAt(path: string) {
 export function ownerWorkspacePageAt(path: string) {
   return ownerReportPageAt(path) ?? (path === legacyOwnerModelsPath ? "pools"
     : path === ownerProfilePath ? "profile"
+    : path === ownerServicePath ? "readiness"
     : /^\/admin\/customers\/[^/]+$/.test(path) ? "customer"
     : ownerServicePages.find(item => item.href === path)?.id
-      ?? ownerWorkspaceMainPages.find(item => path === `/admin/${item.id}`)?.id);
+      ?? ownerWorkspaceMainPages.find(item => path === ownerSectionPath(item.id))?.id);
 }
 
 export type OwnerReportPage = NonNullable<ReturnType<typeof ownerReportPageAt>>;
-export const ownerPoolTabs = [["members", "pool.members"], ["models", "nav.models"]] as const;
+export const ownerPoolTabs = [["members", "pool.members"], ["models", "pool.modelRules"]] as const;
 export type OwnerPoolTab = (typeof ownerPoolTabs)[number][0];
 
 export function ownerPoolTabAt({ pathname, search }: Pick<URL, "pathname" | "search">): OwnerPoolTab {
-  return pathname.replace(/\/$/, "") === legacyOwnerModelsPath || new URLSearchParams(search).get("tab") === "models"
-    ? "models" : "members";
+  const tab = new URLSearchParams(search).get("tab");
+  if (pathname.replace(/\/$/, "") === legacyOwnerModelsPath || tab === "models") return "models";
+  return "members";
 }
 
 export const ownerCustomerCabinetLink = {
@@ -100,49 +120,17 @@ export const customerOwnerLink = {
 
 export type CustomerPage = (typeof customerPages)[number]["id"];
 export type CustomerProfileSection = (typeof customerProfileSections)[number];
-export type OwnerPage = (typeof ownerPages)[number]["id"] | OwnerReportPage;
-export type HostedPage = CustomerPage | OwnerPage;
-export type HostedArea = "customer" | "owner";
-export type HostedRoute =
-  | { area: "customer"; page: CustomerPage; found: boolean; profileSection?: CustomerProfileSection; poolTab?: never }
-  | { area: "owner"; page: OwnerPage; found: boolean; profileSection?: never; poolTab?: OwnerPoolTab };
 
 export function customerPageAt(url: URL): CustomerPage | undefined {
-  if (!/^\/app(?:\/[^/]+)?\/?$/.test(url.pathname)) return;
-  const route = readHostedRoute(url);
-  return route.found && route.area === "customer" ? route.page : undefined;
+  const path = /^\/app(?:\/([^/]+))?\/?$/.exec(url.pathname);
+  if (!path) return;
+  const page = path[1] ?? "overview";
+  if (page === "billing" || (page === "overview" && url.searchParams.get("panel") === "account")) return "profile";
+  return customerPages.find(item => item.id === page)?.id;
 }
 
-export function readHostedRoute(url: URL): HostedRoute {
-  const legacy = url.pathname === "/preview.html";
-  const parts = url.pathname.split("/").filter(Boolean);
-  const candidate = legacy ? url.searchParams.get("page") ?? "overview" : parts[1] ?? "overview";
-  if (url.pathname.startsWith("/admin")) {
-    const page = ownerReportPageAt(url.pathname) ?? (parts[0] === "admin" && parts.length <= 2
-      ? candidate === "models" ? "pools" : ownerPages.find(item => item.id === candidate)?.id : undefined);
-    return { area: "owner", page: page ?? "overview", found: page !== undefined,
-      ...(page === "pools" && { poolTab: ownerPoolTabAt(url) }) };
-  }
-  const area = "customer";
-  if (!legacy && (parts[0] !== "app" || parts.length > 2)) return { area, page: "overview", found: false };
-  if (candidate === "overview" && url.searchParams.get("panel") === "account")
-    return { area, page: "profile", profileSection: "security", found: true };
-  if (candidate === "profile" || candidate === "billing") {
-    const legacyTab = candidate === "profile" ? url.searchParams.get("tab") : null;
-    const profileSection = customerProfileAnchor(url) ?? customerProfileSection(legacyTab);
-    return { area, page: "profile", found: true, ...(profileSection ? { profileSection } : {}) };
-  }
-  const page = customerPages.find(item => item.id === candidate)?.id;
-  return { area, page: page ?? "overview", found: page !== undefined };
-}
-
-export function hostedPageUrl(area: HostedArea, page: HostedPage, current: URL, profileSection?: CustomerProfileSection): URL {
-  const url = new URL(current);
-  url.hash = "";
-  url.search = "";
-  const profile = area === "customer" && page === "profile";
-  if (current.pathname === "/preview.html" && area === "customer") url.searchParams.set("page", page);
-  else url.pathname = profile ? customerProfilePath : `/${area === "owner" ? "admin" : "app"}/${page}`;
-  if (profile && profileSection) url.hash = profileSection;
-  return url;
+export function profileSectionAt(url: URL): CustomerProfileSection | undefined {
+  const path = url.pathname.replace(/\/$/, "");
+  if ((path === "/app" || path === "/app/overview") && url.searchParams.get("panel") === "account") return "security";
+  return customerProfileAnchor(url) ?? (path === customerProfilePath ? customerProfileSection(url.searchParams.get("tab")) : undefined);
 }

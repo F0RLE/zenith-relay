@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
-import { observeLandingActivity, type LandingActivity } from "../../api/landingActivity";
+import { observeLandingActivity, type LandingActivity } from "@/api/public/landingActivity";
 
 const THREADS = 22;
 const CROSSING_Y = 165;

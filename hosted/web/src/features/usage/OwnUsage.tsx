@@ -1,256 +1,236 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { executions, isExecution, readUsageOverview, readUsagePage, reportKeyPrefix, usageLink,
-  type Hours, type UsageSelection } from "../../api/usageReport";
-import type { CustomerDiagnostic } from "../../api/requestDiagnostics";
-import { CopyButton } from "../../components/CopyButton";
-import { Activity, ChevronDown, RefreshCw, Search } from "../../components/Icons";
-import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
-import { useLocale } from "../../i18n/LocaleProvider";
-import { useFormatters } from "../../i18n/format";
-import type { MessageKey } from "../../i18n/types";
-import { customerWalletEntryPath } from "../app/routes";
-import { localInterval, reportView, ReportPeriods, ReportStatus, retainReceipt, useReportRead, useReportSource } from "./ReportTools";
-import { ReportExport } from "./ReportExport";
-import { RequestStatusIcon } from "./RequestIndicators";
-import "./usage-lists.css";
+import { useCallback, useEffect, useState } from "react";
+import { downloadUsageReport, executions, isAccounting, isExecution, isProtocol, isTransport, isUsagePageSize, pinUsageReport, readUsageOverview,
+  readUsagePage, reportKeyPrefix, usageAccounting, usageLink, usagePageSizes, usageQuery, usageSearchMax, usageTransports,
+  type Hours, type UsagePageSize, type UsageSelection } from "@/api/usage/usageReport";
+import { useLocale } from "@/i18n/LocaleProvider";
+import { CustomerRequestReceipt, CustomerRequestRoute, outcomeIcons, outcomes } from "./CustomerRequest";
+import { accountingLabel as accounting, netCharge, type UsageReceipt } from "./receipt";
+import { usageProtocolKey } from "./model";
+import { usagePeriodOptions, type UsagePeriod } from "./period";
+import { ReportExportButton, useReportExport } from "./ReportExport";
+import { overviewReadKey, reportReadError, reportView, ReportRefreshButton, ReportStatus, retainReceipt,
+  retryableReport, useReportRead, useReportSource } from "./ReportTools";
+import { RequestDetailsDialog } from "./RequestDetails";
+import { UsageResults } from "./UsageResults";
+import { UsagePending, UsageSummary } from "./UsageSummary";
+import { UsageToolbar, type UsageControls } from "./UsageToolbar";
+import { useUsageUpdates } from "./useUsageUpdates";
 
-const outcomes = { reserved: "status.held", dispatched: "status.running", completed: "status.completed",
-  incomplete: "receipt.incomplete", failed: "status.error", uncertain: "receipt.uncertain" } as const;
-const outcomeIcons = { reserved: "running", dispatched: "running", completed: "completed",
-  incomplete: "warning", failed: "failed", uncertain: "warning" } as const;
-const accounting = { held: "status.held", pending: "report.awaitingAccounting", settled: "report.settled", released: "report.released" } as const;
-const basis = { provider_final: "receipt.final", provider_partial: "receipt.partial", not_sent: "receipt.notSent", policy_waiver: "receipt.waived" } as const;
-type Receipt = Awaited<ReturnType<typeof readUsagePage>>["items"][number];
-type Options = Pick<Awaited<ReturnType<typeof readUsageOverview>>, "models" | "keys">;
-type ReportKey = Options["keys"][number];
+type Options = Awaited<ReturnType<typeof readUsageOverview>>;
+type PageRead = { key: string; pending: boolean; error: string | undefined };
+const periodHours = { today: 24, "24h": 24, week: 168, month: 720 } as const;
+const availablePeriods: readonly UsagePeriod[] = ["today", "24h", "week", "month"];
 
-export function OwnUsage({ csrf, support, onOverview }: { csrf: string; support: string | undefined; onOverview: (href: string) => void }) {
+export function OwnUsage({ csrf, url, active, support, onOverview, navigate }: {
+  csrf: string; url: URL; active: boolean; support: string | undefined; onOverview: (href: string) => void; navigate: (href: string) => void;
+}) {
   const { t } = useLocale();
-  const [view] = useState(() => reportView(false));
-  const [selection, select] = useState<UsageSelection>(() => ({
-    model: view?.model, bucket: view?.bucket, keyId: view?.keyId, execution: view?.execution,
-  }));
+  const [view] = useState(() => reportView(false, url.search));
+  const [selection, select] = useState<UsageSelection>(() => {
+    if (!view) return {};
+    const { hours: _hours, pinned: _pinned, id: _id, ...initial } = view;
+    return initial;
+  });
+  const [query, setQuery] = useState(view?.search ?? "");
+  const [size, setSize] = useState<UsagePageSize>(8);
   const [retryOptions, setRetryOptions] = useState(0);
+  const [pageRead, setPageRead] = useState<PageRead>();
+  const [held, setHeld] = useState<string>();
   const source = useReportSource(view, csrf);
   const report = source.report;
   const id = view?.id;
   const optionsRead = useCallback((signal: AbortSignal) => readUsageOverview({ report: report! }, signal), [report, retryOptions]);
-  const { data: options, error: optionsError } = useReportRead(report && !id ? optionsRead : null);
-  const hours = options?.hours ?? source.hours;
-  const selectionUrl = usageLink({ report, ...selection }, hours);
+  const { data: options, lastData: lastOptions, error: optionsError, cause: optionsCause, revalidating: optionsPending } =
+    useReportRead(report && !id ? optionsRead : null, "/login", report && !id ? overviewReadKey(report) : undefined, true);
+  const sourceProblem = source.error ?? optionsError;
+  const showPrevious = source.background && (retainReceipt(sourceProblem) || sourceProblem === "report_busy");
+  const displayedOptions = options ?? (showPrevious && lastOptions?.hours === source.hours ? lastOptions : undefined);
+  const hours = displayedOptions?.hours ?? source.hours;
+  const selectionUrl = usageLink({ report: source.pinned, ...selection }, hours);
+  const selectionKey = usageQuery({ report, ...selection }).toString();
+  const filterKey = `${hours}:${usageQuery(selection)}`;
+  const searchPending = (query.trim() || undefined) !== selection.search;
+  const pageState = pageRead?.key === selectionKey ? pageRead : undefined;
+  const waitingForReport = source.loading || !!optionsPending || (!!report && !options && !sourceProblem);
+  const exportAction = useReportExport(report && options && pageState?.pending === false && !pageState.error &&
+    !sourceProblem && !waitingForReport && !searchPending
+    ? (format, signal) => downloadUsageReport({ report, ...selection }, format, signal) : undefined, "/login", selectionKey);
+  useUsageUpdates("customer", active && !!view && !id && !source.pinned && selection.bucket === undefined && held !== filterKey,
+    waitingForReport || (!sourceProblem && pageState?.pending !== false) || !!exportAction.busy || searchPending,
+    "rows", source.update, retryableReport(sourceProblem ?? pageState?.error));
+  useEffect(() => setHeld(undefined), [filterKey]);
   useEffect(() => {
-    if (!report || !options || id) return;
+    if (!active || location.pathname !== url.pathname || !report || !options || id) return;
     history.replaceState(null, "", selectionUrl);
-    onOverview(usageLink({ report, model: selection.model }, options.hours).replace("/app/usage", "/app/overview"));
-  }, [report, options, id, selectionUrl, selection.model, onOverview]);
+    onOverview(usageLink({ report: source.pinned, model: selection.model }, options.hours).replace("/app/usage", "/app/overview"));
+  }, [active, url, report, options, id, source.pinned, selectionUrl, selection.model, onOverview]);
+  useEffect(() => {
+    const search = query.trim() || undefined;
+    if (search === selection.search) return;
+    const timer = setTimeout(() => select(current => ({ ...current, search })), 250);
+    return () => clearTimeout(timer);
+  }, [query, selection.search]);
 
-  function refresh(width: Hours = hours) {
-    const next = { ...selection, bucket: undefined };
+  function refresh(width: Hours = hours, today = width === 24 && selection.today === true, force = false) {
+    setHeld(undefined);
+    const next = { ...selection, bucket: undefined, today: today ? true as const : undefined };
     select(next);
-    history.replaceState(null, "", usageLink(next, width));
+    if (active && location.pathname === url.pathname) history.replaceState(null, "", usageLink(next, width));
     onOverview(usageLink({ model: next.model }, width).replace("/app/usage", "/app/overview"));
-    source.refresh(width);
+    source.refresh(width, force);
+  }
+  function change(field: keyof UsageControls, value: string) {
+    switch (field) {
+      case "query": setQuery(value.replace(/[\x00-\x1f\x7f]/g, "")); break;
+      case "status": select(current => ({ ...current, execution: isExecution(value) ? value : undefined })); break;
+      case "model": select(current => ({ ...current, model: value || undefined })); break;
+      case "key": select(current => ({ ...current, keyId: value || undefined })); break;
+      case "protocol": select(current => ({ ...current, protocol: isProtocol(value) ? value : undefined })); break;
+      case "transport": select(current => ({ ...current, transport: isTransport(value) ? value : undefined })); break;
+      case "accounting": select(current => ({ ...current, accounting: isAccounting(value) ? value : undefined })); break;
+    }
   }
   if (!view) return <ReportStatus error="invalid_filter" retry={() => location.assign("/app/usage")} />;
-  const problem = source.error ?? optionsError;
+  if (id) return <CustomerRequestRoute id={id} report={report} selection={selection} hours={hours} support={support} navigate={navigate} />;
+
+  const problem = sourceProblem;
   const retry = () => {
-    if (report && optionsError !== "report_not_found") setRetryOptions(n => n + 1);
+    if (report && optionsError && optionsError !== "report_not_found" && !source.error) setRetryOptions(n => n + 1);
+    else if (!source.pinned && retryableReport(problem)) source.update();
     else refresh();
   };
-  return <section className="own-history" aria-label={t("nav.usage")}>
-    {!id && <div className="report-usage-controls">
-      <ReportPeriods hours={hours} onChange={refresh} disabled={!report && !problem} />
-      <button type="button" className="icon-button report-refresh" aria-label={t("usage.refreshUsage")} data-relay-tooltip={t("usage.refreshUsage")}
-        disabled={!report && !problem} onClick={() => refresh()}><RefreshCw aria-hidden="true" /></button>
-    </div>}
-    {options && (options.keys.length > 0 || Object.values(selection).some(v => v !== undefined)) &&
-      <UsageSelectors value={selection} options={options} onChange={select} />}
-    {report && options || id ? <ReceiptPages key={id ?? selectionUrl} report={report} selection={selection} keys={options?.keys}
-      id={id} hours={hours} support={support} refresh={() => refresh()} /> : <ReportStatus error={problem} retry={retry} />}
+  const blocked = !report && !problem;
+  const { today, ...filters } = selection;
+  const selectedKey = displayedOptions?.keys.find(key => key.id === selection.keyId);
+  const models = displayedOptions?.models ?? [];
+  const protocols = displayedOptions?.protocols ?? [];
+  return <section className="usage-page" aria-label={t("nav.usage")}>
+    <UsageToolbar value={{ status: selection.execution ?? "", model: selection.model ?? "", key: selection.keyId ?? "",
+      protocol: selection.protocol ?? "", transport: selection.transport ?? "", accounting: selection.accounting ?? "", query }}
+      onChange={change} searchLabel="request.requestId" searchMax={usageSearchMax}
+      keyHint={selectedKey?.prefix ?? (selection.keyId ? reportKeyPrefix(selection.keyId) : undefined)}
+      reset={query || Object.values(filters).some(v => v !== undefined) ? () => { setQuery(""); select({ today }); } : undefined}
+      period={{ label: t("usage.periodUtc"), value: today ? "today" : hours === 24 ? "24h" : hours === 168 ? "week" : "month",
+        disabled: blocked, options: usagePeriodOptions(t, availablePeriods), onChange: value => {
+          if (!Object.hasOwn(periodHours, value)) return;
+          const width = periodHours[value as keyof typeof periodHours];
+          if (options && width === hours) select(current => ({ ...current, bucket: undefined, today: value === "today" ? true : undefined }));
+          else refresh(width, value === "today");
+        } }}
+      options={{
+        status: executions.map(value => ({ value, label: t(outcomes[value]) })),
+        model: [...new Set([...models, ...(selection.model ? [selection.model] : [])])].map(value => ({ value, label: value })),
+        key: [...(displayedOptions?.keys ?? []).map(key => ({ value: key.id, label: key.name })),
+          ...(selection.keyId && !selectedKey ? [{ value: selection.keyId, label: reportKeyPrefix(selection.keyId) }] : [])],
+        protocol: [...new Set([...protocols, ...(selection.protocol ? [selection.protocol] : [])])]
+          .map(value => ({ value, label: t(usageProtocolKey(value)) })),
+        transport: Object.entries(usageTransports).map(([value, label]) => ({ value, label })),
+        accounting: usageAccounting.map(value => ({ value, label: t(accounting[value]) })),
+      }}
+      actions={<>
+        <ReportRefreshButton label={t("usage.refreshUsage")} blocked={waitingForReport}
+          onRefresh={() => refresh(hours, selection.today === true, true)} />
+        <ReportExportButton action={exportAction} csv />
+      </>} />
+    {problem && <ReportStatus retained={!!report && showPrevious && !!displayedOptions} error={problem}
+      cause={source.cause ?? optionsCause} retry={retry} />}
+    {report && (!problem || showPrevious) ?
+      <ReceiptPages key={filterKey} cacheKey={selectionKey} report={report} selection={selection} options={displayedOptions}
+        size={size} resize={setSize} refresh={source.pinned ? () => refresh() : source.update}
+        rolling={source.rolling} csrf={csrf} updating={waitingForReport} onRead={setPageRead}
+        onHold={value => setHeld(value ? filterKey : undefined)} />
+      : !problem && <UsagePending />}
   </section>;
 }
 
-function UsageSelectors({ value, options, onChange }: { value: UsageSelection; options: Options; onChange: (v: UsageSelection) => void }) {
+function ReceiptPages({ cacheKey, report, selection, options, size, resize, refresh, rolling, csrf, updating, onRead, onHold }: {
+  cacheKey: string; report: string; selection: UsageSelection; options: Options | undefined;
+  size: UsagePageSize; resize: (size: UsagePageSize) => void; refresh: () => void;
+  rolling: boolean; csrf: string; updating: boolean; onRead: (read: PageRead) => void; onHold: (hold: boolean) => void;
+}) {
   const { t } = useLocale();
-  const fields = useRef<HTMLDivElement>(null);
-  const chosen = Object.values(value).some(v => v !== undefined);
-  const selectedKey = options.keys.find(k => k.id === value.keyId);
-  return <div className="report-filter-set">
-    <div className="report-usage-filters" ref={fields}>
-      <UsageSelect label="common.model" value={value.model ?? ""} onChange={model => onChange({ ...value, model: model || undefined })}>
-        <option value="">{t("usage.allModels")}</option>
-        {value.model && !options.models.includes(value.model) && <option value={value.model}>{value.model}</option>}
-        {options.models.map(m => <option key={m} value={m}>{m}</option>)}
-      </UsageSelect>
-      <UsageSelect label="common.apiKey" value={value.keyId ?? ""} hint={selectedKey?.prefix ?? (value.keyId ? reportKeyPrefix(value.keyId) : undefined)}
-        onChange={keyId => onChange({ ...value, keyId: keyId || undefined })}>
-        <option value="">{t("usage.allKeys")}</option>
-        {value.keyId && !selectedKey && <option value={value.keyId}>—</option>}
-        {options.keys.map(k => <option key={k.id} value={k.id}>{k.name}</option>)}
-      </UsageSelect>
-      <UsageSelect label="report.outcome" value={value.execution ?? ""} onChange={v => onChange({ ...value, execution: isExecution(v) ? v : undefined })}>
-        <option value="">{t("report.allOutcomes")}</option>
-        {executions.map(v => <option key={v} value={v}>{t(outcomes[v])}</option>)}
-      </UsageSelect>
-    </div>
-    {chosen && <button type="button" className="button report-reset" onClick={() => {
-      fields.current?.querySelector("select")?.focus();
-      onChange({});
-    }}>{t("usage.resetFilters")}</button>}
-  </div>;
-}
-
-function UsageSelect({ label, value, hint, onChange, children }: { label: MessageKey; value: string;
-  hint?: string | undefined; onChange: (v: string) => void; children: ReactNode }) {
-  const { t } = useLocale();
-  return <label className="catalog-select"><span className="sr-only">{t(label)}</span>
-    <select value={value} data-relay-tooltip={hint} onChange={e => onChange(e.currentTarget.value)}>{children}</select><ChevronDown aria-hidden="true" />
-  </label>;
-}
-
-function ReceiptPages({ report, selection, keys, id, hours, support, refresh }: { report: string | undefined; selection: UsageSelection;
-  keys: ReportKey[] | undefined; id: string | undefined; hours: Hours; support: string | undefined; refresh: () => void }) {
-  const { t, locale } = useLocale();
-  const { formatUsd } = useFormatters();
   const [cursors, setCursors] = useState<string[]>([]);
   const [retry, setRetry] = useState(0);
+  const [detail, setDetail] = useState<{ receipt: UsageReceipt; key: Options["keys"][number] | undefined }>();
+  const [pinning, setPinning] = useState(false);
+  const [pinError, setPinError] = useState<string>();
+  const [savedReport, setSavedReport] = useState<string>();
   const before = cursors.at(-1);
-  const filter = report ? { report, ...selection } : undefined;
-  const load = useCallback((signal: AbortSignal) => readUsagePage(report ? { report, ...selection } : undefined, before, id, signal),
-    [report, selection, before, id, retry]);
-  const { data: current, error, lastData } = useReportRead(load);
-  const direct = !!id && !report;
-  const data = current ?? (direct && retainReceipt(error) && lastData?.items.length ? lastData : undefined);
-  const refreshing = !!data && !current && !error;
-  const refreshReceipt = () => { if (!refreshing) setRetry(s => s + 1); };
-  const fresh = usageLink(id ? {} : selection, hours);
-  if (!data) return <ReportStatus error={error} retry={() => {
-    if (error === "report_not_found" || error === "invalid_filter") {
-      if (id) location.assign(fresh);
-      else refresh();
-    }
-    else refreshReceipt();
+  const page = cursors.length + 1;
+  const load = useCallback(async (signal: AbortSignal) => ({
+    ...await readUsagePage({ report, ...selection }, before, undefined, signal, size), page, size,
+  }), [report, selection, before, page, size, retry]);
+  const { data, lastData, error, cause, revalidating } = useReportRead(load, "/login",
+    `usage:${cacheKey}:${size}:${before ?? ""}`, true);
+  const loaded = data ?? lastData;
+  useEffect(() => {
+    onRead({ key: cacheKey, pending: !error && (!data || !!revalidating), error });
+  }, [data, revalidating, error, cacheKey, onRead]);
+  const failure = error ?? pinError;
+  const status = failure && <ReportStatus retained={!!loaded?.window && !!options} error={failure} cause={cause} retry={() => {
+    setPinError(undefined);
+    if (failure === "report_not_found" || failure === "invalid_filter") {
+      setCursors([]);
+      onHold(false);
+      refresh();
+    } else setRetry(n => n + 1);
   }} />;
-  const window = data.window;
-  const keysById = new Map(keys?.map(key => [key.id, key]));
+  if (!loaded?.window || !options) return status || <UsagePending />;
+  const busy = updating || !data || revalidating === true || pinning;
+  const { window, items } = loaded;
+  const { totals } = window;
+  const keys = new Map(options.keys.map(key => [key.id, key]));
+  function showDetail(id: string) {
+    const receipt = items.find(v => v.id === id);
+    if (!receipt) return;
+    onHold(true);
+    setDetail({ receipt, key: keys.get(receipt.keyId) });
+  }
+  async function changePage(nextPage: number) {
+    if (busy) return;
+    if (nextPage < page) {
+      setCursors(current => current.slice(0, -1));
+      onHold(nextPage > 1);
+    } else if (data?.next) {
+      onHold(true);
+      if (rolling && savedReport !== report) {
+        setPinning(true);
+        setPinError(undefined);
+        try {
+          await pinUsageReport(report, csrf);
+          setSavedReport(report);
+        } catch (error) {
+          setPinError(reportReadError(error));
+          onHold(false);
+          return;
+        } finally {
+          setPinning(false);
+        }
+      }
+      setCursors(current => [...current, data.next!]);
+    }
+  }
   return <>
-    {error && <p className="receipt-refresh-error" role="alert">{t("report.refreshFailed")}</p>}
-    {window && <div className="report-window">
-      <div className="report-window-heading">
-        <div>
-          <span data-relay-tooltip={localInterval(window.from, window.to, locale, true)}>{localInterval(window.from, window.to, locale)}</span>
-          {window.to !== window.asOf && <small>{t("report.asOf", { time: new Intl.DateTimeFormat(locale, {
-            timeZone: "UTC", dateStyle: "short", timeStyle: "medium",
-          }).format(window.asOf) + " UTC" })}</small>}
-        </div>
-        {filter && !id && window.totals.requests > 0 && <ReportExport filter={filter} />}
-      </div>
-      <div className="report-totals">
-        <dl><dt>{t("common.requests")}</dt><dd>{window.totals.requests.toLocaleString(locale)}</dd></dl>
-        <dl><dt>{t("report.recordedTokens")}</dt><dd>{window.totals.tokens?.toLocaleString(locale) ?? "—"}</dd></dl>
-        <dl><dt>{t("report.postedCharges")}</dt><dd>{formatUsd(window.totals.spend)}</dd></dl>
-      </div>
-      {(window.totals.samples < window.totals.requests || window.totals.partial > 0) &&
-        <small>{t("report.tokenCoverage", { known: window.totals.samples.toLocaleString(locale),
-          count: window.totals.requests.toLocaleString(locale), partial: window.totals.partial.toLocaleString(locale) })}</small>}
-      {window.totals.unsettled > 0 && <small>{t("usage.unsettledCount", { count: window.totals.unsettled.toLocaleString(locale) })}</small>}
-    </div>}
-    {!data.items.length ? <WorkspaceEmpty icon={id ? Search : Activity}
-      title={t(id ? "diagnostics.receiptNotFound" : "usage.noRequestsFound")} />
-      : <div className="report-requests">
-        {!id && <div className="report-request-head" aria-hidden="true">
-          <span>{t("common.time")}</span><span>{t("common.status")}</span><span>{t("common.model")}</span>
-          <span>{t("common.tokens")}</span><span>{t("common.charged")}</span>
-        </div>}
-        <ul className="own-key-list history-requests">{data.items.map(v => <li key={v.id}><RequestReceipt v={v} apiKey={keysById.get(v.keyId)}
-          open={!!id} diagnostic={data.diagnostic} support={support}
-          refresh={direct ? refreshReceipt : undefined} refreshing={refreshing}
-          liveLink={!id || report ? usageLink({}, hours) + "&id=" + v.id : undefined} /></li>)}</ul>
-      </div>}
-    {(before || data.next) && <nav className="report-pager" aria-label={t("usage.usagePages")}>
-      <button type="button" className="button" disabled={!before} onClick={() => setCursors(p => p.slice(0, -1))}>{t("pagination.previousPage")}</button>
-      <button type="button" className="button" disabled={!data.next} onClick={() => { const next = data.next; if (next) setCursors(p => [...p, next]); }}>{t("pagination.nextPage")}</button>
-    </nav>}
-    {id && <a className="entry-account-link" href={window && filter ? usageLink(filter, window.hours) : fresh}>{t("nav.usage")}</a>}
+    {status}
+    <UsageSummary totals={totals} charge={totals.requests && totals.unsettled === totals.requests ? null : totals.spend} />
+    <UsageResults rows={items.map(receipt => {
+      const key = keys.get(receipt.keyId);
+      const keyHint = key?.prefix ?? reportKeyPrefix(receipt.keyId);
+      return { id: receipt.id, startedAt: new Date(receipt.atMs).toISOString(), model: receipt.model,
+        tone: outcomeIcons[receipt.status], status: outcomes[receipt.status],
+        ...(receipt.protocol && { protocol: t(usageProtocolKey(receipt.protocol)) }),
+        ...(receipt.transport && { transport: usageTransports[receipt.transport] }),
+        keyName: key?.name ?? keyHint, keyHint, firstTokenMs: receipt.firstToken, elapsedMs: receipt.elapsed,
+        speed: receipt.generation, tokens: receipt.total, charge: netCharge(receipt), accounting: receipt.accounting, hold: receipt.hold };
+    })} filtered={options.totals.requests > 0} onOpen={showDetail} pager={{
+      count: totals.requests, page: loaded.page, size: loaded.size, busy,
+      onPage: nextPage => { void changePage(nextPage); },
+      sizePicker: { sizes: usagePageSizes, onChange: value => {
+        if (!busy && isUsagePageSize(value) && value !== size) { setCursors([]); onHold(false); resize(value); }
+      } },
+    }} />
+    {detail && <RequestDetailsDialog onClose={() => { setDetail(undefined); onHold(page > 1); }}>
+      <CustomerRequestReceipt receipt={detail.receipt} apiKey={detail.key} />
+    </RequestDetailsDialog>}
   </>;
-}
-
-function RequestReceipt({ v, apiKey, open, diagnostic, support, refresh, refreshing, liveLink }: { v: Receipt; apiKey: ReportKey | undefined;
-  open: boolean; diagnostic: CustomerDiagnostic | null; support: string | undefined; refresh: (() => void) | undefined;
-  refreshing: boolean; liveLink: string | undefined }) {
-  const { t, locale } = useLocale();
-  const { formatDuration, formatSpeed, formatUsd: money } = useFormatters();
-  const count = (n: bigint | null) => n?.toLocaleString(locale) ?? "—";
-  const time = new Date(v.atMs);
-  const date = new Intl.DateTimeFormat(locale, { timeZone: "UTC", dateStyle: "medium", timeStyle: "medium" }).format(time) + " UTC";
-  const shortDate = new Intl.DateTimeFormat(locale, { timeZone: "UTC", dateStyle: "short", timeStyle: "short" }).format(time) + " UTC";
-  return <details className="own-receipt" open={open || undefined}>
-    <summary>
-      <time className="receipt-time" dateTime={time.toISOString()} data-relay-tooltip={date}>
-        {shortDate}
-      </time>
-      <span className="receipt-status"><RequestStatusIcon status={outcomeIcons[v.status]} label={t(outcomes[v.status])} /></span>
-      <span className="receipt-identity"><strong>{v.model}</strong><small>{t(accounting[v.accounting])}</small></span>
-      <span className="receipt-count">
-        <span className="sr-only">{t("common.tokens")}: </span>
-        <span className="receipt-count-label" aria-hidden="true">{t("common.tokens")}: </span>{count(v.total)}
-      </span>
-      <span className="receipt-amount"><span className="sr-only">{t("common.charged")}: </span>
-        <span>{v.charge === null ? "—" : money(v.charge - (v.credit?.amount ?? 0n))}</span></span>
-    </summary>
-    {refresh && (diagnostic || v.charge === null || v.basis === "not_sent" || v.status !== "completed") &&
-      <ReceiptDiagnostic event={diagnostic} receipt={v} support={support} refresh={refresh} refreshing={refreshing} />}
-    <dl>
-      <dt className="receipt-reference">{t("usage.requestIdentifier")}</dt>
-      <dd className="receipt-reference"><code>{v.id}</code></dd>
-      <dt>{t("receipt.started")}</dt><dd>{date}</dd>
-      {v.elapsed !== null && <><dt>{t("request.responseTime")}</dt><dd>{formatDuration(v.elapsed)}</dd></>}
-      {v.generation !== null && <><dt>{t("usage.generationSpeed")}</dt><dd>{formatSpeed(v.generation)}</dd></>}
-      <dt>{t("common.apiKey")}</dt><dd><span data-relay-tooltip={apiKey?.prefix ?? reportKeyPrefix(v.keyId)} tabIndex={0}>{apiKey?.name ?? "—"}</span></dd>
-      {v.image ? <><dt>{t("receipt.generatedImages")}</dt><dd>{v.image.count?.toLocaleString(locale) ?? "—"}</dd></> : <>
-        <dt>{t("usage.totalTokens")}</dt><dd>{count(v.total)}{v.quality === "partial" && <> · {t("receipt.partial")}</>}</dd>
-        <dt>{t("usage.inputTokens")}</dt><dd>{count(v.input)}</dd>
-        <dt>{t("usage.cacheRead")}</dt><dd>{count(v.cached)}</dd>
-        <dt>{t("usage.outputTokens")}</dt><dd>{count(v.output)}</dd>
-      </>}
-      <dt>{t("receipt.tariffRevision")}</dt><dd>{v.tariff.toLocaleString(locale)}</dd>
-      <dt>{t("receipt.hold")}</dt><dd>{money(v.hold)}</dd>
-      <dt>{t("common.charged")}</dt><dd>{v.charge === null ? t(accounting[v.accounting]) : money(v.charge)}{v.basis && <> · {t(basis[v.basis])}</>}</dd>
-      {v.credit && <><dt>{t("receipt.credit")}</dt><dd><a className="entry-account-link"
-        href={customerWalletEntryPath(v.credit.id)}>+{money(v.credit.amount)}</a></dd></>}
-    </dl>
-    <div className="receipt-actions">
-      {v.receipt && <a className="entry-account-link" href={customerWalletEntryPath(v.receipt)}>{t("receipt.walletEntry")}</a>}
-      {liveLink && <a className="entry-account-link" href={liveLink}>{t("request.requestDetails")}</a>}
-    </div>
-  </details>;
-}
-
-function ReceiptDiagnostic({ event, receipt, support, refresh, refreshing }: { event: CustomerDiagnostic | null; receipt: Receipt;
-  support: string | undefined; refresh: () => void; refreshing: boolean }) {
-  const { t } = useLocale();
-  const open = receipt.charge === null;
-  const notSent = receipt.basis === "not_sent";
-  const inProgress = receipt.status === "reserved" || receipt.status === "dispatched";
-  const description = event?.summary ?? (notSent ? "diagnostics.publicNotDispatched"
-    : inProgress ? outcomes[receipt.status] : receipt.status === "completed" ? "diagnostics.publicSettling" : "diagnostics.publicUnavailable");
-  const guidance = notSent ? "diagnostics.publicRetryNew"
-    : open && !inProgress && receipt.status !== "completed" ? "diagnostics.publicCheckFirst"
-    : !open && receipt.status === "uncertain" ? "diagnostics.publicStillUnknown" : undefined;
-  const summary = JSON.stringify({
-    api_version: 1, started_at: new Date(receipt.atMs).toISOString(), request_id: receipt.id,
-    ...(event ? { diagnostic_version: event.version, code: event.code } : {}),
-    coverage: event?.coverage ?? "unavailable", execution: receipt.status, accounting: receipt.accounting,
-  }, null, 2);
-  return <div className="receipt-diagnostic">
-    <strong aria-live="polite">{t(description)}</strong>
-    {guidance && <small>{t(guidance)}</small>}
-    <div className="receipt-actions">
-      <button type="button" className="button" aria-disabled={refreshing} onClick={refresh}>
-        {t(refreshing ? "diagnostics.checkingStatus" : "diagnostics.checkStatus")}
-      </button>
-      {!open && !notSent && support && <a className="entry-account-link" href={support} rel="noreferrer">{t("public.policy.support")}</a>}
-      <CopyButton label={t("diagnostics.copySupport")} text={summary} />
-    </div>
-  </div>;
 }

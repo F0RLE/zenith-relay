@@ -1,119 +1,254 @@
 .hosted-app .api-keys-page { min-width: 0; }
-.hosted-app .api-keys-page > .page-heading { justify-content: flex-start; flex-wrap: wrap; gap: 8px 24px; }
-.hosted-app .keys-guide-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 44px;
-  color: var(--secondary);
-  font-size: 13px;
-  text-decoration: underline;
-  text-underline-offset: 4px;
+.hosted-app .relay-page .api-keys-page > .page-heading > h1[data-title-in-sidebar] {
+  position: static; inline-size: auto; block-size: auto; margin: 0; overflow: visible; clip-path: none;
 }
-.hosted-app .keys-guide-link:hover { color: var(--text); }
-.keys-guide-link .relay-icon { width: 14px; height: 14px; }
-.keys-guide-compact { display: none; }
-@media (max-width: 380px) {
-  .hosted-app .api-keys-page > .page-heading:has(> .button) {
-    display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr); column-gap: var(--space-2);
-  }
-  .hosted-app .api-keys-page > .page-heading > h1 { grid-column: 1 / -1; }
-  .hosted-app .api-keys-page > .page-heading:has(> .button) > .button { padding-inline: var(--space-2); }
-  .hosted-app .api-keys-page > .page-heading:has(> .button) > .keys-guide-link { justify-self: end; min-inline-size: 0; }
-  .keys-guide-full { display: none; }
-  .keys-guide-compact { display: inline; overflow-wrap: anywhere; }
-  .keys-guide-link .relay-icon { flex: none; }
+.hosted-app .api-keys-page .own-keys { grid-template-columns: minmax(0, 1fr); }
+.hosted-app .api-keys-page .own-keys-heading {
+  display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; justify-content: flex-end;
 }
+.key-address, .key-address .copy-control button, .keys-guide-link, .key-edit-limit, .key-access {
+  display: inline-flex; gap: 8px; align-items: center; min-width: 0;
+}
+.key-address {
+  margin-inline-end: auto; max-width: 100%; padding-inline: 12px 0; border-radius: var(--radius-control);
+  border: 1px solid var(--border); background: var(--surface); color: var(--secondary); font-size: 12px;
+}
+.key-address > span:first-child { flex: none; }
+.key-address .copy-control button, .key-access, .key-edit-limit, .key-open, .key-switcher button,
+.key-pick-models, .key-model-options button, .key-advanced-toggle {
+  border: 0; background: transparent; color: var(--text); font: inherit; text-align: start; padding: 0; min-height: 40px;
+}
+.key-address .copy-control button { min-height: 38px; padding-inline-end: 12px; gap: 16px; }
+.key-address code { min-width: 0; font-size: 13px; font-weight: 500; }
+.key-address .copy-control input { min-width: 0; width: 100%; }
+.api-keys-page .relay-icon { width: 16px; height: 16px; flex: none; }
+.keys-guide-link, .key-edit-limit { min-height: 40px; font-size: 13px; font-weight: 550; text-decoration: none; }
+.keys-guide-link:not(.button) { color: var(--secondary); gap: 4px; }
+.key-address .relay-icon, .key-access .relay-icon { color: var(--secondary); }
+.api-keys-page .key-note, .key-token { color: var(--secondary); font-size: 13px; font-weight: 400; line-height: 1.5; }
+.hosted-app .key-token { flex-basis: 100%; display: block; font-size: 12px; line-height: 18px; }
+.hosted-app .key-state { font-weight: 450; font-size: 12px; color: var(--secondary); }
+.hosted-app .key-state[data-status="paused"], .api-keys-page time[data-soon] { color: var(--warning); }
+.hosted-app .api-keys-page :is(.key-access, .key-open, .key-edit-limit, .keys-guide-link, .key-pick-models,
+  .key-switcher button, .key-model-options button, .key-address button, .key-advanced-toggle):focus-visible {
+  outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 6px;
+}
+
 .hosted-app .keys-table { width: 100%; table-layout: fixed; border-collapse: collapse; }
-.keys-table .key-col-status { width: 14%; }
-.keys-table .key-col-policy { width: 24%; }
-.keys-table .key-col-lastRequestAt { width: 26%; }
-.keys-table .key-col-actions { width: 64px; }
-.hosted-app .keys-table th { height: 44px; padding: 0 16px; background: var(--subtle); color: var(--secondary); font-size: 12px; font-weight: 550; text-align: start; border-bottom: 1px solid var(--border); }
-.hosted-app .keys-table th:is([aria-sort], .key-policy-sort) { padding: 0; }
-.hosted-app .key-sort, .hosted-app .keys-table .key-policy-sort .option-trigger {
-  display: flex; align-items: center; justify-content: flex-start; gap: 6px; width: 100%; min-height: 44px;
-  padding: 8px 16px; border: 0; border-radius: 0; background: transparent; color: inherit; font: inherit; cursor: pointer;
+.keys-table .key-col-models { width: 19%; }
+.keys-table .key-col-last, .keys-table .key-col-expires { width: 23%; }
+.keys-table .key-col-actions { width: 60px; }
+.hosted-app .keys-table th {
+  height: 44px; padding: 0 16px; color: var(--secondary); background: var(--subtle);
+  font-size: 12px; font-weight: 550; text-align: start; border-bottom: 1px solid var(--border);
 }
-.hosted-app .key-policy-sort .option-menu { display: block; min-width: 0; }
-.hosted-app .key-policy-sort .option-value { flex: none; }
-.hosted-app .key-sort .relay-icon, .hosted-app .key-policy-sort .relay-icon { flex: none; width: 14px; height: 14px; color: var(--muted); }
-.hosted-app .keys-table th:is([aria-sort="ascending"], [aria-sort="descending"]) { color: var(--accent); }
-.hosted-app .key-row > td { height: 72px; padding: 12px 16px; box-sizing: border-box; min-width: 0; border-bottom: 1px solid var(--border); text-align: start; vertical-align: middle; font-size: 13px; line-height: 19px; color: var(--secondary); }
+.hosted-app .key-row > td {
+  height: 78px; padding: 10px 16px; min-width: 0; text-align: start; vertical-align: middle;
+  font-size: 13px; line-height: 20px; color: var(--text); border-bottom: 1px solid var(--border);
+}
 .hosted-app .keys-table > tbody:last-child > tr:last-child > td { border-bottom: 0; }
-.hosted-app .key-identity h2, .hosted-app .key-editor h2, .hosted-app .key-reveal h2 { margin: 0; color: var(--text); font-size: 16px; line-height: 22px; font-weight: 550; overflow-wrap: anywhere; }
-.hosted-app .key-token { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; line-height: 16px; overflow-wrap: anywhere; }
-.hosted-app .key-status .status-badge { white-space: nowrap; }
-.hosted-app .key-status .status-badge[data-status="paused"] {
-  color: var(--warning); background: color-mix(in srgb, var(--warning) 10%, var(--surface));
-}
-.hosted-app .key-status .status-badge:is([data-status="revoked"], [data-status="expired"]) {
-  color: var(--secondary); background: var(--subtle);
-}
-.hosted-app .key-cell-label, .hosted-app .keys-mobile-sort { display: none; }
-.hosted-app .key-inherited { color: var(--muted); }
-.hosted-app .key-policy, .hosted-app .key-last { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.hosted-app .key-policy { display: grid; gap: 2px; }
 .hosted-app .key-row > .key-actions-cell { text-align: end; padding-inline: 4px 12px; }
-.hosted-app .key-actions-cell .resource-menu-trigger { display: inline-flex; align-items: center; justify-content: center; }
-.hosted-app .key-row[data-revoked="true"] h2 { color: var(--secondary); }
-.hosted-app .key-editor-row > td { padding: 16px; background: var(--subtle); border-bottom: 1px solid var(--border); }
-.hosted-app .key-confirmation { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
-.hosted-app .key-editor {
-  min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 16px;
-  padding: 24px; border-radius: 12px; background: var(--subtle); margin: 0 0 24px;
+.hosted-app .key-open, .hosted-app .key-switcher button {
+  display: flex; width: 100%; align-items: baseline; flex-wrap: wrap; gap: 4px 10px;
+  font-size: 15px; font-weight: 550; line-height: 21px; overflow-wrap: anywhere;
 }
-.hosted-app .key-editor > h2 { grid-column: 1 / -1; }
-.hosted-app .key-editor-row .key-editor { margin: 0; padding: 0; border-radius: 0; background: transparent; }
-.hosted-app .key-editor-fields { display: grid; grid-template-columns: minmax(0, 1.5fr) repeat(2, minmax(0, 1fr)); gap: 12px; }
-.hosted-app .key-editor-fields > label { display: grid; align-content: start; gap: 6px; min-width: 0; color: var(--secondary); font-size: 12px; }
-.hosted-app .key-editor-fields input { min-width: 0; width: 100%; min-height: 40px; box-sizing: border-box; padding: 9px 12px; }
-.hosted-app .key-editor-fields .date-control input { padding-right: 44px; }
-.hosted-app .key-editor-fields input[type="number"] { appearance: textfield; }
-.hosted-app .key-editor-fields input::-webkit-inner-spin-button, .hosted-app .key-editor-fields input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
-.hosted-app .key-editor-actions, .hosted-app .key-reveal-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
-.hosted-app .key-editor-actions { justify-content: flex-end; }
-.hosted-app .key-reveal {
-  min-width: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-  gap: var(--space-3) var(--space-4); padding: var(--space-4); border-radius: 12px; background: var(--accent-soft);
+.key-open:disabled, .key-switcher button:disabled { opacity: 1; }
+.key-access { gap: 4px; }
+.key-cell-label { display: none; }
+.api-keys-page time { display: inline-flex; flex-wrap: wrap; gap: 0 6px; font-variant-numeric: tabular-nums; }
+.keys-table time { flex-direction: column; gap: 2px; }
+.keys-table time span + span { font-size: 12px; color: var(--secondary); }
+.key-editor-row > td { padding: 14px 16px; border-bottom: 1px solid var(--border); background: var(--subtle); }
+.key-confirmation, .key-editor-actions, .key-reveal-actions {
+  display: flex; gap: 10px; align-items: center; justify-content: flex-end; flex-wrap: wrap;
 }
-.hosted-app .api-keys-page > .key-reveal { margin-block-end: var(--space-4); }
-.hosted-app .key-reveal p { margin: var(--space-1) 0 0; color: var(--secondary); font-size: 13px; line-height: 18px; }
-.hosted-app .key-reveal p:empty { margin: 0; }
-.hosted-app .key-reveal p[data-copy-confirmation] {
-  position: absolute; inline-size: 1px; block-size: 1px; margin: 0; overflow: hidden; clip-path: inset(50%);
+.key-editor-actions .key-note { margin-inline-end: auto; }
+.key-confirmation p { flex: 1 1 240px; margin: 0; text-wrap: pretty; }
+.hosted-app .key-detail .key-confirmation { margin-block-start: 16px; }
+
+.hosted-app .key-panel { display: grid; grid-template-columns: minmax(210px, 30%) minmax(0, 1fr); align-items: stretch; }
+.key-switcher {
+  display: flex; flex-direction: column; gap: 4px; padding: 10px; border-inline-end: 1px solid var(--border);
+  background: var(--subtle); max-height: min(70vh, 680px); overflow: auto; scrollbar-width: thin;
 }
-.hosted-app .key-reveal p[data-copy-failed] { color: var(--error); }
-@container relay-page (max-width: 760px) {
-  .hosted-app .keys-table, .hosted-app .keys-table tbody { display: block; }
+.hosted-app .key-switcher button { flex: none; font-size: 14px; padding: 12px 14px; border-radius: 8px; }
+.hosted-app .key-switcher button[aria-current] { color: var(--accent); background: var(--accent-soft); }
+.key-detail { min-width: 0; padding: 12px 22px 20px; font-size: 13px; }
+.key-detail-line, .key-detail-head, .key-detail dl > div, .key-reveal {
+  display: flex; align-items: center; justify-content: space-between; gap: 4px 12px;
+}
+.key-detail-line, .key-reveal { flex-wrap: wrap; }
+.key-detail-head { gap: 6px; }
+.hosted-app .key-detail-head h2, .hosted-app .key-reveal h2 { margin: 0 auto 0 0; font-size: 19px; font-weight: 550; line-height: 26px; overflow-wrap: anywhere; }
+.key-detail-head .icon-button { flex: none; border: 0; background: transparent; }
+.key-detail-head .key-state { flex: none; }
+.key-detail > .key-token { display: none; }
+.key-detail dl { display: grid; margin: 12px 0 18px; }
+.key-detail dl > div { min-height: 36px; }
+.key-detail dt, .key-spending, .key-reveal p { color: var(--secondary); }
+.key-detail dd { margin: 0; text-align: end; }
+.key-detail .button { text-decoration: none; }
+.key-detail .key-access { min-height: 36px; }
+.key-spending { border-block: 1px solid var(--border); padding: 6px 0 18px; margin-top: 8px; }
+.key-edit-limit { color: var(--accent); font-weight: 500; }
+.key-amount { display: flex; align-items: baseline; gap: 4px 8px; flex-wrap: wrap; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.key-amount strong { font-size: 23px; line-height: 30px; color: var(--text); font-weight: 550; letter-spacing: -.025em; }
+.key-budget-track { height: 6px; margin-top: 12px; display: flex; background: var(--border); overflow: hidden; border-radius: 4px; }
+.key-budget-track span { flex: none; background: var(--accent); max-width: 100%; }
+.key-budget-track[data-full="true"] span:first-child { background: var(--warning); }
+.key-budget-track span + span { background: color-mix(in srgb, var(--accent) 44%, var(--border)); }
+.key-spending .key-note { margin: 10px 0 0; }
+.key-reveal { gap: 12px 18px; padding-block: 16px; border-block: 1px solid var(--border); }
+.key-editor-row .key-reveal, .key-detail .key-reveal { padding-block: 0; border: 0; }
+.key-detail .key-reveal { margin-block: 16px; }
+.hosted-app .key-reveal h2 { font-size: 16px; }
+.key-reveal p { margin: 4px 0 0; font-size: 13px; }
+.key-reveal p:empty { margin: 0; }
+.key-reveal p[data-copy-failed], .key-dialog [role="alert"] { color: var(--error); }
+
+.hosted-app .request-dialog.key-dialog {
+  width: min(456px, calc(100% - 24px)); max-height: calc(100dvh - 24px);
+  border: 0; border-radius: 16px; scrollbar-width: thin; --key-inset: 24px;
+}
+.hosted-app .key-dialog .dialog-header { padding: 16px 14px 8px var(--key-inset); border-bottom: 0; }
+.hosted-app .key-dialog .dialog-header h2 { text-transform: none; color: var(--text); font-size: 20px; font-weight: 550; letter-spacing: -.02em; }
+.hosted-app .key-dialog .dialog-body {
+  min-width: 0; grid-template-columns: minmax(0, 1fr); padding: 8px var(--key-inset) var(--key-inset); gap: 12px;
+}
+.key-editor:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; gap: 18px; }
+.key-editor .key-name-field { display: grid; gap: 8px; font-weight: 500; }
+.hosted-app .key-name-field input, .hosted-app .key-search input {
+  width: 100%; padding: 10px 12px; min-width: 0; border: 1px solid var(--control-border); font: inherit; font-weight: 400;
+}
+.key-create-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; --key-icon-inset: 11px; }
+.key-create-controls .key-editor-actions { margin-inline-start: auto; }
+.key-editor .key-advanced-toggle {
+  display: inline-flex; align-items: center; gap: 6px;
+  color: var(--secondary); font-size: 13px; font-weight: 500;
+}
+.key-advanced-toggle[aria-expanded="true"] { color: var(--text); }
+.key-advanced-toggle[aria-expanded="true"] .relay-icon { transform: rotate(180deg); }
+/* Show the fields above the footer, but keep Tab from the toggle going to the date. */
+.key-settings { order: -1; }
+.key-settings, .key-advanced-preview { flex-basis: 100%; min-width: 0; }
+.key-advanced-preview {
+  display: flex; flex-wrap: wrap; gap: 2px 14px; overflow-wrap: anywhere; color: var(--secondary);
+  font-size: 12px; font-weight: 400; line-height: 18px; font-variant-numeric: tabular-nums;
+}
+.hosted-app .key-settings :is(.key-setting, .date-field) {
+  display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) minmax(0, 56%); gap: 6px 10px;
+  min-height: 52px; width: 100%; padding-block: 4px; color: var(--text); font-size: 13px; font-weight: 450;
+}
+.key-settings > * + * { border-block-start: 1px solid var(--border); }
+.key-limit-input, .key-pick-models span { display: flex; align-items: center; justify-content: flex-end; gap: 6px; text-align: end; }
+.key-limit-input :is(span, .relay-icon) { color: var(--secondary); font-size: 12px; margin-inline-end: 4px; }
+.key-limit-input label { display: flex; align-items: center; align-self: stretch; cursor: text; }
+.key-settings .key-limit-input input:placeholder-shown:not(:focus) + label span,
+.key-limit-input input:not(:placeholder-shown) + label .relay-icon, .key-limit-input input:focus + label .relay-icon { display: none; }
+.key-limit-input .relay-icon { pointer-events: none; }
+.key-pick-models span { overflow-wrap: anywhere; }
+.key-pick-models .relay-icon { color: var(--secondary); }
+.key-settings .key-setting .relay-icon { margin-inline: var(--key-icon-inset); }
+.hosted-app .key-settings :is(.key-limit-input, .date-control) input {
+  width: 100%; min-width: 0; padding-block: 8px; padding-inline-start: 2px; text-align: end; font-variant-numeric: tabular-nums;
+  border: 1px solid transparent; background: transparent; font-weight: 450;
+}
+.hosted-app .key-settings .key-limit-input input { padding-inline-end: 2px; }
+.hosted-app .request-dialog.key-limit-dialog { max-width: 380px; }
+.key-limit-dialog .dialog-heading { min-width: 0; }
+.hosted-app .key-limit-dialog .dialog-subtitle {
+  margin: 3px 0 0; color: var(--secondary); font-size: 13px; line-height: 20px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.key-limit-dialog .key-setting { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.key-limit-dialog .key-limit-input { position: relative; }
+.hosted-app .key-limit-dialog .key-limit-input input {
+  min-width: 0; width: 100%; min-height: 44px; padding: 10px 56px 10px 12px; font-size: 16px;
+  border: 1px solid var(--control-border); font-variant-numeric: tabular-nums;
+}
+.key-limit-dialog .key-limit-input label { position: absolute; inset-block: 0; inset-inline-end: 8px; }
+.hosted-app .key-editor input::placeholder { color: var(--secondary); opacity: 1; }
+.hosted-app .key-editor input:focus { border-color: var(--accent); }
+.hosted-app .key-settings .key-limit-input input:focus { padding-inline-end: 10px; }
+.hosted-app .key-editor .key-setting:has(.key-limit-input) { cursor: text; }
+.hosted-app .key-editor input[aria-invalid="true"] { border-color: var(--error); }
+.key-setting small, .key-editor .date-error { grid-column: 1/-1; padding-block-end: 8px; }
+.key-editor-actions .quiet-button { border-color: transparent; }
+.key-search { position: relative; }
+.key-search .relay-icon { position: absolute; inset: 50% auto auto 12px; transform: translateY(-50%); color: var(--secondary); }
+.hosted-app .key-search input { padding-inline-start: 36px; }
+.key-model-options { max-height: min(42dvh, 342px); overflow: auto; scrollbar-width: thin; }
+.key-model-options button {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px;
+  width: 100%; border-radius: 6px; overflow-wrap: anywhere;
+}
+.key-model-options button[aria-pressed] { font-weight: 550; }
+.key-model-options .relay-icon { color: var(--accent); }
+@media (hover: hover) {
+  .key-address:has(button:hover), .key-switcher button:not([aria-current]):hover, .key-model-options button:hover { background: var(--accent-soft); }
+  .api-keys-page :is(.key-open, .key-access, .keys-guide-link, .key-pick-models, .key-advanced-toggle):not(:disabled):hover { color: var(--accent); }
+  .key-edit-limit:hover { text-decoration: underline; text-underline-offset: 3px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .key-advanced-toggle .relay-icon { transition: transform var(--motion-toggle) ease-out; }
+  .key-detail { animation: open-key 180ms cubic-bezier(.18,.82,.24,1); }
+  @keyframes open-key { from { opacity: .45; transform: translateX(6px); } }
+}
+@container relay-page (max-width: 705px) {
+  .key-address { flex-basis: 100%; margin: 0; }
+  .key-address .copy-control, .key-address button { flex: 1; justify-content: space-between; }
+  .hosted-app .api-keys-page .own-keys-heading { justify-content: space-between; column-gap: 8px; }
+  .hosted-app .keys-table, .hosted-app .keys-table tbody, .key-editor-row, .key-editor-row > td { display: block; }
   .hosted-app .keys-table colgroup, .hosted-app .keys-table thead { display: none; }
-  .hosted-app .keys-mobile-sort { display: flex; justify-content: flex-end; padding: 0 8px; background: var(--subtle); border-bottom: 1px solid var(--border); }
-  .hosted-app .keys-mobile-sort .option-menu { min-width: 0; max-width: 100%; }
-  .hosted-app .keys-mobile-sort .option-trigger { min-height: 40px; max-width: 100%; background: transparent; border-color: transparent; color: var(--secondary); font-size: 12px; }
-  .hosted-app .key-row { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)) auto; grid-template-areas: "name status actions" "policy last last"; align-items: start; gap: 10px 12px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+  .hosted-app .key-row {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+    grid-template-areas: "name name actions" "models models models" "last expiry expiry";
+    gap: 6px 10px; padding: 14px 16px; border-bottom: 1px solid var(--border);
+  }
   .hosted-app .keys-table > tbody:last-child > .key-row:last-child { border-bottom: 0; }
   .hosted-app .key-row > td, .hosted-app .key-row > .key-actions-cell { height: auto; padding: 0; border: 0; }
-  .hosted-app .key-identity { grid-area: name; align-self: center; }
-  .hosted-app .key-status { grid-area: status; align-self: center; justify-self: end; }
-  .hosted-app .key-policy-cell { grid-area: policy; }
-  .hosted-app .key-last { grid-area: last; }
-  .hosted-app .key-actions-cell { grid-area: actions; align-self: center; }
-  .hosted-app .key-cell-label { display: block; color: var(--muted); font-size: 12px; line-height: 18px; margin-bottom: 2px; }
-  .hosted-app .key-editor-row, .hosted-app .key-editor-row > td { display: block; }
-  .hosted-app .key-editor { grid-template-columns: minmax(0, 1fr); }
+  .key-identity { grid-area: name; }
+  .key-actions-cell { grid-area: actions; }
+  .key-models { grid-area: models; display: flex; align-items: center; justify-content: space-between; }
+  .key-last { grid-area: last; }
+  .key-expiry { grid-area: expiry; }
+  .key-cell-label { display: block; color: var(--secondary); font-size: 12px; line-height: 18px; margin-bottom: 2px; }
+  .hosted-app .key-panel { grid-template-columns: minmax(0, 1fr); }
+  .key-switcher { display: none; }
+  .key-detail { padding: 10px 16px 16px; }
+  .key-detail > .key-token { display: block; }
+  .key-detail dl > div { gap: 12px; }
+  .key-detail time { justify-content: flex-end; }
 }
-@container relay-page (max-width: 500px) {
-  .hosted-app .key-row { grid-template-columns: minmax(0,1.2fr) minmax(0,.8fr) auto; column-gap: 8px; }
-  .hosted-app .key-editor { padding: 20px 16px; }
-  .hosted-app .key-editor-fields { grid-template-columns: minmax(0,1fr); }
-  .hosted-app .key-editor-actions { justify-content: flex-start; }
+@container relay-page (max-width: 390px) {
+  .key-address > span:first-child { display: none; }
+  .hosted-app .key-row { grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "name actions" "models models" "last last" "expiry expiry"; }
+  .hosted-app .key-row :is(.key-expiry, .key-last) { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+  .key-row .key-cell-label { flex: none; }
+  .key-row time { text-align: end; }
+  .hosted-app .api-keys-page :is(.own-keys-heading, .key-detail-line, .key-confirmation, .key-reveal) .button { padding-inline: 9px; gap: 6px; }
+  .key-detail-line { gap: 4px 8px; }
+  .key-detail-head { flex-wrap: wrap; }
+  .key-detail-head h2 { max-width: calc(100% - 96px); }
+  .key-detail-head .key-state { order: 1; flex-basis: 100%; }
+  .key-row time { gap: 0; }
+  .key-row .key-note { font-size: 12px; }
+  .key-detail dl > div { min-height: 44px; }
+  .key-detail dt { flex: 0 0 42%; }
+  .key-spending .key-detail-line { margin-bottom: 4px; }
+  .key-detail .key-edit-limit { width: 44px; min-height: 44px; justify-content: center; }
+  .key-detail .key-edit-limit span {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%);
+  }
+}
+@media (width < 640px) {
+  .key-create-controls { row-gap: 8px; }
+  .key-editor .key-advanced-toggle { flex-basis: 100%; justify-content: space-between; padding-inline-end: var(--key-icon-inset); }
 }
 @media (max-width: 639px), (pointer: coarse) {
-  .hosted-app .keys-mobile-sort .option-trigger, .hosted-app .key-confirmation .button, .hosted-app .key-editor-fields input,
-  .hosted-app .key-reveal-actions .button { min-height: 44px; }
-  .hosted-app .key-editor-fields .date-control input { padding-right: 48px; }
+  .hosted-app .request-dialog.key-dialog { --key-inset: 16px; }
+  .key-create-controls { --key-icon-inset: 13px; }
+  .hosted-app .api-keys-page :is(.button, .icon-button, .key-access, .key-model-options button, .keys-guide-link,
+    .key-address button, .key-editor input, .key-edit-limit, .key-advanced-toggle, .date-toggle) { min-height: 44px; }
 }
-@media (hover: hover) and (pointer: fine) {
-  .hosted-app .key-sort:hover, .hosted-app .keys-table .key-policy-sort .option-trigger:is(:hover, :focus-visible, [aria-expanded="true"]) { color: var(--accent); background: var(--accent-soft); }
-}
-.hosted-app .keys-unavailable { padding: 48px 24px; color: var(--secondary); text-align: center; line-height: 1.7; }

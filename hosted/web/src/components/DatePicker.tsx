@@ -1,14 +1,16 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
-import { observeOverlayPosition } from "../../../../shared/frontend/observeOverlayPosition";
+import { observeOverlayPosition } from "@shared/ui/observeOverlayPosition";
 import { Calendar, ChevronDown, ChevronLeft, ChevronRight, ChevronUp } from "./Icons";
 import { calendarDate, calendarDays, calendarWeekStart, displayCalendarDate, moveCalendarDays, moveCalendarMonths, parseCalendarInput, todayCalendarISO } from "./calendar-date";
 import { useLocale } from "../i18n/LocaleProvider";
 import { observeOutsideInteraction } from "./observeOutsideInteraction";
 import "./date-picker.css";
 
-export function DatePicker({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
+export function DatePicker({ label, value, disabled = false, onChange, placeholder }: {
+  label: string; value: string; disabled?: boolean; onChange: (value: string) => void; placeholder?: string;
+}) {
   const { t, locale } = useLocale();
   const previousLocale = useRef(locale);
   const monthLabel = new Intl.DateTimeFormat(locale, { month: "long", year: "numeric", timeZone: "UTC" });
@@ -26,7 +28,8 @@ export function DatePicker({ label, value, onChange }: { label: string; value: s
   const focusDay = useRef(false);
   const [text, setText] = useState(displayCalendarDate(value, locale));
   const [invalid, setInvalid] = useState(false);
-  const [open, setOpen] = useState(false);
+  const [calendarOpen, setOpen] = useState(false);
+  const open = calendarOpen && !disabled;
   const [view, setView] = useState<"days" | "months" | "years">("days");
   const [active, setActive] = useState(value || todayCalendarISO());
   const today = todayCalendarISO();
@@ -217,7 +220,7 @@ export function DatePicker({ label, value, onChange }: { label: string; value: s
     <div className="date-control" ref={field} onKeyDown={event => {
       if (event.key === "Escape" && open) { event.preventDefault(); event.stopPropagation(); close(true); }
     }}>
-      <input id={id} ref={input} type="text" inputMode="numeric" autoComplete="off" placeholder={t("calendar.inputFormat")} value={text}
+      <input id={id} ref={input} type="text" inputMode="numeric" autoComplete="off" disabled={disabled} placeholder={placeholder ?? t("calendar.inputFormat")} value={text}
         aria-invalid={invalid || undefined} aria-describedby={invalid ? `${id}-error` : undefined}
         onChange={event => {
           const draft = event.target.value, parsed = parseCalendarInput(draft, locale);
@@ -234,10 +237,10 @@ export function DatePicker({ label, value, onChange }: { label: string; value: s
         onKeyDown={event => {
           if (event.key === "ArrowDown") { event.preventDefault(); show(); }
         }} />
-      <button ref={trigger} type="button" className="date-toggle" aria-label={t("calendar.open", { label })} aria-haspopup="dialog"
+      <button ref={trigger} type="button" className="date-toggle" disabled={disabled} aria-label={t("calendar.open", { label })} aria-haspopup="dialog"
         aria-expanded={open} aria-controls={open ? `${id}-calendar` : undefined} onClick={() => open ? close() : show()}><Calendar /></button>
     </div>
     {invalid && <span className="date-error" id={`${id}-error`} role="alert">{invalidDateMessage}</span>}
-    {popup && createPortal(popup, field.current?.closest(".relay-app") ?? document.body)}
+    {popup && createPortal(popup, field.current?.closest("dialog, .relay-app") ?? document.body)}
   </div>;
 }

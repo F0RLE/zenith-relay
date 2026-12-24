@@ -1,5 +1,6 @@
 import { useId } from "react";
-import { OptionMenu } from "../../components/OptionMenu";
+import { OptionMenu } from "@/components/OptionMenu";
+import "./models.css";
 
 type Choice = { value: string; label: string; shortLabel?: string };
 

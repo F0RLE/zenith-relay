@@ -1,6 +1,6 @@
 import type { MouseEvent } from "react";
-import { useLocale } from "../../i18n/LocaleProvider";
-import type { MessageKey, MessageParams } from "../../i18n/types";
+import { useLocale } from "@/i18n/LocaleProvider";
+import type { MessageKey, MessageParams } from "@/i18n/types";
 import { docsHref, type DocsSection } from "./docsLinks";
 import { docsTerms, isDocsTerm, type DocsTerm } from "./docsReferences";
 

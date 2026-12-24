@@ -1,48 +1,32 @@
-import { componentTokens, componentTotal, tokenTotal } from "./model";
-import type { ComponentId, RequestRecord } from "./model";
-import { useLocale } from "../../i18n/LocaleProvider";
-import { useFormatters } from "../../i18n/format";
+import { RequestLedger, RequestTokenLine } from "@shared/usage/RequestLedger";
+import { uncachedInputTokens } from "@shared/usage/usageMath";
+import { useLocale } from "@/i18n/LocaleProvider";
+import { useFormatters } from "@/i18n/format";
+import type { UsageReceipt } from "./receipt";
 
-export function RequestTokens({ record }: { record: RequestRecord }) {
-  const { tokens, billing } = record;
-  const quantities = componentTokens(tokens);
-  const sum = componentTotal(billing.components);
-  const mismatch = sum !== null && billing.postedMicroUsd !== null && sum !== billing.postedMicroUsd;
-  return <RequestTokenLedger counts={{ ...quantities, total: tokenTotal(tokens), inputTotal: tokens.input, reasoning: tokens.reasoning,
-    visible: tokens.output === null || tokens.reasoning === null ? null : tokens.output - tokens.reasoning }}
-    costs={{ ...billing.components, inputTotal: componentTotal({ ...billing.components, output: 0n }) }} mismatch={mismatch} />;
-}
-
-type TokenCount = number | bigint | null;
-
-export function RequestTokenLedger({ counts, costs, mismatch = false }: {
-  counts: Record<ComponentId | "total" | "inputTotal" | "reasoning" | "visible", TokenCount>;
-  costs?: Record<ComponentId | "inputTotal", bigint | null>;
-  mismatch?: boolean;
-}) {
+export function RequestTokens({ receipt, cacheWrite }: { receipt: UsageReceipt; cacheWrite: bigint | null }) {
   const { t } = useLocale();
-  const { formatInteger, formatUsd } = useFormatters();
-  const chargeLine = (id: ComponentId, label: string) => <div className="token-row" key={id}>
-    <dt>{label}</dt><dd>{formatInteger(counts[id])}</dd>
-    <dd className="token-charge" aria-label={t("request.componentCost", { label })}>{formatUsd(costs?.[id] ?? null)}</dd>
-  </div>;
-
-  return <section className="request-token-details" aria-label={t("common.tokens")}>
-    <div className="request-token-header">
-      <dl className="request-token-total"><div><dt>{t("usage.totalTokens")}</dt><dd>{formatInteger(counts.total)}</dd></div></dl>
-      <span aria-hidden="true">{t("request.quantity")}</span><span aria-hidden="true">{t("request.cost")}</span>
-    </div>
-    <div className="token-grid">
-      <dl className="token-group">
-        <div className="token-heading"><dt>{t("usage.inputTokens")}</dt><dd>{formatInteger(counts.inputTotal)}</dd><dd className="token-charge">{formatUsd(costs?.inputTotal ?? null)}</dd></div>
-        {chargeLine("input", t("request.standardInput"))}{chargeLine("cacheRead", t("request.readFromCache"))}{chargeLine("cacheWrite", t("request.writtenToCache"))}
-      </dl>
-      <dl className="token-group">
-        <div className="token-heading"><dt>{t("usage.outputTokens")}</dt><dd>{formatInteger(counts.output)}</dd><dd className="token-charge">{formatUsd(costs?.output ?? null)}</dd></div>
-        <div className="token-row"><dt>{t("request.visibleOutput")}</dt><dd>{formatInteger(counts.visible)}</dd><dd className="token-included">{costs ? t("request.included") : "—"}</dd></div>
-        <div className="token-row"><dt>{t("request.reasoning")}</dt><dd>{formatInteger(counts.reasoning)}</dd><dd className="token-included">{costs ? t("request.included") : "—"}</dd></div>
-      </dl>
-    </div>
-    {mismatch && <p role="alert" className="error-note">{t("request.costMismatch")}</p>}
+  const { formatInteger } = useFormatters();
+  const { image, input, output, total, cached, quality } = receipt;
+  if (image) return <section className="request-image-count" aria-label={t("receipt.generatedImages")}>
+    <span>{t("receipt.generatedImages")}</span><strong>{formatInteger(image.count)}</strong>
   </section>;
+  if (quality === "unknown") return receipt.status === "completed"
+    ? <p className="receipt-usage-note">{t("request.tokensUnknown")}</p> : null;
+
+  const ordinary = uncachedInputTokens(input, cached, cacheWrite);
+  return <div className="receipt-usage">
+    <RequestLedger caption={t("common.tokens")} category={t("common.tokens")} quantity={t("request.quantity")}
+      input={input} output={output} count={total}
+      total={{ label: t("usage.totalTokens"), count: formatInteger(total) }}>
+      <tbody>
+        <RequestTokenLine group label={t("usage.inputTokens")} count={formatInteger(input)} />
+        {ordinary != null && <RequestTokenLine label={t("request.standardInput")} count={formatInteger(ordinary)} />}
+        {cached != null && <RequestTokenLine label={t("request.readFromCache")} count={formatInteger(cached)} />}
+        {cacheWrite != null && <RequestTokenLine label={t("request.writtenToCache")} count={formatInteger(cacheWrite)} />}
+      </tbody>
+      <tbody><RequestTokenLine group label={t("usage.outputTokens")} count={formatInteger(output)} /></tbody>
+    </RequestLedger>
+    {quality === "partial" && <small className="receipt-usage-note">{t("receipt.partial")}</small>}
+  </div>;
 }

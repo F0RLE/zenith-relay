@@ -10,7 +10,7 @@ type Direction = -1 | 1;
 type Stop = { section: HTMLElement; content: HTMLElement };
 type Turn = { from: Stop; to: Stop; direction: Direction };
 
-export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, signingIn: boolean) {
+export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, signingIn: boolean, showPricing: boolean) {
   useEffect(() => {
     const root = landing.current;
     const header = root?.querySelector(".landing-header");
@@ -40,6 +40,13 @@ export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, sign
     let wheel: { last: number; direction: Direction; distance: number; turn: Turn | undefined; handled: boolean } | undefined;
     let finger: { x: number; y: number; mode: "undecided" | "native" | "held"; turn?: Turn; distance: number } | undefined;
     let reading: { stop: Stop; direction: Direction } | undefined;
+    let guideDrag: { min: number; max: number; y: number; time: number; velocity: number } | undefined;
+    let glide = 0;
+    function stopGuide() {
+      cancelAnimationFrame(glide);
+      glide = 0;
+      guideDrag = undefined;
+    }
 
     function resetMotion() {
       cancelAnimationFrame(frame);
@@ -50,6 +57,7 @@ export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, sign
 
     function reset() {
       resetMotion();
+      stopGuide();
       wheel = finger = undefined;
       reading = undefined;
     }
@@ -108,7 +116,8 @@ export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, sign
       const enterTime = 264;
       const duration = exitTime + enterTime;
       const availableHeight = viewportHeight() - header!.getBoundingClientRect().height;
-      const continuous = [from, to].some(stop => stop.section.getBoundingClientRect().height < availableHeight - edgeTolerance);
+      const continuous = matchMedia("(max-width: 700px), (pointer: coarse)").matches ||
+        [from, to].some(stop => stop.section.getBoundingClientRect().height < availableHeight - edgeTolerance);
       const shift = direction * 12;
       const offset = (stop: Stop, y: number) => stop.content.classList.contains("landing-connection-stage")
         ? "none" : `translateY(${y}px)`;
@@ -163,6 +172,7 @@ export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, sign
 
     const zoomed = () => (visualViewport?.scale ?? 1) > 1;
     const dialogOpen = () => root.querySelector("dialog[open]") !== null;
+    const insideListbox = (target: EventTarget | null) => target instanceof Element && target.closest('[role="listbox"]');
 
     // Keep native touch momentum inside the current reading stop, even after lift-off.
     window.addEventListener("scroll", () => {
@@ -173,7 +183,7 @@ export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, sign
         window.scrollTo({ top: Math.round(limit), behavior: "instant" });
     }, passive);
     for (const event of ["pointerdown", "keydown", "wheel", "focusin"]) {
-      window.addEventListener(event, () => { reading = undefined; }, { ...passive, capture: true });
+      window.addEventListener(event, () => { reading = undefined; stopGuide(); }, { ...passive, capture: true });
     }
 
     root.addEventListener("mousedown", event => {
@@ -182,7 +192,7 @@ export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, sign
     }, active);
 
     root.addEventListener("wheel", event => {
-      if (event.defaultPrevented || !event.cancelable || event.ctrlKey || event.shiftKey || zoomed() || dialogOpen()) return;
+      if (event.defaultPrevented || !event.cancelable || event.ctrlKey || event.shiftKey || zoomed() || dialogOpen() || insideListbox(event.target)) return;
       const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? innerHeight : 1;
       const delta = event.deltaY * scale;
       const now = event.timeStamp;
@@ -228,8 +238,9 @@ export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, sign
     }, active);
 
     root.addEventListener("touchstart", event => {
+      stopGuide();
       reading = undefined;
-      if (event.touches.length !== 1 || zoomed() || dialogOpen()) {
+      if (event.touches.length !== 1 || zoomed() || dialogOpen() || insideListbox(event.target)) {
         finger = undefined;
         return;
       }
@@ -238,7 +249,8 @@ export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, sign
       finger = { x: touch.clientX, y: touch.clientY, mode: "undecided", distance: 0 };
     }, passive);
     root.addEventListener("touchmove", event => {
-      if (!finger || finger.mode === "native" || event.touches.length !== 1 || zoomed()) return;
+      if (event.touches.length !== 1 || zoomed()) { stopGuide(); finger = undefined; return; }
+      if (!finger || finger.mode === "native") return;
       const touch = event.touches[0]!;
       const dy = finger.y - touch.clientY;
       if (finger.mode === "undecided") {
@@ -251,22 +263,50 @@ export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, sign
         if (!frame && !turn) {
           const stop = stops.find(stop => scrollY >= edge(stop, 1) - edgeTolerance &&
             scrollY <= readingEnd(stop) + edgeTolerance);
-          if (stop && stop !== stops.at(direction > 0 ? -1 : 0)) reading = { stop, direction };
-          finger.mode = "native";
-          return;
+          if (stop?.section.id === "connection" && event.cancelable && readingEnd(stop) > edge(stop, 1) + edgeTolerance) {
+            // Bound the movement before paint. Correcting a native fling in a scroll
+            // listener lets the compositor show the overshoot for one frame.
+            guideDrag = { min: edge(stop, 1), max: clampScroll(Infinity), y: finger.y, time: event.timeStamp, velocity: 0 };
+            finger.mode = "held";
+          } else {
+            if (stop && stop !== stops.at(direction > 0 ? -1 : 0)) reading = { stop, direction };
+            finger.mode = "native";
+            return;
+          }
         }
         if (!event.cancelable) { finger.mode = "native"; return; }
         finger.mode = "held";
         if (turn) finger.turn = turn;
       }
       event.preventDefault();
+      if (guideDrag) {
+        const delta = guideDrag.y - touch.clientY;
+        guideDrag.velocity = Math.max(-3, Math.min(3, delta / Math.max(12, event.timeStamp - guideDrag.time)));
+        guideDrag.y = touch.clientY;
+        guideDrag.time = event.timeStamp;
+        window.scrollTo({ top: Math.max(guideDrag.min, Math.min(guideDrag.max, scrollY + delta)), behavior: "instant" });
+      }
       if (finger.turn) finger.distance = dy * finger.turn.direction;
     }, active);
-    root.addEventListener("touchend", () => {
+    root.addEventListener("touchend", event => {
+      const drag = guideDrag;
+      guideDrag = undefined;
+      if (drag && !reduced.matches && event.timeStamp - drag.time < 90 && Math.abs(drag.velocity) > .12) {
+        const { min, max, velocity } = drag;
+        const start = scrollY;
+        const begin = performance.now();
+        function coast(now: number) {
+          const elapsed = Math.max(0, now - begin);
+          const pos = start + velocity * 165 * (1 - Math.exp(-elapsed / 165));
+          window.scrollTo({ top: Math.max(min, Math.min(max, pos)), behavior: "instant" });
+          glide = pos > min && pos < max && elapsed < 700 ? requestAnimationFrame(coast) : 0;
+        }
+        glide = requestAnimationFrame(coast);
+      }
       if (finger?.turn && finger.distance >= swipeIntent) turnPage(finger.turn);
       finger = undefined;
     }, passive);
-    root.addEventListener("touchcancel", () => { finger = undefined; }, passive);
+    root.addEventListener("touchcancel", () => { finger = undefined; stopGuide(); }, passive);
 
     window.addEventListener("keydown", event => {
       if (dialogOpen()) return;
@@ -321,5 +361,5 @@ export function useLandingScroll(landing: RefObject<HTMLDivElement | null>, sign
       events.abort();
       reset();
     };
-  }, [landing, signingIn]);
+  }, [landing, signingIn, showPricing]);
 }

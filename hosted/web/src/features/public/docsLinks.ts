@@ -3,8 +3,9 @@ export const textDocsGroups = [
   { label: "docs.group.reference", topics: [
     { label: "docs.group.models", sections: ["models"] },
     { label: "docs.group.responses", sections: ["responses", "streaming", "websocket", "responsesCount"] },
+    "chatCompletions",
     { label: "docs.group.messages", sections: ["messages", "messagesSse", "messagesCount", "messagesCache", "messagesThreads"] },
-    { label: "docs.group.gemini", sections: ["gemini", "geminiSse", "geminiCount", "geminiCache"] },
+    { label: "docs.group.gemini", sections: ["gemini", "geminiSse", "geminiInteractions", "geminiCount", "geminiCache"] },
     "status",
   ] },
   { label: "docs.group.behavior", topics: ["limits", "billing", "errors", "retries"] },

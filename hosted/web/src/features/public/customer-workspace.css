@@ -1,5 +1,6 @@
 .hosted-app[data-workspace="customer"] .hosted-balance:focus-visible { border-color: var(--accent); }
-.hosted-app .customer-workspace-error { color: var(--error); margin-block: 12px; }
-.hosted-app .wallet-history-amount { text-align: end; font-variant-numeric: tabular-nums; }
+.hosted-app .wallet-receipt-amount { text-align: end; font-variant-numeric: tabular-nums; }
+.hosted-app .billing-layout .wallet-receipt > header { grid-template-columns: minmax(0, 1fr) auto; }
+.wallet-receipt-content { padding: 0 var(--space-4) var(--space-4); }
 .customer-workspace-maintenance { margin:0 0 16px; padding:10px 14px; border:1px solid var(--border);
   border-radius:12px; background:var(--surface); color:var(--secondary); font-size:13px; overflow-wrap:anywhere; }

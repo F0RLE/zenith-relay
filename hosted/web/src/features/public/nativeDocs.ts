@@ -1,7 +1,7 @@
-import type { MessageKey } from "../../i18n/types";
+import type { MessageKey } from "@/i18n/types";
 import { exampleModel } from "../connection/examples";
-import { endpoints, geminiSsePath, requestId, requestIdHeader, responseHeaders, type ExampleOutput, type Field } from "./docsContent";
-import type { DocsSection } from "./docsLinks";
+import { bearerHeader, docOperations, endpoints, geminiSsePath, requestId, requestIdHeader, responseHeaders, type ExampleOutput, type Field } from "./docsContent";
+import { isImageDocs, type DocsSection } from "./docsLinks";
 import { anthropicVersion, nativePythonExample, type NativeProtocol } from "./nativePythonDocs";
 
 const threadsBeta = "message-threads-2026-08-12";
@@ -10,8 +10,9 @@ const commonHeaders: readonly Field[] = [
   ["Content-Type: application/json", "docs.native.contentType"],
   ["Idempotency-Key", "docs.field.idempotency"],
 ];
+const requestIdField: Field = ["X-Request-Id", "docs.field.responseRequestId"];
 const commonResult: readonly Field[] = [
-  ["X-Request-Id", "docs.field.responseRequestId"],
+  requestIdField,
   ["error.message", "docs.native.error"],
 ];
 const claudeRequestId: Field = ["request-id", "docs.native.claudeRequestId"];
@@ -338,7 +339,7 @@ export function nativeResponseExample(protocol: NativeProtocol, stream: boolean)
 }
 
 type NativeSample = {
-  format: "cURL" | "Node.js";
+  format: "curl" | "node";
   code: string;
   response: ExampleOutput;
   label?: MessageKey;
@@ -346,6 +347,7 @@ type NativeSample = {
 };
 type NativeReference = {
   endpoint?: { method: "POST"; path: string };
+  alternatePaths?: readonly string[];
   details: readonly (readonly [MessageKey, readonly Field[]])[];
   sample: (base: string) => NativeSample;
   python?: (base: string) => string;
@@ -377,7 +379,7 @@ function generationReference(protocol: NativeProtocol, stream = false): NativeRe
       ]],
     ],
     sample: base => ({
-      format: "cURL",
+      format: "curl",
       code: nativeRequestExample(base, protocol, stream),
       response: nativeResponseExample(protocol, stream),
       ...(stream ? { failure: messages ? messagesStreamFailure : geminiStreamFailure } : {}),
@@ -429,7 +431,7 @@ function countReference(protocol: NativeProtocol | "responses"): NativeReference
         : messages ? { model, messages: [{ role: "user", content: "Hello" }] }
         : { contents: [{ role: "user", parts: [{ text: "Hello" }] }] };
       return {
-        format: "cURL",
+        format: "curl",
         code: [`curl${messages ? " --include" : ""} -sS '${url}'`, ...auth, "-H 'Content-Type: application/json'", `--data '${json(body)}'`].join(" \\\n  "),
         response: {
           ...(messages ? { headers: `request-id: ${requestId}` } : {}),
@@ -441,8 +443,42 @@ function countReference(protocol: NativeProtocol | "responses"): NativeReference
   };
 }
 
+function historyExample(base: string, operation: "chatCompletions" | "geminiInteractions"): NativeSample {
+  const chat = operation === "chatCompletions";
+  const url = new URL(endpoints[operation].path, base).href;
+  const auth = chat ? "Authorization: Bearer" : "x-goog-api-key:";
+  const body = chat
+    ? { model: exampleModel, messages: [{ role: "user", content: "Reply OK." }], max_completion_tokens: 256 }
+    : { model: exampleModel, input: "Reply OK.", generation_config: { max_output_tokens: 256 }, store: false };
+  return {
+    format: "curl",
+    code: [`curl --include -sS '${url}'`, `-H "${auth} \${RELAY_API_KEY:?}"`,
+      "-H 'Content-Type: application/json'", `--data '${json(body)}'`].join(" \\\n  "),
+    response: { headers: requestIdHeader, body: json(chat ? {
+      id: "chatcmpl_example", object: "chat.completion", model: "example-chat",
+      choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 8, completion_tokens: 2, total_tokens: 10 },
+    } : {
+      id: "interaction_example", object: "interaction", model: "example-interactions", status: "completed",
+      steps: [{ type: "model_output", content: [{ type: "text", text: "OK" }] }],
+      usage: { total_input_tokens: 8, total_output_tokens: 2, total_tokens: 10 },
+    }) },
+  };
+}
+
 export const nativeReferences: Partial<Record<DocsSection, NativeReference>> = {
   responsesCount: countReference("responses"),
+  chatCompletions: {
+    details: [
+      ["docs.headers", [bearerHeader, ...commonHeaders]],
+      ["docs.parameters", [
+        ["model", "docs.param.model"], ["messages", "docs.native.chatHistory"],
+        ["max_completion_tokens", "docs.native.chatLimit"], ["stream", "docs.param.stream"],
+      ]],
+      ["docs.result", [["choices[0].message.content", "docs.native.chatReply"], requestIdField]],
+    ],
+    sample: base => historyExample(base, "chatCompletions"),
+  },
   messages: generationReference("messages"),
   messagesSse: generationReference("messages", true),
   messagesCount: countReference("messages"),
@@ -457,23 +493,41 @@ export const nativeReferences: Partial<Record<DocsSection, NativeReference>> = {
       ["docs.native.claudeUsage", messagesCacheFields],
     ],
     sample: base => ({
-      format: "Node.js", code: messagesCacheExample(base), response: messagesCacheUsageExample,
+      format: "node", code: messagesCacheExample(base), response: messagesCacheUsageExample,
       label: "docs.native.claudeCacheOutput",
     }),
   },
   messagesThreads: {
     endpoint: { method: "POST", path: messageThreadPath },
     details: [["docs.parameters", messageThreadFields], ["docs.errorHttp", messageThreadErrors]],
-    sample: base => ({ format: "Node.js", code: messageThreadExample(base), response: messageThreadReply }),
+    sample: base => ({ format: "node", code: messageThreadExample(base), response: messageThreadReply }),
   },
   gemini: generationReference("gemini"),
+  geminiInteractions: {
+    alternatePaths: [endpoints.geminiBetaInteractions.path],
+    details: [
+      ["docs.headers", nativeDocs.gemini.headers],
+      ["docs.parameters", [
+        ["model", "docs.param.model"], ["input", "docs.native.interactionHistory"],
+        ["generation_config.max_output_tokens", "docs.native.interactionLimit"], ["stream", "docs.param.stream"],
+      ]],
+      ["docs.result", [["steps[].content", "docs.native.interactionReply"], requestIdField]],
+    ],
+    sample: base => historyExample(base, "geminiInteractions"),
+  },
   geminiSse: generationReference("gemini", true),
   geminiCount: countReference("gemini"),
   geminiCache: {
+    alternatePaths: geminiCacheFields.map(([operation]) => operation),
     details: [
       ["docs.operations", geminiCacheFields],
       ["docs.parameters", [["cachedContent", "docs.native.geminiCacheRef"]]],
     ],
-    sample: base => ({ format: "Node.js", code: geminiCacheExample(base), response: geminiCacheReply }),
+    sample: base => ({ format: "node", code: geminiCacheExample(base), response: geminiCacheReply }),
   },
 };
+
+export function sectionEndpoint(section: DocsSection) {
+  return docOperations[section] ?? nativeReferences[section]?.endpoint ??
+    (isImageDocs(section) ? endpoints.imageGeneration : section === "streaming" ? endpoints.responses : undefined);
+}

@@ -1,42 +1,55 @@
-import { lazy, Suspense, useEffect, useState } from "react";
-import { readPublicModels } from "../../api/publicModels";
-import { ArrowRight } from "../../components/Icons";
-import { useLocale } from "../../i18n/LocaleProvider";
-import { PriceTable, type PriceRow } from "../models/PriceTable";
-import { PricingBlock } from "../models/PricingBlock";
+import { useEffect, useState } from "react";
+import { FailureNotice } from "@shared/ui/FailureNotice";
+import { catalogPollMs, observeControl } from "@/api/control";
+import { readPublicModels, type PublicModelPrice } from "@/api/public/publicModels";
+import { ArrowRight } from "@/components/Icons";
+import { useLocale } from "@/i18n/LocaleProvider";
+import { pricePairPresentation, pricingAtRange, publishedPricing, type ModelPriceUnit } from "../models/model";
+import { TokenTariff } from "../models/PriceBreakdown";
+import { priceThresholds } from "../models/priceChange";
+import { CatalogPrices, PricingBlock } from "../models/PricingBlock";
 
-const emptyCatalog = { items: [], hasMore: false };
-const PreviewPricing = import.meta.env.DEV
-  ? lazy(async () => ({ default: (await import("./PreviewPricing")).PreviewPricing }))
-  : null;
+type PriceCatalog = Awaited<ReturnType<typeof readPublicModels>> | "failed" | null;
 
-export function LandingPricing({ name, allowPreview, cabinet }: { name: string; allowPreview: boolean; cabinet: boolean }) {
-  const { t } = useLocale();
-  const [catalog, setCatalog] = useState<Awaited<ReturnType<typeof readPublicModels>> | null>(null);
+export function useLandingPricing(enabled: boolean) {
+  const [catalog, setCatalog] = useState<PriceCatalog>(null);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    const request = new AbortController();
-    void readPublicModels(request.signal).catch(() => emptyCatalog).then(result => {
-      if (!request.signal.aborted) setCatalog(result);
-    });
-    return () => request.abort();
-  }, []);
-  const preview = allowPreview && catalog?.items.length === 0;
-  const rows: PriceRow[] = (catalog?.items ?? []).map(({ model, rates, official }) => ({
-    model, rates, official: official && {
-      rates: official, source: official.source,
-      savings: {
-        input: official.discount_tenths.input === null ? null : official.discount_tenths.input / 10,
-        output: official.discount_tenths.output === null ? null : official.discount_tenths.output / 10,
+    if (enabled) return observeControl(readPublicModels, setCatalog, () => setCatalog("failed"), { pollMs: catalogPollMs });
+  }, [attempt, enabled]);
+  return {
+    catalog,
+    visible: enabled && (catalog === "failed" || Boolean(catalog?.items.length)),
+    retry: () => { setCatalog(null); setAttempt(n => n + 1); },
+  };
+}
+
+export function LandingPricing({ name, catalog: result, retry }: {
+  name: string; catalog: PriceCatalog; retry: () => void;
+}) {
+  const { t } = useLocale();
+  const failed = result === "failed";
+  const catalog = failed ? null : result;
+  function row(item: PublicModelPrice, after: number, unit: ModelPriceUnit) {
+    const pricing = pricingAtRange(publishedPricing(item), after, item.terms ?? item.rates, item.band_references, item.protocol);
+    return {
+      model: item.model, baseOnly: Boolean(item.baseOnly),
+      ...pricePairPresentation(pricing),
+      breakdown: {
+        label: t("modelCatalog.detailsFor", { name: item.model }),
+        content: <TokenTariff rates={pricing.rates} unit={unit} />,
       },
-    },
-  }));
-  return <PricingBlock>{heading => preview && PreviewPricing
-    ? <Suspense fallback={null}><PreviewPricing name={name} heading={heading} descriptionId="landing-price-note" /></Suspense>
-    : rows.length ? <>
-      <PriceTable rows={rows} heading={heading} description={t("landing.priceUnit")} descriptionId="landing-price-note" name={name} />
-      {cabinet && catalog?.hasMore && <div className="landing-price-more">
-        <a className="landing-jump" href="/app/models">{t("landing.allPricing")}<ArrowRight aria-hidden="true" /></a>
-      </div>}
-    </> : catalog && <p role="status">{t("landing.noPrices")}</p>}
+    };
+  }
+  return <PricingBlock compact={failed}>{heading => catalog?.items.length
+    ? <CatalogPrices models={catalog.items} heading={heading} name={name} row={row}
+      thresholds={item => priceThresholds(item.terms)}
+      descriptionId="landing-price-note"
+      footer={baseOnly => (catalog.hasMore || baseOnly) && <div className="landing-price-more">
+        <a className="landing-jump" href="/app/models">{t("landing.pricingDetails")}<ArrowRight aria-hidden="true" /></a>
+      </div>} />
+    : failed ? <FailureNotice className="pricing-retry" message={t("landing.priceLoadError")}>
+      <button type="button" className="key-button key-secondary" onClick={retry}>{t("common.retry")}</button>
+    </FailureNotice> : null}
   </PricingBlock>;
 }

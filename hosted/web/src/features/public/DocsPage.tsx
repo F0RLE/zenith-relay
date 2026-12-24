@@ -1,12 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import inferenceOpenApi from "../../../../server/inference.openapi.yaml?url&no-inline";
-import { CopyButton, CopyValueButton } from "../../components/CopyButton";
-import { ArrowRight, ChevronDown, ChevronLeft, ChevronRight, Download } from "../../components/Icons";
-import { observeOutsideInteraction } from "../../components/observeOutsideInteraction";
-import { useLocale } from "../../i18n/LocaleProvider";
-import type { MessageKey } from "../../i18n/types";
+import { CopyButton, CopyValueButton } from "@/components/CopyButton";
+import { ArrowRight, ChevronDown, ChevronLeft, ChevronRight, Download, Search, X } from "@/components/Icons";
+import { observeOutsideInteraction } from "@/components/observeOutsideInteraction";
+import { useLocale } from "@/i18n/LocaleProvider";
+import type { MessageKey } from "@/i18n/types";
+import { isPlainNavigationClick, observeLocationTraversal } from "../app/browserNavigation";
 import { customerKeysPath } from "../app/routes";
-import { idempotentExample, sdkInstall, sdkRequestExample, streamingExample, terminalExample } from "../connection/examples";
+import { exampleLanguageLabels, idempotentExample, sdkInstall, sdkRequestExample, streamingExample, terminalExample } from "../connection/examples";
 import {
   docOperations, duplicateExample, endpoints, errors, exampleResponses, guideNotes, modelFields, relatedSections, responseFields,
   responseHeaders, responseResultFields, socketExample, socketFields, socketReply,
@@ -14,18 +15,16 @@ import {
 } from "./docsContent";
 import { docsBranch, docsHref, docsSectionAt, imageDocsGroups, isImageDocs, textDocsGroups, type DocsSection } from "./docsLinks";
 import { docsTerms } from "./docsReferences";
+import { searchDocs } from "./docsSearch";
 import { DocsText, type DocsNavigate } from "./DocsText";
 import {
   imageCatalogFields, imageCatalogParams, imageEditParams, imageExample, imageHeaders, imageModels, imageParams, imageResult,
 } from "./imageDocs";
-import { nativeReferences } from "./nativeDocs";
+import { nativeReferences, sectionEndpoint } from "./nativeDocs";
 import "./docs.css";
 
-const languages = [
-  { id: "curl", label: "cURL" }, { id: "powershell", label: "PowerShell" },
-  { id: "python", label: "Python" }, { id: "node", label: "Node.js" },
-] as const;
-type Language = (typeof languages)[number]["id"];
+const languages = ["curl", "powershell", "python", "node"] as const;
+type Language = (typeof languages)[number];
 type ExampleOperation = keyof typeof exampleResponses;
 const modes = [
   { target: "quick", label: "docs.mode.text" }, { target: "imageModels", label: "docs.mode.images" },
@@ -107,12 +106,12 @@ function ExamplePanel({ code, response, label = "docs.exampleResponse", controls
 }
 
 function ExampleLanguages({ options = languages, selected, onSelect }: {
-  options?: readonly (typeof languages)[number][]; selected: Language; onSelect: (language: Language) => void;
+  options?: readonly Language[]; selected: Language; onSelect: (language: Language) => void;
 }) {
   const { t } = useLocale();
   return <div className="docs-languages" role="group" aria-label={t("landing.connectionFormats")}>
-    {options.map(({ id, label }) => <button key={id} type="button"
-      aria-pressed={id === selected} onClick={() => onSelect(id)}>{label}</button>)}
+    {options.map(id => <button key={id} type="button"
+      aria-pressed={id === selected} onClick={() => onSelect(id)}>{t(exampleLanguageLabels[id])}</button>)}
   </div>;
 }
 
@@ -120,7 +119,7 @@ function Example({ base, operation, sdkOnly, language, setLanguage }: {
   base: string; operation: ExampleOperation; sdkOnly: boolean; language: Language; setLanguage: (language: Language) => void;
 }) {
   const options = sdkOnly ? sdkLanguages : operation === "streaming" || operation === "status" ? sseLanguages : languages;
-  const selected = options.find(option => option.id === language)?.id ?? options[0]!.id;
+  const selected = options.find(option => option === language) ?? options[0]!;
   const sdk = selected === "node" || selected === "python" ? selected : undefined;
   const part = operation === "responses" ? "text" : operation;
   const code = part === "status" ? statusExample(base, sdk)
@@ -174,12 +173,15 @@ function sectionNavigation(visit: DocsVisit, expanded = new Set<DocsSection>()) 
     ? new Set([...expanded, group]) : expanded };
 }
 
-export function DocsPage({ base, name, keysAvailable }: { base: string; name: string; keysAvailable: boolean }) {
+export function DocsPage({ base, name, showKeyLink }: { base: string; name: string; showKeyLink: boolean }) {
   const { t } = useLocale();
   const [{ visit, expanded }, setNavigation] = useState(() => sectionNavigation({ ...docsLocation(), source: "initial" }));
   const { section } = visit;
   const images = isImageDocs(section);
   const [navOpen, setNavOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const results = query.trim() ? searchDocs(query, t) : null;
+  const search = useRef<HTMLInputElement>(null);
   const [step, setStep] = useState<(typeof steps)[number]>("models");
   const [language, setLanguage] = useState<Language>("curl");
   const heading = useRef<HTMLHeadingElement>(null);
@@ -187,21 +189,14 @@ export function DocsPage({ base, name, keysAvailable }: { base: string; name: st
   const navToggle = useRef<HTMLButtonElement>(null);
   const navBody = useRef<HTMLDivElement>(null);
   const lastSection = useRef(section);
-  useEffect(() => {
-    const restore = () => {
-      const target = docsLocation();
-      const position = history.state?.docsPosition as DocsPosition | undefined;
-      setNavOpen(false);
-      setNavigation(current => target.section === current.visit.section && target.fragment === current.visit.fragment ? current
-        : sectionNavigation({ ...target, source: "history", position }, current.expanded));
-    };
-    window.addEventListener("popstate", restore);
-    window.addEventListener("hashchange", restore);
-    return () => {
-      window.removeEventListener("popstate", restore);
-      window.removeEventListener("hashchange", restore);
-    };
-  }, []);
+  useEffect(() => observeLocationTraversal(() => {
+    const target = docsLocation();
+    const position = history.state?.docsPosition as DocsPosition | undefined;
+    setNavOpen(false);
+    setQuery("");
+    setNavigation(current => target.section === current.visit.section && target.fragment === current.visit.fragment ? current
+      : sectionNavigation({ ...target, source: "history", position }, current.expanded));
+  }), []);
   useLayoutEffect(() => {
     const sameSection = lastSection.current === visit.section;
     lastSection.current = visit.section;
@@ -241,16 +236,17 @@ export function DocsPage({ base, name, keysAvailable }: { base: string; name: st
     const item = active.getBoundingClientRect();
     if (item.top < panel.top) contents.scrollTop += item.top - panel.top;
     else if (item.bottom > panel.bottom) contents.scrollTop += item.bottom - panel.bottom;
-  }, [navOpen, section]);
+  }, [navOpen, section, !!results]);
   useEffect(() => {
     if (!navOpen) return;
     return observeOutsideInteraction(() => setNavOpen(false), [sidebar]);
   }, [navOpen]);
 
   function navigate(event: MouseEvent<HTMLAnchorElement>, target: DocsSection, fragment = "") {
-    if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    if (!isPlainNavigationClick(event)) return;
     event.preventDefault();
     setNavOpen(false);
+    setQuery("");
     const href = docsHref(target, fragment);
     if (href !== `${location.pathname}${location.search}${location.hash}`) {
       const docsPosition: DocsPosition = { top: window.scrollY, linkId: event.currentTarget.id };
@@ -285,8 +281,7 @@ export function DocsPage({ base, name, keysAvailable }: { base: string; name: st
     : section === "models" || section === "responses" || section === "streaming" || section === "status" ? section
     : null;
   const native = nativeReferences[section];
-  const endpoint = docOperations[section] ?? native?.endpoint ??
-    (images ? endpoints.imageGeneration : section === "streaming" ? endpoints.responses : undefined);
+  const endpoint = sectionEndpoint(section);
   const fieldList = (title: MessageKey, fields: readonly Field[]) =>
     <Fields key={title} title={title} fields={fields} navigate={navigate} />;
 
@@ -318,13 +313,13 @@ export function DocsPage({ base, name, keysAvailable }: { base: string; name: st
     example = <ExamplePanel code={python ?? sample.code} response={sample.response} label={sample.label}
       controls={native.python
         ? <ExampleLanguages options={nativeLanguages} selected={python ? "python" : "curl"} onSelect={setLanguage} />
-        : <span className="docs-example-format">{sample.format}</span>}>
+        : <span className="docs-example-format">{t(exampleLanguageLabels[sample.format])}</span>}>
       {sample.failure && <Output output={sample.failure} label="docs.errorStream" />}
     </ExamplePanel>;
   } else if (section === "websocket") {
     details = fieldList("docs.parameters", socketFields);
     example = <ExamplePanel code={socketExample(base)} response={socketReply}
-      controls={<span className="docs-example-format">Node.js</span>} />;
+      controls={<span className="docs-example-format">{t(exampleLanguageLabels.node)}</span>} />;
   } else if (section === "errors") {
     details = <>
       <Notes section={section} navigate={navigate} />
@@ -342,13 +337,15 @@ export function DocsPage({ base, name, keysAvailable }: { base: string; name: st
   } else {
     details = quick ? <>
       <div className="docs-setup">
-        <div className="docs-address">
-          <span>{t("docs.apiAddress")}</span>
-          <CopyValueButton text={base} label={t("landing.copyApiAddress")} />
+        <span className="docs-address-label">{t("docs.apiAddress")}</span>
+        <div className="docs-setup-controls">
+          <div className="docs-address">
+            <CopyValueButton text={base} label={t("landing.copyApiAddress")} />
+          </div>
+          {showKeyLink && <a className="key-button key-primary docs-keys-link" href={customerKeysPath}>
+            {t("docs.openKeys")}<ArrowRight aria-hidden="true" />
+          </a>}
         </div>
-        {keysAvailable && <a className="key-button key-primary" href={customerKeysPath}>
-          {t("keys.createKey")}<ArrowRight aria-hidden="true" />
-        </a>}
       </div>
       <div className="docs-steps" role="group" aria-label={t("docs.title.quick")}>
         {steps.map((operation, index) => <button key={operation} type="button"
@@ -365,8 +362,8 @@ export function DocsPage({ base, name, keysAvailable }: { base: string; name: st
     </> : section === "sdk" ? <>
       <h2>{t("docs.install")}</h2>
       <dl className="docs-params">
-        <div><dt>Python</dt><dd><code>{sdkInstall.python}</code></dd></div>
-        <div><dt>Node.js</dt><dd><code>{sdkInstall.node}</code></dd></div>
+        {(["python", "node"] as const).map(id => <div key={id}><dt>{t(exampleLanguageLabels[id])}</dt>
+          <dd><code>{sdkInstall[id]}</code></dd></div>)}
       </dl>
     </> : section === "models" ? fieldList("docs.result", modelFields)
       : section === "responses" ? <>
@@ -380,12 +377,19 @@ export function DocsPage({ base, name, keysAvailable }: { base: string; name: st
     example = operation
       ? <Example base={base} operation={operation} sdkOnly={section === "sdk"} language={language} setLanguage={setLanguage} />
       : section === "retries" ? <ExamplePanel code={idempotentExample(base)} response={duplicateExample}
-        controls={<span className="docs-example-format">cURL</span>} /> : undefined;
+        controls={<span className="docs-example-format">{t(exampleLanguageLabels.curl)}</span>} /> : undefined;
   }
   return <main id="main-content" className="docs-layout" tabIndex={-1}>
     <nav ref={sidebar} className="docs-sidebar" aria-label={t("public.guide")}
       onKeyDown={event => {
-        if (event.key !== "Escape" || !navOpen) return;
+        if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+        if (query) {
+          event.preventDefault();
+          setQuery("");
+          search.current?.focus();
+          return;
+        }
+        if (!navOpen) return;
         event.preventDefault();
         setNavOpen(false);
         navToggle.current?.focus();
@@ -408,7 +412,31 @@ export function DocsPage({ base, name, keysAvailable }: { base: string; name: st
         </button>
       </div>
       <div ref={navBody} className="docs-nav-body" id="docs-contents" data-open={navOpen || undefined}>
-        {(images ? imageDocsGroups : textDocsGroups).map(({ label, topics }) => <div key={label} className="docs-nav-group">
+        <div className="docs-search">
+          <Search />
+          <input ref={search} type="search" autoComplete="off" spellCheck={false}
+            aria-label={t("docs.search")} placeholder={t("common.search")}
+            value={query} onChange={event => setQuery(event.target.value)}
+            onKeyDown={event => {
+              if (!results?.length || event.nativeEvent.isComposing) return;
+              const first = navBody.current?.querySelector<HTMLAnchorElement>(".docs-results a");
+              if (event.key === "Enter") first?.click();
+              if (event.key === "ArrowDown") { event.preventDefault(); first?.focus(); }
+            }} />
+          {query && <button type="button" aria-label={t("docs.clearSearch")} onClick={() => {
+            setQuery("");
+            search.current?.focus();
+          }}><X /></button>}
+        </div>
+        {results ? <div className="docs-results">
+          <p role="status">{results.length ? t("public.guideMatches", { count: results.length }) : t("docs.noMatches")}</p>
+          {results.map(({ section: target, title, context, fragment }) => {
+            const href = docsHref(target, fragment);
+            return <a key={`${href}-${title}`} href={href} onClick={event => navigate(event, target, fragment)}>
+              <span>{title}</span><small>{context}</small>
+            </a>;
+          })}
+        </div> : (images ? imageDocsGroups : textDocsGroups).map(({ label, topics }) => <div key={label} className="docs-nav-group">
           <span id={label}>{t(label)}</span>
           <ul aria-labelledby={label}>{topics.map(topic => {
             if (typeof topic === "string") return <li key={topic}>{contentsLink(topic)}</li>;
@@ -430,7 +458,7 @@ export function DocsPage({ base, name, keysAvailable }: { base: string; name: st
           })}</ul>
         </div>)}
         <a className="docs-openapi" href={inferenceOpenApi} download="openapi.yaml">
-          OpenAPI (YAML)<Download aria-hidden="true" />
+          {t("docs.downloadOpenApi")}<Download aria-hidden="true" />
         </a>
       </div>
       </div>

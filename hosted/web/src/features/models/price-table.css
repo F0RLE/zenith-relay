@@ -17,7 +17,7 @@
 .price-table tbody th { color: var(--text); }
 .price-table code { font-size: 13px; }
 .price-table tbody .price-row td { height: 56px; font-size: 16px; }
-.price-table tbody td > a { display: grid; align-content: center; min-height: 44px; }
+.price-table tbody td > :is(a, .price-reference) { display: grid; align-content: center; min-height: 44px; }
 @media (min-width: 701px) {
   @container price-sheet (width > 560px) {
     .pricing-section .price-table:has(.price-row:nth-child(5 of .price-row)) .price-row :is(th, td) { height: 44px; padding-block: 0; }
@@ -34,10 +34,11 @@
     thead .price-heading { padding: var(--space-2) 0; text-align: center; font-size: 12px; }
     tbody .price-row { align-items: center; row-gap: 0; padding-block: var(--space-2); }
     .price-row:first-child { border-block-start: 0; }
-    tbody .price-row > :is(.price-retail, .price-official) { text-align: center; }
+    tbody .price-row > :is(th, .price-saving, .price-retail, .price-official) { text-align: center; }
+    .price-saving { justify-self: stretch; }
     .price-rate-label { display: none; }
-    .price-official > a { align-content: center; }
-    .price-image-rate, .price-breakdown-trigger { text-align: center; }
+    .price-official > :is(a, .price-reference) { align-content: center; }
+    .price-breakdown-trigger { text-align: center; }
     &[data-comparison="false"] thead tr { grid-template-columns: 1fr; }
     &[data-comparison="false"] .price-pair { margin-inline: auto; }
   }
@@ -54,9 +55,29 @@
 .price-pair > :last-child { text-align: start; }
 .price-table:has(.price-retail [data-long-rate]) .price-retail .price-pair,
 .price-table:has(.price-official [data-long-rate]) .price-official .price-pair { inline-size: 100%; }
+/* Break between the two prices before splitting digits in narrow comparison columns. */
+:is(.landing-home .price-table, .price-table[data-comparison="true"])
+  :is(.price-breakdown-summary, .price-official > a, .price-reference):has([data-long-rate]) {
+  container: price-quote / inline-size;
+}
+@container price-quote (width < 32ch) {
+  .price-pair { display: flex; flex-wrap: wrap; justify-content: center; }
+  .price-pair > [data-rate] { max-inline-size: 100%; }
+}
 .price-slash { color: var(--secondary); }
-.price-image-rate { display: block; text-align: center; }
-.price-next { display: block; text-align: center; margin-block-start: var(--space-1); font-size: 12px; font-weight: 400; color: var(--secondary); }
+.price-row[tabindex]:focus { background: var(--accent-soft); outline: none; }
+.price-clock { flex: none; width: 15px; height: 15px; color: var(--warning); }
+@container price-sheet (width > 560px) {
+  .price-table:has(.price-clock) .price-retail .price-breakdown-summary {
+    position: relative; padding-inline-end: 22px;
+  }
+  .price-table:has(.price-clock) .price-heading:last-of-type,
+  .price-table:has(.price-clock) .price-heading:has(+ .price-saving-heading) { padding-inline-end: 34px; }
+  .scheduled-price-label {
+    position: absolute; display: flex; inset-inline-start: min(calc(50% + 7ch - 11px), calc(100% - 19px)); top: calc(50% - 7.5px);
+  }
+  .price-table:has(.price-retail [data-long-rate]) .scheduled-price-label { inset-inline-start: calc(100% - 19px); }
+}
 .price-breakdown { inline-size: 100%; }
 .relay-app .price-breakdown-trigger {
   position: relative; display: block; inline-size: 100%; min-block-size: 44px;
@@ -67,16 +88,40 @@
 .relay-app .price-breakdown-trigger:is(:hover, :focus-visible, [aria-expanded="true"]) { color: var(--accent); }
 .relay-app .price-retail .price-breakdown-trigger:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .relay-app .price-breakdown-panel { pointer-events: auto; }
+.price-model-hint { display: inline-block; max-inline-size: 100%; }
+.relay-app .price-model-hint-trigger {
+  display: block; min-block-size: 44px; max-inline-size: 100%; padding: 0; border: 0;
+  background: transparent; color: inherit; font: inherit; text-align: inherit; cursor: help;
+}
+.price-model-hint-trigger code { text-underline-offset: var(--space-1); }
+.price-model-hint-trigger:is(:hover, :focus-visible, [aria-expanded="true"]) code { text-decoration: underline; }
+@media (hover: none), (any-pointer: coarse) {
+  .price-model-hint-trigger code { text-decoration: underline dotted var(--muted); }
+}
+.relay-app .price-model-hint-trigger:is(:hover, :focus-visible, [aria-expanded="true"]) { color: var(--accent); }
+.relay-app .price-model-hint > .price-model-hint-trigger:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.relay-app .price-model-hint-panel[data-detail] { min-inline-size: 0; pointer-events: auto; }
+.price-model-formats { display: flex; gap: var(--space-3); margin: 0; }
+.price-model-formats > div { min-inline-size: 0; display: grid; align-content: start; gap: var(--space-1); }
+.price-model-formats > div + div {
+  border-inline-start: 1px solid var(--relay-border-strong);
+  padding-inline-start: var(--space-3);
+}
+.price-model-formats dt { color: var(--tooltip-muted); font-weight: 500; white-space: nowrap; }
+.price-model-formats dd { margin: 0; display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
+.price-model-formats dd > span { font-size: 11px; font-weight: 650; }
+.price-model-formats svg { inline-size: 18px; block-size: 18px; }
+.price-breakdown-panel .price-breakdown-rates { margin-block-start: 0; }
 .price-breakdown-rates > :is([data-component="input"], [data-component="output"]) + [data-component^="cache"] {
   margin-block-start: var(--space-1);
   padding-block-start: var(--space-2);
   border-block-start: 1px solid color-mix(in srgb, currentColor 24%, transparent);
 }
-.price-discount-pair { display: inline-flex; flex-wrap: wrap; justify-content: end; gap: var(--space-1); }
 .price-discount { display: inline-block; padding: 2px 7px; border-radius: var(--radius-control); color: var(--accent); background: var(--accent-soft); font-size: 13px; font-weight: 550; }
-.price-pager { display: inline-flex; align-items: center; gap: var(--space-1); min-width: 0; color: var(--secondary); font-size: 14px; }
-.price-pager[data-kind="providers"] > span { min-inline-size: 9ch; max-inline-size: 24ch; text-align: center; font-weight: 550; overflow-wrap: anywhere; }
-.price-pager[data-kind="models"] { display: flex; justify-content: center; font-variant-numeric: tabular-nums; }
+.price-pager {
+  display: flex; align-items: center; justify-content: center; gap: var(--space-1); min-width: 0;
+  color: var(--secondary); font-size: 14px; font-variant-numeric: tabular-nums;
+}
 .relay-app .price-step {
   display: grid; place-items: center; flex: none; inline-size: 44px; block-size: 44px; padding: 0;
   border: 0; border-radius: var(--radius-control); color: var(--secondary); background: transparent;
@@ -102,13 +147,16 @@
     tbody tr[data-saving="true"] th { grid-column: 1; }
     tbody .price-row > :is(.price-retail, .price-official) { grid-row: 2; font-size: 14px; }
     .price-official { align-self: stretch; }
-    tbody .price-official > a { align-content: start; }
+    tbody .price-official > :is(a, .price-reference) { align-content: start; }
     &[data-comparison="false"] .price-retail { grid-column: 1 / -1; }
     &[data-comparison="false"] .price-pair { margin-inline-start: 0; }
     .price-saving { grid-area: 1 / 2; justify-self: end; }
     [data-saving="false"] .price-saving { display: none; }
     .price-rate-label { display: block; color: var(--secondary); font-size: 12px; font-weight: 400; }
-    .price-image-rate, .price-next { text-align: start; }
+    .scheduled-price-label { display: flex; align-items: center; gap: var(--space-1); }
+    &[data-comparison="true"] .scheduled-price-label { justify-content: center; }
+    .price-breakdown-trigger:has(.scheduled-price-label) { padding-block: 0; }
+    .scheduled-price-label + .price-pair { min-block-size: 44px; align-content: center; }
     .price-row[data-breakdown] .price-official .price-rate-label + * {
       display: grid; min-block-size: 44px; align-content: center;
     }

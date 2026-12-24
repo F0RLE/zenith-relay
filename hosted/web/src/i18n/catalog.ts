@@ -1,12 +1,12 @@
-import en from "./messages/en.json" with { type: "json" };
-import { localeDefinition } from "./registry";
+import { english as en } from "./sharedMessages";
+import { defaultLocale, localeDefinition } from "./registry";
 import type { Locale } from "./registry";
 import type { MessageKey, MessageParams, Messages } from "./types";
 
 export { defaultLocale, locales, localeStorageKey, resolveLocale, localeDefinition } from "./registry";
 export type { Locale } from "./registry";
 
-const loaded = new Map<Locale, Partial<Messages>>([["en", en]]);
+const loaded = new Map<Locale, Partial<Messages>>([[defaultLocale, en]]);
 const pending = new Map<Locale, Promise<Partial<Messages>>>();
 
 export function isMessageKey(value: string): value is MessageKey { return Object.hasOwn(en, value); }

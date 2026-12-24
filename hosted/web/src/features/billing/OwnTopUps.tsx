@@ -1,25 +1,32 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { confirmTopUp, quoteTopUp, readCheckoutMethods, readTopUps, resumeTopUp } from "../../api/checkout";
-import type { CheckoutMethod, CheckoutQuote, TopUp } from "../../api/checkout";
-import { ControlError, uuidText } from "../../api/control";
-import { formatMicroUsdInput, parseCreditInput } from "../../api/moneyInput";
-import { RefreshCw } from "../../components/Icons";
-import { OptionMenu } from "../../components/OptionMenu";
-import { useLocale } from "../../i18n/LocaleProvider";
-import type { MessageKey } from "../../i18n/types";
+import { Fragment, useCallback, useEffect, useId, useRef, useState } from "react";
+import { confirmTopUp, quoteTopUp, readCheckoutMethods, readTopUps, resumeTopUp } from "@/api/billing/checkout";
+import type { CheckoutMethod, CheckoutQuote, TopUp } from "@/api/billing/checkout";
+import { ControlError, isUuid, readControlOnce } from "@/api/control";
+import { readFailure } from "@/features/changeFailure";
+import { ControlFailureDetails } from "@/features/ControlFailureDetails";
+import { FailureNotice } from "@shared/ui/FailureNotice";
+import { formatMicroUsdInput, parseCreditInput } from "@/api/moneyInput";
+import { CreditCard } from "@/components/Icons";
+import { OptionMenu } from "@/components/OptionMenu";
+import { Pagination } from "@/components/Pagination";
+import { WorkspaceEmpty } from "@/components/WorkspaceEmpty";
+import { WorkspacePending } from "@/components/WorkspacePending";
+import { useLocale } from "@/i18n/LocaleProvider";
+import type { MessageKey } from "@/i18n/types";
 import { customerWalletEntryPath } from "../app/routes";
-import { useFormatters } from "../../i18n/format";
+import { useFormatters } from "@/i18n/format";
+import { BalancePanel, PaymentHistoryPanel, PaymentHistoryTable, PaymentMethodField, paymentsPerPage, type WalletBalance } from "./BillingPanels";
 import { OwnRefund } from "./OwnRefund";
 import "./checkout.css";
 
 type Pending = { quote: string; operation: string };
 type Page = Awaited<ReturnType<typeof readTopUps>>;
-type Problem = { key: MessageKey; count?: number; limit?: number };
+type Problem = { key: MessageKey; count?: number; limit?: number; inHistory?: boolean; stale?: boolean; cause?: ControlError | undefined };
 
 function readPending(storage: string): Pending | null {
   try {
     const [quote, operation, extra] = (sessionStorage.getItem(storage) ?? "").split(":");
-    if (quote && operation && extra === undefined && uuidText.test(quote) && uuidText.test(operation)) return { quote, operation };
+    if (extra === undefined && isUuid(quote) && isUuid(operation)) return { quote, operation };
   } catch { /* The list also recovers accepted operations. */ }
   return null;
 }
@@ -27,26 +34,56 @@ function readPending(storage: string): Pending | null {
 const states = { processing: "checkout.processing", awaiting_payment: "checkout.awaiting",
   paid: "billing.credited", closed: "checkout.closed" } as const;
 
-export function OwnTopUps({ csrf, workspace, onRefresh }: { csrf: string; workspace: string; onRefresh: () => void }) {
+function redirectIfSignedOut(error: unknown) {
+  if (!(error instanceof ControlError) || error.status !== 401) return false;
+  location.replace("/login");
+  return true;
+}
+
+export function OwnTopUps({ balance, csrf, workspace, onRefresh }: {
+  balance: WalletBalance; csrf: string; workspace: string; onRefresh: () => void;
+}) {
   const { t } = useLocale();
-  const { formatMoney, formatUsd: money, formatUtcMinute } = useFormatters();
+  const { formatMoney, formatUsd: money, formatUsdCode, formatUtcMinute } = useFormatters();
   const storage = "relay.pendingTopUp." + workspace;
   const [pending, setPending] = useState(() => readPending(storage));
-  const [methods, setMethods] = useState<CheckoutMethod[]>([]);
+  const [methods, setMethods] = useState<CheckoutMethod[]>();
+  const [methodsFailed, setMethodsFailed] = useState(false);
   const [page, setPage] = useState<Page>();
+  const [historyPage, setHistoryPage] = useState(1);
   const [methodId, setMethodId] = useState("");
-  const method = methods.find(m => m.id === methodId) ?? methods[0];
+  const method = methodsFailed ? undefined : (methods?.find(m => m.id === methodId) ?? methods?.[0]);
   const [amount, setAmount] = useState("");
   const [review, setReview] = useState<CheckoutQuote & { label: string }>();
   const [problem, setProblem] = useState<Problem>();
   const [busy, setBusy] = useState(false);
   const [resuming, setResuming] = useState<string>();
   const locked = useRef(false);
-  const heading = useRef<HTMLHeadingElement>(null), formHeading = useRef<HTMLHeadingElement>(null);
+  const methodsRevision = useRef(0), historyRevision = useRef(0);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const focusReview = useCallback((node: HTMLHeadingElement | null) => { node?.focus(); }, []);
+  const form = useRef<HTMLFormElement>(null);
   const id = useId();
   const credit = parseCreditInput(amount);
   const valid = credit !== null && method && credit >= method.min && credit <= method.max &&
     (method.custom || method.quick.includes(credit));
+  const focusForm = () => requestAnimationFrame(() => form.current?.focus({ preventScroll: true }));
+
+  function replaceHistory(history: Page) {
+    historyRevision.current++;
+    setHistoryPage(1);
+    setPage(history);
+  }
+
+  function updateMethods(value: CheckoutMethod[]) {
+    methodsRevision.current++;
+    setMethods(value);
+    setMethodsFailed(false);
+  }
+
+  function failMethods(error: unknown) {
+    if (!redirectIfSignedOut(error)) setMethodsFailed(true);
+  }
 
   function remember(value: Pending | null) {
     setPending(value);
@@ -56,9 +93,9 @@ export function OwnTopUps({ csrf, workspace, onRefresh }: { csrf: string; worksp
     } catch { /* Same-tab recovery still works. */ }
   }
 
-  function fail(e: unknown) {
-    if (e instanceof ControlError && e.status === 401) { location.replace("/login"); return; }
-    setProblem({ key: "unavailable.server" });
+  function fail(e: unknown, inHistory: boolean) {
+    if (!redirectIfSignedOut(e)) setProblem({ key: pending ? "checkout.unconfirmed" : readFailure(e),
+      inHistory: !pending && inHistory, cause: e instanceof ControlError ? e : undefined });
   }
 
   async function lookup(value: Pending, signal?: AbortSignal) {
@@ -68,30 +105,37 @@ export function OwnTopUps({ csrf, workspace, onRefresh }: { csrf: string; worksp
   }
 
   useEffect(() => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort("timeout"), 12_000);
-    let alive = true;
+    const initialMethods = methodsRevision.current, initialHistory = historyRevision.current;
+    const stopMethods = readControlOnce(readCheckoutMethods,
+      value => { if (methodsRevision.current === initialMethods) updateMethods(value); },
+      error => { if (methodsRevision.current === initialMethods) failMethods(error); });
     const saved = readPending(storage);
-    void Promise.all([readCheckoutMethods(controller.signal), readTopUps(undefined, controller.signal),
-      saved ? lookup(saved, controller.signal) : null]).then(([m, history, found]) => {
-      if (!alive) return;
-      setMethods(m); setPage(history);
+    const stopHistory = readControlOnce(signal => Promise.all([readTopUps(undefined, signal),
+      saved ? lookup(saved, signal) : null]), ([history, found]) => {
+      if (historyRevision.current !== initialHistory) return;
+      replaceHistory(history);
       if (found) accepted(found);
       else if (saved) setProblem({ key: "checkout.unconfirmed" });
-    }).catch(e => { if (alive) fail(e); }).finally(() => clearTimeout(timer));
-    return () => { alive = false; clearTimeout(timer); controller.abort(); };
+    }, error => { if (historyRevision.current === initialHistory) fail(error, true); });
+    return () => { stopMethods(); stopHistory(); };
   }, [storage]);
 
-  async function act(fn: () => Promise<void>) {
+  async function act(fn: () => Promise<void>, inHistory = false) {
     if (locked.current) return;
     locked.current = true; setBusy(true); setProblem(undefined);
-    try { await fn(); } catch (e) { fail(e); }
+    try { await fn(); } catch (e) { fail(e, inHistory); }
     finally { locked.current = false; setBusy(false); }
   }
 
-  async function refresh() {
-    const [m, history] = await Promise.all([readCheckoutMethods(), readTopUps()]);
-    setMethods(m); setPage(history); onRefresh();
+  async function refreshMethods() {
+    methodsRevision.current++;
+    try { updateMethods(await readCheckoutMethods()); }
+    catch (error) { failMethods(error); }
+  }
+
+  async function refreshHistory() {
+    historyRevision.current++;
+    replaceHistory(await readTopUps()); onRefresh();
     if (pending) {
       const found = await lookup(pending);
       if (found) accepted(found);
@@ -99,8 +143,14 @@ export function OwnTopUps({ csrf, workspace, onRefresh }: { csrf: string; worksp
     }
   }
 
+  async function refresh() {
+    await Promise.all([refreshMethods(), refreshHistory().catch(error => fail(error, true))]);
+  }
+
   function accepted(payment: TopUp) {
+    historyRevision.current++;
     remember(null); setReview(undefined); setAmount("");
+    setHistoryPage(1);
     setPage(prev => {
       if (!prev) return { items: [payment], next: null };
       if (prev.items.some(p => p.id === payment.id))
@@ -119,7 +169,7 @@ export function OwnTopUps({ csrf, workspace, onRefresh }: { csrf: string; worksp
     updatePayment(payment);
       if (payment.receipt) onRefresh();
       if (payment.state === "awaiting_payment" || payment.state === "processing")
-        setProblem({ key: "checkout.resumeUnavailable" });
+        setProblem({ key: "checkout.resumeUnavailable", inHistory: true });
       if (!payment.canResume) requestAnimationFrame(() => heading.current?.focus());
     } finally { setResuming(undefined); }
   }
@@ -128,45 +178,85 @@ export function OwnTopUps({ csrf, workspace, onRefresh }: { csrf: string; worksp
     setPage(prev => prev && { ...prev, items: prev.items.map(p => p.id === payment.id ? payment : p) });
   }
 
+  async function rejectedInvoice(problem: Problem) {
+    remember(null); setReview(undefined);
+    historyRevision.current++;
+    setProblem(problem);
+    try { replaceHistory(await readTopUps()); }
+    catch (error) {
+      if (!redirectIfSignedOut(error)) setProblem({ ...problem, stale: true });
+    }
+  }
+
   async function confirm(value: Pending) {
+    historyRevision.current++;
     remember(value);
     try { accepted(await confirmTopUp(csrf, value.quote, value.operation)); }
     catch (e) {
       if (e instanceof ControlError) {
         if (e.status === 401) throw e;
         if (e.code === "service_paused") {
-          remember(null); setReview(undefined); setMethods([]); onRefresh(); return;
+          remember(null); setReview(undefined); updateMethods([]); onRefresh(); return;
         }
         if ([404, 410].includes(e.status) || e.code === "payment_method_unavailable") {
           remember(null); setReview(undefined);
-          if (e.code === "payment_method_unavailable") setMethods(await readCheckoutMethods());
+          if (e.code === "payment_method_unavailable") await refreshMethods();
           setProblem({ key: e.code === "payment_method_unavailable" ? "checkout.methodUnavailable" : "checkout.quoteExpired" });
-          requestAnimationFrame(() => formHeading.current?.focus()); return;
+          focusForm(); return;
         }
         if (e.code === "open_invoice_limit") {
           const { open_count, open_limit } = e.details ?? {};
-          remember(null);
-          setProblem(typeof open_count === "number" && Number.isInteger(open_count) &&
+          return rejectedInvoice(typeof open_count === "number" && Number.isInteger(open_count) &&
             typeof open_limit === "number" && Number.isInteger(open_limit) && open_count >= open_limit && open_limit >= 1 && open_limit <= 10
             ? { key: "checkout.invoiceCount", count: open_count, limit: open_limit } : { key: "checkout.invoiceLimit" });
-          setPage(await readTopUps()); return;
         }
         if (e.code === "checkout_conflict") {
-          remember(null); setReview(undefined); setPage(await readTopUps()); setProblem({ key: "checkout.conflict" }); return;
+          return rejectedInvoice({ key: "checkout.conflict" });
         }
       }
-      const found = await lookup(value);
-      if (found) accepted(found);
-      else setProblem({ key: "checkout.unconfirmed" });
+      try {
+        const found = await lookup(value);
+        if (found) accepted(found);
+        else setProblem({ key: "checkout.unconfirmed" });
+      } catch (lookupError) {
+        if (!redirectIfSignedOut(lookupError)) setProblem({ key: "checkout.unconfirmed",
+          cause: e instanceof ControlError ? e : undefined });
+      }
     }
   }
 
-  const visibleHistory = !!(page?.items.length || pending);
-  if (!method && !visibleHistory && !problem) return null;
-  return <section className="own-top-ups" aria-label={t(method ? "billing.topUpBalance" : "billing.paymentHistory")} aria-busy={busy}>
-    {method && !pending && <div className="checkout-panel">
-      <h3 ref={formHeading} tabIndex={-1}>{t(review ? "checkout.review" : "billing.topUpBalance")}</h3>
-      {review ? <>
+  const count = page?.items.length ?? 0;
+  const pageCount = Math.max(1, Math.ceil(count / paymentsPerPage));
+  const currentPage = Math.min(historyPage, pageCount);
+  const visiblePayments = page?.items.slice((currentPage - 1) * paymentsPerPage, currentPage * paymentsPerPage);
+  function selectPaymentPage(next: number) {
+    if (next <= pageCount) { setHistoryPage(next); return; }
+    if (!page?.next) return;
+    const cursor = page.next;
+    void act(async () => {
+      const more = await readTopUps({ before: cursor });
+      if (more.next === cursor) throw new Error("Invalid payment cursor");
+      const known = new Set(page.items.map(item => item.id));
+      const added = more.items.filter(item => !known.has(item.id));
+      setPage(current => current && { items: [...current.items, ...added], next: more.next });
+      if (count + added.length > (next - 1) * paymentsPerPage) setHistoryPage(next);
+    }, true);
+  }
+  const problemNotice = problem && <FailureNotice className="checkout-problem"
+    message={<>{t(problem.key, { count: problem.count ?? "", limit: problem.limit ?? "" })}
+      {problem.stale && <div>{t("checkout.historyStale")}</div>}</>}
+    details={<ControlFailureDetails error={problem.cause} />}>
+    {problem.stale && <button type="button" className="button" disabled={busy} onClick={() => void act(refreshHistory, true)}>
+      {t("checkout.checkStatus")}</button>}
+    {problem.limit !== undefined && <a className="entry-account-link" href="#top-up-history">{t("billing.paymentHistory")}</a>}
+    {problem.inHistory && !page && !pending && <button className="button" type="button" disabled={busy}
+      onClick={() => void act(refreshHistory, true)}>{t("common.retry")}</button>}
+  </FailureNotice>;
+
+  return <section className="own-top-ups billing-layout" aria-label={t("nav.balance")} aria-busy={busy}>
+    <BalancePanel balance={balance}>
+      {method && methods && !pending && (review ? <div className="checkout-panel">
+        <h3 ref={focusReview} tabIndex={-1}>{t("checkout.review")}</h3>
         <dl className="checkout-totals">
           <div><dt>{t("billing.paymentMethod")}</dt><dd>{review.label}</dd></div>
           <div><dt>{t("checkout.walletCredit")}</dt><dd>{money(review.credit + review.bonus)}</dd></div>
@@ -176,82 +266,93 @@ export function OwnTopUps({ csrf, workspace, onRefresh }: { csrf: string; worksp
         </dl>
         <div className="checkout-actions">
           <button type="button" className="button" disabled={busy} onClick={() => {
-            setReview(undefined); setProblem(undefined); requestAnimationFrame(() => formHeading.current?.focus());
+            setReview(undefined); setProblem(undefined); focusForm();
           }}>{t("common.cancel")}</button>
           <button type="button" className="button primary-button" disabled={busy}
             onKeyDown={e => { if (e.repeat && ["Enter", " "].includes(e.key)) e.preventDefault(); }}
             onClick={e => { if (e.detail < 2) void act(() => confirm({ quote: review.id, operation: crypto.randomUUID() })); }}>
             {t("checkout.confirm")}</button>
         </div>
-      </> : <form className="checkout-form owner-setup-form" onSubmit={e => {
+      </div> : <form ref={form} tabIndex={-1} className="balance-topup-form" aria-label={t("billing.topUpBalance")} onSubmit={e => {
         e.preventDefault(); if (!valid || credit === null) return;
         void act(async () => {
           try {
             setReview({ ...await quoteTopUp(csrf, method.id, credit), label: method.label });
-            requestAnimationFrame(() => formHeading.current?.focus());
           } catch (error) {
             if (error instanceof ControlError && error.code === "quote_limit") setProblem({ key: "checkout.quoteLimit" });
             else if (error instanceof ControlError && error.code === "service_paused") {
-              setMethods([]); onRefresh();
+              updateMethods([]); onRefresh();
             }
             else if (error instanceof ControlError && error.code === "payment_method_unavailable") {
-              setMethods(await readCheckoutMethods()); setProblem({ key: "checkout.methodUnavailable" });
+              await refreshMethods(); setProblem({ key: "checkout.methodUnavailable" });
             } else throw error;
           }
         });
       }}>
-        <div className="checkout-field">
-          <span>{t("billing.paymentMethod")}</span>
-          <OptionMenu label={t("billing.paymentMethod")} value={method.id} disabled={busy}
+        <div className="topup-amount-field">
+          {method.custom ? <>
+            <label htmlFor={id}>{t("billing.amountUsd")}</label>
+            <div className="topup-amount-input">
+              <span aria-hidden="true">$</span>
+              <input id={id} inputMode="decimal" maxLength={8} autoComplete="off" disabled={busy}
+                value={amount} placeholder={formatMoney(0n, 2)} aria-invalid={amount !== "" && !valid}
+                aria-describedby={amount !== "" && !valid ? `${id}-range` : undefined} onChange={e => setAmount(e.target.value)} />
+            </div>
+          </> : <span>{t("billing.amountUsd")}</span>}
+          {!!method.quick.length && <div className="topup-presets" role="group" aria-label={t("billing.quickAmount")}>
+            {method.quick.map(n => <button type="button" key={String(n)} disabled={busy}
+              aria-label={formatUsdCode(n, 2)} aria-pressed={credit === n}
+              onClick={() => setAmount(formatMicroUsdInput(n, 2))}>
+              {money(n)}</button>)}
+          </div>}
+          {method.custom && amount && !valid && <small className="topup-error" id={`${id}-range`}>
+            {t("checkout.amountRange", { min: money(method.min), max: money(method.max) })}
+          </small>}
+        </div>
+        <PaymentMethodField>
+          <OptionMenu label={t("billing.paymentMethod")} value={method.id} disabled={busy} listClassName="topup-method-options"
             options={methods.map(m => ({ value: m.id, label: m.label }))} onChange={v => {
               setMethodId(v); setAmount(""); setProblem(undefined);
             }} />
-        </div>
-        <div className="checkout-field">
-          {method.custom ? <label htmlFor={id}>{t("billing.amountUsd")}
-            <input id={id} inputMode="decimal" maxLength={8} autoComplete="off" disabled={busy}
-              value={amount} aria-invalid={amount !== "" && !valid} onChange={e => setAmount(e.target.value)} />
-          </label> : <span>{t("billing.amountUsd")}</span>}
-          {!!method.quick.length && <div className="checkout-presets" role="group" aria-label={t("billing.quickAmount")}>
-            {method.quick.map(n => <button type="button" className="button" key={String(n)} disabled={busy}
-              aria-label={`${formatMoney(n, 2)} USD`} aria-pressed={credit === n}
-              onClick={() => setAmount(formatMicroUsdInput(n, 2))}>
-              {formatMoney(n, 2)}</button>)}
-          </div>}
-          {method.custom && amount && !valid && <small>{t("checkout.amountRange", { min: money(method.min), max: money(method.max) })}</small>}
-        </div>
+        </PaymentMethodField>
         <button className="button primary-button" type="submit" disabled={busy || !valid}>{t("checkout.reviewAction")}</button>
-      </form>}
-    </div>}
-    {pending && <div className="checkout-actions">
-      <button type="button" className="button" disabled={busy}
-        onClick={() => void act(refresh)}>{t("checkout.checkStatus")}</button>
-      <button type="button" className="button primary-button" disabled={busy}
-        onClick={() => void act(() => confirm(pending))}>{t("checkout.retryConfirmation")}</button>
-    </div>}
-    {problem && <div className="checkout-problem" role="alert"><span>{t(problem.key, { count: problem.count ?? "", limit: problem.limit ?? "" })}</span>
-      {problem.limit !== undefined && <a className="entry-account-link" href="#top-up-history">{t("billing.paymentHistory")}</a>}
-      {!page && !pending && <button className="button" type="button" disabled={busy} onClick={() => void act(refresh)}>{t("common.retry")}</button>}
-    </div>}
-    {visibleHistory && <div className="checkout-history" id="top-up-history">
-      <header><h3 ref={heading} tabIndex={-1}>{t("billing.paymentHistory")}</h3>
-        <button className="button checkout-refresh" type="button" disabled={busy} aria-label={t("checkout.refresh")}
-          data-relay-tooltip={t("checkout.refresh")} onClick={() => void act(refresh)}><RefreshCw aria-hidden="true" /></button></header>
-      {!!page?.items.length && <ul className="own-key-list">{page.items.map(p => <li key={p.id}>
-        <div className="own-key-detail"><strong>{p.label}</strong><span>{formatUtcMinute(p.at)}</span>
-          <span className="checkout-state" data-state={p.state}>{t(states[p.state])}</span></div>
-        <div className="own-key-tools"><strong>{money(p.amount)}</strong>
-          {p.total !== p.amount && <span>{t(p.state === "paid" ? "checkout.paidTotal" : "checkout.total")}: {money(p.total)}</span>}
-          {p.canResume && <button className="button checkout-continue" type="button"
-            aria-disabled={busy} onClick={() => void act(() => resume(p))}>
-            {t(resuming === p.id ? "checkout.checking" : "checkout.resume")}</button>}
-          {p.receipt && <a className="entry-account-link checkout-receipt" href={customerWalletEntryPath(p.receipt)}>{t("receipt.walletEntry")}</a>}</div>
-        {p.receipt && <OwnRefund payment={p} csrf={csrf} disabled={busy} onUpdate={updatePayment} />}
-      </li>)}</ul>}
-      {page?.next && <button className="button" type="button" disabled={busy} onClick={() => void act(async () => {
-        const more = await readTopUps({ before: page.next! });
-        setPage({ items: [...page.items, ...more.items], next: more.next });
-      })}>{t("pagination.nextPage")}</button>}
-    </div>}
+      </form>)}
+      {!pending && !method && (methodsFailed ? <FailureNotice className="checkout-problem" message={t("billing.methodsLoadFailed")}>
+        <button type="button" className="button" disabled={busy} onClick={() => void act(refreshMethods)}>{t("common.retry")}</button>
+      </FailureNotice> : !methods && <WorkspacePending />)}
+      {pending && <div className="checkout-actions">
+        <button type="button" className="button" disabled={busy}
+          onClick={() => void act(refresh)}>{t("checkout.checkStatus")}</button>
+        <button type="button" className="button primary-button" disabled={busy}
+          onClick={() => void act(() => confirm(pending))}>{t("checkout.retryConfirmation")}</button>
+      </div>}
+      {!problem?.inHistory && problemNotice}
+    </BalancePanel>
+    <PaymentHistoryPanel className="checkout-history" id="top-up-history" headingRef={heading}>
+      {problem?.inHistory && problemNotice}
+      {!page ? !problem && <WorkspacePending className="checkout-loading" />
+        : !count ? <WorkspaceEmpty compact icon={CreditCard} title={t("billing.noPaymentsYet")} />
+        : <PaymentHistoryTable>{visiblePayments?.map(p => <Fragment key={p.id}>
+          <tr className="checkout-payment-row" data-actions={p.canResume || !!p.receipt || undefined}>
+            <td><time dateTime={new Date(p.at * 1000).toISOString()}>{formatUtcMinute(p.at)}</time></td>
+            <td>{p.label}</td>
+            <td><span className="checkout-state" data-state={p.state}>{t(states[p.state])}</span></td>
+            <td className="checkout-payment-amount">{money(p.amount)}
+              {p.total !== p.amount && <small>{t(p.state === "paid" ? "checkout.paidTotal" : "checkout.total")}: {money(p.total)}</small>}
+            </td>
+          </tr>
+          {(p.canResume || p.receipt) && <tr className="checkout-payment-actions"><td colSpan={4}>
+            <div className="checkout-payment-tools">
+              {p.canResume && <button className="button checkout-continue" type="button"
+                aria-disabled={busy} onClick={() => void act(() => resume(p), true)}>
+                {t(resuming === p.id ? "checkout.checking" : "checkout.resume")}</button>}
+              {p.receipt && <a className="entry-account-link checkout-receipt" href={customerWalletEntryPath(p.receipt)}>{t("receipt.walletEntry")}</a>}
+              {p.receipt && <OwnRefund payment={p} csrf={csrf} workspace={workspace} disabled={busy} onUpdate={updatePayment} />}
+            </div>
+          </td></tr>}
+        </Fragment>)}</PaymentHistoryTable>}
+      {count > 0 && <Pagination label={t("billing.paymentPages")} count={count} page={currentPage} size={paymentsPerPage}
+        cursor={{ more: !!page?.next, blocked: busy }} onPage={selectPaymentPage} />}
+    </PaymentHistoryPanel>
   </section>;
 }

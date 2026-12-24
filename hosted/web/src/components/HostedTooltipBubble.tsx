@@ -1,5 +1,5 @@
 import type { ComponentPropsWithRef } from "react";
-import { positionTooltip, type TooltipPlacement } from "../../../../shared/frontend/tooltipPosition";
+import { positionTooltip, type TooltipPlacement } from "@shared/ui/tooltipPosition";
 import "./hosted-tooltips.css";
 
 export const tooltipHoverDelayMs = 550;

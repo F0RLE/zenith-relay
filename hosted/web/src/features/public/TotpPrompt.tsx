@@ -1,18 +1,17 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { useLocale } from "../../i18n/LocaleProvider";
-import type { MessageKey } from "../../i18n/types";
+import { useLocale } from "@/i18n/LocaleProvider";
+import type { MessageKey } from "@/i18n/types";
 import "./customer-profile.css";
 
-export function TotpPrompt({ acceptRecovery, submit, submitLabel, cancel, busy, error, hint, destructive, cancelLabel = "common.cancel" }: {
+export function TotpPrompt({ acceptRecovery, submit, submitLabel, cancel, busy, error, hint, destructive }: {
   acceptRecovery: boolean;
   submit: (code: string) => void;
   submitLabel: MessageKey;
-  cancel: () => void;
+  cancel?: () => void;
   busy: boolean;
   error?: MessageKey | undefined;
   hint?: string | undefined;
   destructive?: boolean;
-  cancelLabel?: MessageKey | undefined;
 }) {
   const { t } = useLocale();
   const [recovery, setRecovery] = useState(false), [code, setCode] = useState("");
@@ -40,7 +39,7 @@ export function TotpPrompt({ acceptRecovery, submit, submitLabel, cancel, busy, 
     <div className="profile-inline">
       <button type="submit" className={`button ${destructive ? "danger-button" : "primary-button"}`}
         disabled={!valid || busy}>{t(submitLabel)}</button>
-      <button type="button" className="button quiet-button" disabled={busy} onClick={cancel}>{t(cancelLabel)}</button>
+      {cancel && <button type="button" className="button quiet-button" disabled={busy} onClick={cancel}>{t("common.cancel")}</button>}
     </div>
     {acceptRecovery && <button type="button" className="button profile-text-button" disabled={busy}
       onClick={() => { setRecovery(value => !value); setCode(""); }}>

@@ -1,0 +1,146 @@
+.landing.hosted-entry.customer-email-callback .hosted-entry-content {
+  max-inline-size: 26rem;
+  padding-block: var(--space-5);
+  align-content: safe center;
+  justify-items: center;
+  gap: var(--space-3);
+  text-align: center;
+}
+.customer-email-callback .hosted-entry-content > h1 {
+  font-size: clamp(24px, 4vw, 32px);
+  line-height: 1.2;
+  text-wrap: balance;
+}
+.customer-email-callback .relay-problem {
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+  text-align: center;
+}
+.customer-email-callback .hosted-entry-content > .key-button {
+  margin-block-start: var(--space-1);
+  white-space: normal;
+}
+
+.customer-email-flow,
+.customer-email-field,
+.customer-email-receipt {
+  display: grid;
+  gap: var(--space-3);
+  min-inline-size: 0;
+}
+
+.customer-email-field,
+.customer-email-receipt { gap: var(--space-2); }
+.customer-email-field label,
+.customer-email-flow p { font-size: 14px; line-height: 1.45; }
+.customer-email-field label { font-weight: 550; }
+.customer-email-field input {
+  inline-size: 100%;
+  min-block-size: var(--space-7);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--provider-border, var(--control-border));
+  border-radius: var(--radius-control);
+  background: var(--provider-surface, var(--control-bg, var(--surface)));
+  color: var(--provider-ink, var(--text));
+  font: inherit;
+  font-size: 16px;
+  caret-color: var(--provider-focus, var(--accent));
+}
+.customer-email-field input::placeholder { color: var(--sign-in-nav-secondary, var(--muted)); opacity: 1; }
+.customer-email-field input:focus-visible,
+.customer-email-flow .customer-email-text-action:focus-visible,
+.landing .customer-email-flow .customer-email-action:focus-visible {
+  outline: 2px solid var(--provider-focus, var(--accent));
+  outline-offset: 2px;
+}
+.customer-email-field input[aria-invalid="true"] { border-color: var(--error); }
+.customer-email-flow .customer-email-action {
+  min-block-size: var(--space-7);
+  gap: var(--space-2);
+  white-space: normal;
+}
+.customer-email-flow .customer-email-action[aria-disabled="true"] { cursor: wait; }
+.customer-email-receipt h3 { font-size: 20px; font-weight: 550; line-height: 1.2; }
+.customer-email-receipt h3:focus { outline: none; }
+.customer-email-address { justify-self: start; overflow-wrap: anywhere; font-weight: 550; }
+.customer-email-flow .customer-email-help { color: var(--sign-in-nav-secondary, var(--secondary)); }
+.customer-email-flow .customer-email-error { color: var(--error); }
+.customer-email-tools {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  column-gap: var(--space-3);
+}
+.customer-email-text-action {
+  min-block-size: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--sign-in-nav-action, var(--accent));
+  font: inherit;
+  font-size: 14px;
+  text-align: start;
+}
+.customer-email-text-action:only-child { margin-inline-start: auto; }
+.customer-email-text-action[aria-disabled="true"] { color: var(--sign-in-nav-secondary, var(--muted)); cursor: default; }
+@media (hover: hover) {
+  .customer-email-text-action:hover:not([aria-disabled="true"]) { text-decoration: underline; text-underline-offset: 3px; }
+}
+
+.relay-app .customer-email-preview {
+  --email-preview-inset: var(--space-5);
+  inline-size: min(100% - 24px, 620px);
+}
+.customer-email-preview > .dialog-header { padding-inline: var(--email-preview-inset); }
+.customer-email-preview > .dialog-body {
+  gap: var(--space-2);
+  padding: var(--space-3) var(--email-preview-inset);
+}
+.customer-email-subject { overflow-wrap: anywhere; color: var(--secondary); font-size: 14px; }
+.customer-email-preview iframe {
+  display: block;
+  inline-size: 100%;
+  block-size: min(460px, 58dvh);
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--page);
+}
+.customer-email-preview > .dialog-footer {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) minmax(0, max-content);
+  justify-content: end;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--email-preview-inset);
+  border-block-start: 1px solid var(--border);
+}
+.customer-email-preview .dialog-footer > .copy-control { display: contents; }
+.customer-email-preview .dialog-footer :is(.button, .key-button) {
+  grid-row: 1;
+  justify-content: center;
+  min-inline-size: 0;
+  min-block-size: 44px;
+  padding-inline: var(--space-3);
+  white-space: normal;
+}
+.customer-email-preview .dialog-footer :is(.form-note, .copy-fallback) {
+  grid-column: 1 / -1;
+  min-inline-size: 0;
+  margin: 0;
+}
+@media (max-width: 480px) {
+  .relay-app .customer-email-preview { --email-preview-inset: var(--space-3); }
+  .customer-email-preview > .dialog-footer { grid-template-columns: minmax(0, 1fr); }
+  .customer-email-preview .dialog-footer > .key-button { grid-row: 2; }
+  .customer-email-preview iframe { block-size: min(460px, 54dvh); }
+}
+
+@media (max-width: 700px), (max-width: 1000px) and (max-height: 500px) and (pointer: coarse) {
+  .landing-sign-in .customer-email-flow {
+    --provider-surface: color-mix(in srgb, var(--hero-secondary) 6%, var(--hero-ground));
+    --provider-border: var(--hero-muted);
+    --provider-ink: var(--hero-ink);
+    --provider-focus: var(--hero-ink);
+  }
+  .landing-sign-in .customer-email-flow .customer-email-action { background: var(--hero-ink); color: var(--hero-ground); }
+  .landing-sign-in .customer-email-preview { color: var(--text); }
+}

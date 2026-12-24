@@ -1,3 +1,5 @@
 .site-mark-image { flex: none; object-fit: contain; }
-.site-wordmark { display: inline-flex; align-items: flex-start; gap: .14em; line-height: 1.1; white-space: nowrap; }
-.site-wordmark-suffix { margin-block-start: .2em; font-size: .5em; letter-spacing: normal; }
+
+/* The web sidebar stays pine in both themes; Desktop uses a themed surface. */
+.hosted-app:not([data-desktop-workspace]) .hosted-mode .relay-mark-ink { display: none; }
+.hosted-app:not([data-desktop-workspace]) .hosted-mode .relay-mark-mint { display: inline; }

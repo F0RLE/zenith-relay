@@ -1,5 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState, type ToggleEvent } from "react";
-import { observeOverlayPosition } from "../../../../shared/frontend/observeOverlayPosition";
+import { observeOverlayPosition } from "@shared/ui/observeOverlayPosition";
 
 type PlacePopover = (panel: HTMLDivElement, anchor: DOMRect) => void;
 

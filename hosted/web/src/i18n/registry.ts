@@ -1,27 +1,32 @@
-import en from "./messages/en.json" with { type: "json" };
+import registry from "./registry.json" with { type: "json" };
+import { english, sharedMessages } from "./sharedMessages";
 import type { Messages } from "./types";
 
-interface LocaleDefinition {
-  code: string;
+export type Locale = keyof typeof registry;
+type LocaleMetadata = {
   label: string;
-  shortLabel: string;
   direction: "ltr" | "rtl";
   weekStart: number;
-  load: () => Promise<Partial<Messages>>;
-}
+  shared?: boolean;
+};
+const metadata = registry as Record<Locale, LocaleMetadata>;
 
-/** Only metadata is eager. New languages need a resource and one registry entry. */
-export const locales = [
-  { code: "ru", label: "Русский", shortLabel: "RU", direction: "ltr", weekStart: 1, load: () => import("./messages/ru.json").then(module => module.default) },
-  { code: "en", label: "English", shortLabel: "EN", direction: "ltr", weekStart: 0, load: () => Promise.resolve(en) },
-  { code: "zh-CN", label: "简体中文", shortLabel: "中文", direction: "ltr", weekStart: 1, load: () => import("./messages/zh-CN.json").then(module => module.default) },
-] as const satisfies readonly LocaleDefinition[];
+export const locales = (Object.keys(metadata) as Locale[]).map(code => ({
+  code, ...metadata[code],
+  async load(): Promise<Partial<Messages>> {
+    if (code === "en") return english;
+    const [local, common] = await Promise.all([
+      import(`./messages/${code}.json`),
+      metadata[code].shared ? import(`../../../../shared/frontend/i18n/${code}.json`) : undefined,
+    ]);
+    return common ? { ...local.default, ...sharedMessages(common.default) } : local.default;
+  },
+}));
 
 export function languageCode(locale: Locale) {
   return locale.split("-")[0]!.toUpperCase();
 }
 
-export type Locale = (typeof locales)[number]["code"];
 export const defaultLocale: Locale = "en";
 export const localeStorageKey = "relay-hosted-locale";
 

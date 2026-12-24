@@ -1,33 +1,28 @@
-import { useId } from "react";
+import { useEffect, useId, useRef } from "react";
 import type { ReactNode } from "react";
-import { ChevronLeft, ChevronRight } from "../../components/Icons";
-import { useLocale } from "../../i18n/LocaleProvider";
-import { formatModelPrice } from "./model";
+import type { PricePair as Pair } from "@/api/models/priceComparison";
+import { ChevronLeft, ChevronRight, Clock3 } from "@/components/Icons";
+import { useLocale } from "@/i18n/LocaleProvider";
+import { formatPercent } from "@/i18n/values";
+import { formatModelPrice, type ModelPriceUnit, type pricePairPresentation } from "./model";
 import { PriceBreakdown, type Breakdown } from "./PriceBreakdown";
+import { pricePairUnit } from "./priceLabels";
 import "./price-table.css";
 
-type Pair<T> = { input: T; output: T };
 type Rates = Pair<string | null>;
-export type TokenPrice = {
-  rates: Rates;
-  official?: { rates: Rates; savings: Pair<number | null>; source?: string } | null;
-};
-export type ImagePrice = {
-  model: string;
-  image: { official: string; relay: string; source: string; savings: number };
-};
-export type PriceRow = {
+export type PriceRow = ReturnType<typeof pricePairPresentation> & {
   model: string;
   identity?: ReactNode;
-  variantId?: string | undefined;
-  next?: Rates;
+  baseOnly?: boolean;
+  scheduled?: boolean;
+  targeted?: boolean;
   breakdown?: Breakdown;
-} & (TokenPrice | ImagePrice);
+};
 
-function PricePair({ rates, savings }: { rates: Rates; savings?: Pair<number | null> }) {
+function PricePair({ rates, savings, unit }: { rates: Rates; savings?: Pair<number | null>; unit: ModelPriceUnit }) {
   const { locale } = useLocale();
   const rate = (side: keyof Rates) => {
-    const price = formatModelPrice(rates[side], locale, 2);
+    const price = formatModelPrice(rates[side], locale, 2, unit);
     const Tag = savings?.[side] ? "s" : "span";
     return <Tag data-rate={side} data-long-rate={price.length > 7 || undefined}>{price}</Tag>;
   };
@@ -36,92 +31,93 @@ function PricePair({ rates, savings }: { rates: Rates; savings?: Pair<number | n
   </span>;
 }
 
-function rowSavings(row: PriceRow) {
-  return "image" in row ? { input: row.image.savings, output: row.image.savings } : row.official?.savings;
+function maxSaving({ reference }: PriceRow) {
+  return Math.max(reference?.savings.input ?? 0, reference?.savings.output ?? 0);
 }
 
-function Discount({ values }: { values: Pair<number | null> }) {
-  const { input, output } = values;
-  const { locale, t } = useLocale();
-  const percent = (value: number) => new Intl.NumberFormat(locale, {
-    style: "percent", maximumFractionDigits: 12,
-  }).format(-value / 100);
-  return input && input === output ? <span className="price-discount">{percent(input)}</span>
-    : <span className="price-discount-pair">
-      {input && <span className="price-discount">{t("landing.discountInput", { percent: percent(input) })}</span>}
-      {output && <span className="price-discount">{t("landing.discountOutput", { percent: percent(output) })}</span>}
-    </span>;
-}
-
-export function PriceTable({ rows, heading, description, name, preview = false, descriptionId }: {
+export function PriceTable({ rows, heading, name, unit, descriptionId, baseOnly = false }: {
   rows: readonly PriceRow[];
   heading: string;
-  description: string;
   name: string;
-  preview?: boolean;
+  unit: ModelPriceUnit;
   descriptionId?: string;
+  baseOnly?: boolean;
 }) {
   const { t, locale } = useLocale();
   const generatedId = useId();
+  const target = useRef<HTMLTableRowElement>(null);
+  const targetId = rows.find(row => row.targeted)?.model;
+  // The workspace first reveals the staged pane and focuses its main region.
+  useEffect(() => {
+    if (targetId) {
+      target.current?.focus({ preventScroll: true });
+      target.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [targetId]);
   const noteId = descriptionId ?? generatedId;
-  const imageEstimate = new Intl.NumberFormat(locale, { maximumSignificantDigits: 2 });
-  const perImage = (usd: string) => `≈ $${imageEstimate.format(Number(usd))}`;
-  const comparison = rows.some(row => "image" in row || row.official);
-  const discount = rows.some(row => {
-    const values = rowSavings(row);
-    return values?.input || values?.output;
-  });
-  const comparisonLabel = t("landing.officialPrice");
-  const relayLabel = t(preview ? "landing.estimatedPrice" : "landing.relayPrice", { name });
+  const official = rows.some(row => row.reference?.source);
+  const catalog = rows.some(row => row.reference?.source === null);
+  const comparison = official || catalog;
+  const discount = rows.some(row => maxSaving(row) > 0);
+  const comparisonLabel = !catalog ? t("landing.officialPrice")
+    : official ? t("ownerCatalog.referenceRate") : t("landing.catalogPrice");
+  const discountLabel = rows.some(row => row.baseOnly && maxSaving(row) > 0) ? t("landing.baseDiscount") : t("landing.discount");
+  const discountHint = t("landing.maxDiscountHint");
+  const relayLabel = t("landing.relayPrice", { name });
   return <>
     <div className="price-table-layout"><table className="price-table" role="table" data-comparison={comparison} aria-labelledby={heading} aria-describedby={noteId}>
       <thead role="rowgroup"><tr role="row">
         <th scope="col" role="columnheader">{t("landing.model")}</th>
         {comparison && <th scope="col" role="columnheader" className="price-heading">{comparisonLabel}</th>}
         <th scope="col" role="columnheader" className="price-heading">{relayLabel}</th>
-        {discount && <th scope="col" role="columnheader" className="price-saving-heading">{t("landing.discount")}</th>}
+        {discount && <th scope="col" role="columnheader" className="price-saving-heading"
+          aria-description={discountHint} data-relay-tooltip={discountHint}>{discountLabel}</th>}
       </tr></thead>
       <tbody role="rowgroup">{rows.map(row => {
-        const official = "image" in row ? row.image : row.official;
-        const savings = rowSavings(row);
-        const saving = Boolean(savings?.input || savings?.output);
-        const retail = "image" in row ? <span className="price-image-rate">{perImage(row.image.relay)}</span> : <PricePair rates={row.rates} />;
-        const reference = <>
-          <span className="price-rate-label" aria-hidden="true">{comparisonLabel}</span>
-          {"image" in row ? <s>{perImage(row.image.official)}</s>
-            : row.official ? <PricePair rates={row.official.rates} savings={row.official.savings} /> : <span className="price-missing-rate">—</span>}
+        const { reference } = row;
+        const saving = maxSaving(row);
+        const retail = <>
+          {row.scheduled && <span className="scheduled-price-label" aria-hidden="true">
+            <span className="price-rate-label">{relayLabel}</span><Clock3 className="price-clock" />
+          </span>}
+          <PricePair rates={row.rates} unit={unit} />
         </>;
-        return <tr key={row.model} className="price-row" role="row" data-model-id={row.model} data-variant-id={row.variantId}
-          data-saving={saving} data-breakdown={!!row.breakdown || undefined}>
+        const label = reference ? t(reference.source ? "landing.officialPrice" : "landing.catalogPrice") : comparisonLabel;
+        const price = <>
+          <span className="price-rate-label" aria-hidden="true">{label}</span>
+          {reference ? <PricePair rates={reference.rates} savings={reference.savings} unit={unit} /> : <span className="price-missing-rate">—</span>}
+        </>;
+        return <tr key={row.model} className="price-row" role="row" data-model-id={row.model}
+          {...(row.targeted && { ref: target, tabIndex: -1 })}
+          data-saving={saving > 0} data-breakdown={!!row.breakdown || undefined}>
           <th scope="row" role="rowheader" aria-label={row.identity ? row.model : undefined}>{row.identity ?? <code>{row.model}</code>}</th>
-          {comparison && <td role="cell" className="price-official">
-            {official?.source ? <a href={official.source} rel="noreferrer">{reference}</a> : reference}
+          {comparison && <td role="cell" className="price-official" data-relay-tooltip={label !== comparisonLabel ? label : undefined}>
+            {reference?.source ? <a href={reference.source} rel="noreferrer">{price}</a>
+              : <span className="price-reference">{price}</span>}
           </td>}
           <td role="cell" className="price-retail">
-            <span className="price-rate-label" aria-hidden="true">{relayLabel}</span>
+            {!row.scheduled && <span className="price-rate-label" aria-hidden="true">{relayLabel}</span>}
             {row.breakdown ? <PriceBreakdown breakdown={row.breakdown}>{retail}</PriceBreakdown> : retail}
-            {row.next && <small className="price-next">{t("modelCatalog.nextPrice", {
-              price: `${formatModelPrice(row.next.input, locale, 2)} / ${formatModelPrice(row.next.output, locale, 2)}`,
-            })}</small>}
           </td>
-          {discount && <td role="cell" className="price-saving">{saving && savings && <Discount values={savings} />}</td>}
+          {discount && <td role="cell" className="price-saving">
+            {saving > 0 && <span className="price-discount">{formatPercent(-saving / 100, locale, 12)}</span>}
+          </td>}
         </tr>;
       })}</tbody>
     </table></div>
-    <p id={noteId} hidden>{description}</p>
+    <p id={noteId} hidden>{t(pricePairUnit(unit, baseOnly))}</p>
   </>;
 }
 
-export function PricePager({ kind, value, move, atStart = false, atEnd = false, announce = true }: {
-  kind: "providers" | "models"; value: string; move?: (step: number) => void; atStart?: boolean; atEnd?: boolean;
-  announce?: boolean;
+export function PricePager({ index, pages, move }: {
+  index: number; pages: number; move: (step: number) => void;
 }) {
   const { t } = useLocale();
-  return <div className="price-pager" data-kind={kind}>
-    {move && <button className="price-step" type="button" disabled={atStart} onClick={() => move(-1)}
-      aria-label={t(kind === "providers" ? "landing.previousProvider" : "landing.previousModels")}><ChevronLeft aria-hidden="true" /></button>}
-    <span aria-live={announce ? "polite" : "off"}>{value}</span>
-    {move && <button className="price-step" type="button" disabled={atEnd} onClick={() => move(1)}
-      aria-label={t(kind === "providers" ? "landing.nextProvider" : "landing.nextModels")}><ChevronRight aria-hidden="true" /></button>}
+  return <div className="price-pager">
+    <button className="price-step" type="button" disabled={index === 0} onClick={() => move(-1)}
+      aria-label={t("landing.previousModels")}><ChevronLeft aria-hidden="true" /></button>
+    <span aria-live="polite">{index + 1} / {pages}</span>
+    <button className="price-step" type="button" disabled={index === pages - 1} onClick={() => move(1)}
+      aria-label={t("landing.nextModels")}><ChevronRight aria-hidden="true" /></button>
   </div>;
 }

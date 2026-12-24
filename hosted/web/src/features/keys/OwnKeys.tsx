@@ -1,153 +1,411 @@
 import { useEffect, useRef, useState } from "react";
-import { ControlError, uuidText } from "../../api/control";
-import { issueKey, readKeys, revokeKey, setKeyPaused, type OwnKey } from "../../api/keys";
-import { KeyRound, Plus } from "../../components/Icons";
-import { WorkspaceEmpty } from "../../components/WorkspaceEmpty";
-import { useLocale } from "../../i18n/LocaleProvider";
-import type { MessageKey } from "../../i18n/types";
+import { ControlError, isUuid } from "@/api/control";
+import { changeFailure, readFailure } from "@/features/changeFailure";
+import { ControlFailureDetails } from "@/features/ControlFailureDetails";
+import { FailureNotice } from "@shared/ui/FailureNotice";
+import { issueKey, readKeyModels, readKeys, revokeKey, saveKeyBudget, saveKeyModels, setKeyPaused, type OwnKey } from "@/api/customer/keys";
+import { CopyValueButton } from "@/components/CopyButton";
+import { KeyRound, Models, Pause, Play, Plus, RefreshCw, Trash, Wallet } from "@/components/Icons";
+import { WorkspaceEmpty } from "@/components/WorkspaceEmpty";
+import { useLocale } from "@/i18n/LocaleProvider";
+import type { MessageKey } from "@/i18n/types";
+import { hostedApiBase } from "@/installation";
+import { KeyBudgetEditor } from "./KeyBudget";
 import { KeyDisclosure } from "./KeyDisclosure";
-import { focusKey, KeyConfirmation, KeyList, KeyTimestamp, type KeyIntent } from "./KeyList";
+import { KeyEditor } from "./KeyEditor";
+import { focusKey, KeyConfirmation, KeyList, type KeyIntent, type KeyListRow } from "./KeyList";
+import { KeyPanel } from "./KeyPanel";
 import { KeysGuideLink } from "./KeysGuideLink";
 import "./keys.css";
+import { WorkspacePending } from "@/components/WorkspacePending";
+import { rememberRead, useWorkspaceReads } from "../app/WorkspaceReads";
+import { WorkspaceTitle } from "../app/WorkspaceTitle";
+import { WorkspaceFailure, useWorkspaceFeedback } from "../app/WorkspaceFeedback";
 
-type Intent = { kind: KeyIntent; key: OwnKey };
+type Intent = { kind: KeyIntent | "models" | "budget"; key: OwnKey };
+type KeyProblem = { title: MessageKey; name: string };
 function pendingOperation(storage: string) {
-  try { const id = sessionStorage.getItem(storage); return id && uuidText.test(id) ? id : null; } catch { return null; }
+  try { const id = sessionStorage.getItem(storage); return isUuid(id) ? id : null; } catch { return null; }
 }
 
-export function OwnKeys({ csrf, workspace, paused }: { csrf: string; workspace: string; paused: boolean }) {
+export function OwnKeys({ csrf, workspace, paused, apiEnabled, onRefresh, createRequested, onCreateHandled, onKeysChanged }: {
+  csrf: string; workspace: string; paused: boolean; apiEnabled: boolean; onRefresh: () => void;
+  createRequested: boolean; onCreateHandled: () => void; onKeysChanged: () => void;
+}) {
   const { t } = useLocale();
+  const { success } = useWorkspaceFeedback();
   const storage = "relay.pendingKey." + workspace;
   const op = useRef(pendingOperation(storage));
   const locked = useRef(false);
   const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [retry, setRetry] = useState(0);
-  const [page, setPage] = useState<Awaited<ReturnType<typeof readKeys>>>();
-  const [error, setError] = useState<MessageKey | null>(null);
-  const [recovered, setRecovered] = useState(false);
-  const [secret, setSecret] = useState<string | null>(null);
+  const reads = useWorkspaceReads();
+  const [currentPage, setPage] = useState<Awaited<ReturnType<typeof readKeys>>>();
+  const page = currentPage ?? reads?.get("key-list") as typeof currentPage;
+  const [fault, setFault] = useState<{ key: MessageKey; cause: ControlError | undefined; task: KeyProblem | undefined }>();
+  const error = fault?.key;
+  function setError(key: MessageKey | null, cause?: unknown, task?: KeyProblem) {
+    setFault(key ? { key, cause: cause instanceof ControlError ? cause : undefined, task } : undefined);
+  }
+  const [recovered, setRecovered] = useState<string | null>(null);
+  const [secret, setSecret] = useState<{ value: string; target: string | null } | null>(null);
   const [intent, setIntent] = useState<Intent | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
+  const selectedOp = currentPage?.keys.find(item => item.id === selected)?.operation_id;
+  const generation = useRef(0);
+  const hidden = useRef(false);
   const [creating, setCreating] = useState(false);
-  const [name, setName] = useState("");
+  const [modelChoices, setModelChoices] = useState<string[]>();
+  const [modelReadFailed, setModelReadFailed] = useState<MessageKey>();
+  const [modelAttempt, setModelAttempt] = useState(0);
   const createButton = useRef<HTMLButtonElement>(null);
-  const nameField = useRef<HTMLInputElement>(null);
-  const focusCreate = useRef(false);
+  const focusAfter = useRef<"create" | number | null>(null);
+  const canIssue = !paused && apiEnabled;
+  useEffect(() => {
+    if (!createRequested || (!currentPage && !error)) return;
+    onCreateHandled();
+    if (!currentPage || !canIssue || busy || secret || intent || op.current) return;
+    setError(null);
+    setCreating(true);
+  }, [createRequested, currentPage, error, onCreateHandled, canIssue, busy, secret, intent]);
   const remember = (id: string | null) => {
     op.current = id;
     try { if (id) sessionStorage.setItem(storage,id); else sessionStorage.removeItem(storage); } catch { /* In-memory recovery still works. */ }
   };
-  function failure(e: unknown) {
-    if (e instanceof ControlError && e.status === 401) { setSecret(null); location.replace("/login"); }
-    else setError(e instanceof ControlError && e.code === "service_paused" ? "customer.maintenance"
-      : e instanceof ControlError && e.status === 429 ? "keys.issueLimit" : "unavailable.server");
+  function recoverIssue(key: OwnKey) {
+    remember(null);
+    setRecovered(key.status === "revoked" ? null : key.id);
+    onKeysChanged();
+  }
+  function failure(e: unknown, fallback: MessageKey = readFailure(e)) {
+    if (e instanceof ControlError && e.status === 401) { setSecret(null); location.replace("/login"); return; }
+    const apiDisabled = e instanceof ControlError && e.code === "customer_api_disabled";
+    if (apiDisabled || fallback === "keys.notConfirmed") {
+      setCreating(false); setIntent(null);
+      if (apiDisabled) onRefresh();
+    }
+    if (!apiDisabled && (fallback === "keys.changeUnknown" || fallback === "change.invalidReply" || fallback === "change.timeout")) {
+      // The write may have succeeded. Do not offer actions on a stale key.
+      setIntent(null); setSelected(null); setPage(undefined);
+    }
+    // A later read failure cannot change what was already acknowledged.
+    if (fallback === "keys.issuedRefreshFailed" || fallback === "keys.removedRefreshFailed" || fallback === "keys.notConfirmed") {
+      setError(fallback, e);
+      return;
+    }
+    setError(apiDisabled ? "keys.apiPaused"
+      : e instanceof ControlError && e.code === "service_paused" ? "customer.maintenance"
+      : e instanceof ControlError && e.code === "invalid_key_request" ? "keys.invalidRequest"
+      : e instanceof ControlError && e.code === "invalid_key_models" ? "keys.invalidModels"
+      : e instanceof ControlError && e.code === "key_issue_limit" ? "keys.issueLimit"
+      : e instanceof ControlError && e.status === 429 ? "keys.rateLimit" : fallback, e);
   }
   useEffect(() => {
     const c = new AbortController();
     let active = true;
-    const clearSecret = () => setSecret(null);
+    const version = generation.current;
+    const clearSecret = () => { hidden.current = true; setSecret(null); };
+    const resume = () => { hidden.current = false; };
     window.addEventListener("pagehide", clearSecret);
+    window.addEventListener("pageshow", resume);
     // Recovery is a read. A reload must never repeat issuance or redisplay a secret.
     const saved = op.current;
     void Promise.all([readKeys(undefined,c.signal), saved ? readKeys({operation_id:saved},c.signal) : null]).then(([p, found]) => {
-      if (!active) return;
-      setPage(p); setError(null);
-      if (found?.keys.length) { setRecovered(true); remember(null); }
+      if (!active || generation.current !== version) return;
+      rememberRead(reads, "key-list", p); setPage(p); setError(null);
+      if (found?.keys[0]) recoverIssue(found.keys[0]);
       else if (saved) setError("keys.notConfirmed");
-    }).catch(e => { if (active) failure(e); });
-    return () => { active = false; c.abort(); window.removeEventListener("pagehide",clearSecret); };
-  }, [workspace,retry]);
-  useEffect(() => { if (creating && !paused) nameField.current?.focus(); }, [creating, paused]);
+    }).catch(e => { if (active && generation.current === version) {
+      reads?.delete("key-list");
+      if (refreshing && fault?.task && !(e instanceof ControlError && e.status === 401)) {
+        setIntent(null); setSelected(null); setPage(undefined);
+        setError("keys.refreshFailed", fault.cause, fault.task);
+      } else failure(e, saved ? "keys.notConfirmed" : readFailure(e));
+    } }).finally(() => { if (active) setRefreshing(false); });
+    return () => {
+      active = false; c.abort();
+      window.removeEventListener("pagehide", clearSecret);
+      window.removeEventListener("pageshow", resume);
+    };
+  }, [workspace,retry,reads]);
+  function replaceKey(updated: OwnKey) {
+    setPage(current => current && { ...current, keys: current.keys.map(item => item.id === updated.id ? updated : item) });
+  }
   useEffect(() => {
-    if (!focusCreate.current || busy || creating || secret) return;
-    focusCreate.current = false;
-    createButton.current?.focus();
-  }, [busy, creating, secret]);
+    if (!selectedOp || busy || intent || creating || secret) return;
+    const controller = new AbortController();
+    const version = generation.current;
+    let loading = false;
+    const refresh = async () => {
+      if (loading || document.hidden || locked.current) return;
+      loading = true;
+      try {
+        const result = await readKeys({ operation_id: selectedOp }, controller.signal);
+        const updated = result.keys[0];
+        if (!controller.signal.aborted && generation.current === version && updated?.id === selected) {
+          if (updated.status === "revoked") await act(() => removeFromList(updated.id));
+          else replaceKey(updated);
+        }
+      } catch (e) {
+        if (!controller.signal.aborted && generation.current === version) failure(e);
+      } finally { loading = false; }
+    };
+    void refresh();
+    const timer = window.setInterval(refresh, 30000);
+    window.addEventListener("focus", refresh);
+    return () => { controller.abort(); clearInterval(timer); window.removeEventListener("focus", refresh); };
+  }, [selectedOp, selected, busy, intent, creating, secret]);
+  const editModels = creating || intent?.kind === "models";
+  useEffect(() => {
+    if (!editModels) return;
+    const controller = new AbortController();
+    setModelReadFailed(undefined);
+    void readKeyModels(controller.signal).then(choices => {
+      if (!controller.signal.aborted) setModelChoices(choices);
+    }).catch(e => {
+      if (controller.signal.aborted) return;
+      if (e instanceof ControlError && e.status === 401) { failure(e); return; }
+      setModelReadFailed(readFailure(e));
+    });
+    return () => controller.abort();
+  }, [editModels, modelAttempt, workspace]);
+  useEffect(() => {
+    if (!canIssue) setCreating(false);
+    if (paused && intent?.kind !== "revoke" || !canIssue && intent?.kind === "reissue") setIntent(null);
+  }, [canIssue, paused, intent?.kind]);
+  useEffect(() => {
+    if (focusAfter.current === null || busy || creating || secret) return;
+    const target = focusAfter.current;
+    focusAfter.current = null;
+    const neighbor = target !== "create" && (currentPage?.keys[target] ?? currentPage?.keys.at(-1));
+    if (neighbor) focusKey(neighbor.id);
+    else createButton.current?.focus();
+  }, [busy, creating, secret, currentPage]);
 
   function closeCreate() {
-    focusCreate.current = true;
-    setCreating(false); setName("");
+    focusAfter.current = "create";
+    setError(null);
+    setCreating(false);
   }
 
-  async function act(fn: () => Promise<void>) {
+  async function act(fn: () => Promise<void>, write = false) {
     if (locked.current) return;
+    generation.current++;
+    reads?.delete("key-list");
     locked.current = true; setBusy(true); setError(null);
-    try { await fn(); } catch (e) { failure(e); } finally { locked.current = false; setBusy(false); }
+    try { await fn(); }
+    catch (e) { failure(e, write ? changeFailure(e, "keys.changeUnknown") : readFailure(e)); }
+    finally { locked.current = false; setBusy(false); }
   }
-  async function issue(label: string, original: string | null) {
-    const id = op.current ?? crypto.randomUUID();
-    remember(id); setRecovered(false);
+  async function conflict(key: OwnKey, refusal: ControlError, title: MessageKey) {
+    setIntent(null);
+    const task = { title, name: key.name };
     try {
-      const result = await issueKey(csrf,id,label,original);
-      remember(null); setSecret(result.secret); setRecovered(!result.secret); setIntent(null); setCreating(false); setName("");
-      if (!result.secret) focusCreate.current = true;
       setPage(await readKeys());
+      setError(refusal.status === 404 ? "keys.missing" : "keys.stateChanged", refusal, task);
+      focusKey(key.id, true);
     } catch (e) {
-      if (!op.current) throw e;
-      if (e instanceof ControlError && ([400,401,403,404,429].includes(e.status) || e.code === "service_paused")) {
+      if (e instanceof ControlError && e.status === 401) { failure(e); return; }
+      // Drop the stale actions, not the original reason the write was refused.
+      setPage(undefined); setSelected(null);
+      setError(refusal.status === 404 ? "keys.staleMissing"
+        : title === "keys.pauseFailed" ? "keys.stalePause" : "keys.staleConflict", refusal, task);
+    }
+  }
+  async function issue(label: string, original: OwnKey | null, expires: string | null = null,
+    models: string[] | null = null, limit: string | null = null) {
+    const id = op.current ?? crypto.randomUUID();
+    remember(id); setRecovered(null);
+    let result: Awaited<ReturnType<typeof issueKey>>;
+    try {
+      result = await issueKey(csrf,id,label,original,expires,models,limit);
+    } catch (e) {
+      if (original && e instanceof ControlError && (e.code === "key_conflict" || e.status === 404)) {
+        remember(null); setSelected(null);
+        return conflict(original, e, "keys.reissueFailed");
+      }
+      if (e instanceof ControlError && ([400,401,403,404,429].includes(e.status)
+        || e.code === "key_conflict" || e.code === "service_paused" || e.code === "customer_api_disabled")) {
         remember(null); throw e;
       }
-      const found = await readKeys({operation_id:id});
-      if (!found.keys.length) { setError("keys.notConfirmed"); return; }
-      remember(null); setRecovered(true); setIntent(null); closeCreate(); setPage(await readKeys());
+      let found: Awaited<ReturnType<typeof readKeys>>;
+      try { found = await readKeys({operation_id:id}); }
+      catch (error) { failure(error, "keys.notConfirmed"); return; }
+      const key = found.keys[0];
+      if (!key || (original && key.id !== original.id)) { failure(e, "keys.notConfirmed"); return; }
+      result = { key, secret: null };
+    }
+    setIntent(null); setCreating(false);
+    if (hidden.current || !result.secret) recoverIssue(result.key);
+    else {
+      remember(null); onKeysChanged();
+      setSecret({ value: result.secret, target: original?.id ?? null });
+    }
+    if (original) {
+      if (result.key.status === "revoked") await removeFromList(result.key.id);
+      else replaceKey(result.key);
+      return;
+    }
+    setSelected(null);
+    if (result.key.status !== "revoked") {
+      setPage(current => current && { ...current, keys: [result.key, ...current.keys.filter(k => k.id !== result.key.id)] });
+    }
+    if (!result.secret) focusAfter.current = "create";
+    try { setPage(await readKeys()); }
+    catch (error) { failure(error, "keys.issuedRefreshFailed"); }
+  }
+  async function removeFromList(id: string) {
+    if (!page) return;
+    const index = page.keys.findIndex(key => key.id === id);
+    if (index < 0) return;
+    const keys = page.keys.filter(key => key.id !== id);
+    focusAfter.current = index;
+    setIntent(null); setSelected(null);
+    setRecovered(current => current === id ? null : current);
+    setPage({ keys, next: page.next });
+    onKeysChanged();
+    // Preserve already loaded pages. Even a removed boundary is a valid cursor.
+    if (!keys.length && page.next) {
+      try { setPage(await readKeys({ before: page.next })); }
+      catch (error) { failure(error, "keys.removedRefreshFailed"); }
+    }
+  }
+  async function removeKey(key: OwnKey) {
+    try { await revokeKey(csrf, key.id); }
+    catch (cause) {
+      if (cause instanceof ControlError && cause.status < 500 && cause.status !== 404) throw cause;
+      const task = { title: "keys.removalUnknown", name: key.name } as const;
+      // Neither a lost reply nor an acknowledgement for another key proves deletion.
+      let current: OwnKey | undefined;
+      try { current = (await readKeys({ operation_id: key.operation_id })).keys[0]; }
+      catch (check) {
+        if (check instanceof ControlError && check.status === 401) throw check;
+      }
+      if (!current || current.id !== key.id) {
+        setIntent(null); setSelected(null); setPage(undefined);
+        setError("keys.checkRemoval", cause, task);
+        return;
+      }
+      if (current.status !== "revoked") {
+        replaceKey(current);
+        if (current.status !== key.status) setIntent(null);
+        setError("keys.stillListed", cause, task);
+        return;
+      }
+    }
+    await removeFromList(key.id);
+  }
+  async function updatePolicy(key: OwnKey, mutation: () => Promise<OwnKey>) {
+    try {
+      replaceKey(await mutation());
+      onKeysChanged();
+      setIntent(null);
+      success(t("feedback.saved"));
+    } catch (e) {
+      if (e instanceof ControlError && e.code === "invalid_key_models") setModelAttempt(n => n+1);
+      if (!(e instanceof ControlError && (e.code === "key_conflict" || e.status === 404))) throw e;
+      await conflict(key, e, intent?.kind === "budget" ? "keys.limitFailed" : "keys.modelsFailed");
     }
   }
   async function changePause(key: OwnKey) {
     try {
-      const updated = await setKeyPaused(csrf, key.id, key.status === "active");
-      setPage(current => current && { ...current, keys: current.keys.map(item => item.id === updated.id ? updated : item) });
+      replaceKey(await setKeyPaused(csrf, key.id, key.status === "active"));
+      onKeysChanged();
+      success(t("feedback.saved"));
     } catch (e) {
       if (!(e instanceof ControlError && (e.code === "key_conflict" || e.status === 404))) throw e;
-      setPage(await readKeys());
-      setError("keys.stateChanged");
-      focusKey(key.id);
+      await conflict(key, e, key.status === "active" ? "keys.pauseFailed" : "keys.resumeFailed");
     }
   }
-  const disabled = busy || !page || !!secret;
-  return <section className="api-keys-page" aria-label={t("nav.keys")}>
-    <header className="page-heading customer-page-heading own-keys-heading"><h1>{t("nav.keys")}</h1>
-      {!paused && <button ref={createButton} className="button primary-button" type="button"
-        disabled={disabled || creating} aria-expanded={creating} onClick={() => { setIntent(null); setCreating(true); }}>
-        <Plus aria-hidden="true" />{t("keys.createKey")}</button>}
-      <KeysGuideLink />
-    </header>
-    <div className="own-keys">
-    {secret ? <KeyDisclosure secret={secret} onDone={() => { focusCreate.current = true; setSecret(null); }} />
-      : !paused && creating && <form className="owner-setup-form own-key-form table-shell" aria-label={t("keys.createKey")}
-        onKeyDown={e => { if (e.key === "Escape" && !busy) { e.preventDefault(); closeCreate(); } }} onSubmit={e => {
-        e.preventDefault(); if (!disabled && name.trim()) void act(() => issue(name.trim(),null));
-      }}>
-        <label>{t("keys.name")}<input ref={nameField} value={name} required maxLength={80} autoComplete="off" disabled={busy}
-          onChange={e => { setName(e.target.value); setIntent(null); }} /></label>
-        <div className="own-key-actions">
-          <button className="button" type="button" disabled={busy} onClick={closeCreate}>{t("common.cancel")}</button>
-          <button className="button primary-button" type="submit" disabled={disabled || !name.trim()}>{t("keys.createKey")}</button>
-        </div>
-      </form>}
-    {recovered && <p role="status">{t("keys.issueRecovered")}</p>}
-    {error && <div role="alert"><p>{t(error)}</p><button className="button" disabled={busy} onClick={() => setRetry(n => n+1)}>{t("common.retry")}</button></div>}
-    {!page && !error && <p role="status">{t("unavailable.connecting")}</p>}
-    {page && !page.keys.length && <WorkspaceEmpty icon={KeyRound} title={t("keys.empty")} />}
-    {!!page?.keys.length && <KeyList rows={page.keys.map(key => ({
-      id: key.id, name: key.name, mask: `${key.prefix}…`, status: key.status,
-      policy: <KeyTimestamp at={key.expires_at_s * 1000} showYear />,
-      lastRequestAt: key.last_request_at_s === null ? null : key.last_request_at_s * 1000,
-      actions: key.status !== "active" && key.status !== "paused" ? [] : [
-        ...(!paused ? [{ label: t("keys.reissue"), disabled, run: () => { setCreating(false); setIntent({ kind: "reissue", key }); } }] : []),
+  const disabled = busy || refreshing || !currentPage || !!secret;
+  const modelFeedback = modelReadFailed && <FailureNotice message={t(modelReadFailed)}>
+    <button type="button" className="text-button" onClick={() => setModelAttempt(n => n+1)}>{t("common.retry")}</button>
+  </FailureNotice>;
+  const modal = creating || intent?.kind === "models" || intent?.kind === "budget";
+  function refreshKeys() {
+    if (busy || refreshing) return;
+    setRefreshing(true);
+    setRetry(n => n + 1);
+  }
+  const canRefresh = !modal && error !== "keys.invalidRequest";
+  const title = fault?.task && t(fault.task.title);
+  const problem = error && (error !== "keys.apiPaused" || apiEnabled) && (
+    !modal && page && !secret ? <WorkspaceFailure brief={title} cause={fault.cause}
+      message={t(error, fault.task && { name: fault.task.name })}
+      copyMessage={fault.task && t(error, { name: "…" })} keep={error === "keys.notConfirmed" ? "check" : undefined}
+      action={canRefresh && !busy && !refreshing ? { label: t("keys.refresh"), run: refreshKeys } : undefined} />
+    : <FailureNotice title={title} message={t(error, fault.task && { name: fault.task.name })}
+        details={<ControlFailureDetails error={fault.cause} />}>
+        {canRefresh && <button type="button" className="button primary-button" disabled={busy}
+          aria-disabled={refreshing} aria-busy={refreshing} onClick={refreshKeys}>
+          {t(refreshing ? "common.loading" : "keys.refresh")}</button>}
+      </FailureNotice>);
+  const closeEditor = () => { setIntent(null); setError(null); };
+  const disclosure = secret && <KeyDisclosure secret={secret.value} reissued={!!secret.target} onDone={() => {
+    if (secret.target) focusKey(secret.target, true);
+    else focusAfter.current = "create";
+    setSecret(null);
+  }} />;
+  const rows: KeyListRow[] = (page?.keys ?? []).map(key => {
+    const live = key.status === "active" || key.status === "paused";
+    const open = (kind: Intent["kind"]) => () => { setError(null); setIntent({ kind, key }); };
+    const editModels = !paused && live ? open("models") : undefined;
+    const editBudget = !paused && live && key.budget ? open("budget") : undefined;
+    return {
+      key, disabled, editModels, editBudget,
+      actions: !live ? [] : [
+        ...(editModels ? [{ label: t("keys.modelAccess"), icon: <Models />, disabled, dialog: true, run: editModels }] : []),
+        ...(editBudget ? [{ label: t(key.budget?.monthly_limit_micro_usd ? "keys.editLimit" : "keys.addLimit"),
+          icon: <Wallet />, disabled, dialog: true, run: editBudget }] : []),
+        ...(canIssue ? [{ label: t("keys.reissue"), icon: <RefreshCw />, disabled, run: open("reissue") }] : []),
         { label: t(key.status === "paused" ? "keys.resume" : "keys.pause"),
+          icon: key.status === "paused" ? <Play /> : <Pause />,
           disabled: disabled || (paused && key.status === "paused"),
-          run: () => { setCreating(false); setIntent(null); void act(() => changePause(key)); } },
-        { label: t("keys.revoke"), danger: true, disabled, run: () => { setCreating(false); setIntent({ kind: "revoke", key }); } },
+          run: () => { setIntent(null); void act(() => changePause(key), true); } },
+        { label: t("keys.delete"), icon: <Trash />, danger: true, disabled, run: open("revoke") },
       ],
-      detail: (key.status === "active" || key.status === "paused") && intent?.key.id === key.id && (!paused || intent.kind === "revoke") &&
-        <KeyConfirmation key={intent.kind} name={key.name} kind={intent.kind} busy={disabled}
+      detail: secret?.target === key.id ? disclosure :
+        live && intent?.key.id === key.id && (intent.kind === "reissue" || intent.kind === "revoke") &&
+        <KeyConfirmation key={intent.kind} source={key} kind={intent.kind} busy={disabled}
           onCancel={restore => { setIntent(null); if (restore) focusKey(key.id, true); }} onConfirm={() => void act(async () => {
-            if (intent.kind === "reissue") await issue(key.name, key.id);
-            else {
-              await revokeKey(csrf, key.id); setIntent(null); setPage(await readKeys()); focusKey(key.id);
-            }
-          })} />,
-    }))} />}
-    {page?.next && <button type="button" className="button" disabled={busy} onClick={() => void act(async () => {
+            if (intent.kind === "reissue") await issue(key.name, key);
+            else await removeKey(key);
+          }, intent.kind === "revoke")} />,
+    };
+  });
+  const current = rows.find(row => row.key.id === selected);
+  const select = (id: string | null) => { setIntent(null); setSelected(id); };
+  return <section className="api-keys-page" aria-label={t("nav.keys")}>
+    <header className="page-heading customer-page-heading"><WorkspaceTitle>{t("nav.keys")}</WorkspaceTitle></header>
+    <div className="own-keys">
+    <header className="own-keys-heading">
+      <div className="key-address"><span>{t("keys.baseUrl")}</span>
+        <CopyValueButton text={hostedApiBase()} label={t("landing.copyApiAddress")} />
+      </div>
+      <KeysGuideLink />
+      {canIssue && <button ref={createButton} className="button primary-button" type="button"
+        disabled={disabled} aria-haspopup="dialog" onClick={() => { closeEditor(); setCreating(true); }}>
+        <Plus />{t("keys.createKey")}</button>}
+    </header>
+    {!paused && !apiEnabled && <p role="status">{t("keys.apiPaused")}</p>}
+    {!secret?.target && disclosure}
+    {canIssue && creating && <KeyEditor mode="create" disabled={disabled} modelChoices={modelChoices}
+      modelFeedback={modelFeedback} error={problem} onCancel={closeCreate}
+      onSave={draft => void act(() => issue(draft.name, null, draft.expires, draft.allowedModels, draft.limit))} />}
+    {intent?.kind === "models" && !paused && <KeyEditor mode="models" disabled={disabled}
+      initial={{ name: intent.key.name, allowedModels: intent.key.allowed_models }} modelChoices={modelChoices}
+      modelFeedback={modelFeedback} error={problem} onCancel={closeEditor}
+      onSave={draft => void act(() => updatePolicy(intent.key, () => saveKeyModels(csrf, intent.key, draft.allowedModels)), true)} />}
+    {intent?.kind === "budget" && intent.key.budget && !paused && <KeyBudgetEditor disabled={disabled}
+      budget={intent.key.budget} name={intent.key.name} error={problem} onCancel={closeEditor}
+      onSave={amount => void act(() => updatePolicy(intent.key, () => saveKeyBudget(csrf, intent.key, amount)), true)} />}
+    {recovered && <p role="status">{t("keys.issueRecovered")}</p>}
+    {!modal && problem}
+    {!page && !error && <WorkspacePending />}
+    {page && !page.keys.length && !page.next && <WorkspaceEmpty icon={KeyRound} title={t("keys.empty")} />}
+    {current ? <KeyPanel rows={rows} row={current} select={select} /> : rows.length > 0 && <KeyList rows={rows} select={select} />}
+    {page?.next && <button type="button" className="button" disabled={disabled} onClick={() => void act(async () => {
       const more = await readKeys({before:page.next!}); setPage({keys:[...page.keys,...more.keys],next:more.next});
     })}>{t("pagination.nextPage")}</button>}
     </div>

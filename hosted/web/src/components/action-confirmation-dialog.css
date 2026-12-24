@@ -1,0 +1,36 @@
+.hosted-app .action-confirmation-dialog {
+  --confirmation-inset: var(--space-5);
+  inline-size: min(440px, calc(100% - 32px));
+}
+.hosted-app .action-confirmation-dialog > .dialog-header {
+  min-block-size: 0;
+  padding: var(--space-3) var(--confirmation-inset);
+}
+.hosted-app .action-confirmation-dialog > .dialog-body {
+  gap: var(--space-3);
+  padding: var(--space-4) var(--confirmation-inset);
+}
+.confirmation-copy {
+  display: grid;
+  gap: var(--space-1);
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.confirmation-copy > p { color: var(--secondary); }
+.action-confirmation-dialog .dialog-body > [role="alert"] { color: var(--error); }
+.hosted-app .action-confirmation-dialog > .dialog-footer {
+  padding: var(--space-3) var(--confirmation-inset);
+  border-block-start: 1px solid var(--border);
+}
+.action-confirmation-dialog .button-row { justify-content: flex-end; gap: var(--space-2); }
+.relay-app.hosted-app .action-confirmation-dialog :is(.button, .icon-button):focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -3px;
+}
+
+@media (max-width: 639px), (pointer: coarse) {
+  .hosted-app .action-confirmation-dialog { --confirmation-inset: var(--space-4); }
+  .hosted-app .action-confirmation-dialog :is(.button, .icon-button) { min-block-size: 44px; }
+  .hosted-app .action-confirmation-dialog .icon-button { inline-size: 44px; }
+}

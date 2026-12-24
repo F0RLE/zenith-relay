@@ -1,5 +1,6 @@
 import { exampleModel, type Terminal } from "../connection/examples";
 import { imageExample } from "../public/imageDocs";
+import type { MessageKey } from "@/i18n/types";
 import type { ConnectionMethod } from "./connectionOptions";
 
 type Client = Exclude<ConnectionMethod, "sdk" | "relay" | "claude-desktop">;
@@ -7,14 +8,14 @@ export type GuidePart = "config" | "models" | "text";
 
 // Native clients use credentials for their own API, not the Hosted Responses key.
 export const clientGuides = {
-  codex: { label: "Codex CLI", parts: ["config", "models", "text"] },
-  opencode: { label: "opencode.jsonc", parts: ["config", "models", "text"] },
-  kilocode: { label: "Kilo Code", parts: ["config", "models", "text"] },
-  claude: { label: "CLI", parts: ["config", "models", "text"] },
-  gemini: { label: "CLI", parts: ["config", "models", "text"] },
-  images: { label: "Images API", parts: ["config"] },
-  trae: { label: "Responses", parts: ["config", "models", "text"] },
-} as const satisfies Record<Client, { label: string; parts: readonly GuidePart[] }>;
+  codex: { label: "landing.guide.codexCli", parts: ["config", "models", "text"] },
+  opencode: { label: "landing.guide.opencodeFile", parts: ["config", "models", "text"] },
+  kilocode: { label: "landing.connectionTool.kilocode", parts: ["config", "models", "text"] },
+  claude: { label: "landing.guide.cli", parts: ["config", "models", "text"] },
+  gemini: { label: "landing.guide.cli", parts: ["config", "models", "text"] },
+  images: { label: "landing.connectionTool.images", parts: ["config"] },
+  trae: { label: "landing.guide.responses", parts: ["config", "models", "text"] },
+} as const satisfies Record<Client, { label: MessageKey; parts: readonly GuidePart[] }>;
 
 export function clientConfig(client: Client, base: string, name: string, shell: Terminal): string {
   switch (client) {

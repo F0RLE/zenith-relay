@@ -10,7 +10,6 @@
 .refund-form label { max-width: 14rem; }
 .refund-form small { color: var(--secondary); font-size: 13px; }
 .refund-actions .button, .refund-trigger.button { min-height: 44px; white-space: normal; }
-.refund-problem { color: var(--error); font-size: 14px; }
 .owner-refunds { display: grid; gap: 12px; width: 100%; min-width: 0; text-align: start; }
 .owner-refunds h2 { font-size: 16px; font-weight: 550; }
 .owner-refund-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
@@ -21,9 +20,6 @@
 .owner-refunds .refund-id { overflow-wrap: anywhere; font-size: 12px; }
 .owner-refunds .refund-refresh { width: 44px; min-height: 44px; padding: 0; }
 .refund-refresh svg { width: 16px; height: 16px; }
-.wallet-reserve-breakdown { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); gap: 4px 12px;
-  margin: -12px 0 0; color: var(--secondary); text-align: start; font-size: 13px; }
-.wallet-reserve-breakdown dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 @media (max-width: 620px) {
   .refund-form label input { font-size: 16px; }
   .refund-actions .button { padding-inline: 10px; }

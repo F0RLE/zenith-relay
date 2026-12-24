@@ -1,26 +1,34 @@
 import { useEffect, useState } from "react";
-import { ControlError, observeControl } from "../../api/control";
-import { readModelStatus, type ModelStatusSnapshot } from "../../api/modelStatus";
-import type { StatusPeriod } from "./history";
+import { catalogPollMs, ControlError, observeControl } from "@/api/control";
+import { readModelStatus } from "@/api/models/modelStatus";
+import { readPublicStatus } from "@/api/public/publicStatus";
+import type { StatusPeriod, StatusSnapshot } from "./model";
 
-type Result = { key: string; value?: ModelStatusSnapshot; failed?: true };
+type Audience = "customer" | "public";
+type Result = { audience: Audience; period: StatusPeriod; reload: number; value?: StatusSnapshot; failed?: true };
 
-export function useModelStatus(live: boolean, period: StatusPeriod) {
+export function useModelStatus(period: StatusPeriod, audience: Audience) {
   const [reload, setReload] = useState(0);
   const [result, setResult] = useState<Result>();
-  const key = `${period}:${reload}`;
   useEffect(() => {
-    if (!live) return;
-    const controller = new AbortController();
-    const stop = observeControl(() => {
-      setResult({ key }); // Never show previously granted rows during reauthorization.
-      return readModelStatus(period === "day" ? 24 : 168, controller.signal);
-    }, value => setResult({ key, value }), error => {
-      setResult({ key, failed: true });
-      if (error instanceof ControlError && error.status === 401) location.replace("/login");
+    const request = { audience, period, reload };
+    const hours = period === "day" ? 24 : 168;
+    const read = audience === "public" ? readPublicStatus : readModelStatus;
+    return observeControl<StatusSnapshot>(signal => read(hours, signal), value => setResult({ ...request, value }), error => {
+      setResult({ ...request, failed: true });
+      if (audience === "customer" && error instanceof ControlError && error.status === 401) location.replace("/login");
+    }, {
+      pollMs: catalogPollMs,
+      // Hide private rows when returning to the page, not on every visible timer tick.
+      onResume: () => { if (audience === "customer") setResult(undefined); },
     });
-    return () => { stop(); controller.abort(); };
-  }, [live, period, key]);
-  const current = result?.key === key ? result : undefined;
-  return { result: current?.value, failed: current?.failed, refresh: () => setReload(n => n + 1) };
+  }, [audience, period, reload]);
+
+  // Only a public snapshot can stay visible while another period loads. Keep its axis and tab with it.
+  const current = result?.audience === audience && result.reload === reload
+    && (result.period === period || (audience === "public" && result.value)) ? result : undefined;
+  return {
+    period: current?.period ?? period, result: current?.value, failed: current?.failed,
+    refresh: () => setReload(n => n + 1),
+  };
 }

@@ -1,34 +1,17 @@
 import { useEffect, useRef, useState } from "react";
-import { ControlError, control, controlResponse, record } from "../../api/control";
-import { createPasskey, getAssertion, supportsOwnerPasskey } from "../../api/ownerSession";
-import { KeyRound, ShieldCheck } from "../../components/Icons";
-import { useLocale } from "../../i18n/LocaleProvider";
-import type { MessageKey } from "../../i18n/types";
+import { FailureNotice } from "@shared/ui/FailureNotice";
+import { ControlError, control, controlResponse, record } from "@/api/control";
+import { createPasskey, getAssertion, supportsOwnerPasskey } from "@/api/owner/ownerSession";
+import { KeyRound, ShieldCheck } from "@/components/Icons";
+import { useLocale } from "@/i18n/LocaleProvider";
+import type { MessageKey } from "@/i18n/types";
 import { EntryFrame } from "../public/EntryFrame";
+import type { SetupEntry } from "./setupEntry";
 import "./owner-setup.css";
 
-type SetupEntry = { mode: "installer"; takeToken: (() => string | undefined) | undefined }
-  | { mode: "local" | "recovery" };
 type Step = { kind: "start" | "done" | "failed" }
   | { kind: "create"; token: string; options: PublicKeyCredentialCreationOptionsJSON }
   | { kind: "verify"; token: string; options: PublicKeyCredentialRequestOptionsJSON };
-
-export function readSetupEntry(): SetupEntry | undefined {
-  const path = location.pathname + location.search;
-  const installer = path === "/admin/login?setup=owner";
-  let secret: string | undefined;
-  if (location.hash.startsWith("#owner-setup=")) {
-    if (installer) secret = /^#owner-setup=([a-f0-9]{64})$/.exec(location.hash)?.[1];
-    history.replaceState(history.state, "", path);
-  }
-  if (installer) return { mode: "installer", takeToken: secret ? () => {
-    const token = secret;
-    secret = undefined;
-    return token;
-  } : undefined };
-  if (location.pathname === "/setup/owner") return { mode: "local" };
-  if (location.pathname === "/setup/recovery") return { mode: "recovery" };
-}
 
 function send(
   step: "start" | "register" | "prove", token: string, data: unknown, acceptCookie = false,
@@ -128,7 +111,7 @@ export function OwnerSetup({ entry }: { entry: SetupEntry }) {
       <h1 id="owner-enrollment-title">{title}</h1>
       {done ? <p role="status">{t(recovery ? "setup.recovered" : "setup.saved")}</p>
         : missing ? <p>{t("setup.linkRequired")}</p>
-        : failed ? <p role="alert">{error && t(error)}</p>
+        : failed ? <FailureNotice message={t(error ?? "setup.failed")} />
         : !supported ? <p>{t(installer ? "setup.linkUnsupported" : "owner.passkeyUnsupported")}</p>
         : <>
           <p>{t(verify ? "setup.verifyHint" : recovery ? "setup.recoveryHint" : "setup.createHint")}</p>
@@ -136,7 +119,7 @@ export function OwnerSetup({ entry }: { entry: SetupEntry }) {
             <li aria-current={verify ? undefined : "step"}>{t("setup.stepCreate")}</li>
             <li aria-current={verify ? "step" : undefined}>{t("setup.stepVerify")}</li>
           </ol>
-          {error && <p role="alert">{t(error)}</p>}
+          {error && <FailureNotice message={t(error)} />}
           <form className="owner-setup-form" onSubmit={event => { event.preventDefault(); void proceed(); }} aria-busy={busy}>
             {!installer && step.kind === "start" && <label>{t(recovery ? "setup.recoveryCode" : "setup.code")}
               <input ref={code} type="password" autoComplete="off" spellCheck={false} required maxLength={64} disabled={busy} />

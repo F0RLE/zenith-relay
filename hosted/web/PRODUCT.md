@@ -8,52 +8,43 @@ web
 
 ## Users
 
-Write for people connecting their own apps to AI models through an API.
-First-time visitors should understand the service without knowing Relay Desktop.
+Visitors want to know whether the service fits their application. Customers
+connect an API client and track what they spend. Installation owners manage
+the capacity and prices they offer. None should need Relay Desktop to use the site.
 
 ## Product Purpose
 
-Explain Relay Hosted and take visitors into the customer cabinet. The cabinet
-contains models, API keys, usage and billing for API clients.
+Help someone go from a published model and price to a working connection,
+then verify the outcome and cost of a request. Give the owner a separate
+place to operate the service without exposing private supply to customers.
 
 ## Capabilities and Constraints
 
-The React/TypeScript frontend keeps synthetic test data out of production builds.
-Production serves the
-closed landing, public guide, operator policy links, local first-owner setup and
-passkey sign-in to a closed service overview with sign-out.
-Optional Google, Telegram and custom OIDC methods let the owner approve restricted
-customer access with a fresh passkey. Linked methods share one cabinet. Approved
-users can sign in, read their wallet, issue and manage
-their own one-time-disclosed keys, inspect request receipts and the matching
-wallet entries, see published models and sign out. The owner admits verified
-inventory in Pool, edits prices inline and publishes to the current testers.
-Connections lists saved API sources, proxy assignments and current verified models.
-Drafts and credential details never enter the customer catalog.
-Operators can opt in to a short anonymous list of active retail publications.
-Public registration and paid operations are not open. Real account status, prices and
-availability require connected backend evidence. Hosted owns its credentials
-and controls separately from Desktop.
+- **Visitors** can understand the integration without signing in. When
+  prices or sign-in are unavailable, keep the guide useful. A published
+  price is not a promise of access.
+- **Customers** need to distinguish an available model from one their key
+  can use, and a finished request from a posted charge. Pausing API access
+  need not prevent them from checking their history.
+- **Owners** need to distinguish saved supply from admitted capacity and
+  published offers. A working private installation is not a public launch.
 
-The public entry supports Russian, English and Simplified Chinese, light/dark
-themes, keyboard navigation and reduced motion. In the development preview, Start and the cabinet links open
-`/app/overview` directly, without a first-use dialog. Models & pricing jumps to
-`/#pricing`. Connection and contact follow in the same scrolling page.
+Use server evidence for identity, permissions, prices and availability.
+Never fill a missing response with demonstration data. Keep customer and
+owner authority separate from each other and from Desktop credentials.
 
 ## Brand Commitments
 
-Relay Hosted name and mark by default, configurable per installation.
-Green, warm neutral and charcoal palette; short, plain-language copy.
-The public landing, customer and owner workspaces, and supporting screens share
-one visual identity.
-The desktop product and backend behavior remain outside that design scope.
-Use concise interface copy and attributable product claims.
+Relay name and mark by default, configurable per installation.
+Use one [visual identity](DESIGN.md#overview) across the website, concise
+interface copy and attributable product claims.
 
 ## Evidence on Hand
 
-The working frontend and existing text in `src/features/landing` and
-`src/i18n/messages`; the maintained contracts in `README.md` and
-`../../docs/hosted/HOSTED_RELAY_WEB_DESIGN.md`.
+The [web guide](README.md) documents available features and setup.
+Compare the [target interactions](../../docs/architecture/HOSTED_WEB_TARGET.md#screen-inventory)
+with the [service contract](../../docs/architecture/HOSTED_TARGET.md#owner-and-customer-permissions)
+before promising a new action.
 
 ## Product Principles
 

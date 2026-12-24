@@ -1,76 +1,72 @@
 import { createRoot } from "react-dom/client";
-import { lazy, Suspense, useEffect, useState } from "react";
-import { ControlError } from "./api/control";
-import { readCustomer } from "./api/customer";
-import { fetchPublicConfig, type ClosedSite } from "./api/publicConfig";
-import { OwnerSetup, readSetupEntry } from "./features/setup/OwnerSetup";
-import { OwnerEntry } from "./features/owner/OwnerEntry";
-import { OwnerSignIn } from "./features/owner/OwnerSignIn";
-import { PublicPage } from "./features/public/PublicPage";
-import { CustomerEntry } from "./features/public/CustomerEntry";
-import { EntryFrame } from "./features/public/EntryFrame";
+import { Suspense, useEffect, useState, type ComponentType } from "react";
+import { lazyNamed } from "@shared/ui/lazyNamed";
+import { customerEmailCallbackPath, customerReadNeedsSignIn, readCustomer } from "./api/customer/customer";
+import { canOpenCustomerCabinet, fetchPublicConfig, type ClosedSite } from "./api/public/publicConfig";
+import { readSetupEntry } from "./features/setup/setupEntry";
+import { CustomerEmailCallback, takeEmailConfirmation } from "./features/public/CustomerEmailCallback";
+import { UnavailableEntry } from "./features/public/EntryFrame";
 import { PublicCustomerAccess } from "./features/public/PublicCustomerAccess";
-import { customerPageAt, ownerWorkspacePageAt } from "./features/app/routes";
+import { customerPageAt, ownerCabinetPath, ownerProfilePath, ownerWorkspacePageAt, publicPageAt } from "./features/app/routes";
 import { useCabinetNavigation } from "./features/app/useCabinetNavigation";
-import { LandingPage } from "./features/landing/LandingPage";
 import { SiteBrandProvider } from "./components/SiteBrand";
 import { LocaleProvider, useLocale } from "./i18n/LocaleProvider";
+import "./features/landing/landing.css";
+import "./features/landing/landing-sign-in.css";
 import "./styles.css";
 import "./features/app/entry.css";
 
-const initialSetup = import.meta.env.DEV ? undefined : readSetupEntry();
+const initialSetup = readSetupEntry();
+const emailConfirmation = takeEmailConfirmation();
 
-const Preview = import.meta.env.DEV
-  ? lazy(async () => ({ default: (await preparePreview()).ready ?? UnavailablePage }))
-  : null;
-
-function publicPageAt(pathname: string) {
-  return pathname === "/docs" ? "guide" : pathname === "/legal" ? "legal" : null;
+// Start a direct visit alongside config and locale, not on every public page.
+function entry<P extends object>(load: () => Promise<ComponentType<P>>) {
+  return lazyNamed<P>(() => load().catch(() => () => <UnavailableEntry reason="server" />));
 }
-
-async function preparePreview() {
-  try { return { ready: (await import("./preview/PreviewApp")).PreviewApp }; }
-  catch { return { ready: null }; }
+const ownerEntry = entry(async () => (await import("./features/owner/OwnerEntry")).OwnerEntry);
+const customerEntry = entry(async () => (await import("./features/public/CustomerEntry")).CustomerEntry);
+const ownerSetup = entry(async () => (await import("./features/setup/OwnerSetup")).OwnerSetup);
+const ownerLogin = entry(async () => (await import("./features/owner/security/OwnerSignIn")).OwnerSignIn);
+const ownerCabinet = entry(async () => (await import("./features/owner/customers/OwnerCustomerCabinet")).OwnerCustomerCabinet);
+const landing = entry(async () => (await import("./features/public/CustomerLanding")).CustomerLanding);
+const reading = entry(async () => (await import("./features/public/PublicPage")).PublicPage);
+function initialEntry(url: URL) {
+  if (initialSetup) return ownerSetup;
+  if (url.pathname === "/admin/login") return ownerLogin;
+  if (url.pathname + url.search === ownerCabinetPath || url.pathname + url.search === `${ownerProfilePath}?open=local-cabinet`) return ownerCabinet;
+  if (ownerWorkspacePageAt(url.pathname)) return ownerEntry;
+  if (customerPageAt(url)) return customerEntry;
+  if (publicPageAt(url.pathname)) return reading;
+  if (url.pathname === "/" || url.pathname === "/login") return landing;
 }
 
 async function prepareCustomer(signal: AbortSignal) {
-  try { return { ready: await readCustomer(signal) }; }
+  try {
+    // Keep the landing page mounted until both the session and the UI are ready.
+    const [ready] = await Promise.all([readCustomer(signal), customerEntry.prepare()]);
+    return { ready };
+  }
   catch (error) {
-    return error instanceof ControlError && error.status === 401 ? { login: true as const } : { ready: null };
+    return customerReadNeedsSignIn(error) ? { login: true as const } : { ready: null };
   }
 }
 
-function UnavailablePage({ configured = false }: { configured?: boolean } = {}) {
-  const { t } = useLocale();
-  return <EntryFrame>
-    <h1>{t(configured ? "unavailable.setup" : "unavailable.server")}</h1>
-    {import.meta.env.DEV && <p>{t("unavailable.details")}</p>}
-    <div className="hosted-entry-actions"><a className="key-button key-primary" href="/">{t("unavailable.home")}</a>
-    {import.meta.env.DEV && <a className="key-button key-secondary" href="/preview.html">{t("unavailable.preview")}</a>}</div>
-  </EntryFrame>;
-}
-
-function Entry() {
-  return import.meta.env.DEV ? <PreviewEntry /> : <ServerEntry />;
-}
-
-function PreviewEntry() {
-  const { pathname, ready: Cabinet, restorePosition, onCabinetClick } = useCabinetNavigation(preparePreview);
-  const publicPage = publicPageAt(pathname);
-  if (publicPage) return <PublicPage kind={publicPage} />;
-  if (pathname === "/") return <LandingPage onCabinetClick={onCabinetClick} restorePosition={restorePosition} />;
-  if (Cabinet) return <Cabinet />;
-  if (Cabinet !== null && Preview && /^\/(?:app|admin)(?:\/|$)/.test(pathname) && pathname !== "/admin/login")
-    return <Suspense fallback={null}><Preview /></Suspense>;
-  return <UnavailablePage />;
+function ReturnToLanding() {
+  useEffect(() => { location.replace("/"); }, []);
+  return null;
 }
 
 function ServerEntry() {
-  const { t } = useLocale();
+  const { ready: localeReady } = useLocale();
   const [site, setSite] = useState<ClosedSite | "loading" | null>("loading");
   const [{ setup, generation }, setSetup] = useState({ setup: initialSetup, generation: 0 });
+  const [emailToken, setEmailToken] = useState(emailConfirmation);
   useEffect(() => {
     const openLink = () => {
+      if (location.pathname === customerEmailCallbackPath && location.hash) {
+        setEmailToken(takeEmailConfirmation());
+        return;
+      }
       const next = readSetupEntry();
       if (next?.mode === "installer" && next.takeToken)
         setSetup(current => ({ setup: next, generation: current.generation + 1 }));
@@ -82,37 +78,48 @@ function ServerEntry() {
     const controller = new AbortController();
     let mounted = true;
     const timer = window.setTimeout(() => controller.abort(), 6000);
-    void fetchPublicConfig(controller.signal)
-      .then(config => { if (mounted) setSite(config); })
+    void Promise.all([fetchPublicConfig(controller.signal), initialEntry(new URL(location.href))?.prepare()])
+      .then(([config]) => { if (mounted) setSite(config); })
       .catch(() => { if (mounted) setSite(null); })
       .finally(() => window.clearTimeout(timer));
     return () => { mounted = false; window.clearTimeout(timer); controller.abort(); };
   }, []);
-  if (site === "loading") return <main className="integration-unavailable" aria-busy="true" role="status">{t("unavailable.connecting")}</main>;
+  if (site === "loading" || !localeReady) return null;
   return <SiteBrandProvider brand={site ?? { displayName: "API" }}>
-    {setup ? <OwnerSetup key={generation} entry={setup} />
-      : site ? <ServerPage site={site} /> : <UnavailablePage />}
+    <Suspense fallback={null}>
+      {setup ? <ownerSetup.Component key={generation} entry={setup} />
+        : site ? <ServerPage site={site} emailToken={emailToken} /> : <UnavailableEntry reason="server" />}
+    </Suspense>
   </SiteBrandProvider>;
 }
 
-function ServerPage({ site }: { site: ClosedSite }) {
-  const { pathname, ready, restorePosition, onCabinetClick } = useCabinetNavigation(prepareCustomer);
-  if (pathname === "/admin/login") return <OwnerSignIn />;
+function ServerPage({ site, emailToken }: { site: ClosedSite; emailToken: string | undefined }) {
+  const { pathname, ready, loginUrl, restorePosition, onCabinetClick, returnFromLogin } = useCabinetNavigation(prepareCustomer);
+  const localCabinet = site.localCabinet === true;
+  if (pathname === "/admin/login") return <ownerLogin.Component localCabinet={localCabinet} />;
+  const customerCabinet = canOpenCustomerCabinet(site);
+  const url = pathname + location.search;
+  if (customerCabinet && (url === ownerCabinetPath || localCabinet && url === `${ownerProfilePath}?open=local-cabinet`))
+    return <ownerCabinet.Component />;
   const owner = ownerWorkspacePageAt(pathname);
-  if (owner) return <OwnerEntry initialPage={owner} />;
-  const login = pathname === "/login";
+  if (owner) return <ownerEntry.Component initialPage={owner} customerCabinet={customerCabinet} localCabinet={localCabinet} />;
+  if (pathname === customerEmailCallbackPath) {
+    const token = site.loginMethods?.some(m => m.id === "email") ? emailToken : undefined;
+    return <CustomerEmailCallback key={token} token={token} />;
+  }
+  if (pathname === "/login" && !customerCabinet) return <ReturnToLanding />;
+  if (pathname === "/" || pathname === "/login")
+    return <landing.Component site={site} loginUrl={loginUrl} restorePosition={restorePosition}
+      onCabinetClick={onCabinetClick} returnFromLogin={returnFromLogin} />;
   const customerPage = customerPageAt(new URL(location.href));
-  if (site.loginMethods && (customerPage || login))
-    return <CustomerEntry methods={site.loginMethods} login={login}
-      page={customerPage ?? "overview"} support={site.policyLinks?.support} initialAccount={ready}
-      referralsEnabled={site.referralsEnabled === true} />;
+  if (customerPage)
+    return customerCabinet ? <customerEntry.Component methods={site.loginMethods ?? []} page={customerPage}
+      support={site.policyLinks?.support} initialAccount={ready} /> : <ReturnToLanding />;
   const publicPage = publicPageAt(pathname);
-  if (!publicPage && pathname !== "/") return <UnavailablePage configured />;
-  return <PublicCustomerAccess methods={site.loginMethods} referralsEnabled={site.referralsEnabled === true}>{(action, signIn, requireSignIn) =>
-    publicPage ? <PublicPage kind={publicPage} site={site} action={action} signIn={signIn} />
-      : <LandingPage site={site} action={action} signIn={signIn}
-        onCabinetClick={event => onCabinetClick(event, requireSignIn)} restorePosition={restorePosition} />
+  if (!publicPage) return <UnavailableEntry />;
+  return <PublicCustomerAccess methods={site.loginMethods} localCabinet={localCabinet}>{(action, signIn) =>
+    <reading.Component kind={publicPage} site={site} action={action} signIn={signIn} />
   }</PublicCustomerAccess>;
 }
 
-createRoot(document.getElementById("root")!).render(<LocaleProvider><Entry /></LocaleProvider>);
+createRoot(document.getElementById("root")!).render(<LocaleProvider><ServerEntry /></LocaleProvider>);

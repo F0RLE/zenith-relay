@@ -1,16 +1,19 @@
 import { useId, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
-import { CopyButton, CopyValueButton } from "../../components/CopyButton";
-import { ArrowRight, ArrowUpRight, ChevronDown } from "../../components/Icons";
-import { useLocale } from "../../i18n/LocaleProvider";
-import { hostedApiBase } from "../../installation";
-import { connectionExamples, terminalExample, type ExampleFormat, type Terminal } from "../connection/examples";
+import { CopyButton, CopyValueButton } from "@/components/CopyButton";
+import { ArrowRight, ArrowUpRight, ChevronDown } from "@/components/Icons";
+import { useLocale } from "@/i18n/LocaleProvider";
+import { hostedApiBase } from "@/installation";
+import { customerKeysPath } from "../app/routes";
+import { connectionExamples, exampleLanguageLabels, terminalExample, type ExampleFormat, type Terminal } from "../connection/examples";
 import { docsHref } from "../public/docsLinks";
 import { clientConfig, clientGuides, type GuidePart } from "./clientGuides";
-import { connectionClient, connectionMethods, exampleFormats, type ConnectionMethod } from "./connectionOptions";
+import { connectionClient, connectionMethods, type ConnectionMethod } from "./connectionOptions";
 import { nativeProtocol, nativeTerminalExample } from "./nativeGuideExamples";
 import "./landing-connection.css";
 
 const compactClientQuery = "(max-width: 640px)";
+const sdkFormats = ["responses", "node", "python"] as const;
+const terminalLabels = { Bash: "bash", PowerShell: "powershell" } as const;
 const compactClients = () => matchMedia(compactClientQuery).matches;
 function onClientLayoutChange(notify: () => void) {
   const media = matchMedia(compactClientQuery);
@@ -92,7 +95,7 @@ function TerminalSwitch({ value, select }: { value: Terminal; select: (value: Te
   return <div className="landing-terminal-switch" role="radiogroup" aria-label={t("landing.guide.terminal")}>
     {(["Bash", "PowerShell"] as const).map(shell => <label key={shell}>
       <input name={name} type="radio" value={shell} checked={shell === value} onChange={() => select(shell)} />
-      <span>{shell}</span>
+      <span>{t(exampleLanguageLabels[terminalLabels[shell]])}</span>
     </label>)}
   </div>;
 }
@@ -127,12 +130,13 @@ function EndpointGuide({ base, protocol, steps }: { base: string; protocol: stri
   </div>;
 }
 
-function DesktopGuide({ base, name, cabinet }: { base: string; name: string; cabinet: boolean }) {
+function DesktopGuide({ base, name, showKeyLink }: { base: string; name: string; showKeyLink: boolean }) {
   const { t } = useLocale();
+  const keys = t("landing.desktop.keys", { name });
   return <div className="landing-endpoint-guide landing-desktop-guide">
     <Steps items={[
-      cabinet ? <><a href="/app/keys">{t("landing.desktop.keys", { name })}<ArrowRight aria-hidden="true" /></a>
-        <div>{t("landing.desktop.copyKey")}</div></> : t("landing.desktop.savedKey", { name }),
+      <>{showKeyLink ? <a href={customerKeysPath}>{keys}<ArrowRight aria-hidden="true" /></a> : keys}
+        <div>{t("landing.desktop.copyKey")}</div></>,
       <a href="https://github.com/F0RLE/zenith-relay/releases/latest">{t("landing.desktop.download")}<ArrowUpRight aria-hidden="true" /></a>,
       <>{t("landing.desktop.source")}<ApiAddress base={base} /></>,
     ]} />
@@ -161,24 +165,26 @@ function ClientGuide({ method, name, base }: { method: keyof typeof clientGuides
     : instructions;
   const endpoint = part === "config" && (method === "kilocode" || method === "trae");
   const content = <>
-    {endpoint ? <EndpointGuide base={base} protocol="OpenAI Responses" steps={instructions} /> : <>
+    {endpoint ? <EndpointGuide base={base} protocol={t("docs.group.responses")} steps={instructions} /> : <>
       <Steps items={items} />
       <Example code={code} curl={part !== "config" && shell === "Bash"}
         controls={(native || part !== "config") && <TerminalSwitch value={shell} select={setShell} />} />
     </>}
   </>;
   if (parts.length === 1) return content;
-  return <GuideTabs items={parts.map(id => ({ id, label: id === "config" ? label : native && id === "text"
+  return <GuideTabs items={parts.map(id => ({ id, label: id === "config" ? t(label) : native && id === "text"
     ? nativeProtocol(method) : t(`landing.guide.${id}`) }))}
     selected={part} select={select} label={t("landing.connectionSetup")} className="landing-guide-tabs">{() => content}</GuideTabs>;
 }
 
-export function LandingConnection({ preview, name, cabinet, footer }: { preview: boolean; name: string; cabinet: boolean; footer: ReactNode }) {
+export function LandingConnection({ name, showKeyLink, footer }: {
+  name: string; showKeyLink: boolean; footer: ReactNode;
+}) {
   const { t } = useLocale();
   const compact = useSyncExternalStore(onClientLayoutChange, compactClients);
   const [active, setActive] = useState(() => connectionClient(location.search) ?? "sdk");
   const [format, setFormat] = useState<ExampleFormat>("responses");
-  const base = hostedApiBase(preview);
+  const base = hostedApiBase();
   const examples = connectionExamples(base);
   const clients = connectionMethods.map(id => ({
     id, label: t(`landing.connectionTool.${id === "claude-desktop" ? "claudeDesktop" : id}`),
@@ -199,10 +205,10 @@ export function LandingConnection({ preview, name, cabinet, footer }: { preview:
         <div className="landing-connection-workspace">
           <GuideTabs items={clients}
             selected={active} select={selectClient} label={t("landing.connectionTools")} className="landing-example-tabs" clients={compact ? "picker" : "tabs"}>
-            {method => method === "relay" ? <DesktopGuide base={base} name={name} cabinet={cabinet} /> : method === "claude-desktop"
+            {method => method === "relay" ? <DesktopGuide base={base} name={name} showKeyLink={showKeyLink} /> : method === "claude-desktop"
               ? <Steps items={t("landing.guide.steps.claudeDesktop").split("\n")} /> : method !== "sdk"
               ? <ClientGuide key={method} method={method} name={name} base={base} /> : <GuideTabs
-              items={exampleFormats}
+              items={sdkFormats.map(id => ({ id, label: t(exampleLanguageLabels[id === "responses" ? "curl" : id]) }))}
               selected={format} select={setFormat} label={t("landing.connectionFormats")} className="landing-guide-tabs">
               {item => <Example code={examples[item]} curl={item === "responses"} />}
             </GuideTabs>}

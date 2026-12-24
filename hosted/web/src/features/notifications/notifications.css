@@ -7,16 +7,35 @@
 .relay-app .notification-panel :is(.notification-close, .notification-mark-read) { display: grid; place-items: center; width: 36px; min-height: 36px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--muted); box-shadow: none; }
 .relay-app .notification-panel :is(.notification-close, .notification-mark-read):is(:hover, :focus-visible) { background: var(--accent-soft); color: var(--accent); }
 .relay-app .notification-panel .notification-entry { padding: 20px; gap: 12px; background: transparent; }
-.relay-app .notification-panel .notification-event-icon { width: 20px; height: 20px; border-radius: 0; background: transparent; }
-.relay-app .notification-panel .notification-entry h3 { margin: 0; font-size: 13px; line-height: 20px; font-weight: 550; }
-.relay-app .notification-panel .notification-entry .notice-message { margin-block-start: 6px; }
+.relay-app .notification-feed .notification-event-icon { display: block; flex: none; width: 18px; height: 18px; }
+.relay-app .notification-feed .notification-entry-content h3 {
+  display: flex; align-items: center; gap: var(--space-2); margin: 0; font-size: 14px; line-height: 20px; font-weight: 550;
+}
+.relay-app .notification-feed .notification-entry-content .notice-message { margin-block-start: 6px; }
 .notification-feed { list-style: none; margin: 0; padding: 0; }
 .notification-feed-state { margin: 0; padding: 16px 20px; color: var(--secondary); }
-.notification-feed-state [role="alert"] { color: var(--error); }
+.notification-feed-state.relay-problem { border: 0; }
 .notification-feed-state .text-button { min-height: 44px; }
 .notification-feed .notification-entry + .notification-entry { border-block-start: 1px solid var(--border); }
 .notification-feed .notification-event-icon { color: var(--secondary); }
-.notification-feed .notification-entry[data-unread="true"] .notification-event-icon { color: var(--warning); }
+.notification-feed .notification-event-icon[data-trend="up"] { color: var(--warning); }
+.notification-feed .notification-event-icon[data-trend="down"] { color: var(--accent); }
+.notification-entry-content[data-unread="true"] h3::after, .notification-batch summary[data-unread="true"]::after {
+  content: ""; flex: none; display: inline-block; margin-inline-start: auto;
+  width: 7px; height: 7px; background: var(--notification-unread, var(--warning)); border-radius: 50%;
+}
+.notification-batch { inline-size: 100%; min-inline-size: 0; }
+.notification-batch summary { cursor: pointer; font-size: 14px; font-weight: 550; line-height: 24px; }
+.notification-batch summary::after { float: inline-end; margin-block-start: 8px; }
+.notification-batch article { margin-block-start: var(--space-3); border-block-start: 1px solid var(--border); padding-block-start: var(--space-3); }
+.notification-model { display: block; margin-block-start: var(--space-3); font-size: 13px; font-weight: 550; overflow-wrap: anywhere; }
+.notification-entry-content > .notice-link {
+  display: inline-flex; align-items: center; gap: var(--space-1); min-block-size: 44px;
+  margin-block: var(--space-1) -10px; color: var(--accent); font-size: 13px; font-weight: 550; text-decoration: none;
+}
+.notification-entry-content > a.notice-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+.notification-entry-content > .notice-link svg { width: 15px; height: 15px; }
+.notification-entry-content .price-change time { padding-block-start: var(--space-2); border-block-start: 1px solid var(--border); }
 .notification-feed h3, .notice-message { overflow-wrap: anywhere; text-align: start; }
 .relay-app .notice-message { color: var(--secondary); white-space: pre-wrap; font-size: 13px; line-height: 1.5; }
 .relay-app .notice-message strong { color: var(--text); font-weight: 650; }

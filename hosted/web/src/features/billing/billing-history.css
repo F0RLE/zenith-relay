@@ -4,23 +4,15 @@
   gap: var(--space-2) var(--space-4);
   padding: var(--space-3) var(--space-5);
 }
-.hosted-app .payment-filters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-2); }
-.hosted-app .payment-filters .option-trigger { block-size: 100%; gap: var(--space-2); }
-.hosted-app .payment-filters .option-value { min-inline-size: 0; white-space: normal; overflow-wrap: anywhere; }
-.hosted-app .payment-filters .option-trigger > svg { flex: none; }
-.hosted-app .payment-filter-reset { grid-column: 1 / -1; justify-self: end; font-size: 12px; }
 .hosted-app .payment-panel .pagination { margin: auto 0 0; padding: 12px 24px; border-top: 1px solid var(--border); }
+.hosted-app .payment-panel > .workspace-empty { flex: 1; }
+.hosted-app .payment-panel .payment-table { min-inline-size: 0; overflow-wrap: anywhere; }
 .hosted-app .payment-panel .payment-table th { padding: 12px 20px; }
 .hosted-app .payment-panel .payment-table td { padding: var(--space-2) 20px; }
 .hosted-app .payment-panel .payment-table :is(th, td):not(:last-child) { text-align: start; }
 .hosted-app .payment-panel .payment-table :is(th, td):last-child { text-align: end; font-variant-numeric: tabular-nums; }
 @container payment-history (min-width: 40rem) {
   .hosted-app .billing-layout .payment-panel > header { grid-template-columns: auto minmax(0, 1fr); }
-  .hosted-app .payment-filters { inline-size: min(100%, 28rem); justify-self: end; }
-}
-@container payment-history (max-width: 27rem) {
-  .hosted-app .payment-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .hosted-app .payment-filters > :first-child { grid-column: 1 / -1; }
 }
 @media (max-width: 639px) {
   .hosted-app .billing-layout .payment-panel > header { padding: 16px; }

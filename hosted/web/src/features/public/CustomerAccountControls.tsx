@@ -1,10 +1,11 @@
 import { useId, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { normalizeDisplayName } from "../../api/customer";
-import { ControlError } from "../../api/control";
-import { Dialog } from "../../components/Dialog";
-import { ArrowUpRight, KeyRound, LogOut, UserRound } from "../../components/Icons";
-import { SignOutDialog } from "../../components/SignOutDialog";
-import { useLocale } from "../../i18n/LocaleProvider";
+import { normalizeDisplayName } from "@/api/customer/customer";
+import { ControlError } from "@/api/control";
+import { Dialog } from "@/components/Dialog";
+import { ArrowUpRight, KeyRound, LogOut, UserRound } from "@/components/Icons";
+import { SignOutDialog } from "@/components/SignOutDialog";
+import { useLocale } from "@/i18n/LocaleProvider";
+import { useWorkspaceFeedback } from "../app/WorkspaceFeedback";
 import { CustomerLoginMethods, type CustomerLinkOptions } from "./CustomerLoginMethods";
 import { ProfileAction, ProfileSetting } from "./CustomerProfile";
 import "./customer-account.css";
@@ -16,48 +17,67 @@ function CustomerAvatar({ name }: { name: string | null }) {
   return <span className="customer-avatar" aria-hidden="true">{initials || <UserRound />}</span>;
 }
 
-export function CustomerAccountSettings({ name, saveName, passwordResetUrl, linkOptions, twoFactor, signOut }: {
+type AccountClosure = { url: string; workspace: string };
+
+export function CustomerAccountSettings({ name, fallbackName, saveName, passwordResetUrl, linkOptions, access, twoFactor, signOut,
+  area = "customer", closure, setup }: {
   name: string | null;
+  fallbackName?: string | null;
   saveName: (name: string | null) => Promise<void>;
   passwordResetUrl?: string | null;
-  linkOptions?: CustomerLinkOptions;
+  linkOptions?: CustomerLinkOptions | undefined;
+  access?: ReactNode;
   twoFactor: ReactNode;
+  setup?: ReactNode;
+  area?: "customer" | "owner";
   signOut: () => Promise<void>;
+  closure?: AccountClosure | undefined;
 }) {
   const { t } = useLocale();
-  const [dialog, setDialog] = useState<"name" | "password" | "exit">();
-  const [saved, setSaved] = useState(false);
+  const [dialog, setDialog] = useState<"name" | "password" | "exit" | "closure">();
+  const { success } = useWorkspaceFeedback();
   const close = () => setDialog(undefined);
+  const displayed = name ?? fallbackName;
   return <>
-    <ProfileSetting identity icon={<CustomerAvatar name={name} />}
-      label={<bdi className="profile-account-name" title={name ?? undefined}>{name ?? t("profile.nameUnset")}</bdi>}>
-      <ProfileAction aria-label={t("profile.editName")} aria-description={name ?? undefined}
-        onClick={() => { setSaved(false); setDialog("name"); }}>{t("common.edit")}</ProfileAction>
+    <ProfileSetting identity icon={<CustomerAvatar name={displayed ?? null} />}
+      label={<bdi className="profile-account-name">{displayed ?? t("profile.nameUnset")}</bdi>}>
+      <ProfileAction aria-label={t("profile.editName")} aria-description={displayed ?? undefined}
+        onClick={() => setDialog("name")}>{t("common.edit")}</ProfileAction>
     </ProfileSetting>
     <div className="profile-account-fields">
-      <ProfileSetting icon={<KeyRound />} label={t("profile.password")}>
+      {linkOptions && <CustomerLoginMethods {...linkOptions} />}
+      {passwordResetUrl && <ProfileSetting icon={<KeyRound />} label={t("profile.password")}>
         <ProfileAction aria-label={t("profile.changePassword")} onClick={() => setDialog("password")}>
           {t("profile.changeAction")}
         </ProfileAction>
-      </ProfileSetting>
-      <CustomerLoginMethods options={linkOptions} />
+      </ProfileSetting>}
+      {access}
       {twoFactor}
+      {setup}
     </div>
     <div className="profile-account-exit">
       <ProfileAction onClick={() => setDialog("exit")}><LogOut aria-hidden="true" />{t("shell.signOut")}</ProfileAction>
+      {closure && <ProfileAction onClick={() => setDialog("closure")}>{t("access.close")}</ProfileAction>}
     </div>
-    <span className="sr-only" role="status">{saved ? t("profile.nameSaved") : ""}</span>
-    {dialog === "name" && <NameDialog name={name} close={close} save={async value => {
+    {dialog === "name" && <NameDialog name={name} placeholder={fallbackName ?? ""} close={close} save={async value => {
       await saveName(value);
-      setSaved(true);
+      success(t("feedback.saved"));
     }} />}
-    {dialog === "password" && <PasswordDialog url={passwordResetUrl ?? null} close={close} />}
-    {dialog === "exit" && <SignOutDialog area="customer" signOut={signOut} close={close} />}
+    {dialog === "password" && passwordResetUrl && <PasswordDialog url={passwordResetUrl} close={close} />}
+    {dialog === "exit" && <SignOutDialog area={area} signOut={signOut} close={close} />}
+    {dialog === "closure" && closure && <Dialog title={t("access.close")} onClose={close} className="customer-account-dialog">
+      <p className="customer-profile-note" tabIndex={-1} data-initial-focus>{t("access.supportHint")}</p>
+      <dl className="profile-closure-reference"><dt>{t("ownerUsage.workspaceId")}</dt><dd>{closure.workspace}</dd></dl>
+      <div className="profile-account-dialog-actions">
+        <button type="button" className="button quiet-button" onClick={close}>{t("common.cancel")}</button>
+        <a className="button primary-button" href={closure.url} rel="noreferrer">{t("public.policy.support")}</a>
+      </div>
+    </Dialog>}
   </>;
 }
 
-function NameDialog({ name, close, save }: {
-  name: string | null; close: () => void; save: (value: string | null) => Promise<void>;
+function NameDialog({ name, placeholder, close, save }: {
+  name: string | null; placeholder: string; close: () => void; save: (value: string | null) => Promise<void>;
 }) {
   const { t } = useLocale();
   const problemId = useId();
@@ -94,7 +114,7 @@ function NameDialog({ name, close, save }: {
     <form className="customer-name-form" onSubmit={event => void submit(event)}>
       <label>
         <span>{t("profile.displayName")}</span>
-        <input ref={input} data-initial-focus name="display_name" autoComplete="nickname" dir="auto" value={draft}
+        <input ref={input} data-initial-focus name="display_name" autoComplete="nickname" dir="auto" value={draft} placeholder={placeholder}
           aria-invalid={error === "invalid" || undefined} aria-describedby={error ? problemId : undefined}
           readOnly={pending} onChange={event => { setDraft(event.target.value); setError(undefined); }} />
       </label>
@@ -107,19 +127,17 @@ function NameDialog({ name, close, save }: {
   </Dialog>;
 }
 
-function PasswordDialog({ url, close }: { url: string | null; close: () => void }) {
+function PasswordDialog({ url, close }: { url: string; close: () => void }) {
   const { t } = useLocale();
   return <Dialog title={t("profile.changePassword")} onClose={close} className="customer-account-dialog">
     <p className="customer-profile-note" tabIndex={-1} data-initial-focus>
-      {t(url ? "profile.passwordRecovery" : "profile.passwordUnavailable")}
+      {t("profile.passwordRecovery")}
     </p>
     <div className="profile-account-dialog-actions">
-      {url ? <>
-        <button type="button" className="button quiet-button" onClick={close}>{t("common.cancel")}</button>
-        <a className="button primary-button" href={url} target="_blank" rel="noopener noreferrer">
-          {t("profile.openPasswordRecovery")}<ArrowUpRight aria-hidden="true" />
-        </a>
-      </> : <button type="button" className="button" onClick={close}>{t("common.done")}</button>}
+      <button type="button" className="button quiet-button" onClick={close}>{t("common.cancel")}</button>
+      <a className="button primary-button" href={url} target="_blank" rel="noopener noreferrer">
+        {t("profile.openPasswordRecovery")}<ArrowUpRight aria-hidden="true" />
+      </a>
     </div>
   </Dialog>;
 }

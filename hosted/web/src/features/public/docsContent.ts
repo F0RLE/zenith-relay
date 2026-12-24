@@ -1,4 +1,4 @@
-import type { MessageKey } from "../../i18n/types";
+import type { MessageKey } from "@/i18n/types";
 import type { SdkLanguage } from "../connection/examples";
 import type { DocsSection } from "./docsLinks";
 import type { DocsTerm } from "./docsReferences";
@@ -11,8 +11,11 @@ export const endpoints = {
   responses: { method: "POST", path: "/v1/responses" },
   responsesCount: { method: "POST", path: "/v1/responses/input_tokens" },
   websocket: { method: "GET", path: "/v1/responses" },
+  chatCompletions: { method: "POST", path: "/v1/chat/completions" },
   messages: { method: "POST", path: "/v1/messages" },
   messagesCount: { method: "POST", path: "/v1/messages/count_tokens" },
+  geminiInteractions: { method: "POST", path: "/v1/interactions" },
+  geminiBetaInteractions: { method: "POST", path: "/v1beta/interactions" },
   gemini: { method: "POST", path: "/v1beta/models/{model}:generateContent" },
   geminiStream: { method: "POST", path: "/v1beta/models/{model}:streamGenerateContent" },
   geminiCount: { method: "POST", path: "/v1beta/models/{model}:countTokens" },
@@ -33,11 +36,13 @@ export const docOperations: Partial<Record<DocsSection, Endpoint>> = {
   imageGeneration: endpoints.imageGeneration,
   imageEdits: endpoints.imageEdits,
   responses: endpoints.responses,
+  chatCompletions: endpoints.chatCompletions,
   responsesCount: endpoints.responsesCount,
   websocket: { ...endpoints.websocket, method: "WS" },
   messages: endpoints.messages,
   messagesCount: endpoints.messagesCount,
   gemini: endpoints.gemini,
+  geminiInteractions: endpoints.geminiInteractions,
   geminiSse: { ...endpoints.geminiStream, path: geminiSsePath },
   geminiCount: endpoints.geminiCount,
   status: endpoints.status,
@@ -46,9 +51,12 @@ export const docOperations: Partial<Record<DocsSection, Endpoint>> = {
 export type Field = readonly [name: string, description: MessageKey, anchor?: DocsTerm, defines?: readonly DocsTerm[]];
 export const modelFields: readonly Field[] = [
   ["object", "docs.field.modelList"],
+  ["adaptive_output_tokens", "docs.field.adaptiveOutput"],
   ["data[].id", "docs.field.modelId"],
   ["data[].object", "docs.field.modelObject"],
   ["data[].wire_api", "docs.field.modelWire", "wireApi"],
+  ["data[].formats", "docs.field.formats"],
+  ["data[].relay_http_features", "docs.field.httpFeatures"],
   ["data[].count_tokens", "docs.field.modelCount"],
   ["data[].message_threads", "docs.native.claudeThreadOption"],
   ["data[].max_input_bytes", "docs.field.modelInputLimit", "inputLimit"],
@@ -57,13 +65,17 @@ export const modelFields: readonly Field[] = [
   ["data[].cached_contents", "docs.field.geminiCacheTerms", "geminiCacheTerms"],
   ["data[].websocket", "docs.field.socketProfiles", "websocketProfiles"],
 ];
+export const bearerHeader: Field = ["Authorization: Bearer …", "docs.field.authorization"];
 export const responseHeaders: readonly Field[] = [
-  ["Authorization: Bearer …", "docs.field.authorization"],
+  bearerHeader,
   ["Content-Type: application/json", "docs.field.contentType"],
   ["Idempotency-Key", "docs.field.idempotency", "operationKey"],
 ];
 export const responseFields: readonly Field[] = [
-  ["model", "docs.param.model"], ["input", "docs.param.input"], ["instructions", "docs.param.instructions"],
+  ["model", "docs.param.model"], ["input", "docs.param.responsesInput"], ["instructions", "docs.param.instructions"],
+  ["input_image", "docs.param.inlineImage"],
+  ["tools", "docs.param.functions"],
+  ["reasoning.effort", "docs.param.effort"],
   ["max_output_tokens", "docs.param.maxOutputTokens"],
   ["stream", "docs.param.stream", "streamTrue"], ["store", "docs.param.store"],
   ["previous_response_id", "docs.param.previousResponseId"],
@@ -115,7 +127,9 @@ export const errors = [
   ["WS 400", "previous_response_not_found", "continuationUnavailable"],
   ["400", "relay_continuation_unavailable", "geminiContinuationUnavailable"],
   [401, "relay_invalid_key", "invalidKey"],
-  [402, "relay_insufficient_balance", "insufficientBalance"], [403, "relay_model_unavailable", "modelUnavailable"],
+  [402, "relay_insufficient_balance", "insufficientBalance"], [402, "relay_balance_reserved", "balanceReserved"],
+  [402, "relay_key_budget_exceeded", "keyBudget"],
+  [403, "relay_model_unavailable", "modelUnavailable"],
   [403, "relay_count_unavailable", "countUnavailable"],
   ["WS 403", "relay_websocket_unavailable", "socketUnavailable"],
   [404, "not_found", "notFound"], [404, "relay_cache_not_found", "cacheNotFound"],
@@ -175,7 +189,8 @@ export const relatedSections: Record<DocsSection, readonly DocsSection[]> = {
   grokImagine: ["imageGeneration", "imageEdits", "imageModels"],
   keys: ["quick", "models"],
   sdk: ["responses", "streaming", "models", "messages", "gemini"],
-  models: ["responses", "messages", "gemini"],
+  models: ["responses", "chatCompletions", "messages", "gemini", "geminiInteractions"],
+  chatCompletions: ["models", "responses", "status", "errors"],
   responses: ["streaming", "websocket", "responsesCount", "status"],
   responsesCount: ["responses", "models", "errors"],
   streaming: ["responses", "websocket", "status"],
@@ -185,7 +200,8 @@ export const relatedSections: Record<DocsSection, readonly DocsSection[]> = {
   messagesCount: ["messages", "models", "errors"],
   messagesCache: ["messages", "models", "billing"],
   messagesThreads: ["messages", "messagesSse", "models"],
-  gemini: ["geminiSse", "geminiCount", "geminiCache", "models"],
+  gemini: ["geminiSse", "geminiInteractions", "geminiCount", "geminiCache", "models"],
+  geminiInteractions: ["models", "gemini", "status", "errors"],
   geminiSse: ["gemini", "geminiCache", "status"],
   geminiCount: ["gemini", "models", "errors"],
   geminiCache: ["gemini", "status", "billing"],
@@ -220,9 +236,16 @@ const event = (type: string, sequence_number: number, data: Record<string, unkno
 export const exampleResponses = {
   models: { body: json({ object: "list", data: [
     { id: model, object: "model", count_tokens: true, max_input_bytes: 1048576, max_output_tokens: 32768 },
+    { id: "example-chat", object: "model", wire_api: "chat_completions", max_input_bytes: 1048576, max_output_tokens: 32768 },
     { id: "example-claude", object: "model", wire_api: "messages", count_tokens: true, max_input_bytes: 2097152, max_output_tokens: 32768 },
     { id: "example-gemini", object: "model", wire_api: "gemini", count_tokens: true, max_input_bytes: 4194304, max_output_tokens: 65536 },
-  ] }) },
+    { id: "example-interactions", object: "model", wire_api: "gemini_interactions", max_input_bytes: 4194304, max_output_tokens: 65536 },
+  ].map(row => ({
+    ...row, supported_endpoint_types: [row.wire_api ?? "responses"], service_tiers: [],
+    formats: { input: row.wire_api ? ["text"] : ["text", "image"], output: ["text"] },
+    relay_http_features: row.wire_api ? [] : ["images", "function_tools", "reasoning"],
+    context_tariff: { revision: "1", usd_per_million: { input: "1", cached: "0", output: "2" } },
+  })) }) },
   responses: { body: json(response), headers: requestIdHeader },
   streaming: {
     headers: `content-type: text/event-stream\n${requestIdHeader}`,
@@ -262,11 +285,11 @@ const pending = "relay_outcome_pending";
 export const duplicateExample = {
   status: "409 Conflict",
   headers: `x-should-retry: false\n${requestIdHeader}`,
-  body: json({ error: { type: "relay_error", code: duplicate, message: duplicate } }),
+  body: json({ error: { type: "relay_error", code: duplicate, message: "This operation is already in progress. Check its status instead of sending it again." } }),
 } satisfies ExampleOutput;
 export const streamFailure = {
   headers: `content-type: text/event-stream\n${requestIdHeader}`,
-  body: event("error", 2, { code: pending, message: pending, param: null }),
+  body: event("error", 2, { code: pending, message: "The request may have run. Check its status before resending it to avoid duplicate work or charges.", param: null }),
 } satisfies ExampleOutput;
 
 export const socketReply = {

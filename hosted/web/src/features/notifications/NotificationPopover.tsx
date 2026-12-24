@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import type { ReactNode, RefObject } from "react";
-import { observeOverlayPosition } from "../../../../../shared/frontend/observeOverlayPosition";
-import { CheckCheck, X } from "../../components/Icons";
-import { observeOutsideInteraction } from "../../components/observeOutsideInteraction";
-import { useLocale } from "../../i18n/LocaleProvider";
+import { observeOverlayPosition } from "@shared/ui/observeOverlayPosition";
+import { CheckCheck, X } from "@/components/Icons";
+import { observeOutsideInteraction } from "@/components/observeOutsideInteraction";
+import { useLocale } from "@/i18n/LocaleProvider";
 import "./notifications.css";
 
 export function NotificationPopover({ anchor, unread = 0, onRead, reading, onClose, children }: {

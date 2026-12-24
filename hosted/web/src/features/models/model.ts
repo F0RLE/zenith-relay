@@ -1,8 +1,11 @@
-import type { Locale } from "../../i18n/catalog";
-import type { Listing } from "../../api/catalog";
-import { higherRate, modelRate } from "./retailRate";
-export { modelRate } from "./retailRate";
-import { PRICE_CONTEXT_THRESHOLDS, priceContextRanges, type PriceBand, type PriceSchedule, type TokenRateSet } from "../../../../../shared/frontend/pricing";
+import { formatNumber } from "@shared/formatting/numberFormatting";
+import type { Locale } from "@/i18n/catalog";
+import type { Listing, ModelFormats, SupplierTerms } from "@/api/models/catalog";
+import type { Comparison, PricePair, PublishedComparisons } from "@/api/models/priceComparison";
+import { higherRate, modelRate } from "@/pricing/retailRate";
+import { tariffBand, tariffRates } from "./supplierTerms";
+export { modelRate } from "@/pricing/retailRate";
+import { PRICE_CONTEXT_THRESHOLDS, priceContextRanges, type PriceBand, type PriceSchedule, type TokenRateSet } from "@shared/pricing/pricing";
 
 /** Exact decimal USD per million. Missing is not free. */
 export type ModelRateComponent = keyof TokenRateSet;
@@ -10,7 +13,8 @@ export type ModelRates = Partial<Record<ModelRateComponent, string | null>>;
 
 /** The server qualifies matching models, context bands, tiers and cache rules. */
 export interface ModelPriceComparison {
-  officialRates: ModelRates;
+  referenceRates: ModelRates;
+  source?: string | null;
   /** Supplied by the server, never calculated or rounded up by this UI. */
   savingsPercent?: Partial<Record<ModelRateComponent, number | null>>;
 }
@@ -18,6 +22,36 @@ export interface ModelPriceComparison {
 export interface ModelPricing {
   rates: ModelRates;
   comparison?: ModelPriceComparison;
+}
+
+export function publishedComparison(reference: Comparison): ModelPriceComparison {
+  const percent = (tenths: number | null) => tenths === null ? null : tenths / 10;
+  return {
+    referenceRates: { input: reference.input, output: reference.output },
+    source: reference.source,
+    savingsPercent: { input: percent(reference.discount_tenths.input), output: percent(reference.discount_tenths.output) },
+  };
+}
+
+export function publishedPricing({ rates, official, base_reference }: PublishedComparisons & {
+  rates: PricePair<string> & { cached?: string };
+}): ModelPricing {
+  const reference = official ?? base_reference;
+  return {
+    rates: { input: rates.input, output: rates.output, ...(rates.cached !== undefined && { cacheRead: rates.cached }) },
+    ...(reference && { comparison: publishedComparison(reference) }),
+  };
+}
+
+export function pricingAtRange(
+  base: ModelPricing, after: number, terms: SupplierTerms,
+  references: PublishedComparisons["band_references"], protocol?: Listing["protocol"],
+): ModelPricing {
+  // The group can split one model's band across several intervals.
+  const band = tariffBand(terms, after + 1);
+  const reference = band && references?.find(item => item.after === band.after)?.reference;
+  const comparison = reference ? publishedComparison(reference) : band ? undefined : base.comparison;
+  return { rates: tariffRates(terms, after, protocol), ...(comparison && { comparison }) };
 }
 
 /** Resolved customer offers, not raw provider quotes or proof of route support.
@@ -29,23 +63,19 @@ export interface ModelPricingVariant extends ModelPricing {
   contextBand: PriceBand;
 }
 
-export interface CustomerModel {
+export interface CustomerModel extends ModelPricing {
   id: string;
   name: string;
   protocols: string[];
-  /** Already localized by the API; preview copy uses dictionary keys. */
-  description: string;
-  rates: ModelRates;
-  revision: string;
+  formats?: ModelFormats;
+  publishedTariff?: { terms: NonNullable<Listing["terms"]>; protocol: Listing["protocol"] };
+  bandReferences?: Listing["band_references"];
   scheduledChange?: Listing["scheduled_change"];
   pricePublication?: Listing["price_publication"];
   publisher?: string;
   /** Stable company identity from Relay catalog metadata, never the account/source kind. */
   catalogProvider?: string | null;
   contextTokens?: number | null;
-  /** The API chooses the featured models and their incoming display order. */
-  featured?: boolean;
-  comparison?: ModelPriceComparison;
   pricingVariants?: readonly ModelPricingVariant[];
   defaultPricingVariantId?: string;
 }
@@ -65,16 +95,40 @@ export function modelContextRanges(model: CustomerModel, tier: PriceSchedule) {
 
 export function pricePresentation(model: ModelPricing, component: ModelRateComponent) {
   const price = modelRate(model.rates[component]);
-  const official = modelRate(model.comparison?.officialRates[component]);
+  const reference = modelRate(model.comparison?.referenceRates[component]);
   const supplied = model.comparison?.savingsPercent?.[component];
-  const comparable = price !== null && official !== null && higherRate(official, price);
+  // A verified pair is still useful when one side is equal or more expensive.
+  const comparable = price !== null && reference !== null && (supplied == null || higherRate(reference, price));
   const discount = comparable && typeof supplied === "number" && Number.isFinite(supplied)
     && supplied > 0 && supplied <= 100 && (supplied < 100 || price === "0") ? supplied : null;
-  return { price, official: comparable ? official : null, discount };
+  return { price, reference: comparable ? reference : null, discount };
 }
 
-export function formatModelPrice(value: string | null, locale: Locale, minimumFractionDigits = 0): string {
+export function pricePairPresentation(pricing: ModelPricing) {
+  const input = pricePresentation(pricing, "input"), output = pricePresentation(pricing, "output");
+  return {
+    rates: { input: input.price, output: output.price },
+    reference: input.reference === null && output.reference === null ? null : {
+      rates: { input: input.reference, output: output.reference },
+      savings: { input: input.discount, output: output.discount },
+      source: pricing.comparison?.source ?? null,
+    },
+  };
+}
+
+export type ModelPriceUnit = "million" | "thousand";
+
+export function formatModelPrice(value: string | null, locale: Locale, minimumFractionDigits = 0, unit: ModelPriceUnit = "million"): string {
   const rate = modelRate(value);
   if (rate === null) return "—";
-  return `$${new Intl.NumberFormat(locale, { minimumFractionDigits, maximumFractionDigits: 12 }).format(rate as Intl.StringNumericLiteral)}`;
+  let displayRate = rate;
+  if (unit === "thousand") {
+    // Move the decimal point without a floating-point round trip.
+    const [whole, fraction = ""] = rate.split(".");
+    const digits = whole!.padStart(4, "0");
+    displayRate = `${digits.slice(0, -3)}.${digits.slice(-3)}${fraction}`;
+  }
+  return `$${formatNumber(displayRate as Intl.StringNumericLiteral, locale, {
+    minimumFractionDigits, maximumFractionDigits: unit === "thousand" ? 15 : 12,
+  })}`;
 }

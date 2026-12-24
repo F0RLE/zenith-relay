@@ -1,13 +1,11 @@
 @media (width > 700px) {
-  html:has(.landing-entry-stage .landing-sign-in) {
-    background: var(--landing-canvas);
-    scrollbar-gutter: stable;
-  }
+  html:has(.landing-home[data-customer-entry]) { scrollbar-gutter: stable; }
 }
 
 .landing-entry-stage {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  border-radius: var(--landing-hero-radius);
 }
 
 .landing-home:has(.landing-sign-in) {
@@ -18,28 +16,29 @@
 .landing-entry-stage:has(.landing-sign-in) {
   --sign-in-width: 45%;
   isolation: isolate;
-  border-radius: var(--landing-hero-radius);
   overflow: clip;
 }
 
 .landing-home[data-sign-in] { --entry-turn: 480ms; }
 .landing-entry-stage > :is(.landing-hero, .landing-sign-in) { grid-area: 1 / 1; }
+.landing-entry-stage .landing-hero { clip-path: inset(0); }
 
 .landing-entry-stage:has(.landing-sign-in) .landing-hero {
   z-index: 1;
-  clip-path: inset(0);
   transition: clip-path var(--entry-turn) var(--entry-ease);
 }
 
 /* Reveal the sign-in surface under the green field without distorting the weave. */
 .landing-home[data-sign-in] .landing-hero { clip-path: inset(0 var(--sign-in-width) 0 0); }
-.landing-entry-stage:has(.landing-sign-in) .landing-hero-content {
+.landing-entry-stage .landing-hero-content {
   display: grid;
   grid-template-rows: 1fr;
+}
+.landing-entry-stage .landing-copy { min-block-size: 0; }
+.landing-entry-stage:has(.landing-sign-in) .landing-hero-content {
   transition: grid-template-rows var(--entry-turn) var(--entry-ease),
     padding-block-start var(--entry-turn) var(--entry-ease), opacity 140ms ease 105ms;
 }
-.landing-entry-stage:has(.landing-sign-in) .landing-copy { min-block-size: 0; }
 .landing-home[data-sign-in] .landing-hero-content {
   grid-template-rows: 0fr;
   padding-block-start: 0;
@@ -84,12 +83,13 @@
 }
 
 .landing-sign-in-content {
+  --entry-content-offset: var(--space-4);
   display: grid;
   gap: var(--space-3);
   inline-size: min(100%, 20rem);
   min-inline-size: 0;
   opacity: 0;
-  translate: var(--space-4);
+  translate: var(--entry-content-offset);
   transition: opacity 145ms ease, translate 220ms var(--entry-ease);
 }
 
@@ -107,23 +107,6 @@
 
 .landing-sign-in .customer-provider-choice { justify-content: center; }
 
-.landing-sign-in .landing-sign-in-back {
-  justify-self: start;
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-height: 44px;
-  margin-inline-start: calc(-1 * var(--space-2));
-  padding: 0 var(--space-2);
-  border: 0;
-  border-radius: var(--button-radius);
-  background: transparent;
-  color: var(--secondary);
-  font-size: 14px;
-  font-weight: 550;
-}
-
-.landing-sign-in-back svg { transform: rotate(180deg); }
 .landing-sign-in-title {
   font-size: clamp(1.625rem, 7.75vw, 2.25rem);
   line-height: 1.15;
@@ -147,6 +130,15 @@
   transition: opacity 230ms ease 120ms;
 }
 
+/* The inline form mounts open; direct /login should still render immediately. */
+@starting-style {
+  .landing-home[data-sign-in="inline"] .landing-sign-in-content {
+    opacity: 0;
+    translate: var(--entry-content-offset);
+  }
+  .landing-home[data-sign-in="inline"] .landing-sign-in > .landing-sign-in-title { opacity: 0; }
+}
+
 .landing .landing-sign-in-method {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
@@ -158,18 +150,24 @@
 }
 .landing .landing-sign-in-method > span { overflow-wrap: anywhere; }
 .landing .landing-sign-in-method[aria-busy="true"] { cursor: wait; }
-.landing .landing-sign-in :is(.landing-sign-in-back, .landing-sign-in-method):focus-visible {
+.landing .landing-sign-in .landing-sign-in-method:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 .landing-sign-in [role="alert"] { font-size: 14px; color: var(--error); }
+.landing-sign-in-content > .relay-problem {
+  padding: var(--space-2) 0 0;
+  border: 0;
+  background: transparent;
+  color: var(--sign-in-nav-action, var(--secondary));
+}
+.landing-sign-in-status { font-size: 14px; color: var(--sign-in-nav-secondary, var(--secondary)); }
 
 @media (hover: hover) and (pointer: fine) {
-  .landing-sign-in-back:hover:not(:disabled) { color: var(--accent); text-decoration: underline; text-underline-offset: 4px; }
   .landing-sign-in-method:hover:not([aria-busy="true"]) > svg:last-child { transform: translateX(2px); }
 }
 @media (max-width: 700px), (max-width: 1000px) and (max-height: 500px) and (pointer: coarse) {
-  html:has(.landing-entry-stage .landing-sign-in) { scrollbar-gutter: auto; }
+  html:has(.landing-home[data-customer-entry]) { scrollbar-gutter: auto; }
   /* Expand the original green field; the panel only supplies content. */
   .landing-home:has(.landing-sign-in) .landing-opening {
     margin-block-start: 0;
@@ -177,6 +175,7 @@
       min-block-size var(--entry-turn) var(--entry-ease), padding-block var(--entry-turn) var(--entry-ease);
   }
   .landing-home[data-sign-in] .landing-opening {
+    align-content: start;
     margin-block-start: calc(-1 * var(--landing-header-height));
     min-block-size: 100dvh;
     padding-block: 0;
@@ -211,6 +210,8 @@
     grid-template-columns: minmax(0, 1fr);
   }
   .landing-sign-in-pane {
+    --sign-in-nav-secondary: var(--hero-secondary);
+    --sign-in-nav-action: var(--hero-ink);
     grid-column: 1;
     padding-block: max(var(--space-5), env(safe-area-inset-top)) max(var(--space-5), env(safe-area-inset-bottom));
     padding-inline: max(var(--space-5), env(safe-area-inset-left)) max(var(--space-5), env(safe-area-inset-right));
@@ -219,15 +220,16 @@
     background: transparent;
     color: var(--hero-ink);
   }
-  .landing-sign-in-content { translate: 0 var(--space-3); }
+  .landing-sign-in-content { --entry-content-offset: 0 var(--space-3); }
+  .landing-sign-in-content > .relay-problem {
+    --relay-error: var(--hero-ground);
+    --relay-error-soft: var(--relay-error-on-dark);
+  }
   .landing-sign-in .customer-provider-choice {
     --provider-surface: color-mix(in srgb, var(--hero-secondary) 6%, var(--hero-ground));
     --provider-border: color-mix(in srgb, var(--hero-muted) 62%, var(--hero-ground));
     --provider-ink: var(--hero-ink);
     --provider-focus: var(--hero-ink);
-  }
-  .landing-sign-in .landing-sign-in-back {
-    color: var(--hero-secondary);
   }
   .landing-sign-in-title { margin-block-end: var(--space-3); }
   .landing .landing-sign-in-method {
@@ -235,11 +237,10 @@
     color: var(--hero-ground);
   }
   .landing .landing-sign-in-method:focus-visible { background: #dbe8c6; }
-  .landing .landing-sign-in :is(.landing-sign-in-back, .landing-sign-in-method):focus-visible { outline-color: var(--hero-ink); }
+  .landing .landing-sign-in .landing-sign-in-method:focus-visible { outline-color: var(--hero-ink); }
   .landing-sign-in [role="alert"] { color-scheme: dark; }
 
   @media (hover: hover) and (pointer: fine) {
-    .landing-sign-in-back:hover:not(:disabled) { color: var(--hero-ink); }
     .landing .landing-sign-in-method:hover { background: #dce8c8; }
   }
 }
@@ -247,5 +248,6 @@
   .landing-home:has(.landing-sign-in) :is(.landing-header, .landing-opening, .landing-entry-stage),
   .landing-home .landing-entry-stage :is(.landing-hero, .landing-hero-content, .request-weave-art,
     .weave-labels, .landing-sign-in, .landing-sign-in-content, .landing-sign-in-title) { transition: none; }
+  .landing-home[data-sign-in] .landing-sign-in > .landing-sign-in-title { transition: none; }
   .landing .landing-sign-in-method:hover > svg:last-child { transform: none; }
 }

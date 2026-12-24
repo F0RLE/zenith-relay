@@ -1,120 +1,133 @@
-import { useCallback, useId, useRef, useState, type RefObject } from "react";
-import { ControlError, uuidText } from "../../api/control";
-import { beginCustomer, customerMethodName, type CustomerLoginMethod, type NamedCustomerMethod } from "../../api/customer";
-import { Dialog } from "../../components/Dialog";
-import { Mail } from "../../components/Icons";
-import { useLocale } from "../../i18n/LocaleProvider";
-import googleMark from "./google-sign-in.svg";
-import telegramMark from "./telegram-sign-in.svg";
+import { useEffect, useRef, useState, type Ref } from "react";
+import { ControlError } from "@/api/control";
+import { FailureNotice } from "@shared/ui/FailureNotice";
+import { beginCustomer, customerMethodName, type CustomerLoginMethod, type NamedCustomerMethod } from "@/api/customer/customer";
+import { Dialog } from "@/components/Dialog";
+import { useLocale } from "@/i18n/LocaleProvider";
+import { CustomerEmailForm } from "./CustomerEmailForm";
+import { CustomerProviderMark } from "./CustomerProviderMark";
+import { EntryFrame } from "./EntryFrame";
 import "./customer-provider-choice.css";
 
-type SignInProblem = "denied" | "unavailable" | "busy";
-type SignInOptions = {
-  reviewOnly?: boolean; referralsEnabled?: boolean; invite?: string | undefined; initialProblem?: SignInProblem | undefined;
-  openKeys?: boolean;
+const signInProblems = {
+  denied: "customer.signInFailed",
+  cancelled: "customer.signInCancelled",
+  browser: "customer.signInBrowser",
+  expired: "customer.signInExpired",
+  "verification-failed": "customer.signInVerificationFailed",
+  "provider-unavailable": "customer.signInProviderUnavailable",
+  unavailable: "customer.signInUnconfirmed",
+  busy: "customer.rateLimited",
+  "registration-closed": "customer.registrationClosed",
+} as const;
+type SignInProblem = keyof typeof signInProblems;
+
+export function signInProblemAt(fragment: string) {
+  return Object.hasOwn(signInProblems, fragment) ? fragment as SignInProblem : undefined;
+}
+
+export type SignInOptions = {
+  reviewOnly?: boolean; invite?: string | undefined; openKeys?: boolean;
+  initialProblem?: SignInProblem | undefined;
 };
 const focusStart = () => document.querySelector<HTMLButtonElement>("button.landing-dashboard[aria-haspopup='dialog']")?.focus();
 
-function inviteCode(value: string | undefined) {
-  const code = value?.trim().toLowerCase();
-  return code && uuidText.test(code) ? code : undefined;
-}
-
-export function useCustomerSignIn({ reviewOnly = false, referralsEnabled = false, invite, initialProblem, openKeys }: SignInOptions) {
+export function useCustomerSignIn({
+  reviewOnly = false, invite, initialProblem, openKeys = false,
+}: SignInOptions) {
   const { t } = useLocale();
   const [problem, setProblem] = useState(initialProblem);
   const [pending, setPending] = useState<string>();
-  const [invalidInvite, setInvalidInvite] = useState(false);
+  const [email, setEmail] = useState<CustomerLoginMethod>();
+  const emailChoice = useRef<HTMLButtonElement>(null);
+  const restoreEmailFocus = useRef(false);
   const running = useRef(false);
-  const inviteInput = useRef<HTMLInputElement>(null);
-  const clearProblem = useCallback(() => setProblem(undefined), []);
-  const linkedCode = reviewOnly ? undefined : inviteCode(invite);
-  const manualInvite = referralsEnabled && !reviewOnly && !linkedCode;
 
-  async function signIn(provider: string) {
-    if (running.current) return;
-    const input = inviteInput.current;
-    const typed = manualInvite ? (input?.value.trim() ?? "") : "";
-    const manualCode = inviteCode(typed);
-    if (typed && !manualCode) {
-      const disclosure = input?.closest("details");
-      if (disclosure) disclosure.open = true;
-      setInvalidInvite(true);
-      input?.focus();
-      return;
+  useEffect(() => {
+    if (!email && restoreEmailFocus.current) {
+      restoreEmailFocus.current = false;
+      emailChoice.current?.focus({ preventScroll: true });
     }
-    running.current = true;
-    setPending(provider);
+  }, [email]);
+
+  function backFromEmail() {
+    restoreEmailFocus.current = true;
+    setEmail(undefined);
+  }
+
+  async function signIn(method: CustomerLoginMethod) {
+    if (running.current) return;
     setProblem(undefined);
+    if (method.id === "email") { setEmail(method); return; }
+    running.current = true;
+    setPending(method.id);
     try {
-      await beginCustomer(provider, reviewOnly, linkedCode ?? manualCode, openKeys);
+      await beginCustomer(method.id, { reviewOnly, invite, openKeys });
     } catch (error) {
-      setProblem(error instanceof ControlError && error.status === 429 ? "busy" : "unavailable");
+      if (error instanceof ControlError) {
+        setProblem(error.status === 429 ? "busy" : error.status >= 500 ? "unavailable" : "denied");
+      } else {
+        const timeout = error instanceof DOMException && error.name === "TimeoutError";
+        setProblem(timeout || error instanceof TypeError ? "unavailable" : "denied");
+      }
     } finally {
       running.current = false;
       setPending(undefined);
     }
   }
-  const error = problem && t(problem === "denied" ? "customer.notApproved"
-    : problem === "busy" ? "customer.rateLimited" : "unavailable.server");
-  const inviteField = manualInvite ? {
-    input: inviteInput, invalid: invalidInvite, busy: pending !== undefined, onEdit: () => setInvalidInvite(false),
-  } : undefined;
-  return { pending, error, signIn, clearProblem, inviteField };
+  return { pending, error: problem && t(signInProblems[problem]), email, emailChoice, backFromEmail, signIn,
+    intent: { reviewOnly, invite, openKeys } };
 }
 
-export function CustomerInviteField({ input, invalid, busy, onEdit }: {
-  input: RefObject<HTMLInputElement | null>; invalid: boolean; busy: boolean; onEdit: () => void;
-}) {
-  const { t } = useLocale();
-  const message = useId();
-  return <details className="customer-invite-code">
-    <summary>{t("customer.inviteAtSignIn")}</summary>
-    <input ref={input} type="text" dir="ltr" maxLength={64} autoComplete="off" spellCheck={false}
-      autoCapitalize="none" disabled={busy} aria-label={t("customer.inviteCode")}
-      aria-invalid={invalid || undefined} aria-describedby={invalid ? message : undefined} onChange={onEdit} />
-    {invalid && <p id={message} role="alert">{t("customer.invalidInviteCode")}</p>}
-  </details>;
-}
-
-const providerMark = { google: googleMark, telegram: telegramMark };
-
-export function CustomerProviderChoice({ method, busy, pending, initialFocus, onSelect }: {
+export function CustomerProviderChoice({ method, busy, pending, initialFocus, onSelect, externalEmail, buttonRef }: {
   method: NamedCustomerMethod | "email"; busy: boolean; pending: boolean;
-  initialFocus?: boolean; onSelect: () => void;
+  initialFocus?: boolean; externalEmail?: boolean; buttonRef?: Ref<HTMLButtonElement> | undefined; onSelect: () => void;
 }) {
   const { t } = useLocale();
-  const name = method === "email" ? t("customer.email") : customerMethodName(method);
-  const action = method === "email" ? t("customer.signInEmail") : t("customer.continueWith", { provider: name });
+  const name = method === "email" ? t(externalEmail ? "customer.emailViaProvider" : "customer.email") : customerMethodName(method);
+  const action = method === "email" && !externalEmail ? t("customer.signInEmail") : t("customer.continueWith", { provider: name });
   const connecting = t("unavailable.connecting");
-  return <button type="button" className="customer-provider-choice"
+  return <button ref={buttonRef} type="button" className="customer-provider-choice"
     aria-label={pending ? connecting : action}
     aria-disabled={busy} aria-busy={pending} data-initial-focus={initialFocus ? "" : undefined}
     onClick={busy ? undefined : onSelect}>
-    {method === "email" ? <Mail /> : <img src={providerMark[method]} alt="" width="20" height="20" />}
+    <CustomerProviderMark method={method} />
     <span>{pending ? connecting : name}</span>
   </button>;
 }
 
-export function CustomerSignIn({ onClose, methods, ...options }: SignInOptions & {
-  methods: readonly CustomerLoginMethod[]; onClose?: () => void;
-}) {
+export function CustomerSignIn({ onClose, methods, candidate, ...options }: SignInOptions & {
+  methods: readonly CustomerLoginMethod[];
+} & ({ onClose: () => void; candidate?: never } | { onClose?: never; candidate: string; reviewOnly: boolean })) {
   const { t } = useLocale();
-  const { pending, error, signIn, inviteField } = useCustomerSignIn(options);
-  const controls = <>
-    {error && <p role="alert">{error}</p>}
-    <div className="customer-sign-in-actions">
-      {methods.map(({ id, kind }, index) => kind !== "oidc"
-        ? <CustomerProviderChoice key={id} method={kind} busy={pending !== undefined}
-            pending={pending === id} initialFocus={index === 0} onSelect={() => void signIn(id)} />
+  const { pending, error, email, emailChoice, backFromEmail, intent, signIn } = useCustomerSignIn(options);
+  const nativeEmail = methods.some(method => method.id === "email");
+  const title = t(onClose ? "customer.signIn" : candidate ? "customer.review" : "readiness.reviewLink");
+  const controls = email ? <>
+    <CustomerEmailForm intent={intent} previewEnabled={email.preview === true} />
+    <button type="button" className="key-button key-secondary" onClick={backFromEmail}>{t("landing.signInBack")}</button>
+  </> : <>
+    {error && <FailureNotice message={error} />}
+    {methods.length > 0 ? <div className="customer-sign-in-actions">
+      {methods.map((method, index) => method.kind !== "oidc"
+        ? <CustomerProviderChoice key={method.id} method={method.kind} busy={pending !== undefined}
+            pending={pending === method.id} initialFocus={index === 0} onSelect={() => void signIn(method)}
+            externalEmail={nativeEmail && method.id !== "email"} buttonRef={method.id === "email" ? emailChoice : undefined} />
         : <button type="button" className="key-button key-primary"
-        key={id} data-initial-focus={index === 0 ? "" : undefined}
-        aria-disabled={pending !== undefined} aria-busy={pending === id} onClick={() => void signIn(id)}>
-        {t(pending === id ? "unavailable.connecting" : onClose ? "customer.signInAction" : "customer.continue")}
+        key={method.id} data-initial-focus={index === 0 ? "" : undefined}
+        aria-disabled={pending !== undefined} aria-busy={pending === method.id} onClick={() => void signIn(method)}>
+        {t(pending === method.id ? "unavailable.connecting" : onClose ? "customer.signInAction" : "customer.continue")}
       </button>)}
-    </div>
-    {inviteField && <CustomerInviteField {...inviteField} />}
+    </div> : <p role="status">{t("customer.signInUnavailable")}</p>}
   </>;
-  return onClose ? <Dialog title={t("customer.signIn")} onClose={onClose} dismissible={!pending}
-    className="customer-sign-in-dialog" focusFallback={focusStart}>{controls}</Dialog> : controls;
+  return onClose ? <Dialog title={title} onClose={onClose} dismissible={!pending}
+    className="customer-sign-in-dialog" focusFallback={focusStart}>
+    {controls}
+  </Dialog> : <EntryFrame title={title}>
+    <div className="customer-review-entry">
+      <h1>{title}</h1>
+      {candidate && <><p>{t("customer.shareReview")}</p><code className="entry-review-id">{candidate}</code></>}
+      {controls}
+    </div>
+  </EntryFrame>;
 }

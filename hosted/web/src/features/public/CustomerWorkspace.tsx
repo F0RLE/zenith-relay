@@ -1,50 +1,68 @@
-import { useEffect, useState } from "react";
-import { ControlError, uuidText } from "../../api/control";
-import { updateCustomerDisplayName, type CustomerAccount, type CustomerLoginMethod } from "../../api/customer";
-import { useSiteTitle } from "../../components/SiteBrand";
-import { useTheme } from "../../components/useTheme";
-import { useLocale } from "../../i18n/LocaleProvider";
+import { useState } from "react";
+import { ControlError, isUuid } from "@/api/control";
+import { updateCustomerDisplayName, type CustomerAccount, type CustomerLoginMethod } from "@/api/customer/customer";
+import { useSiteTitle } from "@/components/SiteBrand";
+import { useTheme } from "@/components/useTheme";
+import { useLocale } from "@/i18n/LocaleProvider";
+import { WorkspaceReadFailure } from "../app/WorkspaceFeedback";
 import { BalanceShortcut, HostedShell, type HostedNavItem } from "../app/HostedShell";
-import { customerAccountPages, customerMainPages, customerOwnerLink, customerPages, hostedPageUrl, readHostedRoute, type CustomerPage } from "../app/routes";
+import { useWorkspaceHandoff, WorkspacePagePane } from "../app/WorkspacePagePane";
+import { WorkspaceTitle } from "../app/WorkspaceTitle";
+import { customerAccountPages, customerKeysPath, customerMainPages, customerOwnerLink, customerPageAt, customerPages, customerProfilePath, profileSectionAt, type CustomerPage } from "../app/routes";
 import { OwnTopUps } from "../billing/OwnTopUps";
+import { BalancePanel } from "../billing/BillingPanels";
+import { OwnWalletReceipt } from "../billing/OwnWalletReceipt";
 import { OwnKeys } from "../keys/OwnKeys";
 import { PublishedModels } from "../models/PublishedModels";
 import { CustomerInbox } from "../notifications/CustomerInbox";
 import { CustomerOverview } from "../overview/CustomerOverview";
 import { StatusPage } from "../status/StatusPage";
 import { OwnUsage } from "../usage/OwnUsage";
-import { OwnWalletHistory } from "../usage/OwnWalletHistory";
-import { useFormatters } from "../../i18n/format";
-import { AccountSessions } from "./AccountSessions";
 import { CustomerAccountSettings } from "./CustomerAccountControls";
 import { CustomerProfile } from "./CustomerProfile";
 import { CustomerReferrals } from "./CustomerReferrals";
+import { useCustomerSetup } from "./CustomerSetup";
 import { CustomerTotp } from "./CustomerTotp";
 import "./customer-workspace.css";
 
-export function CustomerWorkspace({ page, account, methods, support, failed, onSignOut, refresh, onRefresh }: {
+export function CustomerWorkspace({ page, url, navigate, account, methods, support, failed, onSignOut, sessionChecked, refresh, onRefresh }: {
+  url: URL; navigate: (next: URL) => boolean;
   page: CustomerPage; account: CustomerAccount; support: string | undefined;
   methods: readonly CustomerLoginMethod[];
-  failed: boolean; onSignOut: () => Promise<void>; refresh: number; onRefresh: () => void;
+  failed: import("@/i18n/types").MessageKey | undefined; onSignOut: () => Promise<void>; sessionChecked: boolean; refresh: number; onRefresh: () => void;
 }) {
   const { t } = useLocale();
-  const { formatUsd } = useFormatters();
   const appearance = useTheme();
-  const [url] = useState(() => new URL(location.href));
-  const query = url.searchParams;
+  // Same-tab changes and entry flows that open a modal don't stage a hidden pane.
+  const modal = (page === "usage" && url.searchParams.has("id")) ||
+    (page === "profile" && (url.searchParams.has("totp") || url.searchParams.has("login_link")));
+  const { visibleUrl, staging, reveal } = useWorkspaceHandoff(url, customerPageAt, modal);
+  const visiblePage = customerPageAt(visibleUrl) ?? page;
+  const [createFor, setCreateFor] = useState<URL>();
+  const [modelVisit, revisitModel] = useState(0);
+  function follow(next: URL) {
+    // A second click on the same notice must restore the model after manual paging.
+    if (page === "models" && next.href === url.href && next.searchParams.has("model")) revisitModel(n => n + 1);
+    return navigate(next);
+  }
+  const setup = useCustomerSetup(account, () => {
+    const next = page === "keys" ? url : new URL(customerKeysPath, url);
+    if (navigate(next)) setCreateFor(next);
+  });
   const [usageOverview, setUsageOverview] = useState<string>();
-  const [securityRevision, setSecurityRevision] = useState(0);
   const [savedName, setSavedName] = useState<string | null>();
   const name = savedName === undefined ? account.displayName : savedName;
-  const [profileSection, setProfileSection] = useState(() => page === "profile" ? readHostedRoute(url).profileSection : undefined);
-  const title = t(page === "profile" ? "profile.title" : customerPages.find(p => p.id === page)!.name);
-  const report = page === "usage" ? query.get("report") : null;
-  const overviewUrl = report && uuidText.test(report) ? "/app/overview?" + new URLSearchParams(
+  const query = visibleUrl.searchParams;
+  const profileSection = visiblePage === "profile" ? profileSectionAt(visibleUrl) : undefined;
+  const title = t(visiblePage === "profile" ? "profile.title" : customerPages.find(p => p.id === visiblePage)!.name);
+  const report = visiblePage === "usage" ? query.get("report") : null;
+  const overviewUrl = isUuid(report) ? "/app/overview?" + new URLSearchParams(
     [...query].filter(([key]) => key === "report" || key === "hours" || key === "model"),
   ) : "/app/overview";
   const navItem = ({ id, name }: (typeof customerPages)[number]): HostedNavItem => ({
-    id, name, href: id === "overview" ? usageOverview ?? overviewUrl : `/app/${id}`,
-    current: id === page ? "page" : undefined,
+    id, name, href: id === "overview" && visiblePage === "usage" ? usageOverview ?? overviewUrl : `/app/${id}`,
+    current: id === visiblePage ? "page" : undefined,
+    busy: staging && id === page,
   });
   const accountNavigation = customerAccountPages.map(navItem);
   if (account.ownerSessionActive) accountNavigation.push(customerOwnerLink);
@@ -55,51 +73,54 @@ export function CustomerWorkspace({ page, account, methods, support, failed, onS
       throw error;
     }
   }
-  const notices = <>
-    {failed && <p className="customer-workspace-error" role="alert">{t("unavailable.server")}</p>}
-    {account.paused && <p className="customer-workspace-maintenance" role="status">{t("customer.maintenance")}</p>}
-  </>;
+  const notices = account.paused && <p className="customer-workspace-maintenance" role="status">{t("customer.maintenance")}</p>;
 
   useSiteTitle(title);
-  useEffect(() => {
-    if (page !== "profile") return;
-    const jump = () => setProfileSection(readHostedRoute(new URL(location.href)).profileSection);
-    window.addEventListener("hashchange", jump);
-    return () => window.removeEventListener("hashchange", jump);
-  }, [page]);
 
-  return <HostedShell page={page} section={profileSection} serverWorkspace="customer" appearance={appearance}
-    navigation={customerMainPages.map(navItem)} accountNavigation={accountNavigation}
+  function pane(tab: CustomerPage, target: URL, visible: boolean) {
+    const q = target.searchParams;
+    const active = visible && target === url;
+    const walletEntry = q.get("id");
+    return <WorkspacePagePane key={target.pathname + target.search} visible={visible}
+      onReady={!visible && sessionChecked ? reveal : undefined}>
+      {tab === "usage" && <header className="page-heading customer-page-heading"><WorkspaceTitle>{t("nav.usage")}</WorkspaceTitle></header>}
+      {tab !== "profile" && notices}
+      {tab === "overview" && <CustomerOverview csrf={account.csrf} url={target} active={active} navigate={navigate} />}
+      {tab === "keys" && <OwnKeys csrf={account.csrf} workspace={account.workspaceId} paused={account.paused}
+        createRequested={active && sessionChecked && !failed && createFor === target}
+        onCreateHandled={() => setCreateFor(undefined)} onKeysChanged={setup.refresh}
+        apiEnabled={account.apiEnabled} onRefresh={onRefresh} />}
+      {tab === "models" && <PublishedModels key={modelVisit} target={q.get("model")} active={active} />}
+      {tab === "status" && <StatusPage />}
+      {tab === "usage" && <OwnUsage csrf={account.csrf} url={target} active={active} support={support} onOverview={setUsageOverview}
+        navigate={href => navigate(new URL(href, target))} />}
+      {tab === "profile" && <CustomerProfile notices={notices}
+        balance={walletEntry !== null ? <div className="billing-layout">
+          <BalancePanel balance={account} />
+          <OwnWalletReceipt id={walletEntry} refresh={refresh} />
+        </div> : <OwnTopUps balance={account} csrf={account.csrf} workspace={account.workspaceId} onRefresh={onRefresh} />}
+        referrals={<CustomerReferrals csrf={account.csrf} workspace={account.workspaceId} refresh={refresh} onRefresh={onRefresh} />}
+        account={<CustomerAccountSettings name={name} fallbackName={account.emailName}
+          setup={setup.setting}
+          passwordResetUrl={account.passwordResetUrl} saveName={saveName}
+          twoFactor={<CustomerTotp csrf={account.csrf} result={q.get("totp")} confirmation={q.get("totp_confirmation")}
+            previewEnabled={methods.some(method => method.id === "email" && method.preview === true)} />}
+          closure={support ? { url: support, workspace: account.workspaceId } : undefined}
+          linkOptions={{ methods, csrf: account.csrf, paused: account.paused,
+            result: q.get("login_link"), confirmation: q.get("link_confirmation") }}
+          signOut={onSignOut} />}
+      />}
+    </WorkspacePagePane>;
+  }
+
+  return <HostedShell page={visiblePage} section={profileSection} serverWorkspace="customer" appearance={appearance} onNavigate={follow}
+    navigation={customerMainPages.map(navItem)} accountNavigation={accountNavigation} setup={setup.sidebar}
     beforeLanguage={languageOpen => <>
-      <BalanceShortcut balance={account.available} href={hostedPageUrl("customer", "profile", url, "balance").href} />
+      <BalanceShortcut balance={account.available} href={`${customerProfilePath}#balance`} />
       <CustomerInbox csrf={account.csrf} languageOpen={languageOpen} />
     </>}>
-    {page === "usage" && <header className="page-heading customer-page-heading"><h1>{title}</h1></header>}
-    {page !== "profile" && notices}
-    {page === "overview" && <CustomerOverview csrf={account.csrf} />}
-    {page === "keys" && <OwnKeys csrf={account.csrf} workspace={account.workspaceId} paused={account.paused} />}
-    {page === "models" && <PublishedModels />}
-    {page === "status" && <StatusPage live />}
-    {page === "usage" && <OwnUsage csrf={account.csrf} support={support} onOverview={setUsageOverview} />}
-    {page === "profile" && <CustomerProfile notices={notices}
-      balance={<>
-        <dl className="entry-wallet"><dt>{t("billing.availableBalance")}</dt><dd>{formatUsd(account.available)}</dd>
-          {account.reserved > 0n && <><dt>{t("refund.totalReserved")}</dt><dd>{formatUsd(account.reserved)}</dd></>}
-        </dl>
-        {account.reserved > 0n && <dl className="wallet-reserve-breakdown">
-          {account.inference > 0n && <><dt>{t("refund.inferenceReserved")}</dt><dd>{formatUsd(account.inference)}</dd></>}
-          {account.refund > 0n && <><dt>{t("refund.refundReserved")}</dt><dd>{formatUsd(account.refund)}</dd></>}
-        </dl>}
-        {!query.has("id") && <OwnTopUps csrf={account.csrf} workspace={account.workspaceId} onRefresh={onRefresh} />}
-        <OwnWalletHistory refresh={refresh} />
-      </>}
-      referrals={<CustomerReferrals csrf={account.csrf} refresh={refresh} onRefresh={onRefresh} />}
-      account={<CustomerAccountSettings name={name} passwordResetUrl={account.passwordResetUrl} saveName={saveName}
-        twoFactor={<CustomerTotp csrf={account.csrf} onChange={() => setSecurityRevision(n => n + 1)} />}
-        linkOptions={{ methods, csrf: account.csrf, paused: account.paused,
-          result: query.get("login_link"), confirmation: query.get("link_confirmation") }}
-        signOut={onSignOut} />}
-      sessions={<AccountSessions key={securityRevision} workspace={account.workspaceId} csrf={account.csrf} support={support} />}
-    />}
+    {failed && <WorkspaceReadFailure message={t(failed)} retry={onRefresh} />}
+    {pane(visiblePage, visibleUrl, true)}
+    {staging && pane(page, url, false)}
   </HostedShell>;
 }

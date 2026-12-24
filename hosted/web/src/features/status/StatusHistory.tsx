@@ -1,8 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { HostedIntervalTooltip } from "../../components/HostedIntervalTooltip";
-import { useLocale } from "../../i18n/LocaleProvider";
-import type { StatusInterval } from "../../api/modelStatus";
-import type { StatusPeriod } from "./history";
+import { HostedIntervalTooltip } from "@/components/HostedIntervalTooltip";
+import { useLocale } from "@/i18n/LocaleProvider";
+import type { StatusInterval } from "@/api/models/modelStatus";
+import type { StatusPeriod } from "./model";
 import { StatusValue } from "./StatusValue";
 
 export function StatusHistory({ modelName, intervals, period }: { modelName: string; intervals: readonly StatusInterval[]; period: StatusPeriod }) {
@@ -14,12 +14,13 @@ export function StatusHistory({ modelName, intervals, period }: { modelName: str
   const [active, setActive] = useState<number | null>(null);
   const interval = active === null ? undefined : intervals[active];
   const metrics = interval?.metrics;
-  const requests = metrics?.requests?.toLocaleString(locale);
-  const completed = metrics?.completed?.toLocaleString(locale);
-  const latency = metrics?.latencyMs?.toLocaleString(locale, { style: "unit", unit: "millisecond", unitDisplay: "short" });
+  const usage = metrics && "requests" in metrics ? metrics : undefined;
+  const requests = usage?.requests?.toLocaleString(locale);
+  const completed = usage?.completed?.toLocaleString(locale);
+  const latency = usage?.latencyMs?.toLocaleString(locale, { style: "unit", unit: "millisecond", unitDisplay: "short" });
   const dated = period === "week" || !!interval && Math.floor(interval.startMs / 86400000) !== Math.floor(interval.endMs / 86400000);
   const format = new Intl.DateTimeFormat(locale, { timeZone: "UTC", hour: "2-digit", minute: "2-digit", ...(dated ? { month: "short", day: "numeric" } as const : {}) });
-  const range = interval ? `${format.format(interval.startMs)} – ${format.format(interval.endMs)} UTC` : "";
+  const range = interval ? t("format.utc", { time: `${format.format(interval.startMs)} – ${format.format(interval.endMs)}` }) : "";
   function cancelClose() { if (closeTimer.current !== null) clearTimeout(closeTimer.current); }
   function deferClose() {
     cancelClose();
@@ -51,10 +52,11 @@ export function StatusHistory({ modelName, intervals, period }: { modelName: str
       setActive={setActive} onPointerEnter={cancelClose} onPointerLeave={deferClose}>
       <strong className="hosted-tooltip-heading">{range}</strong>
       <dl className="hosted-tooltip-rows">
-        {([["modelStatus.requested", requests], ["modelStatus.completed", completed], ["modelStatus.latency", latency]] as const)
+        {usage && ([["modelStatus.requested", requests], ["modelStatus.completed", completed], ["modelStatus.latency", latency]] as const)
           .map(([label, value]) => <div key={label}><dt>{t(label)}</dt><dd>{value ??
             <><span aria-hidden="true">—</span><span className="sr-only">{t("modelStatus.noData")}</span></>}</dd></div>)}
-        <div className="sr-only"><dt>{t("modelStatus.availability")}</dt><dd><StatusValue metric="availability" values={metrics} interval /></dd></div>
+        <div className={usage ? "sr-only" : undefined}><dt>{t("modelStatus.availability")}</dt>
+          <dd>{!usage && !metrics?.monitoredMs ? t("modelStatus.noData") : <StatusValue metric="availability" values={metrics} interval />}</dd></div>
       </dl>
     </HostedIntervalTooltip>}
   </>;
