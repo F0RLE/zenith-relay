@@ -11,8 +11,11 @@ use crate::local_pool::{
 };
 use std::{cell::LazyCell, collections::HashMap, sync::Arc};
 use zenith_relay_core::providers::chatgpt::{
-    OAuthClientKind, connector::credentials::require_plan_permission, credit_balance_key,
+    OAuthClientKind,
+    connector::credentials::{require_plan_permission, validate_pool_credential_permission},
+    credit_balance_key,
 };
+use zenith_relay_core::providers::connectors::{AccountAction, AccountConnector, AccountHost};
 
 /// Redacted account facts shared by inventory, scheduling, and quota readers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +24,7 @@ pub(crate) struct AccountCredentialFacts {
     pub oauth_client_kind: OAuthClientKind,
     pub has_oauth: bool,
     pub has_refresh_token: bool,
+    pub gateway_binding_available: bool,
     pub plan_use_enabled: bool,
     pub expires_at_ms: Option<u64>,
     pub agent_identity: bool,
@@ -40,6 +44,14 @@ impl AccountCredentialFacts {
             oauth_client_kind: credentials.oauth_client_kind(),
             has_oauth: credentials.has_oauth(),
             has_refresh_token: credentials.refresh_token().is_some(),
+            gateway_binding_available: credentials
+                .oauth_client_kind()
+                .check_action(
+                    AccountHost::Desktop,
+                    credentials,
+                    AccountAction::GatewayBinding,
+                )
+                .is_ok(),
             plan_use_enabled: require_plan_permission(credentials).is_ok(),
             expires_at_ms: credentials.expires_at_ms(),
             agent_identity: credentials.is_agent_identity(),
@@ -55,6 +67,15 @@ impl AccountCredentialFacts {
         self.has_oauth
             && !self.agent_identity
             && self.oauth_client_kind == OAuthClientKind::ExcelBps
+    }
+
+    pub(in crate::local_pool) fn permits_pool(self, image_pool_enabled: bool) -> bool {
+        validate_pool_credential_permission(
+            self.oauth_client_kind,
+            self.plan_use_enabled,
+            image_pool_enabled,
+        )
+        .is_ok()
     }
 
     pub(crate) fn access_only_expiry_ms(self) -> Option<u64> {
@@ -162,6 +183,30 @@ impl DesktopState {
         self.project_cached_credentials(account_ids, CacheRead::Scoped, |row| {
             row.map(|row| row.facts)
         })
+    }
+
+    pub(in crate::local_pool) fn account_credential_facts(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<AccountCredentialFacts>> {
+        self.scoped_account_credential_facts(std::iter::once(account_id))
+            .map(|mut facts| facts.remove(account_id).flatten())
+    }
+
+    /// Reject denied manual jobs before waiting on a provider's retry floor.
+    /// This cache never replaces the fresh grant check at dispatch.
+    pub(in crate::local_pool) fn check_cached_account(
+        &self,
+        account: &LocalAccountRecord,
+        action: zenith_relay_core::providers::connectors::AccountAction,
+    ) -> Result<()> {
+        let id = account.account.id.as_str();
+        self.project_cached_credentials([id], CacheRead::Scoped, |row| {
+            row.ok_or_else(|| LocalPoolError::invalid_state("account credentials are missing"))
+                .and_then(|row| account.authorize_grant(&row.stored, action))
+        })?
+        .remove(id)
+        .expect("requested a single account")
     }
 
     fn project_cached_credentials<'a, T>(

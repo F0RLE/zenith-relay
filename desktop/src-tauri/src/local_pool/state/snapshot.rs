@@ -1,7 +1,9 @@
 use super::{AccountCredentialFacts, CachedAccountCredential, DesktopState};
 use crate::local_pool::{
     error::Result,
+    host::GatewaySnapshot,
     models::{AutomationRecords, GatewaySettings, LocalAccountRecord, ProviderSourceRecord},
+    source_connection::{RuntimeKey, runtime_key},
     store::{
         gateway_keys::{LoadedGatewayKey, ManagedGatewayKey},
         secret_store,
@@ -25,7 +27,7 @@ pub(in crate::local_pool) struct LocalRuntimeInputs {
     pub sources: Vec<ProviderSourceRecord>,
     pub accounts: Vec<LocalAccountRecord>,
     pub wake_tasks: Vec<WakeTask>,
-    pub source_api_keys: BTreeMap<String, Option<String>>,
+    pub source_api_keys: BTreeMap<String, Option<RuntimeKey>>,
     pub account_credentials: HashMap<String, Option<Arc<CachedAccountCredential>>>,
 }
 
@@ -44,7 +46,7 @@ pub(crate) struct SnapshotInputs {
     pub accounts: Vec<LocalAccountRecord>,
     pub automations: AutomationRecords,
     pub warnings: Vec<String>,
-    pub running: bool,
+    pub host: GatewaySnapshot,
     pub source_secret_available: BTreeMap<String, bool>,
     pub source_refresh: BTreeMap<String, SourceRefreshSnapshot>,
     pub account_refresh: BTreeMap<String, AccountRefreshState>,
@@ -61,7 +63,6 @@ struct SnapshotBase {
     accounts: Vec<LocalAccountRecord>,
     automations: AutomationRecords,
     warnings: Vec<String>,
-    running: bool,
 }
 
 impl DesktopState {
@@ -80,10 +81,7 @@ impl DesktopState {
             .collect::<Result<_>>()?;
         let source_api_keys = sources
             .iter()
-            .map(|source| {
-                secret_store::load(&source.secret_ref)
-                    .map(|source_api_key| (source.id.clone(), source_api_key))
-            })
+            .map(|source| runtime_key(source).map(|key| (source.id.clone(), key)))
             .collect::<Result<BTreeMap<_, _>>>()?;
         let account_credentials = self.cached_account_credentials(&accounts)?;
         Ok(LocalRuntimeInputs {
@@ -97,7 +95,15 @@ impl DesktopState {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn snapshot_inputs(&self) -> Result<SnapshotInputs> {
+        self.snapshot_inputs_with_stages(|_| {}).await
+    }
+
+    pub(crate) async fn snapshot_inputs_with_stages(
+        &self,
+        mut mark: impl FnMut(&'static str),
+    ) -> Result<SnapshotInputs> {
         let SnapshotBase {
             store_lock_wait,
             weekly_capacity_revision,
@@ -108,8 +114,8 @@ impl DesktopState {
             accounts,
             automations,
             mut warnings,
-            running,
-        } = self.snapshot_base().await?;
+        } = self.snapshot_base(&mut mark)?;
+        mark("inputs_warnings");
         let source_secret_available = sources
             .iter()
             .map(|source| {
@@ -117,7 +123,9 @@ impl DesktopState {
                     .map(|present| (source.id.clone(), present))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
+        mark("inputs_sources");
         let account_facts = self.cached_account_credential_facts(&accounts)?;
+        mark("inputs_account_facts");
         for source in &sources {
             if !source_secret_available
                 .get(&source.id)
@@ -140,6 +148,12 @@ impl DesktopState {
                 ));
             }
         }
+        // Capture the listener and its routing runtime in one host read.
+        let host = self.gateway.snapshot().await;
+        mark("inputs_gateway");
+        if gateway.enabled && host.runtime.is_none() {
+            warnings.push("gateway_configured_but_not_running".to_string());
+        }
         Ok(SnapshotInputs {
             store_lock_wait,
             weekly_capacity_revision,
@@ -148,7 +162,7 @@ impl DesktopState {
             accounts,
             automations,
             warnings,
-            running,
+            host,
             source_secret_available,
             source_refresh,
             account_refresh,
@@ -156,8 +170,7 @@ impl DesktopState {
         })
     }
 
-    async fn snapshot_base(&self) -> Result<SnapshotBase> {
-        let running = self.gateway.address().await.is_some();
+    fn snapshot_base(&self, mark: &mut impl FnMut(&'static str)) -> Result<SnapshotBase> {
         let (
             gateway,
             sources,
@@ -171,6 +184,7 @@ impl DesktopState {
             let lock_started = Instant::now();
             let store = self.store()?;
             let store_lock_wait = lock_started.elapsed();
+            mark("inputs_store_wait");
             let source_refresh = store
                 .sources()
                 .iter()
@@ -236,15 +250,13 @@ impl DesktopState {
                 self.telemetry.weekly_capacity_revision(),
             )
         };
+        mark("inputs_store_read");
         let mut warnings = Vec::new();
         if self.failed_usage_writes.load(Ordering::Relaxed) > 0 {
             warnings.push(error_codes::USAGE_PERSISTENCE_FAILED.to_string());
         }
         if self.failed_affinity_writes.load(Ordering::Relaxed) > 0 {
             warnings.push(error_codes::RESPONSE_AFFINITY_PERSISTENCE_FAILED.to_string());
-        }
-        if gateway.enabled && !running {
-            warnings.push("gateway_configured_but_not_running".to_string());
         }
         warnings.extend(self.catalog_refresh_warnings());
         Ok(SnapshotBase {
@@ -257,7 +269,6 @@ impl DesktopState {
             account_refresh,
             automations,
             warnings,
-            running,
         })
     }
 }

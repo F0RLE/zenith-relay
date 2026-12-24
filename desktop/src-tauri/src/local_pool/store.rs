@@ -38,6 +38,7 @@ const STATE_ACCOUNTS: &str = "accounts";
 const STATE_ACCOUNT_TRASH: &str = "account_trash";
 const STATE_KEYS: &str = "keys";
 const STATE_AUTOMATIONS: &str = "automations";
+const STATE_ACCOUNT_MOVE: &str = "account_move";
 const LEGACY_STATE_FILES: [&str; 7] = [
     "metadata.json",
     "settings.json",
@@ -58,6 +59,7 @@ pub struct LocalPoolStore {
     account_trash: Vec<TrashedLocalAccount>,
     keys: Vec<LocalGatewayKeyRecord>,
     automations: AutomationRecords,
+    pub(in crate::local_pool) account_move: Option<super::account_move::Job>,
     refresh_revisions: RefreshRevisions,
     source_refresh_revisions: SourceRefreshRevisions,
     refresh_changed: tokio::sync::watch::Sender<u64>,
@@ -82,9 +84,11 @@ impl LocalPoolStore {
                 .map_err(|message| LocalPoolError::new(ErrorCode::RecoveryRequired, message))?;
         }
         let mut accounts = state.accounts;
-        account_trash::validate_inventory(&accounts, &state.account_trash)?;
+        let mut account_trash = state.account_trash;
+        account_trash::validate_inventory(&accounts, &account_trash)?;
+        account_trash::initialize_trash_ids(&database, &mut account_trash)?;
         retired_accounts::migrate(&database, &mut accounts)?;
-        upgrade_saved_gateway(&database, &mut gateway, &sources, &accounts)?;
+        upgrade_saved_gateway(&database, &mut gateway, &sources, &accounts, &account_trash)?;
 
         let mut automations = state.automations;
         let mut automation_policy_changed = false;
@@ -157,14 +161,24 @@ impl LocalPoolStore {
             }
         };
         persistence::cleanup_legacy_state_files(&root)?;
+        let account_move = database
+            .state_json(STATE_ACCOUNT_MOVE)?
+            .map(|saved| serde_json::from_str::<Option<super::account_move::Job>>(&saved))
+            .transpose()
+            .map_err(|_| LocalPoolError::invalid_state("Invalid saved account move"))?
+            .flatten();
+        if let Some(job) = &account_move {
+            job.validate_inventory(&accounts)?;
+        }
         Ok(Self {
             database,
             gateway,
             sources,
             accounts,
-            account_trash: state.account_trash,
+            account_trash,
             keys: state.keys,
             automations,
+            account_move,
             refresh_revisions,
             source_refresh_revisions,
             refresh_changed: tokio::sync::watch::channel(0).0,
@@ -236,6 +250,7 @@ fn upgrade_saved_gateway(
     gateway: &mut GatewaySettings,
     sources: &[ProviderSourceRecord],
     accounts: &[LocalAccountRecord],
+    trash: &[TrashedLocalAccount],
 ) -> Result<()> {
     // Rewrite obsolete fields and mode aliases without changing active controls.
     let normalize_saved_fields = database
@@ -253,6 +268,7 @@ fn upgrade_saved_gateway(
                         "routingStrategy",
                         "subscriptionPlanOrder",
                         "requestTimezone",
+                        "chatgptInterfaceQuotaReserveBasisPoints",
                     ]
                     .iter()
                     .any(|key| gateway_state_fields.contains_key(*key))
@@ -274,7 +290,19 @@ fn upgrade_saved_gateway(
             .map_err(|message| LocalPoolError::new(ErrorCode::RecoveryRequired, message))?;
         gateway.pool_routing = Some(policy);
     }
-    if upgrade_policy || normalize_saved_fields {
+    // Desktop no longer offers an opt-out. Upgrade old profiles before runtime startup.
+    let restore_model_guard = !gateway.request_policy.block_degraded_routes_enabled;
+    gateway.request_policy.block_degraded_routes_enabled = true;
+    let resumed_measurements = gateway
+        .weekly_capacity_coverage
+        .resume_legacy_measurements(zenith_relay_core::unix_time_ms());
+    let migrated_cards = gateway.migrate_account_cards(accounts, trash);
+    if upgrade_policy
+        || normalize_saved_fields
+        || restore_model_guard
+        || resumed_measurements
+        || migrated_cards
+    {
         database.replace_state_json(&[(STATE_GATEWAY, serialize_state(gateway)?)])?;
     }
     Ok(())

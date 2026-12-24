@@ -63,6 +63,51 @@ pub(super) fn exhausted_response(state: &DesktopState) -> AccountQuotaRefreshRes
 }
 
 #[tokio::test]
+async fn conservative_pool_mode_projects_to_reset_policy_and_survives_reopen() {
+    let state = state();
+    let root = state.root.clone();
+    let now_ms = current_time_ms();
+    {
+        let store = state.store().unwrap();
+        assert!(!store.gateway().pool_conservative_mode());
+    }
+    let conservative = {
+        let mut store = state.store().unwrap();
+        let mut gateway = store.gateway().clone();
+        gateway.pool_routing.as_mut().unwrap().conservative = true;
+        store.replace_gateway(gateway).unwrap();
+        store.gateway().pool_conservative_mode()
+    };
+    assert!(conservative);
+    // Conservative mode keeps the reserve when ordinary capacity is missing
+    // but the credit and natural reset are not about to be lost.
+    assert!(!reset_policy::should_redeem_with_policy(
+        Some(false),
+        Some(now_ms + 86_400_000),
+        None,
+        None,
+        now_ms + 60_000,
+        now_ms,
+        conservative,
+    ));
+    // An expiring credit is still spent before it would be lost.
+    assert!(reset_policy::should_redeem_with_policy(
+        Some(false),
+        Some(now_ms + 86_400_000),
+        Some(now_ms + 30_000),
+        None,
+        now_ms + 60_000,
+        now_ms,
+        conservative,
+    ));
+    state.refresh.shutdown().await;
+    drop(state);
+    let reopened = DesktopState::open(root).unwrap();
+    assert!(reopened.store().unwrap().gateway().pool_conservative_mode());
+    cleanup(reopened).await;
+}
+
+#[tokio::test]
 async fn linked_reader_uses_selected_members_rule_without_joining_the_pool() {
     use crate::local_pool::models::AccountRouteGroup;
     let state = state();
@@ -307,6 +352,33 @@ async fn an_unconfirmed_redemption_survives_restart_and_blocks_another_auto_rese
         .unwrap();
     assert!(!weekly_reset_still_current(&reopened, &response, &fence).unwrap());
     cleanup(reopened).await;
+}
+
+#[tokio::test]
+async fn switching_to_reserve_keeps_the_confirmed_threshold_reset_deadline() {
+    let state = state();
+    let response = exhausted_response(&state);
+    let id = &response.account.account.id;
+    let fence = state.store().unwrap().account_refresh_fence(id).unwrap();
+    let now_ms = current_time_ms();
+    let deadline = now_ms + 60_000;
+    let marker = format!("weekly-threshold:{deadline}");
+    state.mark_weekly_reset_applied(id, &marker).unwrap();
+
+    {
+        let store = state.store().unwrap();
+        assert!(
+            current_reserve_reader(&state, &store, &response, &fence, &fence, now_ms)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            current_reserve_reader(&state, &store, &response, &fence, &fence, deadline)
+                .unwrap()
+                .is_some()
+        );
+    }
+    cleanup(state).await;
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-use crate::files::stage_private_write;
+use crate::files::{self, EnsureDirectoryError, stage_private_write};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -13,11 +13,27 @@ use zenith_relay_vault_envelope::{Envelope, OVERHEAD};
 const MAX_SECRET_BYTES: usize = 4 * 1024 * 1024;
 const MAX_VAULT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SECRET_REFS: usize = 8_192;
+pub(super) const LOGIN_DRAFT: &str = "login:draft:v1";
+
+pub(super) type SourceWriteId = [u8; 16];
+
+// There is one Desktop setup writer. Keep the old value in the same sealed
+// envelope as the proposed value until SQLite has decided which one owns the
+// source. Neither the key nor a fingerprint of it is needed in SQLite.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PendingSourceWrite {
+    id: SourceWriteId,
+    secret_ref: String,
+    previous: Option<String>,
+}
 
 #[derive(Default, Deserialize, Serialize)]
 struct VaultData {
     #[serde(rename = "values")]
     secrets_by_ref: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_source: Option<PendingSourceWrite>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -98,6 +114,7 @@ impl Vault {
         }
         let data = decrypt_file(&root.join("secrets.enc"), &key)?;
         validate_data(&data)?;
+        data.ensure_settled(secret_ref)?;
         Ok(data.secrets_by_ref.get(secret_ref).cloned())
     }
 
@@ -122,14 +139,131 @@ impl Vault {
         })
     }
 
+    pub(super) fn stage_source_write(
+        &self,
+        id: SourceWriteId,
+        secret_ref: &str,
+        expected: Option<&str>,
+        next: Option<&str>,
+    ) -> Result<(), String> {
+        validate_ref(secret_ref)?;
+        let mut data = self.lock()?;
+        if data.pending_source.is_some()
+            || !secret_ref.starts_with("source:")
+            || data.secrets_by_ref.get(secret_ref).map(String::as_str) != expected
+        {
+            return Err("source credential changed during the write".into());
+        }
+        if next.is_some_and(|v| v.trim().is_empty() || v.len() > MAX_SECRET_BYTES)
+            || (expected.is_none()
+                && next.is_some()
+                && data.secrets_by_ref.len() >= MAX_SECRET_REFS)
+        {
+            return Err("invalid source credential or vault capacity".into());
+        }
+        let previous = match next {
+            Some(value) => data
+                .secrets_by_ref
+                .insert(secret_ref.to_owned(), value.to_owned()),
+            None => data.secrets_by_ref.remove(secret_ref),
+        };
+        data.pending_source = Some(PendingSourceWrite {
+            id,
+            secret_ref: secret_ref.to_owned(),
+            previous,
+        });
+        if let Err(error) = self.persist(&data) {
+            data.resolve_source_write(None);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn resolve_source_write(
+        &self,
+        committed: Option<SourceWriteId>,
+    ) -> Result<(), String> {
+        let mut data = self.lock()?;
+        if data.resolve_source_write(committed) {
+            // Even if cleanup fails, memory matches SQLite. The on-disk
+            // checkpoint can be reconciled again on the next open.
+            self.persist(&data)?;
+        }
+        Ok(())
+    }
+
     pub fn save(&self, secret_ref: &str, secret_value: &str) -> Result<(), String> {
+        self.save_checked(secret_ref, secret_value, None)
+    }
+
+    /// The account is already committed. Publish its notes and retire exactly
+    /// the draft the user saw in one replacement of the encrypted vault.
+    pub(super) fn attach_login_draft(
+        &self,
+        expected_draft: &str,
+        account_ref: &str,
+        credentials: String,
+    ) -> Result<(), String> {
+        if !account_ref.starts_with("account:codex:")
+            || credentials.is_empty()
+            || credentials.len() > MAX_SECRET_BYTES
+        {
+            return Err("invalid account credential".into());
+        }
+        let mut data = self.lock()?;
+        let entries = &mut data.secrets_by_ref;
+        if entries.get(LOGIN_DRAFT).map(String::as_str) != Some(expected_draft) {
+            return Err("sign-in notes have changed".into());
+        }
+        let account = entries
+            .get_mut(account_ref)
+            .ok_or("account credential is missing")?;
+        let previous = std::mem::replace(account, credentials);
+        entries.remove(LOGIN_DRAFT);
+        if let Err(error) = self.persist(&data) {
+            data.secrets_by_ref.insert(account_ref.to_owned(), previous);
+            data.secrets_by_ref
+                .insert(LOGIN_DRAFT.to_owned(), expected_draft.to_owned());
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn mark_refresh(
+        &self,
+        secret_ref: &str,
+        expected: &str,
+        marked: &str,
+    ) -> Result<(), String> {
+        if !secret_ref.starts_with("source:") || expected == marked {
+            return Err("invalid refresh fence".into());
+        }
+        self.save_checked(secret_ref, marked, Some(expected))
+    }
+
+    fn save_checked(
+        &self,
+        secret_ref: &str,
+        secret_value: &str,
+        expected: Option<&str>,
+    ) -> Result<(), String> {
         validate_ref(secret_ref)?;
         if secret_value.is_empty() || secret_value.len() > MAX_SECRET_BYTES {
             return Err("secret value is empty or too large".to_string());
         }
         let mut vault_data = self.lock()?;
+        vault_data.ensure_settled(secret_ref)?;
+        if let Some(old) = expected
+            && vault_data
+                .secrets_by_ref
+                .get(secret_ref)
+                .map(String::as_str)
+                != Some(old)
+        {
+            return Err("source credential changed before refresh".into());
+        }
         if !vault_data.secrets_by_ref.contains_key(secret_ref)
-            && vault_data.secrets_by_ref.len() >= MAX_SECRET_REFS
+            && vault_data.occupied_slots() >= MAX_SECRET_REFS
         {
             return Err("secret vault entry limit is reached".to_string());
         }
@@ -169,6 +303,7 @@ impl Vault {
     pub fn delete(&self, secret_ref: &str) -> Result<bool, String> {
         validate_ref(secret_ref)?;
         let mut vault_data = self.lock()?;
+        vault_data.ensure_settled(secret_ref)?;
         let Some(previous_secret) = vault_data.secrets_by_ref.remove(secret_ref) else {
             return Ok(false);
         };
@@ -199,6 +334,40 @@ impl Vault {
     }
 }
 
+impl VaultData {
+    fn occupied_slots(&self) -> usize {
+        // Do not give away a deleted slot before a rollback can no longer need it.
+        self.secrets_by_ref.len()
+            + usize::from(self.pending_source.as_ref().is_some_and(|p| {
+                p.previous.is_some() && !self.secrets_by_ref.contains_key(&p.secret_ref)
+            }))
+    }
+
+    fn ensure_settled(&self, secret_ref: &str) -> Result<(), String> {
+        if self
+            .pending_source
+            .as_ref()
+            .is_some_and(|p| p.secret_ref == secret_ref)
+        {
+            return Err("source credential change is pending".into());
+        }
+        Ok(())
+    }
+
+    fn resolve_source_write(&mut self, committed: Option<SourceWriteId>) -> bool {
+        let Some(pending) = self.pending_source.take() else {
+            return false;
+        };
+        if Some(pending.id) != committed {
+            match pending.previous {
+                Some(value) => self.secrets_by_ref.insert(pending.secret_ref, value),
+                None => self.secrets_by_ref.remove(&pending.secret_ref),
+            };
+        }
+        true
+    }
+}
+
 fn decrypt_file(path: &Path, key: &[u8; 32]) -> Result<VaultData, String> {
     let bytes =
         crate::files::read_regular_file_bounded(path, MAX_VAULT_BYTES).map_err(|error| {
@@ -216,8 +385,19 @@ fn validate_data(vault_data: &VaultData) -> Result<(), String> {
     if let Some(record) = vault_data.agent_message_key.as_ref() {
         record.decode()?;
     }
-    if vault_data.secrets_by_ref.len() > MAX_SECRET_REFS {
+    if vault_data.occupied_slots() > MAX_SECRET_REFS {
         return Err("secret vault entry limit is exceeded".to_string());
+    }
+    if let Some(pending) = &vault_data.pending_source {
+        validate_ref(&pending.secret_ref)?;
+        if !pending.secret_ref.starts_with("source:")
+            || pending
+                .previous
+                .as_ref()
+                .is_some_and(|v| v.is_empty() || v.len() > MAX_SECRET_BYTES)
+        {
+            return Err("invalid source credential checkpoint".into());
+        }
     }
     for (secret_ref, secret_value) in &vault_data.secrets_by_ref {
         validate_ref(secret_ref)?;
@@ -247,11 +427,12 @@ fn atomic_replace(path: &Path, backup: &Path, bytes: &[u8]) -> Result<(), String
 }
 
 fn ensure_directory(path: &Path) -> Result<(), String> {
-    fs::create_dir_all(path).map_err(io_error)?;
-    let metadata = fs::symlink_metadata(path).map_err(io_error)?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err("secret vault directory is unsafe".to_string());
-    }
+    files::ensure_real_directory(path).map_err(|error| match error {
+        EnsureDirectoryError::NotRealDirectory => "secret vault directory is unsafe".to_string(),
+        EnsureDirectoryError::Create(error) | EnsureDirectoryError::Inspect(error) => {
+            io_error(error)
+        }
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -281,6 +462,42 @@ mod tests {
     };
     const MAGIC: &[u8; 4] = b"ZDV1";
     const NONCE_BYTES: usize = 12;
+
+    #[test]
+    fn login_draft_survives_restart_and_only_moves_with_a_durable_account_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = rand::random::<[u8; 32]>();
+        let account = "account:codex:fixture";
+        let draft = "synthetic-unsaved-login-notes";
+        let vault = Vault::open(dir.path(), key).unwrap();
+        vault.save(LOGIN_DRAFT, draft).unwrap();
+        let bytes = fs::read(&vault.path).unwrap();
+        assert!(!bytes.windows(draft.len()).any(|w| w == draft.as_bytes()));
+        drop(vault);
+
+        let vault = Vault::open(dir.path(), key).unwrap();
+        assert_eq!(vault.load(LOGIN_DRAFT).unwrap().as_deref(), Some(draft));
+        let attach = |expected| vault.attach_login_draft(expected, account, "new".into());
+        assert!(attach(draft).is_err());
+        vault.save(account, "original").unwrap();
+        assert!(attach("old").is_err());
+        fs::create_dir(&vault.backup_path).unwrap();
+        assert!(attach(draft).is_err());
+        assert_eq!(vault.load(account).unwrap().as_deref(), Some("original"));
+        assert_eq!(vault.load(LOGIN_DRAFT).unwrap().as_deref(), Some(draft));
+        fs::remove_dir(&vault.backup_path).unwrap();
+        drop(vault);
+
+        let vault = Vault::open(dir.path(), key).unwrap();
+        assert_eq!(vault.load(account).unwrap().as_deref(), Some("original"));
+        vault
+            .attach_login_draft(draft, account, "new".into())
+            .unwrap();
+        drop(vault);
+        let vault = Vault::open(dir.path(), key).unwrap();
+        assert_eq!(vault.load(account).unwrap().as_deref(), Some("new"));
+        assert!(vault.load(LOGIN_DRAFT).unwrap().is_none());
+    }
 
     #[test]
     fn diagnostic_vault_reads_do_not_create_recover_or_change_files() {
@@ -328,6 +545,81 @@ mod tests {
         vault.save("source:example", "replacement").unwrap();
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn partner_refresh_marker_is_durable_and_never_overwrites_a_newer_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = rand::random::<[u8; 32]>();
+        let slot = "source:fixture";
+        let vault = Vault::open(dir.path(), key).unwrap();
+        vault.save(slot, "before").unwrap();
+        vault.mark_refresh(slot, "before", "claimed").unwrap();
+        drop(vault);
+        let vault = Vault::open(dir.path(), key).unwrap();
+        assert_eq!(vault.load(slot).unwrap().as_deref(), Some("claimed"));
+        assert!(vault.mark_refresh(slot, "before", "replay").is_err());
+        vault.mark_refresh(slot, "claimed", "before").unwrap();
+        drop(vault);
+        let vault = Vault::open(dir.path(), key).unwrap();
+        assert_eq!(vault.load(slot).unwrap().as_deref(), Some("before"));
+        vault.mark_refresh(slot, "before", "claimed").unwrap();
+        vault.save(slot, "new-sign-in").unwrap();
+        assert!(vault.mark_refresh(slot, "claimed", "late").is_err());
+        assert_eq!(vault.load(slot).unwrap().as_deref(), Some("new-sign-in"));
+    }
+
+    #[test]
+    fn interrupted_source_checkpoint_retries_cleanup_with_the_sqlite_decision() {
+        const SLOT: &str = "source:fixture";
+        for commit in [false, true] {
+            let root = crate::files::test_temp_root("source-vault-recovery");
+            let key = rand::random::<[u8; 32]>();
+            let vault = Vault::open(&root, key).unwrap();
+            let id = [4; 16];
+            let decision = commit.then_some(id);
+            let expected = if commit { "new" } else { "old" };
+            vault.save(SLOT, "old").unwrap();
+            vault.save("source:neighbor", "intact").unwrap();
+            let before = fs::read(&vault.path).unwrap();
+            fs::create_dir(&vault.backup_path).unwrap();
+            assert!(
+                vault
+                    .stage_source_write(id, SLOT, Some("old"), Some("new"))
+                    .is_err()
+            );
+            assert_eq!(vault.load(SLOT).unwrap().as_deref(), Some("old"));
+            assert_eq!(fs::read(&vault.path).unwrap(), before);
+            fs::remove_dir(&vault.backup_path).unwrap();
+            vault
+                .stage_source_write(id, SLOT, Some("old"), Some("new"))
+                .unwrap();
+            assert!(vault.save(SLOT, "wrong").is_err());
+            assert!(vault.delete(SLOT).is_err());
+            let staged = fs::read(&vault.path).unwrap();
+            fs::create_dir(&vault.backup_path).unwrap();
+            assert!(vault.resolve_source_write(decision).is_err());
+            assert_eq!(vault.load(SLOT).unwrap().as_deref(), Some(expected));
+            assert_eq!(fs::read(&vault.path).unwrap(), staged);
+            assert!(Vault::read_secret(&root, key, SLOT).is_err());
+            assert_eq!(
+                Vault::read_secret(&root, key, "source:neighbor")
+                    .unwrap()
+                    .as_deref(),
+                Some("intact")
+            );
+            fs::remove_dir(&vault.backup_path).unwrap();
+            drop(vault);
+            let recovered = Vault::open(&root, key).unwrap();
+            recovered.resolve_source_write(decision).unwrap();
+            recovered.resolve_source_write(None).unwrap();
+            assert_eq!(
+                Vault::read_secret(&root, key, SLOT).unwrap().as_deref(),
+                Some(expected)
+            );
+            drop(recovered);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

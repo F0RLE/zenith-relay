@@ -14,7 +14,7 @@ use super::{
 };
 use std::collections::BTreeSet;
 use zenith_relay_core::{
-    ExecutionFence, GatewayRuntime, QUOTA_STALE_AFTER_MS, RuntimeCandidatePolicy,
+    CandidateScope, ExecutionFence, GatewayRuntime, QUOTA_STALE_AFTER_MS, RuntimeCandidatePolicy,
     accounts::AccountRecord,
     changed_runtime_source_policy_updates,
     protocol::{
@@ -37,13 +37,13 @@ mod spending;
 mod sync;
 
 #[cfg(test)]
-use assemble::{managed_chatgpt_account_id_for_reserve, timestamp_ms};
+use assemble::timestamp_ms;
 
 pub(in crate::local_pool) use account_resources::sync_account_scheduling_resources;
 pub(in crate::local_pool) use assemble::runtime_from_store;
 pub(in crate::local_pool) use spending::refresh_spending_policy;
 pub(in crate::local_pool) use sync::{
-    core_error, fail_closed, queue_active_client_catalog_refresh,
+    core_error, fail_closed, publish_saved_account_move, queue_active_client_catalog_refresh,
     refresh_active_codex_catalog_in_background, restart_after_secret_change, restart_or_rollback,
     sync_gateway_or_rollback, sync_refreshed_account_or_rollback, sync_running_account_states,
     sync_runtime_account_state,
@@ -90,30 +90,55 @@ pub(in crate::local_pool) async fn apply_source_policies_if_running(
     updates.is_empty() || runtime.update_source_policies(&updates)
 }
 
-/// Applies the configured Responses pool to an existing runtime. The live
-/// scheduler is the source of truth for candidate availability, so this never
-/// reopens credentials merely to rebuild a key scope.
+fn managed_pool_source_id(
+    source: &ProviderSourceRecord,
+    has_route: impl FnOnce() -> bool,
+) -> Option<String> {
+    (source.in_pool && (source.personal_subscription() || has_route())).then(|| source.id.clone())
+}
+
+/// Key scope follows saved membership. Credential permission and live
+/// availability belong to the candidate, not to the managed key.
+fn managed_pool_scope(
+    source_ids: BTreeSet<String>,
+    accounts: &[LocalAccountRecord],
+) -> CandidateScope {
+    CandidateScope {
+        source_ids: Some(source_ids),
+        account_ids: Some(
+            accounts
+                .iter()
+                .filter(|account| account.account.in_pool && account.recovery.is_none())
+                .map(|account| account.account.id.clone())
+                .collect(),
+        ),
+        model_rules: Default::default(),
+    }
+}
+
 pub(in crate::local_pool) fn apply_local_gateway_key_scope(
     state: &DesktopState,
     runtime: &GatewayRuntime,
 ) -> Result<bool> {
     let (routing, max_retry_candidates, key_scopes) = {
         let store = state.store()?;
+        // Publish unavailable account routes before a newly expanded key can
+        // see their API peers. Removing a member clears its guard as well.
+        sync_account_scheduling_resources(state, runtime, &store)?;
         let settings = store.gateway();
         let sources = store.sources();
         let accounts = store.accounts();
-        // Authorization follows membership; the scheduler owns live blocking.
-        let scope = zenith_relay_core::CandidateScope {
-            source_ids: Some(local_pool_source_ids(sources)),
-            account_ids: Some(
-                accounts
-                    .iter()
-                    .filter(|account| is_configured_pool_account(account))
-                    .map(|account| account.account.id.clone())
-                    .collect(),
-            ),
-            model_rules: Default::default(),
-        };
+        let scope = managed_pool_scope(
+            sources
+                .iter()
+                .filter_map(|source| {
+                    managed_pool_source_id(source, || {
+                        runtime.has_configured_source_route(&source.id)
+                    })
+                })
+                .collect(),
+            accounts,
+        );
         let Some(key_scopes) = ManagedGatewayKey::for_bind_scope(settings.bind_scope)
             .map(|kind| {
                 kind.record(store.keys())
@@ -155,6 +180,14 @@ pub(in crate::local_pool) fn fence_runtime_candidates(
     fences
 }
 
+pub(in crate::local_pool) fn routes_have_active_requests(
+    ids: &[String],
+    active: &BTreeSet<String>,
+) -> bool {
+    ids.iter()
+        .any(|id| active.contains(&zenith_relay_core::scheduler::account_member_key(id)))
+}
+
 /// Refreshes the managed local key's candidate scope without replacing the
 /// listener or any source/account executor. Source membership is represented
 /// by this scope, so a policy-only source edit that also changes `in_pool`
@@ -178,7 +211,7 @@ pub(in crate::local_pool) async fn apply_account_policy_if_running(
     };
     runtime.update_account_policy(
         &account.account.id,
-        runtime_account_policy(account, current_time_ms()),
+        runtime_account_policy(state, account, current_time_ms()),
     )
 }
 
@@ -206,12 +239,27 @@ pub(in crate::local_pool) async fn sync_account_state_if_running(
 
 /// Maps a validated account edit to live policy without replacing its executor.
 pub(in crate::local_pool) fn runtime_account_policy(
+    state: &DesktopState,
     account: &LocalAccountRecord,
     now_ms: u64,
 ) -> RuntimeCandidatePolicy {
     let operational = runtime_account_operational_state(&account.account, now_ms);
+    project_runtime_account_policy(account, operational, || {
+        state
+            .account_credential_facts(&account.account.id)
+            .is_ok_and(|facts| {
+                facts.is_some_and(|facts| facts.permits_pool(account.image_pool_enabled))
+            })
+    })
+}
+
+fn project_runtime_account_policy(
+    account: &LocalAccountRecord,
+    operational: AccountOperationalState,
+    permits_pool: impl FnOnce() -> bool,
+) -> RuntimeCandidatePolicy {
     RuntimeCandidatePolicy {
-        enabled: runtime_account_enabled(account, operational),
+        enabled: runtime_account_enabled(account, operational, permits_pool),
         draining: account.account.draining,
         priority: account.priority,
         weight: account.weight,
@@ -223,26 +271,12 @@ pub(in crate::local_pool) fn runtime_account_policy(
 fn runtime_account_enabled(
     account: &LocalAccountRecord,
     operational: AccountOperationalState,
+    permits_pool: impl FnOnce() -> bool,
 ) -> bool {
     account_candidate_enabled(
         account.account.enabled && account.recovery.is_none(),
         operational.routing_block_reason,
-    )
-}
-
-fn is_configured_pool_account(account: &LocalAccountRecord) -> bool {
-    account.account.in_pool && account.recovery.is_none()
-}
-
-/// A malformed binding is not a route and does not invalidate the whole pool.
-pub(in crate::local_pool) fn local_pool_source_ids(
-    sources: &[ProviderSourceRecord],
-) -> BTreeSet<String> {
-    sources
-        .iter()
-        .filter(|source| source.in_pool && source.supports_any_wire_api().unwrap_or(false))
-        .map(|source| source.id.clone())
-        .collect()
+    ) && permits_pool()
 }
 
 #[cfg(test)]

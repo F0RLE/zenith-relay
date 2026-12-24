@@ -142,6 +142,140 @@ fn sends_survive_reopen_without_inflating_logical_request_counts() {
 }
 
 #[test]
+fn response_affinity_batch_rolls_back_partial_ownership_and_survives_reopen() {
+    let root = crate::files::test_temp_root("zenith-relay-affinity-batch");
+    let path = root.join("usage.sqlite");
+    let database = TelemetryDb::open(&path).unwrap();
+    let rows = ["response", "route:response", "tool:call", "route:tool:call"].map(|key| {
+        ResponseAffinityBinding {
+            key: key.into(),
+            candidate_id: "synthetic".into(),
+            expires_at_ms: 200,
+        }
+    });
+    database
+        .lock_connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_last BEFORE INSERT ON response_affinity
+             WHEN NEW.response_key = 'route:tool:call'
+             BEGIN SELECT RAISE(ABORT, 'synthetic'); END;",
+        )
+        .unwrap();
+    let mut phases = None;
+    assert!(
+        database
+            .upsert_affinities_observed(&rows, 100, Some(&mut phases))
+            .is_err()
+    );
+    assert!(phases.is_none());
+    assert!(database.affinity_bindings(100).unwrap().is_empty());
+    database
+        .lock_connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_last")
+        .unwrap();
+    for _ in 0..2 {
+        database
+            .upsert_affinities_observed(&rows, 100, Some(&mut phases))
+            .unwrap();
+    }
+    let timing = phases.unwrap();
+    assert_eq!(timing.batches, 2);
+    assert!(timing.first_busy_writer.is_none());
+    drop(database);
+    let database = TelemetryDb::open(&path).unwrap();
+    for row in rows {
+        assert_eq!(database.find_affinity(&row.key, 199).unwrap(), Some(row));
+    }
+    assert!(database.affinity_bindings(200).unwrap().is_empty());
+    drop(database);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn observed_owner_refresh_reports_only_committed_writes_and_preserves_failed_binding() {
+    use crate::local_pool::{response_affinity::DesktopResponseAffinityStore, state::now_ms};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    use zenith_relay_core::ResponseAffinityStore;
+    let db = Arc::new(TelemetryDb::open(std::path::Path::new(":memory:")).unwrap());
+    let failed = Arc::new(AtomicU64::default());
+    let store = DesktopResponseAffinityStore::new(db.clone(), failed.clone());
+    let mut binding = ResponseAffinityBinding {
+        key: "synthetic-owner".into(),
+        candidate_id: "synthetic".into(),
+        expires_at_ms: now_ms() + 60_000,
+    };
+    store.upsert(&binding).unwrap();
+    binding.expires_at_ms += 1_000;
+    let mut phases = None;
+    assert!(
+        store
+            .upsert_observed(&binding, &mut phases)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(phases.unwrap().batches, 1);
+    assert_eq!(
+        store.find(&binding.key, now_ms()).unwrap(),
+        Some(binding.clone())
+    );
+    db.lock_connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_refresh BEFORE UPDATE ON response_affinity
+             BEGIN SELECT RAISE(ABORT, 'synthetic'); END;",
+        )
+        .unwrap();
+    let mut phases = None;
+    let mut rejected = binding.clone();
+    rejected.expires_at_ms += 1_000;
+    assert!(store.upsert_observed(&rejected, &mut phases).is_err());
+    assert!(phases.is_none());
+    assert_eq!(failed.load(Ordering::Relaxed), 1);
+    assert_eq!(store.find(&binding.key, now_ms()).unwrap(), Some(binding));
+}
+
+#[test]
+fn message_thread_restart_does_not_extend_ttl_or_overwrite_a_live_owner() {
+    let root = crate::files::test_temp_root("zenith-relay-message-thread");
+    let path = root.join("usage.sqlite");
+    let mut thread = ResponseAffinityBinding {
+        key: format!("messages-thread:{}", "ab".repeat(32)),
+        candidate_id: format!("{}:{}", "cd".repeat(32), "ef".repeat(32)),
+        expires_at_ms: 300_100,
+    };
+    TelemetryDb::open(&path)
+        .unwrap()
+        .upsert_affinity(&thread, 100)
+        .unwrap();
+    let db = TelemetryDb::open(&path).unwrap();
+    assert_eq!(db.affinity_bindings(200).unwrap(), [thread.clone()]);
+    thread.expires_at_ms += 100;
+    db.upsert_affinity(&thread, 200).unwrap();
+    let old = db.find_affinity(&thread.key, 200).unwrap().unwrap();
+    assert_eq!(old.expires_at_ms, 300_100);
+    thread.candidate_id = format!("{}:{}", "01".repeat(32), "ef".repeat(32));
+    db.upsert_affinity(&thread, 200).unwrap();
+    drop(db);
+    let reopened = TelemetryDb::open(&path).unwrap();
+    let conflict = reopened
+        .find_affinity(&thread.key, 300_199)
+        .unwrap()
+        .unwrap();
+    assert_eq!(conflict.candidate_id, "collision");
+    assert!(reopened.affinity_bindings(300_200).unwrap().is_empty());
+    thread.expires_at_ms = 600_200;
+    reopened.upsert_affinity(&thread, 300_200).unwrap();
+    assert_eq!(reopened.affinity_bindings(300_201).unwrap(), [thread]);
+    drop(reopened);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn response_affinity_survives_reopen_and_expires() {
     let root = crate::files::test_temp_root("zenith-relay-affinity");
     let path = root.join("usage.sqlite");
@@ -198,6 +332,39 @@ fn response_affinity_storage_matches_the_runtime_capacity() {
     drop(database);
     std::fs::remove_dir_all(root).unwrap();
 }
+#[test]
+fn overview_card_filters_exact_members_before_totals_buckets_and_cache() {
+    let root = crate::files::test_temp_root("overview-card");
+    let database = TelemetryDb::open(&root.join("usage.sqlite")).unwrap();
+    for id in ["account_1", "account_2", "account_10"] {
+        let mut event = aggregate_test_event(id, 1, 20, 0, None, 8);
+        event.account_id = Some(id.into());
+        event.candidate_id = Some(id.into());
+        database.record(&event).unwrap();
+    }
+    let catalog = test_pricing_catalog();
+    let context = test_pricing_context(&BTreeMap::new(), &BTreeMap::new());
+    let query = UsageQuery {
+        bucket_ms: Some(3_600_000),
+        include_events: Some(false),
+        include_models: Some(false),
+        include_pool_members: Some(false),
+        ..Default::default()
+    };
+    let read = |ids: &[String]| {
+        database
+            .read_usage_page(&query, &catalog, &context, true, ids)
+            .unwrap()
+    };
+    let ids = ["account_1".into(), "account_2".into()];
+    assert_eq!(read(&ids).totals.requests, 2);
+    assert_eq!(read(&ids[..1]).totals.requests, 1);
+    assert_eq!(read(&[]).totals.requests, 3);
+    assert_eq!(read(&ids).buckets[0].totals.requests, 2);
+    drop(database);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn usage_page_aggregates_the_full_filtered_range_not_only_the_page() {
     let root = crate::files::test_temp_root("zenith-relay-usage-page");

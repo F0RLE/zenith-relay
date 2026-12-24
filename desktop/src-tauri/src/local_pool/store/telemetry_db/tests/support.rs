@@ -29,6 +29,12 @@ fn successful_background_origin_is_not_exported_as_an_error() {
         row.error_category = Some(format!("codex_background_blocked_{origin}"));
         let report = super::super::support::document(Some(&row), &[row.clone()], false);
         assert!(report["attempts"][0]["errorCategoryRef"].is_string());
+        assert!(report["attempts"][0]["requestOrigin"].is_null());
+        row.success = true;
+        row.http_status = 200;
+        let report = super::super::support::document(Some(&row), &[row.clone()], false);
+        assert!(report["attempts"][0]["errorCategoryRef"].is_string());
+        assert!(report["attempts"][0]["requestOrigin"].is_null());
     }
     let mut row = diagnostic_rows().pop().unwrap();
     row.success = true;
@@ -123,6 +129,40 @@ fn diagnostic_report_keeps_attempts_and_unknowns_without_private_identifiers() {
 }
 
 #[test]
+fn rate_windows_survive_storage_without_workspace_or_other_headers() {
+    let root = crate::files::test_temp_root("relay-api-rate-evidence");
+    let db = TelemetryDb::open(&root.join("usage.sqlite")).unwrap();
+    let mut event = aggregate_test_event("synthetic-rate", 1, 0, 0, None, 0);
+    event.routing = Some(serde_json::from_value(serde_json::json!({
+        "reason": "only_eligible", "eligibleCandidates": 1,
+        "inFlightBefore": 0, "dispatchesBefore": 0,
+        "connector": "anthropic", "quotaRemainingBasisPoints": null,
+        "transport": {"upstream": "http", "mode": "native",
+            "responseRateLimits": {
+                "origin": "response_headers", "observedAtMs": 500,
+                "workspace": "PRIVATE_WORKSPACE",
+                "fiveHour": {"usedBasisPoints": 9465, "resetAtMs": 185000, "status": "allowed_warning", "extra": "PRIVATE_WINDOW"},
+                "sevenDay": {"status": "rejected"},
+                "inputTokens": {"limit": 1000, "remaining": 0, "extra": "PRIVATE_VALUE"}
+            }}
+    })).unwrap());
+    db.record(&event).unwrap();
+    let report = db.request_diagnostics("synthetic-rate").unwrap();
+    let routing = &report["attempts"][0]["routing"];
+    let sample = &routing["transport"]["responseRateLimits"];
+    assert_eq!(sample["inputTokens"]["remaining"], 0);
+    assert_eq!(sample["fiveHour"]["usedBasisPoints"], 9465);
+    assert_eq!(sample["fiveHour"]["resetAtMs"], 185000);
+    assert_eq!(sample["sevenDay"]["status"], "rejected");
+    assert!(sample["sevenDay"].get("usedBasisPoints").is_none());
+    assert_eq!(sample["origin"], "response_headers");
+    assert!(routing["quotaRemainingBasisPoints"].is_null());
+    assert!(!report.to_string().contains("PRIVATE_"));
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn native_backend_timing_survives_storage_and_export_without_raw_identifiers() {
     let root = crate::files::test_temp_root("relay-backend-timing");
     let db = TelemetryDb::open(&root.join("usage.sqlite")).unwrap();
@@ -131,6 +171,9 @@ fn native_backend_timing_survives_storage_and_export_without_raw_identifiers() {
         serde_json::from_value(serde_json::json!({
             "reason": "only_eligible", "eligibleCandidates": 1,
             "inFlightBefore": 0, "dispatchesBefore": 0,
+            "connector": "openai", "connectionMethod": "codex",
+            "quotaOrigin": "native_account", "quotaFreshness": "fresh",
+            "quotaRemainingBasisPoints": 6000, "credential": "PRIVATE_GRANT",
             "transport": {"upstream": "websocket", "mode": "native",
                 "connectionReused": false,
                 "codexServerTiming": {"overheadMs": 0, "inferenceMs": 12.75,
@@ -140,6 +183,13 @@ fn native_backend_timing_survives_storage_and_export_without_raw_identifiers() {
     );
     db.record(&event).unwrap();
     let report = db.request_diagnostics("synthetic-timing").unwrap();
+    let routing = &report["attempts"][0]["routing"];
+    assert_eq!(routing["connectionMethod"], "codex");
+    assert_eq!(routing["connector"], "openai");
+    assert_eq!(routing["quotaOrigin"], "native_account");
+    assert_eq!(routing["quotaFreshness"], "fresh");
+    assert_eq!(routing["quotaRemainingBasisPoints"], 6000);
+    assert!(!report.to_string().contains("PRIVATE_GRANT"));
     let transport = &report["attempts"][0]["routing"]["transport"];
     let timing = &transport["codexServerTiming"];
     assert_eq!(
@@ -558,10 +608,31 @@ fn v4_places_detail_once_and_preserves_only_the_projection_difference() {
         serde_json::from_value(serde_json::json!({
             "mode":"native", "upstream":"websocket", "connectionReused":false,
             "requestPreparationMs":9, "handshakeMs":70,
-            "streamResponse":{"upstreamOutputFirstMs":90,"upstreamToolFirstCompleteMs":319}
+            "clientResponseReadyMs":520, "streamSettlementMs":12, "websocketSendToTerminalMs":437,
+            "streamSettlement":{"rotationMs":1,"routeAffinityMs":8,"routeStoreMs":7,
+                "promptLockWaitMs":0,"promptSchedulerWaitMs":1,"promptSchedulerMs":0,
+                "promptBatchFailed":false,
+                "routeStorePhases":{"batches":1,"writeUs":1200,"commitUs":1500,
+                    "firstBusyWriter":"usage","private":"synthetic-private-content"},
+                "routeStoreWaitMs":4,"routeStoreRows":6,"routeStoreFailed":false,
+                "nativeReplayMs":2,"private":"synthetic-private-content"},
+            "requestPayload":{"mode":"full","fullRequestReason":"socket_settings_changed",
+                "socketSettingsChanges":["catalog_removed","parallel_tool_calls"],
+                "socketInputComparison":{"previousItems":9,"currentItems":10,"sharedItems":0,
+                    "previousCatalogHeaderItems":2,"currentCatalogHeaderItems":0,
+                    "sharedAfterCatalogHeaders":7,"private":"synthetic-private-content"},
+                "socketParseMs":2,"socketPlanMs":0,"jsonBytes":320,"bodyBytes":320,
+                "contentEncoding":"identity"},
+            "streamResponse":{"upstreamReasoningFirstMs":51,"upstreamOutputFirstMs":90,
+                "upstreamToolFirstMs":92,"upstreamToolFirstCompleteMs":319}
         }))
         .unwrap(),
     );
+    send.tool_use = Some(zenith_relay_core::ToolUseDiagnostics {
+        tool_call_count: 1,
+        tool_calls_ready_ms: Some(321),
+        ..Default::default()
+    });
     let mut projection = send.clone();
     projection.latency_ms = 580;
     projection.ttft_ms = Some(130);
@@ -571,6 +642,11 @@ fn v4_places_detail_once_and_preserves_only_the_projection_difference() {
             "phases":{"preAttemptMs":40,"postAttemptMs":40,"afterClientReadyMs":20,
                 "upstreamTtftMs":130,"clientFirstOutputMs":360,
                 "bodyReadAndParseMs":5,"candidateSelectionMs":8,"cacheContextMs":6,
+                "routeCompatibilityMs":5,"routeReservationMs":3,
+                "routeReservation":{"admissionMs":2,"queueLockWaitMs":0,"ownerRefreshMs":2,
+                    "ownerStore":{"durationMs":2,"connectionWaitMs":1,"failed":false,
+                        "phases":{"batches":1,"writeUs":80,"commitUs":890,"firstBusyWriter":"usage"},
+                        "private":"synthetic-private-content"}},
                 "basisPointsAccessRefreshMs":7}
         }))
         .unwrap(),
@@ -591,23 +667,63 @@ fn v4_places_detail_once_and_preserves_only_the_projection_difference() {
     assert_eq!(attempt["ttftMs"], 90);
     assert_eq!(attempt["protocol"]["wireApi"], "responses");
     assert_eq!(attempt["routing"]["transport"]["handshakeMs"], 70);
+    assert_eq!(attempt["routing"]["transport"]["streamSettlementMs"], 12);
+    let details = &attempt["routing"]["transport"];
+    assert_eq!(details["streamSettlement"]["routeStoreWaitMs"], 4);
+    assert_eq!(details["streamSettlement"]["routeStoreRows"], 6);
+    assert_eq!(details["streamSettlement"]["promptBatchFailed"], false);
+    let phases = &details["streamSettlement"]["routeStorePhases"];
+    assert_eq!(phases["firstBusyWriter"], "usage");
+    assert_eq!(phases["commitUs"], 1500);
+    assert_eq!(phases["writeUs"], 1200);
+    assert_eq!(details["streamSettlement"]["promptSchedulerWaitMs"], 1);
+    let comparison = &details["requestPayload"]["socketInputComparison"];
+    assert_eq!(comparison["sharedAfterCatalogHeaders"], 7);
+    assert_eq!(details["requestPayload"]["socketPlanMs"], 0);
+    assert_eq!(
+        details["requestPayload"]["socketSettingsChanges"][0],
+        "catalog_removed"
+    );
+    assert!(!report.to_string().contains("synthetic-private-content"));
+    assert_eq!(
+        attempt["routing"]["transport"]["websocketSendToTerminalMs"],
+        437
+    );
     assert!(attempt.get("finalObservation").is_none());
     let timing = &report["summary"]["reportedTiming"];
     assert_eq!(timing["coverage"], "detailed");
     assert_eq!(timing["upstreamTtftMs"], 130);
+    assert_eq!(timing["upstreamReasoningFirstMs"], 91);
+    assert_eq!(timing["upstreamToolFirstMs"], 132);
     assert_eq!(timing["upstreamToolFirstCompleteMs"], 359);
+    assert_eq!(timing["clientToolCallsReadyMs"], 361);
+    assert_eq!(timing["upstreamToolFirstToCompleteMs"], 227);
+    assert_eq!(timing["firstToolCompleteToClientReadyMs"], 2);
     assert_eq!(timing["clientFirstOutputMs"], 360);
+    assert_eq!(timing["clientResponseReadyMs"], 560);
     assert_eq!(timing["recordedTtftMs"], 130);
     assert_eq!(timing["latestAttemptLatencyMs"], 500);
     assert_eq!(timing["latestAttemptTtftMs"], 90);
     assert_eq!(timing["outsideLatestAttemptMs"], 80);
     assert_eq!(timing["preAttemptMs"], 40);
     assert_eq!(timing["postAttemptMs"], 40);
+    assert_eq!(timing["postAttemptBeforeClientReadyMs"], 20);
     assert_eq!(timing["afterClientReadyMs"], 20);
     assert_eq!(timing["bodyReadAndParseMs"], 5);
     assert_eq!(timing["bpsAccessRefreshMs"], 7);
     assert!(timing.get("basisPointsAccessRefreshMs").is_none());
     assert_eq!(timing["candidateSelectionMs"], 8);
+    assert_eq!(timing["routeCompatibilityMs"], 5);
+    assert_eq!(timing["routeReservationMs"], 3);
+    assert_eq!(timing["routeReservation"]["queueLockWaitMs"], 0);
+    assert_eq!(
+        timing["routeReservation"]["ownerStore"]["connectionWaitMs"],
+        1
+    );
+    let owner = &timing["routeReservation"]["ownerStore"]["phases"];
+    assert_eq!(owner["writeUs"], 80);
+    assert_eq!(owner["commitUs"], 890);
+    assert_eq!(owner["firstBusyWriter"], "usage");
     assert_eq!(timing["cacheContextMs"], 6);
     assert_eq!(timing["requestPreparationMs"], 9);
     assert_eq!(timing["preAttemptUnattributedMs"], 5);
@@ -622,6 +738,8 @@ fn v4_places_detail_once_and_preserves_only_the_projection_difference() {
     assert!(legacy["summary"]["reportedTiming"]["upstreamTtftMs"].is_null());
     assert!(legacy["summary"]["reportedTiming"]["clientFirstOutputMs"].is_null());
     assert!(legacy["summary"]["reportedTiming"]["upstreamToolFirstCompleteMs"].is_null());
+    assert!(legacy["summary"]["reportedTiming"]["clientToolCallsReadyMs"].is_null());
+    assert!(legacy["summary"]["reportedTiming"]["clientResponseReadyMs"].is_null());
     assert!(legacy["summary"]["reportedTiming"]["requestPreparationMs"].is_null());
     assert!(legacy["summary"]["reportedTiming"]["bpsAccessRefreshMs"].is_null());
     assert!(legacy["summary"]["reportedTiming"]["preAttemptUnattributedMs"].is_null());

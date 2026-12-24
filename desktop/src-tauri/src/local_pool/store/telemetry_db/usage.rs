@@ -5,8 +5,8 @@ use rusqlite::{Connection, params_from_iter, types::Value as SqlValue};
 use std::collections::HashMap;
 use zenith_relay_core::protocol::{UsageQuery, UsageTotals};
 use zenith_relay_core::usage::{
-    API_EQUIVALENT_AGGREGATE_SQL, API_EQUIVALENT_ARCHIVE_AGGREGATE_SQL,
-    PRICED_AGGREGATE_TOTAL_SAMPLES, USAGE_CONTEXT_BAND_SQL, USAGE_PRICE_CLASS_SQL,
+    API_EQUIVALENT_AGGREGATE_SQL, API_EQUIVALENT_ARCHIVE_AGGREGATE_SQL, USAGE_CONTEXT_BAND_SQL,
+    USAGE_PRICE_CLASS_SQL,
 };
 
 mod buckets;
@@ -29,7 +29,7 @@ pub(super) use totals::{
 
 const USAGE_REQUEST_COLUMNS: &str = zenith_relay_core::usage_total_columns_sql!(logical);
 const USAGE_CONSUMPTION_COLUMNS: &str = zenith_relay_core::usage_total_columns_sql!(physical);
-pub(super) const PRICED_AGGREGATE_WIDTH: usize = PRICED_AGGREGATE_TOTAL_SAMPLES + 1;
+pub(super) use zenith_relay_core::usage::PRICED_AGGREGATE_WIDTH;
 
 pub(super) const CANDIDATE_USAGE_KEYS_SQL: &str =
     "CASE WHEN account_id IS NULL THEN 'source' ELSE 'account' END,

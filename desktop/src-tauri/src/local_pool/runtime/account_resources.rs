@@ -1,12 +1,78 @@
 use super::{current_time_ms, quota_references, spending};
 use crate::local_pool::{
+    accounts::pool_resources::weekly_reset_targets,
     error::Result,
-    models::{GatewaySettings, LocalAccountRecord},
+    models::{GatewaySettings, LocalAccountRecord, ProviderSourceRecord},
     state::{AccountCredentialFacts, DesktopState},
     store::LocalPoolStore,
 };
 use std::collections::HashMap;
-use zenith_relay_core::{AccountSchedulingResources, GatewayRuntime, automations::WakeTask};
+use zenith_relay_core::{
+    AccountPoolCatalog, AccountSchedulingResources, GatewayRuntime, ModelRules,
+    automations::{WakeTask, reset_resources},
+};
+
+/// The live scheduler owns model inventory for existing executors, even while
+/// reauthentication disables them. Only missing executors need a saved catalog.
+pub(super) fn project_account_supply(
+    resources: &mut AccountSchedulingResources,
+    settings: &GatewaySettings,
+    accounts: &[LocalAccountRecord],
+    has_executor: impl Fn(&str) -> bool,
+) {
+    for row in accounts {
+        let account = &row.account;
+        if !account.in_pool
+            || !account.enabled
+            || account.draining
+            || row.recovery.is_some()
+            || !settings.account_route_is_selected(&account.id)
+        {
+            continue;
+        }
+        if has_executor(&account.id) {
+            resources.configured_accounts.insert(account.id.clone());
+            continue;
+        }
+        resources.guard_unavailable_account(
+            &account.id,
+            &account.source_id,
+            AccountPoolCatalog::new(
+                row.effective_models(),
+                row.oauth_client_kind.unwrap_or_default(),
+                account.subscription.plan_type.as_deref(),
+                settings.codex_text_models_enabled,
+            ),
+            ModelRules::from_allow_deny(&row.allowed_models, &row.excluded_models),
+        );
+    }
+}
+
+pub(super) fn project_subscription_supply(
+    resources: &mut AccountSchedulingResources,
+    sources: &[ProviderSourceRecord],
+    has_executor: impl Fn(&str) -> bool,
+) {
+    for source in sources {
+        if !source.in_pool || !source.enabled || source.draining || !source.personal_subscription()
+        {
+            continue;
+        }
+        resources.configured_accounts.insert(source.id.clone());
+        if !has_executor(&source.id)
+            && let Some(access) = source.key_access
+        {
+            let bindings = source.effective_protocol_bindings().unwrap_or_default();
+            resources.guard_unavailable_subscription(
+                &source.id,
+                access,
+                &source.models,
+                &bindings,
+                ModelRules::from_allow_deny(&source.allowed_models, &source.excluded_models),
+            );
+        }
+    }
+}
 
 pub(super) fn project_account_scheduling_resources(
     settings: &GatewaySettings,
@@ -28,25 +94,22 @@ pub(super) fn project_account_scheduling_resources(
         // Stored subscription dates do not depend on credential availability.
         return resources;
     };
-    resources.quota_references =
-        quota_references::account_quota_references(settings, accounts, credentials, now_ms);
-    resources.linked_quota_limit_readers =
-        quota_references::account_quota_limit_references(settings, accounts, credentials, now_ms);
-    resources.siwc_without_plan =
-        quota_references::siwc_accounts_without_plan(settings, accounts, credentials);
-    spending::inherit_linked_deadlines(
-        &mut resources.spend_deadlines,
-        accounts,
-        &resources.quota_references,
-    );
-    spending::apply_reset_budgets(
-        &mut resources.spend_deadlines,
+    quota_references::project_linked_quota_references(
+        &mut resources,
         settings,
         accounts,
-        wake_tasks,
         credentials,
         now_ms,
     );
+    if !wake_tasks.is_empty() && !resources.spend_deadlines.is_empty() {
+        reset_resources::apply_reset_budgets(
+            &mut resources.spend_deadlines,
+            weekly_reset_targets(settings, accounts, credentials),
+            wake_tasks,
+            now_ms,
+            |selected| Some(selected.account.id.as_str()),
+        );
+    }
     resources
 }
 
@@ -56,12 +119,20 @@ pub(in crate::local_pool) fn sync_account_scheduling_resources(
     store: &LocalPoolStore,
 ) -> Result<()> {
     let credentials = state.cached_account_credential_facts(store.accounts());
-    runtime.set_account_scheduling_resources(project_account_scheduling_resources(
+    let now = current_time_ms();
+    let mut resources = project_account_scheduling_resources(
         store.gateway(),
         store.accounts(),
         &store.automations().tasks,
         credentials.as_ref().ok(),
-        current_time_ms(),
-    ));
+        now,
+    );
+    project_account_supply(&mut resources, store.gateway(), store.accounts(), |id| {
+        runtime.account_candidate_is_active(id)
+    });
+    project_subscription_supply(&mut resources, store.sources(), |id| {
+        runtime.has_configured_source_route(id)
+    });
+    runtime.set_account_scheduling_resources(resources);
     credentials.map(|_| ())
 }

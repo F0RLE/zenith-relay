@@ -153,23 +153,22 @@ fn performance_retention_migrates_transactionally_and_survives_reopen() {
         .unwrap();
     {
         let connection = database.connection.lock().unwrap();
-        connection
-            .execute_batch(
-                "DROP TRIGGER performance_samples_retention;
-                 DROP INDEX performance_samples_name_id;
-                 CREATE TRIGGER performance_samples_retention
-                 AFTER INSERT ON performance_samples BEGIN
-                    DELETE FROM performance_samples WHERE created_at < datetime('now', '-30 days');
-                    DELETE FROM performance_samples WHERE id <= NEW.id - 2048;
-                 END;
-                 PRAGMA user_version = 44;
-                 INSERT INTO performance_samples(name, duration_ms) VALUES ('native_startup', 42.0);
-                 WITH RECURSIVE samples(n) AS (
-                    VALUES(1) UNION ALL SELECT n + 1 FROM samples WHERE n < 512
-                 ) INSERT INTO performance_samples(name, duration_ms)
-                   SELECT 'full_snapshot_native', n FROM samples;",
-            )
-            .unwrap();
+        downgrade_seeded_fixture(
+            &connection,
+            44,
+            "DROP TRIGGER performance_samples_retention;
+             DROP INDEX performance_samples_name_id;
+             CREATE TRIGGER performance_samples_retention
+             AFTER INSERT ON performance_samples BEGIN
+                DELETE FROM performance_samples WHERE created_at < datetime('now', '-30 days');
+                DELETE FROM performance_samples WHERE id <= NEW.id - 2048;
+             END;
+             INSERT INTO performance_samples(name, duration_ms) VALUES ('native_startup', 42.0);
+             WITH RECURSIVE samples(n) AS (
+                VALUES(1) UNION ALL SELECT n + 1 FROM samples WHERE n < 512
+             ) INSERT INTO performance_samples(name, duration_ms)
+               SELECT 'full_snapshot_native', n FROM samples;",
+        );
     }
     assert_eq!(sample_count(&database, "full_snapshot_native"), 512);
     drop(database);

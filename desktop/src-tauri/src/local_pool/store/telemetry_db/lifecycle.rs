@@ -82,6 +82,7 @@ impl TelemetryDb {
         }).transpose()?;
         Ok(Self {
             connection: Mutex::new(connection),
+            active_writer: Default::default(),
             report_connection,
             usage_revision: AtomicU64::new(0),
             api_equivalent_cache: Mutex::new(None),

@@ -1,4 +1,5 @@
 use super::*;
+use crate::local_pool::store::tests::downgrade_seeded_fixture;
 use zenith_relay_core::{
     ErrorOrigin, SelectionReason, TerminalOutputKind, ToolChoiceMode, WireApi,
 };
@@ -23,6 +24,7 @@ mod rollups;
 mod send_usage;
 mod support;
 mod unknown_tiers;
+mod usage_export;
 mod workloads;
 mod write_path;
 

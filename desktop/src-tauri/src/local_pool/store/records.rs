@@ -26,6 +26,7 @@ struct RecordUpdate<'a> {
     automations: Option<AutomationRecords>,
     gateway: Option<GatewaySettings>,
     deleted_account_ids: &'a [String],
+    account_move: Option<Option<crate::local_pool::account_move::Job>>,
 }
 
 impl LocalPoolStore {
@@ -109,6 +110,18 @@ impl LocalPoolStore {
         })
     }
 
+    pub(in crate::local_pool) fn commit_import_routes(
+        &mut self,
+        gateway: GatewaySettings,
+    ) -> Result<()> {
+        // Import already committed each account. Persist just the routes and
+        // their local card bindings, without rewriting credentials or settings.
+        self.replace_inventory(RecordUpdate {
+            gateway: Some(gateway),
+            ..Default::default()
+        })
+    }
+
     pub fn replace_account_routes(
         &mut self,
         accounts: Vec<LocalAccountRecord>,
@@ -119,6 +132,23 @@ impl LocalPoolStore {
             accounts: Some(accounts),
             automations: Some(automations),
             gateway: Some(gateway),
+            ..Default::default()
+        })
+    }
+
+    pub(in crate::local_pool) fn commit_account_move(
+        &mut self,
+        inventory: Option<(Vec<LocalAccountRecord>, GatewaySettings)>,
+        job: Option<crate::local_pool::account_move::Job>,
+    ) -> Result<()> {
+        let (accounts, gateway) = match inventory {
+            Some((accounts, gateway)) => (Some(accounts), Some(gateway)),
+            None => (None, None),
+        };
+        self.replace_inventory(RecordUpdate {
+            accounts,
+            gateway,
+            account_move: Some(job),
             ..Default::default()
         })
     }
@@ -155,6 +185,10 @@ impl LocalPoolStore {
         }
         if let Some(accounts) = &update.accounts {
             super::account_trash::validate_inventory(accounts, &self.account_trash)?;
+            let next_move = update.account_move.as_ref().unwrap_or(&self.account_move);
+            if let Some(job) = next_move {
+                job.validate_inventory(accounts)?;
+            }
             if accounts.len() > MAX_LOCAL_ACCOUNTS {
                 return Err(LocalPoolError::new(
                     ErrorCode::InvalidState,
@@ -168,7 +202,24 @@ impl LocalPoolStore {
         self.commit_record_update(update)
     }
 
-    fn commit_record_update(&mut self, update: RecordUpdate<'_>) -> Result<()> {
+    fn commit_record_update(&mut self, mut update: RecordUpdate<'_>) -> Result<()> {
+        let inventory_changed = update
+            .accounts
+            .as_deref()
+            .is_some_and(|accounts| account_ids(accounts).ne(account_ids(&self.accounts)));
+        if inventory_changed
+            || update.gateway.as_ref().is_some_and(|gateway| {
+                gateway.account_routes != self.gateway.account_routes
+                    || gateway.account_cards != self.gateway.account_cards
+            })
+        {
+            let gateway = update.gateway.get_or_insert_with(|| self.gateway.clone());
+            gateway.sync_account_cards(
+                update.accounts.as_deref().unwrap_or(&self.accounts),
+                &self.account_trash,
+                &self.gateway.account_routes,
+            );
+        }
         let RecordUpdate {
             sources,
             accounts,
@@ -176,7 +227,9 @@ impl LocalPoolStore {
             automations,
             gateway,
             deleted_account_ids,
+            account_move,
         } = update;
+        let gateway = gateway.filter(|gateway| gateway != &self.gateway);
         let sources = sources.filter(|sources| sources != &self.sources);
         let accounts = accounts.filter(|accounts| accounts != &self.accounts);
         let keys = keys.filter(|keys| keys != &self.keys);
@@ -205,6 +258,11 @@ impl LocalPoolStore {
         stage_entry(&mut entries, STATE_ACCOUNTS, accounts.as_ref())?;
         stage_entry(&mut entries, STATE_KEYS, keys.as_ref())?;
         stage_entry(&mut entries, STATE_AUTOMATIONS, automations.as_ref())?;
+        stage_entry(
+            &mut entries,
+            super::STATE_ACCOUNT_MOVE,
+            account_move.as_ref(),
+        )?;
         if entries.is_empty() {
             return Ok(());
         }
@@ -234,6 +292,7 @@ impl LocalPoolStore {
         publish(&mut self.accounts, accounts);
         publish(&mut self.keys, keys);
         publish(&mut self.automations, automations);
+        publish(&mut self.account_move, account_move);
         if refresh_changed {
             self.notify_refresh_changed();
         }

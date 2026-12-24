@@ -17,9 +17,12 @@ fn registration_events_exclude_usage_but_include_auth_eligibility_and_bulk_repla
     account.account.quota.updated_at_ms = Some(12);
     account.account.last_used_at_ms = Some(12);
     account.account.token_generation += 1;
-    account.account.in_pool = !account.account.in_pool;
     store.upsert_account(account.clone()).unwrap();
     assert!(!changes.has_changed().unwrap());
+    account.account.in_pool = !account.account.in_pool;
+    store.upsert_account(account.clone()).unwrap();
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
     account.account.auth_state =
         AccountAuthState::RequiresReauth(zenith_relay_core::accounts::ReauthReason::InvalidGrant);
     store.upsert_account(account.clone()).unwrap();
@@ -109,8 +112,12 @@ fn linking_and_detaching_routes_wake_refresh_without_invalidating_reader_scopes(
 
 #[test]
 fn account_scope_changes_retire_reads_even_if_the_record_is_restored() {
-    let account_mutations: [fn(&mut LocalAccountRecord); 7] = [
+    let account_mutations: [fn(&mut LocalAccountRecord); 8] = [
         |account| account.account.enabled = false,
+        |account| {
+            account.oauth_client_kind =
+                Some(zenith_relay_core::providers::chatgpt::OAuthClientKind::ExcelBps)
+        },
         |account| account.account.source_id = "different-source".into(),
         |account| account.account.identity = account_record("other").account.identity,
         |account| account.account.auth_mode = AccountAuthMode::ImportedToken,

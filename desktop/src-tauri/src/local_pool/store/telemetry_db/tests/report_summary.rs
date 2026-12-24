@@ -489,7 +489,9 @@ fn report_aggregates_match_independent_scans_with_retries_filters_and_price_roun
         for bucket_ms in [None, Some(3_600_000), Some(900_000)] {
             query.bucket_ms = bucket_ms;
             let buckets = independent_windows(&connection, &query, &resolver);
-            for (include_models, include_members) in [(true, true), (false, false), (true, false)] {
+            for (include_models, include_members) in
+                [(true, true), (false, false), (true, false), (false, true)]
+            {
                 query.include_models = Some(include_models);
                 query.include_pool_members = Some(include_members);
                 let actual =

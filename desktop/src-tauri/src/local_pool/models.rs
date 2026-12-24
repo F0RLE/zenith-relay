@@ -1,11 +1,13 @@
 mod catalog_refresh;
 mod gateway;
 mod participant;
+mod source_catalog;
 mod weekly_capacity;
 
 pub(crate) use zenith_relay_core::normalize_model_ids as normalized_values;
 
 pub use catalog_refresh::{CatalogRefreshClient, ClientCatalogRefreshFailure};
+pub(crate) use gateway::OpenCodeTransport;
 pub use gateway::{BindScope, GatewaySettings};
 #[cfg(test)]
 pub(crate) use participant::synthetic_responses_source;
@@ -13,6 +15,7 @@ pub use participant::{
     AutomationRecords, LocalAccountRecord, LocalGatewayKeyRecord, ProviderSourceRecord,
     SignInNetwork, TrashedLocalAccount,
 };
+pub use source_catalog::SourceCatalogStatus;
 pub(crate) use weekly_capacity::WeeklyCapacityCoverage;
 pub use zenith_relay_core::accounts::AccountRouteGroup;
 
@@ -21,15 +24,42 @@ pub const DEFAULT_GATEWAY_PORT: u16 = 14998;
 pub use zenith_relay_core::protocol::{
     DEFAULT_MAX_RETRY_CANDIDATES, DEFAULT_QUOTA_REQUEST_TIMEOUT_SECONDS,
 };
-pub const DEFAULT_CHATGPT_INTERFACE_QUOTA_RESERVE_BASIS_POINTS: u64 = 100;
-pub const MIN_CHATGPT_INTERFACE_QUOTA_RESERVE_BASIS_POINTS: u64 = 100;
-pub const MAX_CHATGPT_INTERFACE_QUOTA_RESERVE_BASIS_POINTS: u64 = 9_900;
 pub const MAX_LOCAL_ACCOUNTS: usize = 1_024;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use zenith_relay_core::protocol::MIN_QUOTA_REQUEST_TIMEOUT_SECONDS;
+
+    #[test]
+    fn gateway_request_flags_keep_flat_keys_and_default_only_when_absent() {
+        let mut legacy = serde_json::json!({
+            "enabled": false, "bindScope": "localhost", "port": 14998, "clientHost": "127.0.0.1"
+        });
+        let fields = [
+            "codexBackgroundTasksEnabled",
+            "codexMemoryExtractionEnabled",
+            "codexMemoryConsolidationEnabled",
+            "codexWebsocketsEnabled",
+            "blockDegradedRoutesEnabled",
+        ];
+        let read_write = |value| {
+            let settings: GatewaySettings = serde_json::from_value(value).unwrap();
+            serde_json::to_value(settings).unwrap()
+        };
+        let defaulted = read_write(legacy.clone());
+        for field in fields {
+            assert_eq!(defaulted[field], true, "{field}");
+            legacy[field] = false.into();
+        }
+        let explicit = read_write(legacy);
+        assert!(explicit.get("requestPolicy").is_none());
+        for field in fields {
+            assert_eq!(explicit[field], false, "{field}");
+        }
+        assert_eq!(explicit["chatgptRetryUntilAvailable"], false);
+        assert_eq!(explicit["codexTextModelsEnabled"], false);
+    }
 
     #[test]
     fn retired_siwc_output_limit_setting_preserves_other_gateway_settings() {
@@ -99,22 +129,12 @@ mod tests {
     }
 
     #[test]
-    fn gateway_validation_bounds_quota_policy() {
+    fn gateway_validation_bounds_quota_timeout() {
         let mut settings = GatewaySettings::default();
         assert!(settings.validate().is_ok());
         settings.quota_request_timeout_seconds = MIN_QUOTA_REQUEST_TIMEOUT_SECONDS - 1;
         assert!(settings.validate().is_err());
         settings.quota_request_timeout_seconds = MIN_QUOTA_REQUEST_TIMEOUT_SECONDS;
-        assert!(settings.validate().is_ok());
-
-        settings.chatgpt_interface_quota_reserve_basis_points = 0;
-        assert!(settings.validate().is_ok());
-        settings.chatgpt_interface_quota_reserve_basis_points = 99;
-        assert!(settings.validate().is_err());
-        settings.chatgpt_interface_quota_reserve_basis_points = 100;
-        assert!(settings.validate().is_ok());
-        settings.chatgpt_interface_quota_reserve_basis_points =
-            MAX_CHATGPT_INTERFACE_QUOTA_RESERVE_BASIS_POINTS;
         assert!(settings.validate().is_ok());
     }
 }

@@ -9,7 +9,7 @@ impl TelemetryDb {
         query: &UsageQuery,
         scope: Option<&CacheSessionScope>,
     ) -> Result<Vec<CacheSession>> {
-        let connection = self.lock_connection()?;
+        let connection = self.lock_snapshot_connection()?;
         let mut clauses = vec![
             "client_context_id IS NOT NULL".to_string(),
             "(COALESCE(cached_input_tokens, 0) > 0 OR COALESCE(cache_write_input_tokens, 0) > 0)"

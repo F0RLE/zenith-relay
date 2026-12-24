@@ -4,6 +4,31 @@ use super::super::{
 };
 use rusqlite::{Connection, TransactionBehavior};
 
+/// Historical aggregates do not prove an individual request's input size.
+/// Only physical sends still present in the log can change their bucket.
+pub(super) fn migrate_050(connection: &mut Connection) -> Result<()> {
+    use super::super::usage::CANDIDATE_USAGE_KEYS_SQL;
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    {
+        let mut statement = tx.prepare(&format!(
+            "SELECT {CANDIDATE_USAGE_KEYS_SQL}, input_tokens, cached_input_tokens,
+                    cache_write_input_tokens, cache_write_ttl, output_tokens, total_tokens,
+                    applied_service_tier, image_usage_json
+             FROM usage_sends WHERE usage_aggregate_recorded=1
+               AND (input_tokens IN (100000,128000,200000,272000,512000) OR image_usage_json IS NOT NULL)"
+        )).map_err(db_error)?;
+        let mut rows = statement.query([]).map_err(db_error)?;
+        while let Some(row) = rows.next().map_err(db_error)? {
+            UsageAggregate::split_exact_context(&tx, row)?;
+        }
+    }
+    tx.pragma_update(None, "user_version", 50)
+        .map_err(db_error)?;
+    tx.commit().map_err(db_error)
+}
+
 /// Reclassify retained requests using their original input counts. Archived
 /// tokens have no per-request sizes left; keep their existing bands intact.
 pub(in crate::local_pool::store::telemetry_db) fn migrate_032(

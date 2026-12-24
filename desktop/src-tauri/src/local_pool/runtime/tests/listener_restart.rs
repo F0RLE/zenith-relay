@@ -8,6 +8,8 @@ async fn runtime_restarts_after_pool_eviction_and_source_deletion() {
     let state = DesktopState::open(root.clone()).unwrap();
     secret_store::save(&source_secret_ref, "upstream-secret").unwrap();
     let source = ProviderSourceRecord {
+        key_access: None,
+        purchase_cost_micro_usd: None,
         id: "source_1".into(),
         name: "Synthetic".into(),
         enabled: true,
@@ -33,6 +35,7 @@ async fn runtime_restarts_after_pool_eviction_and_source_deletion() {
         last_test_at: None,
         last_test_status: None,
         last_error: None,
+        catalog_issue: None,
     };
     state
         .store()
@@ -162,6 +165,8 @@ async fn runtime_repairs_missing_enabled_gateway_key_secret() {
         .store()
         .unwrap()
         .upsert_source(ProviderSourceRecord {
+            key_access: None,
+            purchase_cost_micro_usd: None,
             id: "source_1".into(),
             name: "Synthetic".into(),
             enabled: true,
@@ -187,6 +192,7 @@ async fn runtime_repairs_missing_enabled_gateway_key_secret() {
             last_test_at: None,
             last_test_status: None,
             last_error: None,
+            catalog_issue: None,
         })
         .unwrap();
     state
@@ -238,6 +244,8 @@ async fn invalid_source_start_keeps_the_remaining_pool_route_available() {
     secret_store::save(&invalid_secret_ref, "invalid-upstream-secret").unwrap();
     secret_store::save(&key_secret_ref, "old-secret").unwrap();
     let source = ProviderSourceRecord {
+        key_access: None,
+        purchase_cost_micro_usd: None,
         id: "old_source".into(),
         name: "Old".into(),
         enabled: true,
@@ -263,6 +271,7 @@ async fn invalid_source_start_keeps_the_remaining_pool_route_available() {
         last_test_at: None,
         last_test_status: None,
         last_error: None,
+        catalog_issue: None,
     };
     let key = LocalGatewayKeyRecord {
         id: "old_key".into(),
@@ -380,6 +389,8 @@ async fn occupied_new_port_restores_settings_and_previous_listener() {
         .store()
         .unwrap()
         .upsert_source(ProviderSourceRecord {
+            key_access: None,
+            purchase_cost_micro_usd: None,
             id: "source_1".into(),
             name: "Synthetic".into(),
             enabled: true,
@@ -405,6 +416,7 @@ async fn occupied_new_port_restores_settings_and_previous_listener() {
             last_test_at: None,
             last_test_status: None,
             last_error: None,
+            catalog_issue: None,
         })
         .unwrap();
     state

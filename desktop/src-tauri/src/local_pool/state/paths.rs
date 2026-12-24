@@ -28,7 +28,7 @@ impl DesktopState {
     }
 
     pub fn transient_root(&self) -> PathBuf {
-        self.cache_root()
+        self.storage_paths().transient_root()
     }
 
     pub fn logs_root(&self) -> PathBuf {
@@ -51,7 +51,7 @@ impl DesktopState {
         self.storage_paths().cache_root()
     }
 
-    fn storage_paths(&self) -> StoragePaths {
+    pub(in crate::local_pool) fn storage_paths(&self) -> StoragePaths {
         StoragePaths::from_root(&self.root)
     }
 }

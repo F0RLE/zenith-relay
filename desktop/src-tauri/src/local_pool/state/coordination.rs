@@ -8,7 +8,7 @@ use zenith_relay_core::{
     accounts::AccountRecord,
     automations::{
         WakeAdapterPolicy, WakeAutomationState, WakeCompletion, WakeCoordinator, WakeDecision,
-        WakeOutcome, WakePermit, WakeQuotaObservation, WakeTask,
+        WakeHistory, WakeOutcome, WakePermit, WakeQuotaObservation, WakeTask,
     },
     quota::QuotaTransition,
 };
@@ -82,6 +82,27 @@ impl DesktopState {
             self.wake_notify.notify_one();
         }
         Ok(completed)
+    }
+
+    pub(in crate::local_pool) fn record_automation_history(
+        &self,
+        events: impl FnOnce(&LocalPoolStore) -> Vec<WakeHistory>,
+    ) -> Result<()> {
+        let mut store = self.store()?;
+        let events = events(&store);
+        if events.is_empty() {
+            return Ok(());
+        }
+        commit_wake_update(
+            &mut store,
+            &self.wake,
+            |coordinator| {
+                for event in events {
+                    coordinator.push_history(event);
+                }
+            },
+            |store, state| store.replace_wake_state(state, None),
+        )
     }
 
     pub(crate) fn is_wake_permit_active(&self, permit: &WakePermit) -> Result<bool> {

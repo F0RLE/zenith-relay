@@ -1,6 +1,28 @@
 use super::super::super::support::document;
 use super::{TelemetryDb, UsageLog, aggregate_test_event, diagnostic_rows};
-use serde_json::json;
+use serde_json::{Value, json};
+
+#[test]
+fn quota_wait_proposals_do_not_add_elapsed_time_or_duplicate_attempts() {
+    let mut row = diagnostic_rows().pop().unwrap();
+    row.latency_ms = 3_100;
+    row.routing.as_mut().unwrap().request_timing = Some(
+        serde_json::from_value(json!({
+            "durationMs": 3100, "projectionOnly": false,
+            "waiting": {"totalMs": 0, "skippedQuotaDelayMs": 580000, "route": "private-route"}
+        }))
+        .unwrap(),
+    );
+    let report = document(Some(&row), std::slice::from_ref(&row), false);
+    let timing = &report["summary"]["reportedTiming"];
+    assert_eq!(timing["durationMs"], 3_100);
+    assert_eq!(
+        timing["waiting"],
+        json!({"totalMs":0,"skippedQuotaDelayMs":580000})
+    );
+    let partial = document(None, std::slice::from_ref(&row), false);
+    assert!(partial["summary"]["reportedTiming"]["waiting"].is_null());
+}
 
 #[test]
 fn basic_timing_uses_saved_request_and_send_clocks_after_a_retry() {
@@ -48,6 +70,7 @@ fn basic_timing_uses_saved_request_and_send_clocks_after_a_retry() {
         "upstreamTtftMs",
         "upstreamToolFirstCompleteMs",
         "clientFirstOutputMs",
+        "clientFirstSseChunkMs",
         "preAttemptMs",
         "priorAttemptsMs",
         "postAttemptMs",
@@ -72,4 +95,95 @@ fn time_outside_the_latest_send_rejects_inconsistent_totals_but_keeps_zero() {
     final_request.latency_ms -= 1;
     let report = export(&final_request);
     assert!(report["summary"]["reportedTiming"]["outsideLatestAttemptMs"].is_null());
+}
+
+#[test]
+fn tool_intervals_use_only_bounded_milestones_from_the_final_send() {
+    let send = diagnostic_rows().pop().unwrap();
+    for (ready, complete, expected) in [
+        (Some(250_u64), 250_u64, json!(0)),
+        (Some(249), 250, Value::Null),
+        (None, 250, Value::Null),
+        (Some(250), 281, Value::Null),
+        (Some(250), u64::MAX, Value::Null),
+    ] {
+        let mut projection = send.clone();
+        let routing = projection.routing.as_mut().unwrap();
+        routing.request_timing = Some(
+            serde_json::from_value(json!({
+                "durationMs":500,"ttftMs":230,"projectionOnly":true,
+                "phases":{"preAttemptMs":20,"priorAttemptsMs":200,"postAttemptMs":10,
+                    "afterClientReadyMs":15,"clientFirstOutputMs":470}
+            }))
+            .unwrap(),
+        );
+        routing.transport = Some(
+            serde_json::from_value(json!({
+                "mode":"native","upstream":"websocket",
+                "streamResponse":{"upstreamToolFirstMs":10,"upstreamToolFirstCompleteMs":complete}
+            }))
+            .unwrap(),
+        );
+        projection.tool_use = Some(zenith_relay_core::ToolUseDiagnostics {
+            tool_call_count: 1,
+            tool_calls_ready_ms: ready,
+            ..Default::default()
+        });
+        let report = document(Some(&projection), std::slice::from_ref(&send), false);
+        let timing = &report["summary"]["reportedTiming"];
+        assert_eq!(timing["upstreamToolFirstMs"], 230);
+        assert_eq!(
+            timing["upstreamToolFirstCompleteMs"],
+            if complete == 250 {
+                json!(470)
+            } else {
+                Value::Null
+            }
+        );
+        assert_eq!(
+            timing["clientToolCallsReadyMs"],
+            json!(ready.map(|ms| 220 + ms))
+        );
+        assert_eq!(timing["firstToolCompleteToClientReadyMs"], expected);
+        assert!(timing["postAttemptBeforeClientReadyMs"].is_null());
+    }
+}
+
+#[test]
+fn first_sse_chunk_uses_the_executor_clock_without_becoming_client_output() {
+    for (first_chunk, ingress_chunk) in [
+        (Some(0_u64), Some(220_u64)),
+        (Some(10), Some(230)),
+        (Some(281), None),
+        (Some(u64::MAX), None),
+        (None, None),
+    ] {
+        let mut send = diagnostic_rows().pop().unwrap();
+        let routing = send.routing.as_mut().unwrap();
+        routing.request_timing = Some(
+            serde_json::from_value(json!({
+                "durationMs":500,"ttftMs":470,"projectionOnly":false,
+                "phases":{"preAttemptMs":20,"priorAttemptsMs":200,"clientFirstOutputMs":470}
+            }))
+            .unwrap(),
+        );
+        routing.transport = Some(
+            serde_json::from_value(json!({
+                "mode":"native","upstream":"websocket","clientFirstSseChunkMs":first_chunk
+            }))
+            .unwrap(),
+        );
+        let report = document(Some(&send), std::slice::from_ref(&send), false);
+        let timing = &report["summary"]["reportedTiming"];
+        assert_eq!(
+            timing.get("clientFirstSseChunkMs"),
+            Some(&json!(ingress_chunk))
+        );
+        assert_eq!(timing["clientFirstOutputMs"], 470);
+        let transport = &report["attempts"][0]["routing"]["transport"];
+        assert_eq!(
+            transport.get("clientFirstSseChunkMs"),
+            first_chunk.map(|ms| json!(ms)).as_ref()
+        );
+    }
 }

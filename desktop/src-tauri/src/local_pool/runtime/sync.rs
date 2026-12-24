@@ -9,7 +9,11 @@ use crate::local_pool::{
     store::secret_store,
 };
 use tauri::{AppHandle, Manager};
-use zenith_relay_core::{GatewayRuntime, protocol::AccountOperationalState};
+use zenith_relay_core::{
+    GatewayRuntime,
+    accounts::{AccountHealthRecovery, AccountRecord},
+    protocol::AccountOperationalState,
+};
 
 pub(in crate::local_pool) fn refresh_active_codex_catalog_in_background(app: AppHandle) {
     queue_active_client_catalog_refresh(&app.state::<DesktopState>());
@@ -97,17 +101,18 @@ pub(in crate::local_pool) async fn sync_refreshed_account_or_rollback(
     };
     let observed_at_ms = current_time_ms();
     let operational = runtime_account_operational_state(&account.account, observed_at_ms);
-    let previous_health =
-        runtime_account_operational_state(&previous_account.account, observed_at_ms).health;
     if (!models_changed || runtime.update_account_models(&account_id, account.effective_models()))
         && publish_runtime_account_state(
             &runtime,
             &account,
             operational,
             observed_at_ms,
-            previous_health == operational.health,
+            Some(&previous_account.account),
         )
     {
+        if models_changed {
+            queue_active_client_catalog_refresh(state);
+        }
         return Ok(());
     }
     restart_or_rollback(state, move || {
@@ -129,7 +134,7 @@ pub(in crate::local_pool) fn sync_runtime_account_state(
         account,
         runtime_account_operational_state(&account.account, observed_at_ms),
         observed_at_ms,
-        false,
+        None,
     )
 }
 
@@ -138,7 +143,7 @@ fn publish_runtime_account_state(
     account: &LocalAccountRecord,
     operational: AccountOperationalState,
     observed_at_ms: u64,
-    preserve_live_block: bool,
+    previous: Option<&AccountRecord>,
 ) -> bool {
     if !operational.health.is_eligible() || !account.account.enabled || account.recovery.is_some() {
         runtime.invalidate_account_quota_reference_source(&account.account.id);
@@ -149,21 +154,32 @@ fn publish_runtime_account_state(
     ) {
         return false;
     }
-    let enabled =
-        runtime_account_enabled(account, operational) && stored_pool_credentials_allow_use(account);
-    let sync_availability = if preserve_live_block {
-        GatewayRuntime::sync_account_refresh_availability_with_quota
+    let enabled = runtime_account_enabled(account, operational, || {
+        stored_pool_credentials_allow_use(account)
+    });
+    if let Some(previous) = previous {
+        runtime.sync_account_refresh_availability_with_quota(
+            &account.account.id,
+            enabled,
+            operational.health,
+            &account.account.quota,
+            observed_at_ms,
+            AccountHealthRecovery::after_refresh(
+                previous.candidate_health(),
+                previous.last_error_code.as_deref(),
+                operational.health,
+                account.account.last_error_code.as_deref(),
+            ),
+        )
     } else {
-        GatewayRuntime::sync_account_availability_with_quota
-    };
-    sync_availability(
-        runtime,
-        &account.account.id,
-        enabled,
-        operational.health,
-        &account.account.quota,
-        observed_at_ms,
-    )
+        runtime.sync_account_availability_with_quota(
+            &account.account.id,
+            enabled,
+            operational.health,
+            &account.account.quota,
+            observed_at_ms,
+        )
+    }
 }
 
 pub(in crate::local_pool) async fn sync_gateway_or_rollback(
@@ -224,6 +240,15 @@ pub(in crate::local_pool) async fn restart_or_rollback(
     Err(error)
 }
 
+pub(in crate::local_pool) async fn publish_saved_account_move(state: &DesktopState) -> Result<()> {
+    state.oauth_events.emit_state_changed();
+    if state.gateway.address().await.is_some() {
+        install_saved_gateway(state, None).await?;
+        queue_active_client_catalog_refresh(state);
+    }
+    Ok(())
+}
+
 enum GatewayActivation {
     Replaced,
     Started,
@@ -260,7 +285,7 @@ async fn install_saved_gateway(
             &[("port", address.port().to_string())],
         );
     }
-    state.gateway.retire_and_stop().await;
+    state.gateway.retire_for_restart().await;
     let details = [("port", port.to_string())];
     crate::diagnostics::breadcrumb("gateway-runtime", "gateway_start_started", &details);
     state
@@ -284,7 +309,7 @@ pub(in crate::local_pool) async fn fail_closed(
     message: String,
 ) -> LocalPoolError {
     crate::diagnostics::record_error("gateway-runtime", Some("fail_closed"), &message, &[]);
-    state.gateway.retire_and_stop().await;
+    state.gateway.stop_after_settings_failure().await;
     match state
         .store()
         .and_then(|mut store| store.set_gateway_enabled(false))
@@ -303,6 +328,8 @@ pub(in crate::local_pool) fn core_error(error: zenith_relay_core::Error) -> Loca
         zenith_relay_core::Error::ManagementHttpUnavailable
         | zenith_relay_core::Error::Upstream(_)
         | zenith_relay_core::Error::UpstreamBodyTooLarge
+        | zenith_relay_core::Error::MultipleCatalogFailures
+        | zenith_relay_core::Error::CatalogRefusal { .. }
         | zenith_relay_core::Error::UpstreamStatus(_)
         | zenith_relay_core::Error::InvalidUpstreamResponse(_) => ErrorCode::SourceTestFailed,
         zenith_relay_core::Error::Validation(_) | zenith_relay_core::Error::UnsupportedWireApi => {
@@ -310,10 +337,23 @@ pub(in crate::local_pool) fn core_error(error: zenith_relay_core::Error) -> Loca
         }
     };
     let mut local_error = LocalPoolError::new(code, message);
-    if let zenith_relay_core::Error::UpstreamStatus(status) = error {
+    if let zenith_relay_core::Error::UpstreamStatus(status)
+    | zenith_relay_core::Error::CatalogRefusal { status, .. } = error
+    {
         local_error = local_error.with_diagnostic(ErrorDiagnostics {
             status: Some(status),
-            retryable: Some(status == 408 || status == 429 || status >= 500),
+            // A status alone cannot prove a repeat will help. In particular,
+            // a 429 may require an account change rather than a delay.
+            retryable: match error {
+                zenith_relay_core::Error::CatalogRefusal {
+                    category,
+                    status: 429,
+                } if category != zenith_relay_core::error_codes::UPSTREAM_RATE_LIMITED => {
+                    Some(false)
+                }
+                _ if status == 408 || status == 429 || status >= 500 => None,
+                _ => Some(false),
+            },
             ..Default::default()
         });
     }

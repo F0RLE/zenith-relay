@@ -93,6 +93,7 @@ impl TelemetryDb {
             Err(std::sync::TryLockError::WouldBlock) => return Ok(0),
             Err(std::sync::TryLockError::Poisoned(error)) => return Err(lock_error(error)),
         };
+        let connection = self.tag_writer(connection, super::writer::StoreWriter::Maintenance);
         // Reserve the writer before taking a retention snapshot, without
         // holding the local mutex while waiting for another SQLite connection.
         connection.busy_timeout(Duration::ZERO).map_err(db_error)?;

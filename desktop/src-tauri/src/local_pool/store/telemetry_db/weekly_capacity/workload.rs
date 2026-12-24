@@ -103,6 +103,18 @@ pub(super) fn measure(
             }
             // Price-independent evidence detects removed or corrected sends on
             // later repricing, even if the coarse workload mix stayed the same.
+            if usage.cache_write_30m_tokens.unwrap_or_default() != 0
+                || usage.cache_write_12h_tokens.unwrap_or_default() != 0
+            {
+                // Preserve existing fingerprints for workloads without these writes.
+                evidence.update(
+                    serde_json::to_vec(&(
+                        usage.cache_write_30m_tokens,
+                        usage.cache_write_12h_tokens,
+                    ))
+                    .map_err(json_error)?,
+                );
+            }
             evidence.update(
                 serde_json::to_vec(&(
                     account,

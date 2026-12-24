@@ -4,10 +4,7 @@ use super::super::{
         quota_refresh::{
             AccountQuotaOutcome, AccountQuotaRefreshResponse, refresh_account_quota_once,
         },
-        wake::{
-            completion_from_execution, execute_with_runtime, fresh_full_primary, wake_member,
-            wake_quota_reader,
-        },
+        wake::{completion_from_execution, execute_with_runtime, wake_member, wake_quota_reader},
     },
     error::Result,
     runtime::runtime_from_store,
@@ -20,7 +17,7 @@ use tauri::{AppHandle, Manager};
 use zenith_relay_core::{
     automations::{
         WakeCompletion, WakeCompletionOutcome, WakePermit, WakeTrigger, WakeVerificationOutcome,
-        verify_wake_countdown,
+        fresh_full_primary, verify_wake_countdown,
     },
     quota::QuotaWindow,
     unix_time_ms as current_time_ms,
@@ -281,22 +278,18 @@ fn wake_dispatch(state: &DesktopState, permit: &WakePermit) -> Result<Option<Wak
     else {
         return Ok(None);
     };
-    let Some(baseline) = fresh_full_primary(&reader.account, now_ms).filter(|window| {
+    let Some(baseline) = fresh_full_primary(&reader.account.quota, now_ms).filter(|window| {
         window.full_transition_fingerprint.as_deref() == Some(&permit.transition_fingerprint)
     }) else {
         return Ok(None);
     };
-    if permit
-        .verification
-        .baseline_window
-        .as_ref()
-        .is_none_or(|original| {
+    if permit.verification.baseline_window.is_none()
+        || permit.verification.has_natural_use_since_transition(
             member
                 .account
                 .last_used_at_ms
-                .max(reader.account.last_used_at_ms)
-                .is_some_and(|used_at_ms| used_at_ms >= original.observed_at_ms)
-        })
+                .max(reader.account.last_used_at_ms),
+        )
     {
         return Ok(None);
     }
@@ -364,7 +357,9 @@ mod tests {
         refresh::tests::{account, cleanup, state},
     };
     use zenith_relay_core::{
-        automations::{AccountSelector, WakeExecutionPolicy, WakeModelPolicy, WakeTask},
+        automations::{
+            AccountSelector, WakeDecision, WakeExecutionPolicy, WakeModelPolicy, WakeTask,
+        },
         providers::chatgpt::CodexQuotaClient,
         quota::{QuotaTransition, QuotaWindowKind},
         scheduler::QUOTA_STALE_AFTER_MS,
@@ -421,14 +416,21 @@ mod tests {
             &member,
             &CodexQuotaClient::new().unwrap().capabilities(),
         );
-        state
-            .evaluate_wake_transition(&task, &member.account, &transition, &policy, now)
-            .unwrap();
-        let permit = state
-            .claim_due_automatic_wakes(now, 1)
-            .unwrap()
-            .pop()
-            .unwrap();
+        let claim = |now| {
+            let decision = state
+                .evaluate_wake_transition(&task, &member.account, &transition, &policy, now)
+                .unwrap();
+            let WakeDecision::Scheduled(schedule) = decision else {
+                panic!("expected scheduled wake, got {decision:?}");
+            };
+            // Zero selects the default jitter, not immediate execution.
+            state
+                .claim_due_automatic_wakes(schedule.due_at_ms, 1)
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        let permit = claim(now);
         assert!(wake_dispatch(&state, &permit).unwrap().is_some());
 
         baseline.observed_at_ms = now - QUOTA_STALE_AFTER_MS - 1;
@@ -445,15 +447,7 @@ mod tests {
             .unwrap()
             .upsert_account(member.clone())
             .unwrap();
-        let now = current_time_ms();
-        state
-            .evaluate_wake_transition(&task, &member.account, &transition, &policy, now)
-            .unwrap();
-        let permit = state
-            .claim_due_automatic_wakes(now, 1)
-            .unwrap()
-            .pop()
-            .unwrap();
+        let permit = claim(current_time_ms());
         assert_eq!(permit.attempt, 1);
         assert!(wake_dispatch(&state, &permit).unwrap().is_some());
         cleanup(state).await;

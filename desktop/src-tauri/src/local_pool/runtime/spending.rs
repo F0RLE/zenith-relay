@@ -1,17 +1,9 @@
-use crate::local_pool::state::AccountCredentialFacts;
-use crate::local_pool::{
-    accounts::pool_resources::weekly_reset_targets,
-    models::{GatewaySettings, LocalAccountRecord},
-};
-use std::collections::{BTreeMap, HashMap};
+use crate::local_pool::models::LocalAccountRecord;
+use crate::local_pool::refresh::ExcelReader;
+use std::collections::BTreeMap;
 use zenith_relay_core::{
-    CandidateQuotaReference,
-    automations::{
-        WakeTask,
-        reset_resources::{ResetTarget, rule_matches},
-    },
-    providers::chatgpt::SUBSCRIPTION_REFRESH_INTERVAL_MS,
-    quota::{QuotaSpendDeadline, QuotaSpendResets, SubscriptionStatus},
+    providers::chatgpt::{OAuthClientKind, SUBSCRIPTION_REFRESH_INTERVAL_MS},
+    quota::QuotaSpendDeadline,
 };
 
 pub(super) fn account_spend_deadlines(
@@ -34,72 +26,21 @@ pub(super) fn account_spend_deadlines(
         .collect()
 }
 
-pub(super) fn inherit_linked_deadlines(
-    deadlines: &mut BTreeMap<String, QuotaSpendDeadline>,
-    accounts: &[LocalAccountRecord],
-    references: &BTreeMap<String, CandidateQuotaReference>,
-) {
-    for (selected_id, reference) in references {
-        if deadlines.contains_key(selected_id) {
-            continue;
-        }
-        let Some(selected) = accounts.iter().find(|r| r.account.id == *selected_id) else {
-            continue;
-        };
-        let Some(reader) = accounts
-            .iter()
-            .find(|r| r.account.id == reference.source_account_id)
-        else {
-            continue;
-        };
-        let subscription = &selected.account.subscription;
-        if matches!(
-            subscription.status,
-            SubscriptionStatus::Expired | SubscriptionStatus::Forbidden
-        ) || subscription.is_free_plan()
-            || subscription
-                .plan_type
-                .as_ref()
-                .is_some_and(|plan| reader.account.subscription.plan_type.as_ref() != Some(plan))
-        {
-            continue;
-        }
-        if let Some(mut deadline) = deadlines.get(&reader.account.id).copied() {
-            deadline.valid_until_ms = deadline
-                .valid_until_ms
-                .min(reference.valid_until_ms.unwrap_or(u64::MAX));
-            deadlines.insert(selected_id.clone(), deadline);
-        }
-    }
-}
-
-pub(super) fn apply_reset_budgets(
-    deadlines: &mut BTreeMap<String, QuotaSpendDeadline>,
-    settings: &GatewaySettings,
-    accounts: &[LocalAccountRecord],
-    wake_tasks: &[WakeTask],
-    credentials: &HashMap<String, Option<AccountCredentialFacts>>,
+pub(super) fn reader_deadline(
+    reader: &LocalAccountRecord,
     now_ms: u64,
-) {
-    if wake_tasks.is_empty() || deadlines.is_empty() {
-        return;
-    }
-    for ResetTarget { reader, selected } in weekly_reset_targets(settings, accounts, credentials) {
-        if !wake_tasks
-            .iter()
-            .any(|task| rule_matches(task, reader, selected))
-        {
-            continue;
-        }
-        let Some(deadline) = deadlines.get_mut(&selected.account.id) else {
-            continue;
+) -> Option<(Option<&str>, QuotaSpendDeadline)> {
+    let subscription = &reader.account.subscription;
+    let interval =
+        if reader.oauth_client_kind == Some(OAuthClientKind::ExcelBps) && !reader.account.in_pool {
+            ExcelReader::subscription_interval(subscription, now_ms)
+        } else {
+            SUBSCRIPTION_REFRESH_INTERVAL_MS
         };
-        deadline.reset_credits = QuotaSpendResets::from_snapshot(
-            &reader.account.quota,
-            now_ms,
-            zenith_relay_core::QUOTA_STALE_AFTER_MS,
-        );
-    }
+    Some((
+        subscription.plan_type.as_deref(),
+        QuotaSpendDeadline::from_subscription(subscription, now_ms, interval)?,
+    ))
 }
 
 pub(in crate::local_pool) async fn refresh_spending_policy(

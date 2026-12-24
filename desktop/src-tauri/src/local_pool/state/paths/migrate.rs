@@ -1,9 +1,14 @@
 use super::super::super::store::migrate_database_layout;
 use crate::{
+    files::{
+        EnsureDirectoryError, ensure_real_directory, is_real_directory, symlink_metadata_if_present,
+    },
     local_pool::error::{ErrorCode, LocalPoolError, Result},
     storage_paths::StoragePaths,
 };
 use std::{fs, io, path::Path};
+
+mod relocate;
 
 const APPLICATIONS_DIR: &str = "applications";
 const CHATGPT_DIR: &str = "chatgpt";
@@ -15,14 +20,48 @@ const LEGACY_WEBVIEW_DIRECTORY: &str = "com.zenith.codex";
 /// Moves Relay-owned artifacts from previous flat layouts into the current
 /// categorized layout. Existing recovery entries win; a conflicting durable
 /// file aborts the migration rather than choosing one copy and losing state.
-/// Nothing outside Relay's own application root is considered here.
+/// Only the known legacy locations and Relay's resolved OS folders participate.
 pub(crate) fn migrate_storage_layout(root: &Path) -> Result<()> {
-    let paths = StoragePaths::from_root(root);
+    migrate_to(StoragePaths::from_root(root))
+}
+
+fn migrate_to(paths: StoragePaths) -> Result<()> {
+    let root = paths.root();
     migrate_database_layout(root)?;
+    let old_cache = root.join("cache");
+    for directory in [
+        old_cache.clone(),
+        paths.data_root().join("preferences"),
+        paths.data_root().join("catalogs"),
+        paths.profiles_root(),
+        paths.transient_root(),
+        paths.config_root(),
+        paths.cache_root(),
+        paths.catalog_root(),
+        paths.recovery_root(),
+    ] {
+        relocate::check_directory(&directory)?;
+    }
     migrate_recovery_layout(&paths)?;
     migrate_durable_files(&paths)?;
-    migrate_webview_layout(&paths)?;
-    migrate_deployment_layout(&paths)?;
+    relocate::preferences_and_catalogs(&paths)?;
+    // Old diagnostics are optional. An unreadable log must not lock the user
+    // out of a healthy database. Never unlink an unpublished source.
+    let _ = relocate::logs(&root.join("logs"), &paths.logs_root());
+    relocate::move_tree(&old_cache.join("webview"), &paths.webview_root())?;
+    relocate::move_tree(
+        &paths.data_root().join("hosted-webviews"),
+        &paths.hosted_webviews_root(),
+    )?;
+    for name in ["imports", "oauth_pending", "repair_previews", "locks"] {
+        relocate::move_tree(&old_cache.join(name), &paths.transient_root().join(name))?;
+    }
+    // Previous sign-in profiles are never reopened or adopted.
+    migrate_webview_layout(&old_cache, &paths)?;
+    migrate_directory(
+        &old_cache.join("deployments"),
+        &paths.exports_root().join("deployments"),
+    )?;
     Ok(())
 }
 
@@ -58,11 +97,11 @@ fn migrate_durable_files(paths: &StoragePaths) -> Result<()> {
         ),
         (
             paths.data_root().join("litellm-prices.json"),
-            paths.pricing_catalog_file(),
+            paths.data_root().join("catalogs/litellm-prices.json"),
         ),
         (
             paths.data_root().join("models-dev.json"),
-            paths.model_metadata_catalog_file(),
+            paths.data_root().join("catalogs/models-dev.json"),
         ),
     ] {
         migrate_regular_file(&source, &destination)?;
@@ -101,8 +140,8 @@ fn migrate_keyring_marker(paths: &StoragePaths) -> Result<()> {
     }
 }
 
-fn migrate_webview_layout(paths: &StoragePaths) -> Result<()> {
-    let source = paths.cache_root().join(LEGACY_WEBVIEW_DIRECTORY);
+fn migrate_webview_layout(old_cache: &Path, paths: &StoragePaths) -> Result<()> {
+    let source = old_cache.join(LEGACY_WEBVIEW_DIRECTORY);
     let Some(source_metadata) = metadata_if_present(&source)? else {
         return Ok(());
     };
@@ -123,19 +162,14 @@ fn migrate_webview_layout(paths: &StoragePaths) -> Result<()> {
     }
 }
 
-fn migrate_deployment_layout(paths: &StoragePaths) -> Result<()> {
-    migrate_directory(
-        &paths.cache_root().join("deployments"),
-        &paths.exports_root().join("deployments"),
-    )
-}
-
 fn migrate_directory(source: &Path, destination: &Path) -> Result<()> {
     let Some(source_metadata) = metadata_if_present(source)? else {
         return Ok(());
     };
-    require_real_directory(&source_metadata, source, "legacy storage path")?;
-    ensure_real_directory(destination, "storage destination")?;
+    if !is_real_directory(&source_metadata) {
+        return Err(directory_required(source, "legacy storage path"));
+    }
+    ensure_storage_destination(destination, "storage destination")?;
     for directory_entry in fs::read_dir(source).map_err(io_error)? {
         let directory_entry = directory_entry.map_err(io_error)?;
         let source_entry = directory_entry.path();
@@ -181,46 +215,32 @@ fn rename_with_parent(source: &Path, destination: &Path) -> Result<()> {
             format!("storage path has no parent: {}", destination.display()),
         )
     })?;
-    ensure_real_directory(parent, "storage destination parent")?;
+    ensure_storage_destination(parent, "storage destination parent")?;
     fs::rename(source, destination).map_err(io_error)
 }
 
-fn ensure_real_directory(path: &Path, description: &str) -> Result<()> {
-    let metadata = match metadata_if_present(path)? {
-        Some(metadata) => metadata,
-        None => {
-            fs::create_dir_all(path).map_err(io_error)?;
-            fs::symlink_metadata(path).map_err(io_error)?
+fn ensure_storage_destination(path: &Path, description: &str) -> Result<()> {
+    ensure_real_directory(path).map_err(|error| match error {
+        EnsureDirectoryError::NotRealDirectory => directory_required(path, description),
+        EnsureDirectoryError::Create(error) | EnsureDirectoryError::Inspect(error) => {
+            io_error(error)
         }
-    };
-    require_real_directory(&metadata, path, description)
+    })
 }
 
-fn require_real_directory(metadata: &fs::Metadata, path: &Path, description: &str) -> Result<()> {
-    if is_real_directory(metadata) {
-        Ok(())
-    } else {
-        Err(LocalPoolError::new(
-            ErrorCode::RecoveryRequired,
-            format!("{description} must be a real directory: {}", path.display()),
-        ))
-    }
-}
-
-fn is_real_directory(metadata: &fs::Metadata) -> bool {
-    metadata.is_dir() && !metadata.file_type().is_symlink()
+fn directory_required(path: &Path, description: &str) -> LocalPoolError {
+    LocalPoolError::new(
+        ErrorCode::RecoveryRequired,
+        format!("{description} must be a real directory: {}", path.display()),
+    )
 }
 
 fn is_regular_file(metadata: &fs::Metadata) -> bool {
-    metadata.is_file() && !metadata.file_type().is_symlink()
+    metadata.is_file() && !crate::files::is_link_or_reparse_point(metadata)
 }
 
 fn metadata_if_present(path: &Path) -> Result<Option<fs::Metadata>> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(Some(metadata)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(io_error(error)),
-    }
+    symlink_metadata_if_present(path).map_err(io_error)
 }
 
 fn io_error(error: io::Error) -> LocalPoolError {
@@ -263,6 +283,26 @@ mod tests {
     }
 
     #[test]
+    fn file_in_place_of_migration_directory_preserves_legacy_data() {
+        let root = temp_root("recovery-destination-file");
+        let legacy = root.join("recovery/profiles");
+        let destination = root.join("recovery/applications/chatgpt");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        fs::write(legacy.join("profile.json"), "legacy").unwrap();
+        fs::write(&destination, "conflict").unwrap();
+
+        let error = migrate_storage_layout(&root).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RecoveryRequired);
+        assert_eq!(
+            fs::read_to_string(legacy.join("profile.json")).unwrap(),
+            "legacy"
+        );
+        assert_eq!(fs::read_to_string(destination).unwrap(), "conflict");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn migrates_relay_owned_files_into_separate_categories() {
         let root = temp_root("categorized");
         let data_dir = root.join("data");
@@ -292,11 +332,11 @@ mod tests {
             "synthetic-encrypted-data"
         );
         assert!(root.join("data/vault/secrets.enc.bak").exists());
-        assert!(root.join("data/catalogs/litellm-prices.json").exists());
-        assert!(root.join("data/catalogs/models-dev.json").exists());
+        assert!(root.join("cache/catalogs/litellm-prices.json").exists());
+        assert!(root.join("cache/catalogs/models-dev.json").exists());
         assert!(root.join("data/migrations/keyring-v1.complete").exists());
         assert!(!root.join("data/.legacy-keyring-migrated-v1").exists());
-        assert!(root.join("cache/webview/profile").exists());
+        assert!(root.join("profiles/desktop/profile").exists());
         assert!(!root.join("cache/com.zenith.codex").exists());
         assert!(
             root.join("exports/deployments/deployment-a/compose.yaml")
@@ -337,6 +377,7 @@ mod tests {
         let current = paths.webview_root();
         fs::create_dir_all(&legacy).unwrap();
         fs::write(legacy.join("profile"), "legacy").unwrap();
+        fs::create_dir_all(current.parent().unwrap()).unwrap();
         fs::write(&current, "not a directory").unwrap();
 
         let error = migrate_storage_layout(&root).unwrap_err();

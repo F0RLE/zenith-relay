@@ -8,13 +8,7 @@ fn classification(row: &UsageLog) -> (&'static str, &'static str, bool) {
         .as_ref()
         .and_then(|routing| routing.attempt_outcome)
     {
-        Some(AttemptOutcome::ToolDiscovery)
-            if !row.success
-                && (200..300).contains(&row.http_status)
-                && row.error_category.is_none()
-                && row.error_origin.is_none()
-                && row.upstream_error.is_none() =>
-        {
+        Some(AttemptOutcome::ToolDiscovery) if super::is_discovery_step(row) => {
             ("intermediate", "Intermediate tool-discovery step.", false)
         }
         Some(AttemptOutcome::ToolDiscovery) => (
@@ -74,16 +68,24 @@ fn reported_timing(final_request: Option<&UsageLog>, latest_attempt: Option<&Usa
     let latest_attempt_latency_ms = latest_attempt.map(|row| row.latency_ms);
     let routing = final_request.and_then(|row| row.routing.as_ref());
     let transport = routing.and_then(|routing| routing.transport.as_ref());
-    let phases = routing.and_then(|routing| routing.request_timing.as_ref()?.phases.as_ref());
+    let timing = routing.and_then(|routing| routing.request_timing.as_ref());
+    let phases = timing.and_then(|timing| timing.phases.as_ref());
+    let projected_send = final_request.filter(|row| row.attempt > 0);
+    let executor_offset = projected_send.and_then(|_| phases?.executor_offset_ms());
+    let from_ingress = |elapsed_ms: Option<u64>| {
+        let absolute_ms = executor_offset?.checked_add(elapsed_ms?)?;
+        (absolute_ms <= duration_ms?).then_some(absolute_ms)
+    };
+    let stream = transport.and_then(|transport| transport.stream_response.as_ref());
+    let upstream_tool_first_ms =
+        from_ingress(stream.and_then(|stream| stream.upstream_tool_first_ms));
     let upstream_tool_first_complete_ms =
-        final_request.filter(|row| row.attempt > 0).and_then(|row| {
-            let elapsed_ms = transport?
-                .stream_response
-                .as_ref()?
-                .upstream_tool_first_complete_ms?;
-            let from_ingress_ms = phases?.executor_offset_ms()?.checked_add(elapsed_ms)?;
-            (from_ingress_ms <= row.latency_ms).then_some(from_ingress_ms)
-        });
+        from_ingress(stream.and_then(|stream| stream.upstream_tool_first_complete_ms));
+    let client_tool_calls_ready_ms =
+        from_ingress(projected_send.and_then(|row| row.tool_use.as_ref()?.tool_calls_ready_ms));
+    let post_attempt_ms = phases.and_then(|phases| phases.post_attempt_ms);
+    let after_client_ready_ms = phases.and_then(|phases| phases.after_client_ready_ms);
+    let elapsed = |start: Option<u64>, end: Option<u64>| end?.checked_sub(start?);
     let first_attempt_phases = phases.filter(|phases| {
         phases.prior_attempts_ms.is_some() || final_request.is_some_and(|row| row.attempt <= 1)
     });
@@ -116,9 +118,17 @@ fn reported_timing(final_request: Option<&UsageLog>, latest_attempt: Option<&Usa
             _ => "basic",
         },
         "durationMs": duration_ms,
+        "waiting": timing.and_then(|timing| timing.waiting.as_ref()),
         "upstreamTtftMs": phases.and_then(|phases| phases.upstream_ttft_ms),
+        "upstreamReasoningFirstMs": from_ingress(stream.and_then(|stream| stream.upstream_reasoning_first_ms)),
+        "upstreamToolFirstMs": upstream_tool_first_ms,
         "upstreamToolFirstCompleteMs": upstream_tool_first_complete_ms,
+        "clientToolCallsReadyMs": client_tool_calls_ready_ms,
+        "upstreamToolFirstToCompleteMs": elapsed(upstream_tool_first_ms, upstream_tool_first_complete_ms),
+        "firstToolCompleteToClientReadyMs": elapsed(upstream_tool_first_complete_ms, client_tool_calls_ready_ms),
         "clientFirstOutputMs": phases.and_then(|phases| phases.client_first_output_ms),
+        "clientFirstSseChunkMs": from_ingress(transport.and_then(|transport| transport.client_first_sse_chunk_ms)),
+        "clientResponseReadyMs": from_ingress(transport.and_then(|transport| transport.client_response_ready_ms)),
         "recordedTtftMs": recorded_ttft_ms,
         "legacyTtftMs": recorded_ttft_ms.filter(|_| phases.is_none()),
         "latestAttemptLatencyMs": latest_attempt_latency_ms,
@@ -128,12 +138,17 @@ fn reported_timing(final_request: Option<&UsageLog>, latest_attempt: Option<&Usa
         "preAttemptMs": first_attempt_phases.map(|phases| phases.pre_attempt_ms),
         "priorAttemptsMs": phases.and_then(|phases| phases.prior_attempts_ms),
         "legacyPreFinalAttemptMs": phases.filter(|_| first_attempt_phases.is_none()).map(|phases| phases.pre_attempt_ms),
-        "postAttemptMs": phases.and_then(|phases| phases.post_attempt_ms),
-        "afterClientReadyMs": phases.and_then(|phases| phases.after_client_ready_ms),
+        "postAttemptMs": post_attempt_ms,
+        "postAttemptBeforeClientReadyMs": post_attempt_ms
+            .and_then(|post| post.checked_sub(after_client_ready_ms?)),
+        "afterClientReadyMs": after_client_ready_ms,
         "bodyReadAndParseMs": phases.and_then(|phases| phases.body_read_and_parse_ms),
         "bpsAccessRefreshMs": phases.and_then(|phases| phases.bps_access_refresh_ms),
         "cacheContextMs": phases.and_then(|phases| phases.cache_context_ms),
         "candidateSelectionMs": first_attempt_phases.and_then(|phases| phases.candidate_selection_ms),
+        "routeCompatibilityMs": first_attempt_phases.and_then(|phases| phases.route_compatibility_ms),
+        "routeReservationMs": first_attempt_phases.and_then(|phases| phases.route_reservation_ms),
+        "routeReservation": first_attempt_phases.and_then(|phases| phases.route_reservation.as_deref()),
         "requestPreparationMs": request_preparation_ms,
         "preAttemptUnattributedMs": pre_attempt_unattributed_ms,
         "generationMs": final_request.and_then(|row| row.generation_ms),

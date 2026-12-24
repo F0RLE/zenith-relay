@@ -15,6 +15,7 @@ fn facts(kind: OAuthClientKind) -> Option<AccountCredentialFacts> {
         oauth_client_kind: kind,
         has_oauth: true,
         has_refresh_token: true,
+        gateway_binding_available: false,
         plan_use_enabled: true,
         expires_at_ms: None,
         agent_identity: false,
@@ -366,7 +367,7 @@ fn weekly_capacity_counts_linked_siwc_sends_once_with_two_native_readers() {
 }
 
 #[test]
-fn mixed_weekly_coverage_excludes_linked_routes_and_restarts_with_a_fresh_baseline() {
+fn legacy_weekly_coverage_restarts_linked_routes_with_a_fresh_baseline() {
     let root = crate::files::test_temp_root("weekly-capacity-coverage");
     let telemetry = TelemetryDb::open(&root.join("test.sqlite")).unwrap();
     let mut inventory = [
@@ -417,7 +418,7 @@ fn mixed_weekly_coverage_excludes_linked_routes_and_restarts_with_a_fresh_baseli
         }
     }
 
-    let mut coverage = WeeklyCapacityCoverage::default();
+    let coverage = WeeklyCapacityCoverage::default();
     observe(&inventory, &coverage, NOW);
     record_test_weekly_send(&telemetry, "first", "siwc", NOW + 15_000, Some(0));
     record_test_weekly_send(&telemetry, "other", "other", NOW + 15_000, Some(0));
@@ -428,7 +429,8 @@ fn mixed_weekly_coverage_excludes_linked_routes_and_restarts_with_a_fresh_baseli
     assert_eq!(cards.len(), 4);
 
     let ledger = hex::encode([7; 32]);
-    assert!(coverage.set_mixed(ledger.clone(), true, NOW + 70_000));
+    let mut coverage: WeeklyCapacityCoverage =
+        serde_json::from_value(serde_json::json!({ (ledger): "mixed" })).unwrap();
     record_test_weekly_send(&telemetry, "while-mixed", "siwc", NOW + 80_000, Some(0));
     readings(&mut inventory[..2], NOW + 120_000, 8_000);
     observe(&inventory, &coverage, NOW + 120_000);
@@ -449,7 +451,7 @@ fn mixed_weekly_coverage_excludes_linked_routes_and_restarts_with_a_fresh_baseli
     }
     assert!(!coverage_by_account["other"].mixed_usage);
 
-    assert!(coverage.set_mixed(ledger, false, NOW + 130_000));
+    assert!(coverage.resume_legacy_measurements(NOW + 130_000));
     let (resumed, cards) = report(&inventory, &coverage, NOW + 130_000, None);
     assert_eq!(resumed.summaries[0].points[0].account_count, 1);
     assert!(!cards.contains_key("siwc"));

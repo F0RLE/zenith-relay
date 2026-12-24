@@ -4,12 +4,14 @@
 
 mod automations;
 pub(crate) mod proxies;
+mod reader;
 pub(crate) mod sources;
 
 mod account;
 pub(crate) use account::request;
 pub(super) use account::reset_due_delay;
 pub(in crate::local_pool) use account::{request_authorization, request_authorization_now};
+pub(super) use reader::ExcelReader;
 
 use super::{
     accounts::quota_refresh::{AccountQuotaRefreshResponse, PreparedAccountAuthorization},
@@ -24,7 +26,7 @@ use std::{
 use zenith_relay_core::scheduler::{
     account_member_key,
     refresh::{
-        RefreshJob, RefreshKind, RefreshOutcome,
+        QuotaReaderSchedule, RefreshJob, RefreshKind, RefreshOutcome,
         service::{RefreshRegistration, RefreshResult, RefreshWaitError},
     },
 };
@@ -37,6 +39,7 @@ pub(crate) enum RefreshRead {
     },
     /// Only shared with current waiters; credentials never enter observation cache.
     Authorization(Box<PreparedAccountAuthorization>),
+    SourceAuthorization,
     SourceModels(sources::SourceCatalogRefresh),
     SourceStats(zenith_relay_core::scheduler::refresh::SourceStatsObservation),
     Proxy(Box<super::accounts::proxy::check::ProxyCheckResult>),
@@ -61,14 +64,19 @@ pub(crate) fn cache_observation(refresh_result: &RefreshReadResult) -> bool {
 
 impl DesktopState {
     // Queued jobs keep a weak owner. Only a running job may hold the Desktop state.
-    fn register_refresh_job<F, Fut>(&self, registration: RefreshRegistration, run: F) -> Result<()>
+    fn register_refresh_job<F, Fut>(
+        &self,
+        registration: RefreshRegistration,
+        reader: Option<QuotaReaderSchedule>,
+        run: F,
+    ) -> Result<()>
     where
         F: FnOnce(Self, RefreshJob) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = RefreshResult<RefreshReadResult>> + Send + 'static,
     {
         let weak = Arc::downgrade(&self.owner);
         self.refresh
-            .register(registration, move |job| {
+            .register_with_reader(registration, reader, move |job| {
                 let (weak, run) = (weak.clone(), run.clone());
                 Box::pin(async move {
                     let Some(owner) = weak.upgrade() else {

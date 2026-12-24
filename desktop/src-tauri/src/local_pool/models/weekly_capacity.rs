@@ -8,7 +8,7 @@ enum Coverage {
     RelayOnlySince(u64),
 }
 
-/// A local preference keyed by the proven subscription workspace, not a login.
+/// Legacy measurement cutoffs keyed by subscription workspace.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub(crate) struct WeeklyCapacityCoverage(BTreeMap<String, Coverage>);
@@ -26,19 +26,16 @@ impl WeeklyCapacityCoverage {
         }
     }
 
-    pub(crate) fn set_mixed(&mut self, ledger: String, mixed: bool, now_ms: u64) -> bool {
-        if mixed == self.relay_only_since(&ledger).is_none() {
-            return false;
+    pub(crate) fn resume_legacy_measurements(&mut self, now_ms: u64) -> bool {
+        let mut changed = false;
+        for coverage in self.0.values_mut() {
+            if *coverage == Coverage::Mixed {
+                // Never attribute a quota drop spanning the disabled period to Relay.
+                *coverage = Coverage::RelayOnlySince(now_ms);
+                changed = true;
+            }
         }
-        self.0.insert(
-            ledger,
-            if mixed {
-                Coverage::Mixed
-            } else {
-                Coverage::RelayOnlySince(now_ms)
-            },
-        );
-        true
+        changed
     }
 }
 
@@ -47,25 +44,22 @@ mod tests {
     use crate::local_pool::models::GatewaySettings;
 
     #[test]
-    fn weekly_capacity_preference_survives_settings_reload() {
-        let mut settings = GatewaySettings::default();
-        let missing = serde_json::to_value(&settings).unwrap();
-        assert!(missing.get("weeklyCapacityCoverage").is_none());
-        let coverage = &mut settings.weekly_capacity_coverage;
-        assert_eq!(coverage.relay_only_since("a"), Some(0));
-        assert!(coverage.set_mixed("a".into(), true, 10));
-        let mut loaded: GatewaySettings =
-            serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+    fn weekly_capacity_resumes_legacy_measurements_only_once() {
+        let mut saved = serde_json::to_value(GatewaySettings::default()).unwrap();
+        assert!(saved.get("weeklyCapacityCoverage").is_none());
+        saved["weeklyCapacityCoverage"] = serde_json::json!({
+            "a": "mixed", "b": {"relay_only_since": 10}, "c": "mixed"
+        });
+        let mut loaded: GatewaySettings = serde_json::from_value(saved).unwrap();
         let coverage = &mut loaded.weekly_capacity_coverage;
-        assert_eq!(coverage.relay_only_since("a"), None);
-        assert_eq!(coverage.relay_only_since("b"), Some(0));
-        assert!(coverage.set_mixed("a".into(), false, 20));
-        assert!(!coverage.set_mixed("a".into(), false, 30));
-        let resumed: GatewaySettings =
+        assert!(coverage.resume_legacy_measurements(20));
+        let mut resumed: GatewaySettings =
             serde_json::from_value(serde_json::to_value(loaded).unwrap()).unwrap();
-        assert_eq!(
-            resumed.weekly_capacity_coverage.relay_only_since("a"),
-            Some(20)
-        );
+        let coverage = &mut resumed.weekly_capacity_coverage;
+        assert!(!coverage.resume_legacy_measurements(30));
+        assert_eq!(coverage.relay_only_since("a"), Some(20));
+        assert_eq!(coverage.relay_only_since("b"), Some(10));
+        assert_eq!(coverage.relay_only_since("c"), Some(20));
+        assert_eq!(coverage.relay_only_since("other"), Some(0));
     }
 }

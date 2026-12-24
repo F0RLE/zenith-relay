@@ -1,7 +1,7 @@
 use super::{LocalPoolStore, RecordUpdate};
 use crate::local_pool::{
     error::{LocalPoolError, Result},
-    models::{AutomationRecords, GatewaySettings, LocalAccountRecord, ProviderSourceRecord},
+    models::{AutomationRecords, GatewaySettings},
 };
 use zenith_relay_core::{
     normalize_image_base_model, normalize_model_context_policies, normalize_model_ids,
@@ -11,27 +11,16 @@ use zenith_relay_core::{
 
 impl LocalPoolStore {
     pub fn replace_gateway(&mut self, gateway: GatewaySettings) -> Result<()> {
-        let gateway = normalize_gateway_settings(gateway)?;
+        let mut gateway = normalize_gateway_settings(gateway)?;
+        // Settings edits can originate from a snapshot taken before an import.
+        // Only inventory/route transactions may replace local card bindings.
+        gateway.account_cards = self.gateway.account_cards.clone();
         if gateway == self.gateway {
             return Ok(());
         }
         gateway.validate().map_err(LocalPoolError::invalid_state)?;
         self.commit_record_update(RecordUpdate {
             gateway: Some(gateway),
-            ..Default::default()
-        })
-    }
-
-    pub fn replace_pool_configuration(
-        &mut self,
-        gateway: GatewaySettings,
-        sources: Vec<ProviderSourceRecord>,
-        accounts: Vec<LocalAccountRecord>,
-    ) -> Result<()> {
-        self.replace_inventory(RecordUpdate {
-            gateway: Some(normalize_gateway_settings(gateway)?),
-            sources: Some(sources),
-            accounts: Some(accounts),
             ..Default::default()
         })
     }
@@ -46,7 +35,7 @@ impl LocalPoolStore {
         let trashed_ids = self
             .account_trash
             .iter()
-            .map(|entry| entry.record.account.id.clone())
+            .map(|entry| entry.trash_id.clone())
             .collect::<Vec<_>>();
         if !trashed_ids.is_empty() {
             self.purge_trashed_accounts(&trashed_ids)?;

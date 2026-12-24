@@ -311,12 +311,6 @@ fn usage_read_migration_preserves_history_and_consolidates_indexes() {
         }
         let indexes_before = {
             let connection = database.connection.lock().unwrap();
-            connection.execute_batch(
-                "DROP INDEX request_attempts_account_usage_reads; DROP INDEX request_logs_account_usage_reads;
-                 CREATE INDEX request_attempts_account_created ON request_attempts(account_id, created_at);
-                 CREATE INDEX request_logs_account_created_idx ON request_logs(account_id, created_at);
-                 DELETE FROM request_attempts WHERE request_id = 'upgrade-1';",
-            ).unwrap();
             if version == 41 {
                 connection.execute_batch(
                     "DROP INDEX request_attempts_usage_reads; DROP INDEX request_logs_usage_reads;
@@ -325,9 +319,14 @@ fn usage_read_migration_preserves_history_and_consolidates_indexes() {
                 ).unwrap();
                 connection.execute_batch(MIGRATION_039).unwrap();
             }
-            connection
-                .pragma_update(None, "user_version", version)
-                .unwrap();
+            downgrade_seeded_fixture(
+                &connection,
+                version,
+                "DROP INDEX request_attempts_account_usage_reads; DROP INDEX request_logs_account_usage_reads;
+                 CREATE INDEX request_attempts_account_created ON request_attempts(account_id, created_at);
+                 CREATE INDEX request_logs_account_created_idx ON request_logs(account_id, created_at);
+                 DELETE FROM request_attempts WHERE request_id = 'upgrade-1';",
+            );
             index_count(&connection)
         };
         let before = database.usage_page(&UsageQuery::default()).unwrap();

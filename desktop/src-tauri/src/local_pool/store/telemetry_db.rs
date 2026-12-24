@@ -32,6 +32,7 @@ mod state;
 mod support;
 mod usage;
 mod weekly_capacity;
+mod writer;
 
 #[cfg(test)]
 pub(in crate::local_pool) use tests::record_test_weekly_send;
@@ -46,6 +47,7 @@ type SourcePriceOverrides = BTreeMap<String, BTreeMap<String, ApiModelPriceOverr
 
 pub struct TelemetryDb {
     connection: Mutex<Connection>,
+    active_writer: std::sync::atomic::AtomicU8,
     report_connection: Option<Mutex<Connection>>,
     usage_revision: AtomicU64,
     api_equivalent_cache: Mutex<Option<CachedUsageEquivalents>>,
@@ -198,6 +200,8 @@ pub struct UsageLog {
     pub success: bool,
     pub http_status: u16,
     pub error_category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category_recovery: Option<zenith_relay_core::usage::RequestRecovery>,
     pub error_origin: Option<ErrorOrigin>,
     pub upstream_error: Option<zenith_relay_core::usage::UpstreamErrorDetails>,
     pub image_usage: Option<zenith_relay_core::usage::ImageUsage>,
@@ -205,6 +209,8 @@ pub struct UsageLog {
     pub latency_ms: u64,
     pub ttft_ms: Option<u64>,
     pub generation_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_output_speed: Option<f64>,
     pub input_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
     pub cache_write_input_tokens: Option<u64>,

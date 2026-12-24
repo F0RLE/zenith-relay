@@ -261,6 +261,57 @@ fn failed_purge_rolls_back_state_and_attempt_deletion() {
 }
 
 #[test]
+#[ignore = "compare individual, split and joint affinity writes on synthetic turns"]
+fn measure_affinity_turn_writes() {
+    let root = crate::files::test_temp_root("relay-affinity-writes");
+    let database = TelemetryDb::open(&root.join("usage.sqlite")).unwrap();
+    let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+    for turn in 0..32 {
+        for mode in [turn % 3, (turn + 1) % 3, (turn + 2) % 3] {
+            let mut bindings = ["call", "item", "response"]
+                .into_iter()
+                .flat_map(|kind| {
+                    ["", "route:"].map(|prefix| ResponseAffinityBinding {
+                        key: format!("{prefix}{mode}-{turn}-{kind}"),
+                        candidate_id: "synthetic".into(),
+                        expires_at_ms: 200,
+                    })
+                })
+                .collect::<Vec<_>>();
+            bindings.push(ResponseAffinityBinding {
+                key: format!("cache:{mode}-{turn}"),
+                candidate_id: "synthetic".into(),
+                expires_at_ms: 200,
+            });
+            let start = Instant::now();
+            if mode == 0 {
+                for binding in &bindings {
+                    database.upsert_affinity(binding, 100).unwrap();
+                }
+            } else if mode == 1 {
+                database.upsert_affinity(&bindings[6], 100).unwrap();
+                database.upsert_affinities(&bindings[..6], 100).unwrap();
+            } else {
+                database.upsert_affinities(&bindings, 100).unwrap();
+            }
+            if turn > 0 {
+                samples[mode].push(start.elapsed());
+            }
+        }
+    }
+    assert_eq!(database.affinity_bindings(100).unwrap().len(), 32 * 3 * 7);
+    for (label, mut times) in ["individual", "split", "joint"].into_iter().zip(samples) {
+        times.sort_unstable();
+        eprintln!(
+            "{label}: seven rows, p50 {:?}, p95 {:?}",
+            times[15], times[29]
+        );
+    }
+    drop(database);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 #[ignore = "synthetic durable write timing; same workload/profile for before-after comparison"]
 fn measure_usage_record_writes() {
     let mut events = Vec::new();

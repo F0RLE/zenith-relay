@@ -13,6 +13,8 @@ pub(super) fn usage_totals_from_row(
 pub(in crate::local_pool::store::telemetry_db) fn usage_log_from_row(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<UsageLog> {
+    let success = row.get(12)?;
+    let error_category: Option<String> = row.get(14)?;
     let latency_ms: i64 = row.get(15)?;
     let ttft_ms: Option<i64> = row.get(16)?;
     let generation_ms: Option<i64> = row.get(17)?;
@@ -37,7 +39,7 @@ pub(in crate::local_pool::store::telemetry_db) fn usage_log_from_row(
     let effective_reasoning_effort: Option<String> = row.get(30)?;
     let cache_write_ttl: Option<String> = row.get(31)?;
     let client_context_id: Option<String> = row.get(32)?;
-    Ok(UsageLog {
+    let mut log = UsageLog {
         id: row.get(0)?,
         created_at: row.get(1)?,
         request_id: row.get(2)?,
@@ -63,9 +65,13 @@ pub(in crate::local_pool::store::telemetry_db) fn usage_log_from_row(
         applied_service_tier: applied_service_tier
             .as_deref()
             .and_then(zenith_relay_core::normalize_observed_service_tier),
-        success: row.get(12)?,
+        success,
         http_status: row.get(13)?,
-        error_category: row.get(14)?,
+        category_recovery: error_category
+            .as_deref()
+            .filter(|_| !success)
+            .and_then(zenith_relay_core::usage::RequestRecovery::for_category),
+        error_category,
         error_origin: error_origin
             .as_deref()
             .and_then(|error_origin_text| error_origin_text.parse().ok()),
@@ -83,6 +89,7 @@ pub(in crate::local_pool::store::telemetry_db) fn usage_log_from_row(
         latency_ms: rust_u64(latency_ms),
         ttft_ms: optional_u64(ttft_ms),
         generation_ms: optional_u64(generation_ms),
+        text_output_speed: None,
         input_tokens: optional_u64(input_tokens),
         cached_input_tokens: optional_u64(cached_input_tokens),
         cache_write_input_tokens: optional_u64(cache_write_input_tokens),
@@ -94,7 +101,9 @@ pub(in crate::local_pool::store::telemetry_db) fn usage_log_from_row(
         total_tokens: optional_u64(total_tokens),
         api_equivalent: ApiEquivalentSummary::default(),
         api_equivalent_breakdown: Default::default(),
-    })
+    };
+    log.text_output_speed = super::totals::text_output_speed(&log);
+    Ok(log)
 }
 
 fn normalize_wire_api(stored_wire_api: String) -> String {

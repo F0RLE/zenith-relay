@@ -1,5 +1,6 @@
 use super::super::usage::RollupTokenSample;
 use super::*;
+use zenith_relay_core::usage::UsageContextBand;
 use zenith_relay_core::usage::split_reported_cache_write_tokens;
 
 // Use one order for SQLite projections, conflict keys and bound delta values.
@@ -7,6 +8,7 @@ macro_rules! define_candidate_rollup {
     (
         keys: $first_key:ident $(, $key:ident)*;
         counters: $first_counter:ident $(, $counter:ident)* $(,)?;
+        windows: $($window:ident),+;
     ) => {
         #[derive(Clone, Default, PartialEq, Eq)]
         pub(in crate::local_pool::store::telemetry_db) struct UsageAggregate {
@@ -14,6 +16,8 @@ macro_rules! define_candidate_rollup {
             $($key: String,)*
             $first_counter: i64,
             $($counter: i64,)*
+            $($window: i64,)+
+            legacy_schema: bool,
             image: Option<zenith_relay_core::usage::ImageUsage>,
         }
 
@@ -23,10 +27,12 @@ macro_rules! define_candidate_rollup {
         const CANDIDATE_ROLLUP_COLUMNS_SQL: &str = concat!(
             stringify!($first_key), $(", ", stringify!($key),)*
             ", ", stringify!($first_counter), $(", ", stringify!($counter),)*
+            $(", ", stringify!($window),)+
         );
         const ROLLUP_ADDITIONS_SQL: &str = concat!(
             define_candidate_rollup!(@add $first_counter),
             $(", ", define_candidate_rollup!(@add $counter),)*
+            $(", ", define_candidate_rollup!(@add $window),)+
         );
         const MATCH_PENDING_SQL: &str = concat!(
             define_candidate_rollup!(@match_pending $first_key),
@@ -35,11 +41,12 @@ macro_rules! define_candidate_rollup {
         const MERGE_PENDING_SQL: &str = concat!(
             define_candidate_rollup!(@merge_pending $first_counter),
             $(", ", define_candidate_rollup!(@merge_pending $counter),)*
+            $(", ", define_candidate_rollup!(@merge_pending $window),)+
         );
         const ROLLUP_VALUES_SQL: &str = concat!(
             "VALUES (?", $(define_candidate_rollup!(@slot $key),)*
             define_candidate_rollup!(@slot $first_counter),
-            $(define_candidate_rollup!(@slot $counter),)* ")",
+            $(define_candidate_rollup!(@slot $counter),)* $(define_candidate_rollup!(@slot $window),)+ ")",
         );
 
         impl UsageAggregate {
@@ -48,6 +55,20 @@ macro_rules! define_candidate_rollup {
                 transaction: &Transaction<'_>,
                 multiplier: i64,
             ) -> rusqlite::Result<usize> {
+                // Migrations 032–047 replay deltas before the new columns exist.
+                if self.legacy_schema {
+                    static LEGACY: LazyLock<String> = LazyLock::new(|| format!(
+                        "INSERT INTO usage_candidate_rollups({ROLLUP_KEYS_SQL}, {columns}) VALUES (?, {slots})
+                         ON CONFLICT({ROLLUP_KEYS_SQL}) DO UPDATE SET {updates}",
+                        columns = concat!(stringify!($first_counter), $(", ", stringify!($counter),)*),
+                        slots = concat!("?", $(define_candidate_rollup!(@slot $key),)* $(define_candidate_rollup!(@slot $counter),)*),
+                        updates = concat!(define_candidate_rollup!(@add $first_counter), $(", ", define_candidate_rollup!(@add $counter),)*),
+                    ));
+                    return transaction.prepare_cached(&LEGACY)?.execute(params![
+                        &self.$first_key, $(&self.$key,)*
+                        self.$first_counter * multiplier, $(self.$counter * multiplier,)*
+                    ]);
+                }
                 static UPSERT: LazyLock<String> =
                     LazyLock::new(|| candidate_rollup_upsert_sql(ROLLUP_VALUES_SQL));
                 transaction.prepare_cached(&UPSERT)?.execute(params![
@@ -55,6 +76,7 @@ macro_rules! define_candidate_rollup {
                     $(&self.$key,)*
                     self.$first_counter * multiplier,
                     $(self.$counter * multiplier,)*
+                    $(self.$window * multiplier,)+
                 ])
             }
         }
@@ -81,6 +103,7 @@ define_candidate_rollup!(
         cache_write_5m_tokens, cache_write_1h_tokens, unknown_cache_write_tokens,
         output_tokens, total_tokens, input_samples, cached_input_samples, cache_write_input_samples,
         output_samples, total_samples;
+    windows: cache_write_30m_tokens, cache_write_12h_tokens;
 );
 
 impl UsageAggregate {
@@ -107,7 +130,15 @@ impl UsageAggregate {
             ..Default::default()
         }
         .with_aggregate_rates(&self.price_class, &self.context_band);
-        let parts = zenith_relay_core::usage::image_price_components(&self.model, usage, image);
+        let mut parts = zenith_relay_core::usage::image_price_components(&self.model, usage, image);
+        if self.legacy_schema {
+            for part in &mut parts {
+                part.context_band = UsageContextBand::from_label(&part.context_band)
+                    .legacy()
+                    .as_label()
+                    .to_owned();
+            }
+        }
         super::super::image_pricing::apply_delta(
             transaction,
             &self.candidate_kind,
@@ -181,7 +212,47 @@ impl UsageAggregate {
         row: &rusqlite::Row<'_>,
         offset: usize,
     ) -> rusqlite::Result<Self> {
-        Self::from_row_with_tokens(row, offset).map(|(aggregate, _)| aggregate)
+        let (mut aggregate, _) = Self::from_row_with_tokens(row, offset)?;
+        aggregate.legacy_schema = true;
+        aggregate.context_band = UsageContextBand::from_label(&aggregate.context_band)
+            .legacy()
+            .as_label()
+            .to_owned();
+        aggregate.unknown_cache_write_tokens +=
+            aggregate.cache_write_30m_tokens + aggregate.cache_write_12h_tokens;
+        Ok(aggregate)
+    }
+
+    /// Move only known, retained boundary rows. Image subrequests have their
+    /// own input size; their old keys may differ from the enclosing request.
+    pub(in crate::local_pool::store::telemetry_db) fn split_exact_context(
+        transaction: &Transaction<'_>,
+        row: &rusqlite::Row<'_>,
+    ) -> Result<()> {
+        let (mut current, _) = Self::from_row_with_tokens(row, 0).map_err(db_error)?;
+        let band = UsageContextBand::from_label(&current.context_band);
+        if band.legacy() != band {
+            let previous = current.clone().with_context_band(band.legacy().as_label());
+            previous
+                .apply_scalar_delta(transaction, -1)
+                .map_err(db_error)?;
+            current
+                .apply_scalar_delta(transaction, 1)
+                .map_err(db_error)?;
+        }
+        current.image = row
+            .get::<_, Option<String>>(10)
+            .map_err(db_error)?
+            .and_then(|raw| serde_json::from_str(&raw).ok());
+        let svg = current.image.as_ref().and_then(|v| v.svg_usage.as_ref());
+        let band = UsageContextBand::from_input_tokens(svg.and_then(|v| v.input_tokens));
+        if band.legacy() != band {
+            current.legacy_schema = true;
+            current.apply_image_delta(transaction, -1)?;
+            current.legacy_schema = false;
+            current.apply_image_delta(transaction, 1)?;
+        }
+        Ok(())
     }
 
     pub(super) fn from_row_with_tokens(
@@ -229,6 +300,8 @@ impl UsageAggregate {
         let [
             cache_write_5m_tokens,
             cache_write_1h_tokens,
+            cache_write_30m_tokens,
+            cache_write_12h_tokens,
             unknown_cache_write_tokens,
         ] = split_reported_cache_write_tokens(cache_write_ttl, tokens.cache_write_input)
             .map(stored_tokens);
@@ -252,6 +325,8 @@ impl UsageAggregate {
             cache_write_input_samples: i64::from(tokens.cache_write_input.is_some()),
             cache_write_5m_tokens,
             cache_write_1h_tokens,
+            cache_write_30m_tokens,
+            cache_write_12h_tokens,
             unknown_cache_write_tokens,
             output_tokens: stored_tokens(tokens.output),
             output_samples: i64::from(tokens.output.is_some()),

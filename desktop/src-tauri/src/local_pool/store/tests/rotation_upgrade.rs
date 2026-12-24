@@ -11,7 +11,9 @@ use zenith_relay_core::{
 fn legacy_policy() -> PoolRoutingPolicy {
     PoolRoutingPolicy {
         version: 1,
+        supply: Default::default(),
         mode: PoolRoutingMode::Smart,
+        conservative: false,
         members: Vec::new(),
     }
 }
@@ -36,12 +38,14 @@ async fn snapshot_rotation_uses_the_same_configured_inventory_as_startup() {
             id: selected.into(),
             weight: 2,
             max_concurrency: 0,
+            requests_per_minute: 0,
         },
         PoolRoutingMember {
             kind: PoolMemberKind::Account,
             id: selected.into(),
             weight: 7,
             max_concurrency: 3,
+            requests_per_minute: 0,
         },
     ];
     let mut legacy = store.gateway().clone();
@@ -52,7 +56,9 @@ async fn snapshot_rotation_uses_the_same_configured_inventory_as_startup() {
     }];
     legacy.pool_routing = Some(PoolRoutingPolicy {
         version: 2,
+        supply: Default::default(),
         mode: PoolRoutingMode::RoundRobin,
+        conservative: false,
         members: members.clone(),
     });
     // Both legacy records still have inPool set; the group selects only one.
@@ -94,7 +100,9 @@ fn version_two_rotation_upgrades_safely_on_reopen() {
     gateway.max_retry_candidates = 7;
     gateway.pool_routing = Some(PoolRoutingPolicy {
         version: 2,
+        supply: Default::default(),
         mode: PoolRoutingMode::RoundRobin,
+        conservative: false,
         members: Vec::new(),
     });
     store.replace_gateway(gateway).unwrap();

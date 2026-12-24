@@ -24,6 +24,60 @@ fn source(base_url: &str) -> ProviderSourceRecord {
     .unwrap()
 }
 
+#[tokio::test]
+async fn automatic_partner_refresh_uses_only_registered_counters() {
+    use zenith_relay_core::providers::{keys::KeyAccess, partner::Provider};
+    const ISOLATED: &str = "RELAY_TEST_PARTNER_COUNTERS";
+    if std::env::var_os(ISOLATED).is_none() {
+        crate::tests::run_isolated_test(
+            concat!(
+                module_path!(),
+                "::automatic_partner_refresh_uses_only_registered_counters"
+            ),
+            |cmd| {
+                cmd.env(ISOLATED, "yes")
+                    .env_remove("RELAY_AUTH")
+                    .env_remove("RELAY_PARTNER_OAUTH")
+                    .env("RELAY_GOOGLE_ULTRA_CLIENT_SECRET", "fixture")
+                    .env("RELAY_GOOGLE_ULTRA_CLIENT_VERSION", "fixture-version")
+                    .env("RELAY_ANTIGRAVITY_CLIENT_SECRET", "fixture");
+            },
+        )
+        .await;
+        return;
+    }
+    let state = state();
+    state.set_background_session_active(true);
+    for provider in Provider::ALL {
+        let route = provider.route().unwrap();
+        let mut row = source(route.base_url);
+        row.key_access = Some(KeyAccess {
+            connector: route.connector,
+            grant_expires_at_ms: Some(zenith_relay_core::unix_time_ms() + 600_000),
+            extra_usage_disabled: true,
+            reserve_basis_points: 0,
+        });
+        let refresh = |row: &ProviderSourceRecord| {
+            can_refresh_automatically(&state, row, RefreshKind::Balance)
+        };
+        assert!(!refresh(&row));
+        row.enabled = true;
+        assert_eq!(
+            refresh(&row),
+            matches!(
+                provider,
+                Provider::KimiAi
+                    | Provider::KimiCom
+                    | Provider::Antigravity
+                    | Provider::GoogleUltra
+                    | Provider::Devin
+            ),
+            "{provider:?}"
+        );
+    }
+    cleanup(state).await;
+}
+
 async fn serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -64,11 +118,8 @@ fn source_model_refresh_reports_unique_committed_changes_without_credentials() {
     previous.models = vec!["old".into(), "keep".into(), "keep".into()];
     let mut updated = previous.clone();
     updated.models = vec!["keep".into(), "new".into(), "new".into()];
-    let result = SourceCatalogRefresh::new(
-        &previous.models,
-        &updated,
-        SourceCatalogRefreshStatus::Partial,
-    );
+    let result =
+        SourceCatalogRefresh::new(&previous.models, &updated, SourceCatalogStatus::Partial);
     assert_eq!(result.added_models, 1);
     assert_eq!(result.removed_models, 1);
     assert_eq!(
@@ -77,11 +128,8 @@ fn source_model_refresh_reports_unique_committed_changes_without_credentials() {
             "sourceId": "synthetic-source", "status": "partial", "addedModels": 1, "removedModels": 1
         })
     );
-    let unchanged = SourceCatalogRefresh::new(
-        &previous.models,
-        &previous,
-        SourceCatalogRefreshStatus::Manual,
-    );
+    let unchanged =
+        SourceCatalogRefresh::new(&previous.models, &previous, SourceCatalogStatus::Manual);
     assert_eq!(unchanged.added_models, 0);
     assert_eq!(unchanged.removed_models, 0);
 }
@@ -470,14 +518,22 @@ async fn partial_catalog_refresh_preserves_failed_history_and_recovers_on_a_vali
     let refresh = request_model_refresh(&state, &source.id, true)
         .await
         .unwrap();
-    assert_eq!(refresh.status, SourceCatalogRefreshStatus::Partial);
+    assert_eq!(refresh.status, SourceCatalogStatus::Partial);
     assert_eq!(refresh.added_models, 1);
     assert_eq!(refresh.removed_models, 1);
     let partial = state.store().unwrap().source(&source.id).unwrap().clone();
     assert_eq!(partial.models, ["new-responses", "old-messages"]);
     assert_eq!(partial.protocol_bindings.len(), 2);
     assert_eq!(partial.last_test_status.as_deref(), Some("error"));
-    assert!(partial.last_error.as_ref().unwrap().contains("403"));
+    assert_eq!(partial.last_error.as_deref(), Some("models_forbidden"));
+    assert_eq!(partial.effective_catalog_issue(), refresh.catalog_issue);
+    assert_eq!(
+        serde_json::to_value(&refresh).unwrap()["catalogIssue"],
+        json!({"status":403,"protocol":"messages","partial":true,"code":"models_forbidden"})
+    );
+    let stored = serde_json::to_vec(&partial).unwrap();
+    let reopened: ProviderSourceRecord = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(reopened.effective_catalog_issue(), refresh.catalog_issue);
     assert_eq!(
         partial.detected_model_prices["old-messages"].input_micro_usd_per_million,
         11
@@ -501,13 +557,15 @@ async fn partial_catalog_refresh_preserves_failed_history_and_recovers_on_a_vali
     let refresh = request_model_refresh(&state, &source.id, true)
         .await
         .unwrap();
-    assert_eq!(refresh.status, SourceCatalogRefreshStatus::Complete);
+    assert_eq!(refresh.status, SourceCatalogStatus::Complete);
     assert_eq!(refresh.added_models, 0);
     assert_eq!(refresh.removed_models, 1);
     let recovered = state.store().unwrap().source(&source.id).unwrap().clone();
     assert_eq!(recovered.models, ["new-responses"]);
     assert_eq!(recovered.last_test_status.as_deref(), Some("ok"));
     assert!(recovered.last_error.is_none());
+    assert!(recovered.effective_catalog_issue().is_none());
+    assert!(refresh.catalog_issue.is_none());
     assert!(!recovered.detected_model_prices.contains_key("old-messages"));
     assert!(
         recovered
@@ -853,7 +911,7 @@ async fn manual_catalog_is_checked_after_waiting_for_the_configuration_owner() {
         .unwrap();
     drop(guard);
     let refresh = reader.await.unwrap();
-    assert_eq!(refresh.status, SourceCatalogRefreshStatus::Manual);
+    assert_eq!(refresh.status, SourceCatalogStatus::Manual);
     assert_eq!((refresh.added_models, refresh.removed_models), (0, 0));
     assert_eq!(state.store().unwrap().source(&source.id), Some(&source));
     let (_, fence) = state

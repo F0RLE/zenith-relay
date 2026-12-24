@@ -15,6 +15,11 @@ pub(super) fn cache_context(context: &CacheContextDiagnostics) -> Value {
 
 pub(super) fn document(transport: &TransportDiagnostics) -> Value {
     let mut value = serde_json::to_value(transport).expect("typed transport diagnostics serialize");
+    // Local joins only. A stable tag must not link separate support exports.
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("conversationTag");
+        fields.remove("processEpoch");
+    }
     value["codexServerTimingAvailability"] = json!(if transport.codex_server_timing.is_some() {
         "reported"
     } else if transport.upstream == zenith_relay_core::UsageTransport::Http {
@@ -27,6 +32,7 @@ pub(super) fn document(transport: &TransportDiagnostics) -> Value {
         [
             preparation.body_ms,
             preparation.catalog_ms,
+            preparation.cache_context_ms,
             preparation.serialization_ms,
             preparation.attachments_ms,
             preparation.context_accounting_ms,

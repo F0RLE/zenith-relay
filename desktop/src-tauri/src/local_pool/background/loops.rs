@@ -1,8 +1,14 @@
-use super::super::{accounts::quota_refresh::refresh_account_models_once, state::DesktopState};
-use std::collections::BTreeSet;
+use super::super::{
+    accounts::quota_refresh::refresh_account_models_once,
+    runtime::queue_active_client_catalog_refresh, state::DesktopState,
+};
+use std::{collections::BTreeSet, fmt::Display, sync::Arc};
 use tauri::{AppHandle, Emitter, Manager};
 use zenith_relay_core::{
-    pricing::pricing_refresh_delay,
+    model_metadata::ModelMetadataCatalogLoader,
+    pricing::{
+        CatalogRefreshDeadline, CatalogRefreshOutcome, PricingCatalogLoader, pricing_refresh_delay,
+    },
     providers::chatgpt::{
         CODEX_RELEASE_REFRESH_INTERVAL, configure_codex_client_version,
         refresh_codex_client_release,
@@ -64,8 +70,7 @@ pub(super) async fn usage_maintenance_loop(app: AppHandle) {
                 next_database_run = std::time::Instant::now() + delay;
                 observed_revision = Some(revision);
                 if removed > 0 {
-                    let _ = app.emit("zenith-usage-recorded", ());
-                    let _ = app.emit("zenith-state-changed", ());
+                    notify_usage_and_state_changed(&app);
                 }
                 continue;
             }
@@ -91,74 +96,85 @@ pub(super) async fn usage_maintenance_loop(app: AppHandle) {
     }
 }
 
-pub(super) async fn model_metadata_loop(app: AppHandle) {
+pub(super) fn start_catalog_refresh(app: &AppHandle) {
+    let _pricing_worker = tauri::async_runtime::spawn(catalog_refresh_loop(
+        app.clone(),
+        "background-pricing",
+        DesktopState::pricing_loader,
+        PricingCatalogLoader::next_refresh_deadline,
+        |loader| async move { loader.wait_for_schedule_change().await },
+        |loader| async move { loader.refresh(false).await },
+    ));
+    let state = app.state::<DesktopState>().inner().clone();
+    let _metadata_worker = tauri::async_runtime::spawn(catalog_refresh_loop(
+        app.clone(),
+        "background-model-metadata",
+        DesktopState::model_metadata_loader,
+        ModelMetadataCatalogLoader::next_refresh_deadline,
+        |loader| async move { loader.wait_for_schedule_change().await },
+        move |loader| {
+            let state = state.clone();
+            async move {
+                // A stale-source transition can publish a new revision even
+                // if the fetch failed. Status-only refreshes need no rewrite.
+                let before = loader.snapshot().revision.clone();
+                let result = loader.refresh(false).await;
+                if loader.snapshot().revision != before {
+                    queue_active_client_catalog_refresh(&state);
+                }
+                result
+            }
+        },
+    ));
+}
+
+async fn catalog_refresh_loop<L, W, R, E>(
+    app: AppHandle,
+    diagnostic: &'static str,
+    loader_from_state: fn(&DesktopState) -> Arc<L>,
+    deadline: fn(&L, u64) -> CatalogRefreshDeadline,
+    wait_for_schedule_change: impl Fn(Arc<L>) -> W,
+    refresh: impl Fn(Arc<L>) -> R,
+) where
+    W: Future<Output = ()>,
+    R: Future<Output = Result<CatalogRefreshOutcome, E>>,
+    E: Display,
+{
     let instance_id = app
         .state::<DesktopState>()
         .root
         .to_string_lossy()
         .into_owned();
     loop {
-        let loader = app.state::<DesktopState>().model_metadata_loader();
+        let loader = loader_from_state(&app.state::<DesktopState>());
         let now_ms = current_time_ms();
-        let delay =
-            pricing_refresh_delay(&instance_id, loader.next_refresh_deadline(now_ms), now_ms);
+        let delay = pricing_refresh_delay(&instance_id, deadline(&loader, now_ms), now_ms);
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
-            _ = loader.wait_for_schedule_change() => continue,
+            _ = wait_for_schedule_change(loader) => continue,
         }
-        let loader = app.state::<DesktopState>().model_metadata_loader();
-        if loader.refresh_due(current_time_ms()) {
-            if let Err(error) = loader.refresh(false).await {
-                crate::diagnostics::record_error(
-                    "background-model-metadata",
-                    Some("refresh_failed"),
-                    &error.to_string(),
-                    &[],
-                );
-            }
-            // Reference metadata participates in historical pricing, unlike
-            // ordinary account/quota state changes.
-            let _ = app.emit("zenith-usage-recorded", ());
-            let _ = app.emit("zenith-state-changed", ());
+
+        let loader = loader_from_state(&app.state::<DesktopState>());
+        let now_ms = current_time_ms();
+        if deadline(&loader, now_ms).at_ms > now_ms {
+            continue;
         }
+        if let Err(error) = refresh(loader).await {
+            crate::diagnostics::record_error(
+                diagnostic,
+                Some("refresh_failed"),
+                &error.to_string(),
+                &[],
+            );
+        }
+        // Both catalogs affect usage pricing, and failures still change status.
+        notify_usage_and_state_changed(&app);
     }
 }
 
-pub(super) async fn pricing_loop(app: AppHandle) {
-    let instance_id = app
-        .state::<DesktopState>()
-        .root
-        .to_string_lossy()
-        .into_owned();
-    loop {
-        let state = app.state::<DesktopState>();
-        let loader = state.pricing_loader();
-        let now_ms = current_time_ms();
-        let deadline = loader.next_refresh_deadline(now_ms);
-        let delay = pricing_refresh_delay(&instance_id, deadline, now_ms);
-        tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
-            _ = loader.wait_for_schedule_change() => continue,
-        }
-
-        let state = app.state::<DesktopState>();
-        let loader = state.pricing_loader();
-        if loader.refresh_due(current_time_ms()) {
-            if let Err(error) = loader.refresh(false).await {
-                crate::diagnostics::record_error(
-                    "background-pricing",
-                    Some("refresh_failed"),
-                    &error.to_string(),
-                    &[],
-                );
-            }
-            // Refresh failures update the catalog status too. Notify the UI
-            // for every attempt so snapshot consumers can recalculate derived
-            // pricing data without waiting for another background event.
-            let _ = app.emit("zenith-usage-recorded", ());
-            let _ = app.emit("zenith-state-changed", ());
-        }
-    }
+fn notify_usage_and_state_changed(app: &AppHandle) {
+    let _ = app.emit("zenith-usage-recorded", ());
+    let _ = app.emit("zenith-state-changed", ());
 }
 
 /// Start a one-shot model discovery for accounts that have just become local

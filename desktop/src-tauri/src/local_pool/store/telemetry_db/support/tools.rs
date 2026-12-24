@@ -1,14 +1,20 @@
 use serde_json::{Value, json};
 use zenith_relay_core::ToolUseDiagnostics;
+use zenith_relay_core::usage::ToolCatalogRepresentation;
 
 pub(super) fn document(tools: &ToolUseDiagnostics) -> Value {
+    // Older rows only identify BPS when they retain its catalog-specific fields.
     let catalog = tools.basis_points_catalog.as_ref().map(|catalog| json!({
-        "representation": "prompt_text_not_native_tools_array",
+        "representation": catalog.representation.or_else(|| {
+            (catalog.selection_reason.is_some() || catalog.relay_tool_instruction_bytes.is_some())
+                .then_some(ToolCatalogRepresentation::PromptTextNotNativeToolsArray)
+        }),
         "mode": (["full", "compact", "discovery"].contains(&catalog.mode.as_str()).then_some(catalog.mode.as_str())),
         "selectionReason": catalog.selection_reason,
         "relayToolInstructionBytes": catalog.relay_tool_instruction_bytes,
         "fullSchemaBytes": catalog.full_schema_bytes, "renderedSchemaBytes": catalog.rendered_schema_bytes,
         "catalogPromptBytes": catalog.catalog_prompt_bytes, "loadedToolCount": catalog.loaded_tool_count,
+        "lookup": catalog.lookup,
         "discoveryRounds": catalog.discovery_rounds, "discoveryLatencyMs": catalog.discovery_latency_ms,
         "discoveryInputTokens": catalog.discovery_input_tokens, "discoveryOutputTokens": catalog.discovery_output_tokens,
     }));

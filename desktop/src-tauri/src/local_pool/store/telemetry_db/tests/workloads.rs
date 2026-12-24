@@ -132,6 +132,65 @@ fn workload_reports_partition_all_sends_without_hiding_background_consumption() 
 }
 
 #[test]
+fn retained_workload_markers_match_exactly_and_unknowns_stay_conversations() {
+    use UsageWorkload::{Background, Conversation, Memory};
+    use std::collections::BTreeSet;
+
+    let database = TelemetryDb::open(Path::new(":memory:")).unwrap();
+    let cases = [
+        (None, Conversation),
+        (Some(""), Conversation),
+        (Some("codex_memory_extraction_extra"), Conversation),
+        (Some("Codex_Wake"), Conversation),
+        (Some("codex_memory_extraction"), Memory),
+        (Some("codex_memory_consolidation"), Memory),
+        (Some("codex_background_blocked_memory_extraction"), Memory),
+        (
+            Some("codex_background_blocked_memory_consolidation"),
+            Memory,
+        ),
+        (Some("codex_activity_summary"), Background),
+        (Some("codex_task_title"), Background),
+        (Some("codex_wake"), Background),
+        (
+            Some("codex_background_blocked_activity_summary"),
+            Background,
+        ),
+        (Some("codex_background_blocked_task_title"), Background),
+        (Some("codex_background_blocked_wake"), Background),
+    ];
+    for (index, (marker, _)) in cases.iter().enumerate() {
+        let mut event = aggregate_test_event(&format!("fixture-{index}"), 1, 1, 0, None, 0);
+        event.error_category = marker.map(str::to_owned);
+        database.record(&event).unwrap();
+    }
+    for workload in [Conversation, Memory, Background] {
+        let page = database
+            .usage_page(&UsageQuery {
+                workload: Some(workload),
+                request_id_query: Some("fixture-".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let expected = cases
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, scope))| *scope == workload)
+            .map(|(index, _)| format!("fixture-{index}"))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(page.totals.requests, expected.len() as u64);
+        assert_eq!(page.total, expected.len() as u64);
+        assert_eq!(
+            page.events
+                .into_iter()
+                .map(|event| event.request_id)
+                .collect::<BTreeSet<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn workload_query_is_typed_optional_and_rejects_unknown_scopes() {
     let query: UsageQuery =
         serde_json::from_value(serde_json::json!({"workload":"memory"})).unwrap();

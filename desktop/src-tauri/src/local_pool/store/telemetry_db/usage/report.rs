@@ -31,6 +31,24 @@ struct Projection<T = UsageTotals> {
     members: HashMap<String, T>,
 }
 
+impl ReportSummary {
+    fn from_projections(
+        requests: Projection,
+        sends: Projection,
+        cached_totals: Option<&UsageTotals>,
+    ) -> Self {
+        Self {
+            sends: sends.totals.requests,
+            totals: cached_totals
+                .cloned()
+                .unwrap_or_else(|| combine_totals(requests.totals, sends.totals)),
+            models: groups(requests.models, sends.models),
+            members: groups(requests.members, sends.members),
+            ..Self::default()
+        }
+    }
+}
+
 fn add(target: &mut UsageTotals, totals: &UsageTotals) {
     apply_usage_totals_delta(target, totals, true);
     target.api_equivalent.merge(totals.api_equivalent);
@@ -253,12 +271,9 @@ pub(in crate::local_pool::store::telemetry_db) fn scoped_report_summary(
         })
         .collect();
     Ok(ReportSummary {
-        sends: sends.totals.requests,
-        totals: combine_totals(requests.totals, sends.totals),
-        models: groups(requests.models, sends.models),
-        members: groups(requests.members, sends.members),
         buckets,
         price_source,
+        ..ReportSummary::from_projections(requests, sends, None)
     })
 }
 
@@ -335,7 +350,7 @@ impl TelemetryDb {
         query: &UsageQuery,
         resolver: &CatalogPriceResolver<'_>,
     ) -> Result<ReportSummary> {
-        let (mut totals, mut models, mut members, sends) = if let Some(totals) = &connection.totals
+        let mut report = if let Some(totals) = &connection.totals
             && !query.includes_models()
             && !query.includes_pool_members()
         {
@@ -345,46 +360,35 @@ impl TelemetryDb {
                     row.get::<_, i64>(0).map(rust_u64)
                 })
                 .map_err(db_error)?;
-            (totals.clone(), Vec::new(), Vec::new(), sends)
+            ReportSummary {
+                totals: totals.clone(),
+                sends,
+                ..ReportSummary::default()
+            }
         } else {
             let (requests, sends) = retained_projections(connection, query)?;
-            let send_count = sends.totals.requests;
-            let totals = match &connection.totals {
-                Some(totals) => totals.clone(),
-                None => {
-                    let totals = combine_totals(requests.totals, sends.totals);
-                    self.remember_usage_totals(connection, &totals)?;
-                    totals
-                }
-            };
-            (
-                totals,
-                groups(requests.models, sends.models),
-                groups(requests.members, sends.members),
-                send_count,
-            )
+            let report =
+                ReportSummary::from_projections(requests, sends, connection.totals.as_ref());
+            if connection.totals.is_none() {
+                self.remember_usage_totals(connection, &report.totals)?;
+            }
+            report
         };
         let equivalents =
             all_time_equivalents(connection, resolver, query.includes_pool_members())?;
         // Include rollups for archived rows even when they have no retained group.
         for estimate in equivalents.models.values() {
-            totals.api_equivalent.merge(*estimate);
+            report.totals.api_equivalent.merge(*estimate);
         }
         for (groups, prices) in [
-            (&mut models, &equivalents.models),
-            (&mut members, &equivalents.members),
+            (&mut report.models, &equivalents.models),
+            (&mut report.members, &equivalents.members),
         ] {
             for group in groups {
                 group.totals.api_equivalent = prices.get(&group.key).copied().unwrap_or_default();
             }
         }
-        Ok(ReportSummary {
-            totals,
-            models,
-            members,
-            buckets: Vec::new(),
-            price_source: equivalents.price_source,
-            sends,
-        })
+        report.price_source = equivalents.price_source;
+        Ok(report)
     }
 }

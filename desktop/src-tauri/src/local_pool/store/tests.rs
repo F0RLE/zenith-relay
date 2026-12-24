@@ -4,8 +4,8 @@ use std::fs;
 use std::path::Path;
 
 mod account_trash;
+mod card_identity;
 mod fixture_ownership;
-mod pool_configuration;
 mod refresh;
 mod retired_accounts;
 mod rotation_upgrade;
@@ -23,6 +23,25 @@ use zenith_relay_core::{
 
 fn temp_root() -> PathBuf {
     crate::files::test_temp_root("store")
+}
+
+// For tests that seed rows through today's writer. Remove shared schema additions
+// before applying the case-specific historical layout, including its column drops.
+pub(super) fn downgrade_seeded_fixture(connection: &rusqlite::Connection, version: u32, sql: &str) {
+    let execute = |statement: &str| connection.execute_batch(statement).unwrap();
+    if version < 51 {
+        execute("DROP VIEW conversation_turns;");
+    }
+    if version < 41 {
+        execute("DROP TABLE weekly_capacity_history; DROP TABLE weekly_capacity_anchors;");
+    }
+    if version < 40 {
+        execute("DROP TABLE app_state_items;");
+    }
+    execute(sql);
+    connection
+        .pragma_update(None, "user_version", version)
+        .unwrap();
 }
 
 #[test]
@@ -139,32 +158,38 @@ fn legacy_model_catalog_failure_is_repaired_durably_without_changing_saved_data(
 }
 
 #[test]
-fn retired_manual_timezone_settings_are_removed_without_changing_other_controls() {
+fn retired_gateway_fields_are_removed_without_changing_other_controls() {
     let root = temp_root();
-    let store = LocalPoolStore::open(root.clone()).unwrap();
-    let mut saved = serde_json::to_value(store.gateway()).unwrap();
-    saved["requestTimezone"] = serde_json::json!({
-        "enabled": true, "accountTimezones": { "synthetic": "Invalid/Legacy" },
-        "accountTimezoneBindings": { "synthetic": false }
-    });
-    store
-        .database()
-        .replace_state_json(&[(STATE_GATEWAY, saved.to_string())])
-        .unwrap();
-    let expected = store.gateway().clone();
-    drop(store);
-    let reopened = LocalPoolStore::open(root.clone()).unwrap();
-    assert_eq!(reopened.gateway(), &expected);
-    let persisted: serde_json::Value = serde_json::from_str(
-        &reopened
+    let mut store = LocalPoolStore::open(root.clone()).unwrap();
+    let mut expected = store.gateway().clone();
+    expected.quota_request_timeout_seconds = 10;
+    expected.request_policy.codex_websockets_enabled = false;
+    let canonical = serde_json::to_value(&expected).unwrap();
+
+    for (key, value) in [
+        (
+            "requestTimezone",
+            serde_json::json!({
+                "enabled": true, "accountTimezones": { "synthetic": "Invalid/Legacy" },
+                "accountTimezoneBindings": { "synthetic": false }
+            }),
+        ),
+        ("chatgptInterfaceQuotaReserveBasisPoints", 700.into()),
+    ] {
+        let mut saved = canonical.clone();
+        saved[key] = value;
+        store
             .database()
-            .state_json(STATE_GATEWAY)
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
-    assert!(persisted.get("requestTimezone").is_none());
-    drop(reopened);
+            .replace_state_json(&[(STATE_GATEWAY, saved.to_string())])
+            .unwrap();
+        drop(store);
+        store = LocalPoolStore::open(root.clone()).unwrap();
+        assert_eq!(store.gateway(), &expected, "{key}");
+        let persisted = store.database().state_json(STATE_GATEWAY).unwrap().unwrap();
+        let persisted: serde_json::Value = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(persisted, canonical, "{key}");
+    }
+    drop(store);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -177,7 +202,6 @@ fn quota_and_routing_policy_survive_restart() {
         mode: zenith_relay_core::ToolPolicyMode::Automatic,
     };
     gateway.quota_request_timeout_seconds = 10;
-    gateway.chatgpt_interface_quota_reserve_basis_points = 700;
     gateway.image_base_model = Some("gpt-5.4-mini".into());
     gateway.model_price_overrides.insert(
         "GPT-5.4".into(),
@@ -203,12 +227,6 @@ fn quota_and_routing_policy_survive_restart() {
         zenith_relay_core::ToolPolicyMode::Automatic
     );
     assert_eq!(reopened.gateway().quota_request_timeout_seconds, 10);
-    assert_eq!(
-        reopened
-            .gateway()
-            .chatgpt_interface_quota_reserve_basis_points,
-        700
-    );
     assert_eq!(
         reopened.gateway().image_base_model.as_deref(),
         Some("gpt-5.4-mini")
@@ -395,6 +413,8 @@ fn source_and_key_records_survive_restart_without_secret_values() {
     let mut store = LocalPoolStore::open(root.clone()).unwrap();
     store
         .upsert_source(ProviderSourceRecord {
+            key_access: None,
+            purchase_cost_micro_usd: None,
             id: "source_1".into(),
             name: "Synthetic".into(),
             enabled: true,
@@ -430,6 +450,7 @@ fn source_and_key_records_survive_restart_without_secret_values() {
             last_test_at: None,
             last_test_status: None,
             last_error: None,
+            catalog_issue: None,
         })
         .unwrap();
     store
@@ -474,6 +495,8 @@ fn failed_transaction_preserves_all_state_and_memory() {
     let root = temp_root();
     let mut store = LocalPoolStore::open(root.clone()).unwrap();
     let source = ProviderSourceRecord {
+        key_access: None,
+        purchase_cost_micro_usd: None,
         id: "source_1".into(),
         name: "Before".into(),
         enabled: true,
@@ -499,6 +522,7 @@ fn failed_transaction_preserves_all_state_and_memory() {
         last_test_at: None,
         last_test_status: None,
         last_error: None,
+        catalog_issue: None,
     };
     let key = LocalGatewayKeyRecord {
         id: "key_1".into(),
@@ -612,11 +636,16 @@ fn account_record(id: &str) -> LocalAccountRecord {
             created_at_ms: 1,
             last_used_at_ms: None,
             last_error_code: None,
+            validation_url: None,
         },
         oauth_client_kind: None,
+        hosted_note: None,
+        handoff_principal: None,
+        imported_proxy_endpoint: None,
         image_pool_enabled: false,
         provider_family: Some("openai".into()),
         purchase_cost_micro_usd: None,
+        sale_pricing: Default::default(),
         quota_limits: Default::default(),
         recovery: None,
         wire_api: WireApi::Responses,

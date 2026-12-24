@@ -183,19 +183,12 @@ fn filter_read_migration_upgrades_existing_history_without_rewriting_it() {
         .record(&aggregate_test_event("migration-filter", 1, 20, 0, None, 8))
         .unwrap();
     let expected = read(&database, &UsageQuery::default());
-    database
-        .connection
-        .lock()
-        .unwrap()
-        .execute_batch(
-            "DROP INDEX request_attempts_usage_reads;
-         DROP INDEX request_logs_usage_reads;
-         DROP TABLE app_state_items;
-         DROP TABLE weekly_capacity_anchors;
-         DROP TABLE weekly_capacity_history;
-         PRAGMA user_version = 38;",
-        )
-        .unwrap();
+    downgrade_seeded_fixture(
+        &database.lock_connection().unwrap(),
+        38,
+        "DROP INDEX request_attempts_usage_reads;
+         DROP INDEX request_logs_usage_reads;",
+    );
     drop(database);
     let database = TelemetryDb::open(&path).unwrap();
     let actual = read(&database, &UsageQuery::default());

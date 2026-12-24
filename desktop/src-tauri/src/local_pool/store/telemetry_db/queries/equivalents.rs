@@ -48,7 +48,7 @@ impl TelemetryDb {
         {
             return Ok(cached.equivalents.clone());
         }
-        let connection = self.lock_connection()?;
+        let connection = self.lock_snapshot_connection()?;
         let equivalents = usage::candidate_rollup_equivalents(&connection, resolver)?;
         drop(connection);
         if self.usage_revision.load(Ordering::Acquire) == usage_revision {

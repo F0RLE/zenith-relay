@@ -110,7 +110,20 @@ pub(in crate::local_pool) fn apply_account_usage_state(
     );
     account.account.auth_state = update.state.auth_state;
     account.account.health = update.state.health;
+    let verification = update.state.last_error_code.as_deref()
+        == Some(error_codes::UPSTREAM_ACCOUNT_VERIFICATION_REQUIRED);
     account.account.last_error_code = update.state.last_error_code;
+    if verification {
+        if let Some(url) = event
+            .upstream_error
+            .as_ref()
+            .and_then(|error| error.validation_url.as_deref())
+        {
+            account.account.validation_url = Some(url.to_owned());
+        }
+    } else {
+        account.account.validation_url = None;
+    }
     account.account.last_used_at_ms = update.state.last_used_at_ms;
     if update.reset_runtime_failures {
         account.cooldowns.clear();

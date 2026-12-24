@@ -6,9 +6,9 @@ use super::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use zenith_relay_core::{
+    accounts::linked_quota::{shares_quota, uses_linked_quota},
     pricing::{PricingCatalog, PricingContext},
-    protocol::WeeklyCapacityCoverageSummary,
-    providers::chatgpt::OAuthClientKind,
+    protocol::{WeeklyCapacityCoverageSummary, linked_weekly_ledger, weekly_capacity_source},
     quota::QuotaWindow,
 };
 
@@ -100,7 +100,7 @@ pub(super) fn subscription_ledgers<'a>(
 ) -> Vec<SubscriptionLedger<'a>> {
     let mut ledgers = BTreeMap::<[u8; 32], (Vec<_>, Vec<_>)>::new();
     let mut native_workspaces = HashMap::new();
-    let mut siwc_accounts = HashSet::new();
+    let mut linked_accounts = HashSet::new();
     for account in inventory {
         if account
             .provider_family
@@ -113,39 +113,36 @@ pub(super) fn subscription_ledgers<'a>(
         let Some(facts) = account_facts.get(id).and_then(Option::as_ref) else {
             continue;
         };
-        match facts.oauth_client_kind {
-            OAuthClientKind::Codex | OAuthClientKind::ExcelBps => {
-                if let Some(key) = facts.credit_balance_key {
-                    native_workspaces.insert(id, key);
-                    ledgers.entry(key).or_default().0.push(account);
-                }
+        if shares_quota(facts.oauth_client_kind) {
+            if let Some(key) = facts.credit_balance_key {
+                native_workspaces.insert(id, key);
+                ledgers.entry(key).or_default().0.push(account);
             }
-            OAuthClientKind::Siwc if facts.has_oauth && facts.plan_use_enabled => {
-                siwc_accounts.insert(id);
-            }
-            OAuthClientKind::Siwc => {}
+        } else if uses_linked_quota(facts.oauth_client_kind)
+            && facts.has_oauth
+            && facts.plan_use_enabled
+        {
+            linked_accounts.insert(id);
         }
     }
     // Explicit links attribute local usage for the estimate. Only native
     // workspace evidence establishes the ledger and its observed quota.
     for group in routes {
-        let mut keys = group
-            .account_ids
-            .iter()
-            .filter_map(|id| native_workspaces.get(id.as_str()));
-        let Some(key) = keys.next() else {
+        let Some(key) = linked_weekly_ledger(
+            group
+                .account_ids
+                .iter()
+                .filter_map(|id| native_workspaces.get(id.as_str())),
+        ) else {
             continue;
         };
-        if keys.any(|other| other != key) {
-            continue;
-        }
         if let Some((_, linked)) = ledgers.get_mut(key) {
             linked.extend(
                 group
                     .account_ids
                     .iter()
                     .map(String::as_str)
-                    .filter(|id| siwc_accounts.contains(id)),
+                    .filter(|id| linked_accounts.contains(id)),
             );
         }
     }
@@ -153,14 +150,10 @@ pub(super) fn subscription_ledgers<'a>(
     for (key, (accounts, linked)) in ledgers {
         let source = accounts
             .iter()
-            .filter(|account| account.account.quota.error.is_none())
             .filter_map(|account| {
                 let plan = account.account.subscription.plan_type.as_deref()?;
-                let window = zenith_relay_core::protocol::api_equivalent_projection_window(
-                    &account.account.quota,
-                )?;
-                CapacityObservation::usable_weekly_source(plan, window, now_ms)
-                    .then_some((plan, window))
+                weekly_capacity_source(plan, &account.account.quota, now_ms)
+                    .map(|window| (plan, window))
             })
             .max_by_key(|(_, window)| window.observed_at_ms);
         let mut ids = accounts

@@ -88,7 +88,7 @@ fn cache_rate_uses_paired_physical_measurements_not_logical_requests() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-fn pre_dispatch_rejection(request_id: &str) -> UsageEvent {
+pub(super) fn pre_dispatch_rejection(request_id: &str) -> UsageEvent {
     let mut event = aggregate_test_event(request_id, 0, 0, 0, None, 0);
     event.source_id = "relay".into();
     event.candidate_id = None;
@@ -193,6 +193,10 @@ fn pre_dispatch_rejections_persist_without_provider_sends_or_consumption() {
         assert_eq!(
             row.error_category.as_deref(),
             Some("adapter_continuation_mismatch")
+        );
+        assert_eq!(
+            serde_json::to_value(&row).unwrap()["categoryRecovery"],
+            "history"
         );
         assert!(row.candidate_id.is_none());
         assert!(row.input_tokens.is_none());
@@ -402,6 +406,70 @@ fn successful_logical_timing_keeps_send_timings_and_cached_totals_consistent() {
 }
 
 #[test]
+fn whole_request_speed_survives_batched_text_and_tool_output() {
+    let root = crate::files::test_temp_root("relay-output-speed");
+    let database = TelemetryDb::open(&root.join("usage.sqlite")).unwrap();
+    for (id, count, last, calls) in [
+        ("stream", 81, 2_600, 0),
+        ("single", 1, 1_000, 0),
+        ("same-tick", 81, 1_000, 0),
+        ("burst", 81, 1_005, 0),
+        ("mixed", 81, 2_600, 1),
+    ] {
+        let mut event = aggregate_test_event(id, 1, 10, 0, None, 100);
+        event.reasoning_tokens = Some(19);
+        event.latency_ms = 3_000;
+        event.ttft_ms = Some(1_000);
+        event.generation_ms = Some(2_000);
+        event.tool_use.tool_call_count = calls;
+        let mut routing = timed_routing(4_000, false, "completed");
+        routing.transport = Some(
+            serde_json::from_value(serde_json::json!({
+                "upstream": "websocket", "mode": "native",
+                "websocketReads": {
+                    "eventCount": count + 2, "textDeltaCount": count, "textDeltaBytes": 243,
+                    "largestTextDeltaBytes": 243 / count, "firstTextMs": 1_000,
+                    "lastTextMs": last, "maxReadWaitMs": 1_000
+                }
+            }))
+            .unwrap(),
+        );
+        event.routing = Some(routing);
+        database.record(&event).unwrap();
+        assert_cache_matches_scan(&database);
+    }
+    let report = database
+        .usage_page(&UsageQuery {
+            from_ms: Some(0),
+            bucket_ms: Some(86_400_000),
+            ..UsageQuery::default()
+        })
+        .unwrap();
+    let totals = report.totals;
+    assert_eq!(totals.speed_output_tokens, 500);
+    assert_eq!(totals.speed_duration_ms, 20_000);
+    assert_eq!(totals.generation_samples, 1);
+    assert_eq!(totals.generation_output_tokens, 80);
+    assert_eq!(totals.generation_ms, 1_600);
+    let buckets = report.buckets.iter().map(|b| &b.totals);
+    assert_eq!(
+        buckets.clone().map(|b| b.speed_output_tokens).sum::<u64>(),
+        500
+    );
+    assert_eq!(
+        buckets.clone().map(|b| b.speed_duration_ms).sum::<u64>(),
+        20_000
+    );
+    assert_eq!(buckets.map(|b| b.generation_ms).sum::<u64>(), 1_600);
+    assert_eq!(report.events.len(), 5);
+    assert!(report.events.iter().all(|e| e.generation_ms == Some(2_000)));
+    for event in &report.events {
+        let expected = (event.request_id == "stream").then_some(50.0);
+        assert_eq!(event.text_output_speed, expected, "{}", event.request_id);
+    }
+}
+
+#[test]
 fn every_send_contributes_once_but_only_final_outcome_counts_as_request() {
     let root = crate::files::test_temp_root("relay-send-usage");
     let database = TelemetryDb::open(&root.join("usage.sqlite")).unwrap();
@@ -546,12 +614,10 @@ fn migration_backfills_retained_sends_once_and_retention_preserves_their_rollups
         .record(&aggregate_test_event("request", 2, 20, 0, None, 8))
         .unwrap();
     // Synthetic v35: only the final send plus a previously archived 100 tokens.
-    database
-        .connection
-        .lock()
-        .unwrap()
-        .execute_batch(
-            "UPDATE usage_candidate_rollups SET input_tokens = 120, input_samples = 2,
+    downgrade_seeded_fixture(
+        &database.lock_connection().unwrap(),
+        35,
+        "UPDATE usage_candidate_rollups SET input_tokens = 120, input_samples = 2,
             output_tokens = 8, output_samples = 2, total_tokens = 128, total_samples = 2,
             cache_write_input_samples = 2;
          DROP VIEW usage_sends;
@@ -561,13 +627,8 @@ fn migration_backfills_retained_sends_once_and_retention_preserves_their_rollups
          DROP INDEX request_logs_usage_reads;
          DROP INDEX request_attempts_account_usage_reads;
          DROP INDEX request_logs_account_usage_reads;
-         CREATE INDEX request_logs_account_created_idx ON request_logs(account_id, created_at);
-         DROP TABLE app_state_items;
-         DROP TABLE weekly_capacity_anchors;
-         DROP TABLE weekly_capacity_history;
-         PRAGMA user_version = 35;",
-        )
-        .unwrap();
+         CREATE INDEX request_logs_account_created_idx ON request_logs(account_id, created_at);",
+    );
     drop(database);
     for _ in 0..2 {
         let database = TelemetryDb::open(&path).unwrap();

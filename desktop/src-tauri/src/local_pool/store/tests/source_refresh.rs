@@ -11,6 +11,290 @@ fn source(id: &str) -> ProviderSourceRecord {
 }
 
 #[test]
+fn sealed_source_checkpoint_recovers_each_commit_boundary_without_guessing_from_expiry() {
+    use crate::local_pool::store::vault::Vault;
+    use zenith_relay_core::providers::keys::{KeyAccess, KeyConnector};
+    let root = temp_root();
+    let path = root.join("synthetic-vault");
+    let key = [6; 32];
+    let mut record = source("device");
+    record.key_access = Some(KeyAccess {
+        connector: KeyConnector::Huggingface,
+        grant_expires_at_ms: Some(500),
+        extra_usage_disabled: false,
+        reserve_basis_points: 0,
+    });
+    record.normalize();
+    let slot = &record.secret_ref;
+    let old = "synthetic-prior-grant";
+    let new = "synthetic-new-grant";
+    let reopen = || {
+        let store = LocalPoolStore::open(root.clone()).unwrap();
+        let vault = Vault::open(&path, key).unwrap();
+        vault
+            .resolve_source_write(store.last_source_write())
+            .unwrap();
+        (store, vault)
+    };
+    {
+        let (_, vault) = reopen();
+        vault
+            .stage_source_write([1; 16], slot, None, Some(old))
+            .unwrap();
+        assert!(Vault::read_secret(&path, key, slot).is_err());
+        // Process exit between staging a new source and first SQLite commit.
+    }
+    {
+        let (mut store, vault) = reopen();
+        assert!(vault.load(slot).unwrap().is_none());
+        assert!(store.sources().is_empty());
+        vault
+            .stage_source_write([2; 16], slot, None, Some(old))
+            .unwrap();
+        store
+            .save_source_with_rollback(&record, Some([2; 16]))
+            .unwrap();
+    }
+    {
+        let (store, vault) = reopen();
+        assert_eq!(store.source(&record.id), Some(&record));
+        assert_eq!(vault.load(slot).unwrap().as_deref(), Some(old));
+        assert!(
+            vault
+                .stage_source_write([3; 16], slot, None, Some(new))
+                .is_err()
+        );
+        vault
+            .stage_source_write([3; 16], slot, Some(old), Some(new))
+            .unwrap();
+        assert!(vault.delete(slot).is_err());
+        assert!(vault.save(slot, "conflict").is_err());
+        vault.save("source:unrelated", "unaffected").unwrap();
+        // Same expiry, different credential, no commit.
+    }
+    {
+        let (mut store, vault) = reopen();
+        assert_eq!(vault.load(slot).unwrap().as_deref(), Some(old));
+        vault
+            .stage_source_write([4; 16], slot, Some(old), Some(new))
+            .unwrap();
+        let saved = store
+            .save_source_with_rollback(&record, Some([4; 16]))
+            .unwrap();
+        // Simulate a gateway failure followed by exit before vault cleanup.
+        assert!(store.rollback_saved_source(&saved).unwrap());
+    }
+    {
+        let (mut store, vault) = reopen();
+        assert_eq!(vault.load(slot).unwrap().as_deref(), Some(old));
+        vault
+            .stage_source_write([5; 16], slot, Some(old), Some(new))
+            .unwrap();
+        store
+            .save_source_with_rollback(&record, Some([5; 16]))
+            .unwrap();
+    }
+    {
+        let (mut store, vault) = reopen();
+        assert_eq!(store.source(&record.id), Some(&record));
+        assert_eq!(vault.load(slot).unwrap().as_deref(), Some(new));
+        vault
+            .stage_source_write([6; 16], slot, Some(new), None)
+            .unwrap();
+        let removed = store.remove_source(&record.id, [6; 16]).unwrap();
+        store.restore_removed_source(&removed).unwrap();
+    }
+    {
+        let (mut store, vault) = reopen();
+        assert_eq!(vault.load(slot).unwrap().as_deref(), Some(new));
+        vault
+            .stage_source_write([7; 16], slot, Some(new), None)
+            .unwrap();
+        store.remove_source(&record.id, [7; 16]).unwrap();
+    }
+    for _ in 0..2 {
+        let (store, vault) = reopen();
+        assert!(store.sources().is_empty());
+        assert!(vault.load(slot).unwrap().is_none());
+        assert_eq!(
+            vault.load("source:unrelated").unwrap().as_deref(),
+            Some("unaffected")
+        );
+        for state in [STATE_SOURCES, STATE_SOURCE_REVISIONS] {
+            let payload = store.database.state_json(state).unwrap().unwrap();
+            assert!(!payload.contains(old) && !payload.contains(new));
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn exhausted_plan_follows_the_same_credential_through_edits_and_rollbacks_only() {
+    use zenith_relay_core::providers::keys::{KeyAccess, KeyConnector};
+    let root = temp_root();
+    let mut store = LocalPoolStore::open(root.clone()).unwrap();
+    let mut record = source("subscription");
+    record.base_url = "https://api.kimi.com/coding/v1".into();
+    record.key_access = Some(KeyAccess {
+        connector: KeyConnector::KimiCode,
+        grant_expires_at_ms: None,
+        extra_usage_disabled: true,
+        reserve_basis_points: 0,
+    });
+    record.normalize();
+    store.upsert_source(record.clone()).unwrap();
+    let old = store.source_refresh_fence(&record.id).unwrap();
+    let quota = serde_json::from_value(serde_json::json!({
+        "observedAtMs":100,
+        "windows":[{"unit":"credits","limit":20,"remaining":0,"resetAtMs":900}]
+    }))
+    .unwrap();
+    store.save_plan_blocks(&old, &quota).unwrap();
+    let blocked = |store: &LocalPoolStore| {
+        let fence = store.source_refresh_fence("subscription").unwrap();
+        store
+            .saved_plan_blocks(&fence, 120)
+            .is_some_and(|q| q.windows.len() == 1 && q.windows[0].retained_at_ms == Some(100))
+    };
+    record.enabled = false;
+    store.replace_records(vec![record.clone()], vec![]).unwrap();
+    assert!(blocked(&store));
+    assert!(store.ensure_source_refresh_current(&old).is_err());
+    record.enabled = true;
+    record.proxy_id = Some("proxy-test".into());
+    record.models.push("second".into());
+    store.upsert_source(record.clone()).unwrap();
+    store.invalidate_source_refresh(&record.id).unwrap();
+    assert!(blocked(&store));
+    let saved = store
+        .save_source_with_rollback(&record, Some([1; 16]))
+        .unwrap();
+    let replaced = store.source_refresh_fence(&record.id).unwrap();
+    assert!(!blocked(&store));
+    assert!(store.rollback_saved_source(&saved).unwrap());
+    assert!(store.ensure_source_refresh_current(&replaced).is_err());
+    assert!(blocked(&store));
+    let removed = store.remove_source(&record.id, [2; 16]).unwrap();
+    store.restore_removed_source(&removed).unwrap();
+    drop(store);
+    let mut store = LocalPoolStore::open(root.clone()).unwrap();
+    assert!(blocked(&store));
+    let fence = store.source_refresh_fence(&record.id).unwrap();
+    let partial = serde_json::from_value(serde_json::json!({
+        "observedAtMs":150,
+        "windows":[
+            {"unit":"credits","limit":20,"remaining":0,"retainedAtMs":100},
+            {"unit":"credits","limit":20,"remaining":10,"periodSeconds":604800}
+        ]
+    }))
+    .unwrap();
+    store.save_plan_blocks(&fence, &partial).unwrap();
+    drop(store);
+    let mut store = LocalPoolStore::open(root.clone()).unwrap();
+    let until = 100 + zenith_relay_core::QUOTA_STALE_AFTER_MS;
+    let guards = store.saved_plan_blocks(&fence, until).unwrap();
+    assert_eq!(guards.windows.len(), 1);
+    assert_eq!(guards.windows[0].retained_at_ms, Some(100));
+    assert_eq!(guards.windows[0].reset_at_ms, None);
+    assert!(store.saved_plan_blocks(&fence, until + 1).is_none());
+    store.remove_source(&record.id, [3; 16]).unwrap();
+    store.upsert_source(record).unwrap();
+    assert!(!blocked(&store));
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn subscription_cost_is_atomic_and_independent_of_auth_membership_and_model_prices() {
+    use zenith_relay_core::{
+        accounts::MAX_PURCHASE_COST_MICRO_USD,
+        protocol::SourceSummary,
+        providers::keys::{KeyAccess, KeyConnector},
+    };
+    let root = temp_root();
+    let mut store = LocalPoolStore::open(root.clone()).unwrap();
+    store.upsert_source(source("metered")).unwrap();
+    assert!(
+        store
+            .set_source_subscription_cost("metered", Some(0))
+            .is_err()
+    );
+    for (id, connector, base_url) in [
+        (
+            "kimi",
+            KeyConnector::KimiCode,
+            "https://api.kimi.ai/coding/v1",
+        ),
+        (
+            "plan",
+            KeyConnector::MinimaxPlan,
+            "https://api.minimax.io/v1",
+        ),
+    ] {
+        let mut record = source(id);
+        record.base_url = base_url.into();
+        record.key_access = Some(KeyAccess {
+            connector,
+            grant_expires_at_ms: None,
+            extra_usage_disabled: true,
+            reserve_basis_points: 150,
+        });
+        record.in_pool = true;
+        record.priority = 7;
+        record.normalize();
+        store.upsert_source(record).unwrap();
+        let mut expected = store.source(id).unwrap().clone();
+        assert_eq!(expected.purchase_cost_micro_usd, None);
+        let fence = store.source_refresh_fence(id).unwrap();
+        store.set_source_subscription_cost(id, Some(0)).unwrap();
+        expected.purchase_cost_micro_usd = Some(0);
+        assert_eq!(store.source(id), Some(&expected));
+        store
+            .set_source_subscription_cost(id, Some(25_000_000))
+            .unwrap();
+        expected.purchase_cost_micro_usd = Some(25_000_000);
+        assert!(
+            store
+                .set_source_subscription_cost(id, Some(MAX_PURCHASE_COST_MICRO_USD + 1))
+                .is_err()
+        );
+        let db = rusqlite::Connection::open(root.join("data/database/relay.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_cost BEFORE UPDATE ON app_state
+             WHEN NEW.key = 'sources' BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;",
+        )
+        .unwrap();
+        assert!(store.set_source_subscription_cost(id, None).is_err());
+        assert_eq!(store.source(id), Some(&expected));
+        db.execute_batch("DROP TRIGGER reject_cost").unwrap();
+        drop(db);
+        drop(store);
+        store = LocalPoolStore::open(root.clone()).unwrap();
+        assert_eq!(store.source(id), Some(&expected));
+        assert_eq!(store.source_refresh_fence(id).unwrap(), fence);
+        let summary = SourceSummary::from_stored_source(
+            store.source(id).unwrap(),
+            true,
+            None,
+            Default::default(),
+            None,
+            None,
+            None,
+        );
+        let json = serde_json::to_value(summary).unwrap();
+        assert_eq!(json["purchaseCostMicroUsd"], 25_000_000);
+        assert_eq!(json["keyAccess"]["reserveBasisPoints"], 150);
+        assert!(json.get("secretRef").is_none());
+        store.set_source_subscription_cost(id, None).unwrap();
+        expected.purchase_cost_micro_usd = None;
+        assert_eq!(store.source(id), Some(&expected));
+        assert_eq!(store.source_refresh_fence(id).unwrap(), fence);
+    }
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn source_revisions_survive_reopen_and_merge_only_observations() {
     let root = temp_root();
     let mut store = LocalPoolStore::open(root.clone()).unwrap();
@@ -260,7 +544,9 @@ fn source_save_and_rollback_preserve_usage_newer_than_the_edit() {
     let last_use = "2026-10-25T00:00:02Z";
     store.touch_usage("key", &original.id, first_use).unwrap();
 
-    let saved = store.save_source_with_rollback(&updated).unwrap();
+    let saved = store
+        .save_source_with_rollback(&updated, Some([1; 16]))
+        .unwrap();
     assert_eq!(
         store.source(&original.id).unwrap().last_used_at.as_deref(),
         Some(first_use)
@@ -394,7 +680,7 @@ fn source_deletion_rollback_restores_order_without_reviving_old_refreshes() {
     let removed_fence = store.source_refresh_fence(&target.id).unwrap();
     let neighbor_fence = store.source_refresh_fence(&right.id).unwrap();
 
-    let removed = store.remove_source(&target.id).unwrap();
+    let removed = store.remove_source(&target.id, [1; 16]).unwrap();
     assert_eq!(store.sources(), &[left.clone(), right.clone()]);
     let seen_at = "2026-10-25T00:00:01Z";
     store.touch_usage("key", &right.id, seen_at).unwrap();

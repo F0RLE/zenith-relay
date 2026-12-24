@@ -1,7 +1,9 @@
 use super::{Connection, ErrorCode, LocalPoolError, Result, db_error};
 
 mod attempts;
+mod cache_windows;
 mod context_bands;
+mod conversation;
 mod diagnostics;
 mod early;
 mod image_pricing;
@@ -93,6 +95,9 @@ const MIGRATIONS: &[Migration] = &[
     Custom(diagnostics::migrate_046),
     Custom(image_pricing::migrate_047),
     Custom(image_timing::migrate_048),
+    Custom(cache_windows::migrate_049),
+    Custom(context_bands::migrate_050),
+    Sql(conversation::MIGRATION_051),
 ];
 
 pub(super) const LOCAL_DATABASE_SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

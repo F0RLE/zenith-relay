@@ -103,7 +103,7 @@ impl TelemetryDb {
                 ));
             }
         }
-        let mut connection = self.connection.lock().map_err(lock_error)?;
+        let mut connection = self.writer(super::writer::StoreWriter::State)?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;

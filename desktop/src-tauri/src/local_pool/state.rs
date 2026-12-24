@@ -5,7 +5,6 @@ mod coordination;
 mod credential_cache;
 mod paths;
 mod snapshot;
-mod subscription;
 
 pub(crate) use adapters::DesktopOAuthEvents;
 use coordination::wake_coordinator;
@@ -38,7 +37,9 @@ use zenith_relay_core::{
     automations::WakeCoordinator,
     model_metadata::{ModelMetadataCatalog, ModelMetadataCatalogLoader},
     pricing::{CatalogStatus, PricingCatalog, PricingCatalogLoader},
-    providers::chatgpt::connector::credentials::validate_pool_account,
+    providers::chatgpt::connector::{
+        credentials::validate_pool_account, monitoring::SubscriptionRefreshState,
+    },
     scheduler::refresh::{RefreshLimits, service::RefreshService},
 };
 
@@ -72,13 +73,20 @@ pub struct DesktopStateOwner {
     model_metadata: Arc<ModelMetadataCatalogLoader>,
     store: Arc<Mutex<LocalPoolStore>>,
     token_authority: Arc<TokenAuthority>,
+    pub(crate) renewals: Arc<super::accounts::authority::RenewalShutdown>,
     pub(in crate::local_pool) continuation_state: RuntimeContinuationStores,
     pub(super) refresh: Arc<RefreshService<super::refresh::RefreshReadResult>>,
     pub(super) refresh_started: std::sync::atomic::AtomicBool,
     wake: Arc<Mutex<WakeCoordinator>>,
     wake_notify: Arc<Notify>,
     oauth_flow: OAuthFlowManager<NativeSecretBackend, DesktopOAuthEvents>,
+    pub(super) completed_card_sign_ins:
+        Mutex<Vec<super::commands::account_routes::CompletedCardSignIn>>,
     pub(super) oauth_events: DesktopOAuthEvents,
+    pub(super) openrouter: super::commands::connections::openrouter::SignIns,
+    pub(super) huggingface: super::commands::connections::device::SignIns,
+    pub(super) partner: super::commands::connections::partner::SignIns,
+    pub(super) github: super::commands::connections::github::Personal,
     failed_usage_writes: Arc<AtomicU64>,
     usage_writer: std::sync::OnceLock<zenith_relay_core::UsageCallback>,
     failed_affinity_writes: Arc<AtomicU64>,
@@ -87,8 +95,9 @@ pub struct DesktopStateOwner {
     background_session_active: watch::Sender<bool>,
     quota_account_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     reset_redemption_lock: AsyncMutex<()>,
-    subscription_refresh_lock: AsyncMutex<subscription::SubscriptionRefreshState>,
+    subscription_refresh_lock: AsyncMutex<SubscriptionRefreshState>,
     setup_lock: tokio::sync::Mutex<()>,
+    pub(crate) application_proxies: crate::launcher::application_proxy::Sessions,
     runtime_snapshot_slots: Arc<Semaphore>,
     pub(in crate::local_pool) pool_rotation_projection:
         Mutex<Option<(u64, zenith_relay_core::protocol::PoolRotationProjection)>>,
@@ -113,11 +122,14 @@ impl DesktopState {
         continuation_state: RuntimeContinuationStores,
     ) -> Result<Self> {
         let paths = StoragePaths::from_root(&root);
-        let transient_root = paths.cache_root();
+        let transient_root = paths.transient_root();
         let history_repair_root = paths.history_repair_backup_root();
+        super::profiles::recover_interrupted(&paths)?;
         let _ = std::thread::Builder::new()
             .name("transient-cleanup".to_string())
             .spawn(move || {
+                #[cfg(windows)]
+                super::commands::oauth::window::private_profile::recover_abandoned(&transient_root);
                 if let Err(error) =
                     ImportSessionStore::new(transient_root.clone(), NativeSecretBackend)
                         .cleanup_expired()
@@ -147,6 +159,15 @@ impl DesktopState {
                 }
             });
         let mut store = LocalPoolStore::open(root.clone())?;
+        #[cfg(windows)]
+        super::commands::oauth::window::private_profile::recover_drafts(
+            &paths.data_root(),
+            store.accounts().iter().map(|row| row.account.id.as_str()),
+        );
+        super::store::secret_store::reconcile_source_write(
+            &paths.vault_root(),
+            store.last_source_write(),
+        )?;
         let mut accounts = store.accounts().to_vec();
         let mut accounts_changed = false;
         let credentials =
@@ -193,25 +214,34 @@ impl DesktopState {
         // The native process owns automatic account work. A tray-only startup
         // or a closed WebView must not pause quota, credit, or catalog refresh.
         let (background_session_active, _) = watch::channel(true);
+        let renewals = Arc::new(super::accounts::authority::RenewalShutdown::default());
         let token_authority = Arc::new(
             TokenAuthority::new(crate::local_pool::models::MAX_LOCAL_ACCOUNTS)
-                .map_err(LocalPoolError::invalid_state)?,
+                .map_err(LocalPoolError::invalid_state)?
+                .with_renewal_monitor(renewals.clone()),
         );
         let oauth_events = DesktopOAuthEvents::default();
         let oauth_flow = OAuthFlowManager::new(
-            paths.cache_root(),
+            paths.transient_root(),
             NativeSecretBackend,
             oauth_events.clone(),
         );
+        let auto_start = store.gateway().enabled;
+        let store = Arc::new(Mutex::new(store));
         Ok(Self {
             owner: Arc::new(DesktopStateOwner {
                 root,
-                gateway: GatewayManager::default(),
+                gateway: GatewayManager::for_desktop(
+                    paths.profile_backup_root(),
+                    store.clone(),
+                    auto_start,
+                ),
                 telemetry,
                 pricing,
                 model_metadata,
-                store: Arc::new(Mutex::new(store)),
+                store,
                 token_authority,
+                renewals,
                 continuation_state,
                 refresh: RefreshService::with_cache_policy(
                     RefreshLimits::default(),
@@ -222,7 +252,12 @@ impl DesktopState {
                 wake: Arc::new(Mutex::new(wake)),
                 wake_notify: Arc::new(Notify::new()),
                 oauth_flow,
+                completed_card_sign_ins: Mutex::new(Vec::new()),
                 oauth_events,
+                openrouter: Default::default(),
+                huggingface: Default::default(),
+                partner: Default::default(),
+                github: Default::default(),
                 failed_usage_writes,
                 usage_writer: std::sync::OnceLock::new(),
                 failed_affinity_writes,
@@ -233,6 +268,7 @@ impl DesktopState {
                 reset_redemption_lock: AsyncMutex::new(()),
                 subscription_refresh_lock: AsyncMutex::new(Default::default()),
                 setup_lock: tokio::sync::Mutex::new(()),
+                application_proxies: Default::default(),
                 runtime_snapshot_slots: Arc::new(Semaphore::new(1)),
                 pool_rotation_projection: Mutex::new(None),
                 account_check_url: Url::parse(DEFAULT_CODEX_ACCOUNT_CHECK_ENDPOINT)
@@ -384,7 +420,7 @@ impl DesktopState {
 
     pub(crate) async fn subscription_refresh_guard(
         &self,
-    ) -> tokio::sync::MutexGuard<'_, subscription::SubscriptionRefreshState> {
+    ) -> tokio::sync::MutexGuard<'_, SubscriptionRefreshState> {
         self.subscription_refresh_lock.lock().await
     }
 

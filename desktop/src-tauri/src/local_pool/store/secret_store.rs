@@ -1,4 +1,4 @@
-use super::vault::Vault;
+use super::vault::{LOGIN_DRAFT, SourceWriteId, Vault};
 use crate::{
     key_storage::{delete_named_secret_result, load_named_secret_result, save_named_secret},
     local_pool::error::{ErrorCode, LocalPoolError, Result},
@@ -31,6 +31,158 @@ static SECRET_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 pub fn generation() -> u64 {
     SECRET_GENERATION.load(Ordering::Acquire)
+}
+
+// The draft has no legacy keyring entry and does not change runtime
+// credentials until it is attached to a saved account.
+fn draft_vault() -> Result<&'static Vault> {
+    VAULT
+        .get()
+        .map(|configured| &configured.vault)
+        .ok_or_else(|| {
+            LocalPoolError::new(
+                ErrorCode::SecretStoreUnavailable,
+                "local vault is unavailable",
+            )
+        })
+}
+
+pub(in crate::local_pool) fn load_login_draft() -> Result<Option<String>> {
+    draft_vault()?.load(LOGIN_DRAFT).map_err(vault_error)
+}
+
+pub(in crate::local_pool) fn save_login_draft(value: Option<&str>) -> Result<()> {
+    let vault = draft_vault()?;
+    match value {
+        Some(value) => vault.save(LOGIN_DRAFT, value),
+        None => vault.delete(LOGIN_DRAFT).map(|_| ()),
+    }
+    .map_err(vault_error)
+}
+
+pub(in crate::local_pool) fn attach_login_draft(
+    expected_draft: &str,
+    account_ref: &str,
+    credentials: String,
+) -> Result<()> {
+    draft_vault()?
+        .attach_login_draft(expected_draft, account_ref, credentials)
+        .map_err(vault_error)?;
+    bump_generation();
+    Ok(())
+}
+
+pub(in crate::local_pool) fn reconcile_source_write(
+    root: &Path,
+    committed: Option<SourceWriteId>,
+) -> Result<()> {
+    if let Some(configured) = VAULT.get() {
+        if configured.root != canonical_root(root)? {
+            return Err(LocalPoolError::invalid_state(
+                "source vault belongs to another directory",
+            ));
+        }
+        configured
+            .vault
+            .resolve_source_write(committed)
+            .map_err(vault_error)?;
+    }
+    Ok(())
+}
+
+/// Called with the setup and store guards held. A cancelled gateway restart
+/// may have left an already committed checkpoint; settle it before staging.
+pub(in crate::local_pool) fn stage_source_write(
+    committed: Option<SourceWriteId>,
+    secret_ref: &str,
+    previous: Option<&str>,
+    next: Option<&str>,
+) -> Result<SourceWriteId> {
+    let id = *uuid::Uuid::new_v4().as_bytes();
+    let Some(configured) = VAULT.get() else {
+        // Unit-test stores have no global vault. Production always initializes
+        // it before opening DesktopState; do not allow an unjournaled write.
+        #[cfg(test)]
+        {
+            write_test_slot(secret_ref, next)?;
+            return Ok(id);
+        }
+        #[cfg(not(test))]
+        return Err(LocalPoolError::new(
+            ErrorCode::SecretStoreUnavailable,
+            "source changes require the initialized vault",
+        ));
+    };
+    configured
+        .vault
+        .resolve_source_write(committed)
+        .map_err(vault_error)?;
+    // load() already migrated any legacy entry. A leftover must not
+    // resurrect a credential on deletion or after a rolled back creation.
+    delete_keyring_secret(secret_ref)?;
+    configured
+        .vault
+        .stage_source_write(id, secret_ref, previous, next)
+        .map_err(vault_error)?;
+    bump_generation();
+    Ok(id)
+}
+
+/// A rotating refresh changes the vault only. Never fabricate a committed
+/// SQLite write ID to persist this fence.
+pub(in crate::local_pool) fn mark_refresh(
+    committed: Option<SourceWriteId>,
+    secret_ref: &str,
+    expected: &str,
+    marked: &str,
+) -> Result<()> {
+    let configured = VAULT
+        .get()
+        .ok_or_else(|| LocalPoolError::invalid_state("refresh requires the initialized vault"))?;
+    configured
+        .vault
+        .resolve_source_write(committed)
+        .map_err(vault_error)?;
+    delete_keyring_secret(secret_ref)?;
+    configured
+        .vault
+        .mark_refresh(secret_ref, expected, marked)
+        .map_err(vault_error)?;
+    bump_generation();
+    Ok(())
+}
+
+pub(in crate::local_pool) fn finish_source_write(
+    id: SourceWriteId,
+    committed: Option<SourceWriteId>,
+    _secret_ref: &str,
+    _previous: Option<&str>,
+) -> Result<()> {
+    if let Some(configured) = VAULT.get() {
+        let result = configured.vault.resolve_source_write(committed);
+        if Some(id) != committed {
+            bump_generation();
+        }
+        result.map_err(|_| {
+            LocalPoolError::new(
+                ErrorCode::RecoveryRequired,
+                "could not finalize the source credential checkpoint",
+            )
+        })?;
+    }
+    #[cfg(test)]
+    if VAULT.get().is_none() && Some(id) != committed {
+        write_test_slot(_secret_ref, _previous)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn write_test_slot(secret_ref: &str, value: Option<&str>) -> Result<()> {
+    match value {
+        Some(value) => save(secret_ref, value),
+        None => delete(secret_ref),
+    }
 }
 
 pub(in crate::local_pool) fn cleanup_created_secret(
@@ -109,6 +261,51 @@ pub(in crate::local_pool) fn agent_message_key(vault_root: &Path) -> Result<[u8;
     configured_agent_message_key(VAULT.get(), vault_root)
 }
 
+/// One dedicated envelope key, never the vault or messaging master key.
+/// Reopening a journal must not create a replacement for a lost key.
+pub(in crate::local_pool) fn profile_journal_key(create: bool) -> Result<[u8; 32]> {
+    envelope_key("profile:journal:key:v1", create)
+}
+
+pub(in crate::local_pool) fn oauth_pending_key(create: bool) -> Result<[u8; 32]> {
+    envelope_key("oauth:pending:key:v1", create)
+}
+
+fn envelope_key(slot: &str, create: bool) -> Result<[u8; 32]> {
+    #[cfg(test)]
+    if VAULT.get().is_none() {
+        // Unit-test keyrings are process-local. Use the same synthetic key
+        // across test children without touching the user's system keyring.
+        return Ok(if slot == "profile:journal:key:v1" {
+            [0x47; 32]
+        } else {
+            [0x53; 32]
+        });
+    }
+    let _guard = INITIALIZE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| LocalPoolError::invalid_state("protected file lock unavailable"))?;
+    let vault = &VAULT
+        .get()
+        .ok_or_else(|| LocalPoolError::invalid_state("protected file requires the local vault"))?
+        .vault;
+    if let Some(value) = vault.load(slot).map_err(vault_error)? {
+        return decode_vault_key(&value);
+    }
+    if !create {
+        return Err(LocalPoolError::invalid_state(
+            "protected file key is missing",
+        ));
+    }
+    let mut key = [0; 32];
+    rand::rng().fill_bytes(&mut key);
+    vault
+        .save(slot, &URL_SAFE_NO_PAD.encode(key))
+        .map_err(vault_error)?;
+    Ok(key)
+}
+
 fn configured_agent_message_key(
     configured: Option<&ConfiguredVault>,
     vault_root: &Path,
@@ -147,13 +344,38 @@ pub fn load(secret_ref: &str) -> Result<Option<String>> {
     Ok(Some(keyring_secret))
 }
 
+/// Enrollment inspects other slots under the store lock. Use the already
+/// open vault and leave any legacy keyring entries exactly where they are.
+pub(in crate::local_pool) fn inspect_source_slot(secret_ref: &str) -> Result<Option<String>> {
+    validate_secret_ref(secret_ref)?;
+    if secret_ref.strip_prefix("source:").is_none_or(str::is_empty) {
+        return Err(LocalPoolError::invalid_state(
+            "invalid source credential reference",
+        ));
+    }
+    if let Some(configured) = VAULT.get()
+        && let Some(secret) = configured.vault.load(secret_ref).map_err(vault_error)?
+    {
+        return Ok(Some(secret));
+    }
+    read_keyring_only(secret_ref)
+}
+
+fn read_named(user: &str) -> Result<Option<String>> {
+    crate::key_storage::load_named_secret_read_only(user)
+        .map_err(|error| LocalPoolError::new(ErrorCode::SecretStoreUnavailable, error))
+}
+
+fn read_keyring_only(secret_ref: &str) -> Result<Option<String>> {
+    if let Some(secret) = read_named(&keyring_user(secret_ref)?)? {
+        return Ok(Some(secret));
+    }
+    read_named(&legacy_keyring_user(secret_ref)?)
+}
+
 /// Diagnostic reads must not initialize keys, migrate entries, or recover files.
 pub(crate) fn load_read_only(vault_root: &Path, secret_ref: &str) -> Result<Option<String>> {
     validate_secret_ref(secret_ref)?;
-    let read_named = |user: &str| {
-        crate::key_storage::load_named_secret_read_only(user)
-            .map_err(|error| LocalPoolError::new(ErrorCode::SecretStoreUnavailable, error))
-    };
     if Vault::has_persisted_data(vault_root) {
         let encoded = read_named(VAULT_KEY_USER)?.ok_or_else(|| {
             LocalPoolError::new(
@@ -168,10 +390,7 @@ pub(crate) fn load_read_only(vault_root: &Path, secret_ref: &str) -> Result<Opti
             return Ok(Some(secret));
         }
     }
-    if let Some(secret) = read_named(&keyring_user(secret_ref)?)? {
-        return Ok(Some(secret));
-    }
-    read_named(&legacy_keyring_user(secret_ref)?)
+    read_keyring_only(secret_ref)
 }
 
 /// Presence check for snapshots. A vault hit does not clone the secret.
@@ -411,6 +630,17 @@ mod tests {
         let legacy_user = legacy_keyring_user(&secret_ref).unwrap();
         save_named_secret(&legacy_user, "legacy-secret").unwrap();
 
+        assert!(inspect_source_slot("account:fixture").is_err());
+        assert_eq!(
+            inspect_source_slot(&secret_ref).unwrap().as_deref(),
+            Some("legacy-secret")
+        );
+        assert!(read_named(&legacy_user).unwrap().is_some());
+        assert!(
+            read_named(&keyring_user(&secret_ref).unwrap())
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             load_keyring_secret(&secret_ref).unwrap().as_deref(),
             Some("legacy-secret")

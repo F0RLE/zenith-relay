@@ -190,7 +190,7 @@ impl TelemetryDb {
             .cache_write_ttl
             .as_deref()
             .and_then(zenith_relay_core::usage::normalize_reported_cache_ttls);
-        let mut connection = self.lock_connection()?;
+        let mut connection = self.writer(super::writer::StoreWriter::Usage)?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
@@ -204,16 +204,8 @@ impl TelemetryDb {
         if projection_only && previous_usage.is_none() {
             return Ok(());
         }
-        let request_timing = event
-            .routing
-            .as_ref()
-            .and_then(|routing| routing.request_timing.as_ref());
         let send = UsageTotalsSample::from(event);
-        let request = UsageTotalsSample {
-            latency_ms: request_timing.map_or(send.latency_ms, |timing| timing.duration_ms),
-            ttft_ms: request_timing.map_or(send.ttft_ms, |timing| timing.ttft_ms),
-            ..send
-        };
+        let request = send.for_request(event);
         let stored_attempt = if record_send {
             previous_usage_log(&transaction, &event.request_id, Some(event.attempt))?
         } else {
@@ -327,7 +319,7 @@ impl TelemetryDb {
     }
 
     pub fn clear(&self) -> Result<()> {
-        let mut connection = self.lock_connection()?;
+        let mut connection = self.writer(super::writer::StoreWriter::Usage)?;
         let transaction = connection.transaction().map_err(db_error)?;
         transaction
             .execute_batch("DELETE FROM request_logs; DELETE FROM request_attempts; DELETE FROM usage_candidate_rollups; DELETE FROM usage_image_price_rollups; DELETE FROM weekly_capacity_anchors; DELETE FROM weekly_capacity_history;")

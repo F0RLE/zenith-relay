@@ -39,7 +39,7 @@ fn mixed_membership_is_atomic_and_rollback_keeps_new_usage() {
     let removal = PoolMembershipPatch {
         accounts: BTreeMap::from([(
             "a".into(),
-            AccountPoolMembership::requested("a", false).unwrap(),
+            AccountPoolMembership::requested(&member, false).unwrap(),
         )]),
         sources: BTreeMap::from([(source.id.clone(), false)]),
     };
@@ -307,14 +307,7 @@ fn state_items_upgrade_preserves_the_previous_inventory() {
     let (root, store, connection) = seeded();
     let before = store.accounts().to_vec();
     drop(store);
-    connection
-        .execute_batch(
-            "DROP TABLE app_state_items;
-             DROP TABLE weekly_capacity_history;
-             DROP TABLE weekly_capacity_anchors;
-             PRAGMA user_version = 39;",
-        )
-        .unwrap();
+    downgrade_seeded_fixture(&connection, 39, "");
     let store = LocalPoolStore::open(root.clone()).unwrap();
     assert_eq!(store.accounts(), before);
     assert_eq!(

@@ -1,6 +1,8 @@
 //! Common reference workload for comparable subscription cards, not a balance.
 use super::*;
-use zenith_relay_core::protocol::{QuotaWindowUsage, WeeklyValueCalibration};
+use zenith_relay_core::protocol::{
+    QuotaWindowUsage, WEEKLY_CAPACITY_MIN_CONSUMED_BP, WeeklyValueCalibration,
+};
 
 #[cfg(test)]
 mod tests;
@@ -77,7 +79,7 @@ fn valid_window(value: &CapacityObservation<'_>) -> bool {
     !value.ledger.is_empty()
         && !value.account_ids.is_empty()
         && value.window.observed_at_ms > value.relay_only_since_ms
-        && CapacityObservation::usable_weekly_source(value.plan, value.window, value.now_ms)
+        && weekly_capacity_source_is_usable(value.plan, value.window, value.now_ms)
 }
 
 fn compatible_sample(
@@ -126,7 +128,7 @@ pub(super) fn compatible_measurement(
         && sample.pricing_revision == next.pricing_revision
         && sample.workload.is_some()
         && (8_000..=10_000).contains(&sample.pricing_coverage_basis_points)
-        && (MIN_CONSUMED..=10_000).contains(&sample.consumed)
+        && (WEEKLY_CAPACITY_MIN_CONSUMED_BP..=10_000).contains(&sample.consumed)
         && sample
             .micro_usd
             .is_some_and(|cost| (1..=9_007_199_254_740_991).contains(&cost))
@@ -257,16 +259,10 @@ fn project(
         let Some(calibration) = calibrations.get(&cohort(observation)) else {
             continue;
         };
-        let window = observation.window;
-        let value = QuotaWindowUsage {
-            ledger_key: observation.ledger.to_owned(),
-            kind: window.kind,
-            window_start_ms: window.window_start_ms.unwrap_or_default(),
-            observed_at_ms: window.observed_at_ms,
-            window_minutes: window.window_minutes.unwrap_or_default(),
-            reset_at_ms: window.reset_at_ms.unwrap_or_default(),
-            available_basis_points: window.available_basis_points.unwrap_or_default(),
-            calibration: calibration.clone(),
+        let Some(value) =
+            QuotaWindowUsage::from_window(observation.ledger, observation.window, calibration)
+        else {
+            continue;
         };
         for id in observation.account_ids {
             result.insert(id.clone(), value.clone());

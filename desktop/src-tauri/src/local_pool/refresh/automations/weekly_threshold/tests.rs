@@ -116,9 +116,10 @@ async fn linked_attempt_history_survives_reader_disable_and_selection_changes() 
         &settings,
         &selected.account.id,
     ));
-    records
-        .weekly_reset_fingerprints
-        .insert(reader.account.id.clone(), format!("{PREFIX}200{PENDING}"));
+    records.weekly_reset_fingerprints.insert(
+        reader.account.id.clone(),
+        "weekly-threshold:200:pending".into(),
+    );
     assert!(has_pending_confirmation(
         &records,
         &[reader.clone(), selected.clone()],
@@ -144,7 +145,7 @@ async fn linked_attempt_history_survives_reader_disable_and_selection_changes() 
     ));
     records
         .weekly_reset_fingerprints
-        .insert(reader.account.id.clone(), format!("{PREFIX}200"));
+        .insert(reader.account.id.clone(), "weekly-threshold:200".into());
     assert!(super::already_attempted(
         &records,
         &settings,
@@ -321,14 +322,14 @@ async fn ambiguous_threshold_redemption_is_persisted_until_fresh_full_confirmati
     let id = response.account.account.id.clone();
     let now = current_time_ms();
     let deadline = now + 86_400_000;
-    let marker = format!("{PREFIX}{deadline}{PENDING}");
+    let marker = threshold_pending_marker(deadline);
     original.mark_weekly_reset_applied(&id, &marker).unwrap();
     let root = original.root.clone();
     original.refresh.shutdown().await;
     drop(original);
     let state = DesktopState::open(root).unwrap();
     let (_, fence) = state.store().unwrap().account_refresh_scope(&id).unwrap();
-    confirm_redemption(&state, &response, &fence).unwrap();
+    resolve_redemption(&state, &response, &fence).unwrap();
     assert!(has_pending_redemption(
         state.store().unwrap().automations(),
         &Default::default(),
@@ -349,7 +350,7 @@ async fn ambiguous_threshold_redemption_is_persisted_until_fresh_full_confirmati
             .unwrap()
             .upsert_account(response.account.clone())
             .unwrap();
-        confirm_redemption(&state, &response, &fence).unwrap();
+        resolve_redemption(&state, &response, &fence).unwrap();
         assert!(has_pending_redemption(
             state.store().unwrap().automations(),
             &Default::default(),
@@ -359,12 +360,18 @@ async fn ambiguous_threshold_redemption_is_persisted_until_fresh_full_confirmati
     let window = response.account.account.quota.secondary.as_mut().unwrap();
     window.available_basis_points = Some(10_000);
     window.window_minutes = Some(10_080);
+    window.reset_at_ms = None;
     state
         .store()
         .unwrap()
         .upsert_account(response.account.clone())
         .unwrap();
-    confirm_redemption(&state, &response, &fence).unwrap();
+    assert!(
+        evaluate_weekly_exhaustions(&state, &response, &fence)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(!has_pending_redemption(
         state.store().unwrap().automations(),
         &Default::default(),
@@ -380,5 +387,73 @@ async fn ambiguous_threshold_redemption_is_persisted_until_fresh_full_confirmati
         &id,
         deadline
     ));
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn a_proven_new_week_rearms_the_threshold_after_missing_full_quota() {
+    const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+    let original = state();
+    let mut response = exhausted_response(&original);
+    let id = response.account.account.id.clone();
+    let now = current_time_ms();
+    let old_deadline = now - 60_000;
+    let mut records = original.store().unwrap().automations().clone();
+    records.tasks[0].weekly_reset_remaining_basis_points = Some(100);
+    records
+        .weekly_reset_fingerprints
+        .insert(id.clone(), threshold_pending_marker(old_deadline));
+    original
+        .store()
+        .unwrap()
+        .replace_automations(records)
+        .unwrap();
+    let root = original.root.clone();
+    original.refresh.shutdown().await;
+    drop(original);
+    let state = DesktopState::open(root).unwrap();
+    let fence = state.store().unwrap().account_refresh_fence(&id).unwrap();
+    let update = |response: &mut AccountQuotaRefreshResponse, reset| {
+        let window = response.account.account.quota.secondary.as_mut().unwrap();
+        window.available_basis_points = Some(50);
+        window.observed_at_ms = now;
+        window.reset_at_ms = Some(reset);
+        window.window_start_ms = Some(reset - WEEK_MS);
+        state
+            .store()
+            .unwrap()
+            .upsert_account(response.account.clone())
+            .unwrap();
+    };
+    update(&mut response, now + 60_000);
+    resolve_redemption(&state, &response, &fence).unwrap();
+    assert!(
+        current_threshold_deadline(&state, &response, &fence, &fence, now)
+            .unwrap()
+            .is_none()
+    );
+
+    let next_deadline = old_deadline + WEEK_MS;
+    update(&mut response, next_deadline);
+    let mut unrelated = response.clone();
+    unrelated.account.account.id = "another-reader".into();
+    resolve_redemption(&state, &unrelated, &fence).unwrap();
+    assert!(
+        current_threshold_deadline(&state, &response, &fence, &fence, now)
+            .unwrap()
+            .is_none()
+    );
+
+    resolve_redemption(&state, &response, &fence).unwrap();
+    assert_eq!(
+        current_threshold_deadline(&state, &response, &fence, &fence, now).unwrap(),
+        Some(next_deadline)
+    );
+    let records = state.store().unwrap().automations().clone();
+    assert_eq!(
+        records.weekly_reset_fingerprints[&id],
+        format!("weekly-threshold:{old_deadline}")
+    );
+    assert!(records.state.history().is_empty());
     cleanup(state).await;
 }

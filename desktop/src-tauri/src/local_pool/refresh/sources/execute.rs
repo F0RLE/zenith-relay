@@ -1,18 +1,13 @@
-use super::{
-    DesktopState, RefreshRead, RefreshReadResult, SourceCatalogRefresh, SourceCatalogRefreshStatus,
-};
+use super::{DesktopState, RefreshRead, RefreshReadResult, SourceCatalogRefresh};
 use crate::local_pool::{
     error::{ErrorCode, LocalPoolError, Result},
-    runtime::{
-        core_error, fence_runtime_candidates, queue_active_client_catalog_refresh,
-        restart_or_rollback,
-    },
+    runtime::{fence_runtime_candidates, queue_active_client_catalog_refresh, restart_or_rollback},
     source_connection,
-    store::{SourceRefreshFence, secret_store},
+    store::SourceRefreshFence,
 };
 use zenith_relay_core::{
     ProviderSource,
-    scheduler::refresh::{RefreshKind, SourceStatsObservation},
+    scheduler::refresh::{RefreshKind, SourceStatsObservation, provider_quota_verification_delay},
     source_catalog_changed,
 };
 
@@ -74,38 +69,11 @@ pub(super) async fn execute(
             };
             let applied = state
                 .store()?
-                .apply_source_refresh(fence, |source_record| {
-                    let (status, failure) = match source_read.read_value {
-                        Ok(discovery) => {
-                            discovery.apply_catalog(
-                                &mut source_record.base_url,
-                                &mut source_record.models,
-                                &mut source_record.protocol_bindings,
-                                &mut source_record.protocol_config,
-                                &mut source_record.detected_model_prices,
-                            );
-                            let failure = discovery.failure_summary();
-                            let status = if failure.is_some() {
-                                SourceCatalogRefreshStatus::Partial
-                            } else {
-                                SourceCatalogRefreshStatus::Complete
-                            };
-                            source_record.normalize();
-                            source_record
-                                .validate_protocol_bindings()
-                                .map_err(LocalPoolError::invalid_state)?;
-                            (status, failure)
-                        }
-                        Err(error) => (
-                            SourceCatalogRefreshStatus::Failed,
-                            Some(core_error(error).message),
-                        ),
-                    };
-                    source_record.last_test_status =
-                        Some(if failure.is_some() { "error" } else { "ok" }.into());
-                    source_record.last_error = failure;
-                    source_record.last_test_at = Some(chrono::Utc::now().to_rfc3339());
-                    Ok(status)
+                .apply_source_refresh(fence, |source_record| match source_read.read_value {
+                    Ok(discovery) => source_record
+                        .apply_discovered_catalog(&discovery)
+                        .map_err(LocalPoolError::invalid_state),
+                    Err(error) => Ok(source_record.record_catalog_failure(&error)),
                 })?;
             if applied.previous_source.base_url != applied.source.base_url {
                 state
@@ -131,14 +99,31 @@ pub(super) async fn execute(
             )))
         }
         RefreshKind::Balance => {
-            let stats_read = zenith_relay_core::read_source_provider_stats_with_scope_and_proxy(
-                &provider_source.base_url,
-                &provider_source.api_key,
-                provider_source.proxy_url.as_deref(),
-                source_http_scope(state, fence),
-            )
-            .await;
+            let subscription = before.key_access.filter(|a| a.connector.subscription());
+            let scope = source_http_scope(state, fence);
+            let read_started_ms = super::super::current_time_ms();
+            let stats_read = match subscription {
+                Some(access) => {
+                    zenith_relay_core::read_subscription_stats(access, &provider_source, scope)
+                        .await
+                }
+                None => {
+                    zenith_relay_core::read_source_provider_stats_with_scope_and_proxy(
+                        &provider_source.base_url,
+                        &provider_source.api_key,
+                        provider_source.proxy_url.as_deref(),
+                        scope,
+                    )
+                    .await
+                }
+            };
             let _mutation = lock_after_read(stats_read.retry_after_ms).await?;
+            if let Some(access) = subscription
+                && stats_read.read_value.is_err()
+                && let Some(runtime) = state.gateway.runtime().await
+            {
+                runtime.invalidate_provider_quota(&before.id, access.connector, read_started_ms);
+            }
             let provider_stats = stats_read
                 .read_value
                 .map_err(|message| LocalPoolError::new(ErrorCode::GatewayUnavailable, message))?;
@@ -149,9 +134,53 @@ pub(super) async fn execute(
                 }
                 _ => None,
             });
+            let now = super::super::current_time_ms();
+            let saved = if subscription.is_some() && previous_source_stats.is_none() {
+                state.store()?.saved_plan_blocks(fence, now).map(|quota| {
+                    let mut stats = zenith_relay_core::SourceProviderStats::empty(
+                        provider_stats.provider,
+                        zenith_relay_core::SourceStatsStatus::Available,
+                    );
+                    stats.balance_kind = zenith_relay_core::SourceBalanceKind::Subscription;
+                    stats.as_of_ms = Some(quota.observed_at_ms);
+                    stats.quota_windows = quota.windows;
+                    stats.stale = true;
+                    stats
+                })
+            } else {
+                None
+            };
+            let stats = provider_stats.observed(previous_source_stats.or(saved.as_ref()), now);
+            if let Some(access) = subscription
+                && !stats.stale
+                && let Some(quota) = stats.subscription_quota()
+            {
+                let saved = state.store()?.save_plan_blocks(fence, &quota);
+                if let Some(delay) = provider_quota_verification_delay(&before.id, &quota, now) {
+                    state.refresh.schedule_after(&fence.identity(), kind, delay);
+                }
+                if let Some(runtime) = state.gateway.runtime().await {
+                    if saved.is_err() {
+                        // The denial still applies, but no positive balance or
+                        // permission to pay may escape a failed checkpoint.
+                        runtime.reject_provider_quota_checkpoint(
+                            &before.id,
+                            access.connector,
+                            quota,
+                        );
+                    } else {
+                        runtime.update_provider_quota(&before.id, access.connector, quota);
+                    }
+                }
+                saved?;
+            } else if let Some(access) = subscription
+                && let Some(runtime) = state.gateway.runtime().await
+            {
+                runtime.invalidate_provider_quota(&before.id, access.connector, read_started_ms);
+            }
             Ok(RefreshRead::SourceStats(SourceStatsObservation::new(
                 provider_source.base_url,
-                provider_stats.observed(previous_source_stats, super::super::current_time_ms()),
+                stats,
             )))
         }
         _ => Err(LocalPoolError::invalid_state(
@@ -167,9 +196,16 @@ fn source_http_scope(
     let desktop_state = state.clone();
     let refresh_fence = fence.clone();
     zenith_relay_core::scheduler::refresh::http::ManagementHttpScope::checked(move || {
-        desktop_state
-            .store()
-            .is_ok_and(|store| store.ensure_source_refresh_current(&refresh_fence).is_ok())
+        desktop_state.store().is_ok_and(|store| {
+            store
+                .source_at_refresh_fence(&refresh_fence)
+                .is_ok_and(|source| {
+                    source
+                        .key_access
+                        .and_then(|a| a.grant_expires_at_ms)
+                        .is_none_or(|at| at > zenith_relay_core::unix_time_ms())
+                })
+        })
     })
 }
 
@@ -190,7 +226,7 @@ fn validate(
 ) -> Result<()> {
     let store = state.store()?;
     let stored_source = store.source_at_refresh_endpoint(fence, &checked.base_url)?;
-    if secret_store::load(&stored_source.secret_ref)?.as_deref() != Some(checked.api_key.as_str()) {
+    if source_connection::stored_key(stored_source)?.as_deref() != Some(checked.api_key.as_str()) {
         return Err(SourceRefreshFence::conflict());
     }
     Ok(())

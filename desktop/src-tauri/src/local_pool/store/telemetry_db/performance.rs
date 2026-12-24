@@ -124,7 +124,7 @@ impl TelemetryDb {
         for sample in samples {
             sample.validate()?;
         }
-        let mut connection = self.connection.lock().map_err(lock_error)?;
+        let mut connection = self.writer(super::writer::StoreWriter::Performance)?;
         let transaction = connection.transaction().map_err(db_error)?;
         {
             let mut statement = transaction

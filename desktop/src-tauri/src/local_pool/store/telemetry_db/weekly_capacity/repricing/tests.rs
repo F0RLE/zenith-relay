@@ -210,6 +210,7 @@ fn relevant_prices_revalue_the_same_interval_without_refreshing_its_age_or_histo
                     to_ms: Some(to),
                     bucket_ms: Some(DAY_MS),
                     account_id: Some("b".into()),
+                    ..Default::default()
                 },
                 now,
                 std::slice::from_ref(&observation),

@@ -4,6 +4,7 @@ use super::{
     LocalPoolStore, STATE_SOURCES,
     refresh_revisions::{advance_revision, reconcile_revisions, valid_revision_index},
     serialize_state,
+    vault::SourceWriteId,
 };
 use crate::local_pool::{
     error::{ErrorCode, LocalPoolError, Result},
@@ -11,7 +12,10 @@ use crate::local_pool::{
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ops::Range};
-use zenith_relay_core::{SourceTransportRecord, scheduler::refresh::RefreshIdentity};
+use zenith_relay_core::{
+    QUOTA_STALE_AFTER_MS, SourceTransportRecord, quota::ProviderQuota,
+    scheduler::refresh::RefreshIdentity,
+};
 
 pub(super) const STATE_SOURCE_REVISIONS: &str = "source_refresh_revisions";
 #[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -19,6 +23,12 @@ pub(super) const STATE_SOURCE_REVISIONS: &str = "source_refresh_revisions";
 pub(super) struct SourceRefreshRevisions {
     clock: u64,
     sources: BTreeMap<String, u64>,
+    // Only a random transaction ID crosses the vault / SQLite boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_secret_write: Option<SourceWriteId>,
+    // Only negative evidence with a deadline survives a process restart.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    plan_blocks: BTreeMap<String, ProviderQuota>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -30,6 +40,7 @@ pub(crate) struct SourceRefreshFence {
 pub(crate) struct SavedSource<'a> {
     fence: SourceRefreshFence,
     previous_source: Option<ProviderSourceRecord>,
+    previous_blocks: Option<ProviderQuota>,
     source: &'a ProviderSourceRecord,
 }
 
@@ -48,12 +59,16 @@ pub(crate) struct SavedSourceEdit {
 pub(crate) struct RemovedSource {
     index: usize,
     source: ProviderSourceRecord,
+    previous_blocks: Option<ProviderQuota>,
 }
 
-#[derive(PartialEq, Eq)]
-enum SourceEntryWrite {
+enum SourceEntryWrite<'a> {
     Configuration,
     Observation,
+    Credential {
+        id: Option<SourceWriteId>,
+        blocks: Option<&'a ProviderQuota>,
+    },
 }
 
 #[derive(Debug)]
@@ -97,7 +112,7 @@ impl SourceRefreshRevisions {
         previous_sources: &[ProviderSourceRecord],
         sources: &[ProviderSourceRecord],
     ) -> Result<Self> {
-        let (clock, sources) = reconcile_revisions(
+        let (clock, revisions) = reconcile_revisions(
             self.clock,
             &self.sources,
             previous_sources,
@@ -106,7 +121,28 @@ impl SourceRefreshRevisions {
             same_scope,
         )
         .ok_or_else(invalid)?;
-        Ok(Self { clock, sources })
+        let mut plan_blocks = self.plan_blocks.clone();
+        if !plan_blocks.is_empty() {
+            let old = previous_sources
+                .iter()
+                .map(|s| (s.id.as_str(), s))
+                .collect::<BTreeMap<_, _>>();
+            let new = sources
+                .iter()
+                .map(|s| (s.id.as_str(), s))
+                .collect::<BTreeMap<_, _>>();
+            plan_blocks.retain(|id, _| {
+                old.get(id.as_str())
+                    .zip(new.get(id.as_str()))
+                    .is_some_and(|(a, b)| same_plan(a, b))
+            });
+        }
+        Ok(Self {
+            clock,
+            sources: revisions,
+            last_secret_write: self.last_secret_write,
+            plan_blocks,
+        })
     }
 
     fn with_source_entry(&self, source_id: &str, present: bool) -> Result<Self> {
@@ -116,6 +152,7 @@ impl SourceRefreshRevisions {
             updated.sources.insert(source_id.into(), revision);
         } else {
             updated.sources.remove(source_id);
+            updated.plan_blocks.remove(source_id);
         }
         Ok(updated)
     }
@@ -127,13 +164,82 @@ impl SourceRefreshRevisions {
     ) -> Result<Option<Self>> {
         match (previous, updated) {
             (Some(previous), Some(updated)) if same_scope(previous, updated) => Ok(None),
-            (_, Some(updated)) => self.with_source_entry(&updated.id, true).map(Some),
+            (_, Some(updated)) => {
+                let mut next = self.with_source_entry(&updated.id, true)?;
+                if !previous.is_some_and(|old| same_plan(old, updated)) {
+                    next.plan_blocks.remove(&updated.id);
+                }
+                Ok(Some(next))
+            }
             (Some(previous), None) => self.with_source_entry(&previous.id, false).map(Some),
             (None, None) => Err(invalid()),
         }
     }
 }
 impl LocalPoolStore {
+    pub(crate) fn last_source_write(&self) -> Option<SourceWriteId> {
+        self.source_refresh_revisions.last_secret_write
+    }
+
+    pub(crate) fn saved_plan_blocks(
+        &self,
+        fence: &SourceRefreshFence,
+        now: u64,
+    ) -> Option<ProviderQuota> {
+        if !self
+            .source_at_refresh_fence(fence)
+            .ok()?
+            .personal_subscription()
+        {
+            return None;
+        }
+        let saved = self
+            .source_refresh_revisions
+            .plan_blocks
+            .get(&fence.source_id)?;
+        let windows: Vec<_> = saved.blocks_at(now, QUOTA_STALE_AFTER_MS).collect();
+        (!windows.is_empty()).then_some(ProviderQuota {
+            observed_at_ms: saved.observed_at_ms,
+            windows,
+        })
+    }
+
+    pub(crate) fn save_plan_blocks(
+        &mut self,
+        fence: &SourceRefreshFence,
+        quota: &ProviderQuota,
+    ) -> Result<()> {
+        if !self.source_at_refresh_fence(fence)?.personal_subscription() {
+            return Err(SourceRefreshFence::conflict());
+        }
+        let windows: Vec<_> = quota
+            .blocks_at(quota.observed_at_ms, QUOTA_STALE_AFTER_MS)
+            .collect();
+        let previous = self
+            .source_refresh_revisions
+            .plan_blocks
+            .get(&fence.source_id);
+        if previous.map_or(windows.is_empty(), |p| p.windows == windows) {
+            return Ok(());
+        }
+        let mut updated = self.source_refresh_revisions.clone();
+        if windows.is_empty() {
+            updated.plan_blocks.remove(&fence.source_id);
+        } else {
+            updated.plan_blocks.insert(
+                fence.source_id.clone(),
+                ProviderQuota {
+                    observed_at_ms: quota.observed_at_ms,
+                    windows,
+                },
+            );
+        }
+        self.database
+            .replace_state_json(&[(STATE_SOURCE_REVISIONS, serialize_state(&updated)?)])?;
+        self.source_refresh_revisions = updated;
+        Ok(())
+    }
+
     pub(crate) fn source_refresh_scope(
         &self,
         source_id: &str,
@@ -207,19 +313,69 @@ impl LocalPoolStore {
     }
 
     pub fn upsert_source(&mut self, source: ProviderSourceRecord) -> Result<()> {
-        self.write_source_record(source).map(drop)
+        self.write_source_record(source, SourceEntryWrite::Configuration)
+            .map(drop)
     }
 
     pub(crate) fn save_source_with_rollback<'a>(
         &mut self,
         source: &'a ProviderSourceRecord,
+        write_id: Option<SourceWriteId>,
     ) -> Result<SavedSource<'a>> {
-        let previous_source = self.write_source_record(source.clone())?;
+        let previous_blocks = self
+            .source_refresh_revisions
+            .plan_blocks
+            .get(&source.id)
+            .cloned();
+        let write = match write_id {
+            Some(id) => {
+                // The vault has verified the same principal (or the claimed
+                // rotating grant). A new access token is not a quota reset.
+                // Static plan keys, by contrast, can name a different owner.
+                let blocks = previous_blocks.as_ref().filter(|_| {
+                    source.expiring_grant()
+                        && self
+                            .source(&source.id)
+                            .is_some_and(|old| old.expiring_grant() && same_plan(old, source))
+                });
+                SourceEntryWrite::Credential {
+                    id: Some(id),
+                    blocks,
+                }
+            }
+            None => SourceEntryWrite::Configuration,
+        };
+        let previous_source = self.write_source_record(source.clone(), write)?;
         Ok(SavedSource {
             fence: self.source_refresh_fence(&source.id)?,
             previous_source,
+            previous_blocks,
             source,
         })
+    }
+
+    /// A fixed cost belongs to the physical plan, not a model, credential
+    /// revision or protocol. It never needs a runtime restart or a fetch.
+    pub(crate) fn set_source_subscription_cost(
+        &mut self,
+        id: &str,
+        cost: Option<u64>,
+    ) -> Result<()> {
+        let mut source = self
+            .source(id)
+            .cloned()
+            .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "source not found"))?;
+        if !source.personal_subscription() {
+            return Err(LocalPoolError::invalid_state(
+                "expected a subscription connection",
+            ));
+        }
+        source.purchase_cost_micro_usd = cost;
+        source
+            .validate_price_overrides()
+            .map_err(LocalPoolError::invalid_state)?;
+        let edit = self.prepare_source_edit(source, &BTreeMap::new())?;
+        self.save_source_edit(edit).map(drop)
     }
 
     /// The setup guard keeps source positions stable through commit and publication.
@@ -283,6 +439,7 @@ impl LocalPoolStore {
             .last_test_status
             .clone_from(&current.last_test_status);
         source.last_error.clone_from(&current.last_error);
+        source.catalog_issue.clone_from(&current.catalog_issue);
         if priorities.is_empty() && &source == current {
             return Ok(None);
         }
@@ -326,14 +483,31 @@ impl LocalPoolStore {
         self.save_source_edit(edit).map(drop)
     }
 
-    pub(crate) fn remove_source(&mut self, source_id: &str) -> Result<RemovedSource> {
+    pub(crate) fn remove_source(
+        &mut self,
+        source_id: &str,
+        write_id: SourceWriteId,
+    ) -> Result<RemovedSource> {
         let index = self
             .source_index(source_id)
             .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "source not found"))?;
+        let previous_blocks = self
+            .source_refresh_revisions
+            .plan_blocks
+            .get(source_id)
+            .cloned();
+        let write = SourceEntryWrite::Credential {
+            id: Some(write_id),
+            blocks: None,
+        };
         let source = self
-            .commit_source_entry(index..index + 1, None, SourceEntryWrite::Configuration)?
+            .commit_source_entry(index..index + 1, None, write)?
             .ok_or_else(invalid)?;
-        Ok(RemovedSource { index, source })
+        Ok(RemovedSource {
+            index,
+            source,
+            previous_blocks,
+        })
     }
 
     pub(crate) fn restore_removed_source(&mut self, removed: &RemovedSource) -> Result<()> {
@@ -346,7 +520,10 @@ impl LocalPoolStore {
         self.commit_source_entry(
             removed.index..removed.index,
             Some(removed.source.clone()),
-            SourceEntryWrite::Configuration,
+            SourceEntryWrite::Credential {
+                id: None,
+                blocks: removed.previous_blocks.as_ref(),
+            },
         )
         .map(drop)
     }
@@ -354,16 +531,17 @@ impl LocalPoolStore {
     fn write_source_record(
         &mut self,
         mut source: ProviderSourceRecord,
+        write: SourceEntryWrite<'_>,
     ) -> Result<Option<ProviderSourceRecord>> {
         let index = self.source_index(&source.id).unwrap_or(self.sources.len());
         if let Some(previous) = self.sources.get(index) {
             source.last_used_at.clone_from(&previous.last_used_at);
-            if previous == &source {
+            if previous == &source && matches!(write, SourceEntryWrite::Configuration) {
                 return Ok(Some(source));
             }
         }
         let end = (index + 1).min(self.sources.len());
-        self.commit_source_entry(index..end, Some(source), SourceEntryWrite::Configuration)
+        self.commit_source_entry(index..end, Some(source), write)
     }
 
     pub(crate) fn apply_source_refresh<'a, T>(
@@ -394,7 +572,15 @@ impl LocalPoolStore {
     }
 
     pub(crate) fn rollback_saved_source(&mut self, saved: &SavedSource<'_>) -> Result<bool> {
-        self.rollback_source(&saved.fence, saved.previous_source.as_ref(), saved.source)
+        self.rollback_source(
+            &saved.fence,
+            saved.previous_source.as_ref(),
+            saved.source,
+            SourceEntryWrite::Credential {
+                id: None,
+                blocks: saved.previous_blocks.as_ref(),
+            },
+        )
     }
 
     pub(crate) fn rollback_source_refresh<T>(
@@ -405,6 +591,7 @@ impl LocalPoolStore {
             applied.fence,
             Some(&applied.previous_source),
             &applied.source,
+            SourceEntryWrite::Configuration,
         )
     }
 
@@ -414,6 +601,7 @@ impl LocalPoolStore {
         fence: &SourceRefreshFence,
         previous: Option<&ProviderSourceRecord>,
         attempted: &ProviderSourceRecord,
+        write: SourceEntryWrite<'_>,
     ) -> Result<bool> {
         if self.ensure_source_refresh_current(fence).is_err() {
             return Ok(false);
@@ -431,7 +619,7 @@ impl LocalPoolStore {
             restored.last_used_at.clone_from(&current.last_used_at);
             restored
         });
-        self.commit_source_entry(index..index + 1, restored, SourceEntryWrite::Configuration)?;
+        self.commit_source_entry(index..index + 1, restored, write)?;
         Ok(true)
     }
 
@@ -445,15 +633,28 @@ impl LocalPoolStore {
         &mut self,
         range: Range<usize>,
         source: Option<ProviderSourceRecord>,
-        write: SourceEntryWrite,
+        write: SourceEntryWrite<'_>,
     ) -> Result<Option<ProviderSourceRecord>> {
         let previous = self.sources.get(range.clone()).ok_or_else(invalid)?.first();
-        let observation = write == SourceEntryWrite::Observation;
-        let revisions = if observation {
-            None
-        } else {
-            self.source_refresh_revisions
-                .for_entry_change(previous, source.as_ref())?
+        let observation = matches!(write, SourceEntryWrite::Observation);
+        let revisions = match write {
+            SourceEntryWrite::Observation => None,
+            SourceEntryWrite::Configuration => self
+                .source_refresh_revisions
+                .for_entry_change(previous, source.as_ref())?,
+            SourceEntryWrite::Credential { id, blocks } => {
+                let source_id = &source.as_ref().or(previous).ok_or_else(invalid)?.id;
+                let mut next = self
+                    .source_refresh_revisions
+                    .with_source_entry(source_id, source.is_some())?;
+                next.last_secret_write = id;
+                if let Some(blocks) = blocks {
+                    next.plan_blocks.insert(source_id.clone(), blocks.clone());
+                } else {
+                    next.plan_blocks.remove(source_id);
+                }
+                Some(next)
+            }
         };
         self.persist_source_inventory(
             self.sources[..range.start]
@@ -495,11 +696,20 @@ impl LocalPoolStore {
         }
     }
 }
+fn same_plan(previous: &ProviderSourceRecord, updated: &ProviderSourceRecord) -> bool {
+    previous.personal_subscription()
+        && previous.key_access.map(|a| a.connector) == updated.key_access.map(|a| a.connector)
+        && previous.secret_ref == updated.secret_ref
+        && previous.base_url == updated.base_url
+}
+
 fn same_scope(
     previous_source: &ProviderSourceRecord,
     updated_source: &ProviderSourceRecord,
 ) -> bool {
     previous_source.enabled == updated_source.enabled
+        && previous_source.key_access.map(|a| a.connector)
+            == updated_source.key_access.map(|a| a.connector)
         && previous_source.transport_identity() == updated_source.transport_identity()
         && previous_source.has_manual_catalog() == updated_source.has_manual_catalog()
 }

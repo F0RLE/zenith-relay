@@ -53,12 +53,10 @@ fn unknown_tier_migration_reclassifies_retained_events_and_preserves_archives() 
     let mut standard = aggregate_test_event("standard-tier", 1, 50, 0, None, 5);
     standard.source_id = "source_known".into();
     database.record(&standard).unwrap();
-    database
-        .connection
-        .lock()
-        .unwrap()
-        .execute_batch(
-            "DROP VIEW usage_sends;
+    downgrade_seeded_fixture(
+        &database.lock_connection().unwrap(),
+        34,
+        "DROP VIEW usage_sends;
          ALTER TABLE request_logs DROP COLUMN image_usage_json;
          ALTER TABLE request_attempts DROP COLUMN image_usage_json;
          DROP INDEX request_attempts_usage_reads;
@@ -70,13 +68,8 @@ fn unknown_tier_migration_reclassifies_retained_events_and_preserves_archives() 
             input_tokens = input_tokens + 700, input_samples = input_samples + 1,
             output_tokens = output_tokens + 7, output_samples = output_samples + 1,
             total_tokens = total_tokens + 707, total_samples = total_samples + 1
-         WHERE candidate_id = 'source_unknown' AND price_class = 'premium_v2';
-         DROP TABLE app_state_items;
-         DROP TABLE weekly_capacity_anchors;
-         DROP TABLE weekly_capacity_history;
-         PRAGMA user_version = 34;",
-        )
-        .unwrap();
+         WHERE candidate_id = 'source_unknown' AND price_class = 'premium_v2';",
+    );
     drop(database);
 
     let catalog = zenith_relay_core::PricingCatalog::from_litellm_json(

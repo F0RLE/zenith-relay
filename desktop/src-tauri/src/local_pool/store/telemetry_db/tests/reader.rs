@@ -5,6 +5,30 @@ use std::{
 };
 
 #[test]
+fn persisted_usage_views_do_not_queue_behind_the_affinity_writer() {
+    let root = crate::files::test_temp_root("relay-writer-independent-reads");
+    let database = Arc::new(TelemetryDb::open(&root.join("usage.sqlite")).unwrap());
+    let mut event = aggregate_test_event("before", 1, 100, 10, None, 1);
+    event.client_context_id = Some("synthetic_context".into());
+    database.record(&event).unwrap();
+    let writer = database.lock_connection().unwrap();
+    let reader = database.clone();
+    let (tx, rx) = mpsc::channel();
+    let task = std::thread::spawn(move || {
+        let sessions = reader.cache_sessions(&UsageQuery::default(), None).unwrap();
+        reader.request_diagnostics("before").unwrap();
+        reader.api_equivalents().unwrap();
+        tx.send(sessions.len()).unwrap();
+    });
+    let result = rx.recv_timeout(Duration::from_secs(5));
+    drop(writer);
+    task.join().unwrap();
+    assert_eq!(result.expect("committed reads waited on writer"), 1);
+    drop(database);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn sql_snapshot_keeps_committed_rows_stable_and_releases_after_errors() {
     let root = crate::files::test_temp_root("relay-sql-reader");
     let database = TelemetryDb::open(&root.join("usage.sqlite")).unwrap();

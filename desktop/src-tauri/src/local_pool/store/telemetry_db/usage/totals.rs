@@ -1,5 +1,7 @@
 use zenith_relay_core::{
-    UsageEvent, protocol::UsageTotals, usage::measured_generation_output_tokens,
+    RoutingDiagnostics, TerminalOutputKind, ToolUseDiagnostics, UsageEvent,
+    protocol::UsageTotals,
+    usage::{TransportResponseFormat, measured_generation_output_tokens},
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -47,6 +49,30 @@ impl From<&UsageEvent> for UsageTotalsSample {
 }
 
 impl UsageTotalsSample {
+    /// The logical report can use a narrower output interval. Keep the send's
+    /// original first-output-to-terminal timing in attempt history.
+    pub(in crate::local_pool::store::telemetry_db) fn for_request(
+        self,
+        event: &UsageEvent,
+    ) -> Self {
+        let timing = event
+            .routing
+            .as_ref()
+            .and_then(|r| r.request_timing.as_ref());
+        Self {
+            latency_ms: timing.map_or(self.latency_ms, |t| t.duration_ms),
+            ttft_ms: timing.map_or(self.ttft_ms, |t| t.ttft_ms),
+            generation_ms: output_interval_ms(
+                event.routing.as_ref(),
+                Some(&event.tool_use),
+                self.latency_ms,
+                self.reasoning_tokens,
+                self.generation_ms,
+            ),
+            ..self
+        }
+    }
+
     pub(in crate::local_pool::store::telemetry_db) fn request_totals(self) -> UsageTotals {
         let mut totals = UsageTotals {
             requests: 1,
@@ -106,6 +132,61 @@ impl UsageTotalsSample {
         }
         totals
     }
+}
+
+fn has_tool_or_nontext_output(tools: &ToolUseDiagnostics) -> bool {
+    tools.tool_call_count > 0
+        || tools.upstream_tool_call_count.unwrap_or_default() > 0
+        || tools
+            .provider_usage
+            .as_ref()
+            .is_some_and(|usage| usage.server_tool_calls.values().any(|&n| n > 0))
+        || matches!(
+            tools.terminal_output,
+            TerminalOutputKind::Empty | TerminalOutputKind::ToolCall | TerminalOutputKind::Mixed
+        )
+}
+
+fn output_interval_ms(
+    routing: Option<&RoutingDiagnostics>,
+    tools: Option<&ToolUseDiagnostics>,
+    latency_ms: u64,
+    reasoning_tokens: Option<u64>,
+    fallback_ms: Option<u64>,
+) -> Option<u64> {
+    let transport = routing.and_then(|r| r.transport.as_ref());
+    if tools.is_some_and(has_tool_or_nontext_output)
+        || transport.and_then(|t| t.response_format) == Some(TransportResponseFormat::Json)
+        || transport
+            .and_then(|t| t.stream_response.as_ref())
+            .is_some_and(|stream| stream.upstream_tool_first_ms.is_some())
+    {
+        return None;
+    }
+    let Some(reads) = transport.and_then(|t| t.websocket_reads.as_deref()) else {
+        return fallback_ms;
+    };
+    // Never substitute the terminal delay for a missing text interval.
+    reasoning_tokens?;
+    let span = reads.last_text_ms?.checked_sub(reads.first_text_ms?)?;
+    (reads.text_delta_count > 1 && span > 0 && span <= latency_ms).then_some(span)
+}
+
+/// Details require observed deltas even when historical totals only have a
+/// first-output-to-completion estimate. A delta need not be a single token.
+pub(super) fn text_output_speed(row: &super::super::UsageLog) -> Option<f64> {
+    if !row.success || row.image_usage.is_some() {
+        return None;
+    }
+    let ms = output_interval_ms(
+        row.routing.as_ref(),
+        row.tool_use.as_ref(),
+        row.latency_ms,
+        row.reasoning_tokens,
+        None,
+    )?;
+    let tokens = measured_generation_output_tokens(row.output_tokens?, row.reasoning_tokens?, ms)?;
+    Some(tokens as f64 * 1_000.0 / ms as f64)
 }
 
 pub(in crate::local_pool::store::telemetry_db) fn apply_usage_totals_delta(

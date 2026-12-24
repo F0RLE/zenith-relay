@@ -15,7 +15,8 @@ use std::collections::BTreeMap;
 
 pub(super) const STATE_REFRESH_REVISIONS: &str = "account_refresh_revisions";
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct AccountRefreshFence {
     pub account_id: String,
     revision: u64,
@@ -135,6 +136,8 @@ impl LocalPoolStore {
                 .zip(accounts)
                 .any(|(previous_account, current_account)| {
                     previous_account.account.id != current_account.account.id
+                        || previous_account.account.in_pool != current_account.account.in_pool
+                        || previous_account.quota_limits != current_account.quota_limits
                         || previous_account
                             .account
                             .is_automatic_quota_monitoring_eligible()
@@ -253,6 +256,7 @@ pub(super) fn same_account_scope(
     account: &LocalAccountRecord,
 ) -> bool {
     previous_account.account.identity == account.account.identity
+        && previous_account.oauth_client_kind == account.oauth_client_kind
         && previous_account.account.auth_mode == account.account.auth_mode
         && previous_account.account.source_id == account.account.source_id
         && previous_account.account.secret_refs == account.account.secret_refs

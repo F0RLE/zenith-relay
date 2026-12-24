@@ -36,7 +36,49 @@ impl ResponseAffinityStore for DesktopResponseAffinityStore {
     }
 
     fn upsert(&self, binding: &ResponseAffinityBinding) -> Result<(), String> {
+        self.upsert_timed(binding).map(|_| ())
+    }
+
+    fn upsert_timed(
+        &self,
+        binding: &ResponseAffinityBinding,
+    ) -> Result<Option<std::time::Duration>, String> {
         self.finish(self.telemetry.upsert_affinity(binding, now_ms()))
+            .map(Some)
+    }
+
+    fn upsert_observed(
+        &self,
+        binding: &ResponseAffinityBinding,
+        phases: &mut Option<zenith_relay_core::usage::AffinityBatchTiming>,
+    ) -> Result<Option<std::time::Duration>, String> {
+        // A single autocommit includes both the SQL step and commit. Use the
+        // existing timed transaction to separate them without another write.
+        self.upsert_batch_observed(std::slice::from_ref(binding), phases)
+    }
+
+    fn atomic_batches(&self) -> bool {
+        true
+    }
+
+    fn upsert_batch(
+        &self,
+        bindings: &[ResponseAffinityBinding],
+    ) -> Result<Option<std::time::Duration>, String> {
+        self.finish(self.telemetry.upsert_affinities(bindings, now_ms()))
+            .map(Some)
+    }
+
+    fn upsert_batch_observed(
+        &self,
+        bindings: &[ResponseAffinityBinding],
+        phases: &mut Option<zenith_relay_core::usage::AffinityBatchTiming>,
+    ) -> Result<Option<std::time::Duration>, String> {
+        self.finish(
+            self.telemetry
+                .upsert_affinities_observed(bindings, now_ms(), Some(phases)),
+        )
+        .map(Some)
     }
 
     fn delete(&self, key: &str) -> Result<(), String> {

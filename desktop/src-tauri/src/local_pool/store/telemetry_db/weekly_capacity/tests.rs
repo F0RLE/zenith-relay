@@ -254,11 +254,12 @@ fn weekly_capacity_persists_anchors_and_counts_linked_routes_as_one_ledger() {
         Some(11_200)
     );
     assert_eq!(before_restart["a"], before_restart["b"]);
-    let scoped = |id: &str| {
+    let scoped = |id: &str, linked_ids: Vec<String>| {
         database
             .weekly_capacity_report(
                 WeeklyCapacityQuery {
                     account_id: Some(id.into()),
+                    linked_ids,
                     ..Default::default()
                 },
                 NOW + 60_000,
@@ -275,8 +276,13 @@ fn weekly_capacity_persists_anchors_and_counts_linked_routes_as_one_ledger() {
             )
             .unwrap()
     };
-    assert_eq!(scoped("b").groups.len(), 1);
-    assert!(scoped("unrelated").groups.is_empty());
+    assert_eq!(scoped("b", vec![]).groups.len(), 1);
+    assert!(scoped("unrelated", vec![]).groups.is_empty());
+    // The selected method was added after the sample was recorded.
+    let card = scoped("new", vec!["new".into(), "a".into(), "b".into()]);
+    assert_eq!(card.groups.len(), 1);
+    assert_eq!(card.groups[0].points.len(), 1);
+    assert_eq!(card.groups[0].current.as_ref().unwrap().account_count, 1);
     let revision = database.weekly_capacity_revision();
     observe(&database, NOW + 60_000, 9_500, "plus", "v1");
     assert_eq!(database.weekly_capacity_revision(), revision);

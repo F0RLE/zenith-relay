@@ -229,7 +229,7 @@ async fn codex_text_opt_in_rebuilds_live_routes_without_enrolling_or_removing_ac
             .await
             .unwrap();
         assert_eq!(summary.gateway.codex_text_models_enabled, enabled);
-        assert!(summary.gateway.block_degraded_routes_enabled);
+        assert!(summary.gateway.request_policy.block_degraded_routes_enabled);
         let summary_account = summary
             .accounts
             .iter()
@@ -310,6 +310,25 @@ async fn explicit_codex_image_membership_survives_restart_and_revokes_live_acces
     };
     assert!(visible(&runtime).is_empty());
     state.gateway.start(runtime.clone(), 0).await.unwrap();
+    let account_available = |runtime: &GatewayRuntime| {
+        runtime
+            .active_pool_scope(&Default::default(), &[account_id.clone()].into())
+            .account_ids
+            .is_some_and(|ids| ids.contains(&account_id))
+    };
+    assert!(!account_available(&runtime));
+    let mut direct_only = state.store().unwrap().account(&account_id).unwrap().clone();
+    direct_only.priority = 5;
+    assert!(runtime.update_account_policy(
+        &account_id,
+        runtime_account_policy(&state, &direct_only, now),
+    ));
+    assert!(
+        !account_available(&runtime),
+        "editing cannot opt a direct account in"
+    );
+    assert!(sync_runtime_account_state(&runtime, &direct_only, now));
+    assert!(!account_available(&runtime));
     {
         let _setup = state.setup_guard().await;
         let update = pool::apply_local_pool_membership(
@@ -345,18 +364,21 @@ async fn explicit_codex_image_membership_survives_restart_and_revokes_live_acces
         assert!(candidate.available, "{candidate:?}");
     }
     assert_native_images_only(&visible(&runtime));
+    assert!(account_available(&runtime));
     // Refreshes and editable model rules cannot turn an image member into a text member.
     assert!(runtime.update_account_models(&account_id, &["gpt-new".into()]));
     let mut policy_account = state.store().unwrap().account(&account_id).unwrap().clone();
     policy_account.allowed_models = vec!["gpt-new".into()];
-    assert!(
-        runtime.update_account_policy(&account_id, runtime_account_policy(&policy_account, now))
-    );
+    assert!(runtime.update_account_policy(
+        &account_id,
+        runtime_account_policy(&state, &policy_account, now),
+    ));
     assert!(visible(&runtime).is_empty());
     policy_account.allowed_models.clear();
-    assert!(
-        runtime.update_account_policy(&account_id, runtime_account_policy(&policy_account, now))
-    );
+    assert!(runtime.update_account_policy(
+        &account_id,
+        runtime_account_policy(&state, &policy_account, now),
+    ));
     assert_native_images_only(&visible(&runtime));
     close_fixture(state, runtime).await;
 
@@ -383,6 +405,7 @@ async fn explicit_codex_image_membership_survives_restart_and_revokes_live_acces
     let saved = state.store().unwrap().account(&account_id).unwrap().clone();
     assert!(!saved.image_pool_enabled && !saved.account.in_pool);
     assert!(visible(&runtime).is_empty());
+    assert!(!account_available(&runtime));
     assert_eq!(saved.effective_models(), &["gpt-test"]);
     assert!(credentials_store.load(&account_id).unwrap().is_some());
     close_fixture(state, runtime).await;

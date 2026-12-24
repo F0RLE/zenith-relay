@@ -1,10 +1,11 @@
 use super::{LEGACY_STATE_FILES, MAX_LEGACY_JSON_BYTES, PersistedState, SQLITE_SIDECAR_SUFFIXES};
+use crate::files::{self, EnsureDirectoryError};
 use crate::local_pool::error::{ErrorCode, LocalPoolError, Result};
 use crate::local_pool::models::CURRENT_SCHEMA_VERSION;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 use zenith_relay_core::path_with_suffix as companion_path;
 
 #[derive(Deserialize)]
@@ -15,20 +16,24 @@ struct LegacyMetadata {
 
 pub(super) fn load_legacy_state(root: &Path) -> Result<Option<PersistedState>> {
     let metadata_path = root.join("metadata.json");
-    if !metadata_path.exists() {
-        if LEGACY_STATE_FILES
-            .iter()
-            .skip(1)
-            .any(|file_name| root.join(file_name).exists())
-        {
-            return Err(LocalPoolError::new(
-                ErrorCode::RecoveryRequired,
-                "legacy local data exist but metadata.json is missing",
-            ));
+    let metadata_bytes =
+        files::read_optional_regular_file_bounded(&metadata_path, MAX_LEGACY_JSON_BYTES)
+            .map_err(|error| legacy_read_error(&metadata_path, error))?;
+    let Some(metadata_bytes) = metadata_bytes else {
+        for file_name in LEGACY_STATE_FILES.iter().skip(1) {
+            if files::symlink_metadata_if_present(&root.join(file_name))
+                .map_err(legacy_io_error)?
+                .is_some()
+            {
+                return Err(LocalPoolError::new(
+                    ErrorCode::RecoveryRequired,
+                    "legacy local data exist but metadata.json is missing",
+                ));
+            }
         }
         return Ok(None);
-    }
-    let metadata: LegacyMetadata = read_legacy_json(&metadata_path)?;
+    };
+    let metadata: LegacyMetadata = decode_legacy_json(&metadata_path, &metadata_bytes)?;
     if metadata.schema_version != CURRENT_SCHEMA_VERSION {
         return Err(LocalPoolError::new(
             ErrorCode::UnsupportedSchema,
@@ -53,18 +58,26 @@ pub(super) fn load_legacy_state(root: &Path) -> Result<Option<PersistedState>> {
 pub(in crate::local_pool::store) fn read_legacy_json<T: DeserializeOwned>(
     path: &Path,
 ) -> Result<T> {
-    let metadata = fs::symlink_metadata(path).map_err(legacy_io_error)?;
-    if !metadata.is_file()
-        || metadata.file_type().is_symlink()
-        || metadata.len() > MAX_LEGACY_JSON_BYTES
-    {
-        return Err(LocalPoolError::new(
+    let bytes = files::read_regular_file_bounded(path, MAX_LEGACY_JSON_BYTES)
+        .map_err(|error| legacy_read_error(path, error))?;
+    decode_legacy_json(path, &bytes)
+}
+
+fn legacy_read_error(path: &Path, error: io::Error) -> LocalPoolError {
+    if error.kind() == io::ErrorKind::InvalidData {
+        LocalPoolError::new(
             ErrorCode::RecoveryRequired,
             format!("legacy local state file is unsafe: {}", path.display()),
-        ));
+        )
+    } else {
+        legacy_io_error(error)
     }
-    let content = fs::read_to_string(path).map_err(legacy_io_error)?;
-    serde_json::from_str(&content).map_err(|error| {
+}
+
+fn decode_legacy_json<T: DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {
+    let content = std::str::from_utf8(bytes)
+        .map_err(|error| legacy_io_error(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+    serde_json::from_str(content).map_err(|error| {
         LocalPoolError::new(
             ErrorCode::RecoveryRequired,
             format!(
@@ -77,39 +90,27 @@ pub(in crate::local_pool::store) fn read_legacy_json<T: DeserializeOwned>(
 
 pub(in crate::local_pool::store) fn cleanup_legacy_state_files(root: &Path) -> Result<()> {
     for file_name in LEGACY_STATE_FILES {
-        let path = root.join(file_name);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-                fs::remove_file(&path).map_err(legacy_io_error)?;
-            }
-            Ok(_) => {
-                return Err(LocalPoolError::new(
-                    ErrorCode::RecoveryRequired,
-                    format!("legacy local state path is unsafe: {}", path.display()),
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(legacy_io_error(error)),
+        if let Some(path) =
+            regular_file_if_present(&root.join(file_name), "legacy local state path")?
+        {
+            fs::remove_file(path).map_err(legacy_io_error)?;
         }
     }
     Ok(())
 }
 
 pub(super) fn ensure_storage_directory(path: &Path) -> Result<()> {
-    fs::create_dir_all(path).map_err(|error| {
-        LocalPoolError::new(
+    files::ensure_real_directory(path).map_err(|error| match error {
+        EnsureDirectoryError::Create(error) => LocalPoolError::new(
             ErrorCode::Io,
             format!("failed to create local pool store: {error}"),
-        )
-    })?;
-    let metadata = fs::symlink_metadata(path).map_err(legacy_io_error)?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(LocalPoolError::new(
+        ),
+        EnsureDirectoryError::Inspect(error) => legacy_io_error(error),
+        EnsureDirectoryError::NotRealDirectory => LocalPoolError::new(
             ErrorCode::RecoveryRequired,
             format!("local pool storage directory is unsafe: {}", path.display()),
-        ));
-    }
-    Ok(())
+        ),
+    })
 }
 
 /// The database used to live next to catalogs and vault files. Move it before
@@ -258,22 +259,72 @@ fn legacy_sidecar_exists(legacy_paths: &[PathBuf]) -> Result<bool> {
 }
 
 fn regular_file_if_present(path: &Path, description: &str) -> Result<Option<PathBuf>> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+    match files::symlink_metadata_if_present(path).map_err(legacy_io_error)? {
+        Some(metadata) if metadata.is_file() && !files::is_link_or_reparse_point(&metadata) => {
             Ok(Some(path.to_path_buf()))
         }
-        Ok(_) => Err(LocalPoolError::new(
+        Some(_) => Err(LocalPoolError::new(
             ErrorCode::RecoveryRequired,
             format!("{description} is unsafe: {}", path.display()),
         )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(legacy_io_error(error)),
+        None => Ok(None),
     }
 }
 
-fn legacy_io_error(error: std::io::Error) -> LocalPoolError {
+fn legacy_io_error(error: io::Error) -> LocalPoolError {
     LocalPoolError::new(
         ErrorCode::Io,
         format!("local data migration failed: {error}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_absent_legacy_layout_can_start_fresh() {
+        let root = crate::files::test_temp_root("legacy-layout");
+        assert!(load_legacy_state(&root).unwrap().is_none());
+
+        let settings = root.join("settings.json");
+        fs::write(&settings, b"{}").unwrap();
+        assert!(matches!(
+            load_legacy_state(&root),
+            Err(LocalPoolError {
+                code: ErrorCode::RecoveryRequired,
+                ..
+            })
+        ));
+        assert_eq!(fs::read(&settings).unwrap(), b"{}");
+        fs::remove_file(settings).unwrap();
+
+        fs::create_dir(root.join("metadata.json")).unwrap();
+        assert!(matches!(
+            load_legacy_state(&root),
+            Err(LocalPoolError {
+                code: ErrorCode::RecoveryRequired,
+                ..
+            })
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_json_keeps_io_and_recovery_errors_distinct() {
+        let root = crate::files::test_temp_root("legacy-json-read");
+        let path = root.join("settings.json");
+        let read = || read_legacy_json::<serde_json::Value>(&path);
+        assert_eq!(read().unwrap_err().code, ErrorCode::Io);
+        fs::write(&path, [0xff]).unwrap();
+        assert_eq!(read().unwrap_err().code, ErrorCode::Io);
+        fs::write(&path, b"{").unwrap();
+        assert_eq!(read().unwrap_err().code, ErrorCode::RecoveryRequired);
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_LEGACY_JSON_BYTES + 1)
+            .unwrap();
+        assert_eq!(read().unwrap_err().code, ErrorCode::RecoveryRequired);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

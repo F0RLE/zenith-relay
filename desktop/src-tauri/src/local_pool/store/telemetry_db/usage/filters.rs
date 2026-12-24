@@ -12,6 +12,7 @@ use zenith_relay_core::{
     WireApi,
     protocol::{UsageQuery, UsageWorkload},
     sql_like_contains_pattern,
+    usage::codex_history_markers,
 };
 
 pub(in crate::local_pool::store::telemetry_db) struct UsageFilter {
@@ -21,6 +22,17 @@ pub(in crate::local_pool::store::telemetry_db) struct UsageFilter {
 }
 
 impl UsageFilter {
+    pub fn restrict_to_card(&mut self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let placeholders = vec!["?"; ids.len()].join(", ");
+        self.where_sql = self.where_with(&format!("account_id IN ({placeholders})"));
+        self.parameters
+            .extend(ids.iter().cloned().map(SqlValue::Text));
+        self.include_archived = false;
+    }
+
     pub fn where_sql(&self) -> &str {
         &self.where_sql
     }
@@ -52,6 +64,21 @@ pub(super) fn predicate_conjunction(where_sql: &str) -> &'static str {
     }
 }
 
+fn workload_predicate(workload: UsageWorkload, parameters: &mut Vec<SqlValue>) -> String {
+    let conversation = workload == UsageWorkload::Conversation;
+    let first = parameters.len();
+    parameters.extend(
+        codex_history_markers((!conversation).then_some(workload))
+            .map(|marker| SqlValue::Text(marker.into())),
+    );
+    let placeholders = vec!["?"; parameters.len() - first].join(", ");
+    if conversation {
+        format!("(error_category IS NULL OR error_category NOT IN ({placeholders}))")
+    } else {
+        format!("error_category IN ({placeholders})")
+    }
+}
+
 pub(in crate::local_pool::store::telemetry_db) fn usage_filter(query: &UsageQuery) -> UsageFilter {
     let mut clauses = Vec::new();
     let mut parameters = Vec::new();
@@ -73,23 +100,10 @@ pub(in crate::local_pool::store::telemetry_db) fn usage_filter(query: &UsageQuer
         let pattern = SqlValue::Text(sql_like_contains_pattern(source_or_account_query));
         parameters.extend([pattern.clone(), pattern]);
     }
+    let workload_sql;
     if let Some(workload) = query.workload {
-        // Retained task markers classify both successful and blocked sends.
-        clauses.push(
-            "CASE WHEN error_category IN ('codex_memory_extraction', 'codex_memory_consolidation', \
-             'codex_background_blocked_memory_extraction', 'codex_background_blocked_memory_consolidation') \
-             THEN 'memory' WHEN error_category IN ('codex_activity_summary', 'codex_task_title', 'codex_wake', \
-             'codex_background_blocked_activity_summary', 'codex_background_blocked_task_title', \
-             'codex_background_blocked_wake') THEN 'background' ELSE 'conversation' END = ?",
-        );
-        parameters.push(SqlValue::Text(
-            match workload {
-                UsageWorkload::Conversation => "conversation",
-                UsageWorkload::Memory => "memory",
-                UsageWorkload::Background => "background",
-            }
-            .to_string(),
-        ));
+        workload_sql = workload_predicate(workload, &mut parameters);
+        clauses.push(&workload_sql);
     }
     if let Some(wire_api) = query.wire_api {
         if wire_api == WireApi::ChatCompletions {

@@ -42,9 +42,6 @@ fn codex_policy_uses_capability_windows_and_lightest_allowed_model() {
             .id,
         "gpt-codex-nano"
     );
-    assert_eq!(policy.output_token_cap, WAKE_OUTPUT_TOKEN_CAP);
-    assert_eq!(policy.verification_delay_ms, WAKE_VERIFICATION_DELAY_MS);
-
     account.discovered_models = Some(vec!["gpt-discovered-mini".into()]);
     let discovered_policy = codex_wake_policy(&account, &capabilities);
     assert_eq!(
@@ -131,11 +128,16 @@ pub(super) fn account_record() -> LocalAccountRecord {
             created_at_ms: 1,
             last_used_at_ms: None,
             last_error_code: None,
+            validation_url: None,
         },
         oauth_client_kind: None,
+        hosted_note: None,
+        handoff_principal: None,
+        imported_proxy_endpoint: None,
         image_pool_enabled: false,
         provider_family: Some("openai".into()),
         purchase_cost_micro_usd: None,
+        sale_pricing: Default::default(),
         quota_limits: Default::default(),
         recovery: None,
         wire_api: WireApi::Responses,
@@ -192,6 +194,7 @@ fn wake_permit(baseline: QuotaWindow) -> WakePermit {
         verification: WakeVerificationMetadata {
             quota_reader_account_id: None,
             window_kind: QuotaWindowKind::Primary,
+            transitioned_at_ms: Some(baseline.observed_at_ms),
             baseline_window: Some(baseline),
             verify_after_ms: 1,
         },

@@ -1,5 +1,7 @@
 //! API-source model/balance jobs share account traffic limits and lifecycle.
+mod authorization;
 mod execute;
+pub(in crate::local_pool) use authorization::reject_muse;
 
 #[cfg(test)]
 mod tests;
@@ -7,7 +9,7 @@ mod tests;
 use super::{DesktopState, RefreshRead, RefreshReadResult, wait_error};
 use crate::local_pool::{
     error::{LocalPoolError, Result},
-    models::ProviderSourceRecord,
+    models::{ProviderSourceRecord, SourceCatalogStatus},
     store::{LocalPoolStore, SourceRefreshFence},
 };
 use std::{collections::BTreeSet, sync::atomic::Ordering};
@@ -23,20 +25,13 @@ use zenith_relay_core::{
     },
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SourceCatalogRefreshStatus {
-    Complete,
-    Partial,
-    Failed,
-    Manual,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceCatalogRefresh {
     pub source_id: String,
-    pub status: SourceCatalogRefreshStatus,
+    pub status: SourceCatalogStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_issue: Option<zenith_relay_core::SourceCatalogIssue>,
     pub added_models: usize,
     pub removed_models: usize,
 }
@@ -45,7 +40,7 @@ impl SourceCatalogRefresh {
     fn new(
         previous: &[String],
         source: &ProviderSourceRecord,
-        status: SourceCatalogRefreshStatus,
+        status: SourceCatalogStatus,
     ) -> Self {
         let (added_models, removed_models) = if previous == source.models.as_slice() {
             (0, 0)
@@ -67,6 +62,7 @@ impl SourceCatalogRefresh {
         Self {
             source_id: source.id.clone(),
             status,
+            catalog_issue: source.effective_catalog_issue(),
             added_models,
             removed_models,
         }
@@ -80,8 +76,12 @@ pub(super) fn reconcile(
     active_refresh_ids: &mut BTreeSet<RefreshIdentity>,
 ) -> Result<()> {
     for source in store.sources() {
+        if !crate::local_pool::source_connection::grant_enabled(source) {
+            continue;
+        }
         let fence = store.source_refresh_fence(&source.id)?;
         active_refresh_ids.insert(fence.identity());
+        authorization::register(state, source, &fence)?;
         for kind in [RefreshKind::Models, RefreshKind::Balance] {
             register(state, source, fence.clone(), kind, true, activity)?;
         }
@@ -113,11 +113,12 @@ fn register(
             automatic,
             due_now,
         },
+        None,
         move |state, job| async move {
             let refresh_read = execute::execute(&state, &fence, job.kind, job.manual).await;
             let outcome = match &refresh_read {
                 Ok(RefreshRead::SourceModels(summary))
-                    if summary.status == SourceCatalogRefreshStatus::Complete =>
+                    if summary.status == SourceCatalogStatus::Complete =>
                 {
                     RefreshOutcome::Success
                 }
@@ -139,6 +140,19 @@ fn can_refresh_automatically(
     source: &ProviderSourceRecord,
     kind: RefreshKind,
 ) -> bool {
+    use zenith_relay_core::providers::keys::KeyConnector;
+    if !crate::local_pool::source_connection::grant_enabled(source)
+        || (kind != RefreshKind::Auth && authorization::waiting_for_key(source))
+    {
+        return false;
+    }
+    if let Some(access) = source.key_access
+        && let KeyConnector::Partner(_) = access.connector
+        && kind == RefreshKind::Balance
+        && access.connector.plan_counter().is_none()
+    {
+        return false;
+    }
     source.enabled
         && state.background_session_active()
         && (kind != RefreshKind::Models || !source.has_manual_catalog())
@@ -164,6 +178,7 @@ pub(crate) async fn request_model_refresh(
     id: &str,
     replace_manual: bool,
 ) -> Result<SourceCatalogRefresh> {
+    authorization::prepare_catalog(state, id).await?;
     match request_source(state, id, SourceRequest::Catalog { replace_manual }).await? {
         RefreshRead::SourceModels(summary) => Ok(summary),
         _ => Err(LocalPoolError::invalid_state(
@@ -199,6 +214,9 @@ async fn request_source(
         let activity = super::active_members(state).await;
         let store = state.store()?;
         let (source, fence) = store.source_refresh_scope(id)?;
+        if !crate::local_pool::source_connection::grant_enabled(source) {
+            return Err(LocalPoolError::invalid_state("sign-in method disabled"));
+        }
         if matches!(
             request,
             SourceRequest::Catalog {
@@ -209,7 +227,7 @@ async fn request_source(
             return Ok(RefreshRead::SourceModels(SourceCatalogRefresh::new(
                 &source.models,
                 source,
-                SourceCatalogRefreshStatus::Manual,
+                SourceCatalogStatus::Manual,
             )));
         }
         register(state, source, fence.clone(), kind, false, &activity)?;

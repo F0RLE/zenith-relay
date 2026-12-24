@@ -6,7 +6,13 @@ use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use zenith_relay_core::quota::QuotaWindow;
+use zenith_relay_core::{
+    protocol::{
+        WEEKLY_CAPACITY_MAX_AGE_MS, same_weekly_capacity_cycle, settled_weekly_consumption,
+        weekly_capacity_micro_usd, weekly_capacity_source_is_usable,
+    },
+    quota::QuotaWindow,
+};
 
 mod projection;
 mod report;
@@ -25,8 +31,7 @@ pub(crate) use report::{WeeklyCapacityQuery, WeeklyCapacityReport};
 pub(super) const HOUR_MS: u64 = 3_600_000;
 pub(super) const DAY_MS: u64 = 24 * HOUR_MS;
 pub(super) const HISTORY_RETENTION_MS: u64 = 30 * DAY_MS;
-pub(super) const MAX_ANCHOR_AGE: u64 = 3 * DAY_MS;
-const MIN_CONSUMED: u16 = 500;
+pub(super) const MAX_ANCHOR_AGE: u64 = WEEKLY_CAPACITY_MAX_AGE_MS;
 const MAX_LEDGERS: usize = 512;
 const MAX_HISTORY: usize = 50_000;
 
@@ -39,25 +44,6 @@ pub(crate) struct CapacityObservation<'a> {
     pub pricing_revision: &'a str,
     pub now_ms: u64,
     pub relay_only_since_ms: u64,
-}
-
-impl CapacityObservation<'_> {
-    pub(crate) fn usable_weekly_source(plan: &str, window: &QuotaWindow, now_ms: u64) -> bool {
-        let plan = plan.trim();
-        !plan.is_empty()
-            && !plan.eq_ignore_ascii_case("unknown")
-            && window
-                .window_minutes
-                .is_some_and(|minutes| (6 * 1440..=8 * 1440).contains(&minutes))
-            && window.available_basis_points.is_some_and(|bp| bp <= 10_000)
-            && window
-                .window_start_ms
-                .is_some_and(|start| start <= window.observed_at_ms)
-            && window.reset_at_ms.is_some_and(|reset| reset > now_ms)
-            && now_ms
-                .checked_sub(window.observed_at_ms)
-                .is_some_and(|age| age < MAX_ANCHOR_AGE)
-    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -77,10 +63,7 @@ struct Anchor {
 
 impl Anchor {
     fn settled_consumption(&self, next: &Self) -> Option<u16> {
-        let consumed = self.remaining.saturating_sub(next.remaining);
-        (consumed >= MIN_CONSUMED
-            && next.window.observed_at_ms.saturating_sub(self.from_ms) >= 60_000)
-            .then_some(consumed)
+        settled_weekly_consumption(self.remaining, self.from_ms, &next.window)
     }
 }
 
@@ -207,7 +190,7 @@ impl TelemetryDb {
         if account_ids.is_empty()
             || account_ids.len() > MAX_LEDGERS
             || window.observed_at_ms <= relay_only_since_ms
-            || !CapacityObservation::usable_weekly_source(&plan, window, now_ms)
+            || !weekly_capacity_source_is_usable(&plan, window, now_ms)
             || now_ms - window.observed_at_ms > DAY_MS
         {
             return Ok(());
@@ -322,28 +305,24 @@ impl TelemetryDb {
                         catalog,
                         pricing,
                     )?;
-                    if let Some(priced) = priced {
-                        let capacity = u128::from(priced.cost) * 10_000 / u128::from(consumed);
-                        if let Ok(capacity) = u64::try_from(capacity)
-                            && capacity > 0
-                            && capacity <= 9_007_199_254_740_991
-                        {
-                            measurement = Some(Measurement {
-                                ledger: ledger.to_owned(),
-                                account_ids: account_ids.to_vec(),
-                                at_ms: window.observed_at_ms,
-                                from_ms: previous.from_ms,
-                                reset_at_ms,
-                                plan: plan.clone(),
-                                pricing_revision: revision.clone(),
-                                consumed,
-                                micro_usd: Some(capacity),
-                                pricing_coverage_basis_points: priced.pricing_coverage_basis_points,
-                                workload: Some(priced.workload),
-                                event: None,
-                                usage_fingerprint: Some(priced.usage_fingerprint),
-                            });
-                        }
+                    if let Some(priced) = priced
+                        && let Some(capacity) = weekly_capacity_micro_usd(priced.cost, consumed)
+                    {
+                        measurement = Some(Measurement {
+                            ledger: ledger.to_owned(),
+                            account_ids: account_ids.to_vec(),
+                            at_ms: window.observed_at_ms,
+                            from_ms: previous.from_ms,
+                            reset_at_ms,
+                            plan: plan.clone(),
+                            pricing_revision: revision.clone(),
+                            consumed,
+                            micro_usd: Some(capacity),
+                            pricing_coverage_basis_points: priced.pricing_coverage_basis_points,
+                            workload: Some(priced.workload),
+                            event: None,
+                            usage_fingerprint: Some(priced.usage_fingerprint),
+                        });
                     }
                     // A completed drop without a paired sample retires the current estimate.
                     if measurement.is_none() {
@@ -367,7 +346,7 @@ impl TelemetryDb {
             });
         }
         drop(connection);
-        let mut connection = self.lock_connection()?;
+        let mut connection = self.writer(super::writer::StoreWriter::Capacity)?;
         // A concurrent history clear or newer observer owns the baseline now.
         // Never resurrect its removed observations from our older read snapshot.
         if stored_anchor(&connection, ledger)? != previous_json {
@@ -429,23 +408,7 @@ fn discontinuity(previous: &Anchor, next: &Anchor) -> Option<CapacityEventKind> 
     {
         return Some(CapacityEventKind::Reset);
     }
-    if previous.window.kind != next.window.kind
-        || previous.window.window_minutes != next.window.window_minutes
-        || previous.window.provider_cycle_id != next.window.provider_cycle_id
-        || previous
-            .window
-            .window_start_ms
-            .unwrap_or(0)
-            .abs_diff(next.window.window_start_ms.unwrap_or(0))
-            > 120_000
-        || previous
-            .window
-            .reset_at_ms
-            .unwrap_or(0)
-            .abs_diff(next.window.reset_at_ms.unwrap_or(0))
-            > 120_000
-        || next.remaining > previous.window.available_basis_points.unwrap_or(0)
-    {
+    if !same_weekly_capacity_cycle(&previous.window, &next.window) {
         return Some(CapacityEventKind::Discontinuity);
     }
     if previous.members != next.members

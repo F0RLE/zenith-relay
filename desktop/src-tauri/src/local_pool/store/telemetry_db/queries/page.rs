@@ -1,65 +1,10 @@
 use super::super::*;
+use super::USAGE_LOG_COLUMNS;
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
-// Keep the projection shared by both readers in the order consumed by usage_log_from_row.
-const USAGE_LOG_COLUMNS: &str =
-    "id, strftime('%Y-%m-%dT%H:%M:%SZ', created_at), request_id, attempt,
-     local_key_id, source_id, candidate_id, account_id, requested_model,
-     resolved_model, wire_api, transport, success, http_status, error_category, latency_ms,
-     ttft_ms, generation_ms, input_tokens, cached_input_tokens,
-     cache_write_input_tokens, reasoning_tokens, output_tokens, total_tokens,
-     service_tier, applied_service_tier,
-     COALESCE(routing_json, (SELECT data_json FROM usage_diagnostics WHERE id = routing_diagnostics_id)),
-     COALESCE(tool_use_json, (SELECT data_json FROM usage_diagnostics WHERE id = tool_diagnostics_id)), error_origin,
-     requested_reasoning_effort, effective_reasoning_effort, cache_write_ttl,
-     client_context_id, upstream_error_json, image_usage_json";
-
 impl TelemetryDb {
-    pub(crate) fn request_diagnostics(&self, request_id: &str) -> Result<serde_json::Value> {
-        use rusqlite::OptionalExtension;
-        let connection = self.lock_connection()?;
-        let final_request = connection
-            .query_row(
-                &format!("SELECT {USAGE_LOG_COLUMNS} FROM request_logs WHERE request_id = ?1"),
-                [request_id],
-                usage_log_from_row,
-            )
-            .optional()
-            .map_err(db_error)?;
-        let mut statement = connection.prepare(&format!(
-            "SELECT {USAGE_LOG_COLUMNS} FROM request_attempts WHERE request_id = ?1 ORDER BY attempt DESC LIMIT 65"
-        )).map_err(db_error)?;
-        let mut attempts = statement
-            .query_map([request_id], usage_log_from_row)
-            .map_err(db_error)?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(db_error)?;
-        let reasoning_samples =
-            super::super::support::reasoning::read_samples(&connection, final_request.as_ref())?;
-        // Rendering, sorting and hashing the bounded report must not hold up the writer.
-        drop(statement);
-        drop(connection);
-        if final_request.is_none() && attempts.is_empty() {
-            return Err(LocalPoolError::new(
-                ErrorCode::InvalidState,
-                "No retained usage for this request",
-            ));
-        }
-        let truncated = attempts.len() > 64;
-        attempts.truncate(64);
-        attempts.reverse();
-        Ok(super::super::support::document_with_comparison(
-            final_request.as_ref(),
-            &attempts,
-            truncated,
-            Some(super::super::support::reasoning::document(
-                reasoning_samples,
-            )),
-        ))
-    }
-
     #[cfg(test)]
     pub fn list(&self, limit: u16) -> Result<Vec<UsageLog>> {
         let connection = self.lock_connection()?;
@@ -93,31 +38,34 @@ impl TelemetryDb {
         self.usage_page_with_pricing(query, &catalog, &context)
     }
 
+    #[cfg(test)]
     pub fn usage_page_with_pricing(
         &self,
         query: &UsageQuery,
         catalog: &PricingCatalog,
         context: &PricingContext,
     ) -> Result<LocalUsagePage> {
-        self.read_usage_page(query, catalog, context, true)
+        self.read_usage_page(query, catalog, context, true, &[])
     }
 
     /// Read the selected sends and one lookahead key without building a report.
+    #[cfg(test)]
     pub fn usage_send_page_with_pricing(
         &self,
         query: &UsageQuery,
         catalog: &PricingCatalog,
         context: &PricingContext,
     ) -> Result<LocalUsagePage> {
-        self.read_usage_page(query, catalog, context, false)
+        self.read_usage_page(query, catalog, context, false, &[])
     }
 
-    fn read_usage_page(
+    pub(in crate::local_pool) fn read_usage_page(
         &self,
         query: &UsageQuery,
         catalog: &PricingCatalog,
         context: &PricingContext,
         include_report: bool,
+        card_ids: &[String],
     ) -> Result<LocalUsagePage> {
         let (page, page_size) = query.normalized_page();
         let offset = u64::from(page.saturating_sub(1)) * u64::from(page_size);
@@ -131,14 +79,15 @@ impl TelemetryDb {
                 include_filter_options: false,
                 ..query.clone()
             };
-            let key = serde_json::to_string(&scope).map_err(|_| {
+            let key = serde_json::to_string(&(&scope, card_ids)).map_err(|_| {
                 LocalPoolError::new(ErrorCode::Io, "Usage scope could not be serialized")
             })?;
             Some((key, resolver.revision_key()))
         } else {
             None
         };
-        let filter = usage_filter(query);
+        let mut filter = usage_filter(query);
+        filter.restrict_to_card(card_ids);
         let connection = self.lock_report_connection()?;
         let usage_revision = connection.revision;
         let filter_options = query

@@ -45,6 +45,8 @@ fn usage_callback_persists_before_returning() {
         .store()
         .unwrap()
         .upsert_source(ProviderSourceRecord {
+            key_access: None,
+            purchase_cost_micro_usd: None,
             id: "source_1".into(),
             name: "Synthetic".into(),
             enabled: true,
@@ -70,6 +72,7 @@ fn usage_callback_persists_before_returning() {
             last_test_at: None,
             last_test_status: None,
             last_error: None,
+            catalog_issue: None,
         })
         .unwrap();
     state
@@ -247,14 +250,23 @@ fn queued_usage_never_rolls_back_a_newer_credit_read() {
 }
 #[test]
 fn quota_classification_queues_refresh_without_blocking_the_account() {
+    use zenith_relay_core::{CandidateQuota, QUOTA_STALE_AFTER_MS};
     let mut account = account_record("account-quota");
-    let mut event = account_status_event("account-quota", 403, Some("*"), Some(60_000), 1);
+    let now = QUOTA_STALE_AFTER_MS + 200;
+    let primary = account.account.quota.primary.as_mut().unwrap();
+    primary.reset_at_ms = Some(now + 60_000);
+    let mut week = primary.clone();
+    week.kind = QuotaWindowKind::Secondary;
+    week.window_minutes = Some(10_080);
+    week.reset_at_ms = Some(now + 3_600_000);
+    account.account.quota.secondary = Some(week.clone());
+    let mut event = account_status_event("account-quota", 403, Some("*"), Some(now + 60_000), 1);
     event.error_category = Some("upstream_quota_exhausted".into());
 
     assert!(apply_account_usage_state(
         &mut account,
         &event,
-        100,
+        now,
         None,
         None,
     ));
@@ -281,6 +293,11 @@ fn quota_classification_queues_refresh_without_blocking_the_account() {
         Some(false)
     );
     assert!(!account.account.quota.limit_reached);
+    assert_eq!(account.account.quota.secondary, Some(week));
+    assert_eq!(
+        CandidateQuota::from_snapshot(&account.account.quota, now, QUOTA_STALE_AFTER_MS),
+        CandidateQuota::Exhausted
+    );
 }
 #[test]
 fn account_usage_persists_natural_wake_completion_across_restart() {
@@ -317,7 +334,7 @@ fn account_usage_persists_natural_wake_completion_across_restart() {
         WakeDecision::Scheduled(_)
     ));
     let permit = state
-        .claim_due_automatic_wakes(110, 1)
+        .claim_due_automatic_wakes(u64::MAX, 1)
         .unwrap()
         .pop()
         .unwrap();
@@ -449,6 +466,8 @@ fn reopening_migrates_manual_rules_and_their_pending_cycles_to_automatic() {
         WakeDecision::Scheduled(_)
     ));
     let pending = state.wake_snapshot().unwrap().pending();
+    let due = pending[0].due_at_ms;
+    assert!(due > 110);
     assert!(state.claim_due_automatic_wakes(110, 1).unwrap().is_empty());
     drop(state);
 
@@ -464,18 +483,18 @@ fn reopening_migrates_manual_rules_and_their_pending_cycles_to_automatic() {
             WakeExecutionPolicy::Automatic
         );
         assert_eq!(reopened.wake_snapshot().unwrap().pending(), pending);
-        assert_eq!(reopened.next_automatic_wake_due().unwrap(), Some(110));
+        assert_eq!(reopened.next_automatic_wake_due().unwrap(), Some(due));
         drop(store);
         drop(reopened);
     }
     let reopened = DesktopState::open(root.clone()).unwrap();
-    let permits = reopened.claim_due_automatic_wakes(110, 2).unwrap();
+    let permits = reopened.claim_due_automatic_wakes(due, 2).unwrap();
     assert_eq!(permits.len(), 1);
     assert_eq!(permits[0].task_id, task.id);
     assert!(!permits[0].requires_confirmation);
     assert!(
         reopened
-            .claim_due_automatic_wakes(110, 2)
+            .claim_due_automatic_wakes(u64::MAX, 2)
             .unwrap()
             .is_empty()
     );
@@ -522,7 +541,8 @@ fn automatic_wake_claim_does_not_claim_confirmation_cycle() {
         WakeDecision::Scheduled(_)
     ));
 
-    let mut permits = state.claim_due_automatic_wakes(110, 8).unwrap();
+    let due = state.next_automatic_wake_due().unwrap().unwrap();
+    let mut permits = state.claim_due_automatic_wakes(due, 8).unwrap();
     assert_eq!(permits.len(), 1);
     assert_eq!(permits[0].task_id, automatic.id);
     assert_eq!(state.next_automatic_wake_due().unwrap(), None);
@@ -647,7 +667,8 @@ fn editing_a_wake_task_commits_the_rule_and_its_canceled_cycle_together() {
         assert_eq!(history[0].task_id, task.id);
         assert_eq!(history[0].error_code.as_deref(), Some("wake_task_canceled"));
     }
-    let permits = reopened.claim_due_automatic_wakes(110, 2).unwrap();
+    let due = reopened.next_automatic_wake_due().unwrap().unwrap();
+    let permits = reopened.claim_due_automatic_wakes(due, 2).unwrap();
     assert_eq!(permits.len(), 1);
     assert_eq!(permits[0].task_id, other.id);
     assert!(

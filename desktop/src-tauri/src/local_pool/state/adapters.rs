@@ -185,12 +185,21 @@ impl OAuthFlowEventSink for DesktopOAuthEvents {
                     let _ = window.request_user_attention(Some(UserAttentionType::Informational));
                 }
             }
-            if event.status != OAuthFlowStatus::Pending {
+            // Keep the sign-in surface open until completion commits the account.
+            // Destroying a draft window drops its ephemeral browser profile.
+            if closes_sign_in_window(event.status) {
                 crate::local_pool::commands::oauth::close_sign_in_window(&event.login_id);
             }
             let _ = app.emit("relay-oauth-status", event);
         }
     }
+}
+
+fn closes_sign_in_window(status: OAuthFlowStatus) -> bool {
+    !matches!(
+        status,
+        OAuthFlowStatus::Pending | OAuthFlowStatus::CallbackReceived
+    )
 }
 
 impl AccountMetadataSink for StoreAccountMetadata {
@@ -219,19 +228,28 @@ impl AccountMetadataSink for StoreAccountMetadata {
         auth_state: zenith_relay_core::accounts::AccountAuthState,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<(), MetadataSinkError>> + Send + 'a>> {
         Box::pin(async move {
-            let changed = {
+            let change = {
                 let mut store = self.store.lock().map_err(|_| MetadataSinkError)?;
                 let mut account = store
                     .account(local_account_id)
                     .cloned()
                     .ok_or(MetadataSinkError)?;
-                let changed = account.account.auth_state != auth_state;
+                let change = (account.account.auth_state != auth_state)
+                    .then_some((account.oauth_client_kind, account.account.token_generation));
                 account.account.auth_state = auth_state;
                 store
-                    .upsert_account(account.clone())
+                    .upsert_account(account)
                     .map_err(|_| MetadataSinkError)?;
-                changed
+                change
             };
+            if let Some((client, generation)) = change {
+                crate::local_pool::accounts::authority::diagnostics::record_auth_change(
+                    local_account_id,
+                    client,
+                    generation,
+                    auth_state,
+                );
+            }
             if let Some(runtime) = self.gateway.runtime().await {
                 // The gateway lock can yield while a newer account edit is
                 // persisted. Read and apply the current state under one lock.
@@ -240,10 +258,31 @@ impl AccountMetadataSink for StoreAccountMetadata {
                     sync_runtime_account_state(&runtime, account, current_time_ms());
                 }
             }
-            if changed {
+            if change.is_some() {
                 self.events.emit_state_changed();
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sign_in_window_stays_open_while_oauth_completes() {
+        for status in [OAuthFlowStatus::Pending, OAuthFlowStatus::CallbackReceived] {
+            assert!(!closes_sign_in_window(status), "{status:?}");
+        }
+        for status in [
+            OAuthFlowStatus::CallbackRejected,
+            OAuthFlowStatus::Canceled,
+            OAuthFlowStatus::Completed,
+            OAuthFlowStatus::Expired,
+            OAuthFlowStatus::Failed,
+        ] {
+            assert!(closes_sign_in_window(status), "{status:?}");
+        }
     }
 }

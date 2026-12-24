@@ -2,11 +2,10 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use zenith_relay_core::{
-    AccountPoolCatalog, ApiModelPriceOverride, PoolAccess, PoolParticipant, ProviderSource,
-    SourceProtocolBinding, SourceProtocolConfig, SourceProtocolResolution, WireApi,
-    account_candidate_health,
+    AccountPoolCatalog, ApiModelPriceOverride, ModelRules, PoolAccess, PoolParticipant,
+    ProviderSource, SourceProtocolBinding, SourceProtocolConfig, SourceProtocolResolution, WireApi,
     accounts::{AccountProxyHint, AccountRecord},
-    automations::{WakeAutomationState, WakeTask},
+    automations::{WakeAutomationState, WakeModelInventory, WakeTask},
     quota::AccountQuotaLimits,
     usage::{normalize_model_price_keys, validate_model_price_overrides},
 };
@@ -15,6 +14,10 @@ use zenith_relay_core::{
 #[serde(rename_all = "camelCase")]
 pub struct ProviderSourceRecord {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_access: Option<zenith_relay_core::providers::keys::KeyAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purchase_cost_micro_usd: Option<u64>,
     pub name: String,
     pub enabled: bool,
     #[serde(default)]
@@ -59,6 +62,8 @@ pub struct ProviderSourceRecord {
     pub last_test_at: Option<String>,
     pub last_test_status: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_issue: Option<zenith_relay_core::SourceCatalogIssue>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -78,9 +83,16 @@ pub struct LocalGatewayKeyRecord {
 #[serde(rename_all = "camelCase")]
 pub struct LocalAccountRecord {
     pub account: AccountRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_proxy_endpoint: Option<String>,
     /// Non-secret issuing-client identity survives credential loss.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_client_kind: Option<zenith_relay_core::providers::chatgpt::OAuthClientKind>,
+    /// Email-independent grant hash used to reserve connections during moves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_principal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in_network: Option<SignInNetwork>,
     /// Images access requires its own explicit local opt-in.
@@ -92,6 +104,11 @@ pub struct LocalAccountRecord {
     pub provider_family: Option<String>,
     #[serde(default)]
     pub purchase_cost_micro_usd: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "zenith_relay_core::pricing::AccountSalePricing::is_empty"
+    )]
+    pub sale_pricing: zenith_relay_core::pricing::AccountSalePricing,
     #[serde(default, skip_serializing_if = "AccountQuotaLimits::is_unlimited")]
     pub quota_limits: AccountQuotaLimits,
     /// Local recovery evidence; dispatch requires separate admission.
@@ -138,25 +155,28 @@ pub struct SignInNetwork {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrashedLocalAccount {
+    #[serde(default)]
+    pub trash_id: String,
     pub record: LocalAccountRecord,
     pub trashed_at_ms: u64,
 }
 
 impl LocalAccountRecord {
+    pub(crate) fn sign_in_enabled(&self) -> bool {
+        // This is an inventory prefilter only. Legacy records have no issuer;
+        // the operation must resolve it from the protected grant before use.
+        self.oauth_client_kind
+            .is_none_or(zenith_relay_core::providers::access::AuthSwitches::desktop_account)
+    }
+
     pub(crate) fn can_monitor_quota(&self) -> bool {
-        self.recovery.is_none() && self.account.is_automatic_quota_monitoring_eligible()
+        self.sign_in_enabled()
+            && self.recovery.is_none()
+            && self.account.is_automatic_quota_monitoring_eligible()
     }
 
     pub(crate) fn can_set_new_quota_limit(&self, plan_use_enabled: bool) -> bool {
-        plan_use_enabled
-            && self.recovery.is_none()
-            && account_candidate_health(
-                self.account.auth_state,
-                self.account.health,
-                self.account.subscription.status,
-                self.account.last_error_code.as_deref(),
-            )
-            .is_eligible()
+        plan_use_enabled && self.recovery.is_none() && self.account.candidate_health().is_eligible()
     }
 
     pub fn pool_models(&self, codex_text_models_enabled: bool) -> impl Iterator<Item = &str> {
@@ -169,11 +189,19 @@ impl LocalAccountRecord {
         .model_ids()
     }
 
+    pub(in crate::local_pool) fn wake_model_inventory(&self) -> WakeModelInventory<'_> {
+        WakeModelInventory::new(self.effective_models(), self.model_rules())
+    }
+
+    fn model_rules(&self) -> ModelRules {
+        ModelRules::from_allow_deny(&self.allowed_models, &self.excluded_models)
+    }
+
     pub fn has_pool_models(&self, settings: &super::GatewaySettings) -> bool {
-        let rules = zenith_relay_core::ModelRules::from_allow_deny(
-            &self.allowed_models,
-            &self.excluded_models,
-        );
+        if !self.sign_in_enabled() {
+            return false;
+        }
+        let rules = self.model_rules();
         self.pool_models(settings.codex_text_models_enabled)
             .any(|model| {
                 rules.allows(model)
@@ -193,6 +221,10 @@ impl LocalAccountRecord {
             && self.account.identity.identity_hash == previous.account.identity.identity_hash
         {
             self.quota_limits = previous.quota_limits;
+            self.sale_pricing.clone_from(&previous.sale_pricing);
+            self.hosted_note.clone_from(&previous.hosted_note);
+            self.imported_proxy_endpoint
+                .clone_from(&previous.imported_proxy_endpoint);
         }
     }
 
@@ -296,37 +328,55 @@ impl Default for AutomationRecords {
 #[cfg(test)]
 pub(crate) fn synthetic_responses_source() -> ProviderSourceRecord {
     ProviderSourceRecord {
-        id: "source".into(),
-        name: "Provider".into(),
-        enabled: true,
         in_pool: true,
-        draining: false,
-        base_url: "https://provider.test/v1".into(),
         secret_ref: "source:test".into(),
-        pricing_provider: None,
-        proxy_id: None,
-        official_provider_family: None,
-        wire_api: WireApi::Responses,
-        protocol_config: Default::default(),
-        protocol_bindings: Vec::new(),
         models: vec!["model-a".into()],
-        allowed_models: Vec::new(),
-        excluded_models: Vec::new(),
-        priority: 0,
-        weight: 1,
-        recovery_delay_seconds: 0,
-        model_price_overrides: BTreeMap::new(),
-        detected_model_prices: BTreeMap::new(),
-        last_used_at: None,
-        last_test_at: None,
-        last_test_status: None,
-        last_error: None,
+        ..ProviderSourceRecord::new(
+            "source".into(),
+            "Provider".into(),
+            "https://provider.test/v1".into(),
+            WireApi::Responses,
+        )
     }
 }
 
 impl ProviderSourceRecord {
-    pub(in crate::local_pool) fn has_manual_catalog(&self) -> bool {
-        self.last_test_status.as_deref() == Some("manual")
+    pub(in crate::local_pool) fn new(
+        id: String,
+        name: String,
+        base_url: String,
+        wire_api: WireApi,
+    ) -> Self {
+        Self {
+            secret_ref: format!("source:{id}"),
+            key_access: None,
+            purchase_cost_micro_usd: None,
+            id,
+            name,
+            enabled: true,
+            in_pool: false,
+            draining: false,
+            protocol_config: SourceProtocolConfig::automatic(&base_url),
+            base_url,
+            pricing_provider: None,
+            official_provider_family: None,
+            wire_api,
+            protocol_bindings: Vec::new(),
+            models: Vec::new(),
+            proxy_id: None,
+            allowed_models: Vec::new(),
+            excluded_models: Vec::new(),
+            priority: 0,
+            weight: default_weight(),
+            recovery_delay_seconds: 0,
+            model_price_overrides: BTreeMap::new(),
+            detected_model_prices: BTreeMap::new(),
+            last_used_at: None,
+            last_test_at: None,
+            last_test_status: None,
+            last_error: None,
+            catalog_issue: None,
+        }
     }
 
     pub(in crate::local_pool) fn to_provider_source(
@@ -348,6 +398,12 @@ impl ProviderSourceRecord {
     pub fn normalize(&mut self) {
         self.name = self.name.trim().to_string();
         self.base_url = self.base_url.trim().to_string();
+        if let Some(access) = self.key_access {
+            // Invalid credentials fail validation before any dispatch.
+            let _ = access.bind_protocol(&self.base_url, &mut self.protocol_config);
+        } else {
+            self.protocol_config.credential_protocols = None;
+        }
         self.pricing_provider = self
             .pricing_provider
             .take()
@@ -369,6 +425,12 @@ impl ProviderSourceRecord {
     }
 
     pub fn validate_price_overrides(&self) -> Result<(), &'static str> {
+        if self.purchase_cost_micro_usd.is_some_and(|cost| {
+            !self.personal_subscription()
+                || cost > zenith_relay_core::accounts::MAX_PURCHASE_COST_MICRO_USD
+        }) {
+            return Err("invalid subscription purchase cost");
+        }
         validate_model_price_overrides(&self.model_price_overrides)?;
         validate_model_price_overrides(&self.detected_model_prices)
     }
@@ -380,16 +442,27 @@ impl ProviderSourceRecord {
     }
 
     pub fn validate_protocol_bindings(&self) -> Result<(), String> {
-        self.effective_protocol_bindings().map(drop)
+        let bindings = self.effective_protocol_bindings()?;
+        if let Some(access) = self.key_access {
+            access
+                .validate_routes(&self.base_url, &bindings)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn personal_subscription(&self) -> bool {
+        self.key_access.is_some_and(|a| a.connector.subscription())
+    }
+
+    pub fn expiring_grant(&self) -> bool {
+        self.key_access
+            .is_some_and(|a| a.grant_expires_at_ms.is_some())
     }
 
     #[cfg(test)]
     pub fn models_for_wire_api(&self, wire_api: WireApi) -> Result<Vec<String>, String> {
         SourceProtocolResolution::resolved_models(self, Some(wire_api))
-    }
-
-    pub fn supports_any_wire_api(&self) -> Result<bool, String> {
-        SourceProtocolResolution::resolved_supports_any(self)
     }
 }
 

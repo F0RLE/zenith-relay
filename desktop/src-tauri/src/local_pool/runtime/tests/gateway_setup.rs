@@ -7,23 +7,6 @@ fn persisted_last_used_timestamp_maps_to_epoch_milliseconds() {
 }
 
 #[test]
-fn profile_recovery_error_does_not_block_the_api_gateway_reserve_setup() {
-    let root = crate::files::test_temp_root("runtime-profile");
-    let profile = root.join("profile");
-    let recovery = root.join("recovery");
-    fs::create_dir_all(&profile).unwrap();
-    fs::create_dir_all(&recovery).unwrap();
-    fs::write(recovery.join("codex-default.json"), "invalid backup").unwrap();
-
-    assert_eq!(
-        managed_chatgpt_account_id_for_reserve(&profile, &recovery),
-        None
-    );
-
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
 fn exhausted_account_stays_configured_while_the_scheduler_blocks_requests() {
     assert!(account_candidate_enabled(
         true,
@@ -84,6 +67,8 @@ async fn runtime_creates_and_reuses_the_system_gateway_key() {
         .store()
         .unwrap()
         .upsert_source(ProviderSourceRecord {
+            key_access: None,
+            purchase_cost_micro_usd: None,
             id: "source_1".into(),
             name: "Synthetic".into(),
             enabled: true,
@@ -109,6 +94,7 @@ async fn runtime_creates_and_reuses_the_system_gateway_key() {
             last_test_at: None,
             last_test_status: None,
             last_error: None,
+            catalog_issue: None,
         })
         .unwrap();
 
@@ -149,81 +135,96 @@ async fn runtime_creates_and_reuses_the_system_gateway_key() {
 
 #[tokio::test]
 async fn invalid_source_is_quarantined_without_blocking_other_routes() {
+    use crate::local_pool::models::synthetic_responses_source;
+    use zenith_relay_core::{
+        CacheWriteTtl, CapabilityOrigin, CapabilityStatus, ModelEndpointCapability,
+        SourceProtocolBinding, error_codes,
+    };
+
     let id = uuid::Uuid::new_v4().simple().to_string();
     let root = crate::files::test_temp_root("runtime-source-quarantine");
-    let valid_secret_ref = format!("source:valid-quarantine-{id}");
-    let invalid_secret_ref = format!("source:invalid-quarantine-{id}");
     let state = DesktopState::open(root.clone()).unwrap();
-    secret_store::save(&valid_secret_ref, "valid-upstream-secret").unwrap();
-    secret_store::save(&invalid_secret_ref, "invalid-upstream-secret").unwrap();
-    let source = |id: &str, secret_ref: String, model: &str| ProviderSourceRecord {
-        id: id.into(),
-        name: id.into(),
-        enabled: true,
-        in_pool: true,
-        draining: false,
-        base_url: "http://127.0.0.1:9/v1".into(),
-        secret_ref,
-        pricing_provider: None,
-        proxy_id: None,
-        official_provider_family: None,
-        wire_api: WireApi::Responses,
-        protocol_config: Default::default(),
-        protocol_bindings: Vec::new(),
-        models: vec![model.into()],
-        allowed_models: Vec::new(),
-        excluded_models: Vec::new(),
-        priority: 0,
-        weight: 1,
-        recovery_delay_seconds: 0,
-        model_price_overrides: Default::default(),
-        detected_model_prices: Default::default(),
-        last_used_at: None,
-        last_test_at: None,
-        last_test_status: None,
-        last_error: None,
+    let source = |name: &str| ProviderSourceRecord {
+        id: name.into(),
+        name: name.into(),
+        secret_ref: format!("source:{name}-quarantine-{id}"),
+        models: vec![format!("test-{name}")],
+        ..synthetic_responses_source()
     };
-    let valid = source("valid_source", valid_secret_ref.clone(), "gpt-valid");
-    let mut invalid = source("invalid_source", invalid_secret_ref.clone(), "gpt-invalid");
-    invalid.base_url = "not-a-url".into();
+    let valid = source("valid");
+    let mut invalid_url = source("invalid-url");
+    invalid_url.base_url = "not-a-url".into();
+    let mut invalid_protocol = source("invalid-protocol");
+    let mut binding = SourceProtocolBinding::legacy(WireApi::Responses, &invalid_protocol.models);
+    binding.cache_write_ttl = CacheWriteTtl::OneHour;
+    invalid_protocol.protocol_bindings.push(binding);
+    let mut unrouted = source("unrouted");
+    unrouted
+        .protocol_config
+        .capabilities
+        .push(ModelEndpointCapability {
+            model_id: unrouted.models[0].clone(),
+            upstream_wire_api: WireApi::Responses,
+            status: CapabilityStatus::Unsupported,
+            origin: CapabilityOrigin::Manual,
+            checked_at_ms: 1,
+            features: Default::default(),
+            reasoning_efforts: Vec::new(),
+            token_limits: Default::default(),
+            service_tiers: None,
+        });
+    unrouted.last_error = Some(error_codes::SOURCE_PROTOCOL_INVALID.into());
+    let sources = vec![valid, invalid_url, invalid_protocol, unrouted];
+    let secret_refs: Vec<_> = sources
+        .iter()
+        .map(|source| source.secret_ref.clone())
+        .collect();
+    for secret_ref in &secret_refs {
+        secret_store::save(secret_ref, "synthetic-upstream-secret").unwrap();
+    }
     state
         .store()
         .unwrap()
-        .replace_records(vec![valid, invalid], Vec::new())
+        .replace_records(sources, Vec::new())
         .unwrap();
 
     let runtime = runtime_from_store(&state).await.unwrap();
     let order = runtime.candidate_runtime_order();
-    assert!(
+    assert_eq!(
         order
             .iter()
-            .any(|candidate| candidate.candidate_id == "valid_source")
-    );
-    assert!(
-        !order
-            .iter()
-            .any(|candidate| candidate.candidate_id == "invalid_source")
-    );
-    assert_eq!(
-        state
-            .store()
-            .unwrap()
-            .source("invalid_source")
-            .and_then(|source| source.last_error.as_deref()),
-        Some("source_runtime_invalid")
+            .map(|candidate| candidate.candidate_id.as_str())
+            .collect::<Vec<_>>(),
+        ["valid"]
     );
 
-    secret_store::delete(&valid_secret_ref).unwrap();
-    secret_store::delete(&invalid_secret_ref).unwrap();
-    let key_secret_ref = state
-        .store()
-        .unwrap()
-        .keys()
-        .iter()
-        .find(|key| key.system)
-        .map(|key| key.secret_ref.clone());
-    if let Some(secret_ref) = key_secret_ref {
-        secret_store::delete(&secret_ref).unwrap();
+    {
+        let store = state.store().unwrap();
+        for (id, expected) in [
+            ("valid", None),
+            ("invalid-url", Some(error_codes::SOURCE_RUNTIME_INVALID)),
+            (
+                "invalid-protocol",
+                Some(error_codes::SOURCE_PROTOCOL_INVALID),
+            ),
+            ("unrouted", None),
+        ] {
+            assert_eq!(
+                store.source(id).unwrap().last_error.as_deref(),
+                expected,
+                "{id}"
+            );
+        }
+        let key = ManagedGatewayKey::Pool.record(store.keys()).unwrap();
+        let secret = secret_store::load(&key.secret_ref).unwrap().unwrap();
+        assert_eq!(
+            runtime.visible_models_for_secret(&secret, &[WireApi::Responses], 1),
+            ["test-valid"]
+        );
+        secret_store::delete(&key.secret_ref).unwrap();
+    }
+    for secret_ref in &secret_refs {
+        secret_store::delete(secret_ref).unwrap();
     }
     drop(runtime);
     drop(state);

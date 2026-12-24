@@ -7,19 +7,65 @@ fn diagnostic_report_preserves_cache_affinity_without_owner_identifiers() {
     let mut row = diagnostic_rows().pop().unwrap();
     let member = json!({"quotaRemainingBasisPoints":null,"providerCreditsMicroUnits":null,
         "providerCreditsUnlimited":false,"inFlight":0,"effectiveCapacity":4});
-    let evidence = json!({"selection":"warm_alternative","reason":"owner_unavailable",
+    let mut evidence = json!({"selection":"warm_alternative","reason":"owner_unavailable",
         "ownerBlockReason":"capacity_busy","preferred":member,"selected":member,
         "bestQuotaRemainingBasisPoints":null,"bestProviderCreditsMicroUnits":null,
         "bestProviderCreditsUnlimited":false,"quotaSwitchMarginBasisPoints":500,
         "providerCreditSwitchMarginMicroUnits":15000000,"loadAllowanceRequests":1,
         "candidateId":"private-candidate","promptCacheKey":"private-key"});
-    row.routing.as_mut().unwrap().cache_affinity = Some(serde_json::from_value(evidence).unwrap());
+    row.routing.as_mut().unwrap().cache_affinity =
+        Some(serde_json::from_value(evidence.clone()).unwrap());
     let report = document(Some(&row), std::slice::from_ref(&row), false);
     let affinity = &report["attempts"][0]["routing"]["cacheAffinity"];
     assert_eq!(affinity["reason"], "owner_unavailable");
     assert_eq!(affinity["ownerBlockReason"], "capacity_busy");
+    assert!(affinity.get("latencyMargin").is_none());
+    assert!(affinity.get("latencyOverride").is_none());
+    assert!(affinity.get("warmRanking").is_none());
     assert_eq!(affinity["quotaSwitchMarginBasisPoints"], 500);
     assert!(affinity["preferred"]["quotaRemainingBasisPoints"].is_null());
+    assert!(!report.to_string().contains("private-candidate"));
+    assert!(!report.to_string().contains("private-key"));
+
+    evidence.as_object_mut().unwrap().remove("ownerBlockReason");
+    evidence["reason"] = json!("health");
+    evidence["healthFilter"] = json!("first_output_latency");
+    evidence["loadAllowanceRequests"] = json!(2);
+    evidence["latencyMargin"] = json!({"readUnits":4,"bestMs":4000,"preferredMs":5500,
+        "extraMs":500,"passed":false,"candidateId":"private-candidate"});
+    evidence["warmRanking"] = json!({"measured":1,"removedByFailure":0,"removedByLatency":1,
+        "passedWithMargin":1,"removedByLoad":1,"removedByResources":0,
+        "candidateId":"private-candidate","promptCacheKey":"private-key"});
+    row.routing.as_mut().unwrap().cache_affinity =
+        Some(serde_json::from_value(evidence.clone()).unwrap());
+    let report = document(Some(&row), std::slice::from_ref(&row), false);
+    let affinity = &report["attempts"][0]["routing"]["cacheAffinity"];
+    assert_eq!(affinity["healthFilter"], "first_output_latency");
+    assert_eq!(affinity["latencyMargin"]["extraMs"], 500);
+    assert_eq!(affinity["latencyMargin"]["passed"], false);
+    assert_eq!(affinity["warmRanking"]["passedWithMargin"], 1);
+    assert!(affinity["warmRanking"].get("latencyOverrides").is_none());
+    assert_eq!(affinity["warmRanking"]["removedByLoad"], 1);
+    assert!(!report.to_string().contains("private-candidate"));
+    assert!(!report.to_string().contains("private-key"));
+
+    evidence.as_object_mut().unwrap().remove("latencyMargin");
+    evidence.as_object_mut().unwrap().remove("healthFilter");
+    evidence["selection"] = json!("preferred");
+    evidence["reason"] = json!("retained");
+    evidence["latencyOverride"] = json!({"readUnits":4,"bestMs":4000,"preferredMs":9000,
+        "candidateId":"private-candidate"});
+    evidence["warmRanking"]["passedWithMargin"] = json!(0);
+    evidence["warmRanking"]["latencyOverrides"] = json!(1);
+    row.routing.as_mut().unwrap().cache_affinity = Some(serde_json::from_value(evidence).unwrap());
+    let report = document(Some(&row), std::slice::from_ref(&row), false);
+    let affinity = &report["attempts"][0]["routing"]["cacheAffinity"];
+    assert!(affinity.get("latencyMargin").is_none());
+    assert_eq!(
+        affinity["latencyOverride"],
+        json!({"readUnits":4,"bestMs":4000,"preferredMs":9000})
+    );
+    assert_eq!(affinity["warmRanking"]["latencyOverrides"], 1);
     assert!(!report.to_string().contains("private-candidate"));
     assert!(!report.to_string().contains("private-key"));
 }
@@ -65,6 +111,56 @@ fn diagnostic_report_separates_post_policy_catalog_from_prompt_embedded_contract
         tools["catalog"]["representation"],
         "prompt_text_not_native_tools_array"
     );
+    assert!(tools["catalog"]["lookup"].is_null());
+}
+
+#[test]
+fn diagnostic_report_keeps_native_catalog_and_lookup_counts_distinct_from_client_calls() {
+    let mut row = diagnostic_rows().remove(0);
+    row.tool_use = Some(
+        serde_json::from_value(json!({
+            "clientToolCount": 181, "forwardedToolCount": 7,
+            "upstreamToolCallCount": 1, "toolCallCount": 0, "textOutput": false,
+            "basisPointsCatalog": {
+                "mode": "discovery", "representation": "native_additional_tools",
+                "fullSchemaBytes": 182500, "renderedSchemaBytes": 1710,
+                "catalogPromptBytes": 780, "loadedToolCount": 4, "discoveryRounds": 1,
+                "lookup": {"exactCalls": 1, "searchCalls": 0, "invalidCalls": 1, "noMatchCalls": 0,
+                    "invalidReasons": {"unknown_name":1},
+                    "alreadyAvailableCalls": 0, "newlyLoadedTools": 2, "name": "private-tool"}
+            }
+        }))
+        .unwrap(),
+    );
+    let report = document(Some(&row), std::slice::from_ref(&row), false);
+    let tools = &report["attempts"][0]["tools"];
+    assert_eq!(
+        tools["catalog"]["representation"],
+        "native_additional_tools"
+    );
+    assert_eq!(
+        tools["catalog"]["lookup"],
+        json!({"exactCalls": 1, "searchCalls": 0, "invalidCalls": 1, "noMatchCalls": 0,
+            "invalidReasons": {"unknown_name":1},
+            "alreadyAvailableCalls": 0, "newlyLoadedTools": 2})
+    );
+    assert_eq!(tools["upstreamToolCallCount"], 1);
+    assert_eq!(tools["toolCallCount"], 0);
+    assert!(!report.to_string().contains("private-tool"));
+
+    let legacy = row
+        .tool_use
+        .as_mut()
+        .unwrap()
+        .basis_points_catalog
+        .as_mut()
+        .unwrap();
+    legacy.representation = None;
+    legacy.lookup = None;
+    let report = document(Some(&row), std::slice::from_ref(&row), false);
+    let catalog = &report["attempts"][0]["tools"]["catalog"];
+    assert_eq!(catalog.get("representation"), Some(&Value::Null));
+    assert_eq!(catalog.get("lookup"), Some(&Value::Null));
 }
 
 #[test]
@@ -157,6 +253,10 @@ fn diagnostic_report_explains_preparation_remainder_without_adding_nested_valida
         (
             json!({"bodyMs":139,"schemaValidationMs":22,"catalogMs":21,"serializationMs":40,"attachmentsMs":2175,"contextAccountingMs":10}),
             5,
+        ),
+        (
+            json!({"bodyMs":139,"schemaValidationMs":22,"catalogMs":17,"cacheContextMs":4,"serializationMs":40,"attachmentsMs":2175,"contextAccountingMs":10}),
+            6,
         ),
         (
             json!({"bodyMs":139,"schemaValidationMs":22,"catalogMs":21,"serializationMs":40,"attachmentsMs":2175,"contextAccountingMs":10,

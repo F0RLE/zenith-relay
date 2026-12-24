@@ -112,11 +112,10 @@ pub(super) fn refresh(
     {
         return Ok(invalid);
     }
-    let capacity = u128::from(priced.cost) * 10_000 / u128::from(sample.consumed);
-    if !(1..=9_007_199_254_740_991).contains(&capacity) {
+    let Some(capacity) = weekly_capacity_micro_usd(priced.cost, sample.consumed) else {
         return Ok(invalid);
-    }
-    sample.micro_usd = Some(capacity as u64);
+    };
+    sample.micro_usd = Some(capacity);
     sample.pricing_coverage_basis_points = priced.pricing_coverage_basis_points;
     sample.workload = Some(priced.workload);
     sample.usage_fingerprint = Some(priced.usage_fingerprint);

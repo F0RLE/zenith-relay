@@ -7,8 +7,8 @@ use crate::local_pool::{
             AccountQuotaOutcome, AccountQuotaRefreshResponse, read_account_quota_once,
         },
         refresh_observations::AccountRefreshScope,
-        reset_credits::{ResetAttempt, ResetOrigin, consume_reset_credit_when},
-        wake::{fresh_full_primary, wake_member, wake_quota_reader},
+        reset_credits::ResetAttempt,
+        wake::{wake_member, wake_quota_reader},
     },
     background::codex_wake_policy,
     error::{ErrorCode, LocalPoolError, Result},
@@ -20,10 +20,10 @@ use crate::local_pool::{
 use std::collections::HashMap;
 use zenith_relay_core::{
     automations::{
-        WakeTrigger, reset_policy,
+        WakeTrigger, fresh_full_primary, full_primary_transition, reset_policy,
         reset_resources::{
-            ResetTarget, WeeklyResetMode, fresh_weekly_reset_window, subscription_allows_reset,
-            weekly_reset_mode, weekly_reset_window,
+            ResetTarget, WeeklyResetMode, fresh_weekly_reset_window, weekly_reset_mode,
+            weekly_reset_window, weekly_reset_window_is_exhausted,
         },
     },
     providers::chatgpt::{CodexQuotaClient, SUBSCRIPTION_REFRESH_INTERVAL_MS},
@@ -33,7 +33,10 @@ use zenith_relay_core::{
 
 #[cfg(test)]
 mod reserve_tests;
+mod weekly_result;
 mod weekly_threshold;
+
+use weekly_result::WeeklyResetRun;
 
 pub(super) fn evaluate_updated_transitions(
     state: &DesktopState,
@@ -108,34 +111,9 @@ fn primary_full_transition(
     let AccountQuotaOutcome::Updated { transitions, .. } = &response.quota else {
         return None;
     };
-    let window = fresh_full_primary(&response.account.account, now_ms)?;
-    let fingerprint = window
-        .full_transition_fingerprint
-        .as_ref()
-        .filter(|fingerprint| !fingerprint.trim().is_empty())?;
+    let window = fresh_full_primary(&response.account.account.quota, now_ms)?;
     // A newly enabled rule can recover an idle window without a new edge.
-    Some(
-        transitions
-            .iter()
-            .find(|transition| {
-                transition.window_kind == QuotaWindowKind::Primary
-                    && &transition.fingerprint == fingerprint
-            })
-            .cloned()
-            .unwrap_or_else(|| QuotaTransition {
-                window_kind: QuotaWindowKind::Primary,
-                fingerprint: fingerprint.clone(),
-                transitioned_at_ms: window
-                    .reset_at_ms
-                    .filter(|reset| *reset <= window.observed_at_ms)
-                    .or_else(|| {
-                        window
-                            .window_start_ms
-                            .filter(|start| *start <= window.observed_at_ms)
-                    })
-                    .unwrap_or(window.observed_at_ms),
-            }),
-    )
+    full_primary_transition(window, transitions)
 }
 
 pub(super) async fn evaluate_weekly_exhaustions(
@@ -145,12 +123,13 @@ pub(super) async fn evaluate_weekly_exhaustions(
 ) -> Result<Option<AccountQuotaRefreshResponse>> {
     let now_ms = current_time_ms();
     let account = &response.account.account;
-    if !matches!(response.quota, AccountQuotaOutcome::Updated { .. })
-        || fresh_weekly_reset_window(&account.quota, now_ms).is_none()
-    {
+    if !matches!(response.quota, AccountQuotaOutcome::Updated { .. }) {
         return Ok(None);
     }
-    weekly_threshold::confirm_redemption(state, response, fence)?;
+    weekly_threshold::resolve_redemption(state, response, fence)?;
+    if fresh_weekly_reset_window(&account.quota, now_ms).is_none() {
+        return Ok(None);
+    }
     let (mode, member_fence) = {
         let store = state.store()?;
         let tasks = &store.automations().tasks;
@@ -167,28 +146,41 @@ pub(super) async fn evaluate_weekly_exhaustions(
         let Some(mode) = weekly_reset_mode(tasks, reader, selected) else {
             return Ok(None);
         };
+        if weekly_result::matching_rules(tasks, reader, selected, mode, now_ms)
+            .next()
+            .is_none()
+        {
+            return Ok(None);
+        }
         (mode, store.account_refresh_fence(&selected.account.id)?)
     };
+    let run = WeeklyResetRun {
+        state,
+        response,
+        fence,
+        member_fence: &member_fence,
+        mode,
+    };
     match mode {
-        WeeklyResetMode::Threshold => {
-            weekly_threshold::evaluate(state, response, fence, &member_fence).await
-        }
-        WeeklyResetMode::Reserve => {
-            evaluate_weekly_reserve(state, response, fence, &member_fence, now_ms).await
-        }
+        WeeklyResetMode::Threshold => weekly_threshold::evaluate(&run).await,
+        WeeklyResetMode::Reserve => evaluate_weekly_reserve(&run, now_ms).await,
     }
 }
 
 async fn evaluate_weekly_reserve(
-    state: &DesktopState,
-    response: &AccountQuotaRefreshResponse,
-    fence: &AccountRefreshFence,
-    member_fence: &AccountRefreshFence,
+    run: &WeeklyResetRun<'_>,
     now_ms: u64,
 ) -> Result<Option<AccountQuotaRefreshResponse>> {
+    let WeeklyResetRun {
+        state,
+        response,
+        fence,
+        member_fence,
+        ..
+    } = *run;
     let account = &response.account.account;
     if account.quota.reset_credits_available == Some(0)
-        || !subscription_allows_reset(&account.subscription, now_ms)
+        || account.subscription.is_expired_or_forbidden(now_ms)
     {
         return Ok(None);
     }
@@ -208,54 +200,47 @@ async fn evaluate_weekly_reserve(
             return Ok(None);
         }
     }
-    let attempt = ResetAttempt::new(ResetOrigin::WeeklyReserve(&account.quota));
-    let redeemed = consume_reset_credit_when(
-        state,
-        fence,
-        Some(&fingerprint),
-        &attempt,
-        |expiry| async move {
-            let now_ms = current_time_ms();
-            let subscription_deadline = {
-                let store = state.store()?;
-                let Some(reader) =
-                    current_reserve_reader(state, &store, response, fence, member_fence, now_ms)?
-                else {
-                    return Ok(false);
-                };
+    run.redeem(&fingerprint, |expiry| async move {
+        let now_ms = current_time_ms();
+        let (subscription_deadline, conservative_mode) = {
+            let store = state.store()?;
+            let Some(reader) =
+                current_reserve_reader(state, &store, response, fence, member_fence, now_ms)?
+            else {
+                return Ok(false);
+            };
+            (
                 QuotaSpendDeadline::from_subscription(
                     &reader.account.subscription,
                     now_ms,
                     SUBSCRIPTION_REFRESH_INTERVAL_MS,
-                )
-            };
-            let ordinary_capacity = state.gateway.runtime().await.and_then(|runtime| {
-                runtime.ordinary_quota_alternative_available(&member_fence.account_id, now_ms)
-            });
-            let cadence = RefreshKind::Quota
-                .interval_ms(recently_active(account.last_used_at_ms, now_ms))
-                .expect("quota reads have a periodic cadence");
-            let next_check_at_ms = now_ms.saturating_add(
-                super::reset_due_delay(account, &response.quota, now_ms)
-                    .unwrap_or(cadence)
-                    .min(cadence),
-            );
-            let natural_reset = account.quota.secondary.as_ref().and_then(|w| w.reset_at_ms);
-            Ok(reset_policy::should_redeem(
-                ordinary_capacity,
-                natural_reset,
-                expiry,
-                subscription_deadline,
-                next_check_at_ms,
-                now_ms,
-            ))
-        },
-    )
-    .await;
-    if !redeemed.is_ok_and(|redeemed| redeemed) {
-        return Ok(None);
-    }
-    verify_automatic_weekly_reset(state, fence, &attempt).await
+                ),
+                store.gateway().pool_conservative_mode(),
+            )
+        };
+        let ordinary_capacity = state.gateway.runtime().await.and_then(|runtime| {
+            runtime.ordinary_quota_alternative_available(&member_fence.account_id, now_ms)
+        });
+        let cadence = RefreshKind::Quota
+            .interval_ms(recently_active(account.last_used_at_ms, now_ms))
+            .expect("quota reads have a periodic cadence");
+        let next_check_at_ms = now_ms.saturating_add(
+            super::reset_due_delay(account, &response.quota, now_ms)
+                .unwrap_or(cadence)
+                .min(cadence),
+        );
+        let natural_reset = account.quota.secondary.as_ref().and_then(|w| w.reset_at_ms);
+        Ok(reset_policy::should_redeem_with_policy(
+            ordinary_capacity,
+            natural_reset,
+            expiry,
+            subscription_deadline,
+            next_check_at_ms,
+            now_ms,
+            conservative_mode,
+        ))
+    })
+    .await
 }
 
 async fn verify_automatic_weekly_reset(
@@ -330,10 +315,16 @@ fn current_reserve_reader<'a>(
     else {
         return Ok(None);
     };
-    let eligible = subscription_allows_reset(&reader.account.subscription, now_ms)
+    let eligible = !reader.account.subscription.is_expired_or_forbidden(now_ms)
         && fresh_weekly_exhaustion(response, now_ms).is_some()
         && weekly_reset_mode(&store.automations().tasks, reader, selected)
-            == Some(WeeklyResetMode::Reserve);
+            == Some(WeeklyResetMode::Reserve)
+        && !weekly_threshold::already_attempted(
+            store.automations(),
+            store.gateway(),
+            &fence.account_id,
+            now_ms,
+        );
     Ok(eligible.then_some(reader))
 }
 
@@ -368,8 +359,9 @@ fn weekly_reserve_targets(
         let account = &reader.account;
         if account.id == response.account.account.id
             || account.quota.reset_credits_available == Some(0)
-            || !subscription_allows_reset(&account.subscription, now_ms)
-            || !weekly_reset_window(&account.quota, now_ms).is_some_and(is_weekly_exhausted)
+            || account.subscription.is_expired_or_forbidden(now_ms)
+            || !weekly_reset_window(&account.quota, now_ms)
+                .is_some_and(weekly_reset_window_is_exhausted)
         {
             continue;
         }
@@ -381,10 +373,6 @@ fn weekly_reserve_targets(
     Ok(identities)
 }
 
-fn is_weekly_exhausted(window: &QuotaWindow) -> bool {
-    window.is_exhausted() && window.explicitly_full != Some(true)
-}
-
 fn fresh_weekly_exhaustion(
     response: &AccountQuotaRefreshResponse,
     now_ms: u64,
@@ -393,7 +381,7 @@ fn fresh_weekly_exhaustion(
         return None;
     }
     fresh_weekly_reset_window(&response.account.account.quota, now_ms)
-        .filter(|w| is_weekly_exhausted(w))
+        .filter(|window| weekly_reset_window_is_exhausted(window))
 }
 
 fn weekly_exhaustion_fingerprint(
@@ -518,9 +506,8 @@ mod tests {
         evaluate(&response);
         assert!(state.next_automatic_wake_due().unwrap().is_some());
         evaluate(&response);
-        let permits = state
-            .claim_due_automatic_wakes(current_time_ms(), 10)
-            .unwrap();
+        let due = state.next_automatic_wake_due().unwrap().unwrap();
+        let permits = state.claim_due_automatic_wakes(due, 10).unwrap();
         assert_eq!(permits.len(), 1);
         assert_eq!(permits[0].request.account_id, member_id);
         assert_eq!(

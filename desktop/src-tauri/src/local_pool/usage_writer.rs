@@ -17,11 +17,8 @@ use zenith_relay_core::{
     UsageEvent,
     accounts::{AccountAccessState, AccountAuthState},
     automations::{WakeAutomationState, WakeCoordinator},
-    providers::chatgpt::subscription_refresh_due,
-    scheduler::refresh::{
-        RefreshIdentity, RefreshKind, passive_quota_age_ms, quota_verification_delay,
-        service::RefreshService,
-    },
+    providers::chatgpt::connector::monitoring::QuotaRefreshHint,
+    scheduler::refresh::{RefreshIdentity, service::RefreshService},
 };
 
 mod account_state;
@@ -60,8 +57,7 @@ pub(crate) struct DesktopUsageWriterParts {
 struct AccountRefreshHint {
     identity: RefreshIdentity,
     refresh_now: bool,
-    passive_observation: Option<(u64, u64)>,
-    verification_delay_ms: Option<u64>,
+    quota: QuotaRefreshHint,
     retry_delay_ms: Option<u64>,
 }
 
@@ -123,7 +119,7 @@ impl DesktopUsageWriter {
             let (access_expiry, ignore_account_observation) =
                 if account_id.is_some() && _account_guard.is_none() {
                     (None, true)
-                } else if event.http_status == 401 {
+                } else if event.http_status == 401 && event.affects_account_state() {
                     match (account_id.as_deref(), event.account_token_generation) {
                         (Some(account_id), Some(expected_generation)) => {
                             match expire_account_access(
@@ -179,22 +175,12 @@ impl DesktopUsageWriter {
             }
             if let Some(hint) = update.as_ref().ok().and_then(|(_, hint, _)| hint.as_ref()) {
                 account_refresh.set_member_active(&hint.identity.member_id);
-                if let Some((age_ms, observed_at_ms)) = hint.passive_observation {
-                    account_refresh.observe_passive_quota(&hint.identity, age_ms, observed_at_ms);
-                }
-                if let Some(delay_ms) = hint.verification_delay_ms {
-                    account_refresh.schedule_after(&hint.identity, RefreshKind::Quota, delay_ms);
-                }
-                if let Some(delay_ms) = hint.retry_delay_ms {
-                    account_refresh.respect_retry_after(
-                        &hint.identity,
-                        RefreshKind::Quota,
-                        delay_ms,
-                    );
-                }
-                if hint.refresh_now {
-                    account_refresh.mark_dirty(&hint.identity, RefreshKind::Quota);
-                }
+                hint.quota.schedule(
+                    &account_refresh,
+                    &hint.identity,
+                    hint.refresh_now,
+                    hint.retry_delay_ms,
+                );
             }
             if !recorded || update.is_err() {
                 failed.fetch_add(1, Ordering::Relaxed);
@@ -257,30 +243,14 @@ fn persist_usage_observation(
             access_expiry,
             successful_auth_state,
         ) && account.can_monitor_quota();
-        let new_passive = event.success
-            && event.quota_snapshot.as_ref().is_some_and(|snapshot| {
-                snapshot != &visible_state.0
-                    && snapshot.updated_at_ms.is_some()
-                    && snapshot.updated_at_ms >= visible_state.0.updated_at_ms
-                    && snapshot == &account.account.quota
-            });
-        let passive_observation = new_passive
-            .then(|| {
-                (!subscription_refresh_due(
-                    account.account.subscription.active_until_ms,
-                    account.account.subscription.updated_at_ms,
-                    observed_at_ms,
-                ))
-                .then(|| {
-                    passive_quota_age_ms(&account.account.quota, observed_at_ms)
-                        .zip(account.account.quota.updated_at_ms)
-                })
-                .flatten()
-            })
-            .flatten();
-        let verification_delay_ms = new_passive
-            .then(|| quota_verification_delay(account_id, &account.account.quota, observed_at_ms))
-            .flatten();
+        let quota = QuotaRefreshHint::from_usage(
+            account_id,
+            &visible_state.0,
+            &account.account.quota,
+            &account.account.subscription,
+            event.quota_snapshot.as_ref().filter(|_| event.success),
+            observed_at_ms,
+        );
         let visible_state_changed = visible_state
             != (
                 account.account.quota.clone(),
@@ -309,8 +279,7 @@ fn persist_usage_observation(
             Some(AccountRefreshHint {
                 identity: fence.identity(),
                 refresh_now,
-                passive_observation,
-                verification_delay_ms,
+                quota,
                 retry_delay_ms: (refresh_now && event.http_status == 429)
                     .then_some(event.retry_at_ms)
                     .flatten()

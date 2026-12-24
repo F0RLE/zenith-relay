@@ -1,23 +1,22 @@
 use super::sync::core_error;
 use super::{
-    current_time_ms, is_configured_pool_account, local_pool_source_ids, runtime_account_enabled,
+    current_time_ms, managed_pool_scope, managed_pool_source_id, project_runtime_account_policy,
     runtime_account_operational_state,
 };
 use crate::launcher::settings::Application;
 use crate::local_pool::{
     accounts::{
         NativeSecretBackend,
-        authority::{credential_persistence, default_refresh_adapter},
+        authority::{account_refresh_adapter, credential_persistence},
         credentials::{
-            CredentialStore, StoredCodexCredentials,
-            credential_invalid_state_error as account_credential_error,
+            CredentialStore, credential_invalid_state_error as account_credential_error,
         },
         proxy::{ProxyPool, ProxyRefreshClient, resolve_effective_proxy},
         records::CODEX_RESPONSES_URL,
     },
     error::{ErrorCode, LocalPoolError, Result},
     models::{GatewaySettings, LocalAccountRecord, ProviderSourceRecord},
-    profiles::codex,
+    source_connection::RuntimeKey,
     state::{CachedAccountCredential, DesktopState, LocalRuntimeInputs},
     store::gateway_keys::LoadedGatewayKey,
 };
@@ -27,11 +26,11 @@ use std::{
 };
 use zenith_relay_core::error_codes;
 use zenith_relay_core::{
-    GatewayRuntime, GatewayRuntimeOptions, LocalGatewayKey, PoolParticipant, ProxyConfig,
-    QUOTA_STALE_AFTER_MS, RuntimeChatGptAccount, RuntimeChatGptAuth, RuntimeMixedLocalKey,
-    RuntimeSource, SourceTransportRecord,
-    accounts::TokenAuthority,
-    providers::chatgpt::{AgentIdentityCredential, connector::credentials::validate_pool_account},
+    GatewayRuntime, GatewayRuntimeOptions, LocalGatewayKey, PoolParticipant, PreparedRuntimeSource,
+    ProxyConfig, QUOTA_STALE_AFTER_MS, RuntimeChatGptAccount, RuntimeChatGptAuth,
+    RuntimeMixedLocalKey, RuntimeSourcePolicyRecord, RuntimeSourcePrepareError,
+    SourceTransportRecord, accounts::TokenAuthority, providers::chatgpt::AgentIdentityCredential,
+    providers::connectors::AccountAction,
 };
 
 /// A malformed source record must not make an otherwise usable local pool
@@ -44,9 +43,6 @@ pub(in crate::local_pool) async fn runtime_from_store(
     state: &DesktopState,
 ) -> Result<Arc<GatewayRuntime>> {
     crate::diagnostics::breadcrumb("gateway-runtime", "build_started", &[]);
-    let codex_home = crate::platform::default_codex_home();
-    let protected_account_id =
-        managed_chatgpt_account_id_for_reserve(&codex_home, &state.profile_backup_root());
     let LocalRuntimeInputs {
         gateway: settings,
         gateway_keys,
@@ -61,7 +57,7 @@ pub(in crate::local_pool) async fn runtime_from_store(
         .iter()
         .map(|(id, credential)| (id.clone(), credential.as_ref().map(|row| row.facts)))
         .collect();
-    let account_resources = super::account_resources::project_account_scheduling_resources(
+    let mut account_resources = super::account_resources::project_account_scheduling_resources(
         &settings,
         &account_records,
         &wake_tasks,
@@ -71,30 +67,45 @@ pub(in crate::local_pool) async fn runtime_from_store(
     let quota_stale_after_ms = QUOTA_STALE_AFTER_MS;
     // The managed profile can expose every verified source protocol. Requests
     // still select only the protocol they actually use at the gateway edge.
-    let mut pool_source_ids = local_pool_source_ids(&source_records);
+    let model_metadata_catalog = state.model_metadata_loader().catalog_handle();
     let proxy_pool = ProxyPool::load().unwrap_or_default();
-    let (sources, source_ids) =
-        admit_runtime_sources(state, source_records, &source_api_keys, &proxy_pool);
-    // Key scopes must reference only source executors admitted above. Keeping
-    // a stale id for a malformed or credential-less source can make the core
-    // reject an otherwise valid mixed pool while rebuilding the gateway.
-    pool_source_ids.retain(|source_id| source_ids.contains(source_id));
+    let (sources, pool_source_ids) = admit_runtime_sources(
+        state,
+        &source_records,
+        &source_api_keys,
+        &proxy_pool,
+        &model_metadata_catalog.snapshot(),
+    );
+    let scope = managed_pool_scope(pool_source_ids, &account_records);
     let credentials = CredentialStore::from_backend(NativeSecretBackend);
     let authority = state.token_authority();
     let AdmittedAccounts {
         accounts,
-        pool_account_ids,
         refresh_proxies,
         agent_identities,
     } = admit_runtime_accounts(
         authority.as_ref(),
         &settings,
-        account_records,
+        &account_records,
         &account_credentials,
         &proxy_pool,
     )?;
-    let pool_source_ids = pool_source_ids.into_iter().collect::<Vec<_>>();
-    let pool_account_ids = pool_account_ids.into_iter().collect::<Vec<_>>();
+    let executors = accounts
+        .iter()
+        .map(|row| row.id.as_str())
+        .collect::<HashSet<_>>();
+    super::account_resources::project_account_supply(
+        &mut account_resources,
+        &settings,
+        &account_records,
+        |id| executors.contains(id),
+    );
+    let pool_source_ids = scope
+        .source_ids
+        .map(|ids| ids.into_iter().collect::<Vec<_>>());
+    let pool_account_ids = scope
+        .account_ids
+        .map(|ids| ids.into_iter().collect::<Vec<_>>());
     let wire_apis = zenith_relay_core::protocol::local_gateway_client_wire_apis();
     let keys = gateway_keys
         .into_iter()
@@ -104,8 +115,8 @@ pub(in crate::local_pool) async fn runtime_from_store(
                 secret,
             },
             enabled: record.enabled,
-            source_ids: Some(pool_source_ids.clone()),
-            account_ids: Some(pool_account_ids.clone()),
+            source_ids: pool_source_ids.clone(),
+            account_ids: pool_account_ids.clone(),
             allowed_models: Vec::new(),
             excluded_models: Vec::new(),
             model_prefix: None,
@@ -114,11 +125,12 @@ pub(in crate::local_pool) async fn runtime_from_store(
         .collect();
     let oauth = Arc::new(ProxyRefreshClient::new(refresh_proxies)?);
     let refresh = Arc::new(
-        default_refresh_adapter(
-            state.transient_root(),
+        account_refresh_adapter(
+            state,
             credentials.clone(),
             oauth,
             zenith_relay_core::accounts::TOKEN_REFRESH_SKEW_MS,
+            None,
         )
         .map_err(|error| {
             LocalPoolError::new(
@@ -143,13 +155,17 @@ pub(in crate::local_pool) async fn runtime_from_store(
         diagnostics_enabled: crate::diagnostics::is_debug_enabled,
         rotation_debug: Some(Arc::new(crate::diagnostics::rotation::RotationLogger)),
         tool_policy: settings.tool_policy,
+        request_policy: settings.request_policy,
+        route_recovery_enabled: settings.chatgpt_retry_until_available,
+        preserve_oauth_request_ownership: true,
+        rotate_mixed_supply: true,
         max_retry_candidates: usize::from(settings.max_retry_candidates),
         pool_routing: Some(pool_routing),
         hidden_models: settings.hidden_models,
         default_service_tier: settings.default_service_tier,
         quota_stale_after_ms,
         native_codex_images_only: !settings.codex_text_models_enabled,
-        model_metadata_catalog: Some(state.model_metadata_loader().catalog_handle()),
+        model_metadata_catalog: Some(model_metadata_catalog),
         model_reasoning_allowed_levels: settings.model_reasoning_allowed_levels,
         model_context_policies: settings.model_context_policies,
         model_service_tier_overrides: settings.model_service_tier_overrides,
@@ -180,14 +196,43 @@ pub(in crate::local_pool) async fn runtime_from_store(
         );
         local
     })?;
+    runtime
+        .set_model_profiles(settings.model_profiles)
+        .map_err(core_error)?;
     runtime.set_activity_callback(state.runtime_activity_callback());
+    let owner = Arc::downgrade(&state.owner);
+    runtime.set_muse_rejection_callback(move |source, child, revision| {
+        let owner = owner.upgrade();
+        let source = source.to_owned();
+        async move {
+            let Some(owner) = owner else { return };
+            let state = DesktopState { owner };
+            // A client disconnect while waiting for an in-progress setup
+            // transaction must not cancel the vault checkpoint.
+            let checkpoint = tokio::spawn(async move {
+                crate::local_pool::refresh::sources::reject_muse(&state, &source, child, revision)
+                    .await
+            });
+            if !matches!(checkpoint.await, Ok(Ok(()))) {
+                crate::diagnostics::record_error(
+                    "refresh",
+                    Some("muse_rejection_checkpoint_failed"),
+                    "could not persist the rejected provider key",
+                    &[],
+                );
+            }
+        }
+    });
+    let refresh = state.refresh.clone();
+    runtime.set_siwc_quota_callback(move |_, member| refresh.check_linked_quota(member));
     runtime.set_codex_catalog_hint_callback(state.runtime_model_catalog_callback());
+    super::account_resources::project_subscription_supply(
+        &mut account_resources,
+        &source_records,
+        |id| runtime.has_configured_source_route(id),
+    );
     runtime.set_account_scheduling_resources(account_resources);
     runtime.set_chatgpt_team_breaker_callback(state.runtime_team_breaker_callback());
-    runtime.set_codex_background_tasks_enabled(settings.codex_background_tasks_enabled);
-    runtime.set_codex_memory_extraction_enabled(settings.codex_memory_extraction_enabled);
-    runtime.set_codex_memory_consolidation_enabled(settings.codex_memory_consolidation_enabled);
-    runtime.set_codex_websockets_enabled(settings.codex_websockets_enabled);
     for application in Application::ALL {
         runtime.set_key_upstream_protocol(
             application.pool_key_id(),
@@ -198,78 +243,106 @@ pub(in crate::local_pool) async fn runtime_from_store(
                 .unwrap_or_default(),
         );
     }
-    runtime.set_route_recovery_enabled(settings.chatgpt_retry_until_available);
-    runtime.set_block_degraded_routes_enabled(settings.block_degraded_routes_enabled);
-    runtime.set_official_codex_ultra_models(
-        crate::local_pool::profiles::codex::official_codex_ultra_models(),
-    );
-    runtime.set_protected_candidate(
-        protected_account_id.as_deref(),
-        settings.chatgpt_interface_quota_reserve_basis_points,
-    );
+    runtime.set_official_codex_modes(crate::local_pool::profiles::codex::bundled_codex_modes());
     crate::diagnostics::breadcrumb("gateway-runtime", "build_completed", &[]);
     Ok(Arc::new(runtime))
 }
 
 fn admit_runtime_sources(
     state: &DesktopState,
-    source_records: Vec<ProviderSourceRecord>,
-    source_api_keys: &BTreeMap<String, Option<String>>,
+    source_records: &[ProviderSourceRecord],
+    source_api_keys: &BTreeMap<String, Option<RuntimeKey>>,
     proxy_pool: &ProxyPool,
-) -> (Vec<RuntimeSource>, HashSet<String>) {
+    catalog: &zenith_relay_core::model_metadata::ModelMetadataCatalog,
+) -> (Vec<PreparedRuntimeSource>, BTreeSet<String>) {
     let mut sources = Vec::new();
     let mut source_ids = HashSet::new();
+    let mut pool_ids = BTreeSet::new();
     for source in source_records {
-        let Some(api_key) = source_api_keys.get(&source.id).cloned().flatten() else {
+        if !crate::local_pool::source_connection::grant_enabled(source) {
+            continue;
+        }
+        if source.in_pool && source.personal_subscription() {
+            pool_ids.insert(source.id.clone());
+        }
+        let Some(key) = source_api_keys.get(&source.id).and_then(Option::as_ref) else {
             continue;
         };
-        let protocol_bindings = match source.effective_protocol_bindings() {
-            Ok(bindings) => bindings,
-            Err(_) => {
-                quarantine_source_runtime_error(state, &source, SOURCE_PROTOCOL_INVALID_CODE);
-                continue;
-            }
-        };
+        if source.key_access.is_some()
+            && crate::local_pool::source_connection::validate_key_access(source, &key.api_key)
+                .is_err()
+        {
+            quarantine_source_runtime_error(state, source, SOURCE_RUNTIME_INVALID_CODE);
+            continue;
+        }
         let proxy_url = match proxy_pool.source_url(source.proxy_id.as_deref()) {
             Ok(proxy_url) => proxy_url,
             Err(_) => {
-                quarantine_source_runtime_error(state, &source, SOURCE_RUNTIME_INVALID_CODE);
+                quarantine_source_runtime_error(state, source, SOURCE_RUNTIME_INVALID_CODE);
                 continue;
             }
         };
-        let runtime_source = source.to_provider_source(api_key, proxy_url);
-        if runtime_source.validate().is_err()
-            || source.weight == 0
-            || source.recovery_delay_seconds > zenith_relay_core::MAX_SOURCE_RECOVERY_DELAY_SECONDS
-        {
-            quarantine_source_runtime_error(state, &source, SOURCE_RUNTIME_INVALID_CODE);
+        let update = source.runtime_source_policy_update();
+        let prepared = match PreparedRuntimeSource::new(
+            source.to_provider_source(key.api_key.clone(), proxy_url),
+            &source.protocol_config,
+            &source.protocol_bindings,
+            update.policy,
+            update.recovery_delay_seconds,
+            source.last_used_at.as_deref().and_then(timestamp_ms),
+            Some(catalog),
+        )
+        .and_then(|prepared| {
+            let Some(access) = source.key_access else {
+                return Ok(prepared);
+            };
+            let quota = state
+                .store()
+                .ok()
+                .filter(|_| access.connector.subscription())
+                .and_then(|store| {
+                    let fence = store.source_refresh_fence(&source.id).ok()?;
+                    crate::local_pool::refresh::sources::cached_stats(
+                        state,
+                        &fence.identity(),
+                        &source.base_url,
+                    )
+                    .and_then(|stats| stats.subscription_quota())
+                    .or_else(|| store.saved_plan_blocks(&fence, current_time_ms()))
+                })
+                .unwrap_or_default();
+            prepared
+                .bind_key_access(access, quota)
+                .map(|prepared| prepared.with_authorization_revision(key.authorization_revision))
+        }) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let code = match error {
+                    RuntimeSourcePrepareError::Protocol(_) => SOURCE_PROTOCOL_INVALID_CODE,
+                    RuntimeSourcePrepareError::Configuration(_) => SOURCE_RUNTIME_INVALID_CODE,
+                };
+                quarantine_source_runtime_error(state, source, code);
+                continue;
+            }
+        };
+        if !source_ids.insert(update.source_id) {
+            quarantine_source_runtime_error(state, source, SOURCE_RUNTIME_INVALID_CODE);
             continue;
         }
-        if !source_ids.insert(source.id.clone()) {
-            quarantine_source_runtime_error(state, &source, SOURCE_RUNTIME_INVALID_CODE);
-            continue;
-        }
-        clear_source_runtime_error(state, &source);
-        sources.push(RuntimeSource {
-            source: runtime_source,
-            protocol_bindings,
-            protocol_config: source.protocol_config,
-            enabled: source.enabled,
-            draining: source.draining,
-            priority: source.priority,
-            weight: source.weight,
-            recovery_delay_seconds: source.recovery_delay_seconds,
-            allowed_models: source.allowed_models,
-            excluded_models: source.excluded_models,
-            last_used_at_ms: source.last_used_at.as_deref().and_then(timestamp_ms),
-        });
+        clear_source_runtime_error(state, source);
+        pool_ids.extend(managed_pool_source_id(source, || prepared.is_routable()));
+        #[cfg(test)]
+        let prepared = match crate::tests::PARTNER_TLS.get() {
+            Some(client) => prepared.with_fixture_transport(client.clone()),
+            None => prepared,
+        };
+        sources.push(prepared);
     }
-    (sources, source_ids)
+    (sources, pool_ids)
 }
 
 struct AdmittedAccounts {
     accounts: Vec<RuntimeChatGptAccount>,
-    pool_account_ids: BTreeSet<String>,
     refresh_proxies: Vec<(String, Option<ProxyConfig>)>,
     agent_identities: HashMap<String, AgentIdentityCredential>,
 }
@@ -283,18 +356,15 @@ struct AdmittedRuntimeAccount {
 fn admit_runtime_accounts(
     authority: &TokenAuthority,
     settings: &GatewaySettings,
-    account_records: Vec<LocalAccountRecord>,
+    account_records: &[LocalAccountRecord],
     account_credentials: &HashMap<String, Option<Arc<CachedAccountCredential>>>,
     proxy_pool: &ProxyPool,
 ) -> Result<AdmittedAccounts> {
     let mut accounts = Vec::new();
-    let mut pool_account_ids = BTreeSet::new();
     let mut refresh_proxies = Vec::new();
     let mut agent_identities = HashMap::new();
     for account in account_records {
-        let in_pool = is_configured_pool_account(&account);
-        let selected = settings.account_route_is_selected(&account.account.id);
-        if !in_pool && !selected {
+        if !settings.account_route_is_selected(&account.account.id) {
             continue;
         }
         let Some(credential) = account_credentials
@@ -303,23 +373,8 @@ fn admit_runtime_accounts(
         else {
             continue;
         };
-        let permits_pool =
-            validate_pool_account(&credential.stored, account.image_pool_enabled).is_ok();
-        // The key scope is independent of executor selection and live health.
-        if in_pool && permits_pool {
-            pool_account_ids.insert(account.account.id.clone());
-        }
-        if !selected {
-            continue;
-        }
-        let Some(admitted) = build_runtime_account(
-            authority,
-            settings,
-            account,
-            &credential.stored,
-            permits_pool,
-            proxy_pool,
-        )?
+        let Some(admitted) =
+            build_runtime_account(authority, settings, account, credential, proxy_pool)?
         else {
             continue;
         };
@@ -333,7 +388,6 @@ fn admit_runtime_accounts(
     }
     Ok(AdmittedAccounts {
         accounts,
-        pool_account_ids,
         refresh_proxies,
         agent_identities,
     })
@@ -342,11 +396,13 @@ fn admit_runtime_accounts(
 fn build_runtime_account(
     authority: &TokenAuthority,
     settings: &GatewaySettings,
-    account: LocalAccountRecord,
-    secret: &StoredCodexCredentials,
-    permits_pool: bool,
+    account: &LocalAccountRecord,
+    credential: &CachedAccountCredential,
     proxy_pool: &ProxyPool,
 ) -> Result<Option<AdmittedRuntimeAccount>> {
+    let secret = &credential.stored;
+    let permits_pool = account.authorize_grant(secret, AccountAction::Pool).is_ok()
+        && credential.facts.permits_pool(account.image_pool_enabled);
     let Some(chatgpt_account_id) = secret.provider_account_id() else {
         return Ok(None);
     };
@@ -375,7 +431,7 @@ fn build_runtime_account(
             .map_err(LocalPoolError::invalid_state)?;
     }
     let operational = runtime_account_operational_state(&account.account, current_time_ms());
-    let candidate_enabled = permits_pool && runtime_account_enabled(&account, operational);
+    let policy = project_runtime_account_policy(account, operational, || permits_pool);
     let refresh_proxy = secret
         .has_oauth()
         .then(|| (account_id.clone(), proxy.clone()));
@@ -383,28 +439,20 @@ fn build_runtime_account(
     Ok(Some(AdmittedRuntimeAccount {
         account: RuntimeChatGptAccount {
             oauth_client_kind: secret.oauth_client_kind(),
-            id: account_id,
-            source_id: account.account.source_id,
+            source_id: account.account.source_id.clone(),
             chatgpt_account_id: chatgpt_account_id.to_string(),
             chatgpt_user_id: secret.provider_user_id().map(str::to_string),
+            device_identity: settings.account_device_identity(&account_id),
+            id: account_id,
             responses_url: CODEX_RESPONSES_URL.to_string(),
             basis_points_headers: secret.basis_points_headers().cloned(),
             models,
-            enabled: candidate_enabled,
-            draining: account.account.draining,
-            priority: account.priority,
-            weight: account.weight,
-            allowed_models: account.allowed_models,
-            excluded_models: account.excluded_models,
+            policy,
             health: operational.health,
             quota: operational.quota,
-            quota_updated_at_ms: account.account.quota.updated_at_ms,
             quota_snapshot: account.account.quota.clone(),
             subscription_plan_type: account.account.subscription.plan_type.clone(),
-            subscription_expires_at_ms: account.account.subscription.active_until_ms,
             last_used_at_ms: account.account.last_used_at_ms,
-            cooldowns: Default::default(),
-            consecutive_failures: 0,
             proxy,
             proxy_timezone,
         },
@@ -491,24 +539,6 @@ fn same_source_runtime_configuration(
         && stored_source.priority == expected_source.priority
         && stored_source.weight == expected_source.weight
         && stored_source.recovery_delay_seconds == expected_source.recovery_delay_seconds
-}
-
-/// ChatGPT profile recovery is an optional desktop integration. Its metadata
-/// must never prevent the independent local API gateway from starting or from
-/// enabling an API source. If the profile needs recovery, omit only the
-/// interface quota reserve; profile actions still surface their own errors.
-pub(super) fn managed_chatgpt_account_id_for_reserve(
-    codex_home: &std::path::Path,
-    backup_root: &std::path::Path,
-) -> Option<String> {
-    (codex::credential_kind(codex_home, backup_root).ok()
-        == Some(Some(codex::ProfileCredentialKind::LocalGateway)))
-    .then(|| {
-        codex::active_managed_account_id(codex_home, backup_root)
-            .ok()
-            .flatten()
-    })
-    .flatten()
 }
 
 pub(super) fn timestamp_ms(timestamp_text: &str) -> Option<u64> {

@@ -70,6 +70,7 @@ fn register(state: &DesktopState, proxy: ProxyRefreshScope<'_>) -> Result<Refres
                 && state.background_session_active(),
             due_now: false,
         },
+        None,
         move |state, job| async move {
             let result = read(&state, &proxy_id, &expected_url, job.manual).await;
             let outcome = if let Ok(result) = &result
@@ -147,11 +148,14 @@ async fn read(
     let result = check::check(id.to_owned(), &proxy, current_time_ms()).await;
     let _mutation = state.setup_guard().await;
     let mut pool = ProxyPool::load()?;
-    if !pool.record_check(expected_url, result.clone()) {
+    if !pool.record_check(expected_url, result) {
         return Err(LocalPoolError::invalid_state("proxy changed during check"));
     }
     observations::save_pool(state, &pool, id).await?;
-    Ok(result)
+    pool.refresh_scopes()
+        .find(|proxy| proxy.id == id)
+        .and_then(|proxy| proxy.last_check.cloned())
+        .ok_or_else(|| LocalPoolError::invalid_state("proxy check was not recorded"))
 }
 
 fn has_timezone_observation(result: &ProxyCheckResult) -> bool {

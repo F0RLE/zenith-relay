@@ -1,4 +1,4 @@
-use super::{DesktopState, RefreshRead, RefreshReadResult};
+use super::{DesktopState, ExcelReader, RefreshRead, RefreshReadResult};
 use crate::local_pool::{
     accounts::{
         quota_refresh::{
@@ -15,6 +15,7 @@ use crate::local_pool::{
 };
 use std::{collections::BTreeSet, sync::atomic::Ordering};
 use zenith_relay_core::accounts::AccountRecord;
+use zenith_relay_core::providers::connectors::AccountAction;
 use zenith_relay_core::scheduler::{
     account_member_key,
     refresh::{
@@ -40,12 +41,13 @@ pub(super) async fn reconcile(state: &DesktopState) -> Result<()> {
     for account in store
         .accounts()
         .iter()
-        .filter(|account| account.recovery.is_none())
+        .filter(|account| account.recovery.is_none() && account.sign_in_enabled())
     {
         let fence = store.account_refresh_fence(&account.account.id)?;
         active_fence_ids.insert(fence.identity());
+        let reader = ExcelReader::resolve(&store, account);
         for kind in [RefreshKind::Auth, RefreshKind::Quota, RefreshKind::Models] {
-            register(state, account, fence.clone(), kind, true, &activity)?;
+            register(state, account, fence.clone(), kind, true, &activity, reader)?;
         }
     }
     super::sources::reconcile(state, &store, &activity, &mut active_fence_ids)?;
@@ -71,6 +73,15 @@ pub(crate) async fn request(
                 "account requires local recovery before use",
             ));
         }
+        // Linked owners without a direct quota reader can still return
+        // Skipped. The reader checks ReadQuota before preparing its token.
+        let action = if kind == RefreshKind::Models {
+            AccountAction::ReadModels
+        } else {
+            AccountAction::Prepare
+        };
+        state.check_cached_account(account, action)?;
+        let reader = ExcelReader::resolve(&store, account);
         if kind != RefreshKind::Auth {
             register(
                 state,
@@ -79,9 +90,18 @@ pub(crate) async fn request(
                 RefreshKind::Auth,
                 false,
                 &activity,
+                reader,
             )?;
         }
-        register(state, account, fence.clone(), kind, false, &activity)?;
+        register(
+            state,
+            account,
+            fence.clone(),
+            kind,
+            false,
+            &activity,
+            reader,
+        )?;
         fence
     };
     state
@@ -100,6 +120,7 @@ fn register(
     kind: RefreshKind,
     due_now: bool,
     activity: &BTreeSet<String>,
+    reader: Option<ExcelReader>,
 ) -> Result<()> {
     let registration = RefreshRegistration {
         identity: fence.identity(),
@@ -108,12 +129,16 @@ fn register(
         active: super::recently_used(account.account.last_used_at_ms)
             || activity.contains(&account_member_key(&account.account.id)),
         automatic: kind != RefreshKind::Auth
+            && reader.is_none_or(|reader| reader.automatic(kind))
             && state.refresh_started.load(Ordering::Acquire)
             && state.background_session_active()
             && account.can_monitor_quota(),
         due_now,
     };
-    state.register_refresh_job(registration, move |state, job| async move {
+    let schedule = reader
+        .filter(|_| kind == RefreshKind::Quota)
+        .map(|reader| reader.schedule(account, current_time_ms()));
+    state.register_refresh_job(registration, schedule, move |state, job| async move {
         let refresh_read = if job.kind == RefreshKind::Auth {
             prepare_authorization(&state, &fence)
                 .await
@@ -137,10 +162,14 @@ fn register(
                 "account-refresh",
                 Some("refresh_failed"),
                 &error.message,
-                &[(
-                    "account",
-                    crate::diagnostics::hash_identifier(&fence.account_id),
-                )],
+                &[
+                    (
+                        "account",
+                        crate::diagnostics::hash_identifier(&fence.account_id),
+                    ),
+                    ("job", format!("{:?}", job.kind).to_ascii_lowercase()),
+                    ("manual", job.manual.to_string()),
+                ],
             );
         }
         RefreshResult {
@@ -155,7 +184,10 @@ pub(super) async fn prepare_authorization(
     fence: &AccountRefreshFence,
 ) -> Result<PreparedAccountAuthorization> {
     let scope = AccountRefreshScope::capture(state, &fence.account_id).await?;
-    if scope.fence != *fence || scope.initial_account.recovery.is_some() {
+    if scope.fence != *fence
+        || scope.initial_account.recovery.is_some()
+        || !scope.initial_account.sign_in_enabled()
+    {
         return Err(super::wait_error(RefreshWaitError::Stale));
     }
     let prepared = prepare_account_request_authorization(state, &fence.account_id).await?;
@@ -206,10 +238,17 @@ pub(super) async fn execute(
     job: &RefreshJob,
 ) -> RefreshReadResult {
     let scope = AccountRefreshScope::capture(state, &fence.account_id).await?;
+    let reader = {
+        let store = state.store()?;
+        ExcelReader::resolve(&store, &scope.initial_account)
+    };
     if scope.fence != *fence
+        || !scope.initial_account.sign_in_enabled()
         || scope.initial_account.recovery.is_some()
         || (!job.manual
-            && (!scope.initial_account.can_monitor_quota() || !state.background_session_active()))
+            && (!scope.initial_account.can_monitor_quota()
+                || !state.background_session_active()
+                || reader.is_some_and(|reader| !reader.automatic(job.kind))))
     {
         return Err(super::wait_error(RefreshWaitError::Stale));
     }
@@ -237,15 +276,6 @@ pub(super) async fn execute(
                 quota_response = verified_response;
             }
             super::automations::schedule_weekly_reserve_checks(state, &quota_response)?;
-            if let Some(delay) = reset_due_delay(
-                &quota_response.account.account,
-                &quota_response.quota,
-                current_time_ms(),
-            ) {
-                state
-                    .refresh
-                    .schedule_after(&job.identity, RefreshKind::Quota, delay);
-            }
             RefreshRead::Quota(Box::new(quota_response))
         }
         RefreshKind::Models => RefreshRead::Models {
@@ -266,6 +296,23 @@ pub(super) async fn execute(
             super::recently_used(account.account.last_used_at_ms)
                 || activity.contains(&account_member_key(&fence.account_id)),
         );
+        if let RefreshRead::Quota(response) = &refresh_read
+            && matches!(response.quota, AccountQuotaOutcome::Updated { .. })
+        {
+            let now = current_time_ms();
+            if let Some(reader) = ExcelReader::resolve(&store, account) {
+                state
+                    .refresh
+                    .reader_observed(job, reader.schedule(account, now));
+            } else {
+                state.refresh.quota_observed(job, &account.account.quota);
+                if let Some(delay) = reset_due_delay(&account.account, &response.quota, now) {
+                    state
+                        .refresh
+                        .schedule_after(&job.identity, RefreshKind::Quota, delay);
+                }
+            }
+        }
     }
     Ok(refresh_read)
 }

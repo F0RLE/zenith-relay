@@ -349,7 +349,9 @@ fn image_timing_migration_backfills_retained_history_without_changing_usage() {
         .record(&aggregate_test_event("retained-text", 1, 10, 0, None, 20))
         .unwrap();
     let expected = database.usage_page(&UsageQuery::default()).unwrap().totals;
-    database.connection.lock().unwrap().execute_batch(
+    downgrade_seeded_fixture(
+        &database.lock_connection().unwrap(),
+        47,
         "DROP VIEW usage_sends;
          DROP INDEX request_logs_usage_reads;
          DROP INDEX request_attempts_usage_reads;
@@ -357,9 +359,8 @@ fn image_timing_migration_backfills_retained_history_without_changing_usage() {
          ALTER TABLE request_attempts DROP COLUMN is_image_usage;
          CREATE VIEW usage_sends AS SELECT * FROM request_attempts UNION ALL
              SELECT * FROM request_logs WHERE NOT EXISTS (SELECT 1 FROM request_attempts
-                 WHERE request_attempts.request_id=request_logs.request_id AND request_attempts.attempt=request_logs.attempt);
-         PRAGMA user_version=47;"
-    ).unwrap();
+                 WHERE request_attempts.request_id=request_logs.request_id AND request_attempts.attempt=request_logs.attempt);",
+    );
     drop(database);
     let database = TelemetryDb::open(&path).unwrap();
     assert_eq!(
@@ -433,12 +434,11 @@ fn image_prices_agree_across_rows_reports_rollups_and_reopen() {
         15_675
     );
     // Recreate the new migration boundary with retained pre-upgrade usage.
-    database
-        .connection
-        .lock()
-        .unwrap()
-        .execute_batch("DROP TABLE usage_image_price_rollups; PRAGMA user_version=46;")
-        .unwrap();
+    downgrade_seeded_fixture(
+        &database.lock_connection().unwrap(),
+        46,
+        "DROP TABLE usage_image_price_rollups;",
+    );
     drop(database);
     let database = TelemetryDb::open(&path).unwrap();
     assert_eq!(
@@ -574,18 +574,16 @@ fn image_usage_migration_preserves_legacy_rows_and_send_view() {
     database
         .record(&aggregate_test_event("legacy", 1, 2, 0, None, 3))
         .unwrap();
-    database.connection.lock().unwrap().execute_batch(
+    downgrade_seeded_fixture(
+        &database.lock_connection().unwrap(),
+        37,
         "DROP VIEW usage_sends;
          ALTER TABLE request_logs DROP COLUMN image_usage_json;
          ALTER TABLE request_attempts DROP COLUMN image_usage_json;
          CREATE VIEW usage_sends AS SELECT * FROM request_attempts UNION ALL
              SELECT * FROM request_logs WHERE NOT EXISTS (SELECT 1 FROM request_attempts
-                 WHERE request_attempts.request_id=request_logs.request_id AND request_attempts.attempt=request_logs.attempt);
-         DROP TABLE app_state_items;
-         DROP TABLE weekly_capacity_anchors;
-         DROP TABLE weekly_capacity_history;
-         PRAGMA user_version=37;"
-    ).unwrap();
+                 WHERE request_attempts.request_id=request_logs.request_id AND request_attempts.attempt=request_logs.attempt);",
+    );
     drop(database);
     let database = TelemetryDb::open(&path).unwrap();
     let rows = database.list(10).unwrap();
@@ -601,6 +599,9 @@ fn image_usage_migration_preserves_legacy_rows_and_send_view() {
         .query_row("SELECT COUNT(*) FROM usage_sends", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 1);
+    connection
+        .prepare("SELECT * FROM conversation_turns")
+        .unwrap();
     drop(connection);
     drop(database);
     std::fs::remove_dir_all(root).unwrap();

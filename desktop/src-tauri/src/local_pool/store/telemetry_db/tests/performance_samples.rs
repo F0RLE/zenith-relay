@@ -63,10 +63,10 @@ fn command_timings_validate_operation_contexts_without_storing_command_data() {
         let samples = [
             ("command_save", "update_local_routing:ok"),
             ("command_save", "set_local_account_enabled:error"),
-            ("command_switch", "apply_local_configuration_preset:ok"),
+            ("command_switch", "select_local_account_route:ok"),
             ("command_switch", "select_local_account_route:error"),
             ("command_refresh", "refresh_local_account_quota:ok"),
-            ("command_refresh", "refresh_all_local_account_quotas:error"),
+            ("command_refresh", "refresh_local_account_quotas:error"),
         ];
         for (name, context) in samples {
             database
