@@ -2,43 +2,45 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-#[cfg(test)]
-use std::io::BufRead;
 
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
-    io::{BufReader, Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::UNIX_EPOCH,
 };
 use zenith_relay_core::unix_time_ms as now_ms;
 
 mod paths;
+mod recovery;
+#[cfg(test)]
+use paths::sibling_path;
 use paths::{
     canonical_child, db_error, io_error, path_string, portable_canonicalize, portable_path_value,
-    sibling_path, sync_file, validate_id, validate_target_provider,
+    sync_file, validate_id, validate_target_provider,
 };
 
 const SNAPSHOT_VERSION: u32 = 1;
 const PREVIEW_TTL_MS: u64 = 30 * 60 * 1_000;
 const MAX_PROFILES: usize = 8;
 const MAX_ROLLOUT_FILES: usize = 4_096;
-const MAX_ROLLOUT_BYTES: u64 = 1024 * 1024 * 1024;
-const MAX_TOTAL_REWRITE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_ROLLOUT_HEADER_BYTES: usize = 1024 * 1024;
+const MAX_RETAINED_ROLLOUT_METADATA_BYTES: usize = 8 * MAX_ROLLOUT_HEADER_BYTES;
 const MAX_DATABASE_FILES: usize = 64;
 const MAX_REPAIR_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_HISTORY_REPAIR_BACKUPS: usize = 1;
 const HISTORY_REPAIR_BACKUP_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 
 mod types;
+#[cfg(test)]
+use types::RollbackResult;
+pub use types::TargetProvider;
 use types::{
-    BackupEntry, DatabaseCatalogThreadSnapshot, DatabaseSnapshot, DatabaseThreadSnapshot,
-    RepairManifest, RepairSnapshot, RolloutCollection, RolloutSnapshot, SessionMeta,
-    SessionMetadata,
+    BackupEntry, DatabaseCatalogThreadSnapshot, DatabaseChanges, DatabaseSnapshot,
+    DatabaseThreadSnapshot, RepairManifest, RepairPreview, RepairResult, RepairSnapshot,
+    RolloutCollection, RolloutSnapshot, SessionMeta, SessionMetadata,
 };
-pub use types::{RepairPreview, RepairResult, RollbackResult, TargetProvider};
 
 #[cfg(test)]
 fn preview(
@@ -47,29 +49,11 @@ fn preview(
     target_provider: TargetProvider,
     codex_running: bool,
 ) -> Result<RepairPreview, String> {
-    preview_with_rewrite_budget(
-        state_root,
-        profile_roots,
-        target_provider,
-        codex_running,
-        MAX_TOTAL_REWRITE_BYTES,
-    )
-}
-
-#[cfg(test)]
-fn preview_with_rewrite_budget(
-    state_root: &Path,
-    profile_roots: &[PathBuf],
-    target_provider: TargetProvider,
-    codex_running: bool,
-    remaining_rewrite_bytes: u64,
-) -> Result<RepairPreview, String> {
     preview_for_provider(
         state_root,
         profile_roots,
         target_provider.as_str(),
         codex_running,
-        remaining_rewrite_bytes,
     )
 }
 
@@ -78,7 +62,6 @@ fn preview_for_provider(
     profile_roots: &[PathBuf],
     target: &str,
     codex_running: bool,
-    mut remaining_rewrite_bytes: u64,
 ) -> Result<RepairPreview, String> {
     validate_target_provider(target)?;
     if profile_roots.is_empty() || profile_roots.len() > MAX_PROFILES {
@@ -99,7 +82,6 @@ fn preview_for_provider(
                 0,
                 &mut seen,
                 &mut collected_rollouts,
-                &mut remaining_rewrite_bytes,
             )?;
         }
         let profile_rollouts = collected_rollouts.rewrites;
@@ -119,7 +101,8 @@ fn preview_for_provider(
                 &eligible_rollout_paths,
                 &eligible_thread_ids,
             )?;
-            eligible_thread_ids.extend(snapshot.threads.into_iter().map(|thread| thread.id));
+            eligible_thread_ids
+                .extend(snapshot.changes.threads.into_iter().map(|thread| thread.id));
         }
         for path in database_paths {
             let snapshot = scan::scan_database(
@@ -157,10 +140,16 @@ fn preview_for_provider(
     Ok(snapshot::preview_from_snapshot(&snapshot, codex_running))
 }
 
-pub fn apply(
+#[cfg(test)]
+fn apply(state_root: &Path, backup_root: &Path, session_id: &str) -> Result<RepairResult, String> {
+    apply_preview(state_root, backup_root, session_id, false)
+}
+
+fn apply_preview(
     state_root: &Path,
     backup_root: &Path,
     session_id: &str,
+    part_of_switch: bool,
 ) -> Result<RepairResult, String> {
     validate_id(session_id, "repair_")?;
     let snapshot = snapshot::load_snapshot(state_root, session_id)?;
@@ -190,7 +179,13 @@ pub fn apply(
         .collect::<HashSet<_>>();
     let mut eligible_thread_ids = scan::session_ids_from_rollouts(history_rollouts.iter().copied());
     for database in &snapshot.databases {
-        eligible_thread_ids.extend(database.threads.iter().map(|thread| thread.id.clone()));
+        eligible_thread_ids.extend(
+            database
+                .changes
+                .threads
+                .iter()
+                .map(|thread| thread.id.clone()),
+        );
     }
     for expected in &snapshot.databases {
         let profile_root =
@@ -210,9 +205,29 @@ pub fn apply(
     let backup_id = format!("history_repair_{}", uuid::Uuid::new_v4().simple());
     let directory = backup_root.join(&backup_id);
     let manifest = snapshot::create_backup(&directory, &backup_id, &snapshot)?;
-    let apply_result = snapshot::apply_snapshot(&snapshot);
+    let mut progress = recovery::Progress::start(&manifest)?;
+    let mut applied_entries = 0;
+    let apply_result =
+        snapshot::apply_snapshot(&snapshot, &mut applied_entries, |count, pending| {
+            #[cfg(test)]
+            if !pending {
+                super::journal::boundary();
+            }
+            progress.checkpoint(&directory, count, pending)
+        })
+        .and_then(|()| {
+            if part_of_switch {
+                // Keep the last confirmed step recoverable until the profile
+                // transaction makes one decision for credentials and history.
+                Ok(())
+            } else {
+                progress.complete(&directory)
+            }
+        });
     if let Err(error) = apply_result {
-        let rollback = snapshot::restore_manifest(&manifest, &directory);
+        let _ = progress.checkpoint(&directory, applied_entries, false);
+        let rollback = snapshot::restore_manifest(&manifest, &directory, applied_entries)
+            .and_then(|_| progress.complete(&directory));
         return Err(match rollback {
             Ok(_) => error,
             Err(rollback) => format!("{error}; automatic rollback failed: {rollback}"),
@@ -237,7 +252,8 @@ pub fn apply(
     })
 }
 
-pub fn synchronize(
+#[cfg(test)]
+fn synchronize(
     state_root: &Path,
     backup_root: &Path,
     profile_root: &Path,
@@ -248,16 +264,18 @@ pub fn synchronize(
         backup_root,
         profile_root,
         target_provider.as_str(),
+        false,
     )
 }
 
 /// Explicit connection recovery can target a user-defined provider captured in
 /// its snapshot. The manual command keeps its existing typed target choices.
-pub(super) fn synchronize_provider(
+fn synchronize_provider(
     state_root: &Path,
     backup_root: &Path,
     profile_root: &Path,
     target_provider: &str,
+    part_of_switch: bool,
 ) -> Result<Option<RepairResult>, String> {
     if !profile_root.is_dir() {
         return Ok(None);
@@ -267,19 +285,28 @@ pub(super) fn synchronize_provider(
         &[profile_root.to_path_buf()],
         target_provider,
         false,
-        MAX_TOTAL_REWRITE_BYTES,
     )?;
     if preview.rollout_record_count == 0 && preview.sqlite_row_count == 0 {
         let _ = fs::remove_file(snapshot::snapshot_path(state_root, &preview.session_id)?);
         let _ = fs::remove_dir(state_root.join("repair_previews"));
         return Ok(None);
     }
-    apply(state_root, backup_root, &preview.session_id).map(Some)
+    apply_preview(state_root, backup_root, &preview.session_id, part_of_switch).map(Some)
 }
 
-pub fn rollback(backup_root: &Path, backup_id: &str) -> Result<RollbackResult, String> {
+#[cfg(test)]
+fn rollback(backup_root: &Path, backup_id: &str) -> Result<RollbackResult, String> {
     validate_id(backup_id, "history_repair_")?;
     let directory = backup_root.join(backup_id);
+    let manifest = load_manifest(&directory, backup_id)?;
+    let files_restored = snapshot::restore_manifest(&manifest, &directory, manifest.entries.len())?;
+    Ok(RollbackResult {
+        backup_id: backup_id.to_string(),
+        files_restored,
+    })
+}
+
+fn load_manifest(directory: &Path, backup_id: &str) -> Result<RepairManifest, String> {
     let manifest_path = directory.join("manifest.json");
     let bytes = crate::files::read_regular_file_bounded(&manifest_path, MAX_REPAIR_MANIFEST_BYTES)
         .map_err(|error| {
@@ -294,16 +321,15 @@ pub fn rollback(backup_root: &Path, backup_id: &str) -> Result<RollbackResult, S
     if manifest.version != SNAPSHOT_VERSION || manifest.backup_id != backup_id {
         return Err("repair backup manifest is invalid".to_string());
     }
-    let files_restored = snapshot::restore_manifest(&manifest, &directory)?;
-    Ok(RollbackResult {
-        backup_id: backup_id.to_string(),
-        files_restored,
-    })
+    Ok(manifest)
 }
 
 pub fn discard(backup_root: &Path, backup_id: &str) -> Result<(), String> {
     validate_id(backup_id, "history_repair_")?;
     let directory = backup_root.join(backup_id);
+    if recovery::preserve(&directory) {
+        return Err("history recovery is not complete".into());
+    }
     if directory.exists() {
         fs::remove_dir_all(directory).map_err(io_error)?;
     }
@@ -311,10 +337,12 @@ pub fn discard(backup_root: &Path, backup_id: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 mod cleanup;
 use cleanup::cleanup_history_repair_backups_preserving;
 pub use cleanup::{cleanup_expired_previews, cleanup_history_repair_backups};
+pub(super) use recovery::PendingHistory;
+pub(in crate::local_pool) use recovery::recover_interrupted;
 mod scan;
 mod snapshot;

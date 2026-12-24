@@ -32,6 +32,10 @@ pub(in crate::local_pool::profiles::codex) fn attach_local_locked(
     let backup_path = backup_path(backup_root);
     let original_config_bytes = read_optional_bytes(&config_path)?;
     let original_auth_bytes = snapshot_credentials::read_profile_auth(codex_home)?;
+    let preserved = options.current_login.filter(|_| bound_oauth.is_none());
+    if let Some(login) = preserved {
+        login.validate(&original_auth_bytes, None)?;
+    }
     let original_backup_bytes = read_optional_bytes(&backup_path)?;
     let original_catalog_bytes = read_optional_bytes(&catalog_path)?;
     let original_config = snapshot_text(&original_config_bytes, &config_path)?;
@@ -134,6 +138,7 @@ pub(in crate::local_pool::profiles::codex) fn attach_local_locked(
         local_key,
         base_url,
         bound_oauth,
+        preserved,
         &catalog,
         &catalog_path,
     )?;
@@ -180,6 +185,7 @@ fn stage_managed_profile(
     local_key: &str,
     base_url: &str,
     bound_oauth: Option<BoundOAuthProfile<'_>>,
+    preserved: Option<&CurrentLogin>,
     catalog: &Option<String>,
     catalog_path: &Path,
 ) -> Result<StagedLocalAttach> {
@@ -199,6 +205,9 @@ fn stage_managed_profile(
         managed_base_url: String::new(),
         bound_oauth_account_id: None,
         managed_oauth_access_hash: None,
+        current_login_hash: None,
+        matching_import_id: None,
+        voice_binding: None,
         managed_bearer_in_config: false,
         managed_supports_websockets: Some(supports_websockets),
         managed_model_reasoning_effort_cleared: false,
@@ -279,6 +288,8 @@ fn stage_managed_profile(
         .as_ref()
         .map(|oauth| oauth.account_id.to_string());
     backup.managed_oauth_access_hash = managed_oauth_access_hash;
+    backup.current_login_hash = preserved.map(|login| login.account_hash.clone());
+    backup.matching_import_id = preserved.and_then(|login| login.matching_import_id.clone());
     backup.managed_bearer_in_config = true;
     backup.managed_supports_websockets = Some(supports_websockets);
     if catalog.is_some() {
@@ -312,15 +323,28 @@ fn stage_managed_profile(
         document["model_provider"] = value(provider_id);
     }
     backup.managed_provider_id = provider_id.to_owned();
+    backup.voice_binding = None;
+    if key_id == crate::launcher::settings::Application::Chatgpt.pool_key_id()
+        && (preserved.is_some() || project_bound_oauth)
+    {
+        login::configure_voice(document, base_url)?;
+        backup.voice_binding = Some(uuid::Uuid::new_v4().to_string());
+    }
     let managed_config = document.to_string();
-    let credential = match bound_oauth.as_ref() {
-        Some(oauth) if project_bound_oauth => {
-            account_auth_content(oauth.tokens, oauth.provider_account_id)?
-        }
-        _ => auth_content(local_key),
+    let managed_auth = if preserved.is_some() {
+        original_auth
+            .ok_or_else(profile_restore_blocked)?
+            .to_owned()
+    } else {
+        let credential = match bound_oauth.as_ref() {
+            Some(oauth) if project_bound_oauth => {
+                account_auth_content(oauth.tokens, oauth.provider_account_id)?
+            }
+            _ => auth_content(local_key),
+        };
+        projection::merge_auth(original_auth, Some(&credential))?
+            .expect("an attached credential is present")
     };
-    let managed_auth = projection::merge_auth(original_auth, Some(&credential))?
-        .expect("an attached credential is present");
     Ok(StagedLocalAttach {
         created_backup,
         backup,
@@ -427,9 +451,16 @@ fn commit_staged_profile(
     .map_err(|error| with_rollback(error, rollback_saved_backup()))?;
     replace_if_unchanged(config_path, original_config_bytes, &managed_config)
         .map_err(|error| with_rollback(error, rollback_catalog_and_backup()))?;
-    if let Err(error) =
+    let auth_result = if backup.current_login_hash.is_some() {
+        snapshot_credentials::read_profile_auth(codex_home).and_then(|current| {
+            (current == *original_auth_bytes)
+                .then_some(())
+                .ok_or_else(profile_restore_blocked)
+        })
+    } else {
         snapshot_credentials::update_auth(codex_home, original_auth_bytes, Some(&managed_auth))
-    {
+    };
+    if let Err(error) = auth_result {
         return Err(with_rollback(
             error,
             merge_rollbacks(

@@ -113,6 +113,11 @@ fn is_chatgpt_desktop(name: &OsStr, path: &Path) -> bool {
 
     #[cfg(not(target_os = "windows"))]
     {
+        if cfg!(target_os = "linux") {
+            return path.ends_with("chatgpt-desktop")
+                || path == Path::new("/opt/ChatGPT/chatgpt")
+                || path == Path::new("/opt/chatgpt/ChatGPT");
+        }
         cfg!(target_os = "macos")
             && ((name.eq_ignore_ascii_case("ChatGPT")
                 && opencode_desktop::is_macos_app_executable(path, "chatgpt", "chatgpt"))

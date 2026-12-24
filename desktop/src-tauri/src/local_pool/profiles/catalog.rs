@@ -125,12 +125,13 @@ fn catalog_refresh_target(
     credential_id: &str,
     keys: &[LocalGatewayKeyRecord],
     sources: &[ProviderSourceRecord],
+    metadata: &ModelMetadataCatalog,
 ) -> Option<CodexCatalogRefreshTarget> {
     if keys.iter().any(|key| key.system && key.id == credential_id) {
         return Some(CodexCatalogRefreshTarget::LocalGateway);
     }
     let source = sources.iter().find(|source| source.id == credential_id)?;
-    DirectCodexCatalog::from_source(source)
+    DirectCodexCatalog::from_source(source, metadata)
         .ok()
         .map(CodexCatalogRefreshTarget::DirectSource)
 }
@@ -149,9 +150,15 @@ pub(in crate::local_pool) async fn refresh_active_codex_catalog(
     else {
         return Ok(CodexCatalogRefreshStatus::Skipped);
     };
+    let metadata = state.model_metadata_catalog();
     let target = {
         let store = state.store()?;
-        catalog_refresh_target(&binding.credential_id, store.keys(), store.sources())
+        catalog_refresh_target(
+            &binding.credential_id,
+            store.keys(),
+            store.sources(),
+            &metadata,
+        )
     };
     let Some(target) = target else {
         return Ok(CodexCatalogRefreshStatus::Skipped);
@@ -172,7 +179,11 @@ pub(in crate::local_pool) async fn refresh_active_codex_catalog(
             };
             let secret =
                 crate::local_pool::store::gateway_keys::ensure_local_gateway_key_secret(&key)?;
-            let supports_websockets = state.store()?.gateway().codex_websockets_enabled;
+            let supports_websockets = state
+                .store()?
+                .gateway()
+                .request_policy
+                .codex_websockets_enabled;
             let catalog =
                 prepare_pool_catalog(state, &format!("http://{address}/v1"), &secret, purpose)
                     .await?;
@@ -218,14 +229,17 @@ pub(in crate::local_pool) struct DirectCodexCatalog {
 }
 
 impl DirectCodexCatalog {
-    pub(in crate::local_pool) fn from_source(source: &ProviderSourceRecord) -> LocalResult<Self> {
+    pub(in crate::local_pool) fn from_source(
+        source: &ProviderSourceRecord,
+        metadata: &ModelMetadataCatalog,
+    ) -> LocalResult<Self> {
         if !source.enabled {
             return Err(LocalPoolError::new(
                 ErrorCode::Conflict,
                 "source must be enabled before launching ChatGPT",
             ));
         }
-        let snapshot = source.resolved_protocol_snapshot(None);
+        let snapshot = source.resolved_protocol_snapshot(Some(metadata));
         let bindings = snapshot.bindings.map_err(LocalPoolError::invalid_state)?;
         let Some(binding) = bindings.into_iter().find(|binding| {
             binding.wire_api == WireApi::Responses && binding.adapter == SourceAdapter::Native

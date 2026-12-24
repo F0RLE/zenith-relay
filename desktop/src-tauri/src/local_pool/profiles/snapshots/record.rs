@@ -112,7 +112,10 @@ pub(super) fn normalize_name(snapshot_name: &str) -> Result<&str> {
     super::super::normalize_snapshot_name(snapshot_name, "ChatGPT snapshot name is invalid")
 }
 
-pub(super) fn summary(snapshot_record: &SnapshotRecord) -> ProfileSnapshotSummary {
+pub(super) fn summary(
+    snapshot_record: &SnapshotRecord,
+    payload: &SnapshotPayload,
+) -> ProfileSnapshotSummary {
     ProfileSnapshotSummary {
         id: snapshot_record.id.clone(),
         name: snapshot_record.name.clone(),
@@ -120,6 +123,10 @@ pub(super) fn summary(snapshot_record: &SnapshotRecord) -> ProfileSnapshotSummar
         created_at_ms: snapshot_record.created_at_ms,
         config_available: snapshot_record.config_available,
         auth_available: snapshot_record.auth_available,
+        connection_kind: codex::snapshot_connection(
+            payload.config.as_deref(),
+            payload.auth.as_deref(),
+        ),
         is_original: snapshot_record.is_original,
     }
 }

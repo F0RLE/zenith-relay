@@ -247,28 +247,6 @@ pub(in crate::local_pool::profiles::codex) fn ensure_single_profile_backup(
     Ok(())
 }
 
-pub(in crate::local_pool::profiles::codex) fn credential_kind_locked(
-    codex_home: &Path,
-    backup_root: &Path,
-) -> Result<Option<ProfileCredentialKind>> {
-    ensure_single_profile_backup(codex_home, backup_root)?;
-    if account_backup_for_profile(codex_home, backup_root)?.is_some() {
-        return Ok(Some(ProfileCredentialKind::OAuthAccount));
-    }
-    if backup_path(backup_root).exists() {
-        return Ok(local_backup(codex_home, backup_root)?.map(|backup| backup.credential_kind()));
-    }
-    let auth_path = codex_home.join(AUTH_FILE);
-    let auth = snapshot_credentials::read_profile_auth(codex_home)?;
-    let Some(content) = snapshot_text(&auth, &auth_path)? else {
-        return Ok(None);
-    };
-    let Ok(auth_document) = serde_json::from_str::<serde_json::Value>(content) else {
-        return Ok(None);
-    };
-    Ok(auth_credential_kind(&auth_document))
-}
-
 pub(in crate::local_pool::profiles::codex) fn auth_credential_kind(
     auth_document: &serde_json::Value,
 ) -> Option<ProfileCredentialKind> {

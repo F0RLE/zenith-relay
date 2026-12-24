@@ -10,7 +10,7 @@ pub enum TargetProvider {
 }
 
 impl TargetProvider {
-    pub(super) fn as_str(self) -> &'static str {
+    pub(in crate::local_pool) fn as_str(self) -> &'static str {
         match self {
             Self::Openai => "openai",
             Self::ZenithRelayLocal => "zenith_relay_local",
@@ -41,6 +41,7 @@ pub struct RepairResult {
     pub sqlite_rows_changed: usize,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RollbackResult {
@@ -100,24 +101,36 @@ pub(super) struct DatabaseSnapshot {
     pub(super) path: String,
     pub(super) hash: String,
     pub(super) rows: usize,
+    #[serde(flatten)]
+    pub(super) changes: DatabaseChanges,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DatabaseChanges {
     #[serde(default)]
     pub(super) threads: Vec<DatabaseThreadSnapshot>,
     #[serde(default)]
     pub(super) catalog_threads: Vec<DatabaseCatalogThreadSnapshot>,
+    #[serde(default)]
+    pub(super) catalog_has_missing_candidate: bool,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct DatabaseThreadSnapshot {
     pub(super) id: String,
     pub(super) rollout_path: String,
+    pub(super) model_provider: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct DatabaseCatalogThreadSnapshot {
-    pub(super) host_id: String,
+    pub(super) host_id: Option<String>,
     pub(super) thread_id: String,
+    pub(super) model_provider: Option<String>,
+    pub(super) missing_candidate: Option<i64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -125,6 +138,8 @@ pub(super) struct DatabaseCatalogThreadSnapshot {
 pub(super) struct RepairManifest {
     pub(super) version: u32,
     pub(super) backup_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) target_provider: Option<String>,
     pub(super) profile_roots: Vec<String>,
     pub(super) entries: Vec<BackupEntry>,
     #[serde(default)]
@@ -137,4 +152,8 @@ pub(super) struct BackupEntry {
     pub(super) original_path: String,
     pub(super) backup_path: String,
     pub(super) sqlite: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) rollout_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) database_changes: Option<DatabaseChanges>,
 }

@@ -121,7 +121,7 @@ mod tests {
         let restored: GatewaySettings =
             serde_json::from_value(serde_json::to_value(restored).unwrap()).unwrap();
         assert!(restored.codex_text_models_enabled);
-        assert!(restored.block_degraded_routes_enabled);
+        assert!(restored.request_policy.block_degraded_routes_enabled);
         assert!(restored.account_routes.is_empty());
     }
 }

@@ -34,6 +34,58 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn ensure_real_directory_creates_missing_and_reuses_existing_directories() {
+    let fixture = Fixture::new();
+    let directory = fixture.0.join("missing").join("nested");
+    assert!(symlink_metadata_if_present(&directory).unwrap().is_none());
+    ensure_real_directory(&directory).unwrap();
+    let existing = directory.join("keep");
+    fs::write(&existing, "unchanged").unwrap();
+    ensure_real_directory(&directory).unwrap();
+    assert_eq!(fs::read_to_string(existing).unwrap(), "unchanged");
+}
+
+#[test]
+fn ensure_real_directory_distinguishes_non_directory_and_io_errors() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("file");
+    fs::write(&path, "unchanged").unwrap();
+    assert!(matches!(
+        ensure_real_directory(&path),
+        Err(EnsureDirectoryError::NotRealDirectory)
+    ));
+    assert!(matches!(
+        ensure_real_directory(&path.join("child")),
+        Err(EnsureDirectoryError::Create(_) | EnsureDirectoryError::Inspect(_))
+    ));
+    assert_eq!(fs::read_to_string(path).unwrap(), "unchanged");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn ensure_real_directory_rejects_directory_links() {
+    let fixture = Fixture::new();
+    let target = fixture.0.join("target");
+    let link = fixture.0.join("link");
+    fs::create_dir(&target).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    #[cfg(windows)]
+    junction::create(&target, &link).unwrap();
+
+    let result = ensure_real_directory(&link);
+    #[cfg(unix)]
+    fs::remove_file(&link).unwrap();
+    #[cfg(windows)]
+    junction::delete(&link).unwrap();
+    assert!(matches!(
+        result,
+        Err(EnsureDirectoryError::NotRealDirectory)
+    ));
+    assert!(target.is_dir());
+}
+
+#[test]
 fn bounded_reads_keep_desktop_error_kinds() {
     let fixture = Fixture::new();
     let path = fixture.0.join("profile.json");
@@ -41,11 +93,17 @@ fn bounded_reads_keep_desktop_error_kinds() {
         read_regular_file_bounded(&path, 4).unwrap_err().kind(),
         io::ErrorKind::NotFound
     );
+    assert_eq!(read_optional_regular_file_bounded(&path, 4).unwrap(), None);
     fs::write(&path, b"null").unwrap();
-    assert_eq!(read_regular_file_bounded(&path, 4).unwrap(), b"null");
+    assert_eq!(
+        read_optional_regular_file_bounded(&path, 4).unwrap(),
+        Some(b"null".to_vec())
+    );
     for rejected in [&path, &fixture.0] {
         assert_eq!(
-            read_regular_file_bounded(rejected, 3).unwrap_err().kind(),
+            read_optional_regular_file_bounded(rejected, 3)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidData
         );
     }

@@ -53,6 +53,38 @@ fn connect(config: &native::Config, previous: Option<&Record>) -> Record {
 }
 
 #[test]
+fn checks_require_a_current_applied_proxy() {
+    let config = Fixture::new(json!({})).config();
+    let record = connect(&config, None);
+    assert!(record.matches_endpoint("http://proxy.example.test:8080"));
+    assert!(!record.matches_endpoint("http://other.example.test:8080"));
+    let mut setting = inspect(&(Some("proxy_synthetic".into()), None), Some(&config));
+    for status in [
+        ConnectionStatus::Legacy,
+        ConnectionStatus::Changed,
+        ConnectionStatus::NotSaved,
+        ConnectionStatus::Unsupported,
+        ConnectionStatus::Default,
+    ] {
+        setting.status = status;
+        assert_eq!(
+            setting.check_id(&setting.revision),
+            Err(ConnectionError::Changed)
+        );
+    }
+    for status in [
+        ConnectionStatus::Saved,
+        ConnectionStatus::Launch,
+        ConnectionStatus::TunnelFailed,
+        ConnectionStatus::Tunnel,
+    ] {
+        setting.status = status;
+        assert_eq!(setting.check_id("stale"), Err(ConnectionError::Changed));
+        assert_eq!(setting.check_id(&setting.revision), Ok("proxy_synthetic"));
+    }
+}
+
+#[test]
 fn native_setting_persists_across_reader_recreation_and_preserves_sign_in() {
     let original =
         json!({"deploymentMode":"1p","preferences":{"theme":"dark"},"inferenceProvider":"custom"});
@@ -200,12 +232,21 @@ fn proxy_credentials_and_ambiguous_endpoints_are_rejected_before_persistence() {
 }
 
 #[test]
-fn other_applications_are_rejected_before_reading_connection_preferences() {
+fn other_applications_use_launch_settings_without_reading_claude_profiles() {
     for application in [Application::Chatgpt, Application::Opencode] {
-        assert!(matches!(
-            read(application),
-            Err(ConnectionError::Unsupported)
-        ));
+        assert!(native_config(application).unwrap().is_none());
+        assert!(check_launch(application).is_ok());
+    }
+}
+
+#[test]
+fn launch_proxy_does_not_override_claude_native_proxy_or_pac() {
+    let app = Application::ClaudeDesktop;
+    let fixture = Fixture::new(json!({"preferences":{"theme":"dark"}}));
+    assert!(permits_launch(app, Some(&fixture.config())));
+    for key in ["egressProxyUrl", "egressProxyPacUrl"] {
+        fixture.write(json!({(key): "https://proxy.example.test:8443"}));
+        assert!(!permits_launch(app, Some(&fixture.config())));
     }
 }
 

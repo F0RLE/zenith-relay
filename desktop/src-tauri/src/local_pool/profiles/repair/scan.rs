@@ -28,7 +28,6 @@ pub(super) fn collect_rollouts(
     depth: usize,
     seen: &mut HashSet<PathBuf>,
     collection: &mut RolloutCollection,
-    remaining_rewrite_bytes: &mut u64,
 ) -> Result<(), String> {
     if !directory.exists() {
         return Ok(());
@@ -53,23 +52,20 @@ pub(super) fn collect_rollouts(
                 depth + 1,
                 seen,
                 collection,
-                remaining_rewrite_bytes,
             )?;
             continue;
         }
-        if directory_entry
-            .path()
-            .extension()
-            .and_then(|extension| extension.to_str())
-            != Some("jsonl")
+        if !metadata.is_file()
+            || directory_entry
+                .path()
+                .extension()
+                .and_then(|extension| extension.to_str())
+                != Some("jsonl")
         {
             continue;
         }
         if seen.len() >= MAX_ROLLOUT_FILES {
             return Err("repair rollout file limit exceeded".to_string());
-        }
-        if metadata.len() > MAX_ROLLOUT_BYTES {
-            return Err("ChatGPT rollout file is too large".to_string());
         }
         let path = canonical_child(root, &directory_entry.path())?;
         if !seen.insert(path.clone()) {
@@ -80,14 +76,6 @@ pub(super) fn collect_rollouts(
             collection.history.push(snapshot.clone());
         }
         if snapshot.records > 0 {
-            // This bounds backup and rewrite I/O, not the size of the user's
-            // entire history. Matching files are checked for imported metadata
-            // and database reconciliation, but are never copied or rewritten.
-            // Charging them here used to block even a same-pool reconnect once
-            // unrelated, already-correct history exceeded 4 GiB.
-            *remaining_rewrite_bytes = remaining_rewrite_bytes
-                .checked_sub(metadata.len())
-                .ok_or_else(|| "repair rollout data limit exceeded".to_string())?;
             collection.rewrites.push(snapshot);
         }
     }
@@ -95,12 +83,9 @@ pub(super) fn collect_rollouts(
 }
 
 pub(super) fn scan_rollout(path: &Path, target: &str) -> Result<RolloutSnapshot, String> {
-    let file = File::open(path).map_err(io_error)?;
-    if file.metadata().map_err(io_error)?.len() > MAX_ROLLOUT_BYTES {
-        return Err("ChatGPT rollout file is too large".to_string());
-    }
     let mut hasher = Sha256::new();
-    let metadata = read_session_metadata_from(BufReader::new(file), Some(&mut hasher))?;
+    let metadata =
+        read_session_metadata_from(File::open(path).map_err(io_error)?, Some(&mut hasher))?;
     let replacement_count = session_meta_replacements(&metadata, target).len();
     let mut session_ids = metadata
         .records
@@ -119,12 +104,9 @@ pub(super) fn scan_rollout(path: &Path, target: &str) -> Result<RolloutSnapshot,
     })
 }
 
+#[cfg(test)]
 pub(super) fn read_session_metadata(path: &Path) -> Result<SessionMetadata, String> {
-    let file = File::open(path).map_err(io_error)?;
-    if file.metadata().map_err(io_error)?.len() > MAX_ROLLOUT_BYTES {
-        return Err("ChatGPT rollout file is too large".to_string());
-    }
-    read_session_metadata_from(BufReader::new(file), None)
+    read_session_metadata_from(File::open(path).map_err(io_error)?, None)
 }
 
 pub(super) fn read_session_metadata_from(
@@ -138,61 +120,89 @@ pub(super) fn read_session_metadata_from(
     let mut line_too_large = false;
     let mut line_start = 0_u64;
     let mut offset = 0_u64;
+    let mut retained_bytes = 0;
     let mut buffer = [0_u8; 64 * 1024];
     loop {
-        let read = reader.read(&mut buffer).map_err(io_error)?;
+        let read = match reader.read(&mut buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result.map_err(io_error)?,
+        };
         if read == 0 {
             break;
         }
+        let chunk = &buffer[..read];
         if let Some(hasher) = hasher.as_mut() {
-            hasher.update(&buffer[..read]);
+            hasher.update(chunk);
         }
-        for byte in &buffer[..read] {
-            if !line_too_large {
-                if line.len() >= MAX_ROLLOUT_HEADER_BYTES {
-                    line.clear();
-                    line_too_large = true;
-                } else {
-                    line.push(*byte);
-                }
-            }
-            offset += 1;
-            if *byte != b'\n' {
-                continue;
-            }
-            if line_too_large {
-                if line_start == 0 {
-                    return Err("ChatGPT rollout session metadata is too large".to_string());
-                }
-            } else {
-                record_session_metadata(&mut metadata, &line, line_start, offset);
+        let mut start = 0;
+        for end in memchr::memchr_iter(b'\n', chunk).map(|index| index + 1) {
+            let part = &chunk[start..end];
+            offset += part.len() as u64;
+            if append_line_part(&mut line, &mut line_too_large, part, line_start)? {
+                retain_session_metadata(
+                    &mut metadata,
+                    &mut retained_bytes,
+                    &line,
+                    line_start,
+                    offset,
+                )?;
             }
             line.clear();
             line_too_large = false;
             line_start = offset;
+            start = end;
         }
+        let tail = &chunk[start..];
+        offset += tail.len() as u64;
+        append_line_part(&mut line, &mut line_too_large, tail, line_start)?;
     }
-    if line_start < offset {
-        if line_too_large {
-            if line_start == 0 {
-                return Err("ChatGPT rollout session metadata is too large".to_string());
-            }
-        } else {
-            record_session_metadata(&mut metadata, &line, line_start, offset);
-        }
+    if !line_too_large && !line.is_empty() {
+        retain_session_metadata(
+            &mut metadata,
+            &mut retained_bytes,
+            &line,
+            line_start,
+            offset,
+        )?;
     }
     Ok(metadata)
 }
 
-pub(super) fn record_session_metadata(
+fn append_line_part(
+    line: &mut Vec<u8>,
+    line_too_large: &mut bool,
+    part: &[u8],
+    line_start: u64,
+) -> Result<bool, String> {
+    if *line_too_large {
+        return Ok(false);
+    }
+    if part.len() > MAX_ROLLOUT_HEADER_BYTES - line.len() {
+        if line_start == 0 {
+            return Err("ChatGPT rollout session metadata is too large".to_string());
+        }
+        line.clear();
+        *line_too_large = true;
+        return Ok(false);
+    }
+    line.extend_from_slice(part);
+    Ok(true)
+}
+
+fn retain_session_metadata(
     metadata: &mut SessionMetadata,
+    retained_bytes: &mut usize,
     line: &[u8],
     start: u64,
     end: u64,
-) {
+) -> Result<(), String> {
     let Some((session_record, separator)) = session_meta_value(line) else {
-        return;
+        return Ok(());
     };
+    *retained_bytes += line.len();
+    if *retained_bytes > MAX_RETAINED_ROLLOUT_METADATA_BYTES {
+        return Err("ChatGPT rollout has too much session metadata".to_string());
+    }
     let session_metadata = SessionMeta {
         start,
         end,
@@ -200,6 +210,7 @@ pub(super) fn record_session_metadata(
         session_record,
     };
     metadata.records.push(session_metadata);
+    Ok(())
 }
 
 #[cfg(test)]

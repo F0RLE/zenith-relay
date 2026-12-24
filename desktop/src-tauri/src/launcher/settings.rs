@@ -1,4 +1,4 @@
-use crate::files::{read_regular_file_bounded, stage_private_write};
+use crate::files::{read_optional_regular_file_bounded, stage_private_write};
 use crate::storage_paths::StoragePaths;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,6 +11,11 @@ use tauri_plugin_dialog::DialogExt;
 
 type Result<T> = std::result::Result<T, String>;
 const MAX_PREFERENCES_BYTES: usize = 32 * 1024;
+pub(crate) const COMMON_PROXY: &str = "@common";
+
+fn valid_launch_proxy(id: &str) -> bool {
+    id == COMMON_PROXY || crate::local_pool::accounts::proxy::is_proxy_id(id)
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd)]
 #[serde(rename_all = "kebab-case")]
@@ -88,6 +93,9 @@ struct Preferences {
     launch_paths: BTreeMap<Application, PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     connection_ids: BTreeMap<Application, String>,
+    // Legacy connection_ids are intentionally inert. Only a new explicit choice opts in.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    launch_proxies: BTreeMap<Application, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     native_connections: BTreeMap<Application, super::connection::Record>,
 }
@@ -112,16 +120,21 @@ fn store() -> Result<&'static PreferenceStore> {
         .ok_or_else(|| "Application launch settings are unavailable".to_string())
 }
 
-pub(super) fn connection_preferences(
-    application: Application,
-) -> Result<(Option<String>, Option<super::connection::Record>)> {
+pub(super) struct ConnectionPreferences {
+    pub(super) legacy: Option<String>,
+    pub(super) native: Option<super::connection::Record>,
+    pub(super) launch: Option<String>,
+}
+
+pub(super) fn connection_preferences(application: Application) -> Result<ConnectionPreferences> {
     let store = store()?;
     let _guard = store.lock.lock().map_err(|_| settings_io_error())?;
     let mut preferences = store.read()?;
-    Ok((
-        preferences.connection_ids.remove(&application),
-        preferences.native_connections.remove(&application),
-    ))
+    Ok(ConnectionPreferences {
+        legacy: preferences.connection_ids.remove(&application),
+        native: preferences.native_connections.remove(&application),
+        launch: preferences.launch_proxies.remove(&application),
+    })
 }
 
 pub(super) fn save_native_connection(
@@ -132,7 +145,60 @@ pub(super) fn save_native_connection(
     store()?.set_native_connection(application, record, expected)
 }
 
+pub(super) fn launch_proxies() -> Result<BTreeMap<Application, String>> {
+    let store = store()?;
+    let _guard = store.lock.lock().map_err(|_| settings_io_error())?;
+    Ok(store.read()?.launch_proxies)
+}
+
+pub(super) fn save_launch_proxy(
+    application: Application,
+    id: Option<&str>,
+    expected: Option<&str>,
+    legacy: Option<&str>,
+) -> Result<bool> {
+    store()?.set_launch_proxy(application, id, expected, legacy)
+}
+
 impl PreferenceStore {
+    fn set_launch_proxy(
+        &self,
+        application: Application,
+        id: Option<&str>,
+        expected: Option<&str>,
+        legacy: Option<&str>,
+    ) -> Result<bool> {
+        if id.is_some_and(|id| !valid_launch_proxy(id)) {
+            return Err(settings_io_error());
+        }
+        let _guard = self.lock.lock().map_err(|_| settings_io_error())?;
+        let mut preferences = self.read()?;
+        if preferences
+            .launch_proxies
+            .get(&application)
+            .map(String::as_str)
+            != expected
+            || preferences
+                .connection_ids
+                .get(&application)
+                .map(String::as_str)
+                != legacy
+            || preferences.native_connections.contains_key(&application)
+        {
+            return Ok(false);
+        }
+        preferences.connection_ids.remove(&application);
+        if let Some(id) = id {
+            preferences
+                .launch_proxies
+                .insert(application, id.to_owned());
+        } else {
+            preferences.launch_proxies.remove(&application);
+        }
+        self.write(&preferences)?;
+        Ok(true)
+    }
+
     fn set_native_connection(
         &self,
         application: Application,
@@ -148,6 +214,7 @@ impl PreferenceStore {
         let mut preferences = self.read()?;
         if preferences.connection_ids.get(&application) != expected.0.as_ref()
             || preferences.native_connections.get(&application) != expected.1.as_ref()
+            || preferences.launch_proxies.contains_key(&application)
         {
             return Ok(false);
         }
@@ -165,23 +232,26 @@ impl PreferenceStore {
     }
 
     fn read(&self) -> Result<Preferences> {
-        let bytes = match read_regular_file_bounded(&self.path, MAX_PREFERENCES_BYTES as u64) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Preferences::default());
-            }
-            Err(_) => return Err(settings_io_error()),
+        let Some(bytes) =
+            read_optional_regular_file_bounded(&self.path, MAX_PREFERENCES_BYTES as u64)
+                .map_err(|_| settings_io_error())?
+        else {
+            return Ok(Preferences::default());
         };
         let preferences: Preferences =
             serde_json::from_slice(&bytes).map_err(|_| settings_io_error())?;
-        if !preferences
-            .native_connections
+        if preferences.native_connections.iter().any(|(app, record)| {
+            *app != Application::ClaudeDesktop
+                || preferences.connection_ids.contains_key(app)
+                || !record.valid()
+        }) || preferences.launch_proxies.iter().any(|(app, id)| {
+            !valid_launch_proxy(id)
+                || preferences.connection_ids.contains_key(app)
+                || preferences.native_connections.contains_key(app)
+        }) || !preferences
+            .connection_ids
             .values()
-            .all(super::connection::Record::valid)
-            || !preferences
-                .connection_ids
-                .values()
-                .all(|id| crate::local_pool::accounts::proxy::is_proxy_id(id))
+            .all(|id| crate::local_pool::accounts::proxy::is_proxy_id(id))
         {
             return Err(settings_io_error());
         }
@@ -254,7 +324,7 @@ impl PreferenceStore {
             return Err(settings_io_error());
         }
         let parent = self.path.parent().ok_or_else(settings_io_error)?;
-        crate::platform::ensure_real_directory(parent).map_err(|_| settings_io_error())?;
+        crate::platform::ensure_local_data_directory(parent).map_err(|_| settings_io_error())?;
         stage_private_write(&self.path, &content)
             .and_then(|staged| staged.commit())
             .map_err(|_| settings_io_error())

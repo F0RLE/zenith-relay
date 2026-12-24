@@ -53,7 +53,7 @@ use crate::local_pool::{
 };
 use std::{path::PathBuf, sync::Arc};
 use zenith_relay_core::{
-    CandidateHealth, GatewayRuntime,
+    CandidateHealth, GatewayRuntime, WireApi,
     accounts::{AccountAuthMode, AccountAuthState, ReauthReason},
     protocol::OperationalStatus,
 };
@@ -354,7 +354,7 @@ async fn mixed_pool_keeps_healthy_account_visible() {
 }
 
 #[tokio::test]
-async fn startup_and_live_sync_keep_credential_and_recovery_blocks() {
+async fn startup_and_live_updates_keep_credential_and_recovery_blocks() {
     let pool = ReviewPool::new().await;
     let [revoked_id, recovery_id] = &pool.ids;
     let available = |runtime: &GatewayRuntime, id: &str| {
@@ -372,9 +372,11 @@ async fn startup_and_live_sync_keep_credential_and_recovery_blocks() {
     let secret = credentials.require(revoked_id).unwrap();
     let mut registration = secret.siwc_registration().unwrap().clone();
     registration.requires_reauthentication = true;
-    credentials
-        .save(&secret.with_siwc_registration(Some(registration)).unwrap())
+    let revoked = secret
+        .clone()
+        .with_siwc_registration(Some(registration))
         .unwrap();
+    credentials.save(&revoked).unwrap();
     {
         let mut store = pool.state.store().unwrap();
         let mut account = store.account(recovery_id).unwrap().clone();
@@ -390,6 +392,15 @@ async fn startup_and_live_sync_keep_credential_and_recovery_blocks() {
         !available(&pool.runtime, revoked_id) && !available(&rebuilt, revoked_id);
     let recovery_blocked =
         !available(&pool.runtime, recovery_id) && !available(&rebuilt, recovery_id);
+    for id in &pool.ids {
+        let mut account = pool.state.store().unwrap().account(id).unwrap().clone();
+        account.priority += 1;
+        assert!(apply_account_policy_if_running(&pool.state, &account).await);
+        assert!(
+            !available(&pool.runtime, id),
+            "priority must not grant access"
+        );
+    }
     let membership_preserved = pool
         .state
         .store()
@@ -397,11 +408,34 @@ async fn startup_and_live_sync_keep_credential_and_recovery_blocks() {
         .accounts()
         .iter()
         .all(|account| account.account.in_pool);
+    let models = |runtime: &GatewayRuntime| {
+        runtime.visible_models_for_secret(&pool.key, &[WireApi::Responses], current_time_ms())
+    };
+    let blocked_models = [models(&pool.runtime), models(&rebuilt)];
+    let saved = pool
+        .state
+        .store()
+        .unwrap()
+        .account(revoked_id)
+        .unwrap()
+        .clone();
+    credentials.save(&secret).unwrap();
+    let now = current_time_ms();
+    for runtime in [&pool.runtime, &rebuilt] {
+        assert!(sync_runtime_account_state(runtime, &saved, now));
+    }
+    let restored_models = [models(&pool.runtime), models(&rebuilt)];
     drop(rebuilt);
     pool.close().await;
     assert!(revocation_blocked);
     assert!(recovery_blocked);
     assert!(membership_preserved);
+    assert!(blocked_models.iter().all(Vec::is_empty));
+    assert!(
+        restored_models
+            .iter()
+            .all(|models| models == &["gpt-review"])
+    );
 }
 
 #[tokio::test]
@@ -622,7 +656,7 @@ async fn auth_sync_does_not_overwrite_newer_account_disable() {
         .unwrap();
     assert!(pool.runtime.update_account_policy(
         &pool.ids[0],
-        runtime_account_policy(&disabled, current_time_ms())
+        runtime_account_policy(&pool.state, &disabled, current_time_ms())
     ));
     drop(occupied);
     starting.await.unwrap();

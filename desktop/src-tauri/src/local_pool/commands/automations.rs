@@ -8,39 +8,19 @@ use crate::local_pool::{
     state::{DesktopState, WakeTaskEdit},
     store::LocalPoolStore,
 };
-use serde::Deserialize;
 use std::collections::BTreeSet;
 use tauri::State;
 use uuid::Uuid;
 use zenith_relay_core::{
-    ModelRules,
-    automations::{AccountSelector, WakeExecutionPolicy, WakeModelPolicy, WakeTask, WakeTrigger},
-    quota::QuotaWindowKind,
+    automations::{AccountSelector, WakeModelPolicy, WakeTask, WakeTaskSettings, WakeTrigger},
     unix_time_ms as current_time_ms,
 };
 
 type CommandResult<T> = std::result::Result<T, CommandError>;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WakeAutomationInput {
-    #[serde(default = "enabled_by_default")]
-    enabled: bool,
-    account_selector: AccountSelector,
-    model_policy: WakeModelPolicy,
-    #[serde(default = "quota_full_trigger")]
-    trigger: WakeTrigger,
-    #[serde(default)]
-    weekly_reset_remaining_basis_points: Option<u16>,
-    #[serde(default)]
-    jitter_seconds: u32,
-    #[serde(default = "default_attempt_limit")]
-    max_attempts_per_cycle: u8,
-}
-
 #[tauri::command]
 pub async fn create_quota_wake_automation(
-    input: WakeAutomationInput,
+    input: WakeTaskSettings,
     state: State<'_, DesktopState>,
 ) -> CommandResult<()> {
     apply_task_edit(&state, |store, tasks| {
@@ -64,7 +44,7 @@ pub async fn create_quota_wake_automation(
 #[tauri::command]
 pub async fn update_quota_wake_automation(
     task_id: String,
-    input: WakeAutomationInput,
+    input: WakeTaskSettings,
     state: State<'_, DesktopState>,
 ) -> CommandResult<()> {
     apply_task_edit(&state, |store, tasks| {
@@ -147,38 +127,15 @@ fn task_index(tasks: &[WakeTask], task_id: &str) -> Result<usize> {
 
 fn build_task(
     id: String,
-    input: WakeAutomationInput,
+    input: WakeTaskSettings,
     created_at_ms: u64,
     updated_at_ms: u64,
 ) -> Result<WakeTask> {
-    let is_weekly_reset = input.trigger == WakeTrigger::Weekly;
-    let task = WakeTask {
-        id,
-        enabled: input.enabled,
-        account_selector: input.account_selector,
-        window_kinds: BTreeSet::from([if is_weekly_reset {
-            QuotaWindowKind::Secondary
-        } else {
-            QuotaWindowKind::Primary
-        }]),
-        model_policy: if is_weekly_reset {
-            WakeModelPolicy::LightestSupported
-        } else {
-            trim_model_policy(input.model_policy)
-        },
-        trigger: input.trigger,
-        weekly_reset_remaining_basis_points: input.weekly_reset_remaining_basis_points,
-        fallback_schedule: None,
-        execution_policy: WakeExecutionPolicy::Automatic,
-        jitter_seconds: input.jitter_seconds,
-        max_attempts_per_cycle: input.max_attempts_per_cycle,
-        created_at_ms,
-        updated_at_ms,
-    };
-    task.validate().map_err(|_| {
-        LocalPoolError::new(ErrorCode::InvalidState, "automation settings are invalid")
-    })?;
-    Ok(task)
+    input
+        .into_task(id, created_at_ms, updated_at_ms)
+        .map_err(|_| {
+            LocalPoolError::new(ErrorCode::InvalidState, "automation settings are invalid")
+        })
 }
 
 fn validate_automation_targets(task: &WakeTask, store: &LocalPoolStore) -> Result<()> {
@@ -186,14 +143,8 @@ fn validate_automation_targets(task: &WakeTask, store: &LocalPoolStore) -> Resul
     let WakeModelPolicy::Explicit(model) = &task.model_policy else {
         return Ok(());
     };
-    let supports_model = |account: &LocalAccountRecord| {
-        account
-            .effective_models()
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(model))
-            && ModelRules::from_allow_deny(&account.allowed_models, &account.excluded_models)
-                .allows(model)
-    };
+    let supports_model =
+        |account: &LocalAccountRecord| account.wake_model_inventory().supports(model);
     let valid = match &task.account_selector {
         AccountSelector::AllEligible => selected.into_iter().any(supports_model),
         AccountSelector::AccountIds(_) | AccountSelector::Tags(_) => {
@@ -287,23 +238,5 @@ fn schedule_countdown_refresh(task: &WakeTask, state: &DesktopState) -> Result<(
     Ok(())
 }
 
-fn trim_model_policy(policy: WakeModelPolicy) -> WakeModelPolicy {
-    match policy {
-        WakeModelPolicy::Explicit(model) => WakeModelPolicy::Explicit(model.trim().to_string()),
-        WakeModelPolicy::LightestSupported => WakeModelPolicy::LightestSupported,
-    }
-}
-
-fn enabled_by_default() -> bool {
-    true
-}
-
-fn default_attempt_limit() -> u8 {
-    1
-}
-
-fn quota_full_trigger() -> WakeTrigger {
-    WakeTrigger::QuotaFull
-}
 #[cfg(test)]
 mod tests;

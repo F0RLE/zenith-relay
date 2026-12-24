@@ -21,7 +21,7 @@ use std::collections::HashMap;
 #[cfg(test)]
 type TestKeyring = HashMap<(String, String), String>;
 
-const KEYRING_SERVICE: &str = "Zenith Relay";
+const KEYRING_SERVICE: &str = crate::storage_paths::directory_name(false, cfg!(debug_assertions));
 const LEGACY_KEYRING_SERVICE: &str = "Zenith Codex";
 const KEYRING_USER: &str = "api-key";
 const READBACK_ATTEMPTS: usize = 3;
@@ -46,6 +46,9 @@ pub fn load_named_secret_result(user: &str) -> Result<Option<String>, String> {
         return Ok(Some(secret_value));
     }
 
+    if cfg!(debug_assertions) {
+        return Ok(None);
+    }
     let Some(legacy_secret) = load_secret_from_service(LEGACY_KEYRING_SERVICE, user)? else {
         return Ok(None);
     };
@@ -60,12 +63,18 @@ pub(crate) fn load_named_secret_read_only(user: &str) -> Result<Option<String>, 
     if let Some(secret) = load_secret_from_service(KEYRING_SERVICE, user)? {
         return Ok(Some(secret));
     }
+    if cfg!(debug_assertions) {
+        return Ok(None);
+    }
     load_secret_from_service(LEGACY_KEYRING_SERVICE, user)
 }
 
 pub fn delete_named_secret_result(user: &str) -> Result<(), String> {
     let _guard = keyring_guard()?;
     let current_keyring_result = delete_secret_from_service(KEYRING_SERVICE, user);
+    if cfg!(debug_assertions) {
+        return current_keyring_result;
+    }
     let legacy_keyring_result = delete_secret_from_service(LEGACY_KEYRING_SERVICE, user);
     current_keyring_result.and(legacy_keyring_result)
 }
@@ -276,8 +285,13 @@ mod tests {
         save_to_service(LEGACY_KEYRING_SERVICE, user, "synthetic-secret").unwrap();
         assert_eq!(
             load_named_secret_read_only(user).unwrap().as_deref(),
-            Some("synthetic-secret")
+            (!cfg!(debug_assertions)).then_some("synthetic-secret")
         );
+        if cfg!(debug_assertions) {
+            assert_ne!(KEYRING_SERVICE, "Zenith Relay");
+            assert!(load_named_secret_result(user).unwrap().is_none());
+            delete_named_secret_result(user).unwrap();
+        }
         assert!(
             load_secret_from_service(KEYRING_SERVICE, user)
                 .unwrap()

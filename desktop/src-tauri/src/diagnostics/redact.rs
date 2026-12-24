@@ -13,7 +13,7 @@ pub(super) fn safe_detail(detail_text: &str) -> String {
 
 pub(super) fn safe_operation(operation: &str) -> String {
     match operation {
-        "account-subscription-probe" => operation.to_string(),
+        "account-subscription-probe" | "account-reauthentication" => operation.to_string(),
         _ => safe_text(operation, 120),
     }
 }
@@ -78,11 +78,20 @@ mod tests {
     fn fixed_operation_names_are_preserved_only_in_the_operation_field() {
         let operation = "account-subscription-probe";
         assert_eq!(safe_operation(operation), operation);
+        assert_eq!(
+            safe_operation("account-reauthentication"),
+            "account-reauthentication"
+        );
+        assert_eq!(
+            safe_detail("account-reauthentication"),
+            "account-[redacted]"
+        );
         assert_eq!(safe_operation("account-import"), "account-import");
         assert_eq!(safe_detail(operation), "account-[redacted]");
         for value in [
             "account-subscription-probe-private",
             "account-subscription-probe_123456",
+            "account-reauthentication-private",
             "account-untrustedlongopaqueidentifier",
             "Bearer account-subscription-probe",
             "operator@example.test",
@@ -113,6 +122,37 @@ mod tests {
             safe_code("subscription_http_status"),
             "subscription_http_status"
         );
+    }
+
+    #[test]
+    fn sign_in_reports_keep_the_closed_codes_and_route_not_identity_strings() {
+        for code in [
+            "account_deactivated",
+            "deactivated_workspace",
+            "invalid_grant",
+        ] {
+            assert_eq!(safe_code(code), code);
+        }
+        for label in [
+            "oauth-sign-in-page",
+            "siwc-token-renewal",
+            "bps-token-renewal",
+            "codex-token-renewal",
+            "configured_proxy",
+            "direct",
+            "proxy_auth",
+            "before_callback",
+            "provider_response",
+        ] {
+            assert_eq!(safe_detail(label), label);
+        }
+        for value in [
+            "account_12345678",
+            "proxy_private-123456",
+            "user@example.test",
+        ] {
+            assert!(safe_detail(value).contains(REDACTED));
+        }
     }
 
     #[test]

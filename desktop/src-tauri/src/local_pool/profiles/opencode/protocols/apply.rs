@@ -6,6 +6,7 @@ pub(in crate::local_pool::profiles::opencode) fn apply(
     base: &str,
     secret: &str,
     models: &[ModelSummary],
+    transport: Option<OpenCodeTransport>,
 ) -> Result<Vec<String>, LocalPoolError> {
     let mut model_order = Vec::new();
     let mut groups = BTreeMap::<WireApi, Vec<ModelSummary>>::new();
@@ -39,14 +40,16 @@ pub(in crate::local_pool::profiles::opencode) fn apply(
     let groups = GROUPS
         .iter()
         .map(|(protocol, _, _)| {
-            provider(
-                base,
-                secret,
-                &groups.remove(protocol).unwrap_or_default(),
-                *protocol,
-            )
+            let models = groups.remove(protocol).unwrap_or_default();
+            let mut generated = provider(base, secret, &models, *protocol)?;
+            if *protocol == WireApi::Responses
+                && let Some(transport) = transport
+            {
+                configure_responses_transport(&mut generated, &models, transport);
+            }
+            Ok(generated)
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, LocalPoolError>>()?;
     merge_groups(config, groups, false)?;
     Ok(model_order)
 }

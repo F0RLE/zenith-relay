@@ -10,6 +10,8 @@ use crate::local_pool::{
 use serde_json::{Value, json};
 use std::fs;
 
+mod interruption;
+
 #[test]
 fn oversized_opencode_files_do_not_replace_or_consume_recovery() {
     use super::super::{MAX_CONFIG_BYTES, MAX_SNAPSHOT_NAME_BYTES, MISSING_CONFIG_MARKER};
@@ -183,7 +185,7 @@ fn write_value(path: &Path, value: Value) {
 }
 
 #[test]
-fn external_connection_changes_do_not_block_restore_or_replace_newer_settings() {
+fn explicit_restore_reinstates_the_saved_connection_after_external_changes() {
     with_config("opencode-restore-external-edit", |state, path| {
         write_value(
             path,
@@ -194,16 +196,61 @@ fn external_connection_changes_do_not_block_restore_or_replace_newer_settings() 
         );
         assert!(backup_original_config(state, path, Some("Before connection")).unwrap());
         let current = concat!(
-            "{\n  // A newer user connection is preserved.\n",
+            "{\n  // Another application changed the connection.\n",
             "  \"provider\": {\"foreign\": {\"options\": {\"apiKey\": \"synthetic-newer\"}}},\n",
             "  \"model\": \"foreign/newer\", \"theme\": \"after\", \"plugin\": [\"user-plugin\"]\n}\n"
         );
         fs::write(path, current).unwrap();
         assert!(restore_saved_config(state, path).unwrap());
-        assert_eq!(fs::read_to_string(path).unwrap(), current);
+        let restored = read_config(path).unwrap();
+        assert_eq!(restored["model"], "foreign/original");
+        assert_eq!(
+            restored["provider"]["foreign"]["options"]["apiKey"],
+            "synthetic-original"
+        );
+        assert_eq!(restored["theme"], "after");
+        assert_eq!(restored["plugin"], json!(["user-plugin"]));
         assert!(!backup_path(state).exists());
         assert!(!backup_name_path(state).exists());
         assert!(!restore_saved_config(state, path).unwrap());
+    });
+}
+
+#[test]
+fn explicit_restore_keeps_other_providers_and_recovers_the_exact_saved_variant() {
+    with_config("opencode-external-switch", |state, path| {
+        let model = json!({"providerID":"saved","model":"one","variant":"high"});
+        write_value(
+            path,
+            json!({"model": model, "providers":{"saved":{"name":"Original"}}}),
+        );
+        backup_original_config(state, path, None).unwrap();
+        write_value(
+            path,
+            json!({
+                "provider":{"saved":{"name":"Newer"},"other":{"name":"Keep"}},
+                "model":"other/two", "theme":"dark"
+            }),
+        );
+        assert!(restore_saved_config(state, path).unwrap());
+        let restored = read_config(path).unwrap();
+        assert_eq!(restored["model"], model);
+        assert_eq!(restored["providers"]["saved"]["name"], "Original");
+        assert_eq!(restored["provider"], json!({"other":{"name":"Keep"}}));
+        assert_eq!(restored["theme"], "dark");
+    });
+}
+
+#[test]
+fn explicit_restore_returns_to_default_selection_even_without_an_original_file() {
+    with_config("opencode-default-selection", |state, path| {
+        backup_original_config(state, path, Some("Default")).unwrap();
+        write_value(path, json!({"model":"other/two","theme":"dark"}));
+        assert!(restore_saved_config(state, path).unwrap());
+        assert_eq!(
+            Value::Object(read_config(path).unwrap()),
+            json!({"theme":"dark"})
+        );
     });
 }
 
@@ -460,6 +507,51 @@ fn invalid_current_or_snapshot_files_keep_the_recovery_record_and_current_bytes(
 }
 
 #[test]
+fn attaching_to_an_existing_blank_document_creates_a_restorable_snapshot() {
+    for original in [b"".as_slice(), b" \r\n\t", "\u{2003}".as_bytes()] {
+        with_config("opencode-blank-original", |state, path| {
+            fs::write(path, original).unwrap();
+            let attached = json!({"model": "zenith-relay/test", "provider": {"zenith-relay": {}}});
+            assert!(
+                super::super::update_config(
+                    state,
+                    path,
+                    Some(original),
+                    attached.as_object().unwrap(),
+                    &[],
+                    false,
+                )
+                .unwrap()
+            );
+            assert!(backup_path(state).is_file());
+            assert!(!missing_marker_path(state).exists());
+            write_value(path, json!({"model":"zenith-relay/test", "theme":"new"}));
+            assert!(restore_saved_config(state, path).unwrap());
+            assert_eq!(
+                Value::Object(read_config(path).unwrap()),
+                json!({"theme":"new"})
+            );
+            assert!(!restore_saved_config(state, path).unwrap());
+        });
+    }
+}
+
+#[test]
+fn invalid_original_does_not_publish_an_unrestorable_backup_or_label() {
+    for original in [b"{".as_slice(), br#"{"providers":false}"#, b"\xff"] {
+        with_config("opencode-invalid-original", |state, path| {
+            fs::write(path, original).unwrap();
+            let error = backup_original_config(state, path, Some("Before")).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidState);
+            assert_eq!(fs::read(path).unwrap(), original);
+            assert!(!backup_path(state).exists());
+            assert!(!missing_marker_path(state).exists());
+            assert!(!backup_name_path(state).exists());
+        });
+    }
+}
+
+#[test]
 fn blank_live_config_is_valid_during_normal_reads_and_recovery() {
     with_config("opencode-blank-current", |state, path| {
         write_value(path, json!({"providers": {"original": {}}}));
@@ -614,7 +706,7 @@ fn write_failure_keeps_the_config_and_recovery_available_for_retry() {
         write_value(path, json!({"model": "zenith-relay/test"}));
         let current = fs::read(path).unwrap();
         let recovery = fs::read(backup_path(state)).unwrap();
-        crate::files::fail_next_atomic_write(path.to_path_buf());
+        crate::files::fail_next_atomic_write(fs::canonicalize(path).unwrap());
         let error = restore_saved_config(state, path).unwrap_err();
         assert_eq!(error.code, ErrorCode::Io);
         assert_eq!(fs::read(path).unwrap(), current);

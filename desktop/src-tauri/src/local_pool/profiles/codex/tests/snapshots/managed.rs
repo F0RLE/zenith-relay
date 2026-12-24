@@ -48,7 +48,10 @@ fn restored_account_binding_refreshes_tokens_and_retains_reusable_undo() {
     )
     .unwrap();
     let saved = account_ops::capture_user_profile_snapshot(&home, &backups, &secrets).unwrap();
-    assert!(saved.binding.is_some());
+    let record = serde_json::to_value(saved.binding.as_ref().unwrap()).unwrap();
+    assert_eq!(record["binding"]["kind"], "account");
+    assert!(record["binding"]["backup"].is_object());
+    let binding = serde_json::from_value(record).unwrap();
     restore_account_with(&home, &backups, &secrets).unwrap();
     for _ in 0..2 {
         fs::write(home.join(CONFIG_FILE), "model_reasoning_effort = 'high'\nmodel_context_window = 200\n[profiles.other]\nmodel_provider = 'other-api'\n").unwrap();
@@ -57,7 +60,7 @@ fn restored_account_binding_refreshes_tokens_and_retains_reusable_undo() {
             &backups,
             &saved.profile,
             saved.catalog.as_deref(),
-            saved.binding.as_ref(),
+            Some(&binding),
             &secrets,
         )
         .unwrap();
@@ -327,7 +330,7 @@ fn gateway_keyring_snapshot_preserves_the_original_native_login() {
 #[test]
 fn failed_native_switch_rolls_back_credentials_and_auto_fallback() {
     use snapshot_credentials::{AuthKeyring, NativeAuthKeyring};
-    let (root, home, _) = profile_dirs("native-switch-rollback");
+    let (root, home, backups) = profile_dirs("native-switch-rollback");
     let secrets = MemorySecrets::default();
     let before = r#"{"OPENAI_API_KEY":"synthetic-original"}"#;
     let after = r#"{"OPENAI_API_KEY":"synthetic-updated"}"#;
@@ -337,7 +340,8 @@ fn failed_native_switch_rolls_back_credentials_and_auto_fallback() {
     )
     .unwrap();
     fs::write(home.join(AUTH_FILE), before).unwrap();
-    let result: Result<()> = switch_transaction::run(&home, &secrets, |_| {
+    let target = ProfileSwitch::new(&home, &backups);
+    let result: Result<()> = switch_transaction::run(target, &secrets, |_| {
         snapshot_credentials::update_auth(&home, &Some(before.as_bytes().to_vec()), Some(after))?;
         assert!(!home.join(AUTH_FILE).exists());
         Err(LocalPoolError::invalid_state(
@@ -358,7 +362,7 @@ fn failed_native_switch_rolls_back_credentials_and_auto_fallback() {
 #[test]
 fn native_switch_rollback_preserves_a_newer_external_login() {
     use snapshot_credentials::{AuthKeyring, NativeAuthKeyring};
-    let (root, home, _) = profile_dirs("native-switch-external-writer");
+    let (root, home, backups) = profile_dirs("native-switch-external-writer");
     let secrets = MemorySecrets::default();
     let before = r#"{"OPENAI_API_KEY":"synthetic-original"}"#;
     let after = r#"{"OPENAI_API_KEY":"synthetic-updated"}"#;
@@ -371,7 +375,8 @@ fn native_switch_rollback_preserves_a_newer_external_login() {
     NativeAuthKeyring
         .replace(&home, cfg!(windows), Some(before))
         .unwrap();
-    let result: Result<()> = switch_transaction::run(&home, &secrets, |_| {
+    let target = ProfileSwitch::new(&home, &backups);
+    let result: Result<()> = switch_transaction::run(target, &secrets, |_| {
         snapshot_credentials::update_auth(&home, &Some(before.as_bytes().to_vec()), Some(after))?;
         NativeAuthKeyring.replace(&home, cfg!(windows), Some(external))?;
         Err(LocalPoolError::invalid_state(

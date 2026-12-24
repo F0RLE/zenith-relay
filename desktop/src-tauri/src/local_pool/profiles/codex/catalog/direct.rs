@@ -1,3 +1,4 @@
+use super::super::config::configured_model_catalog_path;
 use super::*;
 use std::collections::BTreeMap;
 
@@ -94,6 +95,7 @@ pub(in crate::local_pool::profiles::codex) fn direct_source_model_catalog_with_c
     Ok((!models.is_empty()).then_some(CodexCatalog {
         models,
         token_limits,
+        pool_projected: false,
         context_policies: None,
     }))
 }

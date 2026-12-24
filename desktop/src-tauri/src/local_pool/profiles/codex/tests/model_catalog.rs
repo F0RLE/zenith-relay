@@ -369,7 +369,7 @@ fn managed_gpt_catalog_refresh_keeps_native_ids_without_copying_cached_capabilit
     )
     .unwrap();
     assert_eq!(models.len(), 2);
-    for ((model, id), label) in models.iter().zip(ids).zip(["6 Astra", "5.6 Sol"]) {
+    for ((model, id), label) in models.iter().zip(ids).zip(["GPT-6 Astra", "GPT-5.6 Sol"]) {
         assert_eq!(model["slug"], id);
         assert_eq!(model["display_name"], label);
         assert_eq!(model["comp_hash"], CODEX_RELAY_CATALOG_HASH);
@@ -925,11 +925,12 @@ fn externally_edited_managed_catalog_does_not_trap_profile_recovery() {
         let catalog_path = managed_model_catalog_path(&backups).unwrap();
         fs::write(&catalog_path, external_catalog).unwrap();
         assert!(local_backup(&home, &backups).unwrap().is_some());
+        let bindings = profile_bindings(&home, &backups).unwrap();
+        assert_eq!(bindings.len(), 1);
         assert_eq!(
-            credential_kind_locked(&home, &backups).unwrap(),
-            Some(ProfileCredentialKind::LocalGateway)
+            bindings[0].credential_kind,
+            ProfileCredentialKind::LocalGateway
         );
-        assert_eq!(profile_bindings(&home, &backups).unwrap().len(), 1);
         let error = refresh_fixture_catalog(
             &home,
             &backups,

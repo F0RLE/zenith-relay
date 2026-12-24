@@ -72,6 +72,9 @@ pub(super) fn cleanup_history_repair_backups_preserving(
             continue;
         }
         let path = backup_root.join(&name);
+        if recovery::preserve(&path) {
+            continue;
+        }
         let Some(created_at_ms) = backup_created_at_ms(&path) else {
             // Preserve backups without a completed-creation record.
             continue;

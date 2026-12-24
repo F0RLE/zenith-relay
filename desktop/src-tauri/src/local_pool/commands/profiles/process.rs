@@ -60,7 +60,9 @@ pub(super) async fn stop_codex_and_sync_account_at(
         Ok(())
     }
     .await;
-    restart_codex_after_failed_change(stopped, synchronization_result, launch_codex_with_profile)?;
+    restart_codex_after_failed_change(stopped, synchronization_result, || {
+        launch_codex_with_profile(state)
+    })?;
     Ok(stopped)
 }
 

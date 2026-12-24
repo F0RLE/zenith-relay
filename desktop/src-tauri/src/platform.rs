@@ -1,4 +1,7 @@
-use crate::storage_paths::StoragePaths;
+use crate::{
+    files::{self, EnsureDirectoryError},
+    storage_paths::RELAY_DIRECTORY,
+};
 use std::{
     env,
     ffi::OsString,
@@ -7,7 +10,7 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 
-const RELAY_DIRECTORY: &str = "Zenith Relay";
+pub(crate) mod appearance;
 pub mod localization;
 
 pub fn platform_name() -> &'static str {
@@ -122,11 +125,32 @@ fn local_app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 pub fn relay_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let local = local_app_data_dir(app)?;
     #[cfg(debug_assertions)]
     if let Some(root) = relay_dir_override(env::var_os("ZENITH_RELAY_DEV_DATA_DIR"))? {
+        let parent = local.parent().ok_or("missing local data parent")?;
+        check_dev_root(&root, crate::storage_paths::release_roots(parent))?;
         return Ok(root);
     }
-    relay_dir_from_local(&local_app_data_dir(app)?)
+    relay_dir_from_local(&local)
+}
+
+/// Only the primary release instance may adopt the old XDG data directory.
+/// A rename keeps SQLite and every WAL sidecar together.
+#[cfg(any(all(target_os = "linux", not(debug_assertions)), test))]
+pub(crate) fn adopt_linux_root(root: &Path) -> Result<(), String> {
+    let old = root.with_file_name("Zenith Relay");
+    let inspect = |path: &Path| {
+        files::symlink_metadata_if_present(path)
+            .map_err(|_| "could not inspect Relay data directories")
+    };
+    if let Some(metadata) = inspect(&old)? {
+        if !files::is_real_directory(&metadata) || inspect(root)?.is_some() {
+            return Err("cannot choose between legacy and current Relay data directories".into());
+        }
+        fs::rename(old, root).map_err(|_| "could not relocate the legacy Relay data directory")?;
+    }
+    Ok(())
 }
 
 #[cfg(debug_assertions)]
@@ -137,11 +161,45 @@ fn relay_dir_override(
         return Ok(None);
     };
     let root = PathBuf::from(override_value);
-    if !root.is_absolute() {
-        return Err("ZENITH_RELAY_DEV_DATA_DIR must be an absolute path".to_string());
+    if !root.is_absolute()
+        || root
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err("ZENITH_RELAY_DEV_DATA_DIR must be absolute and contain no '..'".into());
     }
-    ensure_real_directory(&root)?;
     Ok(Some(root))
+}
+
+// Resolve existing ancestors before creating anything, including when the
+// override is a new directory below a link into the release installation.
+#[cfg(debug_assertions)]
+fn check_dev_root(root: &Path, protected: Vec<PathBuf>) -> Result<(), &'static str> {
+    fn comparison_path(path: &Path) -> Result<PathBuf, &'static str> {
+        for ancestor in path.ancestors() {
+            match fs::canonicalize(ancestor) {
+                Ok(base) => {
+                    let full = base.join(path.strip_prefix(ancestor).unwrap());
+                    return if cfg!(any(windows, target_os = "macos")) {
+                        Ok(PathBuf::from(full.to_string_lossy().to_lowercase()))
+                    } else {
+                        Ok(full)
+                    };
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => break,
+            }
+        }
+        Err("cannot resolve development and release storage directories")
+    }
+    let dev = comparison_path(root)?;
+    for path in protected {
+        let release = comparison_path(&path)?;
+        if dev.starts_with(&release) || release.starts_with(&dev) {
+            return Err("development storage cannot overlap the release profile");
+        }
+    }
+    Ok(())
 }
 
 fn relay_dir_from_local(local_app_data: &Path) -> Result<PathBuf, String> {
@@ -151,50 +209,39 @@ fn relay_dir_from_local(local_app_data: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| "local app data directory has no parent".to_string())
 }
 
+#[cfg(not(target_os = "macos"))]
 pub fn webview_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     webview_data_dir_from_root(&relay_dir(app)?)
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn webview_data_dir_from_root(root: &Path) -> Result<PathBuf, String> {
-    let directory = StoragePaths::from_root(root).webview_root();
-    ensure_real_directory(&directory)?;
+    let directory = crate::storage_paths::StoragePaths::from_root(root).webview_root();
+    ensure_local_data_directory(&directory)?;
     if cfg!(windows) {
         Ok(directory)
     } else {
         let profile = directory.join("EBWebView");
-        ensure_real_directory(&profile)?;
+        ensure_local_data_directory(&profile)?;
         Ok(profile)
     }
 }
 
-pub(crate) fn ensure_real_directory(path: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
-        Ok(_) => Err(format!(
+pub(crate) fn ensure_local_data_directory(path: &Path) -> Result<(), String> {
+    files::ensure_real_directory(path).map_err(|error| match error {
+        EnsureDirectoryError::NotRealDirectory => format!(
             "local data path must be a real directory: {}",
             path.display()
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(path).map_err(|error| {
-                format!(
-                    "failed to create local data directory {}: {error}",
-                    path.display()
-                )
-            })?;
-            let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(format!(
-                    "local data path must be a real directory: {}",
-                    path.display()
-                ));
-            }
-            Ok(())
-        }
-        Err(error) => Err(format!(
+        ),
+        EnsureDirectoryError::Create(error) => format!(
+            "failed to create local data directory {}: {error}",
+            path.display()
+        ),
+        EnsureDirectoryError::Inspect(error) => format!(
             "failed to inspect local data directory {}: {error}",
             path.display()
-        )),
-    }
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -203,16 +250,33 @@ mod tests {
 
     #[test]
     fn branded_data_and_webview_paths_are_stable() {
-        let local = PathBuf::from("local").join("com.zenith.relay");
+        let parent = crate::files::test_temp_root("branded-webview");
+        let local = parent.join("com.zenith.relay");
         let root = relay_dir_from_local(&local).unwrap();
-        assert_eq!(root, PathBuf::from("local").join("Zenith Relay"));
+        assert_eq!(root, parent.join(RELAY_DIRECTORY));
         let expected = if cfg!(windows) {
-            root.join("cache/webview")
+            root.join("profiles/desktop")
         } else {
-            root.join("cache/webview/EBWebView")
+            root.join("profiles/desktop/EBWebView")
         };
         assert_eq!(webview_data_dir_from_root(&root).unwrap(), expected);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn linux_adoption_keeps_the_store_together_and_refuses_two_roots() {
+        let parent = crate::files::test_temp_root("linux-adoption");
+        let old = parent.join("Zenith Relay");
+        let root = parent.join("zenith-relay");
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("relay.sqlite-wal"), "pending").unwrap();
+        adopt_linux_root(&root).unwrap();
+        adopt_linux_root(&root).unwrap();
+        assert_eq!(fs::read(root.join("relay.sqlite-wal")).unwrap(), b"pending");
+        fs::create_dir(&old).unwrap();
+        assert!(adopt_linux_root(&root).is_err());
+        assert!(old.exists() && root.exists());
+        fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]
@@ -327,5 +391,25 @@ mod tests {
     fn debug_data_override_requires_an_absolute_path() {
         assert!(relay_dir_override(Some("relative".into())).is_err());
         assert_eq!(relay_dir_override(None).unwrap(), None);
+        let parent = crate::files::test_temp_root("dev-override");
+        let release = parent.join("Zenith Relay");
+        let dev = parent.join("Zenith Relay Dev");
+        let check = |path: &Path| check_dev_root(path, vec![release.clone()]);
+        assert!(relay_dir_override(Some(dev.join("../release").into())).is_err());
+        assert!(check(&parent).is_err());
+        assert!(check(&release).is_err());
+        assert!(check(&release.join("data/dev")).is_err());
+        assert!(check(&dev).is_ok());
+        assert!(!release.exists() && !dev.exists());
+        fs::create_dir(&release).unwrap();
+        assert!(check(&release.join("temp")).is_err());
+        #[cfg(windows)]
+        assert!(check(&parent.join("ZENITH RELAY/dev")).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&release, &dev).unwrap();
+            assert!(check(&dev.join("new")).is_err());
+        }
+        fs::remove_dir_all(parent).unwrap();
     }
 }

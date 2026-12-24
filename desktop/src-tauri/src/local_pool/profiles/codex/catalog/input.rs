@@ -16,6 +16,7 @@ pub(super) const MAX_CATALOG_MODELS: usize = 4_096;
 pub(crate) struct CodexCatalog {
     pub(in crate::local_pool) models: Vec<Value>,
     pub(in crate::local_pool) token_limits: BTreeMap<String, ModelTokenLimits>,
+    pub(in crate::local_pool::profiles::codex) pool_projected: bool,
     pub(in crate::local_pool::profiles::codex) context_policies:
         Option<BTreeMap<String, ModelContextPolicy>>,
 }
@@ -33,7 +34,9 @@ impl CodexCatalog {
             MAX_MODEL_CATALOG_BYTES,
         >(content)
         .map_err(|_| invalid())?;
-        Self::from_document(document, invalid)
+        let mut catalog = Self::from_document(document, invalid)?;
+        catalog.pool_projected = true;
+        Ok(catalog)
     }
 
     fn from_document(
@@ -61,6 +64,7 @@ impl CodexCatalog {
         Ok(Self {
             models,
             token_limits,
+            pool_projected: false,
             context_policies: None,
         })
     }

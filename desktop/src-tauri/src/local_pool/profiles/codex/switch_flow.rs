@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(test)]
 pub(super) fn switch_to_local_with(
     codex_home: &Path,
     backup_root: &Path,
@@ -9,9 +10,37 @@ pub(super) fn switch_to_local_with(
     options: LocalAttachOptions<'_>,
     secrets: &impl SecretBackend,
 ) -> Result<ProfileBinding> {
+    switch_to_local(
+        ProfileSwitch::new(codex_home, backup_root),
+        key_id,
+        base_url,
+        local_key,
+        options,
+        secrets,
+    )
+}
+
+pub(super) fn switch_to_local(
+    target: ProfileSwitch<'_>,
+    key_id: &str,
+    base_url: &str,
+    local_key: &str,
+    options: LocalAttachOptions<'_>,
+    secrets: &impl SecretBackend,
+) -> Result<ProfileBinding> {
+    let (codex_home, backup_root) = (target.home, target.backups);
     let _profile_guard = lock_codex_profile();
     ensure_single_profile_backup(codex_home, backup_root)?;
-    switch_transaction::run(codex_home, secrets, |secrets| {
+    switch_transaction::run(target, secrets, |secrets| {
+        if let Some(login) = options.current_login {
+            login.validate(
+                &snapshot_credentials::read_profile_auth(codex_home)?,
+                options.bound_oauth.as_ref(),
+            )?;
+        }
+        if options.sync_context {
+            context::sync_context_overrides_locked(codex_home, backup_root, true)?;
+        }
         let detached_account_backup = match account_backup_for_profile(codex_home, backup_root)? {
             Some(account_backup_path) if external_account_provider_took_over(codex_home)? => {
                 let backup_bytes = read_optional_bytes(&account_backup_path)?;
@@ -84,8 +113,7 @@ pub(super) fn switch_to_account_with(
     secrets: &impl SecretBackend,
 ) -> Result<ProfileBinding> {
     switch_to_account_with_intent(
-        codex_home,
-        backup_root,
+        ProfileSwitch::new(codex_home, backup_root),
         account_id,
         tokens,
         provider_account_id,
@@ -95,17 +123,17 @@ pub(super) fn switch_to_account_with(
 }
 
 pub(super) fn switch_to_account_with_intent(
-    codex_home: &Path,
-    backup_root: &Path,
+    target: ProfileSwitch<'_>,
     account_id: &str,
     tokens: &TokenSet,
     provider_account_id: &str,
     rebase_newer_login: bool,
     secrets: &impl SecretBackend,
 ) -> Result<ProfileBinding> {
+    let (codex_home, backup_root) = (target.home, target.backups);
     let _profile_guard = lock_codex_profile();
     ensure_single_profile_backup(codex_home, backup_root)?;
-    switch_transaction::run(codex_home, secrets, |secrets| {
+    switch_transaction::run(target, secrets, |secrets| {
         if rebase_newer_login
             && let Some(account_backup_path) = account_backup_for_profile(codex_home, backup_root)?
         {
@@ -245,9 +273,11 @@ pub(super) fn restore_with(
     secrets: &impl SecretBackend,
 ) -> Result<()> {
     let _profile_guard = lock_codex_profile();
-    switch_transaction::run(codex_home, secrets, |secrets| {
-        local::restore_local_locked(codex_home, backup_root, secrets)
-    })
+    switch_transaction::run(
+        ProfileSwitch::new(codex_home, backup_root),
+        secrets,
+        |secrets| local::restore_local_locked(codex_home, backup_root, secrets),
+    )
 }
 
 #[cfg(test)]
@@ -277,7 +307,9 @@ pub(super) fn restore_account_with(
     secrets: &impl SecretBackend,
 ) -> Result<Option<ProfileBinding>> {
     let _profile_guard = lock_codex_profile();
-    switch_transaction::run(codex_home, secrets, |secrets| {
-        account::restore_account_locked(codex_home, backup_root, secrets)
-    })
+    switch_transaction::run(
+        ProfileSwitch::new(codex_home, backup_root),
+        secrets,
+        |secrets| account::restore_account_locked(codex_home, backup_root, secrets),
+    )
 }

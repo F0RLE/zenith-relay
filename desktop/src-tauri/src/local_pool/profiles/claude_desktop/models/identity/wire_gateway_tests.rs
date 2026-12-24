@@ -130,13 +130,8 @@ pub(super) fn gateway_for(
             protocol,
             &["gateway-model".into()],
         )],
-        enabled: true,
-        draining: false,
-        priority: 0,
-        weight: 1,
+        policy: Default::default(),
         recovery_delay_seconds: 0,
-        allowed_models: Vec::new(),
-        excluded_models: Vec::new(),
         last_used_at_ms: None,
     };
     let events: Arc<Mutex<Vec<UsageEvent>>> = Arc::default();

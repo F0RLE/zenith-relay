@@ -7,6 +7,8 @@ const CONNECTION_FIELDS: &[&str] = &[
     "model_catalog_json",
     "chatgpt_base_url",
     "openai_base_url",
+    "experimental_realtime_webrtc_call_base_url",
+    "experimental_realtime_ws_base_url",
     "forced_login_method",
     "forced_chatgpt_workspace_id",
     "cli_auth_credentials_store",
@@ -19,6 +21,10 @@ pub(in crate::local_pool::profiles) fn history_provider(
 ) -> Result<String> {
     let config = parse_config(snapshot.config.as_deref().unwrap_or_default())?;
     validate_config_shape(&config)?;
+    selected_provider(&config).map(str::to_owned)
+}
+
+fn selected_provider(config: &DocumentMut) -> Result<&str> {
     let active_profile = config.get("profile").and_then(Item::as_str);
     let provider = active_profile
         .and_then(|name| config.get("profiles")?.get(name)?.get("model_provider"))
@@ -27,11 +33,60 @@ pub(in crate::local_pool::profiles) fn history_provider(
         Some(provider) => provider
             .as_str()
             .filter(|name| !name.trim().is_empty())
-            .map(str::to_owned)
             .ok_or_else(|| {
                 LocalPoolError::new(ErrorCode::RecoveryRequired, "Snapshot provider is invalid")
             }),
-        None => Ok(NATIVE_PROVIDER_ID.to_owned()),
+        None => Ok(NATIVE_PROVIDER_ID),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotConnection {
+    Chatgpt,
+    Api,
+    Relay,
+    SignedOut,
+    Unknown,
+}
+
+// The renderer only needs a category. Never pass through labels, URLs,
+// provider IDs or any part of the credential document.
+pub(in crate::local_pool::profiles) fn snapshot_connection(
+    config: Option<&str>,
+    auth: Option<&str>,
+) -> SnapshotConnection {
+    use SnapshotConnection::*;
+    let Ok(config) = parse_config(config.unwrap_or_default()) else {
+        return Unknown;
+    };
+    match selected_provider(&config) {
+        Ok(PROVIDER_ID) => return Relay,
+        Ok(NATIVE_PROVIDER_ID) => {}
+        Ok(_) => return Api,
+        Err(_) => return Unknown,
+    }
+    let Some(auth) = auth else {
+        return SignedOut;
+    };
+    let Ok(auth) = serde_json::from_str::<serde_json::Value>(auth) else {
+        return Unknown;
+    };
+    if auth.as_object().is_some_and(serde_json::Map::is_empty) {
+        return SignedOut;
+    }
+    let has_key = auth["OPENAI_API_KEY"]
+        .as_str()
+        .is_some_and(|key| !key.trim().is_empty());
+    let has_account = auth["tokens"]["access_token"]
+        .as_str()
+        .is_some_and(|token| !token.is_empty());
+    match auth["auth_mode"].as_str() {
+        Some("chatgpt" | "chatgptAuthTokens") if has_account => Chatgpt,
+        Some("apikey") if has_key => Api,
+        None if has_key => Api,
+        None if has_account => Chatgpt,
+        _ => Unknown,
     }
 }
 
@@ -44,14 +99,11 @@ pub(super) fn restore_connection(
     validate_config_shape(&saved_config)?;
     let mut config = parse_config(current_config.unwrap_or_default())?;
     validate_config_shape(&config)?;
-    let provider = history_provider(saved)?;
-    let current_provider = history_provider(&UserProfileSnapshot {
-        config: current_config.map(str::to_owned),
-        auth: None,
-    })?;
+    let provider = selected_provider(&saved_config)?;
+    let current_provider = selected_provider(&config)?;
     let route_changed = current_config.is_none()
         || provider != current_provider
-        || provider_config(&saved_config, &provider) != provider_config(&config, &provider)
+        || provider_config(&saved_config, provider) != provider_config(&config, provider)
         || ["chatgpt_base_url", "openai_base_url"].iter().any(|key| {
             saved_config.get(key).and_then(Item::as_str) != config.get(key).and_then(Item::as_str)
         });
@@ -105,17 +157,17 @@ pub(super) fn restore_connection(
     {
         let saved_provider = saved_config
             .get("model_providers")
-            .and_then(|table| table.get(&provider));
+            .and_then(|table| table.get(provider));
         if let Some(saved_provider) = saved_provider {
             if config.get("model_providers").is_none() {
                 config["model_providers"] = Item::Table(Table::new());
             }
-            config["model_providers"][&provider] = saved_provider.clone();
+            config["model_providers"][provider] = saved_provider.clone();
         } else if let Some(table) = config
             .get_mut("model_providers")
             .and_then(Item::as_table_like_mut)
         {
-            table.remove(&provider);
+            table.remove(provider);
         }
     }
     let config = config.to_string();

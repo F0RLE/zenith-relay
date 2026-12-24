@@ -32,8 +32,8 @@ impl Fixture {
         };
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let relative = match application {
-            Application::Chatgpt => "chatgpt",
-            Application::ClaudeDesktop => "Claude.app/Contents/MacOS/Claude",
+            Application::Chatgpt => "chatgpt-desktop",
+            Application::ClaudeDesktop => "claude-desktop",
             Application::Opencode => "opencode-desktop",
         };
         let path = self.root.join(relative);
@@ -52,6 +52,54 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+#[test]
+fn launch_proxies_require_explicit_selection_and_compare_each_application() {
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    let chat = Application::Chatgpt;
+    let code = Application::Opencode;
+    assert!(store.set_connection(chat, Some("old"), None).unwrap());
+    assert!(store.read().unwrap().launch_proxies.is_empty());
+    assert!(
+        !store
+            .set_launch_proxy(chat, Some(COMMON_PROXY), None, None)
+            .unwrap()
+    );
+    assert!(
+        store
+            .set_launch_proxy(chat, Some(COMMON_PROXY), None, Some("old"))
+            .unwrap()
+    );
+    assert!(
+        store
+            .set_launch_proxy(code, Some("work"), None, None)
+            .unwrap()
+    );
+    assert!(!store.set_launch_proxy(chat, None, None, None).unwrap());
+    assert!(
+        store
+            .set_launch_proxy(
+                code,
+                Some("http://fixture:secret@example.test:8080"),
+                Some("work"),
+                None
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .set_launch_proxy(code, None, Some("work"), None)
+            .unwrap()
+    );
+    let saved = store.read().unwrap();
+    assert!(saved.connection_ids.is_empty());
+    assert_eq!(
+        saved.launch_proxies,
+        BTreeMap::from([(chat, COMMON_PROXY.to_owned())])
+    );
+    assert!(!fs::read_to_string(&store.path).unwrap().contains("secret"));
 }
 
 #[test]
@@ -290,7 +338,7 @@ fn claude_desktop_msix_path_can_be_saved_and_resolved() {
     );
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[test]
 fn each_application_keeps_its_own_path_across_reopen_and_reset() {
     let fixture = Fixture::new();

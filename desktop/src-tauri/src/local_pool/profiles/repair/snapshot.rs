@@ -98,7 +98,12 @@ pub(super) fn validate_snapshot_paths(snapshot: &RepairSnapshot) -> Result<(), S
     Ok(())
 }
 mod apply;
+mod database;
+mod rollout;
+mod space;
 
 #[cfg(test)]
-pub(super) use apply::rewrite_rollout;
+pub(super) use apply::create_backup_with_space;
 pub(super) use apply::{apply_snapshot, create_backup, restore_manifest, validate_manifest_paths};
+#[cfg(test)]
+pub(super) use rollout::rewrite_rollout;

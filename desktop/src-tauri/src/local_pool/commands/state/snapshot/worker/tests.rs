@@ -178,11 +178,9 @@ async fn queued_snapshot_reads_fresh_inputs_and_preserves_projection() {
     assert_eq!(snapshot.sources[0].id, "synthetic-queued-source");
 
     let inputs = fixture.state.snapshot_inputs().await.unwrap();
-    let runtime = fixture.state.gateway.runtime().await;
     let expected = super::super::project_local_runtime_state(
         &fixture.state,
         inputs,
-        runtime,
         super::super::timing::SnapshotTiming::new(false),
         false,
     )
@@ -224,7 +222,6 @@ async fn streaming_projection_uses_captured_policy_without_changing_management_f
         let snapshot = super::super::project_local_runtime_state(
             &fixture.state,
             inputs,
-            None,
             super::super::timing::SnapshotTiming::new(false),
             streaming,
         )

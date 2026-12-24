@@ -2,6 +2,7 @@ pub(crate) mod application_protocol;
 pub(in crate::local_pool) mod catalog;
 pub(crate) mod claude_desktop;
 pub mod codex;
+mod journal;
 pub(crate) mod opencode;
 pub(crate) mod repair;
 mod secrets;
@@ -19,6 +20,15 @@ use zenith_relay_core::{GatewayRuntime, protocol::ModelSummary};
 pub(in crate::local_pool) use catalog::CodexCatalogRefreshStatus;
 
 const MAX_SNAPSHOT_NAME_CHARS: usize = 80;
+
+pub(super) fn recover_interrupted(paths: &crate::storage_paths::StoragePaths) -> LocalResult<()> {
+    codex::recover_interrupted(
+        &paths.profile_backup_root(),
+        &paths.history_repair_backup_root(),
+    )?;
+    journal::FileBatch::recover(&paths.claude_desktop_backup_root())?;
+    journal::FileBatch::recover(&paths.opencode_backup_root())
+}
 
 fn normalize_snapshot_name<'a>(name: &'a str, invalid_message: &str) -> LocalResult<&'a str> {
     let name = name.trim();

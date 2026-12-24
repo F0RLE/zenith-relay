@@ -3,6 +3,7 @@ const SHUTDOWN_FOR_UPDATE: &str = "--shutdown-for-update";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum InstanceCommand {
     OpenWindow,
+    StartInTray,
     ShutdownForUpdate(u32),
     InvalidShutdown,
 }
@@ -10,10 +11,14 @@ pub(super) enum InstanceCommand {
 impl InstanceCommand {
     pub(super) fn parse(args: &[String]) -> Self {
         let arguments = args.get(1..).unwrap_or_default();
-        if !arguments.iter().any(|arg| arg == SHUTDOWN_FOR_UPDATE) {
-            return Self::OpenWindow;
-        }
         match arguments {
+            _ if !arguments.iter().any(|arg| arg == SHUTDOWN_FOR_UPDATE) => {
+                if arguments.iter().any(|arg| arg == "--tray") {
+                    Self::StartInTray
+                } else {
+                    Self::OpenWindow
+                }
+            }
             [flag, pid] if flag == SHUTDOWN_FOR_UPDATE => pid
                 .parse::<u32>()
                 .ok()
@@ -37,9 +42,13 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_launches_keep_the_existing_window_behavior() {
+    fn only_interactive_launches_should_focus_the_primary() {
         assert_eq!(parse(&["relay.exe"]), InstanceCommand::OpenWindow);
-        assert_eq!(parse(&["relay.exe", "--tray"]), InstanceCommand::OpenWindow);
+        assert_eq!(
+            parse(&["relay.exe", "--tray"]),
+            InstanceCommand::StartInTray
+        );
+        assert!(!InstanceCommand::StartInTray.targets(123));
     }
 
     #[test]

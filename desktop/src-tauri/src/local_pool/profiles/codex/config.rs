@@ -3,9 +3,9 @@ mod identity;
 mod mutation;
 
 pub(super) use document::{
-    bytes_hash, desktop_bool, document_has_provider, key_hash, parse_config, root_chatgpt_base_url,
-    root_model, root_model_catalog_json, root_model_provider, root_model_reasoning_effort,
-    root_openai_base_url, root_review_model, validate_config_shape,
+    bytes_hash, configured_model_catalog_path, desktop_bool, document_has_provider, key_hash,
+    parse_config, root_chatgpt_base_url, root_model, root_model_catalog_json, root_model_provider,
+    root_model_reasoning_effort, root_openai_base_url, root_review_model, validate_config_shape,
 };
 pub(super) use identity::{
     auth_content, external_account_provider_took_over, external_model_catalog,

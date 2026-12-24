@@ -1,9 +1,6 @@
-use super::super::{
-    CONFIG_FILE, MODELS_CACHE_FILE, io_error_at, parse_config, read_optional_bytes,
-    root_model_catalog_json, snapshot_text,
-};
+use super::super::{MODELS_CACHE_FILE, io_error_at};
 use super::input::{CodexCatalog, MAX_CATALOG_MODELS, no_usable_models, take_models};
-use super::installed::bundled_codex_ultra_models;
+use super::installed::bundled_codex_modes;
 use super::{
     DIRECT_SOURCE_FALLBACK_PRIORITY, MAX_MODEL_CATALOG_BYTES, catalog_entry_is_picker_eligible,
     is_native_catalog_entry, model_slug,
@@ -77,13 +74,6 @@ pub(super) fn collect_native_catalog_template(
         .cloned())
 }
 
-pub(super) fn configured_model_catalog_path(codex_home: &Path) -> Result<Option<String>> {
-    let config_path = codex_home.join(CONFIG_FILE);
-    let config = read_optional_bytes(&config_path)?;
-    let document = parse_config(snapshot_text(&config, &config_path)?.unwrap_or_default())?;
-    Ok(root_model_catalog_json(&document))
-}
-
 fn read_catalog_file_models(codex_home: &Path, configured_path: &str) -> Result<Vec<Value>> {
     let configured_path = Path::new(configured_path);
     let path = if configured_path.is_absolute() {
@@ -95,12 +85,12 @@ fn read_catalog_file_models(codex_home: &Path, configured_path: &str) -> Result<
     // path is retained in the recovery snapshot, while the active Relay
     // catalog can use the native cache or its own validated template. Treat a
     // missing optional source as empty; surface other filesystem failures.
-    let content =
-        match crate::files::read_regular_file_bounded(&path, MAX_MODEL_CATALOG_BYTES as u64) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(io_error_at(&path, error)),
-        };
+    let Some(content) =
+        crate::files::read_optional_regular_file_bounded(&path, MAX_MODEL_CATALOG_BYTES as u64)
+            .map_err(|error| io_error_at(&path, error))?
+    else {
+        return Ok(Vec::new());
+    };
     read_catalog_values(&content, false)
 }
 
@@ -224,7 +214,7 @@ pub(in crate::local_pool::profiles::codex) fn build_managed_model_catalog(
         current_managed_catalog,
         catalog,
         CatalogRead::RequireModels,
-        bundled_codex_ultra_models,
+        bundled_codex_modes,
     )
 }
 
@@ -240,7 +230,7 @@ pub(in crate::local_pool::profiles::codex) fn build_managed_model_catalog_for_re
         current_managed_catalog,
         catalog,
         CatalogRead::Refresh,
-        bundled_codex_ultra_models,
+        bundled_codex_modes,
     )?;
     serialize_model_catalog(&models)
 }
@@ -275,6 +265,7 @@ fn prepare_managed_model_catalog(
     let CodexCatalog {
         models: relay_models,
         token_limits,
+        pool_projected,
         context_policies,
     } = catalog;
     if relay_models.is_empty() {
@@ -290,7 +281,13 @@ fn prepare_managed_model_catalog(
         .unwrap_or_default();
     let template = collect_native_catalog_template(codex_home, user_catalog_path, managed_models)?
         .unwrap_or_default();
-    let bundled = bundled();
+    // A pool projection already applied the exact route and operator policy.
+    // Reapplying bundled modes here could undo an explicit restriction.
+    let bundled = if pool_projected {
+        BTreeMap::new()
+    } else {
+        bundled()
+    };
     // The managed provider is the Relay endpoint, so the catalog must contain
     // only models that its live pool exposes. Native/user catalog rows remain
     // untouched in their original profile and only supply a compatible template.
@@ -414,4 +411,65 @@ fn prepare_managed_model_catalog(
         ));
     }
     normalize_model_catalog_values(models)
+}
+
+#[cfg(test)]
+#[test]
+fn managed_pool_keeps_only_projected_modes_without_reopening_bundled_catalog() {
+    use serde_json::json;
+
+    let home = crate::files::test_temp_root("codex-pool-modes");
+    let mut row = routed_codex_catalog_entry(None, "gpt-6.3-astra", 1_000, None);
+    row["slug"] = json!("gpt-6.3-astra");
+    row["display_name"] = json!("6.3 Astra");
+    row["default_reasoning_level"] = json!("max");
+    row["supported_reasoning_levels"] = json!([{"effort":"max","description":"Maximum"}]);
+    let encoded = serde_json::to_vec(&json!({"models":[row]})).unwrap();
+    let mut opened_bundle = false;
+    let models = prepare_managed_model_catalog(
+        &home,
+        None,
+        None,
+        CodexCatalog::from_gateway_response(&encoded).unwrap(),
+        CatalogRead::RequireModels,
+        || {
+            opened_bundle = true;
+            BTreeMap::new()
+        },
+    )
+    .unwrap();
+    assert!(!opened_bundle);
+    assert_eq!(models[0]["display_name"], row["display_name"]);
+    assert_eq!(models[0]["slug"], row["slug"]);
+    assert_eq!(
+        models[0]["supported_reasoning_levels"],
+        row["supported_reasoning_levels"]
+    );
+
+    let old = serialize_model_catalog(&models).unwrap();
+    row["display_name"] = json!("GPT-6.3 Astra");
+    row["multi_agent_version"] = json!("v2");
+    row["supported_reasoning_levels"] = json!([
+        {"effort":"max","description":"Maximum"},
+        {"effort":"ultra","description":"Ultra (agents)"},
+        {"effort":"persistent","description":"Persistent"}
+    ]);
+    let encoded = serde_json::to_vec(&json!({"models":[row]})).unwrap();
+    let updated = build_managed_model_catalog_for_refresh(
+        &home,
+        None,
+        Some(old.as_bytes()),
+        CodexCatalog::from_gateway_response(&encoded).unwrap(),
+    )
+    .unwrap();
+    let refreshed = &serde_json::from_str::<Value>(&updated).unwrap()["models"][0];
+    for field in [
+        "display_name",
+        "slug",
+        "supported_reasoning_levels",
+        "multi_agent_version",
+        "default_reasoning_level",
+    ] {
+        assert_eq!(refreshed[field], row[field], "{field}");
+    }
 }

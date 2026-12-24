@@ -23,7 +23,7 @@ mod identity;
 pub(crate) use identity::is_codex_process;
 use identity::{inspect_processes, matching_processes};
 
-fn desktop_name(application: Application) -> &'static str {
+pub(super) fn desktop_name(application: Application) -> &'static str {
     match application {
         Application::Chatgpt => "ChatGPT",
         Application::ClaudeDesktop => "Claude Desktop",
@@ -298,7 +298,14 @@ pub(super) fn detected_chatgpt_launch_path() -> Option<String> {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        None
+        [
+            "/usr/bin/chatgpt-desktop",
+            "/opt/ChatGPT/chatgpt",
+            "/opt/chatgpt/ChatGPT",
+        ]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+        .map(str::to_owned)
     }
 }
 

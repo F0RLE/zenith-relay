@@ -21,6 +21,7 @@ fn configured_model(models: &[ModelSummary]) -> Value {
         "http://127.0.0.1:14998/v1",
         "synthetic",
         models,
+        Some(OpenCodeTransport::Auto),
     )
     .unwrap();
     config["providers"][PROVIDER_ID]["models"]["opaque-model"]["capabilities"].clone()

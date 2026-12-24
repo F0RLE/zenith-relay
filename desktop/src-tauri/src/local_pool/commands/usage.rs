@@ -11,8 +11,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::State;
 use zenith_relay_core::protocol::UsageQuery;
 
-pub(crate) mod coverage;
-
 #[tauri::command]
 pub async fn get_local_weekly_capacity(
     input: Option<WeeklyCapacityQuery>,
@@ -21,9 +19,14 @@ pub async fn get_local_weekly_capacity(
     let state = state.inner().clone();
     super::run_blocking(move || {
         let now = zenith_relay_core::unix_time_ms();
-        let query = input.unwrap_or_default();
+        let mut query = input.unwrap_or_default();
         let (coverage, inventory) = {
             let store = state.store()?;
+            if let Some(id) = &query.account_id
+                && let Some(group) = store.gateway().account_route_group(id)
+            {
+                query.linked_ids.clone_from(&group.account_ids);
+            }
             (
                 store.gateway().weekly_capacity_coverage.clone(),
                 query.to_ms.is_none_or(|to| to >= now).then(|| {
@@ -65,12 +68,18 @@ pub async fn get_local_weekly_capacity(
 pub async fn get_local_usage_page(
     input: Option<UsageQuery>,
     include_report: Option<bool>,
+    account_card_id: Option<String>,
     state: State<'_, DesktopState>,
 ) -> Result<LocalUsagePage, CommandError> {
     // SQLite and pricing must not occupy the desktop event-loop thread.
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        load_local_usage_page(input, include_report.unwrap_or(true), &state)
+        load_local_usage_page(
+            input,
+            include_report.unwrap_or(true),
+            account_card_id,
+            &state,
+        )
     })
     .await
     .map_err(|_| LocalPoolError::new(ErrorCode::Io, "Local usage read was interrupted"))?
@@ -79,14 +88,23 @@ pub async fn get_local_usage_page(
 fn load_local_usage_page(
     usage_query: Option<UsageQuery>,
     include_report: bool,
+    account_card_id: Option<String>,
     state: &DesktopState,
 ) -> Result<LocalUsagePage, CommandError> {
-    let (model_price_overrides, sources, account_families) = {
+    let (model_price_overrides, sources, account_families, card_ids) = {
         let store = state.store()?;
         (
             store.gateway().model_price_overrides.clone(),
             store.sources().to_vec(),
             account_pricing_families(store.accounts()).collect::<Vec<_>>(),
+            account_card_id.as_deref().map_or_else(Vec::new, |id| {
+                store
+                    .gateway()
+                    .account_route_scope(id)
+                    .connection_ids()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            }),
         )
     };
     let catalog = state.pricing_catalog();
@@ -98,16 +116,10 @@ fn load_local_usage_page(
         &reference_catalog,
     );
     let query = normalize_usage_query(usage_query.unwrap_or_default());
-    let mut page = if include_report {
-        state
-            .telemetry
-            .usage_page_with_pricing(&query, &catalog, &context)
-    } else {
-        state
-            .telemetry
-            .usage_send_page_with_pricing(&query, &catalog, &context)
-    }
-    .map_err(CommandError::from)?;
+    let mut page = state
+        .telemetry
+        .read_usage_page(&query, &catalog, &context, include_report, &card_ids)
+        .map_err(CommandError::from)?;
     page.pricing.catalog_status = state.pricing_status();
     Ok(page)
 }
@@ -142,7 +154,7 @@ pub async fn get_local_cache_sessions(
     .map_err(|_| LocalPoolError::new(ErrorCode::Io, "Cache session read was interrupted"))?
 }
 
-fn normalize_usage_query(mut query: UsageQuery) -> UsageQuery {
+pub(super) fn normalize_usage_query(mut query: UsageQuery) -> UsageQuery {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)

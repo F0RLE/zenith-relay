@@ -18,10 +18,8 @@ pub(in crate::local_pool::profiles::codex) fn attach_config(
     supports_websockets: bool,
 ) {
     clear_relay_routing_overrides(document);
-    // Codex reads the active effort from its root config, while the managed
-    // catalog supplies the model-specific list of valid levels. Keep both in
-    // sync when Relay activates a profile.
-    remove_unsupported_reasoning_efforts(document);
+    // The catalog limits each model. Desktop's enabled-reasoning-efforts is
+    // a user preference shared across models, not a mirror of this profile.
     restore_root_string(document, "model_reasoning_effort", model_reasoning_effort);
     document["model_provider"] = value(PROVIDER_ID);
     // A Relay attach without a catalog intentionally clears the native or
@@ -166,22 +164,6 @@ fn restore_show_ultra_picker(document: &mut DocumentMut, previous_picker_setting
             }
         }
     }
-}
-
-fn remove_unsupported_reasoning_efforts(document: &mut DocumentMut) {
-    let Some(desktop) = document
-        .get_mut("desktop")
-        .and_then(Item::as_table_like_mut)
-    else {
-        return;
-    };
-    let Some(efforts) = desktop
-        .get_mut("enabled-reasoning-efforts")
-        .and_then(Item::as_array_mut)
-    else {
-        return;
-    };
-    efforts.retain(|effort| effort.as_str() != Some("persistent"));
 }
 
 pub(in crate::local_pool::profiles::codex) fn set_managed_websockets(

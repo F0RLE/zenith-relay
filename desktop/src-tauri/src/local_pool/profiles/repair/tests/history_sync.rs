@@ -19,6 +19,10 @@ fn scan_reads_and_fingerprints_history_in_one_pass() {
     for _ in 0..5_000 {
         body.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"session_meta\",\"text\":\"synthetic\"}}\n");
     }
+    body.push_str("{\"type\":\"event_msg\",\"payload\":{\"text\":\"");
+    body.extend(std::iter::repeat_n('x', MAX_ROLLOUT_HEADER_BYTES + 1));
+    body.push_str("\"}}\n");
+    let second_record_start = body.len() as u64;
     // Also accept payload before the escaped type, with no final newline.
     body.push_str("{\"payload\":{\"id\":\"second\",\"model_provider\":\"openai\"},\"type\":\"session\\u005fmeta\"}");
     let consumed = std::cell::Cell::new(0);
@@ -34,10 +38,34 @@ fn scan_reads_and_fingerprints_history_in_one_pass() {
     assert_eq!(consumed.get(), body.len());
     assert_eq!(metadata.records.len(), 2);
     assert_eq!(metadata.records[0].separator, b"\r\n");
+    assert_eq!(metadata.records[1].start, second_record_start);
     assert_eq!(metadata.records[1].end, body.len() as u64);
     assert_eq!(
         hex::encode(digest.finalize()),
         hex::encode(Sha256::digest(body.as_bytes()))
+    );
+}
+
+#[test]
+fn scan_bounds_the_first_record_and_retained_session_metadata() {
+    let oversized_first = vec![b' '; MAX_ROLLOUT_HEADER_BYTES + 1];
+    assert_eq!(
+        read_session_metadata_from(oversized_first.as_slice(), None)
+            .err()
+            .as_deref(),
+        Some("ChatGPT rollout session metadata is too large")
+    );
+
+    let record = format!(
+        "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"synthetic\",\"text\":\"{}\"}}}}\n",
+        "x".repeat(MAX_ROLLOUT_HEADER_BYTES / 2)
+    );
+    let repeated = record.repeat(MAX_RETAINED_ROLLOUT_METADATA_BYTES / record.len() + 1);
+    assert_eq!(
+        read_session_metadata_from(repeated.as_bytes(), None)
+            .err()
+            .as_deref(),
+        Some("ChatGPT rollout has too much session metadata")
     );
 }
 
@@ -103,13 +131,13 @@ fn automatic_sync_supports_ready_api_and_reuses_matching_history() {
 #[test]
 fn saved_custom_provider_repairs_both_rollouts_and_database_rows() {
     let (root, state, backups, profile, rollout, database) = fixture("snapshot-custom-api");
-    let result = synchronize_provider(&state, &backups, &profile, "saved-custom-api")
+    let result = synchronize_provider(&state, &backups, &profile, "saved-custom-api", false)
         .unwrap()
         .unwrap();
     assert_eq!(rollout_provider_from_file(&rollout), "saved-custom-api");
     assert_eq!(database_provider(&database), "saved-custom-api");
     assert!(
-        synchronize_provider(&state, &backups, &profile, "saved-custom-api")
+        synchronize_provider(&state, &backups, &profile, "saved-custom-api", false)
             .unwrap()
             .is_none()
     );
@@ -117,34 +145,30 @@ fn saved_custom_provider_repairs_both_rollouts_and_database_rows() {
     assert_eq!(rollout_provider_from_file(&rollout), "openai");
     assert_eq!(database_provider(&database), "openai");
     for invalid in ["", " unsafe", "unsafe\n", "unsafe\0"] {
-        assert!(synchronize_provider(&state, &backups, &profile, invalid).is_err());
+        assert!(synchronize_provider(&state, &backups, &profile, invalid, false).is_err());
     }
     fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn matching_history_does_not_consume_the_rewrite_budget() {
-    let (root, state, backups, profile, rollout, database) = fixture("rewrite-budget");
+fn matching_history_is_not_backed_up_or_rewritten() {
+    let (root, state, backups, profile, rollout, database) = fixture("matching-history");
     let matching = profile.join("sessions").join("already-matching.jsonl");
     let matching_content = format!(
         "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"matching\",\"model_provider\":\"zenith_relay_local\"}}}}\n{}",
         "{\"type\":\"event_msg\",\"payload\":{\"text\":\"synthetic\"}}\n".repeat(100)
     );
     fs::write(&matching, &matching_content).unwrap();
-    let rewrite_bytes = fs::metadata(&rollout).unwrap().len();
-    assert!(matching_content.len() as u64 > rewrite_bytes);
-
-    let preview = preview_with_rewrite_budget(
+    let repair_preview = preview(
         &state,
         std::slice::from_ref(&profile),
         TargetProvider::ZenithRelayLocal,
         false,
-        rewrite_bytes,
     )
     .unwrap();
-    assert_eq!(preview.rollout_record_count, 1);
-    assert_eq!(preview.sqlite_row_count, 1);
-    let applied = apply(&state, &backups, &preview.session_id).unwrap();
+    assert_eq!(repair_preview.rollout_record_count, 1);
+    assert_eq!(repair_preview.sqlite_row_count, 1);
+    let applied = apply(&state, &backups, &repair_preview.session_id).unwrap();
     assert_eq!(rollout_provider_from_file(&rollout), "zenith_relay_local");
     assert_eq!(database_provider(&database), "zenith_relay_local");
     assert_eq!(fs::read_to_string(&matching).unwrap(), matching_content);
@@ -161,12 +185,11 @@ fn matching_history_does_not_consume_the_rewrite_budget() {
         1
     );
 
-    let unchanged = preview_with_rewrite_budget(
+    let unchanged = preview(
         &state,
         std::slice::from_ref(&profile),
         TargetProvider::ZenithRelayLocal,
         false,
-        0,
     )
     .unwrap();
     assert_eq!(unchanged.rollout_record_count, 0);
@@ -178,22 +201,40 @@ fn matching_history_does_not_consume_the_rewrite_budget() {
 }
 
 #[test]
-fn history_rewrite_budget_still_rejects_oversized_changes_before_writing() {
-    let (root, state, backups, profile, rollout, database) = fixture("rewrite-limit");
-    let original = fs::read(&rollout).unwrap();
-    let error = preview_with_rewrite_budget(
-        &state,
-        &[profile],
-        TargetProvider::ZenithRelayLocal,
-        false,
-        original.len() as u64 - 1,
+#[ignore = "streams more than 4 GiB of synthetic history"]
+fn history_above_four_gib_switches_and_rolls_back() {
+    let (root, state, backups, profile, rollout, database) = fixture("four-gib");
+    let mut file = OpenOptions::new().append(true).open(&rollout).unwrap();
+    file.write_all(b"{\"type\":\"event_msg\",\"payload\":{\"text\":\"")
+        .unwrap();
+    let chunk = vec![b'x'; 1024 * 1024];
+    for _ in 0..4096 {
+        file.write_all(&chunk).unwrap();
+    }
+    file.write_all(
+        b"\"}}\n{\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-test\",\"model_provider\":\"openai\"}}",
     )
-    .unwrap_err();
-    assert_eq!(error, "repair rollout data limit exceeded");
-    assert_eq!(fs::read(&rollout).unwrap(), original);
+    .unwrap();
+    drop(file);
+
+    let repair_preview =
+        preview(&state, &[profile], TargetProvider::ZenithRelayLocal, false).unwrap();
+    assert_eq!(repair_preview.rollout_record_count, 2);
+    let original = load_snapshot(&state, &repair_preview.session_id).unwrap();
+    let result = apply(&state, &backups, &repair_preview.session_id).unwrap();
+    assert_eq!(result.sqlite_rows_changed, 1);
+    assert_eq!(database_provider(&database), "zenith_relay_local");
+    let repaired = read_session_metadata(&rollout).unwrap();
+    assert_eq!(repaired.records.len(), 2);
+    assert!(repaired.records.iter().all(|record| {
+        session_meta_provider(&record.session_record) == Some("zenith_relay_local")
+    }));
+    assert!(repaired.records[1].start > 4 * 1024 * 1024 * 1024);
+
+    rollback(&backups, &result.backup_id).unwrap();
+    let restored = scan_rollout(&rollout, "openai").unwrap();
+    assert_eq!(restored.hash, original.rollout_files[0].hash);
     assert_eq!(database_provider(&database), "openai");
-    assert!(!backups.exists());
-    assert!(!state.join("repair_previews").exists());
     fs::remove_dir_all(root).unwrap();
 }
 

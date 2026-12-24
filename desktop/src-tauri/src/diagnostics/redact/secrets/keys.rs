@@ -16,11 +16,33 @@ pub(super) fn redact_sensitive_keys(mut diagnostic_text: String) -> String {
         "x-api-key",
         "xapikey",
         "authorization",
+        "proxyauthorization",
+        "proxy_authorization",
+        "login_hint",
+        "loginhint",
+        "state",
+        "nonce",
+        "code_verifier",
+        "codeverifier",
+        "code_challenge",
+        "codechallenge",
+        "authorization_code",
+        "authorizationcode",
+        "authorization_url",
+        "authorizationurl",
+        "file_password",
+        "filepassword",
+        "proxy_password",
+        "proxypassword",
+        "device_code",
+        "devicecode",
         "password",
         "2fa",
         "totp",
         "totp_secret",
         "totpsecret",
+        "email_link",
+        "emaillink",
         "otp_secret",
         "otpsecret",
         "phone",
@@ -85,7 +107,16 @@ pub(super) fn redact_sensitive_keys(mut diagnostic_text: String) -> String {
                 continue;
             }
             cursor += 1;
-            let Some((start, end)) = sensitive_value_range(&diagnostic_text, cursor) else {
+            let header = matches!(
+                key,
+                "authorization"
+                    | "proxyauthorization"
+                    | "proxy_authorization"
+                    | "cookie"
+                    | "set-cookie"
+                    | "setcookie"
+            );
+            let Some((start, end)) = sensitive_value_range(&diagnostic_text, cursor, header) else {
                 search_from = key_end;
                 continue;
             };
@@ -119,7 +150,11 @@ fn skip_key_separator(diagnostic_text: &str, mut cursor: usize) -> usize {
 /// Locate one sensitive value without treating an escaped quote as its end.
 /// Malformed quoted input is redacted through the end of the diagnostic, which
 /// is safer than attempting to preserve a possibly secret suffix.
-fn sensitive_value_range(diagnostic_text: &str, mut cursor: usize) -> Option<(usize, usize)> {
+fn sensitive_value_range(
+    diagnostic_text: &str,
+    mut cursor: usize,
+    header: bool,
+) -> Option<(usize, usize)> {
     while cursor < diagnostic_text.len()
         && diagnostic_text[cursor..]
             .chars()
@@ -146,6 +181,13 @@ fn sensitive_value_range(diagnostic_text: &str, mut cursor: usize) -> Option<(us
             }
         }
         return Some((start, diagnostic_text.len()));
+    }
+    // Basic/Digest credentials and cookie lists extend past spaces and semicolons.
+    if header {
+        let end = diagnostic_text[cursor..]
+            .find(['\r', '\n'])
+            .map_or(diagnostic_text.len(), |offset| cursor + offset);
+        return Some((cursor, end));
     }
     let end = diagnostic_text[cursor..]
         .find(|character: char| character.is_ascii_whitespace() || ",;)}\"'&#[".contains(character))

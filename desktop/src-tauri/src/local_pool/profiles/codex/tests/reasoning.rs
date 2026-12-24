@@ -143,23 +143,35 @@ fn direct_source_catalog_converts_provider_reasoning_metadata() {
     fs::remove_dir_all(root).unwrap();
 }
 #[test]
-fn attach_removes_unsupported_persistent_reasoning_effort() {
+fn attach_preserves_desktop_mode_preferences_and_supported_selection() {
     let mut document: DocumentMut = r#"
+model = "gpt-6.3-astra"
+model_reasoning_effort = "persistent"
 [desktop]
-enabled-reasoning-efforts = ["low", "persistent", "high"]
+enabled-reasoning-efforts = ["low", "persistent", "high", "ultra"]
 "#
     .parse()
     .unwrap();
 
+    let models = [json!({
+        "slug": "gpt-6.3-astra",
+        "default_reasoning_level": "medium",
+        "supported_reasoning_levels": [{"effort":"medium"}, {"effort":"persistent"}]
+    })];
+    let selected = reasoning_effort_for_attach(&document, Some(&models));
     attach_config(
         &mut document,
         "http://127.0.0.1:14998/v1",
         "zlr_key",
         None,
-        None,
+        selected.as_deref(),
         false,
     );
 
+    assert_eq!(
+        document["model_reasoning_effort"].as_str(),
+        Some("persistent")
+    );
     assert_eq!(
         document["desktop"]["enabled-reasoning-efforts"]
             .as_array()
@@ -167,7 +179,7 @@ enabled-reasoning-efforts = ["low", "persistent", "high"]
             .iter()
             .filter_map(|effort| effort.as_str())
             .collect::<Vec<_>>(),
-        ["low", "high"]
+        ["low", "persistent", "high", "ultra"]
     );
 }
 #[test]
@@ -185,6 +197,7 @@ fn attach_enables_ultra_picker_without_replacing_an_explicit_true() {
         absent["desktop"][DESKTOP_SHOW_ULTRA_IN_MODEL_PICKER_KEY].as_bool(),
         Some(true)
     );
+    assert!(absent["desktop"].get("enabled-reasoning-efforts").is_none());
 
     let mut disabled: DocumentMut = "[desktop]\nshow-ultra-in-model-picker-slider = false\n"
         .parse()

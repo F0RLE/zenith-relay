@@ -5,8 +5,8 @@ use super::*;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Binding {
-    Account { backup: AccountProfileBackup },
-    Gateway { backup: ProfileBackup },
+    Account { backup: Box<AccountProfileBackup> },
+    Gateway { backup: Box<ProfileBackup> },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -35,7 +35,9 @@ impl ManagedBindingSnapshot {
             {
                 return Ok(None);
             }
-            Binding::Account { backup }
+            Binding::Account {
+                backup: Box::new(backup),
+            }
         } else if let Some(backup) = local_backup(home, root)? {
             if !managed_config_matches(&document, &backup)
                 || !managed_auth_matches_snapshot(&auth, &auth_path, &backup)?
@@ -45,7 +47,9 @@ impl ManagedBindingSnapshot {
             if backup.attach_pending || backup.restore_pending {
                 return Err(profile_restore_blocked());
             }
-            Binding::Gateway { backup }
+            Binding::Gateway {
+                backup: Box::new(backup),
+            }
         } else {
             return Ok(None);
         };
@@ -112,7 +116,7 @@ impl ManagedBindingSnapshot {
                 {
                     return Err(profile_restore_blocked());
                 }
-                let mut backup = backup.clone();
+                let mut backup = backup.as_ref().clone();
                 backup.profile_dir = home.to_string_lossy().into_owned();
                 backup.previous_auth_secret_ref = save(&self.previous_auth)?;
                 backup.projection_secret_ref = save(&self.projection)?;
@@ -131,7 +135,10 @@ impl ManagedBindingSnapshot {
                 {
                     return Err(profile_restore_blocked());
                 }
-                let mut backup = backup.clone();
+                let mut backup = backup.as_ref().clone();
+                if backup.voice_binding.is_some() {
+                    backup.voice_binding = Some(uuid::Uuid::new_v4().to_string());
+                }
                 backup.previous_auth_secret_ref = save(&self.previous_auth)?;
                 backup.projection_secret_ref = save(&self.projection)?;
                 let catalog_path = managed_model_catalog_path(root)?;

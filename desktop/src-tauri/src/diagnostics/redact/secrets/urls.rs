@@ -54,7 +54,16 @@ pub(super) fn redact_sensitive_query_values(mut diagnostic_text: String) -> Stri
     // the key would be seen as `flag&token` and the credential would survive.
     // Collect ranges against the original string and replace from the end so
     // multiple credentials can be removed without invalidating offsets.
-    const KEYS: [&str; 22] = [
+    const KEYS: &[&str] = &[
+        "login_hint",
+        "state",
+        "nonce",
+        "code_verifier",
+        "code_challenge",
+        "authorization_code",
+        "device_code",
+        "user_code",
+        "id_token_hint",
         "token",
         "access_token",
         "accesstoken",
@@ -82,7 +91,7 @@ pub(super) fn redact_sensitive_query_values(mut diagnostic_text: String) -> Stri
     let bytes = diagnostic_text.as_bytes();
     let mut marker = 0;
     while marker < bytes.len() {
-        if !matches!(bytes[marker], b'?' | b'&') {
+        if !matches!(bytes[marker], b'?' | b'&' | b'#') {
             marker += 1;
             continue;
         }
@@ -101,7 +110,10 @@ pub(super) fn redact_sensitive_query_values(mut diagnostic_text: String) -> Stri
         let key = diagnostic_text[key_start..equal].trim_matches(|character: char| {
             character.is_ascii_whitespace() || matches!(character, '"' | '\'')
         });
-        let normalized_key = key
+        let decoded = url::form_urlencoded::parse(key.as_bytes()).next();
+        let normalized_key = decoded
+            .as_ref()
+            .map_or(key, |(key, _)| key.as_ref())
             .chars()
             .filter(|character| character.is_ascii_alphanumeric())
             .collect::<String>()

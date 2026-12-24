@@ -168,6 +168,17 @@ pub(in crate::local_pool::profiles::codex) fn root_review_model(
         .map(ToOwned::to_owned)
 }
 
+pub(in crate::local_pool::profiles::codex) fn configured_model_catalog_path(
+    codex_home: &Path,
+) -> Result<Option<String>> {
+    let config_path = codex_home.join(CONFIG_FILE);
+    let config = read_optional_bytes(&config_path)?;
+    let Some(content) = snapshot_text(&config, &config_path)? else {
+        return Ok(None);
+    };
+    Ok(root_model_catalog_json(&parse_config(content)?))
+}
+
 pub(in crate::local_pool::profiles::codex) fn root_model_catalog_json(
     document: &DocumentMut,
 ) -> Option<String> {

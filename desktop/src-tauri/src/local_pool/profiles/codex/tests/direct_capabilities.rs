@@ -23,6 +23,7 @@ fn direct_codex_uses_exact_responses_endpoint_controls_without_changing_referenc
     let (root, home, _backups) = profile_dirs("direct-codex-endpoint-controls");
     ensure_test_native_catalog(&home);
     let metadata = metadata(json!({
+        "name":"Reference Model",
         "tool_call":true,"parallel_tool_call":true,"attachment":true,"reasoning":true,
         "reasoning_effort_levels":["low","high"],"default_reasoning_effort":"low",
         "limit":{"context":100000,"input":90000,"output":10000},
@@ -57,6 +58,7 @@ fn direct_codex_uses_exact_responses_endpoint_controls_without_changing_referenc
     .unwrap()
     .unwrap();
     let model = &catalog.models[0];
+    assert_eq!(model["display_name"], "Reference Model");
     assert_eq!(model["input_modalities"], json!(["text", "audio"]));
     assert_eq!(model["supports_parallel_tool_calls"], false);
     assert_eq!(model["max_context_window"], 2000);

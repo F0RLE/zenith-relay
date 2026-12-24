@@ -1,13 +1,13 @@
 use super::model_policy::configured_pool_model_ids;
-use super::presets::apply_source_preset_policy;
 use super::*;
 use crate::local_pool::models::ProviderSourceRecord;
-use std::collections::BTreeSet;
-use zenith_relay_core::protocol::{SourcePresetRule, complete_model_display_order};
+use zenith_relay_core::protocol::complete_model_display_order;
 use zenith_relay_core::{SourceProtocolBinding, WireApi};
 
 fn source(id: &str, in_pool: bool, wire_api: WireApi) -> ProviderSourceRecord {
     ProviderSourceRecord {
+        key_access: None,
+        purchase_cost_micro_usd: None,
         id: id.into(),
         name: id.into(),
         enabled: true,
@@ -33,6 +33,7 @@ fn source(id: &str, in_pool: bool, wire_api: WireApi) -> ProviderSourceRecord {
         last_test_at: None,
         last_test_status: None,
         last_error: None,
+        catalog_issue: None,
     }
 }
 
@@ -160,7 +161,8 @@ async fn routing_intents_validate_conflicts_and_preserve_unrelated_settings() {
     };
     let edits = serde_json::json!([
         { "type": "preset", "preset": "even" },
-        { "type": "member", "member": "source:first", "field": "maxConcurrency", "value": 3 }
+        { "type": "member", "member": "source:first", "field": "maxConcurrency", "value": 3 },
+        { "type": "member", "member": "source:first", "field": "requestsPerMinute", "value": 27 }
     ]);
     update_local_routing_at(input(&original, edits.clone()), &state, &codex_home)
         .await
@@ -172,6 +174,7 @@ async fn routing_intents_validate_conflicts_and_preserve_unrelated_settings() {
         zenith_relay_core::PoolRoutingMode::RoundRobin
     );
     assert_eq!(saved_policy.members[0].max_concurrency, 3);
+    assert_eq!(saved_policy.members[0].requests_per_minute, 27);
     assert_eq!(saved.max_retry_candidates, 5);
     assert_eq!(saved.default_service_tier, DefaultServiceTier::Fast);
     let error = update_local_routing_at(input(&original, edits), &state, &codex_home)
@@ -185,9 +188,17 @@ async fn routing_intents_validate_conflicts_and_preserve_unrelated_settings() {
             .is_err()
     );
     assert_eq!(
-        state.store().unwrap().gateway().pool_routing,
-        Some(saved_policy)
+        state.store().unwrap().gateway().pool_routing.as_ref(),
+        Some(&saved_policy)
     );
+    drop(state);
+    let reopened = DesktopState::open(root.join("relay")).unwrap();
+    assert_eq!(
+        reopened.store().unwrap().gateway().pool_routing.as_ref(),
+        Some(&saved_policy)
+    );
+    drop(reopened);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -222,51 +233,169 @@ async fn routing_modes_save_after_members_join_or_leave() {
     check_routing_modes_with_inventory(true).await;
 }
 
-#[test]
-fn source_preset_policy_preserves_source_identity() {
-    let mut record = source("source", true, WireApi::Responses);
-    record.name = "Existing connection".into();
-    record.base_url = "https://existing.test/v1".into();
-    let rule = SourcePresetRule {
-        legacy_protocol_mode: None,
-        id: "source".into(),
-        name: "Imported name".into(),
-        base_url: "https://imported.test/v1".into(),
-        pricing_provider: None,
-        proxy_id: None,
-        official_provider_family: None,
-        wire_api: WireApi::Responses,
-        protocol_bindings: Vec::new(),
-        enabled: false,
-        in_pool: true,
-        allowed_models: Vec::new(),
-        excluded_models: Vec::new(),
-        priority: 8,
-        weight: 1,
-        recovery_delay_seconds: 0,
-        model_price_overrides: Default::default(),
+#[tokio::test]
+async fn live_source_membership_uses_installed_routes_instead_of_reclassifying_models() {
+    use crate::local_pool::{
+        runtime::apply_local_gateway_key_scope,
+        store::{gateway_keys::ManagedGatewayKey, secret_store},
+    };
+    use std::sync::Arc;
+    use zenith_relay_core::{
+        GatewayRuntime, GatewayRuntimeOptions, LocalGatewayKey, RuntimeLocalKey, RuntimeSource,
+        SourceProtocolResolution,
+        model_metadata::{ModelMetadataCatalog, ModelMetadataCatalogHandle},
     };
 
-    apply_source_preset_policy(&mut record, &rule);
-    assert_eq!(record.name, "Existing connection");
-    assert_eq!(record.base_url, "https://existing.test/v1");
-    assert_eq!(record.wire_api, WireApi::Responses);
-    assert!(!record.enabled);
-    assert_eq!(record.priority, 8);
+    let root = crate::files::test_temp_root("live-source-membership");
+    let state = DesktopState::open(root.clone()).unwrap();
+    let model = "claude-membership-test";
+    let mut messages = source("messages", true, WireApi::Messages);
+    messages.models = vec![model.into()];
+    messages.protocol_config.endpoint_hint = Some(WireApi::Messages);
+    messages
+        .protocol_config
+        .group_overrides
+        .insert("other".into(), WireApi::Responses);
+    let responses = source("responses", true, WireApi::Responses);
+    let catalog = ModelMetadataCatalog::from_models_dev_json(
+        r#"{"anthropic/claude-membership-test":{"name":"Membership Test","family":"claude"}}"#,
+    )
+    .unwrap();
+    // With the current catalog the model falls into "other", whose override
+    // conflicts with the Messages pin used by the installed runtime.
+    let current_catalog = state.model_metadata_catalog();
+    let has_saved_route = |record: &ProviderSourceRecord| {
+        record
+            .resolved_supports_any(Some(&current_catalog))
+            .unwrap()
+    };
+    assert!(!has_saved_route(&messages));
+    let saved_only = source("saved-only", false, WireApi::Responses);
+    assert!(has_saved_route(&saved_only));
+
+    let configured = [&messages, &responses]
+        .into_iter()
+        .map(|record| {
+            let mut input = RuntimeSource::unrestricted(
+                record.to_provider_source("synthetic-upstream".into(), None),
+            );
+            input.protocol_config = record.protocol_config.clone();
+            input
+        })
+        .collect();
+    let bind_scope = {
+        let mut store = state.store().unwrap();
+        store
+            .replace_records(vec![messages, responses, saved_only], Vec::new())
+            .unwrap();
+        store.gateway().bind_scope
+    };
+    let loaded_keys = ManagedGatewayKey::for_bind_scope(bind_scope)
+        .map(|kind| kind.ensure(&state).unwrap())
+        .collect::<Vec<_>>();
+    let runtime = Arc::new(
+        GatewayRuntime::from_pool(
+            configured,
+            loaded_keys
+                .iter()
+                .map(|key| {
+                    RuntimeLocalKey::unrestricted(LocalGatewayKey {
+                        id: key.record.id.clone(),
+                        secret: key.secret.clone(),
+                    })
+                })
+                .collect(),
+            GatewayRuntimeOptions {
+                model_metadata_catalog: Some(ModelMetadataCatalogHandle::new(catalog)),
+                ..Default::default()
+            },
+            Arc::new(|_| {}),
+        )
+        .unwrap(),
+    );
+    let secret = &loaded_keys[0].secret;
+    let models = || runtime.visible_models_for_secret(secret, &[WireApi::Responses], 1);
+    let visible = models();
+    assert_eq!(visible.len(), 2);
+    assert!(visible.iter().any(|id| id == model));
+    state.gateway.start(runtime.clone(), 0).await.unwrap();
+
+    {
+        let _mutation = state.setup_guard().await;
+        assert!(apply_local_gateway_key_scope(&state, &runtime).unwrap());
+        assert_eq!(models(), visible);
+
+        let input = |id: &str, in_pool| PoolMembershipInput {
+            account_ids: Vec::new(),
+            source_ids: vec![id.into()],
+            in_pool,
+        };
+        for in_pool in [false, true] {
+            let update = apply_local_pool_membership(input("messages", in_pool), &state)
+                .await
+                .unwrap();
+            assert!(update.updated_in_place);
+            if in_pool {
+                assert_eq!(models(), visible);
+            } else {
+                assert_eq!(models(), ["test-model"]);
+            }
+        }
+        assert!(matches!(
+            apply_local_pool_membership(input("saved-only", true), &state).await,
+            Err(error) if error.code == ErrorCode::Conflict
+        ));
+        assert!(!state.store().unwrap().source("saved-only").unwrap().in_pool);
+        assert_eq!(models(), visible);
+        assert!(Arc::ptr_eq(
+            &runtime,
+            &state.gateway.runtime().await.unwrap()
+        ));
+    }
+
+    state.gateway.stop().await;
+    for key in loaded_keys {
+        secret_store::delete(&key.record.secret_ref).unwrap();
+    }
+    drop(runtime);
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
-#[test]
-fn local_pool_source_ids_include_native_messages_through_the_runtime_bridge() {
-    let source_ids = local_pool_source_ids(&[
-        source("responses", true, WireApi::Responses),
-        source("messages", true, WireApi::Messages),
-        source("outside", false, WireApi::Responses),
-    ]);
+#[tokio::test]
+async fn stopped_gateway_checks_saved_routes_before_changing_membership() {
+    let root = crate::files::test_temp_root("offline-source-membership");
+    let state = DesktopState::open(root.clone()).unwrap();
+    let ready = source("ready", false, WireApi::Messages);
+    let mut empty = source("empty", false, WireApi::Responses);
+    empty.models.clear();
+    state
+        .store()
+        .unwrap()
+        .replace_records(vec![ready, empty], Vec::new())
+        .unwrap();
 
-    assert_eq!(
-        source_ids,
-        BTreeSet::from(["messages".to_string(), "responses".to_string()])
-    );
+    {
+        let _mutation = state.setup_guard().await;
+        let input = |ids: &[&str]| PoolMembershipInput {
+            account_ids: Vec::new(),
+            source_ids: ids.iter().map(|id| (*id).into()).collect(),
+            in_pool: true,
+        };
+        assert!(matches!(
+            apply_local_pool_membership(input(&["ready", "empty"]), &state).await,
+            Err(error) if error.code == ErrorCode::Conflict
+        ));
+        assert!(!state.store().unwrap().source("ready").unwrap().in_pool);
+        let update = apply_local_pool_membership(input(&["ready"]), &state)
+            .await
+            .unwrap();
+        assert!(!update.updated_in_place);
+        assert!(state.store().unwrap().source("ready").unwrap().in_pool);
+        assert!(state.gateway.runtime().await.is_none());
+    }
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

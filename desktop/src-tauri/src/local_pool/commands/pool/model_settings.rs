@@ -6,9 +6,10 @@ use crate::local_pool::{
     state::DesktopState,
     store::LocalPoolStore,
 };
-use tauri::{AppHandle, State};
+use tauri::State;
 use zenith_relay_core::{
-    DefaultServiceTier, GatewayRuntime, model_id_key,
+    DefaultServiceTier, GatewayRuntime, SourceProtocolResolution, model_id_key,
+    model_metadata::rules::{BudgetOptions, RouteProfile},
     protocol::{complete_model_display_order, update_model_reasoning_policy},
 };
 
@@ -25,10 +26,14 @@ async fn update_model_settings(
 ) -> CommandResult<()> {
     let runtime = state.gateway.runtime().await;
     let mut store = state.store()?;
-    save_model_settings(&mut store, edit, |gateway| match runtime.as_deref() {
+    let changed = save_model_settings(&mut store, edit, |gateway| match runtime.as_deref() {
         Some(runtime) => apply(runtime, gateway),
         None => Ok(()),
     })?;
+    drop(store);
+    if changed {
+        super::super::runtime::queue_active_client_catalog_refresh(state);
+    }
     Ok(())
 }
 
@@ -36,11 +41,11 @@ fn save_model_settings(
     store: &mut LocalPoolStore,
     edit: impl FnOnce(&LocalPoolStore, &mut GatewaySettings) -> LocalResult<()>,
     apply: impl FnOnce(&GatewaySettings) -> zenith_relay_core::Result<()>,
-) -> LocalResult<()> {
+) -> LocalResult<bool> {
     let mut gateway = store.gateway().clone();
     edit(store, &mut gateway)?;
     if &gateway == store.gateway() {
-        return Ok(());
+        return Ok(false);
     }
 
     // Keep the store guard through the synchronous apply and rollback so a
@@ -51,7 +56,7 @@ fn save_model_settings(
         store.replace_gateway(previous)?;
         return Err(LocalPoolError::invalid_state(error));
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(super) async fn set_local_model_enabled(
@@ -140,9 +145,113 @@ pub(super) async fn set_local_model_service_tier(
     .await
 }
 
+pub(super) fn profile_editor(
+    store: &LocalPoolStore,
+    model: &str,
+    catalog: &zenith_relay_core::model_metadata::ModelMetadataCatalog,
+) -> serde_json::Value {
+    use serde_json::json;
+    use zenith_relay_core::protocol::configured_source_model_ids;
+
+    let gateway = store.gateway();
+    let profile = gateway
+        .model_profiles
+        .get(&model_id_key(model))
+        .cloned()
+        .unwrap_or_default();
+    let mut scopes = Vec::new();
+    for source in store.sources().iter().filter(|s| s.in_pool) {
+        if !configured_source_model_ids(&source.models, &source.protocol_bindings)
+            .any(|id| id.eq_ignore_ascii_case(model))
+        {
+            continue;
+        }
+        let snapshot = source.resolved_protocol_snapshot(Some(catalog));
+        let official = url::Url::parse(source.protocol_base_url())
+            .is_ok_and(|url| url.host_str() == Some("api.deepseek.com"));
+        let (wire, max) = BudgetOptions::route(&snapshot, model, official).unzip();
+        scopes.push(json!({"value":source.id,"label":source.name,
+            "wire":wire,"max":max.flatten()}));
+    }
+    let hints = if scopes.is_empty() {
+        Vec::new()
+    } else {
+        catalog.search_references(model, "")
+    };
+    json!({
+        "profile": profile, "scopes": scopes, "hints": hints,
+        "budget": RouteProfile::default().budget_options(catalog, model)
+    })
+}
+
+pub(super) async fn set_local_model_profile(
+    model_id: String,
+    profile: zenith_relay_core::model_metadata::rules::ModelProfile,
+    state: State<'_, DesktopState>,
+) -> CommandResult<()> {
+    let _mutation = state.setup_guard().await;
+    profile.validate().map_err(LocalPoolError::invalid_state)?;
+    let catalog = state.model_metadata_catalog();
+    update_model_settings(&state, |store, gateway| {
+        let canonical = canonical_configured_model(store, &model_id)?;
+        let key = model_id_key(canonical);
+        let previous = gateway.model_profiles.get(&key);
+        for (id, rule) in &profile.sources {
+            if previous.and_then(|p| p.sources.get(id)) == Some(rule) { continue; }
+            if !store.sources().iter().any(|s| s.in_pool && s.id == *id &&
+                zenith_relay_core::protocol::configured_source_model_ids(&s.models, &s.protocol_bindings)
+                    .any(|model| model.eq_ignore_ascii_case(canonical))) {
+                return Err(LocalPoolError::invalid_state("source does not own this model"));
+            }
+        }
+        for source in store.sources().iter().filter(|source| source.in_pool) {
+            let rule = profile.sources.get(&source.id).unwrap_or(&profile.api);
+            if (rule.reasoning.is_none() && rule.budget_tokens.is_none())
+                || previous.is_some_and(|p| p.sources.get(&source.id).unwrap_or(&p.api) == rule)
+                || !zenith_relay_core::protocol::configured_source_model_ids(
+                    &source.models, &source.protocol_bindings,
+                ).any(|model| model.eq_ignore_ascii_case(canonical))
+            {
+                continue;
+            }
+            let official = url::Url::parse(source.protocol_base_url())
+                .is_ok_and(|url| url.host_str() == Some("api.deepseek.com"));
+            let snapshot = source.resolved_protocol_snapshot(Some(&catalog));
+            if rule.budget_tokens.is_some() || !rule.budgets.is_empty() {
+                let options = rule.budget_options(&catalog, canonical);
+                if !BudgetOptions::route(&snapshot, canonical, official).is_some_and(|(wire, max)| {
+                    rule.budget_tokens.iter().chain(rule.budgets.values())
+                        .all(|n| options.allows(wire, *n) && max.is_none_or(|m| *n <= m))
+                }) {
+                    return Err(LocalPoolError::invalid_state("unsupported reasoning budget for this model and source"));
+                }
+            }
+            let bindings = snapshot.bindings.map_err(LocalPoolError::invalid_state)?;
+            if !bindings.iter().any(|binding| {
+                binding.model_ids.iter().any(|model| model.eq_ignore_ascii_case(canonical))
+                    && rule.supports_wire(binding.adapter.upstream_protocol(binding.wire_api).wire_api(), official)
+            }) {
+                return Err(LocalPoolError::invalid_state(
+                    "reasoning mode or token budget is incompatible with the model's API source",
+                ));
+            }
+        }
+        for rule in std::iter::once(&profile.api).chain(profile.sources.values()) {
+            if let Some(id) = &rule.reference && !catalog.has_exact_reference(id) {
+                return Err(LocalPoolError::invalid_state("reference is no longer in the catalog"));
+            }
+        }
+        if profile == Default::default() {
+            gateway.model_profiles.remove(&key);
+        } else {
+            gateway.model_profiles.insert(key, profile);
+        }
+        Ok(())
+    }, |runtime, gateway| runtime.set_model_profiles(gateway.model_profiles.clone())).await
+}
+
 pub(super) async fn set_local_model_context(
     input: SetModelContextInput,
-    app: AppHandle,
     state: State<'_, DesktopState>,
 ) -> CommandResult<()> {
     input
@@ -163,13 +272,7 @@ pub(super) async fn set_local_model_context(
             runtime.set_model_context_policies(gateway.model_context_policies.clone())
         },
     )
-    .await?;
-    drop(_mutation);
-
-    // Catalog-backed clients read context fields from their managed model list.
-    // Refresh that projection after the runtime accepts the new policy.
-    super::super::runtime::refresh_active_codex_catalog_in_background(app);
-    Ok(())
+    .await
 }
 
 pub(super) async fn set_local_model_display_order(

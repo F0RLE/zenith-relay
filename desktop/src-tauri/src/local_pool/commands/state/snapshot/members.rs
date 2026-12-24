@@ -6,13 +6,11 @@ use crate::local_pool::runtime::account_quota_limit_references;
 use crate::local_pool::state::{DesktopState, SnapshotInputs};
 use crate::local_pool::store::telemetry_db::{TelemetryDb, UsageEquivalents};
 use crate::local_pool::weekly_capacity::WeeklyCapacityInputs;
-use zenith_relay_core::QUOTA_STALE_AFTER_MS;
 use zenith_relay_core::pricing::{PricingCatalog, PricingContext};
 use zenith_relay_core::protocol::{
-    AccountSummary, QuotaWindowUsage, RuntimeMemberAvailability, SourceSummary,
+    AccountSummary, QuotaWindowUsage, RuntimeMemberIndex, SourceSummary,
     WeeklyCapacityCoverageSummary,
 };
-use zenith_relay_core::quota::LinkedAccountQuotaEvidence;
 
 use super::super::super::{
     account_pricing_context, account_pricing_families, insert_source_pricing,
@@ -46,7 +44,7 @@ pub(super) fn project_weekly_capacity(
 
 pub(super) fn project_sources_with_pricing(
     inputs: &SnapshotInputs,
-    runtime_members: &RuntimeMemberAvailability<'_>,
+    runtime_members: &RuntimeMemberIndex<'_>,
     reference_catalog: &zenith_relay_core::model_metadata::ModelMetadataCatalog,
 ) -> (Vec<SourceSummary>, PricingContext) {
     let mut pricing = account_pricing_context(
@@ -58,6 +56,7 @@ pub(super) fn project_sources_with_pricing(
         .iter()
         .map(|source_record| {
             let observation = inputs.source_refresh.get(&source_record.id);
+            let issue = source_record.effective_catalog_issue();
             let mut summary = SourceSummary::from_stored_source(
                 source_record,
                 inputs
@@ -65,13 +64,20 @@ pub(super) fn project_sources_with_pricing(
                     .get(&source_record.id)
                     .copied()
                     .unwrap_or(false),
-                (inputs.running && source_record.enabled)
+                (inputs.host.runtime.is_some() && source_record.enabled)
                     .then(|| runtime_members.source_available(&source_record.id)),
                 Default::default(),
-                source_record.last_error.clone(),
+                // The stored last_error also mirrors a failed catalog binding.
+                // Keep that diagnostic, but don't promote it to the whole source.
+                match &issue {
+                    Some(issue) if issue.partial => None,
+                    Some(issue) => Some(issue.code.clone()),
+                    None => source_record.last_error.clone(),
+                },
                 observation.map(|refresh_observation| refresh_observation.revision),
                 Some(reference_catalog),
             );
+            summary.catalog_issue = issue;
             insert_source_pricing(
                 &mut pricing,
                 source_record,
@@ -98,7 +104,7 @@ pub(super) fn project_sources_with_pricing(
 pub(super) struct AccountProjectionContext<'a> {
     pub(super) state: &'a DesktopState,
     pub(super) inputs: &'a SnapshotInputs,
-    pub(super) runtime_members: &'a RuntimeMemberAvailability<'a>,
+    pub(super) runtime_members: &'a RuntimeMemberIndex<'a>,
     pub(super) equivalents: &'a UsageEquivalents,
     pub(super) weekly_capacity: &'a WeeklyCapacityProjection,
     pub(super) proxy_pool: &'a ProxyPool,
@@ -126,6 +132,7 @@ pub(super) fn project_account_summaries(
         &inputs.account_facts,
         snapshot_at_ms,
     );
+    let authority = state.token_authority();
     let mut summaries = inputs
         .accounts
         .iter()
@@ -133,7 +140,7 @@ pub(super) fn project_account_summaries(
             let account = &account_record.account;
             let credentials = inputs.account_facts.get(&account.id).copied().flatten();
             let runtime = runtime_members.account(&account.id);
-            if inputs.running
+            if inputs.host.runtime.is_some()
                 && account.enabled
                 && account.in_pool
                 && !account.draining
@@ -152,13 +159,10 @@ pub(super) fn project_account_summaries(
                     settings: &inputs.gateway,
                     proxy_id: proxy_pool.proxy_id_for_account(&account.id),
                     credentials,
-                    linked_quota_limit: linked_quota_limits.get(&account.id).and_then(|readers| {
-                        LinkedAccountQuotaEvidence::preferred(
-                            readers,
-                            snapshot_at_ms,
-                            QUOTA_STALE_AFTER_MS,
-                        )
-                    }),
+                    quota_readers: linked_quota_limits
+                        .get(&account.id)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
                     common_proxy_available,
                     api_equivalent: equivalents
                         .accounts
@@ -169,10 +173,16 @@ pub(super) fn project_account_summaries(
                     now_ms: snapshot_at_ms,
                     refreshing: state.quota_refresh_in_flight(&account.id)?,
                     runtime_quota_wait: runtime.is_some_and(|status| status.quota_wait),
-                    runtime_available: (inputs.running && account.in_pool)
+                    runtime_available: (inputs.host.runtime.is_some() && account.in_pool)
                         .then_some(runtime.is_some_and(|status| status.operational)),
                 },
             );
+            if let Some(diagnostics) = &mut summary.credential_diagnostics
+                && !account.auth_state.requires_fresh_login()
+                && authority.renewing_generation(&account.id) == Some(account.token_generation)
+            {
+                diagnostics.status = zenith_relay_core::protocol::CredentialStatus::Pending;
+            }
             summary.weekly_capacity_coverage = weekly_capacity.coverage.get(&account.id).cloned();
             summary.refresh_state = inputs
                 .account_refresh
@@ -190,8 +200,65 @@ pub(super) fn project_account_summaries(
 mod tests {
     use super::*;
     use crate::local_pool::commands::pricing_context;
-    use crate::local_pool::models::synthetic_responses_source;
+    use crate::local_pool::models::{ProviderSourceRecord, synthetic_responses_source};
+    use zenith_relay_core::protocol::pool_model_projection_with_pricing;
     use zenith_relay_core::{ApiModelPriceOverride, WireApi, model_metadata::ModelMetadataCatalog};
+
+    fn snapshot_inputs(sources: Vec<ProviderSourceRecord>) -> SnapshotInputs {
+        SnapshotInputs {
+            sources,
+            host: crate::local_pool::host::GatewaySnapshot {
+                lifecycle: zenith_relay_core::protocol::GatewayLifecycle::Stopped,
+                runtime: None,
+            },
+            store_lock_wait: Default::default(),
+            weekly_capacity_revision: 1,
+            gateway: Default::default(),
+            accounts: Vec::new(),
+            automations: Default::default(),
+            warnings: Vec::new(),
+            source_secret_available: BTreeMap::new(),
+            source_refresh: BTreeMap::new(),
+            account_refresh: BTreeMap::new(),
+            account_facts: Default::default(),
+        }
+    }
+
+    #[test]
+    fn partial_catalog_diagnostics_never_become_whole_source_payment_errors() {
+        let mut source = synthetic_responses_source();
+        source.last_error = Some("upstream_insufficient_balance".into());
+        source.catalog_issue = Some(zenith_relay_core::SourceCatalogIssue {
+            code: source.last_error.clone().unwrap(),
+            status: Some(429),
+            protocol: Some(WireApi::Messages),
+            partial: true,
+        });
+        let mut full = source.clone();
+        full.id = "full".into();
+        full.catalog_issue.as_mut().unwrap().partial = false;
+        let mut blocked = source.clone();
+        blocked.id = "blocked".into();
+        blocked.last_error = Some(zenith_relay_core::error_codes::SOURCE_RUNTIME_INVALID.into());
+        let mut inputs = snapshot_inputs(vec![source, full, blocked]);
+        inputs
+            .source_secret_available
+            .insert(inputs.sources[0].id.clone(), true);
+        let (summaries, _) = project_sources_with_pricing(
+            &inputs,
+            &RuntimeMemberIndex::new(&[], 0),
+            &ModelMetadataCatalog::empty(),
+        );
+        assert_eq!(summaries[0].catalog_issue, inputs.sources[0].catalog_issue);
+        assert!(summaries[0].last_error_code.is_none());
+        assert_eq!(
+            summaries[0].operational_status,
+            zenith_relay_core::protocol::OperationalStatus::Rotation
+        );
+        assert_eq!(summaries[1].last_error_code, inputs.sources[1].last_error);
+        assert!(summaries[2].catalog_issue.is_none());
+        assert_eq!(summaries[2].last_error_code, inputs.sources[2].last_error);
+    }
 
     #[test]
     fn snapshot_and_usage_use_the_same_resolved_routes_for_cache_write_pricing() {
@@ -216,23 +283,10 @@ mod tests {
             }))
             .unwrap(),
         ];
-        let inputs = SnapshotInputs {
-            sources: vec![messages, denied],
-            running: false,
-            store_lock_wait: Default::default(),
-            weekly_capacity_revision: 1,
-            gateway: Default::default(),
-            accounts: Vec::new(),
-            automations: Default::default(),
-            warnings: Vec::new(),
-            source_secret_available: BTreeMap::new(),
-            source_refresh: BTreeMap::new(),
-            account_refresh: BTreeMap::new(),
-            account_facts: Default::default(),
-        };
+        let inputs = snapshot_inputs(vec![messages, denied]);
         let reference = ModelMetadataCatalog::empty();
         let (mut summaries, context) =
-            project_sources_with_pricing(&inputs, &RuntimeMemberAvailability::new(&[]), &reference);
+            project_sources_with_pricing(&inputs, &RuntimeMemberIndex::new(&[], 0), &reference);
         assert_eq!(
             context,
             pricing_context(&BTreeMap::new(), &inputs.sources, [], &reference)
@@ -242,8 +296,14 @@ mod tests {
             Some(&[][..])
         );
         let catalog = PricingCatalog::empty();
-        for (source, expected) in summaries.iter_mut().zip([Some(0), None]) {
-            source.resolve_model_prices(&catalog, &context);
+        let projection =
+            pool_model_projection_with_pricing(&mut summaries, &[], &[], &catalog, &context);
+        assert_eq!(projection.models.len(), 1);
+        assert_eq!(
+            projection.models[0].cache_write_5m_micro_usd_per_million,
+            Some(0)
+        );
+        for (source, expected) in summaries.iter().zip([Some(0), None]) {
             let quote = source.resolved_model_prices["model-a"].quote.unwrap();
             assert_eq!(quote.cache_write_5m, expected);
             assert_eq!(quote.cache_write, Some(250_000));

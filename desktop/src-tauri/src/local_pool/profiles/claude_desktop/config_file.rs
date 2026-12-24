@@ -25,11 +25,7 @@ pub(crate) fn check_path(path: &Path) -> io::Result<()> {
 
 pub(crate) fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     check_path(path)?;
-    match crate::files::read_regular_file_bounded(path, MAX_BYTES) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    crate::files::read_optional_regular_file_bounded(path, MAX_BYTES)
 }
 
 pub(crate) fn serialize(value: &impl Serialize) -> io::Result<Vec<u8>> {

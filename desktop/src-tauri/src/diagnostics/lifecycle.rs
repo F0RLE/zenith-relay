@@ -1,7 +1,7 @@
 use super::persist;
 use super::{
-    LOGS_DIRECTORY, PANIC_HOOK_INSTALLED, SESSION_ACTIVE, SESSION_MARKER_FILE, breadcrumb,
-    record_error, record_operation,
+    PANIC_HOOK_INSTALLED, SESSION_ACTIVE, SESSION_MARKER_FILE, breadcrumb, logs_root, record_error,
+    record_operation,
 };
 use std::fs;
 use std::panic;
@@ -73,7 +73,7 @@ pub(crate) fn shutdown() {
         return;
     }
     let root = persist::root_path();
-    let marker = root.join(LOGS_DIRECTORY).join(SESSION_MARKER_FILE);
+    let marker = logs_root(&root).join(SESSION_MARKER_FILE);
     let removed = fs::symlink_metadata(&marker).is_ok_and(|metadata| {
         metadata.is_file() && !metadata.file_type().is_symlink() && fs::remove_file(&marker).is_ok()
     });

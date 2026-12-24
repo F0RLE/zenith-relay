@@ -2,14 +2,6 @@ use super::*;
 use backup::account_backups;
 use catalog_state::{LocalBackupSnapshot, local_backup_snapshot};
 
-pub fn credential_kind(
-    codex_home: &Path,
-    backup_root: &Path,
-) -> Result<Option<ProfileCredentialKind>> {
-    let _profile_guard = lock_codex_profile();
-    credential_kind_locked(codex_home, backup_root)
-}
-
 pub(crate) fn active_managed_account_id(
     codex_home: &Path,
     backup_root: &Path,

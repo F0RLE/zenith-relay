@@ -35,3 +35,19 @@
     DeleteRegKey /ifempty HKCU "Software\${MANUFACTURER}"
   ${EndIf}
 !macroend
+
+; A portable copy can own the same preference. Only remove commands that
+; belong to this installation, and leave the setting intact during updates.
+!macro NSIS_HOOK_POSTUNINSTALL
+  ${If} $UpdateMode <> 1
+    ReadRegStr $R0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Zenith Relay - Client Start"
+    StrCpy $R1 1
+    ${DoWhile} $R1 <= 7
+      ${If} $R0 == '"$INSTDIR\${MAINBINARYNAME}.exe" --watch-clients $R1'
+        DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Zenith Relay - Client Start"
+        ${ExitDo}
+      ${EndIf}
+      IntOp $R1 $R1 + 1
+    ${Loop}
+  ${EndIf}
+!macroend

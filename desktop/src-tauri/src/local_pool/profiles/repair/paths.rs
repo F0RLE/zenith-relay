@@ -1,6 +1,7 @@
 use rusqlite::Error as RusqliteError;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 pub(super) use zenith_relay_core::path_with_suffix as sibling_path;
 
 pub(super) fn canonical_child(root: &Path, path: &Path) -> Result<PathBuf, String> {

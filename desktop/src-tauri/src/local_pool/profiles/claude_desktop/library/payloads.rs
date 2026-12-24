@@ -59,8 +59,9 @@ pub(super) fn restored_metadata(
     mut meta: Value,
     record: &Recovery,
     preserve_profile: bool,
+    explicit: bool,
 ) -> Result<Vec<u8>> {
-    if meta["appliedId"] == PROFILE_ID {
+    if explicit || meta["appliedId"] == PROFILE_ID {
         if let Some(previous) = record
             .previous_applied_id
             .as_ref()

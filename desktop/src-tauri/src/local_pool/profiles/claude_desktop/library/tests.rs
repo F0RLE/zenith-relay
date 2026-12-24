@@ -1,3 +1,4 @@
+use super::restore::check_restore;
 use super::*;
 use std::fs;
 use std::path::PathBuf;
@@ -6,6 +7,7 @@ mod budgets;
 mod catalog_refresh;
 mod connections;
 mod identity;
+mod interruption;
 mod stale_recovery;
 
 struct Fixture {

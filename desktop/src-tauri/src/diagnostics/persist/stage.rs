@@ -4,7 +4,7 @@ use std::path::Path;
 
 use super::super::*;
 use super::layout::{
-    ensure_area, ensure_real_directory, regular_files_with_prefix, root_path, state,
+    ensure_area, ensure_diagnostic_directory, regular_files_with_prefix, root_path, state,
 };
 
 #[derive(Default)]
@@ -87,7 +87,7 @@ impl StageWriter {
 }
 
 pub(in crate::diagnostics) fn read_latest_stage(root: &Path) -> Option<Breadcrumb> {
-    let directory = root.join(LOGS_DIRECTORY).join(OPERATIONS_DIRECTORY);
+    let directory = logs_root(root).join(OPERATIONS_DIRECTORY);
     let mut paths = regular_files_with_prefix(&directory, LAST_STAGE_PREFIX).collect::<Vec<_>>();
     // New slots use a monotonic persisted sequence (including across restarts),
     // not wall clock time. Legacy markers remain readable during upgrades.
@@ -139,15 +139,15 @@ fn sanitize_breadcrumb(mut breadcrumb: Breadcrumb) -> Option<Breadcrumb> {
 }
 
 pub(in crate::diagnostics) fn clear_last_stages(root: &Path) {
-    let directory = root.join(LOGS_DIRECTORY).join(OPERATIONS_DIRECTORY);
+    let directory = logs_root(root).join(OPERATIONS_DIRECTORY);
     for (_, path) in regular_files_with_prefix(&directory, LAST_STAGE_PREFIX) {
         let _ = fs::remove_file(path);
     }
 }
 
 pub(in crate::diagnostics) fn begin_session_marker(root: &Path) -> Option<bool> {
-    let logs = root.join(LOGS_DIRECTORY);
-    if !ensure_real_directory(&logs) {
+    let logs = logs_root(root);
+    if !ensure_diagnostic_directory(&logs) {
         return None;
     }
     let marker = logs.join(SESSION_MARKER_FILE);

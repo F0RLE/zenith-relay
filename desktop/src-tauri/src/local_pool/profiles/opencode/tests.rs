@@ -1,13 +1,18 @@
 use super::{
-    PROVIDER_ID, ProviderSourceRecord, SourceAdapter, parse_jsonc, protocols,
+    OpenCodeTransport, PROVIDER_ID, ProviderSourceRecord, SourceAdapter, parse_jsonc, protocols,
     remove_managed_configuration, serialize_config, serialize_config_with_model_order,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use zenith_relay_core::{SourceProtocolBinding, WireApi, protocol::ModelSummary};
+use zenith_relay_core::{
+    ModelContextPolicy, SourceProtocolBinding, WireApi,
+    catalog::context_policy::ModelContextWindows, protocol::ModelSummary,
+};
 
 pub(super) fn source(bindings: Vec<SourceProtocolBinding>) -> ProviderSourceRecord {
     ProviderSourceRecord {
+        key_access: None,
+        purchase_cost_micro_usd: None,
         id: "source".into(),
         name: "Source".into(),
         enabled: true,
@@ -38,6 +43,7 @@ pub(super) fn source(bindings: Vec<SourceProtocolBinding>) -> ProviderSourceReco
         last_test_at: None,
         last_test_status: None,
         last_error: None,
+        catalog_issue: None,
     }
 }
 
@@ -78,15 +84,15 @@ pub(super) fn model(id: &str, enabled: bool) -> ModelSummary {
         catalog_input_modalities: Vec::new(),
         catalog_output_modalities: Vec::new(),
         catalog_context_limit: None,
-        context_windows: None,
-        context_policy: zenith_relay_core::ModelContextPolicy::Short,
-        context_configurable: false,
+        context: None,
         catalog_input_limit: None,
         catalog_output_limit: None,
         input_micro_usd_per_million: None,
         cached_input_micro_usd_per_million: None,
         cache_write_5m_micro_usd_per_million: None,
         cache_write_1h_micro_usd_per_million: None,
+        cache_write_30m_micro_usd_per_million: None,
+        cache_write_12h_micro_usd_per_million: None,
         cache_write_micro_usd_per_million: None,
         output_micro_usd_per_million: None,
         token_price: None,
@@ -109,12 +115,17 @@ fn parses_comments_and_trailing_commas_without_changing_strings() {
         r#"{
                 // keep this URL exactly as written
                 "url": "https://relay.example/v1//chat",
-                "models": ["one", "two",], /* trailing comma */
+                "models": ["one", "two", /* after a value
+                                            */ ],
+                "note": "Ёж \" // /* ,]",
+                "path": "C:\\", // trailing comma before closing the object
             }"#,
     )
     .unwrap();
     assert_eq!(value["url"], "https://relay.example/v1//chat");
-    assert_eq!(value["models"][1], "two");
+    assert_eq!(value["models"], json!(["one", "two"]));
+    assert_eq!(value["note"], r#"Ёж " // /* ,]"#);
+    assert_eq!(value["path"], r"C:\");
 }
 
 #[test]
@@ -125,6 +136,8 @@ fn malformed_jsonc_does_not_join_tokens_or_erase_empty_entries() {
         "{} /* unfinished comment",
         "{,}",
         "[,]",
+        "[1, /* empty entry */ ,]",
+        r#"{"limit": /* missing value */ ,}"#,
         r#"{"provider":{/* comment */,}}"#,
     ] {
         assert!(
@@ -146,6 +159,7 @@ fn keeps_prepared_catalog_order_and_excludes_disabled_models() {
         "http://127.0.0.1:14998/v1",
         "synthetic",
         &models,
+        Some(OpenCodeTransport::Auto),
     )
     .unwrap();
     assert_eq!(order, ["claude-opus-4-8", "gemini-2.5-pro"]);
@@ -166,6 +180,7 @@ fn configures_opencode_for_responses_tool_calls() {
         "http://127.0.0.1:14998/v1",
         "synthetic",
         &models,
+        Some(OpenCodeTransport::Http),
     )
     .unwrap();
     let provider = &config["providers"][PROVIDER_ID];
@@ -188,6 +203,65 @@ fn responses_models(models: &[ModelSummary]) -> Map<String, Value> {
 }
 
 #[test]
+fn custom_context_without_output_survives_messages_profile_refresh() {
+    let mut model = model("custom-model", true);
+    let route = &mut model.protocol_routes[0];
+    route.client_wire_api = WireApi::Messages;
+    route.upstream_wire_api = WireApi::Messages;
+    model.context = Some(
+        ModelContextWindows::default().settings(ModelContextPolicy::Custom { tokens: 1_000_000 }),
+    );
+    let mut config = Map::new();
+    let refresh = |config: &mut Map<String, Value>, model: &ModelSummary| {
+        protocols::apply(
+            config,
+            "http://127.0.0.1:14998/v1",
+            "synthetic",
+            std::slice::from_ref(model),
+            Some(OpenCodeTransport::Auto),
+        )
+        .unwrap();
+    };
+    refresh(&mut config, &model);
+    let provider = "zenith-relay-messages";
+    let saved = &mut config.get_mut("providers").unwrap()[provider]["models"]["custom-model"];
+    assert_eq!(saved["limit"], json!({"context":1_000_000}));
+    saved["limit"]["output"] = 4096.into();
+    let variants = json!([{
+        "id":"thinking","body":{"thinking":{"type":"enabled","budget_tokens":1024}}
+    }]);
+    saved["variants"] = variants.clone();
+    model.protocol_routes[0].token_limits.context = Some(64_000);
+    refresh(&mut config, &model);
+    let updated = &config["providers"][provider]["models"]["custom-model"];
+    assert_eq!(updated["limit"], json!({"context":64_000,"output":4096}));
+    assert_eq!(updated["variants"], variants);
+}
+
+#[test]
+fn direct_profile_emits_only_known_token_limits() {
+    use zenith_relay_core::model_metadata::ModelCapabilities;
+
+    let mut caps = ModelCapabilities {
+        input_limit: Some(24_000),
+        ..Default::default()
+    };
+    let direct = |caps: &ModelCapabilities| {
+        super::direct_model_config("partial", caps, WireApi::ChatCompletions, None).unwrap()
+    };
+    assert_eq!(direct(&caps)["limit"], json!({"input":24_000}));
+    caps.context_limit = Some(16_000);
+    assert_eq!(
+        direct(&caps)["limit"],
+        json!({"context":16_000,"input":16_000})
+    );
+    caps.context_limit = None;
+    caps.input_limit = None;
+    caps.output_limit = Some(4096);
+    assert_eq!(direct(&caps)["limit"], json!({"output":4096}));
+}
+
+#[test]
 fn configured_context_windows_bound_both_input_and_output() {
     let mut model = model("bounded-model", true);
     model.catalog_capabilities = Some(zenith_relay_core::model_metadata::ModelCapabilities {
@@ -196,8 +270,13 @@ fn configured_context_windows_bound_both_input_and_output() {
         output_limit: Some(8000),
         ..Default::default()
     });
-    model.context_configurable = true;
-    model.context_policy = zenith_relay_core::ModelContextPolicy::Custom { tokens: 1024 };
+    model.context = Some(
+        ModelContextWindows {
+            default_tokens: None,
+            maximum_tokens: Some(32_000),
+        }
+        .settings(ModelContextPolicy::Custom { tokens: 1024 }),
+    );
     let configured = responses_models(&[model]);
     assert_eq!(
         configured["bounded-model"]["limit"],
@@ -236,8 +315,12 @@ fn model_capabilities_are_shared_by_pool_and_direct_source_configs() {
     );
     assert_eq!(pooled["text-only"]["capabilities"]["tools"], true);
     assert_eq!(pooled["text-only"]["limit"]["context"], 32000);
-    models[0].context_configurable = true;
-    models[0].context_policy = zenith_relay_core::ModelContextPolicy::Custom { tokens: 16000 };
+    let reference_windows = ModelContextWindows {
+        default_tokens: None,
+        maximum_tokens: Some(32_000),
+    };
+    models[0].context =
+        Some(reference_windows.settings(ModelContextPolicy::Custom { tokens: 16000 }));
     assert_eq!(
         responses_models(&models)["text-only"]["limit"]["context"],
         16000
@@ -246,7 +329,7 @@ fn model_capabilities_are_shared_by_pool_and_direct_source_configs() {
         responses_models(&models)["text-only"]["limit"]["input"],
         16000
     );
-    models[0].context_policy = zenith_relay_core::ModelContextPolicy::Short;
+    models[0].context = Some(reference_windows.settings(ModelContextPolicy::Short));
     assert_eq!(
         responses_models(&models)["text-only"]["limit"]["context"],
         8000
@@ -255,7 +338,7 @@ fn model_capabilities_are_shared_by_pool_and_direct_source_configs() {
         responses_models(&models)["text-only"]["limit"]["input"],
         8000
     );
-    models[0].context_policy = zenith_relay_core::ModelContextPolicy::Extended;
+    models[0].context = Some(reference_windows.settings(ModelContextPolicy::Extended));
     assert_eq!(
         responses_models(&models)["text-only"]["limit"]["context"],
         32000
@@ -264,13 +347,11 @@ fn model_capabilities_are_shared_by_pool_and_direct_source_configs() {
         responses_models(&models)["text-only"]["limit"]["input"],
         24000
     );
-    models[0].context_windows = Some(
-        zenith_relay_core::catalog::context_policy::ModelContextWindows {
-            default_tokens: Some(12000),
-            maximum_tokens: Some(32000),
-        },
-    );
-    models[0].context_policy = zenith_relay_core::ModelContextPolicy::Short;
+    let published_windows = ModelContextWindows {
+        default_tokens: Some(12_000),
+        maximum_tokens: Some(32_000),
+    };
+    models[0].context = Some(published_windows.settings(ModelContextPolicy::Short));
     assert_eq!(
         responses_models(&models)["text-only"]["limit"]["context"],
         12000
@@ -279,12 +360,12 @@ fn model_capabilities_are_shared_by_pool_and_direct_source_configs() {
         responses_models(&models)["text-only"]["limit"]["input"],
         12000
     );
-    models[0].context_policy = zenith_relay_core::ModelContextPolicy::Extended;
+    models[0].context = Some(published_windows.settings(ModelContextPolicy::Extended));
     assert_eq!(
         responses_models(&models)["text-only"]["limit"]["context"],
         32000
     );
-    models[0].context_windows = Some(Default::default());
+    models[0].context = Some(ModelContextWindows::default().settings(ModelContextPolicy::Extended));
     assert!(
         responses_models(&models)["text-only"]["limit"]
             .get("context")
@@ -366,7 +447,14 @@ fn empty_catalog_replaces_stale_models_without_touching_other_providers() {
     }))
     .unwrap();
 
-    protocols::apply(&mut config, "http://127.0.0.1:14998/v1", "synthetic", &[]).unwrap();
+    protocols::apply(
+        &mut config,
+        "http://127.0.0.1:14998/v1",
+        "synthetic",
+        &[],
+        None,
+    )
+    .unwrap();
 
     assert_eq!(
         config["providers"][PROVIDER_ID]["models"],
@@ -399,6 +487,7 @@ fn reconnect_replaces_only_legacy_relay_entries() {
         url,
         "synthetic-relay",
         &[model("test-model", true)],
+        Some(OpenCodeTransport::Auto),
     )
     .unwrap();
     assert_eq!(config["provider"], json!({"foreign-legacy":foreign_legacy}));

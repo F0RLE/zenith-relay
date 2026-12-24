@@ -41,7 +41,24 @@ fn redaction_handles_escaped_json_values_and_identity_fields() {
     assert!(!text.contains("login-name@example.test"));
     assert!(!text.contains("Bearer synthetic-bearer"));
     assert!(text.contains("https://[redacted]@example.test/v1"));
-    assert!(text.contains("?state=ok&code=[redacted]#done"));
+    assert!(text.contains("?state=[redacted]&code=[redacted]#done"));
+}
+
+#[test]
+fn redaction_covers_pending_oauth_and_whole_authentication_headers() {
+    for raw in [
+        "https://example.test/?login_hint=fixture-a&state=fixture-b&code_verifier=fixture-c",
+        "https://example.test/?login%5fhint=fixture-a#access_token=fixture-b",
+        r#"{"codeVerifier":"fixture-a","filePassword":"fixture-b","state":"fixture-c"}"#,
+        "Proxy-Authorization: Basic fixture-a==",
+        "Cookie: first=fixture-a; second=fixture-b",
+        "Set-Cookie: session=fixture-a; Other=fixture-b",
+        r#"{"Proxy-Authorization":"Basic fixture-a","Cookie":"a=fixture-b; b=fixture-c"}"#,
+    ] {
+        let text = safe_text(raw, MAX_TEXT_BYTES);
+        assert!(!text.contains("fixture-"), "{text}");
+        assert!(text.contains(REDACTED));
+    }
 }
 
 #[test]
@@ -122,7 +139,7 @@ fn debug_marker_can_be_toggled_and_refuses_non_files() {
         write_debug_marker(&root, enabled).expect("save debug state");
         assert_eq!(read_debug_marker(&root).expect("read debug state"), enabled);
     }
-    let marker = root.join(LOGS_DIRECTORY).join(DEBUG_MARKER_FILE);
+    let marker = logs_root(&root).join(DEBUG_MARKER_FILE);
     fs::create_dir(&marker).expect("unsafe marker");
     assert!(read_debug_marker(&root).is_err());
     assert!(write_debug_marker(&root, true).is_err());
@@ -163,13 +180,13 @@ fn oversized_stage_is_ignored_without_hiding_a_valid_slot() {
     };
     persist::Writers::default().stage.write(&root, &value);
     let path = root
-        .join(LOGS_DIRECTORY)
+        .join("logs")
         .join(OPERATIONS_DIRECTORY)
         .join("last-stage-slot-0.json");
     fs::write(&path, vec![b' '; MAX_STAGE_BYTES + 65]).unwrap();
     assert_eq!(read_latest_stage(&root).unwrap().stage, "started");
     fs::remove_file(
-        root.join(LOGS_DIRECTORY)
+        root.join("logs")
             .join(OPERATIONS_DIRECTORY)
             .join("last-stage-slot-1.json"),
     )

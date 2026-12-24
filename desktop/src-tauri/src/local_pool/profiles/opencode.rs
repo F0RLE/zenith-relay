@@ -3,7 +3,7 @@ use crate::{
     local_pool::{
         commands,
         error::{CommandError, ErrorCode, LocalPoolError},
-        models::{CatalogRefreshClient, ProviderSourceRecord},
+        models::{CatalogRefreshClient, OpenCodeTransport, ProviderSourceRecord},
         state::DesktopState,
         store::{
             gateway_keys::{LoadedGatewayKey, ManagedGatewayKey},
@@ -114,10 +114,21 @@ pub async fn connect_opencode_to_local_gateway(
     let LoadedGatewayKey { record, secret } =
         ManagedGatewayKey::Application(Application::Opencode).ensure(&state)?;
     let models = super::streaming_pool_models(&state, runtime, &record, &secret).await?;
-    let base_url = state.store()?.gateway().client_base_url();
+    let (base_url, transport) = {
+        let store = state.store()?;
+        let gateway = store.gateway();
+        (gateway.client_base_url(), gateway.opencode_transport)
+    };
     let config_path = default_opencode_config_path();
-    let mut config_document = read_config(&config_path)?;
-    let model_order = protocols::apply(&mut config_document, &base_url, &secret, &models)?;
+    let original = read_config_bytes(&config_path)?;
+    let mut config_document = parse_config_document(original.as_deref().unwrap_or_default())?;
+    let model_order = protocols::apply(
+        &mut config_document,
+        &base_url,
+        &secret,
+        &models,
+        Some(transport),
+    )?;
     if model_order.is_empty() {
         return Err(LocalPoolError::new(
             ErrorCode::Conflict,
@@ -125,8 +136,14 @@ pub async fn connect_opencode_to_local_gateway(
         )
         .into());
     }
-    let backup_created = backup_original_config(&state, &config_path, None)?;
-    write_config_with_model_order(&config_path, &config_document, &model_order)?;
+    let backup_created = update_config(
+        &state,
+        &config_path,
+        original.as_deref(),
+        &config_document,
+        &model_order,
+        false,
+    )?;
     state.clear_client_catalog_refresh_failure(CatalogRefreshClient::OpenCode);
     Ok(OpenCodeConnectionResult {
         path: config_path.display().to_string(),
@@ -150,6 +167,9 @@ pub async fn launch_opencode_source(
         .source(&source_id)
         .cloned()
         .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "source not found"))?;
+    if source_record.expiring_grant() {
+        return Err(LocalPoolError::invalid_state("use the pool for device grants").into());
+    }
     if !source_record.enabled {
         return Err(LocalPoolError::new(
             ErrorCode::Conflict,
@@ -161,7 +181,8 @@ pub async fn launch_opencode_source(
     let secret = secret_store::load(&source_record.secret_ref)?
         .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "source secret is missing"))?;
     let config_path = default_opencode_config_path();
-    let mut config_document = read_config(&config_path)?;
+    let original = read_config_bytes(&config_path)?;
+    let mut config_document = parse_config_document(original.as_deref().unwrap_or_default())?;
     let models = protocols::apply_source(
         &mut config_document,
         &source_record,
@@ -169,10 +190,16 @@ pub async fn launch_opencode_source(
         &metadata,
         true,
     )?;
-    let backup_created = backup_original_config(&state, &config_path, None)?;
-    write_config_with_model_order(&config_path, &config_document, &models)?;
+    let backup_created = update_config(
+        &state,
+        &config_path,
+        original.as_deref(),
+        &config_document,
+        &models,
+        false,
+    )?;
     state.clear_client_catalog_refresh_failure(CatalogRefreshClient::OpenCode);
-    restart_opencode_app().await?;
+    restart_client(&state).await?;
     Ok(OpenCodeConnectionResult {
         path: config_path.display().to_string(),
         model_count: models.len(),
@@ -181,8 +208,14 @@ pub async fn launch_opencode_source(
 }
 
 #[tauri::command]
-pub async fn restart_opencode_app() -> Result<(), CommandError> {
-    tauri::async_runtime::spawn_blocking(restart_opencode)
+pub async fn restart_opencode_app(state: State<'_, DesktopState>) -> Result<(), CommandError> {
+    let _mutation = state.setup_guard().await;
+    restart_client(&state).await
+}
+
+async fn restart_client(state: &DesktopState) -> Result<(), CommandError> {
+    let state = state.clone();
+    tauri::async_runtime::spawn_blocking(move || restart_opencode(&state))
         .await
         .map_err(|_| LocalPoolError::new(ErrorCode::Io, "OpenCode launch was interrupted"))?
         .map_err(|error| {
@@ -228,5 +261,5 @@ pub(super) fn uses_application_pool_key(state: &DesktopState) -> Result<bool, Lo
         return Ok(false);
     };
     let config = read_config(&default_opencode_config_path())?;
-    Ok(refresh::owns_connection(&config, &base_url, &secret))
+    Ok(refresh::owns_connection(&config, &base_url, &secret, true))
 }

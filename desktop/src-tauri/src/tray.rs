@@ -19,6 +19,7 @@ const TRAY_ID: &str = "zenith-relay";
 
 pub struct AppState {
     allow_exit: Mutex<bool>,
+    startup_window_request: Mutex<Option<bool>>,
     opening_main_window: AtomicBool,
 }
 
@@ -33,6 +34,7 @@ impl AppState {
     pub fn new() -> Self {
         Self {
             allow_exit: Mutex::new(false),
+            startup_window_request: Mutex::new(Some(false)),
             opening_main_window: AtomicBool::new(false),
         }
     }
@@ -48,6 +50,23 @@ impl AppState {
             .lock()
             .map(|allow_exit| !*allow_exit)
             .unwrap_or(true)
+    }
+
+    // Single-instance IPC can arrive before setup finishes. A second launch
+    // must not create an empty browser profile ahead of storage migration.
+    pub(crate) fn defer_window_during_startup(&self) -> bool {
+        let mut pending = zenith_relay_core::poison::mutex(&self.startup_window_request);
+        if let Some(requested) = pending.as_mut() {
+            *requested = true;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn finish_startup(&self) -> bool {
+        zenith_relay_core::poison::mutex(&self.startup_window_request)
+            .take()
+            .unwrap_or(false)
     }
 
     fn try_start_main_window_open(&self) -> bool {
@@ -98,6 +117,8 @@ pub fn build_tray(app: &AppHandle, _state: &State<'_, AppState>) -> tauri::Resul
             }
             "quit" => {
                 app.state::<AppState>().request_exit();
+                #[cfg(windows)]
+                crate::launcher::client_start::on_quit();
                 app.exit(0);
             }
             _ => {}
@@ -237,14 +258,19 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow<tauri:
         .iter()
         .find(|window| window.label == MAIN_WINDOW_LABEL)
         .ok_or_else(|| std::io::Error::other("main window configuration is missing"))?;
-    let webview_data = crate::platform::webview_data_dir(app).map_err(std::io::Error::other)?;
-    let builder = WebviewWindowBuilder::from_config(app, window_config)?
-        .data_directory(webview_data)
-        .visible(false);
-    #[cfg(windows)]
+    let builder = WebviewWindowBuilder::from_config(app, window_config)?.visible(false);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder
+        .data_directory(crate::platform::webview_data_dir(app).map_err(std::io::Error::other)?);
+    // WKWebView's default website data store is not selected by data_directory.
+    // A development window must not borrow release cookies or display snapshots.
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    let builder = builder.incognito(true);
     let builder = builder.on_page_load(|_, payload| {
         if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+            #[cfg(windows)]
             crate::local_pool::commands::oauth::close_embedded_sign_in();
+            crate::launcher::hosted_device::admin_window::discard();
         }
     });
     #[cfg(target_os = "macos")]
@@ -265,15 +291,21 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow<tauri:
     Ok(window)
 }
 
-/// Releases the primary WebView when Relay moves to the tray. The native
-/// process, tray, and local pool keep running. The next open creates a new
-/// window; a failed destroy still hides the current one instead of exiting.
+/// Releases the primary WebView when Relay moves to the tray, unless an
+/// open sign-in still needs the renderer.
 pub fn close_main_window(app: &AppHandle) {
-    #[cfg(windows)]
-    crate::local_pool::commands::oauth::close_embedded_sign_in();
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL)
-        && window.destroy().is_err()
-    {
+    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return;
+    };
+    if crate::launcher::hosted_device::admin_window::is_open() {
+        let _ = window.hide();
+        return;
+    }
+    if crate::local_pool::commands::oauth::has_sign_in_window() {
+        let _ = window.hide();
+        return;
+    }
+    if window.destroy().is_err() {
         let _ = window.hide();
     }
 }
@@ -290,6 +322,17 @@ mod tests {
     fn tray_toggle_label_tracks_pool_state() {
         assert_eq!(toggle_text(true), "Stop pool");
         assert_eq!(toggle_text(false), "Start pool");
+    }
+
+    #[test]
+    fn second_launch_waits_for_storage_and_wakes_a_tray_only_start_once() {
+        let state = AppState::new();
+        assert!(state.defer_window_during_startup());
+        assert!(state.defer_window_during_startup());
+        assert!(state.finish_startup());
+        assert!(!state.defer_window_during_startup());
+        assert!(!state.finish_startup());
+        assert!(!AppState::new().finish_startup());
     }
 
     #[test]

@@ -2,9 +2,11 @@ use super::*;
 use crate::local_pool::{
     accounts::records::AccountPoolMembership,
     error::Result as LocalResult,
+    models::ProviderSourceRecord,
     store::{LocalPoolStore, PoolMembershipPatch},
 };
 use std::collections::BTreeSet;
+use zenith_relay_core::SourceProtocolResolution;
 use zenith_relay_core::accounts::management::{
     MembershipError, PoolMembershipEvidence, validate_pool_membership,
 };
@@ -23,28 +25,36 @@ pub(in crate::local_pool) async fn apply_local_pool_membership(
 ) -> CommandResult<MembershipUpdate> {
     let account_ids = input.account_ids.into_iter().collect::<BTreeSet<_>>();
     let source_ids = input.source_ids.into_iter().collect::<BTreeSet<_>>();
-    let mut previous = {
+    let runtime = state.gateway.runtime().await;
+    let offline_catalog = (runtime.is_none() && input.in_pool && !source_ids.is_empty())
+        .then(|| state.model_metadata_catalog());
+    let (accounts, mut previous) = {
         let store = state.store()?;
-        validate_membership(&store, &account_ids, &source_ids, input.in_pool)?;
-        PoolMembershipPatch {
-            accounts: store
-                .accounts()
-                .iter()
-                .filter(|account| account_ids.contains(&account.account.id))
-                .map(|account| {
-                    (
-                        account.account.id.clone(),
-                        AccountPoolMembership::from_record(account),
-                    )
-                })
-                .collect(),
+        validate_membership(&store, &account_ids, &source_ids, input.in_pool, |source| {
+            if let Some(runtime) = &runtime {
+                runtime.has_configured_source_route(&source.id)
+            } else {
+                source
+                    .resolved_supports_any(offline_catalog.as_deref())
+                    .unwrap_or(false)
+            }
+        })?;
+        let accounts = store
+            .accounts()
+            .iter()
+            .filter(|account| account_ids.contains(&account.account.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let previous = PoolMembershipPatch {
+            accounts: Default::default(),
             sources: store
                 .sources()
                 .iter()
                 .filter(|source| source_ids.contains(&source.id) && source.in_pool != input.in_pool)
                 .map(|source| (source.id.clone(), source.in_pool))
                 .collect(),
-        }
+        };
+        (accounts, previous)
     };
     let mut target = PoolMembershipPatch {
         sources: previous
@@ -55,25 +65,25 @@ pub(in crate::local_pool) async fn apply_local_pool_membership(
         ..Default::default()
     };
     let mut model_refresh_account_ids = Vec::new();
-    for (id, saved) in &previous.accounts {
-        let membership = AccountPoolMembership::requested(id, input.in_pool)?;
-        if membership != *saved {
+    // Keep the store mutex out of keyring I/O. The setup guard fences edits.
+    for account in accounts {
+        let id = &account.account.id;
+        let saved = AccountPoolMembership::from_record(&account);
+        let membership = AccountPoolMembership::requested(&account, input.in_pool)?;
+        if membership != saved {
             target.accounts.insert(id.clone(), membership);
             if input.in_pool && !saved.in_pool {
                 model_refresh_account_ids.push(id.clone());
             }
+            previous.accounts.insert(id.clone(), saved);
         }
     }
-    previous
-        .accounts
-        .retain(|id, _| target.accounts.contains_key(id));
     if target.accounts.is_empty() && target.sources.is_empty() {
         return Ok(MembershipUpdate::default());
     }
 
     let fenced_accounts = target.accounts.keys().cloned().collect::<Vec<_>>();
     let fenced_sources = target.sources.keys().cloned().collect::<Vec<_>>();
-    let runtime = state.gateway.runtime().await;
     let _dispatch_fences =
         fence_runtime_candidates(runtime.as_deref(), &fenced_accounts, &fenced_sources);
     state.store()?.write_pool_membership(&target)?;
@@ -87,7 +97,7 @@ pub(in crate::local_pool) async fn apply_local_pool_membership(
                 .all(|account| {
                     runtime.update_account_policy(
                         &account.account.id,
-                        runtime_account_policy(account, now_ms),
+                        runtime_account_policy(state, account, now_ms),
                     )
                 })
         });
@@ -111,6 +121,7 @@ fn validate_membership(
     account_ids: &BTreeSet<String>,
     source_ids: &BTreeSet<String>,
     in_pool: bool,
+    has_route: impl Fn(&ProviderSourceRecord) -> bool,
 ) -> LocalResult<()> {
     let known_sources = store
         .sources()
@@ -121,7 +132,7 @@ fn validate_membership(
         .sources()
         .iter()
         .filter(|source| in_pool && source_ids.contains(&source.id))
-        .filter(|source| source.supports_any_wire_api().unwrap_or(false))
+        .filter(|source| has_route(source))
         .map(|source| source.id.as_str())
         .collect::<Vec<_>>();
     let settings = store.gateway();
@@ -159,6 +170,9 @@ fn validate_membership(
         LocalPoolError::new(code, message)
     })?;
 
+    if in_pool && !source_ids.is_empty() {
+        crate::local_pool::source_connection::grant::check_membership(store, source_ids)?;
+    }
     if in_pool
         && let Some(account) = store.accounts().iter().find(|account| {
             account_ids.contains(&account.account.id) && !account.has_pool_models(settings)

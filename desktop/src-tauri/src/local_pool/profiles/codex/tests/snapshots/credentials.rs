@@ -48,8 +48,7 @@ fn keyring_snapshot_captures_selected_login_and_restores_without_fallback_file()
         )
         .unwrap();
         account_ops::restore_snapshot_with_keyring(
-            &home,
-            &backups,
+            ProfileSwitch::new(&home, &backups),
             &saved,
             None,
             None,
@@ -107,8 +106,7 @@ fn native_credentials_roll_back_when_later_binding_cleanup_fails() {
     };
     assert!(
         account_ops::restore_snapshot_with_keyring(
-            &home,
-            &backups,
+            ProfileSwitch::new(&home, &backups),
             &saved,
             None,
             None,
@@ -142,8 +140,7 @@ fn file_restore_does_not_overwrite_other_native_credentials() {
         auth: Some(SAVED.into()),
     };
     account_ops::restore_snapshot_with_keyring(
-        &home,
-        &backups,
+        ProfileSwitch::new(&home, &backups),
         &saved,
         None,
         None,

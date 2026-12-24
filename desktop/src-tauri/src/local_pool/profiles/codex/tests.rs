@@ -4,6 +4,7 @@ use std::{collections::HashMap, path::PathBuf, sync::Mutex};
 mod binding_safety;
 mod bindings;
 mod context;
+mod current_login;
 mod direct_capabilities;
 mod installed_wire;
 mod memory_model;

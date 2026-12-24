@@ -21,7 +21,7 @@ pub(super) fn provider_with_models(
 }
 
 /// Refresh Relay-owned endpoint and catalog fields while preserving user options.
-pub(super) fn merge_provider(previous_provider: Option<&Value>, mut generated: Value) -> Value {
+fn merge_provider(id: &str, previous_provider: Option<&Value>, mut generated: Value) -> Value {
     if let Some(previous_fields) = previous_provider.and_then(Value::as_object) {
         for (field_name, field_value) in previous_fields {
             if !matches!(field_name.as_str(), "package" | "settings" | "models") {
@@ -30,9 +30,21 @@ pub(super) fn merge_provider(previous_provider: Option<&Value>, mut generated: V
         }
         if let Some(saved_settings) = previous_fields.get("settings").and_then(Value::as_object) {
             for (option_name, option_value) in saved_settings {
-                if !matches!(option_name.as_str(), "baseURL" | "apiKey") {
-                    generated["settings"][option_name] = option_value.clone();
+                // A pool transport must not override a new selection or follow
+                // the reserved provider ID to a direct source.
+                if id == PROVIDER_ID
+                    && option_name == "transport"
+                    && (previous_fields.get("package") != generated.get("package")
+                        || saved_settings.get("baseURL") != generated["settings"].get("baseURL")
+                        || saved_settings.get("apiKey") != generated["settings"].get("apiKey"))
+                {
+                    continue;
                 }
+                generated["settings"]
+                    .as_object_mut()
+                    .unwrap()
+                    .entry(option_name)
+                    .or_insert_with(|| option_value.clone());
             }
         }
         if let Some(saved_models) = previous_fields.get("models").and_then(Value::as_object) {
@@ -164,7 +176,7 @@ pub(super) fn merge_groups(
         previous.insert("models".into(), Value::Object(previous_models));
         providers.insert(
             id.into(),
-            merge_provider(Some(&Value::Object(previous)), generated_provider),
+            merge_provider(id, Some(&Value::Object(previous)), generated_provider),
         );
     }
     remove_managed_providers(config, LEGACY_PROVIDERS_KEY);

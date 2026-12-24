@@ -2,7 +2,6 @@ use super::*;
 
 mod support;
 use support::activate_account_profile;
-pub(super) use support::set_runtime_pool_interface_reserve;
 
 #[tauri::command]
 pub async fn stop_managed_codex_profile(
@@ -26,7 +25,7 @@ pub async fn launch_managed_codex_profile(
         |catalog_refresh_result| {
             super::super::record_catalog_refresh_result(&state, catalog_refresh_result)
         },
-        launch_codex_with_profile,
+        || launch_codex_with_profile(&state),
     )
     .await
 }
@@ -51,7 +50,11 @@ pub async fn launch_codex_source(
         .source(&source_id)
         .cloned()
         .ok_or_else(|| LocalPoolError::new(ErrorCode::NotFound, "source not found"))?;
-    let catalog_input = DirectCodexCatalog::from_source(&source_record)?;
+    if source_record.expiring_grant() {
+        return Err(LocalPoolError::invalid_state("use the pool for device grants").into());
+    }
+    let catalog_input =
+        DirectCodexCatalog::from_source(&source_record, &state.model_metadata_catalog())?;
     let api_key = load_direct_source_api_key(
         &source_record.base_url,
         &source_record.secret_ref,
@@ -71,14 +74,15 @@ pub async fn launch_codex_source(
         codex::GatewayAttachOptions {
             catalog,
             bound_oauth: None,
+            current_login: None,
             supports_websockets: true,
         },
     )
     .map(|binding| ProfileActivation { binding });
-    let activation_result =
-        restart_codex_after_failed_change(stopped, attach_result, launch_codex_with_profile);
+    let activation_result = restart_codex_after_failed_change(stopped, attach_result, || {
+        launch_codex_with_profile(&state)
+    });
     if activation_result.is_ok() {
-        set_runtime_pool_interface_reserve(&state, None, 0).await;
         state.record_catalog_refresh_result(None);
     }
     activation_result
@@ -105,7 +109,9 @@ pub async fn create_codex_profile_snapshot(
     let snapshot_create_result =
         snapshots::create(&default_codex_home(), &state.profile_backup_root(), &name)
             .map_err(Into::into);
-    restart_codex_after_restore(stopped, snapshot_create_result, launch_codex_with_profile)
+    restart_codex_after_restore(stopped, snapshot_create_result, || {
+        launch_codex_with_profile(&state)
+    })
 }
 
 #[tauri::command]
@@ -122,7 +128,9 @@ pub async fn restore_full_codex_profile_snapshot(
         (&state.transient_root(), &state.history_repair_backup_root()),
     )
     .map_err(Into::into);
-    restart_codex_after_restore(stopped, snapshot_restore_result, launch_codex_with_profile)
+    restart_codex_after_restore(stopped, snapshot_restore_result, || {
+        launch_codex_with_profile(&state)
+    })
 }
 
 #[tauri::command]
@@ -169,18 +177,17 @@ pub(crate) async fn restore_managed_profiles_before_reset(
         }
         for binding in bindings {
             let profile = Path::new(&binding.profile_dir);
-            let history_backup =
-                synchronize_history_for_command(state, profile, CodexHistoryProvider::ChatGpt)?;
-            let restored = codex::restore(profile, &backup_root).map_err(Into::into);
-            rollback_history_on_error(state, history_backup.as_deref(), restored)?;
+            codex::restore(profile_switch(
+                state,
+                profile,
+                &backup_root,
+                TargetProvider::Openai,
+            ))?;
         }
         Ok(())
     }
     .await;
-    let restart_result =
-        restart_codex_after_restore(stopped, restore_all_result, launch_codex_with_profile);
-    if restart_result.is_ok() {
-        set_runtime_pool_interface_reserve(state, None, 0).await;
-    }
-    restart_result
+    restart_codex_after_restore(stopped, restore_all_result, || {
+        launch_codex_with_profile(state)
+    })
 }

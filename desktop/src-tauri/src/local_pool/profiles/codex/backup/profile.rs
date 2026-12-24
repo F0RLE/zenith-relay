@@ -21,6 +21,17 @@ pub(in crate::local_pool::profiles::codex) fn serialize_backup(
     super::serialize_pretty(backup)
 }
 
+pub(in crate::local_pool::profiles::codex) fn replace_backup_if_unchanged(
+    path: &Path,
+    snapshot: &mut Option<Vec<u8>>,
+    backup: &ProfileBackup,
+) -> Result<()> {
+    let updated = serialize_backup(backup)?;
+    replace_if_unchanged(path, snapshot, &updated)?;
+    *snapshot = Some(updated.into_bytes());
+    Ok(())
+}
+
 pub(in crate::local_pool::profiles::codex) fn rollback_backup(
     created: bool,
     backup_path: &Path,

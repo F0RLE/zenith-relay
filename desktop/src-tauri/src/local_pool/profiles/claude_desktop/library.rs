@@ -1,6 +1,7 @@
 use super::config_file;
 use crate::files::stage_private_write;
 use crate::local_pool::error::{ErrorCode, LocalPoolError, Result};
+use crate::local_pool::profiles::journal::FileBatch;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -13,10 +14,12 @@ use std::{
 const PROFILE_ID: &str = "d8e70c16-32ea-47c8-923a-6c1a7cf195d4";
 
 mod payloads;
+mod restore;
 mod snapshot;
 use payloads::{
     attached_metadata, attached_profile, profile_is_current, restored_metadata, serialize,
 };
+pub(super) use restore::{prepare_restore, restore};
 pub(super) use snapshot::create as create_snapshot;
 
 #[derive(Deserialize, Serialize)]
@@ -42,6 +45,7 @@ pub(super) struct LibraryStatus {
     pub model_count: usize,
     pub has_recovery: bool,
     pub snapshot_name: Option<String>,
+    pub snapshot_has_profile: Option<bool>,
     pub created_at_ms: Option<u64>,
 }
 
@@ -167,8 +171,12 @@ fn safe_id(id: &str) -> bool {
 }
 
 fn recovery(path: &Path, library: &Path) -> Result<Option<Recovery>> {
-    let value: Option<Recovery> = read(path)?
-        .map(|bytes| zenith_relay_core::bounded_json::from_slice(&bytes).map_err(|_| invalid()))
+    decode_recovery(read(path)?.as_deref(), library)
+}
+
+fn decode_recovery(bytes: Option<&[u8]>, library: &Path) -> Result<Option<Recovery>> {
+    let value: Option<Recovery> = bytes
+        .map(|bytes| zenith_relay_core::bounded_json::from_slice(bytes).map_err(|_| invalid()))
         .transpose()?;
     if value.as_ref().is_some_and(|record| {
         record.profile_id != PROFILE_ID
@@ -380,6 +388,9 @@ pub(super) fn inspect(library: &Path, recovery_path: &Path) -> Result<LibrarySta
             && meta["appliedId"] == PROFILE_ID,
         model_count,
         has_recovery: record.is_some(),
+        snapshot_has_profile: record
+            .as_ref()
+            .map(|record| record.previous_applied_id.is_some()),
         snapshot_name: record
             .as_ref()
             .and_then(|record| record.snapshot_name.clone()),
@@ -422,7 +433,8 @@ pub(super) fn apply(
     let original_meta = read(&meta_path)?;
     let original_profile = read(&profile_path)?;
     let meta = metadata(original_meta.as_deref())?;
-    let existing = recovery(recovery_path, library)?;
+    let original_record = read(recovery_path)?;
+    let existing = decode_recovery(original_record.as_deref(), library)?;
     let created = existing.is_none();
     if !select
         && (meta["appliedId"] != PROFILE_ID
@@ -473,22 +485,39 @@ pub(super) fn apply(
     record.profile_hashes.push(hash(&bytes));
     record.pending = false;
     let metadata_bytes = attached_metadata(meta, select)?;
-    write(recovery_path, &serialize(&record)?)?;
-    if read(&meta_path)? != original_meta || read(&profile_path)? != original_profile {
-        return Err(changed());
-    }
-    write(&profile_path, &bytes)?;
-    if read(&meta_path)? != original_meta
-        || read(&profile_path)?.as_deref() != Some(bytes.as_slice())
-    {
-        return Err(changed());
-    }
-    write(&meta_path, &metadata_bytes)?;
-    let status = inspect(library, recovery_path)?;
-    if !status.configured {
-        return Err(invalid());
-    }
-    Ok(created)
+    let root = recovery_path.parent().ok_or_else(invalid)?;
+    FileBatch::run(root, |batch| {
+        batch.write(
+            recovery_path,
+            config_file::MAX_BYTES,
+            original_record.as_deref(),
+            Some(&serialize(&record)?),
+        )?;
+        if read(&meta_path)? != original_meta || read(&profile_path)? != original_profile {
+            return Err(changed());
+        }
+        batch.write(
+            &profile_path,
+            config_file::MAX_BYTES,
+            original_profile.as_deref(),
+            Some(&bytes),
+        )?;
+        if read(&meta_path)? != original_meta
+            || read(&profile_path)?.as_deref() != Some(bytes.as_slice())
+        {
+            return Err(changed());
+        }
+        batch.write(
+            &meta_path,
+            config_file::MAX_BYTES,
+            original_meta.as_deref(),
+            Some(&metadata_bytes),
+        )?;
+        if !inspect(library, recovery_path)?.configured {
+            return Err(invalid());
+        }
+        Ok(created)
+    })
 }
 
 fn preserve_restored_profile(record: &Recovery, meta: &Value, profile: Option<&[u8]>) -> bool {
@@ -496,53 +525,6 @@ fn preserve_restored_profile(record: &Recovery, meta: &Value, profile: Option<&[
         || has_connection_settings(profile)
         || !owns_profile(record, profile)
         || (has_entry(meta, PROFILE_ID) && !owns_entry(meta, PROFILE_ID))
-}
-
-// Validate before shutting down. Pending snapshots never changed the client,
-// so consuming them needs no process lifecycle operation.
-pub(super) fn check_restore(library: &Path, recovery_path: &Path) -> Result<bool> {
-    let Some(record) = recovery(recovery_path, library)? else {
-        return Ok(false);
-    };
-    if record.pending {
-        return Ok(false);
-    }
-    let meta = metadata(read(&library.join("_meta.json"))?.as_deref())?;
-    let profile = read(&library.join(format!("{PROFILE_ID}.json")))?;
-    let preserve = preserve_restored_profile(&record, &meta, profile.as_deref());
-    restored_metadata(meta, &record, preserve)?;
-    Ok(true)
-}
-
-pub(super) fn restore(library: &Path, recovery_path: &Path) -> Result<bool> {
-    let Some(record) = recovery(recovery_path, library)? else {
-        return Ok(false);
-    };
-    if record.pending {
-        // No client state was written by this snapshot, even if the user has
-        // since edited or selected a profile outside Relay.
-        crate::files::remove_regular_file(recovery_path).map_err(|()| io_error("remove"))?;
-        return Ok(true);
-    }
-    let meta_path = library.join("_meta.json");
-    let profile_path = library.join(format!("{PROFILE_ID}.json"));
-    let original_meta = read(&meta_path)?;
-    let profile = read(&profile_path)?;
-    let meta = metadata(original_meta.as_deref())?;
-    let preserve = preserve_restored_profile(&record, &meta, profile.as_deref());
-    let metadata_bytes = restored_metadata(meta, &record, preserve)?;
-    if read(&meta_path)? != original_meta || read(&profile_path)? != profile {
-        return Err(changed());
-    }
-    write(&meta_path, &metadata_bytes)?;
-    if !preserve {
-        if read(&profile_path)? != profile {
-            return Err(changed());
-        }
-        crate::files::remove_regular_file(&profile_path).map_err(|()| io_error("remove"))?;
-    }
-    crate::files::remove_regular_file(recovery_path).map_err(|()| io_error("remove"))?;
-    Ok(true)
 }
 
 #[cfg(test)]

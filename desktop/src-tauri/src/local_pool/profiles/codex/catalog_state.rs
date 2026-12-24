@@ -156,9 +156,7 @@ impl LocalBackupSnapshot {
         } else {
             return Err(profile_restore_blocked());
         }
-        let updated = serialize_backup(&self.backup)?;
-        replace_if_unchanged(&self.path, &self.bytes, &updated)?;
-        self.bytes = Some(updated.into_bytes());
+        replace_backup_if_unchanged(&self.path, &mut self.bytes, &self.backup)?;
         // Recheck ownership after committing recovery metadata.
         self.catalog_bytes = read_optional_bytes(&self.catalog_path)?;
         self.catalog_ownership = managed_catalog_ownership(
@@ -220,7 +218,23 @@ pub(super) fn local_backup_snapshot(
         Some("invalid managed key fingerprint")
     } else if backup.managed_base_url.trim().is_empty() {
         Some("missing managed gateway address")
-    } else if !oauth_metadata_valid {
+    } else if !oauth_metadata_valid
+        || backup
+            .current_login_hash
+            .as_ref()
+            .is_some_and(|hash| hash.len() != 64 || backup.bound_oauth_account_id.is_some())
+        || backup
+            .matching_import_id
+            .as_ref()
+            .is_some_and(|id| id.trim().is_empty() || backup.current_login_hash.is_none())
+        || backup.voice_binding.as_ref().is_some_and(|id| {
+            uuid::Uuid::try_parse(id).is_err()
+                || backup.managed_key_id
+                    != crate::launcher::settings::Application::Chatgpt.pool_key_id()
+                || (backup.current_login_hash.is_none()
+                    && backup.managed_oauth_access_hash.is_none())
+        })
+    {
         Some("invalid OAuth ownership metadata")
     } else {
         match catalog_ownership {
@@ -271,32 +285,15 @@ fn migrate_legacy_managed_catalog_metadata(
     backup.managed_model_catalog_path = Some(portable_path_string(catalog_path));
     backup.managed_model_catalog_hash = Some(bytes_hash(catalog_bytes));
     if backup.previous_model_catalog_json.is_none() {
-        let config_path = codex_home.join(CONFIG_FILE);
-        let current_catalog = read_optional_bytes(&config_path)
+        backup.previous_model_catalog_json = configured_model_catalog_path(codex_home)
             .ok()
             .flatten()
-            .and_then(|config_bytes| {
-                snapshot_text(&Some(config_bytes), &config_path)
-                    .ok()
-                    .flatten()
-                    .map(str::to_owned)
-            })
-            .and_then(|config_text| parse_config(&config_text).ok())
-            .and_then(|document| root_model_catalog_json(&document));
-        if current_catalog
-            .as_deref()
-            .is_some_and(|configured_catalog_path| {
+            .filter(|configured_catalog_path| {
                 !configured_catalog_matches_path(codex_home, configured_catalog_path, catalog_path)
-            })
-        {
-            backup.previous_model_catalog_json = current_catalog;
-        }
+            });
     }
 
-    let updated = serialize_backup(backup)?;
-    replace_if_unchanged(backup_path, backup_bytes, &updated)?;
-    *backup_bytes = Some(updated.into_bytes());
-    Ok(())
+    replace_backup_if_unchanged(backup_path, backup_bytes, backup)
 }
 
 fn configured_catalog_matches_path(codex_home: &Path, configured: &str, expected: &Path) -> bool {
@@ -330,13 +327,7 @@ fn migrate_missing_managed_catalog_for_restore(
         return Ok(());
     }
 
-    let config_path = codex_home.join(CONFIG_FILE);
-    let config_bytes = read_optional_bytes(&config_path)?;
-    let configured_catalog = snapshot_text(&config_bytes, &config_path)?
-        .map(parse_config)
-        .transpose()?
-        .and_then(|document| root_model_catalog_json(&document));
-    if !configured_catalog
+    if !configured_model_catalog_path(codex_home)?
         .as_deref()
         .is_some_and(|configured_catalog_path| {
             configured_catalog_matches_path(codex_home, configured_catalog_path, catalog_path)
@@ -346,10 +337,7 @@ fn migrate_missing_managed_catalog_for_restore(
     }
 
     backup.restore_pending = true;
-    let updated = serialize_backup(backup)?;
-    replace_if_unchanged(backup_path, backup_bytes, &updated)?;
-    *backup_bytes = Some(updated.into_bytes());
-    Ok(())
+    replace_backup_if_unchanged(backup_path, backup_bytes, backup)
 }
 
 fn is_relay_managed_model_catalog(catalog_bytes: &[u8]) -> bool {

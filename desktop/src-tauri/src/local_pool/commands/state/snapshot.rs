@@ -4,14 +4,13 @@ use crate::local_pool::{
     state::{DesktopState, SnapshotInputs},
 };
 use crate::platform;
-use std::sync::Arc;
 use zenith_relay_core::protocol::{
     DesktopCapabilities, GatewaySummary, ModelDisplayProjection, PoolModelConfigurationInput,
-    PoolModelProjection, RuntimeMemberAvailability, RuntimeStateSnapshot, apply_model_metadata,
+    PoolModelProjection, RuntimeMemberIndex, RuntimeStateSnapshot,
     apply_pool_model_configuration_with_context, pool_candidate_count,
     pool_model_projection_with_pricing,
 };
-use zenith_relay_core::{GatewayRuntime, PricingMetadata, unix_time_ms};
+use zenith_relay_core::{PricingMetadata, unix_time_ms};
 
 mod members;
 #[cfg(test)]
@@ -55,14 +54,13 @@ async fn build_runtime_state(
     worker::run(permit, move || {
         timing.mark("worker_dispatch");
         // Store/credential mutex waits belong to the same bounded worker as
-        // projection, not the async command executor. Read inputs before the
-        // runtime handle, preserving the snapshot's existing capture order.
-        let inputs = tauri::async_runtime::block_on(state.snapshot_inputs())?;
+        // projection, not the async command executor.
+        let inputs = tauri::async_runtime::block_on(
+            state.snapshot_inputs_with_stages(timing.input_stages()),
+        )?;
         timing.mark("inputs");
         timing.record_store_lock_wait(inputs.store_lock_wait);
-        let runtime = tauri::async_runtime::block_on(state.gateway.runtime());
-        timing.mark("runtime");
-        project_local_runtime_state(&state, inputs, runtime, timing, streaming)
+        project_local_runtime_state(&state, inputs, timing, streaming)
     })
     .await
 }
@@ -70,20 +68,14 @@ async fn build_runtime_state(
 fn project_local_runtime_state(
     state: &DesktopState,
     mut inputs: SnapshotInputs,
-    runtime: Option<Arc<GatewayRuntime>>,
     mut timing: timing::SnapshotTiming,
     streaming: bool,
 ) -> Result<RuntimeStateSnapshot, CommandError> {
-    let running = inputs.running;
-    let routing_order = runtime
-        .as_ref()
-        .map(|runtime| {
-            runtime.candidate_runtime_order_for_key(super::super::pool::SYSTEM_GATEWAY_KEY_ID)
-        })
-        .unwrap_or_default();
-    let runtime_members = RuntimeMemberAvailability::new(&routing_order);
-    timing.mark("routing");
+    let runtime = inputs.host.runtime.as_deref();
+    let (routing_order, queued) = super::rotation_activity(runtime);
     let snapshot_at_ms = unix_time_ms();
+    let runtime_members = RuntimeMemberIndex::new(&routing_order, snapshot_at_ms);
+    timing.mark("routing");
     let catalog = state.pricing_catalog();
     let model_metadata = state.model_metadata_catalog();
     let (mut source_summaries, pricing) =
@@ -107,9 +99,8 @@ fn project_local_runtime_state(
             .get(&source.id)
             .copied()
             .unwrap_or_default();
-        source.resolve_model_prices(&catalog, &pricing);
     }
-    timing.mark("source_prices");
+    timing.mark("member_context");
     let mut warnings = std::mem::take(&mut inputs.warnings);
     let mut account_summaries = project_account_summaries(
         AccountProjectionContext {
@@ -129,14 +120,15 @@ fn project_local_runtime_state(
         mut models,
         pricing_source,
     } = pool_model_projection_with_pricing(
-        &source_summaries,
+        &mut source_summaries,
         &account_summaries,
         &inputs.gateway.hidden_models,
         &catalog,
         &pricing,
     );
-    timing.mark("pool_models");
-    apply_model_metadata(&mut models, &model_metadata);
+    timing.mark("model_prices");
+    let mut display_projection = ModelDisplayProjection::new(&model_metadata);
+    display_projection.apply_metadata(&mut models);
     apply_pool_model_configuration_with_context(
         &mut models,
         PoolModelConfigurationInput {
@@ -145,13 +137,13 @@ fn project_local_runtime_state(
             model_price_overrides: &inputs.gateway.model_price_overrides,
             model_reasoning_allowed_levels: &inputs.gateway.model_reasoning_allowed_levels,
             model_context_policies: &inputs.gateway.model_context_policies,
+            profiles: Some((&inputs.gateway.model_profiles, &model_metadata)),
             model_service_tier_overrides: &inputs.gateway.model_service_tier_overrides,
-            runtime: runtime.as_deref(),
+            runtime,
             streaming_only: streaming,
         },
     );
     timing.mark("model_configuration");
-    let mut display_projection = ModelDisplayProjection::new(&model_metadata);
     display_projection.apply_model_order(&mut models, &inputs.gateway.model_display_order);
     timing.mark("display_order");
     display_projection.apply_member_order(
@@ -185,7 +177,8 @@ fn project_local_runtime_state(
         &source_summaries,
         &account_summaries,
     );
-    let mut pool_rotation = projection.view(&routing_order, snapshot_at_ms);
+    let mut pool_rotation = projection.view(&runtime_members);
+    pool_rotation.queued_requests = queued;
     {
         let mut cached = state.pool_rotation_projection.lock().map_err(|_| {
             crate::local_pool::error::LocalPoolError::invalid_state(
@@ -208,7 +201,8 @@ fn project_local_runtime_state(
             tool_policy: inputs.gateway.tool_policy.clone(),
             pool_routing: Some(pool_routing),
             pool_rotation,
-            running,
+            running: runtime.is_some(),
+            lifecycle: Some(inputs.host.lifecycle),
             base_url,
             candidate_count,
             visible_model_ids,
@@ -220,20 +214,14 @@ fn project_local_runtime_state(
                 &account_summaries,
                 &inputs.gateway.model_display_order,
             ),
+            account_sale_discounts: inputs.gateway.account_sale_discounts.clone(),
             common_proxy_configured: inputs.gateway.common_proxy_configured,
             common_proxy_available,
             common_proxy_id,
             account_proxy_required: inputs.gateway.account_proxy_required,
             quota_request_timeout_seconds: inputs.gateway.quota_request_timeout_seconds,
-            chatgpt_interface_quota_reserve_basis_points: Some(
-                inputs.gateway.chatgpt_interface_quota_reserve_basis_points,
-            ),
-            codex_background_tasks_enabled: inputs.gateway.codex_background_tasks_enabled,
-            codex_memory_extraction_enabled: inputs.gateway.codex_memory_extraction_enabled,
-            codex_memory_consolidation_enabled: inputs.gateway.codex_memory_consolidation_enabled,
-            codex_websockets_enabled: inputs.gateway.codex_websockets_enabled,
+            request_policy: inputs.gateway.request_policy,
             chatgpt_retry_until_available: inputs.gateway.chatgpt_retry_until_available,
-            block_degraded_routes_enabled: inputs.gateway.block_degraded_routes_enabled,
             codex_text_models_enabled: inputs.gateway.codex_text_models_enabled,
             routing_order,
         },

@@ -46,8 +46,8 @@ pub fn initialize(root: &Path) {
 pub fn persist(root: &Path, language: &str, messages: &NativeMessages) -> Result<(), String> {
     validate(language, messages)?;
     let paths = crate::storage_paths::StoragePaths::from_root(root);
-    let parent = paths.data_root().join("preferences");
-    crate::platform::ensure_real_directory(&parent)?;
+    let parent = paths.config_root();
+    crate::platform::ensure_local_data_directory(&parent)?;
     let saved = serde_json::to_string(&SavedLanguage {
         language: language.to_string(),
         messages: messages.clone(),
@@ -61,7 +61,7 @@ pub fn current() -> Option<Presentation> {
     PRESENTATION.read().ok()?.clone()
 }
 
-pub fn validate(language: &str, messages: &NativeMessages) -> Result<&'static str, String> {
+pub(super) fn language_direction(language: &str) -> Result<&'static str, String> {
     let registry: serde_json::Value =
         serde_json::from_str(include_str!("../../../frontend/src/i18n/registry.json"))
             .map_err(|_| "Language registry unavailable".to_string())?;
@@ -69,6 +69,15 @@ pub fn validate(language: &str, messages: &NativeMessages) -> Result<&'static st
         .as_array()
         .and_then(|entries| entries.iter().find(|entry| entry["code"] == language))
         .ok_or_else(|| "Unsupported UI language".to_string())?;
+    match entry["direction"].as_str() {
+        Some("ltr") => Ok("ltr"),
+        Some("rtl") => Ok("rtl"),
+        _ => Err("Invalid UI language direction".to_string()),
+    }
+}
+
+pub fn validate(language: &str, messages: &NativeMessages) -> Result<&'static str, String> {
+    let direction = language_direction(language)?;
     for text in [
         &messages.open,
         &messages.quit,
@@ -84,11 +93,7 @@ pub fn validate(language: &str, messages: &NativeMessages) -> Result<&'static st
             return Err("Invalid UI translation".to_string());
         }
     }
-    match entry["direction"].as_str() {
-        Some("ltr") => Ok("ltr"),
-        Some("rtl") => Ok("rtl"),
-        _ => Err("Invalid UI language direction".to_string()),
-    }
+    Ok(direction)
 }
 
 pub fn set(language: String, messages: NativeMessages) -> Result<(), String> {
@@ -175,7 +180,7 @@ mod tests {
     #[test]
     fn unavailable_preferences_report_an_error_without_overwriting_the_blocker() {
         let root = crate::files::test_temp_root("language-write-blocker");
-        let blocker = root.join("data");
+        let blocker = root.join("config");
         std::fs::write(&blocker, "synthetic existing file").unwrap();
         assert!(persist(&root, "en", &messages()).is_err());
         assert_eq!(

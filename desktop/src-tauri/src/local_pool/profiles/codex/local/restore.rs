@@ -53,8 +53,8 @@ fn restore_local_profile_locked(
         replace_if_unchanged(&config_path, &original_config_bytes, &normalized)?;
         original_config_bytes = Some(normalized.into_bytes());
     }
-    let auth_matches_managed =
-        managed_auth_matches_snapshot(&original_auth_bytes, &auth_path, &backup)?;
+    let auth_matches_managed = backup.current_login_hash.is_none()
+        && managed_auth_matches_snapshot(&original_auth_bytes, &auth_path, &backup)?;
     let previous_auth = if auth_matches_managed && backup.projection_secret_ref.is_none() {
         let previous_auth = match backup.previous_auth_secret_ref.as_deref() {
             Some(secret_ref) => secrets.load(secret_ref)?,
@@ -90,9 +90,7 @@ fn restore_local_profile_locked(
     }
     if !backup.restore_pending {
         backup.restore_pending = true;
-        let pending_backup = serialize_backup(&backup)?;
-        replace_if_unchanged(&backup_path, &backup_bytes, &pending_backup)?;
-        backup_bytes = Some(pending_backup.into_bytes());
+        replace_backup_if_unchanged(&backup_path, &mut backup_bytes, &backup)?;
     }
 
     let restored = projection::restore_from_backup(

@@ -6,10 +6,20 @@ fn model_settings_apply_the_saved_values_and_skip_unchanged_updates() {
     let root = crate::files::test_temp_root("model-settings");
     let mut store = LocalPoolStore::open(root.clone()).unwrap();
 
-    save_model_settings(
+    let changed = save_model_settings(
         &mut store,
         |_, gateway| {
             gateway.hidden_models = vec![" test-model ".into()];
+            let profile = gateway
+                .model_profiles
+                .entry("test-model".into())
+                .or_default();
+            profile.publisher = Some("deepseek".into());
+            profile
+                .sources
+                .entry("compatible".into())
+                .or_default()
+                .web_search = Some(false);
             Ok(())
         },
         |gateway| {
@@ -18,8 +28,9 @@ fn model_settings_apply_the_saved_values_and_skip_unchanged_updates() {
         },
     )
     .unwrap();
+    assert!(changed);
 
-    save_model_settings(
+    let repeated = save_model_settings(
         &mut store,
         |_, gateway| {
             gateway.hidden_models = vec!["test-model".into()];
@@ -28,10 +39,14 @@ fn model_settings_apply_the_saved_values_and_skip_unchanged_updates() {
         |_| panic!("unchanged settings must not reach the runtime"),
     )
     .unwrap();
+    assert!(!repeated);
 
     drop(store);
     let reopened = LocalPoolStore::open(root.clone()).unwrap();
     assert_eq!(reopened.gateway().hidden_models, ["test-model"]);
+    let profile = &reopened.gateway().model_profiles["test-model"];
+    assert_eq!(profile.publisher.as_deref(), Some("deepseek"));
+    assert_eq!(profile.sources["compatible"].web_search, Some(false));
     drop(reopened);
     std::fs::remove_dir_all(root).unwrap();
 }

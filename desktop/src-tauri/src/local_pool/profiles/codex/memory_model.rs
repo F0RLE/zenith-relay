@@ -1,18 +1,9 @@
 use super::*;
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum CodexMemoryStage {
-    Extraction,
-    Consolidation,
-}
-
-impl CodexMemoryStage {
-    fn model_key(self) -> &'static str {
-        match self {
-            Self::Extraction => "extract_model",
-            Self::Consolidation => "consolidation_model",
-        }
+fn model_key(stage: CodexMemoryStage) -> &'static str {
+    match stage {
+        CodexMemoryStage::Extraction => "extract_model",
+        CodexMemoryStage::Consolidation => "consolidation_model",
     }
 }
 
@@ -34,7 +25,7 @@ fn configured_model(document: &DocumentMut, stage: CodexMemoryStage) -> Result<O
         .as_table_like()
         .ok_or_else(|| LocalPoolError::invalid_state("ChatGPT memories config must be a table"))?;
     memories
-        .get(stage.model_key())
+        .get(model_key(stage))
         .map(|item| {
             item.as_str().map(str::to_owned).ok_or_else(|| {
                 LocalPoolError::invalid_state("ChatGPT memory model must be a string")
@@ -89,12 +80,12 @@ pub(crate) fn set_memory_model(
         if document.get("memories").is_none() {
             document["memories"] = Item::Table(Table::new());
         }
-        document["memories"][stage.model_key()] = value(model);
+        document["memories"][model_key(stage)] = value(model);
     } else if let Some(memories) = document
         .get_mut("memories")
         .and_then(Item::as_table_like_mut)
     {
-        memories.remove(stage.model_key());
+        memories.remove(model_key(stage));
     }
     replace_if_unchanged(&path, &before, &document.to_string())?;
     Ok(model.map(str::to_owned))

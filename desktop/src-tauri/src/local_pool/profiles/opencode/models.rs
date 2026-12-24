@@ -29,13 +29,16 @@ fn capability_config(
     if let Some(temperature) = capabilities.temperature {
         capability_json["capabilities"]["temperature"] = temperature.into();
     }
-    if let (Some(context_limit), Some(output_limit)) =
-        (capabilities.context_limit, capabilities.output_limit)
-    {
-        capability_json["limit"] =
-            json!({"context": context_limit, "output": output_limit.min(context_limit)});
-        if let Some(input) = capabilities.input_limit {
-            capability_json["limit"]["input"] = json!(input.min(context_limit));
+    let limits = capabilities
+        .token_limits()
+        .constrained_by(Default::default());
+    for (name, value) in [
+        ("context", limits.context),
+        ("input", limits.input),
+        ("output", limits.output),
+    ] {
+        if let Some(value) = value {
+            capability_json["limit"][name] = value.into();
         }
     }
     capability_json
@@ -93,17 +96,8 @@ pub(super) fn model_config_for_protocol(
                     }
                 }
             });
-            if model.context_configurable {
-                capabilities.context_limit =
-                    zenith_relay_core::catalog::context_policy::context_window_tokens(
-                        model.context_policy,
-                        model
-                            .context_windows
-                            .and_then(|windows| windows.default_tokens),
-                        model
-                            .context_windows
-                            .map_or(capabilities.context_limit, |windows| windows.maximum_tokens),
-                    );
+            if let Some(context) = model.context {
+                capabilities.context_limit = context.window_tokens();
             }
             let projection = ModelProtocolRoute::project_for_client(
                 &model.protocol_routes,

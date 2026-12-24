@@ -27,6 +27,7 @@ pub struct ClaudeDesktopStatus {
     has_recovery: bool,
     snapshot_name: Option<String>,
     snapshot_created_at_ms: Option<u64>,
+    snapshot_has_profile: Option<bool>,
     running: bool,
     path: String,
 }
@@ -51,6 +52,7 @@ pub async fn get_claude_desktop_status(
         has_recovery: status.has_recovery,
         snapshot_name: status.snapshot_name,
         snapshot_created_at_ms: status.created_at_ms,
+        snapshot_has_profile: status.snapshot_has_profile,
         running: crate::launcher::is_claude_desktop_running().map_err(LocalPoolError::io)?,
         path: path.display().to_string(),
     })
@@ -121,7 +123,8 @@ pub async fn launch_claude_desktop(state: State<'_, DesktopState>) -> Result<(),
         .ok_or_else(super::pool_not_running)?;
     refresh_connected_catalog(&state, &path, &recovery, connection, true).await?;
     state.clear_client_catalog_refresh_failure(CatalogRefreshClient::ClaudeDesktop);
-    tauri::async_runtime::spawn_blocking(|| crate::launcher::launch_claude_desktop(true))
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || crate::launcher::restart_claude_desktop(&state))
         .await
         .map_err(|_| LocalPoolError::new(ErrorCode::Io, "Claude Desktop launch was interrupted"))?
         .map_err(|message| LocalPoolError::new(ErrorCode::Io, message).into())
@@ -130,13 +133,17 @@ pub async fn launch_claude_desktop(state: State<'_, DesktopState>) -> Result<(),
 #[tauri::command]
 pub async fn restore_claude_desktop(state: State<'_, DesktopState>) -> Result<bool, CommandError> {
     let _mutation = state.setup_guard().await;
-    if library::check_restore(
-        &paths::config_library()?,
-        &state.claude_desktop_recovery_file(),
-    )? {
+    let path = paths::config_library()?;
+    let recovery = state.claude_desktop_recovery_file();
+    let Some(plan) = library::prepare_restore(&path, &recovery)? else {
+        return Ok(false);
+    };
+    if plan.changes_client() {
         stop_desktop().await?;
     }
-    restore_connection(&state).map_err(Into::into)
+    plan.apply()?;
+    state.clear_client_catalog_refresh_failure(CatalogRefreshClient::ClaudeDesktop);
+    Ok(true)
 }
 
 async fn stop_desktop() -> LocalResult<()> {

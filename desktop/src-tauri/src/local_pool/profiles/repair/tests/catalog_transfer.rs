@@ -61,7 +61,7 @@ fn assert_catalog_reconciliation(relative_path: &str) {
     rollback(&backups, &applied.backup_id).unwrap();
     assert_eq!(catalog_thread_provider(&catalog, "thread-test"), "");
     assert_eq!(catalog_missing_candidate(&catalog, "thread-test"), 1);
-    assert_eq!(catalog_revision(&catalog), 7);
+    assert_eq!(catalog_revision(&catalog), 9);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -127,17 +127,18 @@ fn repair_reconciles_catalog_rows_with_a_legacy_null_host_id() {
 
     rollback(&backups, &applied.backup_id).unwrap();
     let connection = Connection::open(&catalog).unwrap();
-    let restored_provider: String = connection
+    let (restored_provider, restored_missing_candidate): (String, i64) = connection
         .query_row(
-            "SELECT model_provider FROM local_thread_catalog \
+            "SELECT model_provider, missing_candidate FROM local_thread_catalog \
              WHERE host_id IS NULL AND thread_id = 'thread-test'",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
     drop(connection);
     assert_eq!(restored_provider, "openai");
-    assert_eq!(catalog_revision(&catalog), 4);
+    assert_eq!(restored_missing_candidate, 1);
+    assert_eq!(catalog_revision(&catalog), 6);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -227,7 +228,7 @@ fn large_rollout_provider_repair_streams_the_payload() {
 
     let snapshot = scan_rollout(&rollout, "zenith_relay_local").unwrap();
     assert_eq!(snapshot.records, 1);
-    rewrite_rollout(&rollout, "zenith_relay_local", 1).unwrap();
+    rewrite_rollout(&snapshot, "zenith_relay_local").unwrap();
     assert_eq!(rollout_provider_from_file(&rollout), "zenith_relay_local");
     assert!(fs::metadata(&rollout).unwrap().len() > 64 * 1024 * 1024);
     fs::remove_dir_all(root).unwrap();
@@ -245,6 +246,7 @@ fn write_retention_manifest(directory: &std::path::Path, id: &str, created_at_ms
     let manifest = RepairManifest {
         version: SNAPSHOT_VERSION,
         backup_id: id.to_owned(),
+        target_provider: None,
         profile_roots: Vec::new(),
         entries: Vec::new(),
         created_at_ms,

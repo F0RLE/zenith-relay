@@ -10,9 +10,16 @@ use crate::local_pool::{
     store::secret_store,
 };
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    io::{BufWriter, Write},
+    path::Path,
+};
 use tauri::{AppHandle, State};
-use zenith_relay_core::{DefaultServiceTier, ErrorOrigin, ObservedServiceTier};
+use zenith_relay_core::{
+    atomic_file::{StagedWrite, StagingMode},
+    protocol::UsageQuery,
+};
 
 #[tauri::command]
 pub async fn recover_local_account(
@@ -29,9 +36,8 @@ pub async fn recover_local_account(
 
 mod export;
 pub(crate) use export::write_account_export;
-use export::{invalid_export_row, write_export};
+use export::{invalid_text, pick_json_export_path, write_export};
 
-const MAX_EXPORT_ROWS: usize = 500;
 const MAX_EXPORT_TEXT: usize = 512;
 
 #[tauri::command]
@@ -40,7 +46,7 @@ pub async fn export_request_diagnostics(
     app: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<Option<String>, CommandError> {
-    if request_id.trim().is_empty() || export::invalid_text(&request_id) {
+    if request_id.trim().is_empty() || invalid_text(&request_id) {
         return Err(LocalPoolError::invalid_state("Invalid request identifier").into());
     }
     let state = state.inner().clone();
@@ -55,7 +61,15 @@ pub async fn export_request_diagnostics(
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelayFolder {
+    Root,
+    Config,
     Data,
+    Database,
+    #[cfg(not(target_os = "macos"))]
+    Profiles,
+    Recovery,
+    Cache,
+    Temp,
     Logs,
     ErrorLogs,
     CrashLogs,
@@ -66,41 +80,17 @@ pub enum RelayFolder {
     OpenCodeBackups,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct UsageExportRow {
-    pub(super) time: String,
-    pub(super) success: bool,
-    pub(super) model: Option<String>,
-    #[serde(default)]
-    pub(super) requested_reasoning_effort: Option<String>,
-    #[serde(default)]
-    pub(super) effective_reasoning_effort: Option<String>,
-    pub(super) connection: String,
-    pub(super) transport: zenith_relay_core::UsageTransport,
-    pub(super) latency_ms: u64,
-    pub(super) ttft_ms: Option<u64>,
-    pub(super) input_tokens: Option<u64>,
-    pub(super) cached_input_tokens: Option<u64>,
-    pub(super) cache_write_input_tokens: Option<u64>,
-    #[serde(default)]
-    pub(super) cache_write_ttl: Option<zenith_relay_core::CacheWriteTtl>,
-    pub(super) reasoning_tokens: Option<u64>,
-    pub(super) output_tokens: Option<u64>,
-    pub(super) tokens: Option<u64>,
-    pub(super) request_id: Option<String>,
-    pub(super) http_status: Option<u16>,
-    pub(super) error_category: Option<String>,
-    #[serde(default)]
-    pub(super) error_origin: Option<ErrorOrigin>,
-    pub(super) service_tier: Option<DefaultServiceTier>,
-    pub(super) applied_service_tier: Option<ObservedServiceTier>,
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayStorageInfo {
+    root_path: String,
+    config_path: String,
     data_path: String,
+    database_path: String,
+    profiles_path: Option<String>,
+    recovery_path: String,
+    cache_path: String,
+    temp_path: String,
     logs_path: String,
     error_logs_path: String,
     crash_logs_path: String,
@@ -109,8 +99,17 @@ pub struct RelayStorageInfo {
 
 #[tauri::command]
 pub fn get_relay_storage_info(state: State<'_, DesktopState>) -> RelayStorageInfo {
+    let paths = state.storage_paths();
     RelayStorageInfo {
+        root_path: state.root.to_string_lossy().into_owned(),
+        config_path: paths.config_root().to_string_lossy().into_owned(),
         data_path: state.data_root().to_string_lossy().into_owned(),
+        database_path: paths.database_root().to_string_lossy().into_owned(),
+        profiles_path: (!cfg!(target_os = "macos"))
+            .then(|| paths.profiles_root().to_string_lossy().into_owned()),
+        recovery_path: paths.recovery_root().to_string_lossy().into_owned(),
+        cache_path: state.cache_root().to_string_lossy().into_owned(),
+        temp_path: state.transient_root().to_string_lossy().into_owned(),
         logs_path: state.logs_root().to_string_lossy().into_owned(),
         error_logs_path: state.error_logs_root().to_string_lossy().into_owned(),
         crash_logs_path: state.crash_logs_root().to_string_lossy().into_owned(),
@@ -128,8 +127,17 @@ pub async fn open_relay_folder(
         if matches!(folder, RelayFolder::Logs | RelayFolder::OperationLogs) {
             crate::diagnostics::memory::record_snapshot(&state, "logs_opened");
         }
+        let paths = state.storage_paths();
         let folder_path = match folder {
+            RelayFolder::Root => state.root.clone(),
+            RelayFolder::Config => paths.config_root(),
             RelayFolder::Data => state.data_root(),
+            RelayFolder::Database => paths.database_root(),
+            #[cfg(not(target_os = "macos"))]
+            RelayFolder::Profiles => paths.profiles_root(),
+            RelayFolder::Recovery => paths.recovery_root(),
+            RelayFolder::Cache => state.cache_root(),
+            RelayFolder::Temp => state.transient_root(),
             RelayFolder::Logs => state.logs_root(),
             RelayFolder::ErrorLogs => state.error_logs_root(),
             RelayFolder::CrashLogs => state.crash_logs_root(),
@@ -138,7 +146,7 @@ pub async fn open_relay_folder(
             RelayFolder::ClaudeDesktopBackups => state.claude_desktop_backup_root(),
             RelayFolder::OpenCodeBackups => state.opencode_backup_root(),
         };
-        fs::create_dir_all(&folder_path).map_err(io_error)?;
+        crate::platform::ensure_local_data_directory(&folder_path).map_err(io_error)?;
         open::that_detached(folder_path).map_err(|error| io_error(error.to_string()))
     })
     .await
@@ -189,8 +197,11 @@ pub async fn reset_local_pool_data(state: State<'_, DesktopState>) -> Result<(),
     for account_id in account_ids {
         failed |= credentials.delete(&account_id).is_err();
     }
+    state.application_proxies.revoke(|_| true);
     failed |= secret_store::delete(COMMON_PROXY_SECRET_REF).is_err();
     failed |= secret_store::delete(PROXY_POOL_SECRET_REF).is_err();
+    failed |=
+        secret_store::delete(super::super::accounts::protected_transfer::POLICY_SLOT).is_err();
     remove_transient_dir(state.transient_root().join("imports"), &mut failed);
     remove_transient_dir(state.transient_root().join("oauth_pending"), &mut failed);
     if failed {
@@ -204,14 +215,46 @@ pub async fn reset_local_pool_data(state: State<'_, DesktopState>) -> Result<(),
 }
 
 #[tauri::command]
-pub fn export_usage(
-    rows: Vec<UsageExportRow>,
+pub async fn export_usage(
+    input: UsageQuery,
     app: AppHandle,
+    state: State<'_, DesktopState>,
 ) -> Result<Option<String>, CommandError> {
-    if rows.len() > MAX_EXPORT_ROWS || rows.iter().any(invalid_export_row) {
-        return Err(LocalPoolError::new(ErrorCode::InvalidState, "usage export is invalid").into());
-    }
-    write_export("usage", &rows, &app)
+    let telemetry = state.telemetry.clone();
+    super::run_blocking(move || {
+        let query = super::usage::normalize_usage_query(input);
+        if [
+            &query.model_query,
+            &query.source_or_account_query,
+            &query.error_category,
+            &query.request_id_query,
+            &query.request_id,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|text| invalid_text(text))
+        {
+            return Err(LocalPoolError::invalid_state("Invalid usage export filter"));
+        }
+        let Some(path) = pick_json_export_path("usage", &app)? else {
+            return Ok(None);
+        };
+        StagedWrite::prepare(
+            &path,
+            StagingMode::OwnerOnly,
+            |file| {
+                let mut output = BufWriter::new(file);
+                telemetry.write_usage_export(&query, &mut output)?;
+                output.flush().map_err(LocalPoolError::io)
+            },
+            LocalPoolError::io,
+        )?
+        .commit()
+        .map_err(LocalPoolError::io)?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(Into::into)
 }
 
 fn remove_transient_dir(path: impl AsRef<Path>, failed: &mut bool) {
@@ -255,41 +298,5 @@ mod tests {
                     | (RelayFolder::OperationLogs, RelayFolder::OperationLogs)
             ));
         }
-    }
-
-    #[test]
-    fn export_validation_rejects_control_text_and_oversized_fields() {
-        let mut row = UsageExportRow {
-            time: "2026-07-11T00:00:00Z".into(),
-            success: true,
-            model: Some("gpt-test".into()),
-            requested_reasoning_effort: Some("max".into()),
-            effective_reasoning_effort: Some("low".into()),
-            connection: "account".into(),
-            transport: zenith_relay_core::UsageTransport::Http,
-            latency_ms: 1,
-            ttft_ms: Some(1),
-            input_tokens: Some(1),
-            cached_input_tokens: Some(1),
-            cache_write_input_tokens: Some(1),
-            cache_write_ttl: Some(zenith_relay_core::CacheWriteTtl::FiveMinutes),
-            reasoning_tokens: Some(1),
-            output_tokens: Some(1),
-            tokens: Some(2),
-            request_id: Some("request-test".into()),
-            http_status: Some(200),
-            error_category: None,
-            error_origin: None,
-            service_tier: Some(DefaultServiceTier::Fast),
-            applied_service_tier: Some("default".into()),
-        };
-        assert!(!invalid_export_row(&row));
-        row.connection = "bad\nvalue".into();
-        assert!(invalid_export_row(&row));
-        row.connection = "x".repeat(MAX_EXPORT_TEXT + 1);
-        assert!(invalid_export_row(&row));
-        row.connection = "account".into();
-        row.effective_reasoning_effort = Some("untrusted".into());
-        assert!(invalid_export_row(&row));
     }
 }

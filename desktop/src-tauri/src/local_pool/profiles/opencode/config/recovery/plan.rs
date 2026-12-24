@@ -5,9 +5,9 @@ use super::super::{
     read_optional_bytes, remove_managed_configuration, remove_managed_providers,
     serialize_config_with_model_order,
 };
-use crate::{files::atomic_write_bytes, local_pool::profiles::opencode::protocols};
+use crate::local_pool::profiles::{journal::FileBatch, opencode::protocols};
 use serde_json::Map;
-use std::{fs, path::PathBuf};
+use std::path::PathBuf;
 
 type Config = Map<String, Value>;
 
@@ -30,6 +30,10 @@ impl CapturedFile {
     fn check(&self) -> Result<(), LocalPoolError> {
         check_bytes(&self.path, &self.bytes, self.max_bytes)
     }
+
+    fn replace(&self, batch: &mut FileBatch, next: Option<&[u8]>) -> Result<(), LocalPoolError> {
+        batch.write(&self.path, self.max_bytes, self.bytes.as_deref(), next)
+    }
 }
 
 pub(super) struct PreparedRestore {
@@ -41,44 +45,45 @@ pub(super) struct PreparedRestore {
 
 impl PreparedRestore {
     pub(super) fn apply(self) -> Result<(), LocalPoolError> {
+        let root = self.recovery[0]
+            .path
+            .parent()
+            .ok_or_else(|| io_error("OpenCode recovery path is invalid"))?;
+        FileBatch::run(root, |batch| self.restore(batch))
+    }
+
+    fn restore(&self, batch: &mut FileBatch) -> Result<(), LocalPoolError> {
         for file in &self.recovery {
             file.check()?;
         }
         self.config.check()?;
-        if self.config.bytes != self.restored {
-            match &self.restored {
-                Some(bytes) => atomic_write_bytes(&self.config.path, bytes)
-                    .map_err(|_| io_error("OpenCode configuration could not be replaced"))?,
-                None => fs::remove_file(&self.config.path)
-                    .map_err(|_| io_error("OpenCode configuration could not be removed"))?,
-            }
-        }
+        self.config.replace(batch, self.restored.as_deref())?;
         check_bytes(&self.config.path, &self.restored, MAX_CONFIG_BYTES)?;
         for file in &self.recovery {
             file.check()?;
         }
-        fs::remove_file(&self.recovery[self.record_index].path)
-            .map_err(|_| io_error("OpenCode recovery record could not be consumed"))?;
-        if self.recovery[2].bytes.is_some() {
-            let _ = fs::remove_file(&self.recovery[2].path);
-        }
-        Ok(())
+        self.recovery[self.record_index].replace(batch, None)?;
+        self.recovery[2].replace(batch, None)
     }
 }
 
-pub(super) fn prepare(
-    state: &DesktopState,
-    path: &Path,
-) -> Result<Option<PreparedRestore>, LocalPoolError> {
+struct Recovery {
+    files: [CapturedFile; 3],
+    record_index: usize,
+    original: Option<Config>,
+}
+
+fn read_recovery(state: &DesktopState) -> Result<Option<Recovery>, LocalPoolError> {
     let backup = CapturedFile::read(backup_path(state), MAX_CONFIG_BYTES)?;
     let missing = CapturedFile::read(
         missing_marker_path(state),
         MISSING_CONFIG_MARKER.len() as u64,
     )?;
+    let name = CapturedFile::read(backup_name_path(state), MAX_SNAPSHOT_NAME_BYTES)?;
     let (record_index, original) = match (&backup.bytes, &missing.bytes) {
         (Some(bytes), None) => (0, Some(parse_snapshot(bytes)?)),
         (None, Some(bytes)) if bytes == MISSING_CONFIG_MARKER => (1, None),
-        (None, None) => return Ok(None),
+        (None, None) if name.bytes.is_none() => return Ok(None),
         _ => {
             return Err(LocalPoolError::new(
                 ErrorCode::RecoveryRequired,
@@ -86,7 +91,29 @@ pub(super) fn prepare(
             ));
         }
     };
-    let name = CapturedFile::read(backup_name_path(state), MAX_SNAPSHOT_NAME_BYTES)?;
+    Ok(Some(Recovery {
+        files: [backup, missing, name],
+        record_index,
+        original,
+    }))
+}
+
+pub(in super::super) fn has_saved_config(state: &DesktopState) -> Result<bool, LocalPoolError> {
+    read_recovery(state).map(|record| record.is_some())
+}
+
+pub(super) fn prepare(
+    state: &DesktopState,
+    path: &Path,
+) -> Result<Option<PreparedRestore>, LocalPoolError> {
+    let Some(Recovery {
+        files,
+        record_index,
+        original,
+    }) = read_recovery(state)?
+    else {
+        return Ok(None);
+    };
     let config = CapturedFile::read(path.to_path_buf(), MAX_CONFIG_BYTES)?;
     let current = config
         .bytes
@@ -101,8 +128,9 @@ pub(super) fn prepare(
         None => {
             let mut restored = current.clone();
             let removed = remove_managed_configuration(&mut restored);
+            let selection_removed = restored.remove("model").is_some();
             let empty = restored.is_empty();
-            (restored, removed && empty)
+            (restored, (removed || selection_removed) && empty)
         }
     };
     let restored = if remove_file {
@@ -126,7 +154,7 @@ pub(super) fn prepare(
     Ok(Some(PreparedRestore {
         config,
         restored,
-        recovery: [backup, missing, name],
+        recovery: files,
         record_index,
     }))
 }
@@ -171,6 +199,18 @@ fn parse_config(
     Ok(config)
 }
 
+pub(in super::super) fn snapshot_document(bytes: &[u8]) -> Result<&[u8], LocalPoolError> {
+    // A blank live document means an existing, empty config. A blank saved
+    // file could instead be a truncated snapshot, so never create one.
+    let document = if std::str::from_utf8(bytes).is_ok_and(|text| text.trim().is_empty()) {
+        b"{}".as_slice()
+    } else {
+        bytes
+    };
+    parse_config(document, ErrorCode::InvalidState, false)?;
+    Ok(document)
+}
+
 fn parse_snapshot(bytes: &[u8]) -> Result<Config, LocalPoolError> {
     let mut config = parse_config(bytes, ErrorCode::RecoveryRequired, false)?;
     let selects_legacy_relay = config
@@ -192,6 +232,17 @@ fn parse_snapshot(bytes: &[u8]) -> Result<Config, LocalPoolError> {
 }
 
 fn merge_connection(original: Config, current: &Config) -> Config {
+    // This is the user's Restore action, not a background detach. Restore
+    // the selected definition even if a different app switched provider maps.
+    let selected = original
+        .get("model")
+        .and_then(protocols::model_selection)
+        .map(|(id, _)| id)
+        .filter(|id| {
+            [PROVIDERS_KEY, LEGACY_PROVIDERS_KEY]
+                .iter()
+                .any(|key| original.get(*key).and_then(|map| map.get(*id)).is_some())
+        });
     let mut restored = current.clone();
     for (key, other) in [
         (PROVIDERS_KEY, LEGACY_PROVIDERS_KEY),
@@ -203,11 +254,15 @@ fn merge_connection(original: Config, current: &Config) -> Config {
             .cloned()
             .unwrap_or_default();
         if let Some(newer) = current.get(other).and_then(Value::as_object) {
-            providers.retain(|id, _| protocols::managed_id(id) || !newer.contains_key(id));
+            providers.retain(|id, _| {
+                selected == Some(id.as_str())
+                    || protocols::managed_id(id)
+                    || !newer.contains_key(id)
+            });
         }
         if let Some(current_providers) = current.get(key).and_then(Value::as_object) {
             for (id, provider) in current_providers {
-                if !protocols::managed_id(id) {
+                if !protocols::managed_id(id) && selected != Some(id.as_str()) {
                     providers.insert(id.clone(), provider.clone());
                 }
             }
@@ -218,14 +273,12 @@ fn merge_connection(original: Config, current: &Config) -> Config {
             restored.insert(key.into(), Value::Object(providers));
         }
     }
-    if current.get("model").is_some_and(protocols::managed_model) {
-        match original.get("model") {
-            Some(model) => {
-                restored.insert("model".into(), model.clone());
-            }
-            None => {
-                restored.remove("model");
-            }
+    match original.get("model") {
+        Some(model) => {
+            restored.insert("model".into(), model.clone());
+        }
+        None => {
+            restored.remove("model");
         }
     }
     restored

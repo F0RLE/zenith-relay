@@ -23,6 +23,7 @@ pub(super) fn is_desktop_executable(path: &Path) -> bool {
             || path.contains("/anthropic.claude_")
             || path.contains("/anthropicpbc.claude_")))
         || path.ends_with("/claude.app/contents/macos/claude")
+        || (cfg!(target_os = "linux") && path.ends_with("/claude-desktop"))
 }
 
 fn desktop_candidates() -> Vec<PathBuf> {
@@ -56,6 +57,9 @@ fn desktop_candidates() -> Vec<PathBuf> {
             candidates
                 .push(PathBuf::from(home).join("Applications/Claude.app/Contents/MacOS/Claude"));
         }
+    } else if cfg!(target_os = "linux") {
+        candidates.push("/opt/Claude/claude-desktop".into());
+        candidates.push("/usr/bin/claude-desktop".into());
     }
     candidates
 }
@@ -73,7 +77,7 @@ fn desktop_version(path: &Path) -> Option<(Vec<u64>, bool, String)> {
     ))
 }
 
-fn desktop_executable() -> Option<PathBuf> {
+pub(super) fn desktop_executable() -> Option<PathBuf> {
     desktop_candidates().into_iter().find_map(|path| {
         let path =
             super::settings::validate_path(Application::ClaudeDesktop, path.to_str()?).ok()?;

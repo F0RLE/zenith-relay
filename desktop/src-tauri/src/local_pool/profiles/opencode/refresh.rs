@@ -1,6 +1,11 @@
 use super::*;
 
-pub(super) fn owns_connection(config: &Map<String, Value>, base_url: &str, secret: &str) -> bool {
+pub(super) fn owns_connection(
+    config: &Map<String, Value>,
+    base_url: &str,
+    secret: &str,
+    application_pool: bool,
+) -> bool {
     let Some(providers) = config.get(PROVIDERS_KEY).and_then(Value::as_object) else {
         return false;
     };
@@ -13,7 +18,11 @@ pub(super) fn owns_connection(config: &Map<String, Value>, base_url: &str, secre
         let Ok(protocol_base_url) = protocols::base_url(base_url, protocol) else {
             return false;
         };
-        if provider.get("package").and_then(Value::as_str) != Some(package)
+        let websocket = application_pool
+            && protocol == WireApi::Responses
+            && provider["package"] == protocols::WS_PACKAGE
+            && provider["settings"]["transport"] == "websocket";
+        if (!websocket && provider.get("package").and_then(Value::as_str) != Some(package))
             || provider
                 .pointer("/settings/baseURL")
                 .and_then(Value::as_str)
@@ -48,7 +57,7 @@ pub(in crate::local_pool) async fn refresh_active_opencode_catalog(
     {
         return Ok(());
     }
-    let (keys, sources, base_url) = {
+    let (keys, sources, base_url, transport) = {
         let store = state.store()?;
         (
             store
@@ -59,29 +68,37 @@ pub(in crate::local_pool) async fn refresh_active_opencode_catalog(
                 .collect::<Vec<_>>(),
             store.sources().to_vec(),
             store.gateway().client_base_url(),
+            store.gateway().opencode_transport,
         )
     };
     let mut updated = false;
     let mut model_order = Vec::new();
     for key in keys {
+        let application_pool = key.id == Application::Opencode.pool_key_id();
         if let Some(secret) = secret_store::load(&key.secret_ref)?
-            && owns_connection(&config, &base_url, &secret)
+            && owns_connection(&config, &base_url, &secret, application_pool)
         {
             let Some(runtime) = state.gateway.runtime().await else {
                 return Ok(());
             };
             let models = super::super::streaming_pool_models(state, runtime, &key, &secret).await?;
-            model_order = protocols::apply(&mut config, &base_url, &secret, &models)?;
+            model_order = protocols::apply(
+                &mut config,
+                &base_url,
+                &secret,
+                &models,
+                application_pool.then_some(transport),
+            )?;
             updated = true;
             break;
         }
     }
     if !updated {
-        for source in sources.iter().filter(|source| source.enabled) {
+        for source in sources.iter().filter(|s| s.enabled && !s.expiring_grant()) {
             let Some(secret) = secret_store::load(&source.secret_ref)? else {
                 continue;
             };
-            if owns_connection(&config, &source.base_url, &secret) {
+            if owns_connection(&config, &source.base_url, &secret, false) {
                 let metadata = state.model_metadata_catalog();
                 model_order =
                     protocols::apply_source(&mut config, source, &secret, &metadata, false)?;
@@ -92,11 +109,7 @@ pub(in crate::local_pool) async fn refresh_active_opencode_catalog(
     }
     // A newer login or external edit owns the file once its endpoint or key changes.
     if updated && read_config_bytes(&path)?.as_deref() == Some(original.as_slice()) {
-        let serialized = serialize_config_with_model_order(&config, &model_order)
-            .map_err(LocalPoolError::invalid_state)?;
-        if format!("{serialized}\n").as_bytes() != original {
-            write_config_with_model_order(&path, &config, &model_order)?;
-        }
+        update_config(state, &path, Some(&original), &config, &model_order, true)?;
     }
     Ok(())
 }
@@ -109,20 +122,24 @@ mod tests {
     fn refresh_requires_every_managed_group_to_keep_its_endpoint_and_credential() {
         let base = "http://127.0.0.1:14998/v1";
         let mut config = Map::new();
-        protocols::apply(&mut config, base, "synthetic", &[]).unwrap();
+        protocols::apply(&mut config, base, "synthetic", &[], None).unwrap();
         config.get_mut(PROVIDERS_KEY).unwrap()["zenith-relay-gemini"] =
             protocols::provider(base, "synthetic", &[], WireApi::Gemini).unwrap();
-        assert!(owns_connection(&config, base, "synthetic"));
+        assert!(owns_connection(&config, base, "synthetic", true));
         for pointer in ["/package", "/settings/apiKey", "/settings/baseURL"] {
             let mut changed = config.clone();
             let group = &mut changed.get_mut(PROVIDERS_KEY).unwrap()["zenith-relay-gemini"];
             *group.pointer_mut(pointer).unwrap() = "changed".into();
-            assert!(!owns_connection(&changed, base, "synthetic"), "{pointer}");
+            assert!(
+                !owns_connection(&changed, base, "synthetic", true),
+                "{pointer}"
+            );
         }
         assert!(!owns_connection(
             &config,
             "http://127.0.0.1:14999/v1",
-            "synthetic"
+            "synthetic",
+            true
         ));
     }
 
@@ -137,7 +154,8 @@ mod tests {
         assert!(!owns_connection(
             config.as_object().unwrap(),
             "http://127.0.0.1:14998/v1",
-            "synthetic"
+            "synthetic",
+            true
         ));
     }
 }

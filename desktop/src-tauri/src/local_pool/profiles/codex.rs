@@ -16,7 +16,7 @@ use std::{
 };
 use toml_edit::{DocumentMut, Item, Table, value};
 use zenith_relay_core::{
-    CODEX_RELAY_CATALOG_HASH, DefaultServiceTier, accounts::TokenSet,
+    CODEX_RELAY_CATALOG_HASH, CodexMemoryStage, DefaultServiceTier, accounts::TokenSet,
     model_metadata::ModelMetadataCatalog,
 };
 #[cfg(test)]
@@ -27,15 +27,18 @@ mod catalog;
 mod catalog_state;
 mod config;
 mod context;
+mod login;
 pub(crate) use catalog::CodexCatalog;
 #[cfg(test)]
 pub(crate) use context::sync_context_overrides;
-pub(crate) use context::sync_context_policy;
+pub(crate) use login::{CurrentLogin, current_login, voice_login};
 
 pub(super) use super::portable_path_value;
 mod local;
 mod projection;
 mod switch_transaction;
+pub(crate) use switch_transaction::ProfileSwitch;
+pub(in crate::local_pool) use switch_transaction::recover_interrupted;
 mod transaction;
 
 mod account_ops;
@@ -43,38 +46,39 @@ mod snapshot;
 mod snapshot_binding;
 mod snapshot_credentials;
 pub(super) use snapshot::history_provider as snapshot_history_provider;
-pub(super) use snapshot::validate_snapshot_catalog;
+pub(super) use snapshot::{SnapshotConnection, snapshot_connection, validate_snapshot_catalog};
 pub(super) use snapshot_binding::ManagedBindingSnapshot;
 pub(crate) use snapshot_credentials::validate_capture_mode as validate_snapshot_capture_mode;
 pub(super) use snapshot_credentials::validate_legacy_snapshot_auth;
 
-pub(in crate::local_pool) use catalog::bundled_codex_ultra_models as official_codex_ultra_models;
+pub(in crate::local_pool) use catalog::bundled_codex_modes;
 
 mod backup;
 mod bindings;
 mod gateway_attach;
 mod memory_model;
-pub(crate) use memory_model::{CodexMemoryStage, memory_model, set_memory_model};
+pub(crate) use memory_model::{memory_model, set_memory_model};
 mod service_tier;
 mod switch_flow;
 
-pub use account_ops::{attach_account, attach_account_explicit, restore_account_profile};
+pub(crate) use account_ops::attach_account_explicit;
+pub use account_ops::{attach_account, restore_account_profile};
 pub(super) use account_ops::{capture_user_profile_snapshot, restore_full_user_profile_snapshot};
 use backup::{
     RoutingBackup, account_auth_content, account_auth_matches_snapshot,
     account_auth_matches_tokens, account_backup_for_profile, account_backup_path,
     account_backup_secret_ref, account_managed_config_matches, auth_credential_kind,
     auth_snapshot_json, binding_from_backup, canonical_profile_dir, cleanup_account_attach_secrets,
-    cleanup_created_backup_secret, credential_kind_locked, discard_backup,
-    discard_managed_binding_locked, ensure_single_profile_backup, parse_account_backup_snapshot,
-    parse_backup_snapshot, read_account_backup, restore_account_config, restore_secret_snapshot,
-    rollback_account_backup, rollback_backup, serialize_account_backup, serialize_backup,
+    cleanup_created_backup_secret, discard_backup, discard_managed_binding_locked,
+    ensure_single_profile_backup, parse_account_backup_snapshot, parse_backup_snapshot,
+    read_account_backup, replace_backup_if_unchanged, restore_account_config,
+    restore_secret_snapshot, rollback_account_backup, rollback_backup, serialize_account_backup,
+    serialize_backup,
 };
 use bindings::managed_token;
 pub(super) use bindings::refresh_stopped_model_catalog;
 pub use bindings::{
-    account_bindings, credential_kind, profile_bindings, sync_account_bindings,
-    sync_local_gateway_binding,
+    account_bindings, profile_bindings, sync_account_bindings, sync_local_gateway_binding,
 };
 pub(crate) use bindings::{
     active_managed_account_id, managed_account_token_update, refresh_managed_model_catalog,
@@ -85,21 +89,22 @@ use catalog_state::{
     remove_managed_model_catalog_if_unchanged, rollback_model_catalog_change,
 };
 use config::*;
+pub(crate) use gateway_attach::restore;
 #[cfg(test)]
 use gateway_attach::set_local_gateway_websockets_with_backend;
+pub use gateway_attach::set_local_gateway_websockets_with_previous;
 pub(crate) use gateway_attach::{attach_gateway, direct_source_model_catalog_with_capabilities};
 #[cfg(test)]
 pub(crate) use gateway_attach::{
     direct_source_model_catalog, direct_source_model_catalog_with_manifest,
 };
-pub use gateway_attach::{restore, set_local_gateway_websockets_with_previous};
 pub use service_tier::sync_default_service_tier;
 #[cfg(test)]
 use switch_flow::{
     attach_account_with, attach_with, attach_with_catalog_for_test, ensure_test_native_catalog,
-    restore_account_with, restore_with,
+    restore_account_with, restore_with, switch_to_local_with,
 };
-use switch_flow::{switch_to_account_with, switch_to_account_with_intent, switch_to_local_with};
+use switch_flow::{switch_to_account_with, switch_to_account_with_intent};
 use transaction::{
     io_error, io_error_at, merge_rollbacks, profile_changed_at, profile_restore_blocked,
     read_optional_bytes, remove_if_unchanged, replace_if_unchanged, replace_with_snapshot,
@@ -179,6 +184,12 @@ struct ProfileBackup {
     bound_oauth_account_id: Option<String>,
     #[serde(default)]
     managed_oauth_access_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_login_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    matching_import_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voice_binding: Option<String>,
     #[serde(default)]
     managed_bearer_in_config: bool,
     #[serde(default)]
@@ -263,20 +274,24 @@ pub(crate) struct BoundOAuthProfile<'a> {
 
 struct LocalAttachOptions<'a> {
     provider_id: &'a str,
+    current_login: Option<&'a CurrentLogin>,
     bound_oauth: Option<BoundOAuthProfile<'a>>,
     catalog: Option<CodexCatalog>,
     supports_websockets: bool,
     rebase_newer_login: bool,
+    sync_context: bool,
 }
 
 impl<'a> Default for LocalAttachOptions<'a> {
     fn default() -> Self {
         Self {
             provider_id: PROVIDER_ID,
+            current_login: None,
             bound_oauth: None,
             catalog: None,
             supports_websockets: true,
             rebase_newer_login: false,
+            sync_context: false,
         }
     }
 }
@@ -299,6 +314,7 @@ impl fmt::Debug for ManagedAccountTokenUpdate {
 }
 
 pub(crate) struct GatewayAttachOptions<'a> {
+    pub current_login: Option<&'a CurrentLogin>,
     pub catalog: CodexCatalog,
     pub bound_oauth: Option<BoundOAuthProfile<'a>>,
     pub supports_websockets: bool,

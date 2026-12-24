@@ -11,31 +11,16 @@ use crate::local_pool::{
     },
 };
 use tauri::{AppHandle, State};
+use zenith_relay_core::protocol::GatewayIssue;
 
 #[tauri::command]
 pub async fn start_local_gateway(
     app: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<(), CommandError> {
-    let start_result = async {
-        let _mutation = state.setup_guard().await;
-        let runtime = runtime_from_store(&state).await?;
-        let gateway = state.store()?.gateway().clone();
-        state
-            .gateway
-            .start_with_scope(runtime, gateway.port, gateway.bind_scope)
-            .await?;
-        let enable_result = { state.store()?.set_gateway_enabled(true) };
-        if let Err(error) = enable_result {
-            state.gateway.stop().await;
-            return Err(error.into());
-        }
-        super::super::queue_active_client_catalog_refresh(&state);
-        Ok(())
-    }
-    .await;
+    let start_result = start_gateway(&state, StartMode::Manual).await;
     crate::tray::refresh_tray(&app).await;
-    start_result
+    start_result.map_err(Into::into)
 }
 
 #[tauri::command]
@@ -144,27 +129,67 @@ async fn rotate_gateway_api_key(
 }
 
 pub async fn start_if_enabled(state: &DesktopState) -> Result<(), LocalPoolError> {
+    start_gateway(state, StartMode::Automatic).await
+}
+
+enum StartMode {
+    Automatic,
+    Manual,
+}
+
+async fn start_gateway(state: &DesktopState, mode: StartMode) -> Result<(), LocalPoolError> {
     let _mutation = state.setup_guard().await;
-    let (enabled, port, scope) = {
-        let store = state.store()?;
-        (
-            store.gateway().enabled,
-            store.gateway().port,
-            store.gateway().bind_scope,
-        )
-    };
-    if enabled {
-        state
-            .gateway
-            .start_with_scope(runtime_from_store(state).await?, port, scope)
-            .await?;
-        // Quota workers can finish between runtime construction and listener
-        // creation. Reconcile the persisted account snapshots now that a live
-        // scheduler exists so startup cannot strand fresh provider credits.
-        super::super::sync_running_account_states(state).await?;
-        if state.background_session_active() {
-            super::super::queue_active_client_catalog_refresh(state);
+    let settings = state.store().map(|store| store.gateway().clone());
+    let gateway = match settings {
+        Ok(gateway) => gateway,
+        Err(error) => {
+            state.gateway.begin_start().await;
+            state
+                .gateway
+                .finish_start(Some(GatewayIssue::Settings))
+                .await;
+            return Err(error);
         }
+    };
+    if matches!(mode, StartMode::Automatic) && !gateway.enabled {
+        state.gateway.finish_start(None).await;
+        return Ok(());
+    }
+    state.gateway.begin_start().await;
+    let runtime = match runtime_from_store(state).await {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let reason = match error.code {
+                ErrorCode::SecretStoreUnavailable => GatewayIssue::Credentials,
+                _ => GatewayIssue::Prepare,
+            };
+            state.gateway.finish_start(Some(reason)).await;
+            return Err(error);
+        }
+    };
+    state
+        .gateway
+        .start_with_scope(runtime, gateway.port, gateway.bind_scope)
+        .await?;
+    if matches!(mode, StartMode::Manual) {
+        let saved = state
+            .store()
+            .and_then(|mut store| store.set_gateway_enabled(true));
+        if let Err(error) = saved {
+            state.gateway.stop_after_settings_failure().await;
+            return Err(error);
+        }
+    }
+    // Quota workers can finish between construction and bind. A failure here
+    // leaves the listener live, unlike a preparation or bind failure.
+    let sync = super::super::sync_running_account_states(state).await;
+    state
+        .gateway
+        .finish_start(sync.is_err().then_some(GatewayIssue::AccountSync))
+        .await;
+    sync?;
+    if matches!(mode, StartMode::Manual) || state.background_session_active() {
+        super::super::queue_active_client_catalog_refresh(state);
     }
     Ok(())
 }
@@ -179,6 +204,57 @@ pub(super) fn gateway_not_running() -> LocalPoolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zenith_relay_core::protocol::GatewayLifecycle;
+
+    #[tokio::test]
+    async fn occupied_port_reports_failure_and_manual_retry_recovers_without_changing_port() {
+        use crate::local_pool::commands::state::build_local_runtime_state;
+
+        let root = crate::files::test_temp_root("startup-port");
+        let occupied = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        {
+            let state = DesktopState::open(root.clone()).unwrap();
+            let mut store = state.store().unwrap();
+            let mut settings = store.gateway().clone();
+            settings.port = port;
+            settings.enabled = true;
+            store.replace_gateway(settings).unwrap();
+        }
+        let state = DesktopState::open(root.clone()).unwrap();
+        let before = build_local_runtime_state(&state).await.unwrap();
+        assert_eq!(before.gateway.lifecycle, Some(GatewayLifecycle::Starting));
+        assert!(!before.gateway.running);
+        let error = start_if_enabled(&state).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::GatewayUnavailable);
+        let failed = build_local_runtime_state(&state).await.unwrap();
+        assert!(!failed.gateway.running);
+        assert_eq!(
+            serde_json::to_value(failed.gateway.lifecycle).unwrap(),
+            serde_json::json!({"state":"failed","reason":"portInUse"})
+        );
+        assert!(state.store().unwrap().gateway().enabled);
+        drop(occupied);
+        start_gateway(&state, StartMode::Manual).await.unwrap();
+        let live = build_local_runtime_state(&state).await.unwrap();
+        assert!(live.gateway.running);
+        assert_eq!(live.gateway.lifecycle, Some(GatewayLifecycle::Running));
+        assert_eq!(state.gateway.address().await.unwrap().port(), port);
+        assert!(
+            !live
+                .warnings
+                .iter()
+                .any(|w| w == "gateway_configured_but_not_running")
+        );
+        state.gateway.stop().await;
+        for key in state.store().unwrap().keys() {
+            secret_store::delete(&key.secret_ref).unwrap();
+        }
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn startup_waits_for_settings_transaction_before_reading_enabled_state() {
@@ -197,6 +273,10 @@ mod tests {
         }
         drop(startup);
         assert!(state.gateway.address().await.is_none());
+        assert_eq!(
+            state.gateway.snapshot().await.lifecycle,
+            GatewayLifecycle::Stopped
+        );
         drop(state);
         std::fs::remove_dir_all(root).unwrap();
         assert!(

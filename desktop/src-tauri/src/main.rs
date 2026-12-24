@@ -15,6 +15,10 @@ mod tests;
 mod tray;
 
 fn main() {
+    #[cfg(windows)]
+    if let Some(code) = launcher::client_start::run_if_requested() {
+        std::process::exit(code);
+    }
     if let Some(code) = diagnostics::transport::run_if_requested() {
         std::process::exit(code);
     }

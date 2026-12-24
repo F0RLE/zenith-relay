@@ -16,13 +16,59 @@ pub(crate) use test_support::temp_root as test_temp_root;
 #[cfg(test)]
 pub(crate) use tests::fail_next_atomic_write;
 
+#[derive(Debug)]
+pub(crate) enum EnsureDirectoryError {
+    Inspect(io::Error),
+    Create(io::Error),
+    NotRealDirectory,
+}
+
+pub(crate) fn symlink_metadata_if_present(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn is_real_directory(metadata: &fs::Metadata) -> bool {
+    metadata.is_dir() && !is_link_or_reparse_point(metadata)
+}
+
+/// Check the final component; callers authorize the parent path.
+pub(crate) fn ensure_real_directory(path: &Path) -> Result<(), EnsureDirectoryError> {
+    let metadata = match symlink_metadata_if_present(path).map_err(EnsureDirectoryError::Inspect)? {
+        Some(metadata) => metadata,
+        None => {
+            fs::create_dir_all(path).map_err(EnsureDirectoryError::Create)?;
+            fs::symlink_metadata(path).map_err(EnsureDirectoryError::Inspect)?
+        }
+    };
+    if is_real_directory(&metadata) {
+        Ok(())
+    } else {
+        Err(EnsureDirectoryError::NotRealDirectory)
+    }
+}
+
 pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
-    regular_file::read_bytes(path, max_bytes).map_err(|error| match error.kind() {
+    regular_file::read_bytes(path, max_bytes).map_err(bounded_file_error)
+}
+
+pub(crate) fn read_optional_regular_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    regular_file::read_optional_bytes(path, max_bytes).map_err(bounded_file_error)
+}
+
+fn bounded_file_error(error: io::Error) -> io::Error {
+    match error.kind() {
         io::ErrorKind::InvalidData | io::ErrorKind::FileTooLarge => {
             io::Error::new(io::ErrorKind::InvalidData, "file type or size is unsafe")
         }
         _ => error,
-    })
+    }
 }
 
 /// Replace a caller-authorized file using exclusive, owner-private staging.

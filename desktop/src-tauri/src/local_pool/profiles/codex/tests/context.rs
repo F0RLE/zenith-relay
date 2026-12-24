@@ -1,3 +1,4 @@
+use super::super::context;
 use super::*;
 
 #[test]
@@ -150,7 +151,7 @@ fn failed_profile_attach_can_restore_the_preceding_context_change() {
         original
     );
     assert!(!backups.join("codex-context-overrides.json").exists());
-    assert!(credential_kind(&home, &backups).unwrap().is_none());
+    assert!(profile_bindings(&home, &backups).unwrap().is_empty());
     fs::remove_dir_all(root).unwrap();
 }
 

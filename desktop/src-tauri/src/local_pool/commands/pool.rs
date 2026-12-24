@@ -9,51 +9,52 @@ use crate::{
 };
 use serde::Deserialize;
 use tauri::{AppHandle, State};
-use zenith_relay_core::{
-    DefaultServiceTier,
-    protocol::{
-        ConfigurationPresetApplyInput, ConfigurationPresetApplyResult, ConfigurationPresetPreview,
-    },
-};
+use zenith_relay_core::DefaultServiceTier;
 
 mod model_policy;
 mod model_settings;
+use zenith_relay_core::model_metadata::rules::ModelProfile;
 
-#[cfg(test)]
-use crate::local_pool::runtime::local_pool_source_ids;
+#[tauri::command]
+pub fn get_local_model_profile(
+    model_id: String,
+    state: State<'_, DesktopState>,
+) -> CommandResult<serde_json::Value> {
+    let catalog = state.model_metadata_catalog();
+    let store = state.store()?;
+    let canonical = model_policy::canonical_configured_model(&store, &model_id)?;
+    Ok(model_settings::profile_editor(&store, canonical, &catalog))
+}
+
+#[tauri::command]
+pub fn search_local_model_references(
+    model_id: String,
+    query: String,
+    state: State<'_, DesktopState>,
+) -> CommandResult<serde_json::Value> {
+    let catalog = state.model_metadata_catalog();
+    Ok(serde_json::json!(
+        catalog.search_references(&model_id, &query)
+    ))
+}
+
+#[tauri::command]
+pub async fn set_local_model_profile(
+    model_id: String,
+    profile: ModelProfile,
+    state: State<'_, DesktopState>,
+) -> CommandResult<()> {
+    model_settings::set_local_model_profile(model_id, profile, state).await
+}
+
 use crate::local_pool::store::gateway_keys;
 pub(in crate::local_pool) use model_policy::canonical_pool_model;
 mod membership;
-mod presets;
 pub(in crate::local_pool) use membership::apply_local_pool_membership;
 
 pub(in crate::local_pool) use gateway_keys::SYSTEM_GATEWAY_KEY_ID;
 
 type CommandResult<T> = std::result::Result<T, CommandError>;
-
-#[tauri::command]
-pub async fn export_local_configuration_preset(
-    app: AppHandle,
-    state: State<'_, DesktopState>,
-) -> CommandResult<Option<String>> {
-    presets::export_local_configuration_preset(app, state).await
-}
-
-#[tauri::command]
-pub async fn preview_local_configuration_preset(
-    app: AppHandle,
-    state: State<'_, DesktopState>,
-) -> CommandResult<Option<ConfigurationPresetPreview>> {
-    presets::preview_local_configuration_preset(app, state).await
-}
-
-#[tauri::command]
-pub async fn apply_local_configuration_preset(
-    input: ConfigurationPresetApplyInput,
-    state: State<'_, DesktopState>,
-) -> CommandResult<ConfigurationPresetApplyResult> {
-    presets::apply_local_configuration_preset(input, state).await
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,10 +103,9 @@ pub async fn set_local_model_service_tier(
 #[tauri::command]
 pub async fn set_local_model_context(
     input: SetModelContextInput,
-    app: AppHandle,
     state: State<'_, DesktopState>,
 ) -> CommandResult<()> {
-    model_settings::set_local_model_context(input, app, state).await
+    model_settings::set_local_model_context(input, state).await
 }
 
 #[tauri::command]

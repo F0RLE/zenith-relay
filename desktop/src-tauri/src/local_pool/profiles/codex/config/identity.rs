@@ -158,6 +158,10 @@ pub(in crate::local_pool::profiles::codex) fn managed_auth_matches_snapshot(
     path: &Path,
     backup: &ProfileBackup,
 ) -> Result<bool> {
+    if let Some(expected) = &backup.current_login_hash {
+        return Ok(login::credentials(snapshot)
+            .is_some_and(|(account, _)| key_hash(&account) == *expected));
+    }
     match (
         backup.bound_oauth_account_id.as_deref(),
         backup.managed_oauth_access_hash.as_deref(),

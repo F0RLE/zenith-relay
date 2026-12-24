@@ -17,7 +17,7 @@ const DIRECT_SOURCE_FALLBACK_PRIORITY: u64 = 1_000;
 
 mod installed;
 
-pub(in crate::local_pool) use installed::bundled_codex_ultra_models;
+pub(in crate::local_pool) use installed::bundled_codex_modes;
 #[cfg(test)]
 use installed::{codex_cli_file_name, newest_installed_codex_executable};
 #[cfg(test)]
@@ -42,20 +42,18 @@ pub(super) use managed::build_managed_model_catalog_with_bundled;
 pub(super) use managed::{
     build_managed_model_catalog, read_catalog_values, serialize_model_catalog,
 };
-use managed::{
-    collect_native_catalog_template, configured_model_catalog_path, normalize_model_catalog_values,
-};
+use managed::{collect_native_catalog_template, normalize_model_catalog_values};
 
 #[cfg(test)]
-mod ultra_tests {
+mod mode_tests {
     use super::*;
-    use zenith_relay_core::catalog::official_codex_ultra_rows;
+    use zenith_relay_core::catalog::official_codex_mode_rows;
 
     #[test]
     fn bundled_codex_metadata_uses_exact_models_and_only_client_owned_fields() {
         let catalog = json!({"models": [
             {"slug": "gpt-future", "supported_reasoning_levels": [
-                {"effort": "max"}, {"effort": "ultra"}
+                {"effort": "max"}, {"effort": "ultra"}, {"effort": "persistent"}
             ], "multi_agent_version": "v2", "multi_agent_reasoning_effort": "xhigh",
                "base_instructions": "not a Relay instruction",
                "context_window": 272000, "max_context_window": 872000,
@@ -65,8 +63,11 @@ mod ultra_tests {
                "supported_reasoning_levels": [{"effort": "max"}]},
             {"slug": "gpt-other", "supported_reasoning_levels": [{"effort": "max"}]}
         ]});
-        let official = official_codex_ultra_rows(&catalog);
-        assert!(official.contains_key("gpt-future"));
+        let official = official_codex_mode_rows(&catalog);
+        assert_eq!(
+            official["gpt-future"]["supported_reasoning_levels"],
+            json!([{"effort":"ultra"},{"effort":"persistent"}])
+        );
         assert!(!official.contains_key("gpt-other"));
         assert!(!official.contains_key("gpt-short"));
         for field in [
@@ -101,6 +102,14 @@ mod ultra_tests {
         )
         .unwrap();
         let managed: Value = serde_json::from_str(&managed).unwrap();
+        // Direct API profiles don't have an owning ChatGPT account card.
+        assert_eq!(
+            managed["models"][0]["supported_reasoning_levels"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
         assert_eq!(
             managed["models"][0]["supported_reasoning_levels"][2]["effort"],
             "ultra"
@@ -133,7 +142,7 @@ mod ultra_tests {
 
     #[test]
     fn managed_catalog_adds_gpt_6_sol_ultra_without_a_child_effort() {
-        let official = official_codex_ultra_rows(&json!({"models": [{
+        let official = official_codex_mode_rows(&json!({"models": [{
             "slug": "gpt-6-sol",
             "supported_reasoning_levels": [{"effort": "ultra"}],
             "multi_agent_version": "v2",
@@ -185,7 +194,7 @@ mod ultra_tests {
         let cli = json!({"models": [{"slug": "gpt-6-sol", "supported_reasoning_levels": [
             {"effort": "max"}
         ]}]});
-        assert!(official_codex_ultra_rows(&cli).is_empty());
+        assert!(official_codex_mode_rows(&cli).is_empty());
 
         let root = crate::files::test_temp_root("codex-bin");
         let older = root.join("older");

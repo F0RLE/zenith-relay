@@ -23,8 +23,7 @@ pub(super) fn assert_direct_reads_reject(home: &Path, backups: &Path) {
     );
     assert_unsafe_backup_error(
         switch_to_account_with_intent(
-            home,
-            backups,
+            ProfileSwitch::new(home, backups),
             "synthetic-account",
             &tokens,
             "provider",

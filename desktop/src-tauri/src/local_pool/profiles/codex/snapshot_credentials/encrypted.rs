@@ -62,11 +62,7 @@ fn storage_error() -> LocalPoolError {
 }
 
 fn ciphertext(path: &Path) -> Result<Option<Vec<u8>>> {
-    match crate::files::read_regular_file_bounded(path, MAX_BYTES) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(storage_error()),
-    }
+    crate::files::read_optional_regular_file_bounded(path, MAX_BYTES).map_err(|_| storage_error())
 }
 
 fn decode(bytes: &[u8], passphrase: &str) -> Result<Document> {

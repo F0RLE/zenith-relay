@@ -3,6 +3,7 @@ use crate::launcher::settings::Application;
 use crate::local_pool::{
     commands,
     error::{CommandError, ErrorCode, LocalPoolError},
+    models::{GatewaySettings, OpenCodeTransport},
     state::DesktopState,
 };
 use serde::Serialize;
@@ -15,6 +16,8 @@ pub(crate) struct ApplicationProtocolSetting {
     policy: UpstreamProtocolPolicy,
     available: Vec<UpstreamProtocolPolicy>,
     reconnect_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opencode_transport: Option<OpenCodeTransport>,
 }
 
 fn client_supported(application: Application, client: WireApi) -> bool {
@@ -47,19 +50,6 @@ fn available_protocols(
         .collect()
 }
 
-fn policy(
-    state: &DesktopState,
-    application: Application,
-) -> Result<UpstreamProtocolPolicy, LocalPoolError> {
-    Ok(state
-        .store()?
-        .gateway()
-        .application_protocols
-        .get(&application)
-        .copied()
-        .unwrap_or_default())
-}
-
 async fn setting(
     state: &DesktopState,
     application: Application,
@@ -68,14 +58,26 @@ async fn setting(
     let connection_state = state.clone();
     let reconnect_required =
         commands::run_blocking(move || needs_reconnect(&connection_state, application)).await?;
+    let available = available_protocols(application, &snapshot.gateway.models);
+    let store = state.store()?;
+    let gateway = store.gateway();
     Ok(ApplicationProtocolSetting {
-        policy: policy(state, application)?,
-        available: available_protocols(application, &snapshot.gateway.models),
+        policy: gateway
+            .application_protocols
+            .get(&application)
+            .copied()
+            .unwrap_or_default(),
+        available,
         reconnect_required,
+        opencode_transport: (application == Application::Opencode)
+            .then_some(gateway.opencode_transport),
     })
 }
 
-fn needs_reconnect(state: &DesktopState, application: Application) -> Result<bool, LocalPoolError> {
+pub(crate) fn needs_reconnect(
+    state: &DesktopState,
+    application: Application,
+) -> Result<bool, LocalPoolError> {
     let reconnect_required = match application {
         Application::Chatgpt => !super::codex::profile_bindings(
             &crate::platform::default_codex_home(),
@@ -147,9 +149,70 @@ pub(crate) async fn set_application_upstream_protocol(
     Ok(current)
 }
 
+fn update_transport(
+    gateway: &mut GatewaySettings,
+    transport: OpenCodeTransport,
+    expected: OpenCodeTransport,
+) -> Result<(), LocalPoolError> {
+    if gateway.opencode_transport != expected {
+        return Err(LocalPoolError::new(
+            ErrorCode::Conflict,
+            "OpenCode transport changed; reload the setting",
+        ));
+    }
+    gateway.opencode_transport = transport;
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn set_opencode_transport(
+    transport: OpenCodeTransport,
+    expected: OpenCodeTransport,
+    state: State<'_, DesktopState>,
+) -> Result<ApplicationProtocolSetting, CommandError> {
+    let _mutation = state.setup_guard().await;
+    let mut current = setting(&state, Application::Opencode).await?;
+    {
+        let mut store = state.store()?;
+        let mut gateway = store.gateway().clone();
+        update_transport(&mut gateway, transport, expected)?;
+        store.replace_gateway(gateway)?;
+    }
+    current.opencode_transport = Some(transport);
+    if !current.reconnect_required && transport != expected {
+        crate::local_pool::runtime::queue_active_client_catalog_refresh(&state);
+    }
+    Ok(current)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_transport_is_revision_checked_and_independent_of_upstream_settings() {
+        let mut legacy = serde_json::to_value(GatewaySettings::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("opencodeTransport");
+        legacy["applicationProtocols"] = serde_json::json!({"opencode":"messages"});
+        legacy["codexWebsocketsEnabled"] = false.into();
+        let mut gateway: GatewaySettings = serde_json::from_value(legacy.clone()).unwrap();
+        use OpenCodeTransport::{Auto, Http, Websocket};
+        assert_eq!(gateway.opencode_transport, Auto);
+        update_transport(&mut gateway, Websocket, Auto).unwrap();
+        assert_eq!(
+            update_transport(&mut gateway, Http, Auto).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        legacy["opencodeTransport"] = "websocket".into();
+        assert_eq!(serde_json::to_value(&gateway).unwrap(), legacy);
+        update_transport(&mut gateway, Http, Websocket).unwrap();
+        assert_eq!(
+            serde_json::to_value(&gateway).unwrap()["opencodeTransport"],
+            "http"
+        );
+        legacy["opencodeTransport"] = "unsupported".into();
+        assert!(serde_json::from_value::<GatewaySettings>(legacy).is_err());
+    }
 
     #[test]
     fn application_protocol_choices_require_an_executable_client_route() {

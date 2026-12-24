@@ -44,6 +44,25 @@ impl SnapshotTiming {
         self.last = Some(now);
     }
 
+    /// Keep slow components with the inclusive `inputs` sample even after
+    /// frequent snapshots have evicted the separate lock-wait measurement.
+    pub(super) fn input_stages(&mut self) -> impl FnMut(&'static str) + '_ {
+        let mut cursor = self.last;
+        move |stage| {
+            let Some(last) = cursor else { return };
+            let now = Instant::now();
+            cursor = Some(now);
+            let duration = now.duration_since(last);
+            if duration >= Duration::from_millis(50) {
+                self.stages.push(PerformanceSample {
+                    name: "snapshot_stage",
+                    duration_ms: duration.as_secs_f64() * 1_000.0,
+                    context: Some(stage),
+                });
+            }
+        }
+    }
+
     pub(super) fn record_store_lock_wait(&mut self, duration: Duration) {
         if self.last.is_none() {
             return;
@@ -158,11 +177,27 @@ mod tests {
     #[test]
     fn disabled_snapshot_timing_does_not_allocate_or_collect() {
         let mut timing = SnapshotTiming::new(false);
+        timing.input_stages()("inputs_gateway");
         timing.mark("inputs");
         timing.record_store_lock_wait(Duration::from_millis(10));
         assert!(timing.last.is_none());
         assert!(timing.stages.is_empty());
         assert_eq!(timing.stages.capacity(), 0);
+    }
+
+    #[test]
+    fn slow_input_component_does_not_restart_the_inclusive_stage() {
+        let mut timing = SnapshotTiming::new(true);
+        let start = Instant::now() - Duration::from_millis(300);
+        timing.last = Some(start);
+        timing.input_stages()("inputs_gateway");
+        assert_eq!(timing.last, Some(start));
+        timing.mark("inputs");
+        let samples = timing.into_samples(start.elapsed());
+        assert_eq!(samples[0].context, Some("inputs_gateway"));
+        assert!(samples[0].duration_ms >= 300.0);
+        assert_eq!(samples[1].context, Some("inputs"));
+        assert!(samples[1].duration_ms >= samples[0].duration_ms);
     }
 
     #[test]

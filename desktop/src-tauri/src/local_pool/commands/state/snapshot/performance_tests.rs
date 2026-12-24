@@ -74,6 +74,7 @@ async fn measure_full_snapshot_projection() {
         assert_eq!(snapshot.sources.len(), 3);
         assert!(snapshot.gateway.running);
         assert_eq!(snapshot.gateway.routing_order.len(), 3);
+        assert_eq!(snapshot.gateway.pool_rotation.queued_requests, Some(0));
         assert_eq!(
             snapshot
                 .sources

@@ -1,5 +1,18 @@
 use super::*;
 
+#[test]
+fn snapshot_connection_uses_the_active_route_before_the_login_type() {
+    use SnapshotConnection::*;
+    let auth = Some(r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fixture"}}"#);
+    assert_eq!(snapshot_connection(None, auth), Chatgpt);
+    assert_eq!(snapshot_connection(None, None), SignedOut);
+    assert_eq!(snapshot_connection(None, Some("invalid")), Unknown);
+    let api = "profile='chosen'\n[profiles.chosen]\nmodel_provider='custom'\n";
+    assert_eq!(snapshot_connection(Some(api), auth), Api);
+    let relay = "model_provider='zenith_relay_local'\n";
+    assert_eq!(snapshot_connection(Some(relay), auth), Relay);
+}
+
 mod consistency;
 mod credentials;
 mod managed;

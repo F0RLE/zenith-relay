@@ -26,7 +26,9 @@ pub(crate) mod rotation;
 pub(crate) mod transport;
 use redact::{safe_code, safe_detail, safe_operation, safe_text, truncate_text};
 
-const LOGS_DIRECTORY: &str = "logs";
+fn logs_root(root: &std::path::Path) -> PathBuf {
+    crate::storage_paths::StoragePaths::from_root(root).logs_root()
+}
 const ERRORS_DIRECTORY: &str = "errors";
 const CRASHES_DIRECTORY: &str = "crashes";
 const OPERATIONS_DIRECTORY: &str = "operations";

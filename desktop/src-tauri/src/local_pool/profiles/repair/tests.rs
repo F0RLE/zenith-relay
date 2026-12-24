@@ -1,12 +1,17 @@
 use super::scan::*;
 use super::snapshot::*;
 use super::*;
+use std::io::{BufRead, BufReader};
 
 mod catalog_transfer;
+mod crash;
 mod history_sync;
+mod rollback;
 mod snapshots;
 
-fn fixture(name: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+pub(in crate::local_pool::profiles) fn fixture(
+    name: &str,
+) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
     let root = crate::files::test_temp_root(&format!("repair-{name}"));
     let state = root.join("state");
     let backups = root.join("backups");
@@ -57,16 +62,7 @@ fn rollout_enumeration_rejects_an_external_session_directory() {
     let profile = fs::canonicalize(profile).unwrap();
     let mut seen = HashSet::new();
     let mut collection = RolloutCollection::default();
-    let mut remaining = MAX_TOTAL_REWRITE_BYTES;
-    let result = collect_rollouts(
-        &sessions,
-        &profile,
-        "openai",
-        0,
-        &mut seen,
-        &mut collection,
-        &mut remaining,
-    );
+    let result = collect_rollouts(&sessions, &profile, "openai", 0, &mut seen, &mut collection);
     assert!(result.is_err());
     assert!(seen.is_empty());
     assert!(collection.history.is_empty());

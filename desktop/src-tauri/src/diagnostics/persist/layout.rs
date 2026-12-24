@@ -21,31 +21,38 @@ pub(in crate::diagnostics) fn root_path() -> PathBuf {
 }
 
 fn fallback_root() -> PathBuf {
-    #[cfg(debug_assertions)]
-    if let Some(path) = absolute_environment_path(env::var_os("ZENITH_RELAY_DEV_DATA_DIR")) {
-        return path;
-    }
-
+    // A debug override is not trusted until platform::relay_dir validates it.
+    // After that, initialize() replaces this early-startup fallback.
     if cfg!(target_os = "windows") {
         absolute_environment_path(env::var_os("LOCALAPPDATA"))
             .unwrap_or_else(env::temp_dir)
-            .join("Zenith Relay")
+            .join(crate::storage_paths::RELAY_DIRECTORY)
     } else if cfg!(target_os = "macos") {
         env::home_dir()
             .and_then(checked_absolute_path)
             .unwrap_or_else(env::temp_dir)
             .join("Library")
             .join("Application Support")
-            .join("Zenith Relay")
+            .join(crate::storage_paths::RELAY_DIRECTORY)
     } else {
-        absolute_environment_path(env::var_os("XDG_DATA_HOME"))
+        let root = absolute_environment_path(env::var_os("XDG_DATA_HOME"))
             .or_else(|| {
                 env::home_dir()
                     .and_then(checked_absolute_path)
                     .map(|home| home.join(".local/share"))
             })
             .unwrap_or_else(env::temp_dir)
-            .join("Zenith Relay")
+            .join(crate::storage_paths::RELAY_DIRECTORY);
+        // When XDG state and data coincide, an early error must not create
+        // the target of the upcoming whole-directory migration.
+        #[cfg(all(target_os = "linux", not(debug_assertions)))]
+        if logs_root(&root).starts_with(&root) && !root.exists() {
+            let legacy = root.with_file_name("Zenith Relay");
+            if legacy.is_dir() {
+                return legacy;
+            }
+        }
+        root
     }
 }
 
@@ -92,7 +99,7 @@ pub(in crate::diagnostics) fn write_debug_marker(root: &Path, enabled: bool) -> 
 }
 
 fn debug_marker_path(root: &Path) -> PathBuf {
-    root.join(LOGS_DIRECTORY).join(DEBUG_MARKER_FILE)
+    logs_root(root).join(DEBUG_MARKER_FILE)
 }
 
 fn debug_marker_exists(marker: &Path) -> Result<bool, String> {
@@ -105,17 +112,17 @@ fn debug_marker_exists(marker: &Path) -> Result<bool, String> {
 }
 
 pub(in crate::diagnostics) fn ensure_layout(root: &Path) -> bool {
-    if !ensure_real_directory(root) {
+    let logs = logs_root(root);
+    if logs.starts_with(root) && !ensure_diagnostic_directory(root) {
         return false;
     }
-    let logs = root.join(LOGS_DIRECTORY);
     for directory in [
         logs.clone(),
         logs.join(ERRORS_DIRECTORY),
         logs.join(CRASHES_DIRECTORY),
         logs.join(OPERATIONS_DIRECTORY),
     ] {
-        if !ensure_real_directory(&directory) {
+        if !ensure_diagnostic_directory(&directory) {
             return false;
         }
     }
@@ -150,31 +157,18 @@ pub(in crate::diagnostics) fn ensure_layout(root: &Path) -> bool {
     true
 }
 
-pub(in crate::diagnostics::persist) fn ensure_real_directory(path: &Path) -> bool {
-    if !is_clean_absolute_path(path) {
-        return false;
-    }
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata.is_dir() && !metadata.file_type().is_symlink(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if fs::create_dir_all(path).is_err() {
-                return false;
-            }
-            fs::symlink_metadata(path)
-                .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
-        }
-        Err(_) => false,
-    }
+pub(super) fn ensure_diagnostic_directory(path: &Path) -> bool {
+    is_clean_absolute_path(path) && crate::files::ensure_real_directory(path).is_ok()
 }
 
 // Keep checking the path boundary, but do not recreate/check every sibling
 // directory and README for every event. Full layout setup belongs to startup.
 pub(in crate::diagnostics::persist) fn ensure_area(root: &Path, area: &str) -> Option<PathBuf> {
-    let logs = root.join(LOGS_DIRECTORY);
+    let logs = logs_root(root);
     let directory = logs.join(area);
-    (ensure_real_directory(root)
-        && ensure_real_directory(&logs)
-        && ensure_real_directory(&directory))
+    ((!logs.starts_with(root) || ensure_diagnostic_directory(root))
+        && ensure_diagnostic_directory(&logs)
+        && ensure_diagnostic_directory(&directory))
     .then_some(directory)
 }
 
@@ -243,12 +237,14 @@ mod tests {
 
     #[test]
     fn diagnostic_directory_creation_rejects_relative_and_parent_paths() {
-        assert!(!ensure_real_directory(Path::new(
+        assert!(!ensure_diagnostic_directory(Path::new(
             "relative-diagnostic-root"
         )));
         let root =
             crate::diagnostics::tests::test_root("invalid-environment-root").join("uncreated");
-        assert!(!ensure_real_directory(&root.join("..").join("outside")));
+        assert!(!ensure_diagnostic_directory(
+            &root.join("..").join("outside")
+        ));
         assert!(!root.exists());
     }
 }

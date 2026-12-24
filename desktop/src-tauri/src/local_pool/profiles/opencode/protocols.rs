@@ -4,6 +4,8 @@ mod merge;
 use merge::{existing_protocol, merge_groups, provider_with_models};
 use std::collections::BTreeMap;
 
+pub(super) const WS_PACKAGE: &str = "@opencode/ai/providers/openai/responses";
+
 pub(super) const GROUPS: [(WireApi, &str, &str); 4] = [
     (
         WireApi::Responses,
@@ -112,6 +114,25 @@ pub(super) fn provider(
         model_config_for_protocol(models, protocol),
         protocol,
     )
+}
+
+// OpenCode selects a channel for the entire provider. The compatible Responses
+// package is HTTP-only even if settings.transport requests WebSocket.
+fn configure_responses_transport(
+    provider: &mut Value,
+    models: &[ModelSummary],
+    transport: OpenCodeTransport,
+) {
+    let websocket = !models.is_empty()
+        && match transport {
+            OpenCodeTransport::Auto => models.iter().all(|model| native(model, WireApi::Responses)),
+            OpenCodeTransport::Websocket => true,
+            OpenCodeTransport::Http => false,
+        };
+    if websocket {
+        provider["package"] = WS_PACKAGE.into();
+    }
+    provider["settings"]["transport"] = if websocket { "websocket" } else { "http" }.into();
 }
 
 mod apply;

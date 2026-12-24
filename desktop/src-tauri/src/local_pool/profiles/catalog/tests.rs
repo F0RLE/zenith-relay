@@ -85,7 +85,7 @@ fn catalog_refresh_targets_direct_source_unless_a_system_gateway_key_owns_it() {
     let id = source.id.as_str();
     let sources = std::slice::from_ref(&source);
     assert!(matches!(
-        catalog_refresh_target(id, &[], sources),
+        catalog_refresh_target(id, &[], sources, &ModelMetadataCatalog::empty()),
         Some(CodexCatalogRefreshTarget::DirectSource(input)) if input.models == source.models
     ));
     let system_key = LocalGatewayKeyRecord {
@@ -98,7 +98,7 @@ fn catalog_refresh_targets_direct_source_unless_a_system_gateway_key_owns_it() {
         last_used_at: None,
     };
     assert!(matches!(
-        catalog_refresh_target(id, &[system_key], sources),
+        catalog_refresh_target(id, &[system_key], sources, &ModelMetadataCatalog::empty()),
         Some(CodexCatalogRefreshTarget::LocalGateway)
     ));
 }
@@ -106,12 +106,18 @@ fn catalog_refresh_targets_direct_source_unless_a_system_gateway_key_owns_it() {
 #[test]
 fn direct_catalog_requires_an_enabled_native_responses_binding() {
     let mut source = synthetic_responses_source();
+    let catalog = ModelMetadataCatalog::empty();
     let check = |source: &ProviderSourceRecord, code| {
         assert_eq!(
-            DirectCodexCatalog::from_source(source).err().unwrap().code,
+            DirectCodexCatalog::from_source(source, &catalog)
+                .err()
+                .unwrap()
+                .code,
             code
         );
-        assert!(catalog_refresh_target(&source.id, &[], std::slice::from_ref(source)).is_none());
+        let target =
+            catalog_refresh_target(&source.id, &[], std::slice::from_ref(source), &catalog);
+        assert!(target.is_none());
     };
     source.enabled = false;
     check(&source, ErrorCode::Conflict);
@@ -149,7 +155,8 @@ fn direct_catalog_shares_exact_responses_limits_and_empty_policy() {
         })
         .to_vec();
     let prepare = |source: &ProviderSourceRecord, purpose| {
-        DirectCodexCatalog::from_source(source)?.prepare(&state, &profile, purpose)
+        DirectCodexCatalog::from_source(source, &state.model_metadata_catalog())?
+            .prepare(&state, &profile, purpose)
     };
     for purpose in [CodexCatalogPurpose::Attach, CodexCatalogPurpose::Refresh] {
         let catalog = prepare(&source, purpose).unwrap();

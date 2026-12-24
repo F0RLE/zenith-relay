@@ -1,10 +1,11 @@
-use super::{MAX_EXPORT_TEXT, UsageExportRow};
+use super::MAX_EXPORT_TEXT;
 use crate::files::atomic_write;
 use crate::local_pool::{
     commands::pick_export_path,
     error::{CommandError, ErrorCode, LocalPoolError},
 };
 use serde::Serialize;
+use std::path::PathBuf;
 use tauri::AppHandle;
 use zenith_relay_core::accounts::AccountExportDocument;
 
@@ -13,11 +14,7 @@ pub(super) fn write_export(
     export_document: &impl Serialize,
     app: &AppHandle,
 ) -> Result<Option<String>, CommandError> {
-    let filename = format!(
-        "{prefix}-{}.json",
-        chrono::Utc::now().format("%Y%m%d-%H%M%S")
-    );
-    let Some(path) = pick_export_path(app, filename, "JSON", "json")? else {
+    let Some(path) = pick_json_export_path(prefix, app)? else {
         return Ok(None);
     };
     let content = serde_json::to_string_pretty(export_document).map_err(|error| {
@@ -28,6 +25,17 @@ pub(super) fn write_export(
     })?;
     atomic_write(&path, &format!("{content}\n")).map_err(super::io_error)?;
     Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+pub(super) fn pick_json_export_path(
+    prefix: &str,
+    app: &AppHandle,
+) -> Result<Option<PathBuf>, LocalPoolError> {
+    let filename = format!(
+        "{prefix}-{}.json",
+        chrono::Utc::now().format("%Y%m%d-%H%M%S")
+    );
+    pick_export_path(app, filename, "JSON", "json")
 }
 
 pub(crate) fn write_account_export(
@@ -61,32 +69,10 @@ pub(crate) fn write_account_export(
         )?;
         crate::files::atomic_write_bytes(&path, &bytes).map_err(super::io_error)?;
     } else {
+        crate::local_pool::accounts::protected_transfer::require_plaintext_permission()?;
         atomic_write(&path, &document.content).map_err(super::io_error)?;
     }
     Ok(Some(path.to_string_lossy().into_owned()))
-}
-
-pub(super) fn invalid_export_row(row: &UsageExportRow) -> bool {
-    [&row.time, &row.connection]
-        .into_iter()
-        .any(|export_text| invalid_text(export_text))
-        || [
-            row.model.as_deref(),
-            row.request_id.as_deref(),
-            row.error_category.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(invalid_text)
-        || [
-            row.requested_reasoning_effort.as_deref(),
-            row.effective_reasoning_effort.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|reasoning_effort| {
-            zenith_relay_core::normalize_reasoning_effort(reasoning_effort).is_none()
-        })
 }
 
 pub(super) fn invalid_text(text: &str) -> bool {

@@ -530,8 +530,15 @@ fn explicit_account_activation_rebases_new_login_from_either_managed_profile() {
         let fresh_auth = r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fresh"}}"#;
         fs::write(home.join(AUTH_FILE), fresh_auth).unwrap();
 
-        switch_to_account_with_intent(&home, &backups, "next", &tokens, "provider", true, &secrets)
-            .unwrap();
+        switch_to_account_with_intent(
+            ProfileSwitch::new(&home, &backups),
+            "next",
+            &tokens,
+            "provider",
+            true,
+            &secrets,
+        )
+        .unwrap();
         restore_account_with(&home, &backups, &secrets).unwrap();
         assert_eq!(
             fs::read_to_string(home.join(AUTH_FILE)).unwrap(),
@@ -554,8 +561,15 @@ fn explicit_account_activation_keeps_an_external_config_change() {
     )
     .unwrap();
 
-    switch_to_account_with_intent(&home, &backups, "next", &tokens, "provider", true, &secrets)
-        .unwrap();
+    switch_to_account_with_intent(
+        ProfileSwitch::new(&home, &backups),
+        "next",
+        &tokens,
+        "provider",
+        true,
+        &secrets,
+    )
+    .unwrap();
     restore_account_with(&home, &backups, &secrets).unwrap();
     let restored = parse_config(&fs::read_to_string(home.join(CONFIG_FILE)).unwrap()).unwrap();
     assert_eq!(root_model_provider(&restored).as_deref(), Some("external"));

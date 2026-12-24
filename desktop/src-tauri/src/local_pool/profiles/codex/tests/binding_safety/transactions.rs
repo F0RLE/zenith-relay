@@ -59,7 +59,8 @@ pub(super) fn assert_switch_rollback_rejects_unsafe_backup(
     memory
         .save("synthetic-transaction-secret", "before")
         .unwrap();
-    let error = switch_transaction::run(home, &memory, |secrets| {
+    let target = ProfileSwitch::new(home, path.parent().unwrap());
+    let error = switch_transaction::run(target, &memory, |secrets| {
         replace_if_unchanged(path, &Some(b"before".to_vec()), "managed")?;
         secrets.save("synthetic-transaction-secret", "managed")?;
         make_unsafe(path);
@@ -104,7 +105,8 @@ fn account_backup_transactions_still_restore_regular_and_missing_snapshots() {
     );
     fs::write(&path, b"before").unwrap();
     let _profile_guard = lock_codex_profile();
-    let result = switch_transaction::run(&home, &MemorySecrets::default(), |_| {
+    let target = ProfileSwitch::new(&home, &backups);
+    let result = switch_transaction::run(target, &MemorySecrets::default(), |_| {
         replace_if_unchanged(&path, &Some(b"before".to_vec()), "managed")?;
         Err::<(), _>(LocalPoolError::invalid_state("synthetic failure"))
     });

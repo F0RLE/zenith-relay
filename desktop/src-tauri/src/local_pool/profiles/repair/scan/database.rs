@@ -108,14 +108,14 @@ pub(in crate::local_pool::profiles::repair) fn scan_database(
     let connection =
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(db_error)?;
     let thread_columns = table_columns(&connection, "threads")?;
-    let mut rows = Vec::new();
+    let mut changes = DatabaseChanges::default();
     if ["id", "model_provider", "rollout_path"]
         .iter()
         .all(|column| thread_columns.contains(*column))
     {
         let mut statement = connection
             .prepare(
-                "SELECT id, COALESCE(model_provider, ''), rollout_path \
+                "SELECT id, model_provider, rollout_path \
                  FROM threads \
                  WHERE COALESCE(model_provider, '') <> ?1 \
                  ORDER BY id",
@@ -123,38 +123,37 @@ pub(in crate::local_pool::profiles::repair) fn scan_database(
             .map_err(db_error)?;
         let candidates = statement
             .query_map([target], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
+                Ok(DatabaseThreadSnapshot {
+                    id: row.get(0)?,
+                    model_provider: row.get(1)?,
+                    rollout_path: row.get(2)?,
+                })
             })
             .map_err(db_error)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_error)?;
-        rows = candidates
+        changes.threads = candidates
             .into_iter()
-            .filter_map(|(id, provider, rollout_path)| {
-                canonical_rollout_path(profile_root, &rollout_path)
-                    .filter(|canonical| eligible_rollout_paths.contains(canonical))
-                    .map(|canonical| (id, provider, rollout_path, canonical))
+            .filter(|thread| {
+                canonical_rollout_path(profile_root, &thread.rollout_path)
+                    .is_some_and(|canonical| eligible_rollout_paths.contains(&canonical))
             })
             .collect();
     }
 
     let catalog_columns = table_columns(&connection, "local_thread_catalog")?;
-    let mut catalog_rows = Vec::new();
     if ["host_id", "thread_id", "model_provider"]
         .iter()
         .all(|column| catalog_columns.contains(*column))
     {
-        let missing_candidate = if catalog_columns.contains("missing_candidate") {
-            "COALESCE(missing_candidate, 0)"
+        changes.catalog_has_missing_candidate = catalog_columns.contains("missing_candidate");
+        let missing_candidate = if changes.catalog_has_missing_candidate {
+            "missing_candidate"
         } else {
-            "0"
+            "NULL"
         };
         let query = format!(
-            "SELECT COALESCE(host_id, ''), thread_id, COALESCE(model_provider, ''), {missing_candidate} \
+            "SELECT host_id, thread_id, model_provider, {missing_candidate} \
              FROM local_thread_catalog \
              WHERE COALESCE(thread_id, '') <> '' \
              ORDER BY host_id, thread_id"
@@ -162,58 +161,57 @@ pub(in crate::local_pool::profiles::repair) fn scan_database(
         let mut statement = connection.prepare(&query).map_err(db_error)?;
         let candidates = statement
             .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
+                Ok(DatabaseCatalogThreadSnapshot {
+                    host_id: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    model_provider: row.get(2)?,
+                    missing_candidate: row.get(3)?,
+                })
             })
             .map_err(db_error)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_error)?;
-        catalog_rows = candidates
+        changes.catalog_threads = candidates
             .into_iter()
-            .filter(|(_, thread_id, provider, missing_candidate)| {
-                eligible_thread_ids.contains(thread_id)
-                    && (provider != target || *missing_candidate != 0)
+            .filter(|thread| {
+                eligible_thread_ids.contains(&thread.thread_id)
+                    && (thread.model_provider.as_deref() != Some(target)
+                        || thread.missing_candidate.unwrap_or_default() != 0)
             })
             .collect();
     }
 
     let mut hasher = Sha256::new();
-    for (id, provider, rollout_path, _) in &rows {
+    for thread in &changes.threads {
         hasher.update(b"threads");
-        for field_text in [id, provider, rollout_path] {
-            hasher.update((field_text.len() as u64).to_le_bytes());
-            hasher.update(field_text.as_bytes());
-        }
+        hash_text(&mut hasher, Some(&thread.id));
+        hash_text(&mut hasher, thread.model_provider.as_deref());
+        hash_text(&mut hasher, Some(&thread.rollout_path));
     }
-    for (host_id, thread_id, provider, missing_candidate) in &catalog_rows {
+    hasher.update([u8::from(changes.catalog_has_missing_candidate)]);
+    for thread in &changes.catalog_threads {
         hasher.update(b"local_thread_catalog");
-        for field_text in [host_id, thread_id, provider] {
-            hasher.update((field_text.len() as u64).to_le_bytes());
-            hasher.update(field_text.as_bytes());
-        }
-        hasher.update(missing_candidate.to_le_bytes());
+        hash_text(&mut hasher, thread.host_id.as_deref());
+        hash_text(&mut hasher, Some(&thread.thread_id));
+        hash_text(&mut hasher, thread.model_provider.as_deref());
+        hasher.update([u8::from(thread.missing_candidate.is_some())]);
+        hasher.update(thread.missing_candidate.unwrap_or_default().to_le_bytes());
     }
     Ok(DatabaseSnapshot {
         path: path_string(path),
         hash: hex::encode(hasher.finalize()),
-        rows: rows.len().saturating_add(catalog_rows.len()),
-        threads: rows
-            .iter()
-            .map(|(id, _, rollout_path, _)| DatabaseThreadSnapshot {
-                id: id.clone(),
-                rollout_path: rollout_path.clone(),
-            })
-            .collect(),
-        catalog_threads: catalog_rows
-            .iter()
-            .map(|(host_id, thread_id, _, _)| DatabaseCatalogThreadSnapshot {
-                host_id: host_id.clone(),
-                thread_id: thread_id.clone(),
-            })
-            .collect(),
+        rows: changes
+            .threads
+            .len()
+            .saturating_add(changes.catalog_threads.len()),
+        changes,
     })
+}
+
+fn hash_text(hasher: &mut Sha256, text: Option<&str>) {
+    let length = text.map_or(u64::MAX, |text| text.len() as u64);
+    hasher.update(length.to_le_bytes());
+    if let Some(text) = text {
+        hasher.update(text.as_bytes());
+    }
 }

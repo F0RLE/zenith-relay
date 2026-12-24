@@ -1,10 +1,22 @@
+use super::database::{Direction, update_database};
+use super::rollout::{rewrite_rollout, rollback_rollout};
 use super::*;
-use zenith_relay_core::atomic_file::{StagedWrite, StagingMode};
 
 pub(in crate::local_pool::profiles::repair) fn create_backup(
     directory: &Path,
     backup_id: &str,
     snapshot: &RepairSnapshot,
+) -> Result<RepairManifest, String> {
+    create_backup_with_space(directory, backup_id, snapshot, |path| {
+        fs4::available_space(path)
+    })
+}
+
+pub(in crate::local_pool::profiles::repair) fn create_backup_with_space(
+    directory: &Path,
+    backup_id: &str,
+    snapshot: &RepairSnapshot,
+    available_space: impl Fn(&Path) -> std::io::Result<u64>,
 ) -> Result<RepairManifest, String> {
     let rollout_entries = snapshot
         .rollout_files
@@ -14,6 +26,8 @@ pub(in crate::local_pool::profiles::repair) fn create_backup(
             original_path: file.path.clone(),
             backup_path: path_string(&PathBuf::from("rollouts").join(format!("{index}.jsonl"))),
             sqlite: false,
+            rollout_hash: Some(file.hash.clone()),
+            database_changes: None,
         });
     let database_entries = snapshot
         .databases
@@ -23,27 +37,48 @@ pub(in crate::local_pool::profiles::repair) fn create_backup(
             original_path: database.path.clone(),
             backup_path: path_string(&PathBuf::from("databases").join(format!("{index}.sqlite"))),
             sqlite: true,
+            rollout_hash: None,
+            database_changes: Some(database.changes.clone()),
         });
     let manifest = RepairManifest {
         version: SNAPSHOT_VERSION,
         backup_id: backup_id.to_string(),
+        target_provider: Some(snapshot.target_provider.clone()),
         profile_roots: snapshot.profile_roots.clone(),
         entries: rollout_entries.chain(database_entries).collect(),
         created_at_ms: now_ms(),
     };
-    let bytes = serde_json::to_vec_pretty(&manifest)
+    let bytes = serde_json::to_vec(&manifest)
         .map_err(|_| "repair backup manifest serialization failed".to_string())?;
     if bytes.len() as u64 > MAX_REPAIR_MANIFEST_BYTES {
         return Err("repair backup manifest is too large".to_string());
     }
-    // Reject unreadable recovery metadata before creating a partial backup that
-    // retention could mistake for a newer, usable recovery point.
-    fs::create_dir_all(directory).map_err(io_error)?;
+    let backup_root = directory
+        .parent()
+        .ok_or_else(|| "repair backup path is invalid".to_string())?;
+    super::space::check_backup_space(backup_root, &manifest, bytes.len(), &available_space)?;
+    fs::create_dir_all(backup_root).map_err(io_error)?;
+    fs::create_dir(directory).map_err(io_error)?;
+    if let Err(error) = write_backup(directory, &manifest, &bytes, &available_space) {
+        return Err(match fs::remove_dir_all(directory) {
+            Ok(()) => error,
+            Err(cleanup) => format!("{error}; incomplete backup cleanup failed: {cleanup}"),
+        });
+    }
+    Ok(manifest)
+}
+
+fn write_backup(
+    directory: &Path,
+    manifest: &RepairManifest,
+    manifest_bytes: &[u8],
+    available_space: &impl Fn(&Path) -> std::io::Result<u64>,
+) -> Result<(), String> {
     for entry in &manifest.entries {
         let target = directory.join(&entry.backup_path);
         fs::create_dir_all(target.parent().unwrap()).map_err(io_error)?;
         if entry.sqlite {
-            Connection::open(&entry.original_path)
+            Connection::open_with_flags(&entry.original_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(db_error)?
                 .backup(rusqlite::MAIN_DB, &target, rusqlite::backup::NO_PROGRESS)
                 .map_err(db_error)?;
@@ -52,232 +87,86 @@ pub(in crate::local_pool::profiles::repair) fn create_backup(
         }
         sync_file(&target)?;
     }
+    // Measure again after copying so shared volumes account for the space
+    // now occupied by the backup. Publish only a usable recovery point.
+    super::space::check_staging_space(directory, manifest, available_space)?;
     let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(directory.join("manifest.json"))
         .map_err(io_error)?;
-    file.write_all(&bytes).map_err(io_error)?;
-    file.sync_all().map_err(io_error)?;
-    Ok(manifest)
+    file.write_all(manifest_bytes).map_err(io_error)?;
+    file.sync_all().map_err(io_error)
 }
 
 pub(in crate::local_pool::profiles::repair) fn apply_snapshot(
     snapshot: &RepairSnapshot,
+    applied_entries: &mut usize,
+    mut checkpoint: impl FnMut(usize, bool) -> Result<(), String>,
 ) -> Result<(), String> {
-    for rollout_file in &snapshot.rollout_files {
-        rewrite_rollout(
-            Path::new(&rollout_file.path),
+    for rollout in &snapshot.rollout_files {
+        checkpoint(*applied_entries, true)?;
+        rewrite_rollout(rollout, &snapshot.target_provider)?;
+        *applied_entries += 1;
+        checkpoint(*applied_entries, false)?;
+    }
+    for database in &snapshot.databases {
+        checkpoint(*applied_entries, true)?;
+        update_database(
+            Path::new(&database.path),
+            &database.changes,
             &snapshot.target_provider,
-            rollout_file.records,
+            Direction::Apply,
         )?;
-    }
-    for database_snapshot in &snapshot.databases {
-        let mut connection = Connection::open(&database_snapshot.path).map_err(db_error)?;
-        connection
-            .busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(db_error)?;
-        let thread_columns = super::scan::table_columns(&connection, "threads")?;
-        let catalog_columns = super::scan::table_columns(&connection, "local_thread_catalog")?;
-        let catalog_metadata_columns =
-            super::scan::table_columns(&connection, "local_thread_catalog_metadata")?;
-        if !database_snapshot.threads.is_empty()
-            && !["id", "model_provider", "rollout_path"]
-                .iter()
-                .all(|column| thread_columns.contains(*column))
-        {
-            return Err("ChatGPT history database schema changed during repair".to_string());
-        }
-        if !database_snapshot.catalog_threads.is_empty()
-            && !["host_id", "thread_id", "model_provider"]
-                .iter()
-                .all(|column| catalog_columns.contains(*column))
-        {
-            return Err("ChatGPT history database schema changed during repair".to_string());
-        }
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
-
-        let mut changed = 0_usize;
-        for thread in &database_snapshot.threads {
-            let count = transaction
-                .execute(
-                    "UPDATE threads \
-                     SET model_provider = ?1 \
-                     WHERE id = ?2 \
-                       AND rollout_path = ?3 \
-                       AND COALESCE(model_provider, '') <> ?1",
-                    rusqlite::params![snapshot.target_provider, thread.id, thread.rollout_path],
-                )
-                .map_err(db_error)?;
-            changed = changed.saturating_add(count);
-        }
-        let mut catalog_changed = 0_usize;
-        if !database_snapshot.catalog_threads.is_empty() {
-            let changed_predicate = if catalog_columns.contains("missing_candidate") {
-                "(COALESCE(model_provider, '') <> ?1 OR COALESCE(missing_candidate, 0) <> 0)"
-            } else {
-                "COALESCE(model_provider, '') <> ?1"
-            };
-            let query = format!(
-                "UPDATE local_thread_catalog \
-                 SET model_provider = ?1{} \
-                 WHERE COALESCE(host_id, '') = ?2 \
-                   AND thread_id = ?3 \
-                   AND {changed_predicate}",
-                if catalog_columns.contains("missing_candidate") {
-                    ", missing_candidate = 0"
-                } else {
-                    ""
-                }
-            );
-            for thread in &database_snapshot.catalog_threads {
-                let count = transaction
-                    .execute(
-                        &query,
-                        rusqlite::params![
-                            snapshot.target_provider,
-                            thread.host_id,
-                            thread.thread_id
-                        ],
-                    )
-                    .map_err(db_error)?;
-                catalog_changed = catalog_changed.saturating_add(count);
-            }
-            changed = changed.saturating_add(catalog_changed);
-            bump_local_thread_catalog_revision(
-                &transaction,
-                &catalog_metadata_columns,
-                catalog_changed,
-            )?;
-        }
-        let expected = database_snapshot
-            .threads
-            .len()
-            .saturating_add(database_snapshot.catalog_threads.len());
-        if changed != expected || expected != database_snapshot.rows {
-            return Err("ChatGPT history database changed during repair".to_string());
-        }
-        transaction.commit().map_err(db_error)?;
+        *applied_entries += 1;
+        checkpoint(*applied_entries, false)?;
     }
     Ok(())
-}
-
-fn bump_local_thread_catalog_revision(
-    transaction: &rusqlite::Transaction<'_>,
-    metadata_columns: &HashSet<String>,
-    changed_rows: usize,
-) -> Result<(), String> {
-    if changed_rows == 0 || !metadata_columns.contains("catalog_revision") {
-        return Ok(());
-    }
-    let updated = transaction
-        .execute(
-            "UPDATE local_thread_catalog_metadata \
-             SET catalog_revision = COALESCE(catalog_revision, 0) + ?1",
-            [changed_rows as i64],
-        )
-        .map_err(db_error)?;
-    if updated == 0 && metadata_columns.contains("id") {
-        transaction
-            .execute(
-                "INSERT INTO local_thread_catalog_metadata (id, catalog_revision) VALUES (1, ?1)",
-                [changed_rows as i64],
-            )
-            .map_err(db_error)?;
-    }
-    Ok(())
-}
-
-pub(in crate::local_pool::profiles::repair) fn rewrite_rollout(
-    path: &Path,
-    target: &str,
-    expected: usize,
-) -> Result<(), String> {
-    let metadata = super::scan::read_session_metadata(path)?;
-    let mut replacements = super::scan::session_meta_replacements(&metadata, target);
-    if replacements.is_empty() || replacements.len() != expected {
-        return Err("ChatGPT rollout changed during repair".to_string());
-    }
-    let modified_at = fs::metadata(path)
-        .ok()
-        .and_then(|metadata| metadata.modified().ok());
-    replace_file_with(path, false, move |temp_output| {
-        let mut source_file = File::open(path).map_err(io_error)?;
-        let mut position = 0_u64;
-        for replacement in &mut replacements {
-            if replacement.start < position || replacement.end < replacement.start {
-                return Err("ChatGPT rollout changed during repair".to_string());
-            }
-            let prefix_len = replacement.start - position;
-            let copied = {
-                let mut prefix = Read::by_ref(&mut source_file).take(prefix_len);
-                std::io::copy(&mut prefix, temp_output).map_err(io_error)?
-            };
-            if copied != prefix_len {
-                return Err("ChatGPT rollout changed during repair".to_string());
-            }
-            let session_metadata = replacement
-                .session_record
-                .get_mut("payload")
-                .and_then(Value::as_object_mut)
-                .ok_or_else(|| "ChatGPT session metadata is invalid".to_string())?;
-            session_metadata.insert(
-                "model_provider".to_string(),
-                Value::String(target.to_string()),
-            );
-            let updated = serde_json::to_vec(&replacement.session_record)
-                .map_err(|_| "ChatGPT session serialization failed".to_string())?;
-            temp_output.write_all(&updated).map_err(io_error)?;
-            temp_output
-                .write_all(&replacement.separator)
-                .map_err(io_error)?;
-            if source_file
-                .seek(SeekFrom::Start(replacement.end))
-                .map_err(io_error)?
-                != replacement.end
-            {
-                return Err("ChatGPT rollout changed during repair".to_string());
-            }
-            position = replacement.end;
-        }
-        std::io::copy(&mut source_file, temp_output).map_err(io_error)?;
-        Ok(())
-    })?;
-    restore_modified_time(path, modified_at);
-    Ok(())
-}
-
-fn restore_modified_time(path: &Path, modified_at: Option<SystemTime>) {
-    let Some(modified_at) = modified_at else {
-        return;
-    };
-    let _ = OpenOptions::new()
-        .write(true)
-        .open(path)
-        .and_then(|file| file.set_times(fs::FileTimes::new().set_modified(modified_at)));
 }
 
 pub(in crate::local_pool::profiles::repair) fn restore_manifest(
     manifest: &RepairManifest,
     directory: &Path,
+    applied_entries: usize,
 ) -> Result<usize, String> {
-    validate_manifest_paths(manifest, directory)?;
-    let directory = fs::canonicalize(directory).map_err(io_error)?;
+    let target = manifest
+        .target_provider
+        .as_deref()
+        .ok_or_else(|| "repair backup is missing rollback metadata".to_string())?;
+    validate_target_provider(target)?;
+    let entries = &manifest.entries[..applied_entries];
+    let paths = resolve_manifest_entries(&manifest.profile_roots, entries, directory)?;
+    if entries.iter().any(|entry| {
+        if entry.sqlite {
+            entry.database_changes.is_none()
+        } else {
+            entry.rollout_hash.is_none()
+        }
+    }) {
+        return Err("repair backup is missing rollback metadata".to_string());
+    }
+
     let mut restored = 0;
-    for backup_entry in &manifest.entries {
-        let backup = resolve_backup_file(&directory, &backup_entry.backup_path)?;
-        let mut input = File::open(backup).map_err(io_error)?;
-        replace_file_with(
-            Path::new(&backup_entry.original_path),
-            backup_entry.sqlite,
-            move |output| {
-                std::io::copy(&mut input, output).map_err(io_error)?;
-                Ok(())
-            },
-        )?;
-        restored += 1;
+    // Unwind in reverse order. A database transaction that failed to commit
+    // during apply is outside this set, as are the entries after it.
+    for (entry, backup) in entries.iter().zip(paths).rev() {
+        let original = Path::new(&entry.original_path);
+        let changed = if entry.sqlite {
+            update_database(
+                original,
+                entry.database_changes.as_ref().unwrap(),
+                target,
+                Direction::Rollback,
+            )? > 0
+        } else {
+            rollback_rollout(
+                original,
+                &backup,
+                entry.rollout_hash.as_deref().unwrap(),
+                target,
+            )?
+        };
+        restored += usize::from(changed);
     }
     Ok(restored)
 }
@@ -286,20 +175,29 @@ pub(in crate::local_pool::profiles::repair) fn validate_manifest_paths(
     manifest: &RepairManifest,
     directory: &Path,
 ) -> Result<(), String> {
+    resolve_manifest_entries(&manifest.profile_roots, &manifest.entries, directory).map(|_| ())
+}
+
+fn resolve_manifest_entries(
+    profile_roots: &[String],
+    entries: &[BackupEntry],
+    directory: &Path,
+) -> Result<Vec<PathBuf>, String> {
     let directory = portable_canonicalize(directory)?;
-    let roots = manifest
-        .profile_roots
+    let roots = profile_roots
         .iter()
         .map(|path| PathBuf::from(portable_path_value(path)))
         .collect::<Vec<_>>();
-    for backup_entry in &manifest.entries {
-        let original = portable_canonicalize(Path::new(&backup_entry.original_path))?;
-        if !roots.iter().any(|root| original.starts_with(root)) {
-            return Err("repair manifest path escaped its profile".to_string());
-        }
-        resolve_backup_file(&directory, &backup_entry.backup_path)?;
-    }
-    Ok(())
+    entries
+        .iter()
+        .map(|entry| {
+            let original = portable_canonicalize(Path::new(&entry.original_path))?;
+            if !roots.iter().any(|root| original.starts_with(root)) {
+                return Err("repair manifest path escaped its profile".to_string());
+            }
+            resolve_backup_file(&directory, &entry.backup_path)
+        })
+        .collect()
 }
 
 fn resolve_backup_file(directory: &Path, relative: &str) -> Result<PathBuf, String> {
@@ -316,33 +214,4 @@ fn resolve_backup_file(directory: &Path, relative: &str) -> Result<PathBuf, Stri
         return Err("repair backup file is missing".to_string());
     }
     Ok(backup)
-}
-
-fn replace_file_with(
-    path: &Path,
-    sqlite: bool,
-    write: impl FnOnce(&mut File) -> Result<(), String>,
-) -> Result<(), String> {
-    let staged = StagedWrite::prepare(path, StagingMode::Default, write, io_error)?;
-    let previous_repair_path = sibling_path(path, ".repair-previous");
-    if previous_repair_path.exists() {
-        fs::remove_file(&previous_repair_path).map_err(io_error)?;
-    }
-    fs::rename(path, &previous_repair_path).map_err(io_error)?;
-    if sqlite {
-        for suffix in ["-wal", "-shm"] {
-            let sidecar = sibling_path(path, suffix);
-            if sidecar.exists()
-                && let Err(error) = fs::remove_file(sidecar)
-            {
-                let _ = fs::rename(&previous_repair_path, path);
-                return Err(io_error(error));
-            }
-        }
-    }
-    if let Err(error) = staged.commit() {
-        let _ = fs::rename(&previous_repair_path, path);
-        return Err(io_error(error));
-    }
-    fs::remove_file(previous_repair_path).map_err(io_error)
 }

@@ -48,6 +48,7 @@ fn projected_models(
             model_price_overrides: &BTreeMap::new(),
             model_reasoning_allowed_levels: policies,
             model_context_policies: &BTreeMap::new(),
+            profiles: None,
             model_service_tier_overrides: &BTreeMap::new(),
             runtime: None,
             streaming_only: true,
@@ -78,6 +79,7 @@ fn pooled_profile_honors_route_numeric_limits_and_keeps_smaller_custom_windows()
         "http://127.0.0.1:14998/v1",
         "synthetic",
         &models,
+        Some(OpenCodeTransport::Auto),
     )
     .unwrap();
     for id in ["opaque-model", "media-model"] {
@@ -94,6 +96,7 @@ fn pooled_profile_honors_route_numeric_limits_and_keeps_smaller_custom_windows()
         "http://127.0.0.1:14998/v1",
         "synthetic",
         &models,
+        Some(OpenCodeTransport::Auto),
     )
     .unwrap();
     let saved = &config["providers"][PROVIDER_ID]["models"]["opaque-model"]["limit"];
@@ -144,6 +147,7 @@ fn streaming_profile_does_not_inherit_controls_or_small_windows_from_buffered_me
         "http://127.0.0.1:14998/v1",
         "synthetic",
         &models,
+        Some(OpenCodeTransport::Auto),
     )
     .unwrap();
     let configured = &config["providers"][PROVIDER_ID]["models"]["opaque-model"];
@@ -168,6 +172,7 @@ fn pooled_profile_uses_endpoint_evidence_and_preserves_non_image_media() {
         "http://127.0.0.1:14998/v1",
         "synthetic",
         &models,
+        Some(OpenCodeTransport::Auto),
     )
     .unwrap();
     let models = &config["providers"][PROVIDER_ID]["models"];

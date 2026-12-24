@@ -7,8 +7,8 @@ use std::sync::atomic::Ordering;
 
 use super::super::*;
 use super::layout::{
-    ensure_area, ensure_layout, ensure_real_directory, regular_files, regular_files_with_prefix,
-    root_path, state,
+    ensure_area, ensure_diagnostic_directory, ensure_layout, regular_files,
+    regular_files_with_prefix, root_path, state,
 };
 use super::stage::read_latest_stage;
 
@@ -219,8 +219,8 @@ pub(in crate::diagnostics) fn write_panic_report(info: &PanicHookInfo<'_>) {
     // not wait for that mutex here: the panicking thread may own it.
     let _guard = zenith_relay_core::poison::try_mutex(&state.write_lock);
     let root = root_path();
-    let directory = root.join(LOGS_DIRECTORY).join(CRASHES_DIRECTORY);
-    if !ensure_layout(&root) || !ensure_real_directory(&directory) {
+    let directory = logs_root(&root).join(CRASHES_DIRECTORY);
+    if !ensure_layout(&root) || !ensure_diagnostic_directory(&directory) {
         return;
     }
     let timestamp = Utc::now().format("%Y%m%d-%H%M%S-%3f").to_string();

@@ -1,5 +1,8 @@
 use crate::local_pool::{
-    accounts::proxy::{proxy_route_is_usable, proxy_route_status},
+    accounts::{
+        pool_resources::can_share_linked_metadata,
+        proxy::{proxy_route_is_usable, proxy_route_status},
+    },
     models::{GatewaySettings, LocalAccountRecord},
     state::AccountCredentialFacts,
 };
@@ -15,7 +18,7 @@ pub(super) struct LocalAccountSummaryContext<'a> {
     pub(super) settings: &'a GatewaySettings,
     pub(super) proxy_id: Option<String>,
     pub(super) credentials: Option<AccountCredentialFacts>,
-    pub(super) linked_quota_limit: Option<&'a LinkedAccountQuotaEvidence>,
+    pub(super) quota_readers: &'a [LinkedAccountQuotaEvidence],
     pub(super) common_proxy_available: bool,
     pub(super) api_equivalent: ApiEquivalentSummary,
     pub(super) quota_window_usage: Option<QuotaWindowUsage>,
@@ -33,7 +36,7 @@ pub(super) fn local_account_summary(
         settings,
         proxy_id,
         credentials,
-        linked_quota_limit,
+        quota_readers,
         common_proxy_available,
         api_equivalent,
         quota_window_usage,
@@ -65,26 +68,35 @@ pub(super) fn local_account_summary(
     let route_group = settings.account_route_group(&account_record.account.id);
     let route_inactive =
         route_group.is_some_and(|group| group.selected_account_id != account_record.account.id);
+    let (quota_limit_evidence, quota_limit_source) = AccountQuotaEvidence::from_snapshot(
+        &account_record.account.quota,
+    )
+    .resolve_for_limits(quota_readers, now_ms, quota_stale_after_ms);
     let quota_limit_controls = account_record.quota_limits.controls(
-        linked_quota_limit.map_or_else(
-            || AccountQuotaEvidence::from_snapshot(&account_record.account.quota),
-            |linked| linked.windows,
-        ),
+        quota_limit_evidence,
         !route_inactive
             && account_record
                 .can_set_new_quota_limit(credentials.is_some_and(|facts| facts.plan_use_enabled)),
         now_ms,
         quota_stale_after_ms,
     );
+    let oauth_client_kind = credentials
+        .map(|facts| facts.oauth_client_kind)
+        .or(account_record.oauth_client_kind);
     AccountSummary {
-        route_group_id: route_group.and_then(|group| group.account_ids.first().cloned()),
+        route_group_id: settings
+            .account_cards
+            .id(&account_record.account.id)
+            .map(str::to_owned),
         route_inactive,
+        linked_metadata_eligible: route_group.is_some()
+            && credentials
+                .is_some_and(|facts| can_share_linked_metadata(account_record, facts, now_ms)),
         credit_balance_key: credentials
             .and_then(|facts| facts.credit_balance_key)
             .map(hex::encode),
-        oauth_client_kind: credentials
-            .map(|facts| facts.oauth_client_kind)
-            .or(account_record.oauth_client_kind),
+        oauth_client_kind: oauth_client_kind.map(Into::into),
+        gateway_binding_available: credentials.is_some_and(|facts| facts.gateway_binding_available),
         id: account_record.account.id.clone(),
         label: account_record.account.label.clone(),
         identity_hint: account_record
@@ -121,10 +133,12 @@ pub(super) fn local_account_summary(
             .map(str::to_owned)
             .collect(),
         pool_eligible: account_record.has_pool_models(settings),
-        image_generation_restriction: zenith_relay_core::account_image_restriction(
-            account_record.oauth_client_kind.unwrap_or_default(),
-            account_record.account.subscription.plan_type.as_deref(),
-        ),
+        image_generation_restriction: oauth_client_kind.and_then(|kind| {
+            zenith_relay_core::account_image_restriction(
+                kind,
+                account_record.account.subscription.plan_type.as_deref(),
+            )
+        }),
         allowed_models: account_record.allowed_models.clone(),
         excluded_models: account_record.excluded_models.clone(),
         priority: account_record.priority,
@@ -136,9 +150,10 @@ pub(super) fn local_account_summary(
         quota_window_usage: quota_window_usage
             .filter(|_| !account_record.image_pool_enabled || settings.codex_text_models_enabled),
         purchase_cost_micro_usd: account_record.purchase_cost_micro_usd,
+        sale_pricing: account_record.sale_pricing.clone(),
         subscription: account_record.account.subscription.clone(),
         quota: account_record.account.quota.clone(),
-        quota_limit_source_account_id: linked_quota_limit
+        quota_limit_source_account_id: quota_limit_source
             .map(|linked| linked.source_account_id.clone()),
         quota_limit_controls,
         secret_available,
@@ -157,6 +172,11 @@ pub(super) fn local_account_summary(
             Some("siwc_plan_use_disabled".into())
         } else {
             account_record.account.last_error_code.clone()
+        },
+        validation_url: if plan_use_disabled {
+            None
+        } else {
+            account_record.account.validation_url.clone()
         },
         client_auth_status: account_record.client_auth_status.clone(),
         last_client_login_redirect_at_ms: account_record.last_client_login_redirect_at_ms,
@@ -270,7 +290,7 @@ mod tests {
                     settings: &settings,
                     proxy_id: None,
                     credentials: Some(facts),
-                    linked_quota_limit: None,
+                    quota_readers: &[],
                     common_proxy_available: true,
                     api_equivalent: ApiEquivalentSummary {
                         micro_usd: 100,
@@ -318,7 +338,7 @@ mod tests {
                     settings: &GatewaySettings::default(),
                     proxy_id: None,
                     credentials: None,
-                    linked_quota_limit: None,
+                    quota_readers: &[],
                     common_proxy_available: true,
                     api_equivalent: ApiEquivalentSummary {
                         micro_usd: 10,
@@ -332,7 +352,7 @@ mod tests {
                     runtime_quota_wait: false,
                 },
             );
-            assert_eq!(summary.oauth_client_kind, kind);
+            assert_eq!(summary.oauth_client_kind, kind.map(Into::into));
             assert!(!summary.secret_available);
             assert_eq!(summary.api_equivalent.micro_usd, 10);
             assert_eq!(

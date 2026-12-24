@@ -30,6 +30,7 @@ pub struct ProfileSnapshotSummary {
     pub created_at_ms: u64,
     pub config_available: bool,
     pub auth_available: bool,
+    pub connection_kind: codex::SnapshotConnection,
     pub is_original: bool,
 }
 
@@ -82,10 +83,10 @@ fn list_with(backup_root: &Path, secrets: &impl SecretBackend) -> Result<Profile
                     "ChatGPT snapshot metadata does not match its encrypted payload",
                 ));
             }
-            Ok(snapshot_record)
+            Ok(summary(&snapshot_record, &snapshot_payload))
         });
         match snapshot_record {
-            Ok(snapshot_record) => snapshots.push(summary(&snapshot_record)),
+            Ok(snapshot) => snapshots.push(snapshot),
             Err(_) => invalid_count += 1,
         }
     }
@@ -152,14 +153,15 @@ fn create_with(
     let payload_secret_ref = io::payload_secret_ref(&snapshot_id);
     let config_available = snapshot.config.is_some();
     let auth_available = snapshot.auth.is_some();
-    let snapshot_payload_json = serde_json::to_string(&SnapshotPayload {
+    let snapshot_payload = SnapshotPayload {
         version: PAYLOAD_VERSION,
         config: snapshot.config,
         auth: snapshot.auth,
         managed_model_catalog: captured.catalog,
         managed_binding: captured.binding,
-    })
-    .map_err(io::invalid_data)?;
+    };
+    let snapshot_payload_json =
+        serde_json::to_string(&snapshot_payload).map_err(io::invalid_data)?;
     secrets.save(&payload_secret_ref, &snapshot_payload_json)?;
 
     let snapshot_record = SnapshotRecord {
@@ -180,7 +182,7 @@ fn create_with(
     {
         return Err(io::with_cleanup(error, secrets.delete(&payload_secret_ref)));
     }
-    Ok(summary(&snapshot_record))
+    Ok(summary(&snapshot_record, &snapshot_payload))
 }
 
 fn restore_full_with(
@@ -215,36 +217,17 @@ fn restore_full_with(
         codex::validate_legacy_snapshot_auth(&snapshot)?;
     }
     let provider = codex::snapshot_history_provider(&snapshot)?;
-    let repair_error = |message| LocalPoolError::new(ErrorCode::RecoveryRequired, message);
-    let history = super::repair::synchronize_provider(
-        history_roots.0,
-        history_roots.1,
-        &profile_dir,
-        &provider,
-    )
-    .map_err(repair_error)?;
-    let result = codex::restore_full_user_profile_snapshot(
-        &profile_dir,
-        backup_root,
+    codex::restore_full_user_profile_snapshot(
+        codex::ProfileSwitch::new(&profile_dir, backup_root).with_history(
+            history_roots.0,
+            history_roots.1,
+            &provider,
+        ),
         &snapshot,
         snapshot_payload.managed_model_catalog.as_deref(),
         snapshot_payload.managed_binding.as_ref(),
         secrets,
-    );
-    if let Some(history) = history {
-        if let Err(error) = result {
-            if let Err(rollback) = super::repair::rollback(history_roots.1, &history.backup_id) {
-                return Err(LocalPoolError::new(
-                    error.code,
-                    format!("{}; history rollback failed: {rollback}", error.message),
-                ));
-            }
-            let _ = super::repair::discard(history_roots.1, &history.backup_id);
-            return Err(error);
-        }
-        let _ = super::repair::discard(history_roots.1, &history.backup_id);
-    }
-    result
+    )
 }
 
 fn delete_with(backup_root: &Path, snapshot_id: &str, secrets: &impl SecretBackend) -> Result<()> {
@@ -337,6 +320,13 @@ mod tests {
         let secrets = MemorySecrets::default();
 
         let first = create_with(&profile, &backups, "Original", false, &secrets).unwrap();
+        assert_eq!(first.connection_kind, codex::SnapshotConnection::Api);
+        assert_eq!(list_with(&backups, &secrets).unwrap().snapshots[0], first);
+        assert!(
+            !serde_json::to_string(&first)
+                .unwrap()
+                .contains("auth-secret")
+        );
         let metadata = fs::read_to_string(io::metadata_path(&backups, &first.id).unwrap()).unwrap();
         assert!(!metadata.contains("original-secret"));
         assert!(!metadata.contains("auth-secret"));

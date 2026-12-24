@@ -1,24 +1,24 @@
 use super::*;
 
 pub(crate) fn attach_gateway(
-    codex_home: &Path,
-    backup_root: &Path,
+    target: ProfileSwitch<'_>,
     key_id: &str,
     base_url: &str,
     local_key: &str,
     options: GatewayAttachOptions<'_>,
 ) -> Result<ProfileBinding> {
-    switch_to_local_with(
-        codex_home,
-        backup_root,
+    switch_flow::switch_to_local(
+        target,
         key_id,
         base_url,
         local_key,
         LocalAttachOptions {
             bound_oauth: options.bound_oauth,
+            current_login: options.current_login,
             catalog: Some(options.catalog),
             supports_websockets: options.supports_websockets,
             rebase_newer_login: true,
+            sync_context: true,
             ..LocalAttachOptions::default()
         },
         &OsSecretBackend,
@@ -56,10 +56,11 @@ pub(crate) fn direct_source_model_catalog_with_manifest(
     catalog::direct_source_model_catalog_with_manifest(codex_home, source_models, source_manifest)
 }
 
-pub fn restore(codex_home: &Path, backup_root: &Path) -> Result<()> {
+pub(crate) fn restore(target: ProfileSwitch<'_>) -> Result<()> {
+    let (codex_home, backup_root) = (target.home, target.backups);
     let _profile_guard = lock_codex_profile();
     ensure_single_profile_backup(codex_home, backup_root)?;
-    switch_transaction::run(codex_home, &OsSecretBackend, |secrets| {
+    switch_transaction::run(target, &OsSecretBackend, |secrets| {
         if account_backup_for_profile(codex_home, backup_root)?.is_some() {
             let context_change =
                 context::sync_context_overrides_locked(codex_home, backup_root, false)?;
@@ -104,7 +105,8 @@ pub(super) fn set_local_gateway_websockets_with_backend(
     if !codex_home.exists() {
         return Ok(None);
     }
-    switch_transaction::run(codex_home, secrets, |secrets| {
+    let target = ProfileSwitch::new(codex_home, backup_root);
+    switch_transaction::run(target, secrets, |secrets| {
         let profile_dir = canonical_profile_dir(codex_home)?;
         let config_path = profile_dir.join(CONFIG_FILE);
         let backup_path = backup_path(backup_root);

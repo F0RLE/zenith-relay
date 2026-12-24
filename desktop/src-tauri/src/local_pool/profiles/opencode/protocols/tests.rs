@@ -2,6 +2,7 @@ use super::*;
 use zenith_relay_core::protocol::ModelProtocolRoute;
 
 mod pooled_capabilities;
+mod transport;
 
 #[test]
 fn pooled_sdk_selection_accepts_streaming_adapters_to_interactions() {
@@ -29,6 +30,7 @@ fn pooled_sdk_selection_accepts_streaming_adapters_to_interactions() {
         "http://127.0.0.1:14998/v1",
         "synthetic",
         &models,
+        Some(OpenCodeTransport::Auto),
     )
     .unwrap();
     assert_eq!(selected, ["interactions-bridged", "supported"]);
@@ -330,6 +332,7 @@ fn groups_new_models_by_native_package_and_preserves_selection_and_settings() {
         "http://127.0.0.1:14998/v1",
         "synthetic",
         &models,
+        Some(OpenCodeTransport::Http),
     )
     .unwrap();
     for (_, id, package) in GROUPS {
@@ -359,6 +362,7 @@ fn groups_new_models_by_native_package_and_preserves_selection_and_settings() {
         "http://127.0.0.1:14998/v1",
         "synthetic",
         &models,
+        Some(OpenCodeTransport::Http),
     )
     .unwrap();
     assert_eq!(config["model"], "zenith-relay-messages/claude#high");
@@ -391,6 +395,7 @@ fn converted_only_models_keep_their_existing_provider() {
         "http://127.0.0.1:14998/v1",
         "synthetic",
         &[bridged],
+        Some(OpenCodeTransport::Auto),
     )
     .unwrap();
     assert!(
@@ -522,6 +527,7 @@ fn refresh_replaces_effort_list_and_keeps_manual_variants() {
         "http://127.0.0.1:14998/v1",
         "synthetic",
         &[supported, unknown],
+        Some(OpenCodeTransport::Auto),
     )
     .unwrap();
     let models = &config["providers"]["zenith-relay-messages"]["models"];
@@ -558,6 +564,7 @@ fn native_model_migration_tolerates_malformed_managed_provider_fields() {
             "http://127.0.0.1:14998/v1",
             "synthetic",
             &[model("claude", WireApi::Messages)],
+            Some(OpenCodeTransport::Auto),
         )
         .unwrap();
         assert_eq!(

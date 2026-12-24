@@ -20,16 +20,14 @@ pub fn attach_account(
 /// A user-requested activation may first detach an old binding without
 /// replacing a login made independently in Codex, then back up that login as
 /// the baseline for the new binding. Do not use this for automatic rollback.
-pub fn attach_account_explicit(
-    codex_home: &Path,
-    backup_root: &Path,
+pub(crate) fn attach_account_explicit(
+    target: ProfileSwitch<'_>,
     account_id: &str,
     tokens: &TokenSet,
     provider_account_id: &str,
 ) -> Result<ProfileBinding> {
     switch_to_account_with_intent(
-        codex_home,
-        backup_root,
+        target,
         account_id,
         tokens,
         provider_account_id,
@@ -43,9 +41,11 @@ pub fn restore_account_profile(
     backup_root: &Path,
 ) -> Result<Option<ProfileBinding>> {
     let _profile_guard = lock_codex_profile();
-    switch_transaction::run(codex_home, &OsSecretBackend, |secrets| {
-        account::restore_account_locked(codex_home, backup_root, secrets)
-    })
+    switch_transaction::run(
+        ProfileSwitch::new(codex_home, backup_root),
+        &OsSecretBackend,
+        |secrets| account::restore_account_locked(codex_home, backup_root, secrets),
+    )
 }
 
 #[cfg(test)]
@@ -117,34 +117,14 @@ pub(in crate::local_pool::profiles) fn capture_user_profile_snapshot(
 }
 
 pub(in crate::local_pool::profiles) fn restore_full_user_profile_snapshot(
-    codex_home: &Path,
-    backup_root: &Path,
-    snapshot: &UserProfileSnapshot,
-    managed_model_catalog: Option<&str>,
-    managed_binding: Option<&ManagedBindingSnapshot>,
-    secrets: &impl SecretBackend,
-) -> Result<()> {
-    restore_user_profile_snapshot_full_with(
-        codex_home,
-        backup_root,
-        snapshot,
-        managed_model_catalog,
-        managed_binding,
-        secrets,
-    )
-}
-
-pub(super) fn restore_user_profile_snapshot_full_with(
-    codex_home: &Path,
-    backup_root: &Path,
+    target: ProfileSwitch<'_>,
     snapshot: &UserProfileSnapshot,
     managed_model_catalog: Option<&str>,
     managed_binding: Option<&ManagedBindingSnapshot>,
     secrets: &impl SecretBackend,
 ) -> Result<()> {
     restore_snapshot_with_keyring(
-        codex_home,
-        backup_root,
+        target,
         snapshot,
         managed_model_catalog,
         managed_binding,
@@ -153,15 +133,33 @@ pub(super) fn restore_user_profile_snapshot_full_with(
     )
 }
 
-pub(super) fn restore_snapshot_with_keyring(
+#[cfg(test)]
+pub(super) fn restore_user_profile_snapshot_full_with(
     codex_home: &Path,
     backup_root: &Path,
     snapshot: &UserProfileSnapshot,
     managed_model_catalog: Option<&str>,
     managed_binding: Option<&ManagedBindingSnapshot>,
     secrets: &impl SecretBackend,
+) -> Result<()> {
+    restore_full_user_profile_snapshot(
+        ProfileSwitch::new(codex_home, backup_root),
+        snapshot,
+        managed_model_catalog,
+        managed_binding,
+        secrets,
+    )
+}
+
+pub(super) fn restore_snapshot_with_keyring(
+    mut target: ProfileSwitch<'_>,
+    snapshot: &UserProfileSnapshot,
+    managed_model_catalog: Option<&str>,
+    managed_binding: Option<&ManagedBindingSnapshot>,
+    secrets: &impl SecretBackend,
     keyring: &impl snapshot_credentials::AuthKeyring,
 ) -> Result<()> {
+    let (codex_home, backup_root) = (target.home, target.backups);
     let _profile_guard = lock_codex_profile();
     fs::create_dir_all(codex_home).map_err(io_error)?;
     ensure_single_profile_backup(codex_home, backup_root)?;
@@ -218,7 +216,8 @@ pub(super) fn restore_snapshot_with_keyring(
         secrets,
         keyring,
     };
-    switch_transaction::run(&profile_dir, &restore_secrets, |secrets| {
+    target.snapshot_store = Some(encrypted);
+    switch_transaction::run(target, &restore_secrets, |secrets| {
         if let Some(catalog) = managed_model_catalog {
             let previous = read_optional_bytes(&catalog_path)?;
             replace_with_snapshot(&catalog_path, &previous, Some(catalog))?;

@@ -1,49 +1,6 @@
 use super::*;
 
 #[test]
-fn memory_policy_defaults_and_stage_input_preserve_the_contract() {
-    use crate::local_pool::commands::gateway::settings::{
-        SetCodexMemoryEnabledInput, SetCodexMemoryModelInput,
-    };
-    use crate::local_pool::models::GatewaySettings;
-
-    let mut stored = serde_json::to_value(GatewaySettings::default()).unwrap();
-    let object = stored.as_object_mut().unwrap();
-    object.remove("codexMemoryExtractionEnabled");
-    object.remove("codexMemoryConsolidationEnabled");
-    let mut settings: GatewaySettings = serde_json::from_value(stored).unwrap();
-    assert!(settings.codex_memory_extraction_enabled);
-    assert!(settings.codex_memory_consolidation_enabled);
-    settings.codex_memory_extraction_enabled = false;
-    let restored: GatewaySettings =
-        serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
-    assert!(!restored.codex_memory_extraction_enabled);
-    assert!(restored.codex_memory_consolidation_enabled);
-
-    for stage in ["extraction", "consolidation"] {
-        assert!(
-            serde_json::from_value::<SetCodexMemoryModelInput>(json!({
-                "stage":stage, "model":"synthetic-model", "expectedModel":null
-            }))
-            .is_ok()
-        );
-        assert!(
-            serde_json::from_value::<SetCodexMemoryEnabledInput>(json!({
-                "stage":stage, "enabled":false
-            }))
-            .is_ok()
-        );
-    }
-    for invalid in [
-        json!({"stage":"other", "enabled":false}),
-        json!({"stage":"extraction", "enabled":"false"}),
-        json!({"stage":"consolidation", "enabled":false, "model":"synthetic"}),
-    ] {
-        assert!(serde_json::from_value::<SetCodexMemoryEnabledInput>(invalid).is_err());
-    }
-}
-
-#[test]
 fn memory_model_updates_the_official_key_without_changing_other_settings() {
     let (root, home, backups) = profile_dirs("memory-model");
     let secrets = MemorySecrets::default();

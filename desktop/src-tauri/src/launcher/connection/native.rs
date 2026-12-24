@@ -28,6 +28,14 @@ pub(crate) struct Record {
 }
 
 impl Record {
+    pub(super) fn matches_endpoint(&self, url: &str) -> bool {
+        let applied = self
+            .applied
+            .get(config_file::PROXY_URL_FIELD)
+            .and_then(Value::as_str);
+        endpoint(url).is_ok_and(|url| applied == Some(url.as_str()))
+    }
+
     pub(crate) fn valid(&self) -> bool {
         self.proxy_id
             .as_deref()
@@ -168,6 +176,10 @@ impl Config {
 
     fn fields(&self) -> Fields {
         config_file::copy_proxy_fields(&self.value).collect()
+    }
+
+    pub(super) fn permits_launch_proxy(&self) -> bool {
+        self.fields().values().all(Value::is_null)
     }
 
     fn matches_target(&self, record: &Record) -> bool {

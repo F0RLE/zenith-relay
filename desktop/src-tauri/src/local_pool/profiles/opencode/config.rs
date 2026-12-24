@@ -1,8 +1,8 @@
 use crate::{
-    files::{atomic_write, atomic_write_bytes, read_regular_file_bounded},
+    files::read_optional_regular_file_bounded,
     local_pool::{
         error::{ErrorCode, LocalPoolError},
-        profiles::MAX_SNAPSHOT_NAME_CHARS,
+        profiles::{MAX_SNAPSHOT_NAME_CHARS, journal::FileBatch},
         state::DesktopState,
     },
 };
@@ -114,17 +114,11 @@ fn decode_config_document(bytes: &[u8]) -> Result<Option<Map<String, Value>>, Co
     }
 }
 
-pub(super) fn write_config_with_model_order(
-    path: &Path,
+fn serialized_config(
     config: &Map<String, Value>,
     models: &[String],
-) -> Result<(), LocalPoolError> {
-    let parent = path.parent().ok_or_else(|| {
-        LocalPoolError::new(ErrorCode::Io, "OpenCode config has no parent directory")
-    })?;
-    fs::create_dir_all(parent)
-        .map_err(|error| LocalPoolError::new(ErrorCode::Io, error.to_string()))?;
-    let content = serialize_config_with_model_order(config, models)
+) -> Result<Vec<u8>, LocalPoolError> {
+    let mut content = serialize_config_with_model_order(config, models)
         .map_err(|error| LocalPoolError::new(ErrorCode::Io, error.to_string()))?;
     if content.len().saturating_add(1) as u64 > MAX_CONFIG_BYTES {
         return Err(LocalPoolError::new(
@@ -132,8 +126,50 @@ pub(super) fn write_config_with_model_order(
             "OpenCode configuration exceeds the supported file size",
         ));
     }
-    atomic_write(path, &format!("{content}\n"))
-        .map_err(|error| LocalPoolError::new(ErrorCode::Io, error))
+    content.push('\n');
+    Ok(content.into_bytes())
+}
+
+#[cfg(test)]
+pub(super) fn write_config_with_model_order(
+    path: &Path,
+    config: &Map<String, Value>,
+    models: &[String],
+) -> Result<(), LocalPoolError> {
+    crate::files::atomic_write_bytes(path, &serialized_config(config, models)?)
+        .map_err(LocalPoolError::io)
+}
+
+pub(super) fn update_config(
+    state: &DesktopState,
+    path: &Path,
+    before: Option<&[u8]>,
+    config: &Map<String, Value>,
+    models: &[String],
+    refresh: bool,
+) -> Result<bool, LocalPoolError> {
+    let content = serialized_config(config, models)?;
+    if refresh && Some(content.as_slice()) == before {
+        return Ok(false);
+    }
+    FileBatch::run(&backup_root(state), |batch| {
+        if read_config_bytes(path)?.as_deref() != before {
+            return Err(LocalPoolError::new(
+                ErrorCode::Conflict,
+                "OpenCode configuration changed before connection",
+            ));
+        }
+        let created = if refresh {
+            if !recovery::has_saved_config(state)? {
+                return Ok(false);
+            }
+            false
+        } else {
+            save_backup(batch, state, before, None)?
+        };
+        batch.write(path, MAX_CONFIG_BYTES, before, Some(&content))?;
+        Ok(created)
+    })
 }
 
 pub(super) fn remove_managed_configuration(config: &mut Map<String, Value>) -> bool {
@@ -167,6 +203,8 @@ pub(super) fn parse_jsonc(content: &str) -> Result<Value, serde_json::Error> {
     let mut chars = content.chars().peekable();
     let mut in_string = false;
     let mut escaped = false;
+    let mut can_end_value = false;
+    let mut trailing_comma = None;
     while let Some(ch) = chars.next() {
         if in_string {
             cleaned.push(ch);
@@ -177,11 +215,6 @@ pub(super) fn parse_jsonc(content: &str) -> Result<Value, serde_json::Error> {
             } else if ch == '"' {
                 in_string = false;
             }
-            continue;
-        }
-        if ch == '"' {
-            in_string = true;
-            cleaned.push(ch);
             continue;
         }
         if ch == '/' && chars.peek() == Some(&'/') {
@@ -217,49 +250,20 @@ pub(super) fn parse_jsonc(content: &str) -> Result<Value, serde_json::Error> {
             }
             continue;
         }
+        if !ch.is_whitespace() {
+            // Only remove a comma after a value with no intervening token.
+            if matches!(ch, '}' | ']')
+                && let Some(index) = trailing_comma
+            {
+                cleaned.remove(index);
+            }
+            trailing_comma = (ch == ',' && can_end_value).then_some(cleaned.len());
+            can_end_value = !matches!(ch, '[' | '{' | ':' | ',');
+        }
+        in_string = ch == '"';
         cleaned.push(ch);
     }
-    let chars = cleaned.chars().collect::<Vec<_>>();
-    let mut normalized_json = String::with_capacity(chars.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    for (index, ch) in chars.iter().copied().enumerate() {
-        if in_string {
-            normalized_json.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        if ch == '"' {
-            in_string = true;
-            normalized_json.push(ch);
-            continue;
-        }
-        if ch == ',' {
-            let mut lookahead_index = index + 1;
-            while lookahead_index < chars.len() && chars[lookahead_index].is_whitespace() {
-                lookahead_index += 1;
-            }
-            let follows_value = normalized_json
-                .chars()
-                .rev()
-                .find(|ch| !ch.is_whitespace())
-                .is_some_and(|ch| !matches!(ch, '[' | '{' | ':' | ','));
-            if follows_value
-                && lookahead_index < chars.len()
-                && (chars[lookahead_index] == '}' || chars[lookahead_index] == ']')
-            {
-                continue;
-            }
-        }
-        normalized_json.push(ch);
-    }
-    serde_json::from_str(&normalized_json)
+    serde_json::from_str(&cleaned)
 }
 
 pub(super) fn backup_original_config(
@@ -268,37 +272,48 @@ pub(super) fn backup_original_config(
     snapshot_name: Option<&str>,
 ) -> Result<bool, LocalPoolError> {
     let snapshot_name = snapshot_name.map(normalize_snapshot_name).transpose()?;
+    FileBatch::run(&backup_root(state), |batch| {
+        let original = read_config_bytes(path)?;
+        save_backup(batch, state, original.as_deref(), snapshot_name)
+    })
+}
+
+fn save_backup(
+    batch: &mut FileBatch,
+    state: &DesktopState,
+    original: Option<&[u8]>,
+    snapshot_name: Option<&str>,
+) -> Result<bool, LocalPoolError> {
     let backup = backup_path(state);
     let missing = missing_marker_path(state);
-    if read_optional_bytes(&backup, MAX_CONFIG_BYTES)?.is_some()
-        || read_optional_bytes(&missing, MISSING_CONFIG_MARKER.len() as u64)?.is_some()
-    {
+    if recovery::has_saved_config(state)? {
         return Ok(false);
     }
-    let original = read_optional_bytes(path, MAX_CONFIG_BYTES)?;
-    fs::create_dir_all(backup_root(state))
-        .map_err(|error| LocalPoolError::new(ErrorCode::Io, error.to_string()))?;
-    if let Some(snapshot_name) = snapshot_name {
-        atomic_write(&backup_name_path(state), snapshot_name)
-            .map_err(|error| LocalPoolError::new(ErrorCode::Io, error))?;
-    }
+    let original = original.map(recovery::snapshot_document).transpose()?;
+    batch.write(
+        &backup_name_path(state),
+        MAX_SNAPSHOT_NAME_BYTES,
+        None,
+        snapshot_name.map(str::as_bytes),
+    )?;
     if let Some(original) = original {
-        atomic_write_bytes(&backup, &original)
-            .map_err(|error| LocalPoolError::new(ErrorCode::Io, error.to_string()))?;
+        batch.write(&backup, MAX_CONFIG_BYTES, None, Some(original))?;
     } else {
-        atomic_write_bytes(&missing, MISSING_CONFIG_MARKER)
-            .map_err(|error| LocalPoolError::new(ErrorCode::Io, error.to_string()))?;
+        batch.write(
+            &missing,
+            MISSING_CONFIG_MARKER.len() as u64,
+            None,
+            Some(MISSING_CONFIG_MARKER),
+        )?;
     }
     Ok(true)
 }
 
 fn read_optional_bytes(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, LocalPoolError> {
-    match read_regular_file_bounded(path, limit) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(LocalPoolError::new(
+    read_optional_regular_file_bounded(path, limit).map_err(|_| {
+        LocalPoolError::new(
             ErrorCode::Io,
             "OpenCode configuration or recovery data is not a readable regular file within its size limit",
-        )),
-    }
+        )
+    })
 }

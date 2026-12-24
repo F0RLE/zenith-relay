@@ -125,8 +125,28 @@ fn rollback_validates_every_entry_before_replacing_any_file() {
 }
 
 #[test]
-fn failed_sidecar_cleanup_restores_database_and_discards_staged_write() {
-    let (root, state, backups, profile, _, database) = fixture("blocked-rollback-sidecar");
+fn legacy_history_backup_stays_available_without_replacing_live_history() {
+    let (root, state, backups, profile, rollout, database) = fixture("legacy-rollback");
+    let applied = synchronize(&state, &backups, &profile, TargetProvider::ZenithRelayLocal)
+        .unwrap()
+        .unwrap();
+    let manifest_path = backups.join(&applied.backup_id).join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest.as_object_mut().unwrap().remove("targetProvider");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let repaired_rollout = fs::read(&rollout).unwrap();
+
+    let error = rollback(&backups, &applied.backup_id).err().unwrap();
+    assert!(error.contains("missing rollback metadata"));
+    assert!(manifest_path.is_file());
+    assert_eq!(fs::read(&rollout).unwrap(), repaired_rollout);
+    assert_eq!(database_provider(&database), "zenith_relay_local");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn failed_rollback_with_blocked_shm_preserves_committed_wal_and_retries() {
+    let (root, state, backups, profile, rollout, database) = fixture("blocked-rollback-sidecar");
     let preview = preview(
         &state,
         std::slice::from_ref(&profile),
@@ -135,17 +155,49 @@ fn failed_sidecar_cleanup_restores_database_and_discards_staged_write() {
     )
     .unwrap();
     let applied = apply(&state, &backups, &preview.session_id).unwrap();
+    let repaired_rollout = fs::read(&rollout).unwrap();
+    let wal = sibling_path(&database, "-wal");
+    let shm = sibling_path(&database, "-shm");
+    let connection = Connection::open(&database).unwrap();
+    connection
+        .execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+        .unwrap();
     let repaired_database = fs::read(&database).unwrap();
-    let sidecar = sibling_path(&database, "-wal");
-    fs::create_dir(&sidecar).unwrap();
-    let sentinel = sidecar.join("keep");
-    fs::write(&sentinel, b"unrelated").unwrap();
-    let entries_before = fs::read_dir(&profile).unwrap().count();
+    connection
+        .execute(
+            "INSERT INTO threads VALUES ('committed-in-wal', 'openai', ?1)",
+            [path_string(&rollout)],
+        )
+        .unwrap();
+    let committed_wal = fs::read(&wal).unwrap();
+    assert!(!committed_wal.is_empty());
+    drop(connection);
+
+    // Recreate the database and uncheckpointed journal from before closing.
+    fs::write(&database, &repaired_database).unwrap();
+    fs::write(&wal, &committed_wal).unwrap();
+    fs::create_dir(&shm).unwrap();
 
     assert!(rollback(&backups, &applied.backup_id).is_err());
-    assert_eq!(fs::read(database).unwrap(), repaired_database);
-    assert_eq!(fs::read(sentinel).unwrap(), b"unrelated");
-    assert_eq!(fs::read_dir(&profile).unwrap().count(), entries_before);
+    assert_eq!(fs::read(&database).unwrap(), repaired_database);
+    assert_eq!(fs::read(&wal).unwrap(), committed_wal);
+    assert_eq!(fs::read(&rollout).unwrap(), repaired_rollout);
+    fs::remove_dir(&shm).unwrap();
+
+    rollback(&backups, &applied.backup_id).unwrap();
+    assert_eq!(rollout_provider_from_file(&rollout), "openai");
+    let connection = Connection::open(&database).unwrap();
+    let providers = ["thread-test", "committed-in-wal"].map(|id| {
+        connection
+            .query_row(
+                "SELECT model_provider FROM threads WHERE id = ?1",
+                [id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+    });
+    assert_eq!(providers, ["openai", "openai"]);
+    drop(connection);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -233,4 +285,33 @@ fn failed_backup_copy_cannot_displace_existing_recovery() {
         "retention must not replace a working backup with an incomplete attempt"
     );
     assert_eq!(restored_count, 2);
+}
+
+#[test]
+fn insufficient_disk_space_stops_before_rewriting_and_cleans_incomplete_backup() {
+    let (root, state, backups, profile, rollout, database) = fixture("disk-space");
+    let original = fs::read(&rollout).unwrap();
+    let repair_preview =
+        preview(&state, &[profile], TargetProvider::ZenithRelayLocal, false).unwrap();
+    let snapshot = load_snapshot(&state, &repair_preview.session_id).unwrap();
+    let backup_id = format!("history_repair_{}", uuid::Uuid::new_v4().simple());
+    let directory = backups.join(&backup_id);
+
+    for (backup_available, expected_phase) in [(0, "backup"), (u64::MAX, "rewrite")] {
+        let calls = std::cell::Cell::new(0);
+        let result = create_backup_with_space(&directory, &backup_id, &snapshot, |_| {
+            let call = calls.get();
+            calls.set(call + 1);
+            Ok(if call == 0 { backup_available } else { 0 })
+        });
+        let error = result.err().unwrap();
+        assert!(error.contains(&format!(
+            "Not enough free disk space for Codex history {expected_phase}"
+        )));
+        assert_eq!(calls.get(), if backup_available == 0 { 1 } else { 2 });
+        assert!(!directory.exists());
+        assert_eq!(fs::read(&rollout).unwrap(), original);
+        assert_eq!(database_provider(&database), "openai");
+    }
+    fs::remove_dir_all(root).unwrap();
 }

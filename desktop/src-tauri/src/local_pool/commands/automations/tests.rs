@@ -5,11 +5,12 @@ use zenith_relay_core::{
     accounts::{
         AccountAuthMode, AccountAuthState, AccountHealthState, AccountIdentity, AccountRecord,
     },
-    quota::{QuotaSnapshot, Subscription},
+    automations::WakeExecutionPolicy,
+    quota::{QuotaSnapshot, QuotaWindowKind, Subscription},
 };
 
-fn input(model_policy: WakeModelPolicy) -> WakeAutomationInput {
-    WakeAutomationInput {
+fn input(model_policy: WakeModelPolicy) -> WakeTaskSettings {
+    WakeTaskSettings {
         enabled: true,
         account_selector: AccountSelector::AllEligible,
         model_policy,
@@ -59,7 +60,7 @@ fn weekly_input_is_persisted_as_an_automatic_secondary_reset() {
 
 #[test]
 fn legacy_manual_input_creates_an_automatic_task() {
-    let input: WakeAutomationInput = serde_json::from_value(serde_json::json!({
+    let input: WakeTaskSettings = serde_json::from_value(serde_json::json!({
         "name": "Primary wake",
         "accountSelector": { "kind": "all_eligible" },
         "modelPolicy": { "kind": "explicit", "value": "gpt-test" },
@@ -73,7 +74,7 @@ fn legacy_manual_input_creates_an_automatic_task() {
 
 #[test]
 fn weekly_threshold_is_validated_in_rust_and_absent_by_default() {
-    let unset: WakeAutomationInput = serde_json::from_value(serde_json::json!({
+    let unset: WakeTaskSettings = serde_json::from_value(serde_json::json!({
         "accountSelector": { "kind": "all_eligible" },
         "modelPolicy": { "kind": "lightest_supported" },
         "trigger": { "kind": "weekly" }
@@ -134,6 +135,54 @@ fn explicit_model_must_be_available_for_every_selected_account() {
     ]));
     let unsupported = build_task("wake_missing".into(), unsupported, 10, 20).unwrap();
     assert!(validate_automation_targets(&unsupported, &state.store().unwrap()).is_err());
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn saving_and_wake_execution_agree_on_discovered_models_and_rules() {
+    use crate::local_pool::background::codex_wake_policy;
+
+    let root = crate::files::test_temp_root("wake-model-rules");
+    let state = DesktopState::open(root.clone()).unwrap();
+    let mut candidate = account("account-1", &["gpt-saved"]);
+    candidate.excluded_models = vec!["GPT-PRIVATE".into()];
+    let discovered = ["new-model", "gpt-private", "gpt-original"];
+    for (allow, inventory, expected) in [
+        (
+            "gpt-original",
+            discovered.as_slice(),
+            &["new-model", "gpt-original"][..],
+        ),
+        ("gpt-*", discovered.as_slice(), &["gpt-original"][..]),
+        ("gpt-*", &[][..], &[][..]),
+    ] {
+        candidate.allowed_models = vec![allow.into()];
+        candidate.discovered_models = Some(inventory.iter().map(|id| (*id).into()).collect());
+        let mut store = state.store().unwrap();
+        store
+            .replace_accounts_and_keys(vec![candidate.clone()], Vec::new())
+            .unwrap();
+        let policy = codex_wake_policy(store.account("account-1").unwrap(), &Default::default());
+        assert_eq!(
+            policy
+                .models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        for model in ["NEW-MODEL", "gpt-original", "gpt-private", "gpt-saved"] {
+            let mut selected = input(WakeModelPolicy::Explicit(model.into()));
+            selected.account_selector = AccountSelector::AccountIds(["account-1".into()].into());
+            let task = build_task("wake_test".into(), selected, 10, 20).unwrap();
+            assert_eq!(
+                validate_automation_targets(&task, &store).is_ok(),
+                expected.iter().any(|id| id.eq_ignore_ascii_case(model)),
+                "{allow} / {model}"
+            );
+        }
+    }
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -250,11 +299,16 @@ fn account(id: &str, models: &[&str]) -> LocalAccountRecord {
             created_at_ms: 1,
             last_used_at_ms: None,
             last_error_code: None,
+            validation_url: None,
         },
         oauth_client_kind: Some(zenith_relay_core::providers::chatgpt::OAuthClientKind::Codex),
+        hosted_note: None,
+        handoff_principal: None,
+        imported_proxy_endpoint: None,
         image_pool_enabled: false,
         provider_family: Some("openai".into()),
         purchase_cost_micro_usd: None,
+        sale_pricing: Default::default(),
         quota_limits: Default::default(),
         recovery: None,
         wire_api: WireApi::Responses,
