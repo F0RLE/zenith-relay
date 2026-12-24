@@ -62,7 +62,7 @@ async fn complete_counts_can_settle_a_partial_observation_before_close_without_a
             .await,
         "settled"
     );
-    verify_receipt(&f.admin, held.id, f.b.item, 900, 1600, "850").await;
+    verify_receipt(&f.admin, held.id, f.b.item, 900, 1600, "750").await;
     let receipt = at_status(&f, held.id).await;
     assert_eq!(receipt["basis"], "provider_final");
     assert!(receipt["credit"].is_null());
@@ -159,13 +159,38 @@ async fn expired_prior_month_usage_returns_one_credit_after_restart_and_keeps_th
     assert_eq!(months.len(), 2);
     assert_eq!(
         months[0],
-        ("2024-02-01".into(), false, "220".into(), "0".into())
+        ("2024-02-01".into(), false, "210".into(), "0".into())
     );
     assert_eq!(
         (months[1].1, months[1].2.as_str(), months[1].3.as_str()),
         (true, "1600", "0")
     );
     payment::assert_wallet(&f.admin, f.space, CREDIT - 3500 - 400, 6).await;
+    refund_race::owner_session(&f.admin).await;
+    let (previous, current): (Value, Value) = sqlx::query_as(
+        "SELECT relay_hosted.owner_economics($1,$2,date '2024-02-01'),
+            relay_hosted.owner_economics($1,$2,date_trunc('month',now() AT TIME ZONE 'UTC')::date)",
+    )
+    .bind(ORIGIN)
+    .bind(refund_race::OWNER)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(previous["purchase"], "210");
+    assert_eq!(previous["outstanding"], "0");
+    assert_eq!(previous["breakdown"].as_array().unwrap().len(), 3);
+    for row in previous["breakdown"].as_array().unwrap() {
+        assert_eq!(row["purchase"], "210");
+        assert_eq!(row["missing"], "0");
+    }
+    assert_eq!(current["debits"], "4000");
+    assert_eq!(current["credits"], "100");
+    assert_eq!(current["purchase"], "1600");
+    assert_eq!(current["accounted_margin"], "2300");
+    for row in current["breakdown"].as_array().unwrap() {
+        assert_eq!(row["revenue"], "3900");
+        assert_eq!(row["purchase"], "1600");
+    }
     assert_eq!(inference::reconcile_due(&f.worker).await.unwrap(), 0);
     let unavailable = f.submit("cap-remains", 1000, 100).send().await.unwrap();
     assert_eq!(unavailable.status(), 503);
@@ -208,7 +233,8 @@ async fn first_complete_evidence_after_cutoff_cannot_raise_the_customer_debit() 
     .fetch_one(&f.admin)
     .await
     .unwrap();
-    assert_eq!(cost, (i128::from(i64::MAX) * 7).to_string());
+    // B charges 1.10 for input and 5 for output, rounded once at settlement.
+    assert_eq!(cost, ((i128::from(i64::MAX) * 61 + 9) / 10).to_string());
     payment::assert_wallet(&f.admin, f.space, CREDIT - 500, 3).await;
 }
 
@@ -244,7 +270,7 @@ async fn full_wallet_defers_the_credit_without_losing_late_evidence() {
     assert!(at_status(&f, attempt.request).await["credit"].is_null());
     assert_eq!(
         periods(&f).await,
-        [("2024-02-01".into(), false, "480".into(), "0".into())]
+        [("2024-02-01".into(), false, "400".into(), "0".into())]
     );
     assert_eq!(inference::reconcile_due(&f.worker).await.unwrap(), 0);
     payment::assert_wallet(&f.admin, f.space, i64::MAX, 4).await;

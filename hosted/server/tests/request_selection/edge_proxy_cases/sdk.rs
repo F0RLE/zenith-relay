@@ -22,7 +22,7 @@ async fn sdk_responses_over_https_preserves_receipt_and_deduplicates_after_abort
     completed.write(delta(1));
     completed.write(response_event("completed", 2, usage(1000, 100, 20)));
     let settled = run_sdk(&f, &edge, "complete").await;
-    verify_receipt(&f.admin, settled, f.a.item, 2840, 2300, "1910").await;
+    verify_receipt(&f.admin, settled, f.a.item, 2840, 2300, "1900").await;
     payment::assert_wallet(&f.admin, f.space, CREDIT - 2840, 3).await;
     assert_eq!(f.sends(), (2, 0));
 

@@ -2,11 +2,16 @@ use super::*;
 use customer_access_cases::{access_state, close_account};
 use customer_reader::{Reader, setup_reader};
 use refund_race::fixture::Merchant;
+use supply_confirmation_race::serving_change;
 use zenith_relay_hosted::payments::{
     CreditError,
     refunds::{RefundError, submit_next},
 };
 
+#[path = "../support/wal.rs"]
+mod wal;
+
+const REMOVAL_POINT: &str = "relay_fixture_after_source_removal";
 const LATE_REQUEST: &str = "after-backup-dispatch";
 const LATE_INVOICE: &str = "after-backup-credit";
 const REFUND: i64 = 100_000;
@@ -53,9 +58,94 @@ async fn key_revocation(admin: &PgPool, key: Uuid) -> Option<String> {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL with pg_basebackup and pg_verifybackup"]
 async fn physical_restore_fences_missing_claims_and_keeps_obligations() {
-    let f = Fixture::setup(true).await;
+    restore_drill(None).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL with basic_archive, pg_basebackup and pg_verifybackup"]
+async fn missing_wal_blocks_restore_until_source_removal_is_replayed() {
+    let archive = support::fixture_files::private_root();
+    restore_drill(Some(archive.path())).await;
+}
+
+async fn removal_point(db: &PgPool, archive: &std::path::Path) -> (String, String) {
+    let (lsn, segment): (String, String) = sqlx::query_as(
+        "SELECT lsn::text, pg_walfile_name(lsn) FROM pg_create_restore_point($1) AS lsn",
+    )
+    .bind(REMOVAL_POINT)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert!(segment.len() == 24 && segment.bytes().all(|b| b.is_ascii_hexdigit()));
+    sqlx::query("SELECT pg_switch_wal()")
+        .execute(db)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(45), async {
+        while !archive.join(&segment).is_file() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("source-removal WAL segment was not archived");
+    (lsn, segment)
+}
+
+async fn interrupt_delivery(snapshot: &Cluster, archive: &std::path::Path, segment: &str) {
+    let data = snapshot.data();
+    assert!(!data.join("pg_wal").join(segment).exists());
+    let delivered = snapshot.temp.path().join("delivered");
+    fs::create_dir(&delivered).unwrap();
+    wal::replay(&data, &delivered, REMOVAL_POINT);
+    wal::isolate(&data);
+    // pg_ctl -w can succeed in standby before replay reaches the missing
+    // segment. Require the server itself to reject promotion for this reason.
+    let started = snapshot.try_start();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while data.join("postmaster.pid").exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("server did not shut down without the target WAL");
+    let log = fs::read_to_string(snapshot.temp.path().join("pg.log")).unwrap();
+    assert!(
+        log.contains("recovery ended before configured recovery target was reached"),
+        "expected a missing recovery target, pg_ctl: {started:?}"
+    );
+    assert!(data.join("recovery.signal").is_file());
+    let file = support::fixture_files::child(archive, segment.as_ref());
+    fs::copy(file, delivered.join(segment)).unwrap();
+}
+
+async fn check_source(vault: &Vault, id: Uuid, removed: bool) {
+    for purpose in [Purpose::Provider, Purpose::Proxy] {
+        let slot = vault.read(id, purpose, 1).await;
+        if removed {
+            assert!(matches!(
+                slot,
+                Err(zenith_relay_hosted::vault::Error::Stale)
+            ));
+        } else {
+            assert!(slot.is_ok());
+        }
+    }
+}
+
+async fn restore_drill(archive: Option<&std::path::Path>) {
+    let source = Cluster::new();
+    if let Some(dir) = archive {
+        source.stop();
+        wal::archive(&source.data(), dir);
+        source.start();
+    }
+    let f = Fixture::setup_in(source, ORIGIN, true, 1000).await;
     setup_reader(&f).await;
     refund_race::owner_session(&f.admin).await;
+    f.vault
+        .put(f.a.id, Purpose::Proxy, 0, b"http://127.0.0.1:1")
+        .await
+        .unwrap();
     let customer = Reader::new(&f, f.space, 27).await;
     let (other_key, other_bearer) = issue(&f.admin, f.scope, f.space).await;
     let (installation, early_payment): (Uuid, Uuid) = sqlx::query_as(
@@ -117,7 +207,21 @@ async fn physical_restore_fences_missing_claims_and_keeps_obligations() {
         std::io::copy(&mut input, &mut output).unwrap();
     }
 
-    // All three effects commit AFTER the backup. The merchant's effect
+    // The base backup still contains both encrypted generations. Only the
+    // named point includes the owner's terminal removal, not the later money.
+    for (revision, action) in [(0, "trash"), (1, "remove")] {
+        assert_eq!(
+            serving_change(&f.admin, f.a.id, Uuid::new_v4(), revision, action).await,
+            "applied"
+        );
+    }
+    check_source(&f.vault, f.a.id, true).await;
+    let point = match archive {
+        Some(dir) => Some((dir, removal_point(&f.admin, dir).await)),
+        None => None,
+    };
+
+    // All three effects commit AFTER the recovery point. The merchant's effect
     // registry and the supplier's count are independent of the restored DB.
     let merchant = Merchant::new(f.merchant.binding, "fund-route-test".into());
     assert_eq!(submit_next(&f.pay, &merchant).await, Ok(Some(refund)));
@@ -185,9 +289,15 @@ async fn physical_restore_fences_missing_claims_and_keeps_obligations() {
     f.pay.close().await;
     f.admin.close().await;
     f._cluster.stop();
+    if let Some((dir, (_, segment))) = &point {
+        interrupt_delivery(&snapshot, dir, segment).await;
+    }
     snapshot.start();
     let config = fixture_config();
     let boot_dsn = snapshot.dsn("fixture_boot");
+    if let Some((_, (lsn, _))) = &point {
+        wal::connect_at_point(&boot_dsn, lsn).await.close().await;
+    }
     let boot = || db::connect(&config, &boot_dsn);
     let restore = boot().await.unwrap();
     let runtime = db::connect(&config, &snapshot.dsn("report_reader"))
@@ -211,6 +321,8 @@ async fn physical_restore_fences_missing_claims_and_keeps_obligations() {
     .await
     .unwrap();
     assert!(vault.read(f.b.id, Purpose::Provider, 1).await.is_ok());
+    // An earlier cut still has live references. Never serve that copy.
+    check_source(&vault, f.a.id, point.is_some()).await;
     let stale_router = inference::router(
         worker.clone(),
         ORIGIN,
@@ -309,6 +421,20 @@ async fn physical_restore_fences_missing_claims_and_keeps_obligations() {
         Some(operation),
     );
     assert_eq!(fence_state(&restore).await, fenced);
+    assert!(matches!(
+        Vault::open(
+            &vault_pool,
+            ORIGIN,
+            &copied_vault,
+            &f._cluster.temp.path().join("vault-key"),
+        )
+        .await,
+        Err(zenith_relay_hosted::vault::Error::Database)
+    ));
+    assert_eq!(
+        serving_change(&restore, f.a.id, Uuid::new_v4(), 2, "restore").await,
+        "denied"
+    );
     assert!(!replay_access(Uuid::new_v4()).status.success());
     for count in [1, 0] {
         let out = replay_access(operation);
@@ -456,10 +582,24 @@ async fn physical_restore_fences_missing_claims_and_keeps_obligations() {
     );
     assert_eq!(key_revocation(&restore, f.key).await, Some(revoked_at));
     assert_eq!(access_state(&restore, f.space).await, closed);
+    if point.is_some() {
+        let removed: (String, i64, i64) = sqlx::query_as(
+            "SELECT v.action,v.revision,count(*) FROM relay_hosted.source_serving v
+             JOIN relay_hosted.connection_secret_slots s
+               ON (s.installation_id,s.connection_id)=(v.installation_id,v.source_id)
+             WHERE v.source_id=$1 AND s.generation IS NULL AND s.manifest_digest IS NULL
+             GROUP BY v.action,v.revision",
+        )
+        .bind(f.a.id)
+        .fetch_one(&restore)
+        .await
+        .unwrap();
+        assert_eq!(removed, ("remove".into(), 2, 2));
+    }
     payment::assert_wallet_with_holds(&restore, f.space, CREDIT - reserved, reserved, 3).await;
 }
 
-fn fixture_config_file(cluster: &Cluster) -> std::path::PathBuf {
+pub(super) fn fixture_config_file(cluster: &Cluster) -> std::path::PathBuf {
     let path = cluster.temp.path().join("export.toml");
     fs::write(&path, include_str!("../../config.example.toml")).unwrap();
     path

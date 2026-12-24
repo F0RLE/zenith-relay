@@ -125,7 +125,7 @@ async fn gemini_continuation_crosses_workers_and_preserves_supplier_context_and_
             &f.origin,
             f.vault.clone(),
             OutboundPolicy::default(),
-            inference::WorkerOptions::default(),
+            fixture_worker(&f.origin),
         )
         .await
         .unwrap(),
@@ -226,7 +226,7 @@ async fn gemini_continuation_crosses_workers_and_preserves_supplier_context_and_
     assert_eq!(third_receipt["output_tokens"], "3");
 
     let (reserved, eligible): (Vec<Uuid>, Vec<Uuid>) = sqlx::query_as(
-        "SELECT r.supply_items, ARRAY(SELECT s.id FROM relay_hosted.text_request_api_supply(r,o,clock_timestamp()) s)
+        "SELECT relay_hosted.text_supply_items(r), ARRAY(SELECT s.id FROM relay_hosted.text_request_api_supply(r,o,clock_timestamp()) s)
          FROM relay_hosted.text_requests r JOIN relay_hosted.text_offers o ON o.id=r.offer_id WHERE r.id=$1",
     )
     .bind(third_id)
@@ -243,30 +243,27 @@ async fn gemini_continuation_crosses_workers_and_preserves_supplier_context_and_
     assert_eq!(backup.provider.sends.load(SeqCst), 1, "qualification only");
 
     // Expiry after reservation also fences the physical claim.
-    let mut lock = f.admin.begin().await.unwrap();
-    lock_source(&mut *lock, a.id).await;
     let resume = call_at(&f, &worker_b, &f.bearer, "expired-at-claim", true, &second);
-    let expire = async {
-        wait_for_worker(&f.admin, "claim_text_candidate", Some("advisory"), 0.0).await;
-        assert_eq!(
-            sqlx::query("UPDATE relay_hosted.gemini_continuation_bindings SET expires_at=clock_timestamp() WHERE parent_id=$1")
-                .bind(first_id)
-                .execute(&mut *lock)
-                .await
-                .unwrap()
-                .rows_affected(),
-            1
-        );
-        lock.commit().await.unwrap();
-    };
-    let (expired, ()) = tokio::join!(resume, expire);
+    let expired =
+        text_claim_fixture::expire_gemini_at_claim(&f.admin, a.id, first_id, resume).await;
     let expired_id = request_id(&expired);
     continuation_error(expired).await;
     assert_eq!(receipt(&f, expired_id).await["accounting"], "released");
-    text_stream_fixture::wait_for_unclaimed_diagnostic(
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT claimed_at IS NULL FROM relay_hosted.text_requests WHERE id=$1"
+        )
+        .bind(expired_id)
+        .fetch_one(&f.admin)
+        .await
+        .unwrap()
+    );
+    worker_metrics_cases::check_diagnostic(
         &f,
+        &worker_b.url,
         expired_id,
         "relay_continuation_unavailable",
+        false,
     )
     .await;
     assert_eq!(inference::reconcile_due(&f.worker).await.unwrap(), 0);

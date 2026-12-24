@@ -201,7 +201,12 @@ async fn model_monitor_accepts_exact_completed_slots_without_sends_or_customer_d
             .await
             .unwrap();
     }
-    assert_eq!(a.read_status(24).await.unwrap()["items"], json!([]));
+    // Revoking the last supplier stops dispatch, not the publication monitor.
+    assert!(!f.listed().await);
+    let status = a.read_status(24).await.unwrap();
+    assert_eq!(status["items"].as_array().unwrap().len(), 1);
+    assert_eq!(status["items"][0]["model"], MODEL);
+    assert_eq!(status["items"][0]["metrics"]["state"], "unknown");
     assert_eq!(
         m.targets(ORIGIN).await["items"][0]["publication_id"],
         json!(fresh)

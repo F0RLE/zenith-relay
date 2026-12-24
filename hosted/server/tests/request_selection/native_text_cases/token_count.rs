@@ -94,7 +94,7 @@ pub(super) async fn check(f: &Fixture, item: Uuid, workspace: Uuid, revision: i6
     .unwrap();
 }
 
-async fn listed(f: &Fixture, key: &str, model: &str) -> Value {
+pub(super) async fn listed(f: &Fixture, key: &str, model: &str) -> Value {
     let list: Value = f
         .http
         .get(format!("{}/v1/models", f.server.url))
@@ -128,7 +128,15 @@ async fn error(reply: reqwest::Response, status: u16, code: &str) {
     }
     let body: Value = reply.json().await.unwrap();
     assert_eq!(actual, status, "{body}");
-    assert_eq!(body["error"]["message"], code, "{body}");
+    let error = &body["error"];
+    let message = if error["type"] == "relay_error" {
+        assert_eq!(error["code"], code, "{body}");
+        &error["message"]
+    } else {
+        assert_eq!(error["message"], code, "{body}");
+        &error["relay_message"]
+    };
+    assert!(message.as_str().unwrap().contains(' '), "{body}");
     assert_eq!(
         body.get("request_id"),
         diagnostic.map(|id| json!(id)).as_ref()
@@ -535,7 +543,7 @@ async fn token_count_503_allows_retry_before_supplier_dispatch() {
     let f = Fixture::new().await;
     let baseline = snapshot(&f).await;
     sqlx::query(
-        "REVOKE EXECUTE ON FUNCTION relay_hosted.key_text_count_route(text,uuid,bytea,text,text,integer,uuid,bigint)
+        "REVOKE EXECUTE ON FUNCTION relay_hosted.key_text_count_route(text,uuid,bytea,text,text,integer,uuid,bigint,jsonb)
          FROM route_worker",
     )
     .execute(&f.admin)
@@ -545,21 +553,23 @@ async fn token_count_503_allows_retry_before_supplier_dispatch() {
         if close_pool {
             f.worker.close().await;
         }
+        let message =
+            "Relay is temporarily unavailable. Check the original operation before resending it.";
         for (request, mut expected) in [
             (
                 f.http
                     .post(format!("{}{RESPONSES_PATH}", f.server.url))
                     .bearer_auth(&f.bearer)
                     .json(&json!({"model":MODEL,"input":"Hello"})),
-                json!({"error":{"type":"relay_error","code":"relay_unavailable","message":"relay_unavailable"}}),
+                json!({"error":{"type":"relay_error","code":"relay_unavailable","message":message}}),
             ),
             (
                 messages_request(&f, &f.server.url, &f.bearer).json(&messages_body("Hello")),
-                json!({"type":"error","error":{"type":"api_error","message":"relay_unavailable"}}),
+                json!({"type":"error","error":{"type":"api_error","message":"relay_unavailable","relay_message":message}}),
             ),
             (
                 gemini_request(&f, &f.server.url, &f.bearer).json(&gemini_body()),
-                json!({"error":{"code":503,"status":"UNAVAILABLE","message":"relay_unavailable"}}),
+                json!({"error":{"code":503,"status":"UNAVAILABLE","message":"relay_unavailable","relay_message":message}}),
             ),
         ] {
             let reply = request.send().await.unwrap();

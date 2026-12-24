@@ -145,7 +145,16 @@ async fn fresh_qualification_cannot_reset_the_retail_price_or_reuse_old_access()
     assert_eq!(f.sends(), (0, 0));
 
     let item = Uuid::new_v4();
-    stock(&f.admin, scope, &f.b, item, MODEL, 1_000, ["1", ".25", "6"]).await;
+    stock(
+        &f.admin,
+        scope,
+        &f.b,
+        item,
+        MODEL,
+        1_000,
+        ["1.10", ".25", "5"],
+    )
+    .await;
     for (revision, (component, increased)) in (0_i64..).zip([
         ("input", "3.000000000000"),
         ("cached", "0.500000000000"),

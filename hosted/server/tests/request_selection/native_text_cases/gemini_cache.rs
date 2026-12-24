@@ -299,13 +299,8 @@ async fn lifecycle_is_key_bound_pin_and_paid_independently_from_json_and_sse_rea
         .unwrap()["error"]["code"],
         "relay_invalid_key"
     );
-    let foreign_status = status(f.http.get(&status_url).bearer_auth(&other), 404).await;
-    assert_eq!(foreign_status.headers()["x-should-retry"], "false");
-    assert!(
-        !foreign_status.headers().contains_key("x-request-id")
-            && foreign_status.json::<Value>().await.unwrap()
-                == json!({"error":{"type":"relay_error","code":"not_found","message":"not_found"}})
-    );
+    let foreign_status = f.http.get(&status_url).bearer_auth(&other);
+    missing_status(foreign_status.send().await.unwrap()).await;
     assert_eq!(
         status(foreign("cachedContents"), 200)
             .await
@@ -485,15 +480,7 @@ async fn uncertain_mutation_is_not_replayed_and_its_resource_cannot_be_used() {
 
     // Use the real database cutoff. A possibly applied update still counts
     // against upstream exposure, even when the customer hold is released.
-    let remaining_ms: i64 = sqlx::query_scalar(
-        "SELECT ceil(extract(epoch FROM close_by-clock_timestamp())*1000)::bigint
-         FROM relay_hosted.text_requests WHERE id=$1",
-    )
-    .bind(rid)
-    .fetch_one(&f.admin)
-    .await
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(remaining_ms.max(0) as u64 + 20)).await;
+    wait_for_close_deadline(&f, &[rid]).await;
     assert_eq!(inference::reconcile_due(&f.worker).await.unwrap(), 1);
     assert_eq!(inference::reconcile_due(&f.worker).await.unwrap(), 0);
     let closed = receipt(&f, rid).await;
@@ -540,6 +527,24 @@ async fn create_checks_wallet_and_supplier_budget_before_sending() {
 
     let b = prepare_native(&f, WireApi::Gemini, GEMINI).await;
     purchase(&f, &b, false, 2, 36).await;
+    sqlx::query("UPDATE relay_hosted.customer_keys SET monthly_limit_micro_usd=1 WHERE id=$1")
+        .bind(f.key)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    let blocked = status(start(&f, "other-ready-source"), 402).await;
+    assert_eq!(blocked.headers()["x-should-retry"], "false");
+    assert_eq!(
+        blocked.json::<Value>().await.unwrap()["error"]["message"],
+        "relay_key_budget_exceeded"
+    );
+    assert_eq!(b.provider.gemini_cache.mutations.load(SeqCst), 0);
+    payment::assert_wallet(&f.admin, f.space, CREDIT, 1).await;
+    sqlx::query("UPDATE relay_hosted.customer_keys SET monthly_limit_micro_usd=NULL WHERE id=$1")
+        .bind(f.key)
+        .execute(&f.admin)
+        .await
+        .unwrap();
     let created = status(start(&f, "other-ready-source"), 200).await;
     let id = request_id(&created);
     let row: (Uuid, String) = sqlx::query_as(

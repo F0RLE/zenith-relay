@@ -31,6 +31,30 @@ impl Rotation {
             .fetch_one(db)
             .await
     }
+
+    async fn limits(&self, db: &PgPool, edits: &Value) -> sqlx::Result<String> {
+        sqlx::query_scalar("SELECT relay_hosted.change_pool_rotation($1,$2,$3,$4,$5,$6,$7,$8)")
+            .bind(ORIGIN)
+            .bind(OWNER)
+            .bind(self.op)
+            .bind(self.scope)
+            .bind(&self.revision)
+            .bind(self.mode)
+            .bind(&self.order)
+            .bind(edits)
+            .fetch_one(db)
+            .await
+    }
+
+    fn automatic(view: &Value) -> Self {
+        let ids = view["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| serde_json::from_value(row["source_id"].clone()).unwrap())
+            .collect();
+        Self::new(view, "automatic", ids)
+    }
 }
 
 async fn read(db: &PgPool, tag: &[u8]) -> Option<Value> {
@@ -40,6 +64,157 @@ async fn read(db: &PgPool, tag: &[u8]) -> Option<Value> {
         .fetch_one(db)
         .await
         .unwrap()
+}
+
+fn member(view: &Value, id: Uuid) -> &Value {
+    view["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["source_id"] == json!(id))
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn owner_limits_are_atomic_and_a_dispatch_survives_worker_restart() {
+    let mut f = Fixture::new().await;
+    owner_session(&f.admin).await;
+    customer_reader::setup_reader(&f).await;
+    let reader = customer_reader::Reader::new(&f, f.space, 32).await;
+    let pool = &reader.pool;
+    let initial = read(pool, OWNER).await.unwrap();
+    let change = Rotation::automatic(&initial);
+    let edits = json!([{"source_id":f.b.id,"max_concurrency":0,"requests_per_minute":1}]);
+    let bad = json!([edits[0],{"source_id":f.a.id,"max_concurrency":33,"requests_per_minute":1}]);
+    assert_eq!(change.limits(pool, &bad).await.unwrap(), "invalid");
+    assert_eq!(read(pool, OWNER).await.unwrap(), initial);
+    assert!(change.limits(&f.worker, &edits).await.is_err());
+    for _ in 0..2 {
+        assert_eq!(change.limits(pool, &edits).await.unwrap(), "applied");
+    }
+    assert_eq!(change.save(pool, OWNER).await.unwrap(), "conflict");
+    let saved = read(pool, OWNER).await.unwrap();
+    assert_ne!(saved["revision"], initial["revision"]);
+    assert_eq!(member(&saved, f.b.id)["max_concurrency"], 0);
+    assert_eq!(member(&saved, f.b.id)["requests_per_minute"], 1);
+    assert_eq!(member(&saved, f.b.id)["slots"], 1);
+    sqlx::query("SELECT relay_hosted.executor_pulse($1,$2,2,3,1,912,'{}'::jsonb)")
+        .bind(ORIGIN)
+        .bind(Uuid::new_v4())
+        .execute(&f.worker)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE relay_hosted.text_api_windows SET slots=2 WHERE source_id=$1")
+        .bind(f.b.id)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    let view = read(pool, OWNER).await.unwrap();
+    assert_eq!(
+        view["executor"],
+        json!({"active":2,"capacity":3,"waiting":1})
+    );
+    assert_eq!(member(&view, f.b.id)["slots"], 2);
+    assert_eq!(view["revision"], saved["revision"]);
+    sqlx::query(
+        "UPDATE relay_hosted.executor_pressure SET observed_at=now()-interval '11 seconds'",
+    )
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let stale = read(pool, OWNER).await.unwrap();
+    assert!(stale.get("executor").is_none());
+    assert_eq!(member(&stale, f.b.id)["slots"], 1);
+    assert_eq!(stale["revision"], saved["revision"]);
+    let first = Held::reserve(&f, f.key, &f.bearer).await;
+    assert!(first.claim(&f, f.b.id, f.b.item, 1).await);
+    let busy = read(pool, OWNER).await.unwrap();
+    assert_eq!(busy["revision"], saved["revision"]);
+    assert_eq!(member(&busy, f.b.id)["active"], 1);
+    assert_eq!(member(&busy, f.b.id)["pressure"], "minute");
+    assert_eq!(first.finish(&f.worker, "completed").await, "settled");
+    f.restart().await;
+    let second = Held::reserve(&f, f.key, &f.bearer).await;
+    assert_eq!(
+        second
+            .claim_on(&f.worker, f.space, f.b.id, f.b.item, 1)
+            .await,
+        "busy"
+    );
+    assert!(second.claim(&f, f.a.id, f.a.item, 1).await);
+    assert_eq!(second.finish(&f.worker, "completed").await, "settled");
+    sqlx::query("UPDATE relay_hosted.member_minute_claims SET sent_at=now()-interval '1 minute'")
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    let third = Held::reserve(&f, f.key, &f.bearer).await;
+    assert!(third.claim(&f, f.b.id, f.b.item, 1).await);
+    assert_eq!(third.finish(&f.worker, "completed").await, "settled");
+    sqlx::query("SELECT relay_hosted.purge_text_route_hints()")
+        .execute(&f.worker)
+        .await
+        .unwrap();
+    let retained: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM relay_hosted.member_minute_claims")
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    assert_eq!(retained, 1);
+    assert_eq!(
+        member(&read(pool, OWNER).await.unwrap(), f.b.id)["pressure"],
+        "minute"
+    );
+    assert_eq!(f.sends(), (0, 0));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn two_workers_share_one_minute_even_when_the_trained_window_has_room() {
+    let f = Fixture::new().await;
+    owner_session(&f.admin).await;
+    let view = read(&f.admin, OWNER).await.unwrap();
+    let mut edits = json!([{"source_id":f.b.id,"max_concurrency":2,"requests_per_minute":0}]);
+    for rpm in [0, 1] {
+        edits[0]["requests_per_minute"] = json!(rpm);
+        let current = read(&f.admin, OWNER).await.unwrap();
+        assert_eq!(
+            Rotation::automatic(&current)
+                .limits(&f.admin, &edits)
+                .await
+                .unwrap(),
+            "applied"
+        );
+        if rpm == 0 {
+            sqlx::query(
+                "UPDATE relay_hosted.text_api_windows SET slots=ceiling WHERE source_id=$1",
+            )
+            .bind(f.b.id)
+            .execute(&f.admin)
+            .await
+            .unwrap();
+        }
+    }
+    let current = read(&f.admin, OWNER).await.unwrap();
+    assert_ne!(view["revision"], current["revision"]);
+    assert_eq!(member(&current, f.b.id)["slots"], 2);
+    let peer = db::connect(&fixture_config(), &f._cluster.dsn("route_worker"))
+        .await
+        .unwrap();
+    let (key, bearer) = issue(&f.admin, f.scope, f.space).await;
+    let a = Held::reserve(&f, f.key, &f.bearer).await;
+    let b = Held::reserve(&f, key, &bearer).await;
+    let (one, two) = tokio::join!(
+        a.claim_on(&f.worker, f.space, f.b.id, f.b.item, 1),
+        b.claim_on(&peer, f.space, f.b.id, f.b.item, 1),
+    );
+    let (sent, pending) = match (one.as_str(), two.as_str()) {
+        ("claimed", "busy") => (&a, &b),
+        ("busy", "claimed") => (&b, &a),
+        _ => panic!("expected a single claim, got {one} and {two}"),
+    };
+    assert_eq!(sent.finish(&f.worker, "completed").await, "settled");
+    assert_eq!(pending.finish(&peer, "not_sent").await, "released");
 }
 
 async fn ranks(db: &PgPool, hold: &Held, mode: &str) -> Vec<(Uuid, i32)> {
@@ -253,7 +428,7 @@ async fn policy_requires_exact_member_revision_and_owner_session_and_replays_onc
     change.order[1] = f.a.id;
     assert_eq!(read(pool, OWNER).await, Some(current.clone()));
     assert_eq!(
-        serving_change(pool, f.b.id, Uuid::new_v4(), 0, "park", None).await,
+        serving_change(pool, f.b.id, Uuid::new_v4(), 0, "park").await,
         "applied"
     );
     assert_eq!(change.save(pool, OWNER).await.unwrap(), "conflict");

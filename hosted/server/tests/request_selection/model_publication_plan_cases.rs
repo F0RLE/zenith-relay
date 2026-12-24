@@ -147,6 +147,217 @@ async fn customer_read(reader: &Reader, models: bool) -> Value {
     .unwrap()
 }
 
+async fn owner_notice(reader: &Reader) -> Value {
+    sqlx::query_scalar("SELECT relay_hosted.owner_service_notices($1,$2)->'items'->0")
+        .bind(ORIGIN)
+        .bind(OWNER)
+        .fetch_one(&reader.pool)
+        .await
+        .unwrap()
+}
+
+async fn change_notice(reader: &Reader, id: Uuid, op: Uuid, revision: i32, verb: &str) -> String {
+    let text = matches!(verb, "save" | "amend").then_some(verb);
+    sqlx::query_scalar("SELECT relay_hosted.change_service_notice($1,$2,$3,$4,$5,$6,$7,$7)")
+        .bind(ORIGIN)
+        .bind(OWNER)
+        .bind(id)
+        .bind(op)
+        .bind(revision)
+        .bind(verb)
+        .bind(text)
+        .fetch_one(&reader.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn manual_corrections_keep_delivery_and_retraction_removes_the_inbox_item() {
+    let f = Fixture::new().await;
+    let reader = live(&f).await;
+    let id = Uuid::new_v4();
+    let change = |rev, verb| change_notice(&reader, id, Uuid::new_v4(), rev, verb);
+    assert_eq!(change(0, "amend").await, "invalid");
+    assert_eq!(change(0, "save").await, "applied");
+    assert!(owner_notice(&reader).await["draft_at_ms"].is_number());
+    assert_eq!(change(1, "retract").await, "conflict");
+    assert_eq!(change(1, "publish").await, "applied");
+    let original = customer_read(&reader, false).await;
+    sqlx::query("UPDATE relay_hosted.service_notice_inbox SET read_at=now() WHERE notice_id=$1")
+        .bind(id)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    let (other, _) = add_workspace(&f).await;
+    let later = Reader::new(&f, other, 91).await;
+    assert_eq!(change(2, "save").await, "conflict");
+    assert_eq!(change(2, "discard").await, "conflict");
+    let amend = Uuid::new_v4();
+    for _ in 0..2 {
+        assert_eq!(
+            change_notice(&reader, id, amend, 2, "amend").await,
+            "applied"
+        );
+    }
+    assert_eq!(change(2, "retract").await, "conflict");
+    let owner = owner_notice(&reader).await;
+    assert_eq!(owner["revision"], 3);
+    assert_eq!(owner["recipient_count"], 1);
+    assert_eq!(owner["title"], "amend");
+    assert!(owner["edited_at_ms"].is_number());
+    let inbox = customer_read(&reader, false).await;
+    assert_eq!(inbox[0]["message"], "amend");
+    assert_eq!(inbox[0]["edited_at_ms"], owner["edited_at_ms"]);
+    assert_eq!(inbox[0]["read"], true);
+    assert_eq!(inbox[0]["published_at_ms"], original[0]["published_at_ms"]);
+    assert_eq!(customer_read(&later, false).await, json!([]));
+    let retract = Uuid::new_v4();
+    for _ in 0..2 {
+        assert_eq!(
+            change_notice(&reader, id, retract, 3, "retract").await,
+            "applied"
+        );
+    }
+    assert_eq!(customer_read(&reader, false).await, json!([]));
+    assert_eq!(change(0, "save").await, "conflict");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn batch_price_can_start_soon_and_cancelled_prices_stay_cancelled_after_reactivation() {
+    let f = Fixture::new().await;
+    let reader = live(&f).await;
+    let revision: i64 =
+        sqlx::query_scalar("SELECT revision FROM relay_hosted.text_model_rules WHERE id=$1")
+            .bind(f.a.item)
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    let mut plan = Plan::new(&f, &reader.pool, None).await;
+    plan.at -= 172_200;
+    let target = rates("4.000000000000");
+    let result: String = sqlx::query_scalar(
+        "SELECT relay_hosted.choose_catalog_price($1,$2,$3,$4,$5,$6,NULL,NULL,$7,true,'save')",
+    )
+    .bind(ORIGIN)
+    .bind(OWNER)
+    .bind(f.a.item)
+    .bind(Uuid::new_v4())
+    .bind(revision)
+    .bind(target)
+    .bind(plan.at)
+    .fetch_one(&reader.pool)
+    .await
+    .unwrap();
+    assert_eq!(result, "applied");
+    assert_eq!(
+        customer_read(&reader, true).await[0]["scheduled_change"]["effective_at_s"],
+        plan.at
+    );
+    plan.id =
+        serde_json::from_value(owner_notice(&reader).await["pending_plan"]["id"].clone()).unwrap();
+    assert_eq!(
+        plan.cancel(&reader.pool, Uuid::new_v4(), false).await,
+        "applied"
+    );
+    let mut access: i64 = sqlx::query_scalar(
+        "SELECT coalesce(max(revision),0) FROM relay_hosted.text_pool_model_access WHERE model=$1",
+    )
+    .bind(MODEL)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    for enabled in [false, true] {
+        let changed: Value = sqlx::query_scalar(
+            "SELECT relay_hosted.change_catalog_model_access($1,$2,$3,$4,$5,NULL,NULL)",
+        )
+        .bind(ORIGIN)
+        .bind(OWNER)
+        .bind(MODEL)
+        .bind(access)
+        .bind(enabled)
+        .fetch_one(&reader.pool)
+        .await
+        .unwrap();
+        assert_eq!(changed["enabled"], enabled, "{changed}");
+        access += 1;
+    }
+    let listed = customer_read(&reader, true).await;
+    assert!(listed[0].get("scheduled_change").is_none());
+    assert_eq!(listed[0]["rates"], rates("2.000000000000"));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn retiming_replaces_the_notice_and_now_keeps_existing_holds_at_the_old_price() {
+    let f = Fixture::new().await;
+    let reader = live(&f).await;
+    let held = Held::reserve(&f, f.key, &f.bearer).await;
+    let plan = Plan::new(&f, &reader.pool, Some(rates("4.000000000000"))).await;
+    assert_eq!(plan.submit(&reader.pool, false).await, "applied");
+    let change = async |id: Uuid, op: Uuid, at: Option<i64>, notify: bool, receipt: bool| {
+        sqlx::query_scalar::<_, String>(
+            "SELECT relay_hosted.retime_model_price($1,$2,$3,$4,1,$5,$6,$7,$8)",
+        )
+        .bind(ORIGIN)
+        .bind(OWNER)
+        .bind(op)
+        .bind(MODEL)
+        .bind(id)
+        .bind(at)
+        .bind(notify)
+        .bind(receipt)
+        .fetch_one(&reader.pool)
+        .await
+        .unwrap()
+    };
+    let later = Uuid::new_v4();
+    let at = Some(plan.at - 172_200);
+    assert_eq!(change(plan.id, later, Some(1), false, false).await, "past");
+    assert_eq!(change(plan.id, later, at, false, true).await, "not_applied");
+    assert_eq!(
+        customer_read(&reader, false)
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(change(plan.id, later, at, false, false).await, "applied");
+    assert_eq!(change(plan.id, later, at, false, true).await, "applied");
+    assert_eq!(change(plan.id, later, at, true, false).await, "conflict");
+    assert_eq!(plan.apply(&reader.pool).await, "superseded");
+    assert_eq!(customer_read(&reader, false).await, json!([]));
+    assert_eq!(
+        customer_read(&reader, true).await[0]["scheduled_change"]["effective_at_s"],
+        json!(at)
+    );
+    let now = Uuid::new_v4();
+    assert_eq!(change(plan.id, now, None, true, false).await, "conflict");
+    for receipt in [false, true, false] {
+        assert_eq!(change(later, now, None, true, receipt).await, "applied");
+    }
+    let notice = customer_read(&reader, false).await;
+    assert_eq!(notice.as_array().unwrap().len(), 1);
+    assert_eq!(notice[0]["model_change"]["applied"], true);
+    assert_eq!(
+        customer_read(&reader, true).await[0]["rates"],
+        rates("4.000000000000")
+    );
+    assert!(held.claim(&f, f.b.id, f.b.item, 1).await);
+    assert_eq!(held.finish(&f.worker, "completed").await, "settled");
+    verify_receipt(&f.admin, held.id, f.b.item, 2500, 1600, "1600").await;
+    f.verify_purchase(
+        f.submit("now-tariff", 1000, 100).send().await.unwrap(),
+        f.b.item,
+        4500,
+        1600,
+        "1600",
+    )
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
 async fn price_plan_announces_then_fences_new_work_until_the_new_tariff_is_applied() {
@@ -187,6 +398,23 @@ async fn price_plan_announces_then_fences_new_work_until_the_new_tariff_is_appli
     assert_eq!(notice[0]["model_change"]["action"], "price");
     assert_eq!(notice[0]["model_change"]["effective_at_s"], plan.at);
     assert_eq!(notice[0]["model_change"]["rates"], rates("4.000000000000"));
+    let owner = owner_notice(&reader).await;
+    assert_eq!(owner["pending_plan"], json!({"id":plan.id,"revision":"1"}));
+    assert!(notice[0].get("pending_plan").is_none());
+    let id = owner["id"].as_str().unwrap().parse().unwrap();
+    for verb in ["amend", "retract"] {
+        assert_eq!(
+            change_notice(&reader, id, Uuid::new_v4(), 1, verb).await,
+            "conflict"
+        );
+    }
+    let change = &notice[0]["model_change"];
+    let original = customer_read(&reader, true).await;
+    assert_eq!(change["previous_terms"], original[0]["terms"]);
+    assert_eq!(change["previous_terms"]["input"], "2.000000000000");
+    assert_eq!(change["terms"], original[0]["scheduled_change"]["terms"]);
+    assert_eq!(change["protocol"], original[0]["protocol"]);
+    assert_eq!(change["applied"], false);
     // A later enrollee can see the schedule on the granted model, but does
     // not receive the already-sent notice or its read marker.
     let (other, _) = add_workspace(&f).await;
@@ -247,14 +475,14 @@ async fn price_plan_announces_then_fences_new_work_until_the_new_tariff_is_appli
         json!({"revision":"2","effective_at_s": effective})
     );
     assert!(listed[0].get("scheduled_change").is_none());
+    let history = customer_read(&reader, false).await;
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    assert_eq!(history[0]["model_change"]["applied"], true);
     assert_eq!(
-        customer_read(&reader, false)
-            .await
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+        history[0]["model_change"]["previous_terms"],
+        change["previous_terms"]
     );
+    assert_eq!(history[0]["model_change"]["terms"], listed[0]["terms"]);
     f.verify_purchase(
         f.submit("new-tariff", 1000, 100).send().await.unwrap(),
         f.b.item,

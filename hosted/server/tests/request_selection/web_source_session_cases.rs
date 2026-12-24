@@ -2,7 +2,69 @@ use super::{customer_reader, refund_race::owner_session, *};
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
-async fn linked_owner_sessions_can_approve_sources_and_checks_but_logout_fences_work() {
+async fn https_owner_can_save_amount_preferences_without_publishing_checkout() {
+    let origin = "https://localhost:1440";
+    let f = Fixture::setup_at(origin, false).await;
+    owner_session(&f.admin).await;
+    customer_reader::setup_reader(&f).await;
+    let reader = customer_reader::Reader::new(&f, f.space, 62).await;
+    let owner = super::refund_race::OWNER;
+    let view = || {
+        sqlx::query_scalar::<_, Value>("SELECT relay_hosted.owner_checkout_builder($1,$2)")
+            .bind(origin)
+            .bind(owner)
+            .fetch_one(&reader.pool)
+    };
+    let initial = view().await.unwrap();
+    assert_eq!(initial["editable"], false);
+    assert_eq!(initial["draft_editable"], true);
+    assert_eq!(initial["adapters"], json!([]));
+    let rev: i64 = initial["revision"].as_str().unwrap().parse().unwrap();
+    let draft = json!({"minimum_credit_minor":500,"quick_amounts":[500,2000],
+        "open_limit":2,"custom_amount":true,"connections":[],"methods":[]});
+    let op = Uuid::new_v4();
+    let change = |origin, tag: Vec<u8>, id, rev, verb, body: Option<Value>| {
+        sqlx::query_scalar::<_, String>(
+            "SELECT relay_hosted.change_checkout_builder($1,$2,$3,$4,$5,$6,NULL,NULL,NULL,NULL,NULL,NULL,NULL)",
+        )
+        .bind(origin).bind(tag).bind(id).bind(rev).bind(verb).bind(body).fetch_one(&reader.pool)
+    };
+    for _ in 0..2 {
+        let result = change(origin, owner.to_vec(), op, rev, "save", Some(draft.clone()));
+        assert_eq!(result.await.unwrap(), "applied");
+    }
+    let saved = view().await.unwrap();
+    assert_eq!(saved["draft"], draft);
+    assert_eq!(saved["revision"], (rev + 1).to_string());
+    assert_eq!(saved["published"], json!([]));
+    let next = rev + 1;
+    let id = Uuid::new_v4;
+    for (site, tag, expected, result) in [
+        (origin, owner.to_vec(), rev, "conflict"),
+        ("https://other.example", owner.to_vec(), next, "denied"),
+        (origin, vec![0; 32], next, "denied"),
+    ] {
+        let saved = change(site, tag, id(), expected, "save", Some(draft.clone()));
+        assert_eq!(saved.await.unwrap(), result);
+    }
+    for verb in ["check", "publish"] {
+        let submit = change(origin, owner.to_vec(), id(), next, verb, None);
+        assert_eq!(submit.await.unwrap(), "unavailable");
+    }
+    let mut invalid = draft.clone();
+    invalid["open_limit"] = json!(0);
+    let mut bound = draft;
+    bound["connections"] = json!([Uuid::new_v4()]);
+    for (body, result) in [(invalid, "invalid"), (bound, "unavailable")] {
+        let submit = change(origin, owner.to_vec(), id(), next, "save", Some(body));
+        assert_eq!(submit.await.unwrap(), result);
+    }
+    assert_eq!(view().await.unwrap(), saved);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn linked_owner_sessions_can_save_sources_and_refresh_only_stored_keys() {
     let origin = "https://localhost:1440";
     let f = Fixture::setup_at(origin, false).await;
     owner_session(&f.admin).await;
@@ -22,32 +84,12 @@ async fn linked_owner_sessions_can_approve_sources_and_checks_but_logout_fences_
         .bind(&endpoint)
         .fetch_one(runtime)
     };
-    let queue = |tag: Vec<u8>, op, limit| {
-        sqlx::query_scalar::<_, Value>(
-            "SELECT relay_hosted.approve_web_model_check($1,$2,$3,$4,0,$5)",
-        )
-        .bind(origin)
-        .bind(tag)
-        .bind(f.a.id)
-        .bind(op)
-        .bind(json!({"model":"new-fixture-model","max_input_bytes":1000,
-            "max_output_tokens":limit,"tokens_per_byte":1,"overhead_tokens":0}))
-        .fetch_one(runtime)
-    };
-    let step = |profile: &Value, verb| {
-        sqlx::query_scalar::<_, String>("SELECT relay_hosted.step_web_model_check($1,$2,$3)")
+    let queue = |tag: Vec<u8>| {
+        sqlx::query_scalar::<_, String>("SELECT relay_hosted.queue_web_catalog_refresh($1,$2,$3)")
             .bind(origin)
-            .bind(profile.clone())
-            .bind(verb)
-            .fetch_one(&f.admin)
-    };
-    let observe = |profile: &Value| {
-        sqlx::query_scalar::<_, bool>(
-            "SELECT relay_hosted.record_web_source_catalog($1,$2,ARRAY['new-fixture-model'])",
-        )
-        .bind(origin)
-        .bind(profile.clone())
-        .fetch_one(&f.admin)
+            .bind(tag)
+            .bind(f.a.id)
+            .fetch_one(runtime)
     };
     let access = |op| {
         sqlx::query_scalar::<_, Uuid>(
@@ -60,15 +102,11 @@ async fn linked_owner_sessions_can_approve_sources_and_checks_but_logout_fences_
     };
 
     let upload = Uuid::new_v4();
-    let check = Uuid::new_v4();
     assert_eq!(
         approve(reader.tag.to_vec(), upload).await.unwrap(),
         "denied"
     );
-    assert_eq!(
-        queue(reader.tag.to_vec(), check, 64).await.unwrap()["state"],
-        "denied"
-    );
+    assert_eq!(queue(reader.tag.to_vec()).await.unwrap(), "denied");
 
     let google_tag = [64_u8; 32].to_vec();
     let telegram_tag = [65_u8; 32].to_vec();
@@ -110,21 +148,31 @@ async fn linked_owner_sessions_can_approve_sources_and_checks_but_logout_fences_
     .execute(&f.admin)
     .await
     .unwrap();
-    for limit in [64, 64, 65] {
-        assert_eq!(
-            queue(telegram_tag.clone(), check, limit).await.unwrap()["state"],
-            if limit == 64 { "approved" } else { "conflict" }
-        );
-    }
-    let profile: Value = sqlx::query_scalar("SELECT relay_hosted.take_web_model_check($1)")
+    assert_eq!(queue(telegram_tag.clone()).await.unwrap(), "queued");
+    let take = || {
+        sqlx::query_scalar::<_, Option<Value>>(
+            "SELECT relay_hosted.take_web_catalog_refresh($1,$2)",
+        )
         .bind(origin)
+        .bind(vec![f.a.id])
         .fetch_one(&f.admin)
-        .await
-        .unwrap();
-    assert_eq!(step(&profile, "prepare").await.unwrap(), "prepared");
-    assert!(!observe(&profile).await.unwrap());
-    assert_eq!(step(&profile, "claim").await.unwrap(), "claimed");
-    assert!(observe(&profile).await.unwrap());
+    };
+    let lease = take().await.unwrap().unwrap();
+    sqlx::query(
+        "UPDATE relay_hosted.connection_secret_slots SET generation=NULL, manifest_digest=NULL, revision=revision+1
+         WHERE connection_id=$1 AND purpose='provider'",
+    ).bind(f.a.id).execute(&f.admin).await.unwrap();
+    assert_eq!(queue(telegram_tag.clone()).await.unwrap(), "unavailable");
+    let completed =
+        sqlx::query_scalar::<_, bool>("SELECT relay_hosted.finish_web_catalog_refresh($1,$2,$3)")
+            .bind(origin)
+            .bind(Uuid::parse_str(lease["lease"].as_str().unwrap()).unwrap())
+            .bind(vec!["new-fixture-model"])
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    assert!(!completed);
+    assert!(take().await.unwrap().is_none());
 
     for tag in [&google_tag, &telegram_tag] {
         assert!(
@@ -136,7 +184,6 @@ async fn linked_owner_sessions_can_approve_sources_and_checks_but_logout_fences_
         );
     }
     assert!(access(upload).await.unwrap().is_none());
-    assert_eq!(step(&profile, "claim").await.unwrap(), "denied");
-    assert!(!observe(&profile).await.unwrap());
+    assert_eq!(queue(telegram_tag).await.unwrap(), "denied");
     assert_eq!(f.sends(), (0, 0));
 }

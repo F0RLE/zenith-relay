@@ -15,6 +15,47 @@ async fn overview(f: &Fixture, hours: i32, model: Option<&str>, anchor: &str) ->
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn subscription_shares_reconcile_across_leap_month_and_rolling_windows() {
+    let f = Fixture::new().await;
+    refund_race::owner_session(&f.admin).await;
+    let status: String = sqlx::query_scalar(
+        "SELECT relay_hosted.record_subscription_expense($1,$2,$3,date '2024-02-01',29000001)",
+    )
+    .bind(ORIGIN)
+    .bind(refund_race::OWNER)
+    .bind(Uuid::new_v4())
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(status, "recorded");
+    for (hours, anchor, expense) in [
+        (24, "2024-02-21 08:30:00+00", 1_000_000),
+        (168, "2024-03-01 00:00:00+00", 7_000_001),
+        (720, "2024-03-01 00:00:00+00", 29_000_001),
+        (0, "2024-03-01 00:00:00.001+00", 29_000_001),
+    ] {
+        let data = overview(&f, hours, None, anchor).await;
+        let rows = data["finance"].as_array().unwrap();
+        assert_eq!(rows.len(), data["buckets"].as_array().unwrap().len());
+        let mut total = 0_i64;
+        for row in rows.iter().filter(|r| !r.is_null()) {
+            assert_eq!(row["revenue"], "0");
+            total += row["expense"].as_str().unwrap().parse::<i64>().unwrap();
+        }
+        assert_eq!(total, expense);
+        let filtered = overview(&f, hours, Some(MODEL), anchor).await;
+        assert!(
+            filtered["finance"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(Value::is_null)
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
 async fn periods_and_exact_model_filter_cover_all_workspaces() {
     const ANCHOR: &str = "2024-03-01 00:30:00.123+00";
     const AS_OF: i64 = 1_709_253_000_123;
@@ -127,6 +168,14 @@ async fn periods_and_exact_model_filter_cover_all_workspaces() {
             .unwrap();
     assert!(denied.is_none());
     assert!(
+        sqlx::query(
+            "SELECT relay_hosted.overview_finances(now()-interval '1 hour',now(),3600000,NULL)"
+        )
+        .execute(&customer.pool)
+        .await
+        .is_err()
+    );
+    assert!(
         sqlx::query("SELECT relay_hosted.platform_usage_overview(24,NULL,statement_timestamp())")
             .execute(&customer.pool)
             .await
@@ -149,6 +198,8 @@ async fn posted_charge_changes_only_when_the_journal_credit_posts() {
     assert_eq!(attempt.reconcile(&f.worker, "deadline").await, "settled");
     let closed = overview(&f, 24, None, START_DAY).await;
     assert_eq!(closed["totals"]["spend_micro_usd"], "500");
+    // Posted today, not backdated to the original request. Cost is still unknown.
+    assert_eq!(closed["finance"][23], json!({"revenue":"0","expense":null}));
     assert_eq!(closed["totals"]["unsettled"], "0");
 
     // Hold the wallet at capacity so that the late evidence can be recorded
@@ -200,9 +251,26 @@ async fn posted_charge_changes_only_when_the_journal_credit_posts() {
     let sends = f.sends();
     assert_eq!(inference::reconcile_due(&f.worker).await.unwrap(), 1);
     let corrected = overview(&f, 24, None, START_DAY).await;
+    assert_eq!(
+        corrected["finance"][23],
+        json!({"revenue":"0","expense":"400"})
+    );
     assert_eq!(corrected["totals"]["spend_micro_usd"], "400");
     assert_eq!(corrected["buckets"][23], corrected["totals"]);
     assert_eq!(corrected["totals"]["total_tokens"], "80");
     assert_eq!(corrected["totals"]["requests"], "1");
+    let now = overview(&f, 24, Some(MODEL), "now").await;
+    assert_eq!(
+        now["finance"][23],
+        json!({"revenue":"3900","expense":"1600"})
+    );
+    let other = overview(&f, 24, Some(OTHER_MODEL), "now").await;
+    assert!(
+        other["finance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(Value::is_null)
+    );
     assert_eq!(f.sends(), sends);
 }

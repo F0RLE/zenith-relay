@@ -80,6 +80,79 @@ async fn observations(admin: &PgPool) -> Vec<(Uuid, i64, String)> {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn full_public_catalog_is_monitored_in_bounded_batches() {
+    let f = Fixture::new().await;
+    let m = Monitor::new(&f).await;
+    for n in 0..65 {
+        let item = Uuid::new_v4();
+        stock(
+            &f.admin,
+            f.scope,
+            &f.a,
+            item,
+            &format!("fixture-{n}"),
+            100,
+            ["1", ".1", "2"],
+        )
+        .await;
+        publish_at(&f.admin, item, 1, None, 1, Some(m.last_slot - 86400)).await;
+    }
+    sqlx::query("INSERT INTO relay_hosted.text_publication_revisions(installation_id,model,revision,terms_offer_id,enabled,recorded_at)
+        SELECT h.id,o.model,1,o.id,true,o.created_at FROM relay_hosted.text_offers o,relay_hosted.installations h
+        WHERE o.model<>$1").bind(MODEL).execute(&f.admin).await.unwrap();
+    let rows: Value = sqlx::query_scalar("SELECT relay_hosted.public_model_status($1,NULL)")
+        .bind(ORIGIN)
+        .fetch_one(&f.admin)
+        .await
+        .unwrap();
+    assert_eq!(rows["items"].as_array().unwrap().len(), 65);
+    let history: Value = sqlx::query_scalar("SELECT relay_hosted.public_model_status($1,NULL,168)")
+        .bind(ORIGIN)
+        .fetch_one(&f.admin)
+        .await
+        .unwrap();
+    let models = history["items"].as_array().unwrap();
+    assert_eq!(models.len(), 65);
+    assert!(
+        models
+            .iter()
+            .all(|m| m["history"].as_array().unwrap().len() == 28)
+    );
+    assert_eq!(
+        m.targets(ORIGIN).await["items"].as_array().unwrap().len(),
+        66
+    );
+
+    let feed = Arc::new(Feed {
+        evidence_slot: m.last_slot,
+        outcome: Mutex::new(HashMap::new()),
+        calls: Mutex::new(Vec::new()),
+    });
+    let telemetry = Listener::start(
+        Router::new()
+            .route("/api/v1/query", post(telemetry))
+            .with_state(feed.clone()),
+    )
+    .await;
+    let result = collect(
+        &f._cluster,
+        &monitor_config(&f),
+        Some("model_monitor"),
+        telemetry.url.strip_prefix("http://").unwrap(),
+    )
+    .await;
+    assert!(result.status.success(), "{result:?}");
+    let calls = feed.calls.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    for pair in calls.as_chunks::<2>().0 {
+        assert_eq!(pair[0].0, pair[1].0);
+        assert_eq!((pair[0].1.len(), pair[1].1.len()), (64, 2));
+        assert!(pair[0].1.iter().all(|id| !pair[1].1.contains(id)));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
 async fn model_monitor_collector_fills_only_covered_publication_slots() {
     let f = Fixture::new().await;
     let m = Monitor::new(&f).await;
@@ -93,7 +166,7 @@ async fn model_monitor_collector_fills_only_covered_publication_slots() {
         other_item,
         OTHER_MODEL,
         1000,
-        ["2", ".50", "3"],
+        ["2", ".40", "3"],
     )
     .await;
     let other = publish_at(&f.admin, other_item, 1, None, 1, Some(m.last_slot - 86400)).await;

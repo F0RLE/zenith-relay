@@ -10,6 +10,7 @@ use axum::{
     ServiceExt,
     body::{Body, Bytes, to_bytes},
     extract::Request,
+    http::StatusCode,
 };
 use tokio::time::{sleep, timeout};
 
@@ -222,15 +223,7 @@ async fn responses_sse_cache_write_invalidates_an_earlier_billable_input_snapsho
     assert_eq!(receipt["output_tokens"], "5");
     assert!(receipt["input_tokens"].is_null() && receipt["charge_micro_usd"].is_null());
 
-    let remaining: f64 = sqlx::query_scalar(
-        "SELECT extract(epoch FROM close_by-clock_timestamp())::double precision
-         FROM relay_hosted.text_requests WHERE id=$1",
-    )
-    .bind(id)
-    .fetch_one(&f.admin)
-    .await
-    .unwrap();
-    sleep(Duration::from_secs_f64(remaining.max(0.0) + 0.1)).await;
+    wait_for_close_deadline(&f, &[id]).await;
     assert_eq!(inference::reconcile_due(&f.worker).await.unwrap(), 1);
     assert_eq!(inference::reconcile_due(&f.worker).await.unwrap(), 0);
     let closed = at_status(&f, id).await;
@@ -256,7 +249,7 @@ async fn json_terminal_settles_even_if_the_caller_disconnects_during_capture() {
         &f.origin,
         f.vault.clone(),
         OutboundPolicy::default(),
-        inference::WorkerOptions::default(),
+        fixture_worker(&f.origin),
     )
     .await
     .unwrap();
@@ -391,7 +384,7 @@ async fn sse_requires_its_own_check_streams_original_bytes_and_charges_once() {
     assert_eq!(response.bytes().await.unwrap(), end);
     upstream.cancelled().await;
     assert!(!source_busy(&f, f.a.id).await);
-    verify_receipt(&f.admin, request, f.a.item, 2840, 2300, "1910").await;
+    verify_receipt(&f.admin, request, f.a.item, 2840, 2300, "1900").await;
     payment::assert_wallet(&f.admin, f.space, CREDIT - 2840, 3).await;
     let receipt = at_status(&f, request).await;
     assert_eq!(receipt["execution"], "completed");
@@ -426,7 +419,7 @@ async fn settled_stream_releases_supply_even_if_the_client_has_not_read_the_body
         &f.origin,
         f.vault.clone(),
         OutboundPolicy::default(),
-        inference::WorkerOptions::default(),
+        fixture_worker(&f.origin),
     )
     .await
     .unwrap();
@@ -500,7 +493,7 @@ async fn sse_distinguishes_incomplete_failed_and_invalid_upstream_responses() {
     payment::assert_wallet(&f.admin, f.space, CREDIT, 1).await;
     qualify(&f, &q, &f.a).await;
 
-    for (state, charge, purchase) in [("incomplete", 3240, "2150"), ("failed", 2765, "1865")] {
+    for (state, charge, purchase) in [("incomplete", 3240, "2140"), ("failed", 2765, "1855")] {
         let up = StreamWriter::arm(&f.a, SSE);
         let mut response = submit(&f, state).send().await.unwrap();
         let id = request_id(&response);
@@ -583,7 +576,16 @@ async fn sse_foreign_terminal_and_idle_upstream_leave_the_attempt_uncertain() {
             .await
             .expect("worker did not bound the upstream read")
             .unwrap();
-        assert_error(&body, "relay_outcome_pending", 2);
+        if code == "upstream_transport_timeout" {
+            assert_error_message(
+                &body,
+                "relay_outcome_pending",
+                2,
+                "The wait for a response timed out. The request may have run. Check its status before resending.",
+            );
+        } else {
+            assert_error(&body, "relay_outcome_pending", 2);
+        }
         writer.cancelled().await;
         let receipt = at_status(&f, request).await;
         assert_eq!(receipt["execution"], "uncertain");
@@ -592,6 +594,61 @@ async fn sse_foreign_terminal_and_idle_upstream_leave_the_attempt_uncertain() {
         duplicate(&f, op, request, "relay_request_in_progress").await;
     }
     assert_eq!(f.sends(), (2, 2));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn sse_setup_or_tool_interruption_never_reopens_a_claim() {
+    for (op, tool) in [("setup-only", false), ("tool-start", true)] {
+        let f = Fixture::new().await;
+        qualify(&f, &qualifier(&f).await, &f.a).await;
+        let upstream = StreamWriter::arm(&f.a, SSE);
+        let mut reply = submit(&f, op).send().await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let rid = request_id(&reply);
+        let mut prefix = vec![
+            response_event("in_progress", 0, Value::Null),
+            response_event("in_progress", 1, Value::Null),
+        ];
+        if tool {
+            prefix.push(super::text_stream_fixture::event(
+                "response.output_item.added",
+                2,
+                json!({"output_index":0,"item":{"type":"function_call","name":"echo",
+                    "id":"tool_fixture","call_id":"call_fixture","arguments":""}}),
+            ));
+        }
+        for frame in &prefix {
+            upstream.write(frame.clone());
+        }
+        read_prefix(&mut reply, &prefix.concat()).await;
+        upstream.interrupt_read();
+        assert_error(
+            &reply.bytes().await.unwrap(),
+            "relay_outcome_pending",
+            prefix.len() as u64,
+        );
+        duplicate(&f, op, rid, "relay_request_in_progress").await;
+        let receipt = at_status(&f, rid).await;
+        assert_eq!(receipt["execution"], "uncertain");
+        assert!(receipt["charge_micro_usd"].is_null());
+        assert_eq!(f.sends(), (2, 0)); // qualifier plus one customer dispatch
+        let metrics = f
+            .http
+            .get(format!("{}/metrics", f.server.url))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let expected = u8::from(!tool);
+        assert!(metrics.lines().any(|line| {
+            line == format!("relay_hosted_text_sse_setup_interruptions_total {expected}")
+        }));
+    }
 }
 
 #[tokio::test]
@@ -671,15 +728,7 @@ async fn sse_eof_and_disconnect_close_only_at_the_saved_deadline() {
     wait_for_diagnostic(&f, waived, "hosted_delivery_closed").await;
     assert_eq!(inference::reconcile_due(&f.worker).await.unwrap(), 0);
     duplicate(&f, "disconnect", waived, "relay_request_in_progress").await;
-    let remaining: f64 = sqlx::query_scalar(
-        "SELECT extract(epoch FROM max(close_by)-clock_timestamp())::double precision
-         FROM relay_hosted.text_requests WHERE id=ANY($1)",
-    )
-    .bind([partial, waived])
-    .fetch_one(&f.admin)
-    .await
-    .unwrap();
-    sleep(Duration::from_secs_f64(remaining.max(0.0) + 0.1)).await;
+    wait_for_close_deadline(&f, &[partial, waived]).await;
     assert_eq!(inference::reconcile_due(&f.worker).await.unwrap(), 2);
     assert_eq!(inference::reconcile_due(&f.worker).await.unwrap(), 0);
 
@@ -751,7 +800,7 @@ async fn sse_terminal_survives_accounting_timeout_and_restart_without_replay() {
     f.restart().await;
     assert_eq!(inference::reconcile_due(&f.worker).await.unwrap(), 1);
     assert_eq!(inference::reconcile_due(&f.worker).await.unwrap(), 0);
-    verify_receipt(&f.admin, rid, f.a.item, 2840, 2300, "1910").await;
+    verify_receipt(&f.admin, rid, f.a.item, 2840, 2300, "1900").await;
     payment::assert_wallet(&f.admin, f.space, CREDIT - 2840, 3).await;
     duplicate(
         &f,
@@ -798,6 +847,13 @@ async fn sse_diagnostic_write_failure_does_not_change_terminal_or_journal() {
     up.write(response_event("failed", 2, usage(1000, 100, 5)));
     assert_error(&reply.bytes().await.unwrap(), "relay_upstream_failed", 3);
     up.cancelled().await;
+    let metrics = worker_metrics_cases::scrape(&f, &f.server.url).await;
+    let reason = if worker_metrics_cases::writes_paused(&metrics) {
+        "paused"
+    } else {
+        "unconfirmed"
+    };
+    worker_metrics_cases::wait_incomplete(&f, &f.server.url, reason, 1).await;
     let recorded: (String, bool, i64) = sqlx::query_as(
         "SELECT t.outcome,t.applied_at IS NOT NULL,
            (SELECT count(*) FROM relay_hosted.request_diagnostics d WHERE d.request_id=t.request_id)
@@ -808,7 +864,7 @@ async fn sse_diagnostic_write_failure_does_not_change_terminal_or_journal() {
     .await
     .unwrap();
     assert_eq!(recorded, ("failed".into(), true, 0));
-    verify_receipt(&f.admin, rid, f.a.item, 2765, 2300, "1865").await;
+    verify_receipt(&f.admin, rid, f.a.item, 2765, 2300, "1855").await;
     payment::assert_wallet(&f.admin, f.space, CREDIT - 2765, 3).await;
     duplicate(
         &f,
@@ -820,15 +876,20 @@ async fn sse_diagnostic_write_failure_does_not_change_terminal_or_journal() {
     assert_eq!(f.sends(), (2, 0));
 }
 
-async fn source_busy(f: &Fixture, source: Uuid) -> bool {
-    sqlx::query_scalar("SELECT relay_hosted.text_source_in_flight($1)")
-        .bind(source)
-        .fetch_one(&f.admin)
-        .await
-        .unwrap()
+pub(super) fn assert_error(bytes: &Bytes, code: &str, sequence: u64) {
+    let message = match code {
+        "relay_outcome_pending" => {
+            "The request may have run. Check its status before resending it to avoid duplicate work or charges."
+        }
+        "relay_upstream_failed" => {
+            "The service reported a failed response. Treat any output as partial and check the request status."
+        }
+        _ => panic!("unexpected terminal code {code}"),
+    };
+    assert_error_message(bytes, code, sequence, message);
 }
 
-fn assert_error(bytes: &Bytes, code: &str, sequence: u64) {
+fn assert_error_message(bytes: &Bytes, code: &str, sequence: u64, message: &str) {
     let data = std::str::from_utf8(bytes)
         .unwrap()
         .strip_prefix("event: error\ndata: ")
@@ -837,6 +898,6 @@ fn assert_error(bytes: &Bytes, code: &str, sequence: u64) {
         .unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(data).unwrap(),
-        json!({"type":"error","code":code,"message":code,"param":null,"sequence_number":sequence})
+        json!({"type":"error","code":code,"message":message,"param":null,"sequence_number":sequence})
     );
 }

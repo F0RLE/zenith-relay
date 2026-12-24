@@ -11,6 +11,7 @@ mod image_generation_cases;
 mod key_activity_cases;
 mod key_pause_cases;
 mod landing_activity_cases;
+mod ledger_archive_cases;
 mod model_monitor_cases;
 mod model_publication_cases;
 mod model_publication_plan_cases;
@@ -19,14 +20,23 @@ mod model_suspension_cases;
 mod native_text_cases;
 mod owner_overview_cases;
 mod owner_usage_cases;
+mod proxy_capacity_cases;
 mod public_models_cases;
 mod purchase_limit_race;
 mod read_capacity_cases;
+mod recovery_queue_cases;
 mod refund_race;
+mod remote_worker_cases;
 mod request_diagnostic_cases;
 mod responses_cache_affinity;
 mod restore_cases;
 mod routing_cases;
+mod routing_histograms;
+mod server_dispatch_cases;
+mod source_generation_cases;
+#[cfg(feature = "statement-metrics-tests")]
+mod statement_metrics;
+mod supplier_tariff_cases;
 mod supply_confirmation_race;
 mod text_cache_cases;
 mod text_late_cases;
@@ -63,6 +73,8 @@ mod socket_bytes;
 #[allow(dead_code)]
 #[path = "../support/mod.rs"]
 mod support;
+#[path = "../support/text_claim_fixture.rs"]
+mod text_claim_fixture;
 #[path = "../support/text_fixture_store.rs"]
 mod text_fixture_store;
 #[path = "../support/text_stream_fixture.rs"]
@@ -93,6 +105,7 @@ use std::{
 use support::Cluster;
 #[cfg(feature = "caddy-tests")]
 use support::{Process, bundle, fixture_files};
+use text_claim_fixture::{lock_source, wait_for_worker, wait_for_workers};
 use text_fixture_store::publish_at;
 use uuid::Uuid;
 use zenith_relay_hosted::{

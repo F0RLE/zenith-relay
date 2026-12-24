@@ -1,5 +1,69 @@
 use super::*;
 
+mod adaptive;
+mod windows;
+#[cfg(feature = "statement-metrics-tests")]
+pub(super) use windows::preset_api_width;
+
+mod operation_scope;
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn busy_heartbeat_keeps_the_hold_but_never_grants_or_reuses_a_route() {
+    let f = Fixture::new().await;
+    let mut releases = sqlx::postgres::PgListener::connect_with(&f.admin)
+        .await
+        .unwrap();
+    releases.listen("relay_text_capacity").await.unwrap();
+    let first = Held::reserve(&f, f.key, &f.bearer).await;
+    let second = Held::reserve(&f, f.key, &f.bearer).await;
+    assert!(first.claim(&f, f.a.id, f.a.item, 1).await);
+    assert!(second.claim(&f, f.b.id, f.b.item, 1).await);
+    let waiter = Held::reserve(&f, f.key, &f.bearer).await;
+    let read = || {
+        sqlx::query_scalar::<_, Option<Value>>(
+            "SELECT relay_hosted.request_text_candidates($1,$2,$3,$4,$5)",
+        )
+        .bind(ORIGIN)
+        .bind(waiter.id)
+        .bind(waiter.attempt)
+        .bind(waiter.key)
+        .bind(SEAL)
+        .fetch_one(&f.worker)
+    };
+    let initial = read().await.unwrap().unwrap();
+    assert_eq!(initial["deferred"], false);
+    assert!(initial["started_us"].as_i64().unwrap() > 0);
+    assert_eq!(initial["live_ms"], 1_000);
+    assert_eq!(initial["items"].as_array().unwrap().len(), 2);
+    let heartbeat = read().await.unwrap().unwrap();
+    assert_eq!(heartbeat["started_us"], initial["started_us"]);
+    assert!((1..=1_000).contains(&heartbeat["live_ms"].as_u64().unwrap()));
+    assert_eq!(heartbeat["workspace_busy"], true);
+    assert_eq!(heartbeat["deferred"], true);
+    assert_eq!(heartbeat["items"], json!([]));
+    assert!(!waiter.claim(&f, f.a.id, f.a.item, 1).await);
+    assert_eq!(first.finish(&f.worker, "completed").await, "settled");
+    let signal = tokio::time::timeout(Duration::from_secs(1), releases.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(signal.payload().is_empty());
+    let fresh = read().await.unwrap().unwrap();
+    assert_eq!(fresh["deferred"], false);
+    let item = f.a.item.to_string();
+    let routes = fresh["items"].as_array().unwrap();
+    assert!(
+        routes
+            .iter()
+            .any(|r| r["item"] == item && r["busy"] == false)
+    );
+    assert!(waiter.claim(&f, f.a.id, f.a.item, 1).await);
+    assert!(read().await.unwrap().is_none());
+    assert_eq!(waiter.finish(&f.worker, "completed").await, "settled");
+    assert_eq!(second.finish(&f.worker, "completed").await, "settled");
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
 async fn workspace_dispatch_cap_is_shared_across_keys_and_independent_of_supply() {
@@ -16,7 +80,7 @@ async fn workspace_dispatch_cap_is_shared_across_keys_and_independent_of_supply(
         c.item,
         MODEL,
         1000,
-        ["2", ".50", "3"],
+        ["2", ".40", "3"],
     )
     .await;
     let (key_b, bearer_b) = issue(&f.admin, f.scope, f.space).await;
@@ -123,7 +187,8 @@ async fn workspace_dispatch_cap_is_shared_across_keys_and_independent_of_supply(
 async fn workspace_queue_serves_a_quiet_customer_during_stream_and_key_burst() {
     use text_stream_fixture::{StreamWriter, delta, qualifier, qualify, response_event, usage};
 
-    let f = Fixture::new().await;
+    let mut f = Fixture::new().await;
+    adaptive::configure(&mut f, "max_concurrent_per_workspace = 20").await;
     let quiet_bearer = fund_quiet_workspace(&f, "workspace-fairness-quiet").await;
     let spare = stock_spare_source(&f).await;
     let mut burst_keys = vec![f.bearer.clone()];
@@ -173,6 +238,8 @@ async fn workspace_queue_serves_a_quiet_customer_during_stream_and_key_burst() {
     for (n, key) in burst_keys.iter().cycle().take(12).enumerate() {
         let response = malformed(key, &format!("192.0.2.{}", n + 1)).await.unwrap();
         assert_eq!(response.status(), 429);
+        assert_eq!(response.headers()["retry-after"], "1");
+        assert_eq!(response.headers()["x-should-retry"], "false");
         assert!(!response.headers().contains_key("x-request-id"));
         assert_eq!(
             response.json::<Value>().await.unwrap()["error"]["code"],
@@ -196,7 +263,7 @@ async fn workspace_queue_serves_a_quiet_customer_during_stream_and_key_burst() {
         .unwrap();
     let quiet_id = request_id(&response);
     assert_eq!(response.status(), 200);
-    verify_receipt(&f.admin, quiet_id, spare.item, 3500, 4900, "4900").await;
+    verify_receipt(&f.admin, quiet_id, spare.item, 3500, 3500, "3500").await;
     assert_eq!(f.sends(), (2, 1));
     assert_eq!(spare.provider.sends.load(SeqCst), 1);
     assert!(!occupying.is_finished());
@@ -265,6 +332,43 @@ async fn inference_auth_distinguishes_a_denied_key_from_an_unavailable_installat
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn migration_drift_after_reservation_fences_the_next_physical_claim() {
+    let f = Fixture::new().await;
+    let first = Held::reserve(&f, f.key, &f.bearer).await;
+    let second = Held::reserve(&f, f.key, &f.bearer).await;
+    assert!(first.claim(&f, f.a.id, f.a.item, 1).await);
+    assert!(second.claim(&f, f.b.id, f.b.item, 1).await);
+    let waiting = tokio::spawn(f.submit("migration-fence", 1000, 100).send());
+    wait_for_reserved(&f.admin, 1).await;
+    // This disposable installation was valid at ingress. A later claim
+    // must not rely on the check that admitted the request.
+    let changed = sqlx::query(
+        "UPDATE relay_hosted._sqlx_migrations SET checksum=checksum || decode('00','hex')
+         WHERE version=1",
+    )
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    assert_eq!(first.finish(&f.worker, "completed").await, "settled");
+    let response = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(response.status().is_server_error(), "{}", response.status());
+    let claims: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM relay_hosted.text_requests WHERE claimed_at IS NOT NULL",
+    )
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!((claims, f.sends()), (2, (0, 0)));
+    assert_eq!(second.finish(&f.worker, "completed").await, "settled");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
 async fn blocked_claim_does_not_delay_another_workspace_on_independent_supply() {
     let f = Fixture::new().await;
     let quiet_bearer = fund_quiet_workspace(&f, "blocked-claim-quiet").await;
@@ -276,7 +380,7 @@ async fn blocked_claim_does_not_delay_another_workspace_on_independent_supply() 
         independent,
         OTHER_MODEL,
         1000,
-        ["2", ".50", "3"],
+        ["2", ".40", "3"],
     )
     .await;
     publish(&f.admin, independent, 1, None).await;
@@ -341,26 +445,7 @@ async fn a_locked_wallet_does_not_stop_recovery_or_the_text_worker() {
         .unwrap();
 
     let (_worker, url) = text_worker(&f).await;
-    let wait_for_accounting = async |request: Uuid| {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let closed: bool = sqlx::query_scalar(
-                    "SELECT closed_at IS NOT NULL FROM relay_hosted.text_requests WHERE id=$1",
-                )
-                .bind(request)
-                .fetch_one(&f.admin)
-                .await
-                .unwrap();
-                if closed {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the recovery worker must close the due hold");
-    };
-    wait_for_accounting(ready.request).await;
+    wait_for_accounting(&f, ready.request).await;
     assert_eq!(
         text_late_cases::at_status(&f, blocked.request).await["accounting"],
         "pending"
@@ -373,12 +458,32 @@ async fn a_locked_wallet_does_not_stop_recovery_or_the_text_worker() {
     assert_eq!(f.sends(), (0, 1));
 
     barrier.rollback().await.unwrap();
-    wait_for_accounting(blocked.request).await;
+    wait_for_accounting(&f, blocked.request).await;
     assert_eq!(
         text_late_cases::at_status(&f, blocked.request).await["basis"],
         "provider_partial"
     );
     assert_eq!(f.sends(), (0, 1));
+}
+
+pub(super) async fn wait_for_accounting(f: &Fixture, request: Uuid) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let closed: bool = sqlx::query_scalar(
+                "SELECT closed_at IS NOT NULL FROM relay_hosted.text_requests WHERE id=$1",
+            )
+            .bind(request)
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+            if closed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the recovery worker must close the due hold");
 }
 
 #[tokio::test]
@@ -428,6 +533,139 @@ async fn a_live_text_worker_recovers_after_postgres_restarts() {
         .await
         .unwrap();
     assert!(!support::exited(&mut child).await.success());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn executor_loss_after_send_never_authorizes_another_send_or_a_second_debit() {
+    let f = Fixture::new().await;
+    let (_right, b) = text_worker(&f).await;
+    lose_executor(&f, &b, "worker-crash", async {}).await;
+    payment::assert_wallet(&f.admin, f.space, CREDIT - 3500, 3).await;
+    assert_eq!(f.sends(), (0, 1));
+}
+
+async fn lose_executor(f: &Fixture, peer: &str, op: &str, under_load: impl Future<Output = ()>) {
+    use partial_text::Attempt;
+
+    let (left, a) = text_worker(f).await;
+    let before = f.sends().1;
+    let gate = Arc::new(ReplyGate::default());
+    *f.b.provider.reply_gate.lock().unwrap() = Some(gate.clone());
+    let submit = |url: &str| submit_text(&f.http, url, &f.bearer, op, false).send();
+    let first = tokio::spawn(submit(&a));
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    under_load.await;
+    // The synthetic supplier has the request. Lose the originating process
+    // before it can observe any response, then reconnect to its peer.
+    drop(left);
+    gate.release.notify_one();
+    assert!(first.await.unwrap().is_err());
+    let replay = submit(peer).await.unwrap();
+    assert_eq!(replay.status(), 409);
+    let request = request_id(&replay);
+    let (offer, id, held): (Uuid, Uuid, i64) = sqlx::query_as(
+        "SELECT offer_id,attempt_id,held FROM relay_hosted.text_requests
+         WHERE id=$1 AND closed_at IS NULL AND claimed_at IS NOT NULL",
+    )
+    .bind(request)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(held, 3500);
+    let attempt = Attempt { offer, request, id };
+    assert_ne!(attempt.reconcile(&f.worker, "not_sent").await, "released");
+    assert_eq!(f.sends().1, before + 1, "uncertain send still holds B");
+    // Deliver the same synthetic terminal receipt twice; independent
+    // reconciliation must still produce exactly one wallet debit.
+    for _ in 0..2 {
+        assert!(
+            attempt
+                .capture(&f.worker, "completed", [Some(1000), Some(0), Some(100)])
+                .await
+        );
+    }
+    let settle = || attempt.reconcile(&f.worker, "deadline");
+    let (one, two) = tokio::join!(settle(), settle());
+    assert_eq!((one.as_str(), two.as_str()), ("settled", "settled"));
+    let replay = submit(peer).await.unwrap();
+    assert_eq!(replay.status(), 409);
+    assert_eq!(request_id(&replay), request);
+}
+
+#[tokio::test]
+#[ignore = "multi-minute loopback load and process loss; set RELAY_TEST_PG_BIN"]
+async fn repeated_executor_loss_during_shared_supply_load() {
+    const LANES: usize = 6;
+    const WAVES: usize = 8;
+    const PER_LANE: usize = 20;
+    let f = Fixture::new().await;
+    let workers = [
+        text_worker(&f).await,
+        text_worker(&f).await,
+        text_worker(&f).await,
+    ];
+    let mut tenants = Vec::new();
+    for lane in 0..LANES {
+        tenants.push(fund_workspace(&f, &format!("loss-tenant-{lane}")).await);
+    }
+    let start = tokio::time::Instant::now();
+    for wave in 0..WAVES {
+        // Vary which path is slower. Lose a fourth process when the other
+        // three have a live backlog competing for the same physical routes.
+        let (a, b) = if wave % 2 == 0 {
+            (200, 350)
+        } else {
+            (350, 200)
+        };
+        f.a.provider.reply_delay_ms.store(a, SeqCst);
+        f.b.provider.reply_delay_ms.store(b, SeqCst);
+        let mut traffic = tokio::task::JoinSet::new();
+        let fill = async {
+            for (lane, (_, key)) in tenants.iter().enumerate() {
+                let http = f.http.clone();
+                let admin = f.admin.clone();
+                let url = workers[(wave + lane) % workers.len()].1.clone();
+                let key = key.clone();
+                traffic.spawn(async move {
+                    for n in 0..PER_LANE {
+                        let op = format!("loss-load-{wave}-{lane}-{n}");
+                        load_response(&http, &admin, &url, &key, &op).await;
+                    }
+                });
+            }
+            wait_for_reserved(&f.admin, (LANES - 1) as i64).await;
+        };
+        let peer = &workers[wave % workers.len()].1;
+        lose_executor(&f, peer, &format!("loss-{wave}"), fill).await;
+        while let Some(done) = traffic.join_next().await {
+            done.unwrap();
+        }
+        let expected = (wave + 1) * (LANES * PER_LANE + 1);
+        let (a, b) = f.sends();
+        assert_eq!(a + b, expected);
+        let closed: (i64, i64, i64) = sqlx::query_as(
+            "SELECT count(*),count(*) FILTER (WHERE accounting='settled' AND closed_at IS NOT NULL),
+             (SELECT count(*) FROM relay_hosted.text_purchase_attempts) FROM relay_hosted.text_requests",
+        )
+        .fetch_one(&f.admin)
+        .await
+        .unwrap();
+        assert_eq!(closed, (expected as i64, expected as i64, expected as i64));
+        eprintln!(
+            "{expected} sends, attempts and settlements in {:?}",
+            start.elapsed()
+        );
+    }
+    for (space, count) in tenants
+        .iter()
+        .map(|(id, _)| (*id, (WAVES * PER_LANE) as i64))
+        .chain([(f.space, WAVES as i64)])
+    {
+        payment::assert_wallet(&f.admin, space, CREDIT - 3500 * count, 1 + 2 * count).await;
+    }
 }
 
 #[tokio::test]
@@ -500,6 +738,38 @@ async fn two_text_workers_share_workspace_limits_and_idempotency() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn a_recheck_yields_the_only_free_route_but_never_grants_a_permit() {
+    let f = Fixture::new().await;
+    let active = Held::reserve(&f, f.key, &f.bearer).await;
+    assert!(active.claim(&f, f.a.id, f.a.item, 1).await);
+    let first = Held::reserve(&f, f.key, &f.bearer).await;
+    let second = Held::reserve(&f, f.key, &f.bearer).await;
+    let preceded = |hold: &Held| {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT (relay_hosted.request_text_candidates($1,$2,$3,$4,$5)->>'preceded')::boolean",
+        )
+        .bind(ORIGIN)
+        .bind(hold.id)
+        .bind(hold.attempt)
+        .bind(hold.key)
+        .bind(SEAL)
+        .fetch_one(&f.worker)
+    };
+    assert!(!preceded(&first).await.unwrap());
+    assert!(!preceded(&second).await.unwrap(), "always quote a new hold");
+    assert!(!second.claim(&f, f.b.id, f.b.item, 1).await);
+    assert!(preceded(&second).await.unwrap());
+    assert!(!preceded(&first).await.unwrap());
+    assert_eq!(first.finish(&f.worker, "not_sent").await, "released");
+    assert!(!preceded(&second).await.unwrap());
+    assert!(second.claim(&f, f.b.id, f.b.item, 1).await);
+    assert_eq!(second.finish(&f.worker, "completed").await, "settled");
+    assert_eq!(active.finish(&f.worker, "completed").await, "settled");
+    assert_eq!(f.sends(), (0, 0));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
 async fn only_live_authorized_waiters_can_precede_a_claim() {
     let f = Fixture::new().await;
     let (old_key, old_bearer) = issue(&f.admin, f.scope, f.space).await;
@@ -551,6 +821,22 @@ async fn only_live_authorized_waiters_can_precede_a_claim() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
 async fn two_text_workers_serve_small_workspaces_under_continuous_shared_supply_load() {
+    shared_supplier_load(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn one_text_worker_can_serve_small_workspaces_under_continuous_shared_supply_load() {
+    shared_supplier_load(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn four_text_workers_serve_small_workspaces_under_continuous_shared_supply_load() {
+    shared_supplier_load(4).await;
+}
+
+async fn shared_supplier_load(worker_count: usize) {
     use text_stream_fixture::{StreamWriter, delta, qualifier, qualify, response_event, usage};
     use tokio::{task::JoinSet, time::Instant};
 
@@ -558,7 +844,15 @@ async fn two_text_workers_serve_small_workspaces_under_continuous_shared_supply_
     const ROUNDS: usize = 6;
     const PROBE_INTERVAL: Duration = Duration::from_secs(2);
     let f = Fixture::new().await;
-    let workers = text_workers(&f).await;
+    let mut workers = Vec::new();
+    let mut initial_limits = Vec::new();
+    for _ in 0..worker_count {
+        let worker = text_worker(&f).await;
+        let origin = worker.1.strip_suffix("/v1/responses").unwrap();
+        let metrics = worker_metrics_cases::scrape(&f, origin).await;
+        initial_limits.push(worker_metrics_cases::request_limit(&metrics));
+        workers.push(worker);
+    }
     let quiet = [
         fund_quiet_workspace(&f, "load-quiet-a").await,
         fund_quiet_workspace(&f, "load-quiet-b").await,
@@ -583,7 +877,7 @@ async fn two_text_workers_serve_small_workspaces_under_continuous_shared_supply_
     assert_eq!(live.status(), 200);
     let stream_id = request_id(&live);
 
-    // A stays with the stream. All other traffic on both workers contends for B.
+    // A stays with the stream. All other traffic contends for B.
     f.b.provider.reply_delay_ms.store(150, SeqCst);
     let warmup = Arc::new(ReplyGate::default());
     *f.b.provider.reply_gate.lock().unwrap() = Some(warmup.clone());
@@ -597,7 +891,7 @@ async fn two_text_workers_serve_small_workspaces_under_continuous_shared_supply_
     for lane in 0..LANES {
         let http = f.http.clone();
         let db = f.admin.clone();
-        let url = workers[lane % 2].1.clone();
+        let url = workers[lane % worker_count].1.clone();
         let key = keys[lane % keys.len()].clone();
         let stop = stop.clone();
         traffic.spawn(async move {
@@ -627,11 +921,17 @@ async fn two_text_workers_serve_small_workspaces_under_continuous_shared_supply_
             let a = format!("load-quiet-a-{round}");
             let b = format!("load-quiet-b-{round}");
             let (left, right) = tokio::join!(
-                load_response(&f.http, &f.admin, &workers[round % 2].1, &quiet[0], &a),
                 load_response(
                     &f.http,
                     &f.admin,
-                    &workers[(round + 1) % 2].1,
+                    &workers[round % worker_count].1,
+                    &quiet[0],
+                    &a
+                ),
+                load_response(
+                    &f.http,
+                    &f.admin,
+                    &workers[(round + 1) % worker_count].1,
                     &quiet[1],
                     &b
                 ),
@@ -668,7 +968,7 @@ async fn two_text_workers_serve_small_workspaces_under_continuous_shared_supply_
         String::from_utf8_lossy(&live.bytes().await.unwrap()).contains("event: response.completed")
     );
 
-    // The two workers leave one receipt per send, with no open hold or attempt.
+    // One receipt per send, with no open hold or attempt.
     let expected = noisy + ROUNDS * 2 + 2;
     let (requests, settled, attempts): (i64, i64, i64) = sqlx::query_as(
         "SELECT count(*),count(*) FILTER (WHERE closed_at IS NOT NULL
@@ -684,14 +984,50 @@ async fn two_text_workers_serve_small_workspaces_under_continuous_shared_supply_
         (expected as i64, expected as i64, expected as i64)
     );
     assert_eq!(f.sends(), (probe_sends + 1, expected - 1));
+    let (active_ms, idle_ms, tail_ms): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (1000*avg(extract(epoch FROM closed_at-claimed_at)))::bigint,
+                (1000*avg(extract(epoch FROM claimed_at-prev)))::bigint,
+                (1000*max(extract(epoch FROM claimed_at-started_at)))::bigint
+         FROM (SELECT started_at,claimed_at,closed_at,lag(closed_at) OVER (ORDER BY claimed_at) prev
+               FROM relay_hosted.text_requests WHERE NOT streaming) q",
+    )
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
     delays.sort_unstable();
     eprintln!(
-        "shared-supplier fixture: {} ms, {noisy} continuous and {} quiet requests; quiet median {} ms, max {} ms",
+        "shared-supplier fixture ({worker_count} workers): {} ms, {noisy} continuous and {} quiet requests; mean active {active_ms} ms, idle {idle_ms} ms, max queue {tail_ms} ms; quiet median {} ms, max {} ms",
         start.elapsed().as_millis(),
         delays.len(),
         delays[delays.len() / 2].as_millis(),
         delays.last().unwrap().as_millis()
     );
+    let mut reports = Vec::with_capacity(worker_count);
+    let mut deferred = 0usize;
+    let mut preceded = 0usize;
+    let mut busy = 0usize;
+    for ((_, endpoint), initial) in workers.iter().zip(initial_limits) {
+        let origin = endpoint.strip_suffix("/v1/responses").unwrap();
+        let metrics = worker_metrics_cases::scrape(&f, origin).await;
+        assert_eq!(worker_metrics_cases::request_limit(&metrics), initial);
+        for (name, value) in [
+            ("deferred_quotes", &mut deferred),
+            ("preceded_quotes", &mut preceded),
+            ("busy_claims", &mut busy),
+        ] {
+            let prefix = format!("relay_hosted_text_{name}_total ");
+            *value += metrics
+                .lines()
+                .find_map(|l| l.strip_prefix(&prefix))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+        }
+        reports.push(metrics);
+    }
+    eprintln!("heartbeat-only checks: {deferred}; yielded: {preceded}; busy claims: {busy}");
+    let queue_seconds = routing_histograms::check(&reports, expected);
+    assert!(queue_seconds > 0.0);
 }
 
 async fn load_response(
@@ -729,7 +1065,7 @@ async fn load_response(
     (id, start.elapsed())
 }
 
-fn submit_text(
+pub(super) fn submit_text(
     http: &reqwest::Client,
     url: &str,
     bearer: &str,
@@ -745,18 +1081,31 @@ async fn text_workers(f: &Fixture) -> [(support::Process, String); 2] {
     [text_worker(f).await, text_worker(f).await]
 }
 
-async fn text_worker(f: &Fixture) -> (support::Process, String) {
+pub(super) async fn text_worker(f: &Fixture) -> (support::Process, String) {
     start_text_worker(f, include_str!("../../config.example.toml")).await
 }
 
 pub(super) async fn start_text_worker(f: &Fixture, config: &str) -> (support::Process, String) {
+    start_worker_with_link(f, config, None).await
+}
+
+pub(super) async fn start_worker_with_link(
+    f: &Fixture,
+    config: &str,
+    link: Option<&std::path::Path>,
+) -> (support::Process, String) {
     let c = &f._cluster;
     let cfg = c.temp.path().join("text-worker.toml");
     fs::write(&cfg, config).unwrap();
     let bind = format!("127.0.0.1:{}", support::port());
     let url = format!("http://{bind}/v1/responses");
+    let mut command = c.cli("route_worker", &cfg);
+    command.env_remove("ZENITH_RELAY_HOSTED_ACCOUNT_LINK_DIR");
+    if let Some(path) = link {
+        command.env("ZENITH_RELAY_HOSTED_ACCOUNT_LINK_DIR", path);
+    }
     let mut child = support::Process(
-        c.cli("route_worker", &cfg)
+        command
             .args(["serve-text", "--bind", &bind, "--vault-dir"])
             .arg(c.temp.path().join("vault"))
             .env(
@@ -792,13 +1141,18 @@ async fn ready_text(http: &reqwest::Client, child: &mut support::Process, url: &
 }
 
 pub(super) async fn fund_workspace(f: &Fixture, invoice: &str) -> (Uuid, String) {
+    let (workspace, _, bearer) = fund_workspace_with_key(f, invoice).await;
+    (workspace, bearer)
+}
+
+pub(super) async fn fund_workspace_with_key(f: &Fixture, invoice: &str) -> (Uuid, Uuid, String) {
     let (workspace, _) = customer_reader::add_workspace(f).await;
-    let (_, bearer) = issue(&f.admin, f.scope, workspace).await;
+    let (key, bearer) = issue(&f.admin, f.scope, workspace).await;
     payment::invoice(&f.admin, workspace, f.merchant.binding, invoice, CREDIT).await;
     reconcile_paid(&f.pay, &f.merchant, &f.merchant.paid(invoice, invoice))
         .await
         .unwrap();
-    (workspace, bearer)
+    (workspace, key, bearer)
 }
 
 async fn fund_quiet_workspace(f: &Fixture, invoice: &str) -> String {
@@ -818,7 +1172,7 @@ async fn stock_spare_source(f: &Fixture) -> Source {
         spare.item,
         MODEL,
         1000,
-        ["4", "1", "9"],
+        ["3", ".4", "5"],
     )
     .await;
     spare

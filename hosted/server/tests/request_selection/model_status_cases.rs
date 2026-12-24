@@ -6,7 +6,7 @@ const SLOT: &str = "date_bin(interval '30 minutes',created_at,timestamptz '2000-
 impl Reader {
     pub(super) async fn read_status(&self, hours: i32) -> Option<Value> {
         sqlx::query_scalar("SELECT relay_hosted.customer_model_status($1,$2,$3,$4,$5)")
-            .bind(ORIGIN)
+            .bind(&self.origin)
             .bind(self.provider)
             .bind(&[0x11_u8; 32][..])
             .bind(&self.tag[..])
@@ -21,7 +21,7 @@ impl Reader {
 #[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
 async fn model_status_follows_publications_without_counting_other_workspaces_or_sends() {
     let f = Fixture::new().await;
-    setup_reader(&f).await;
+    let owner = owner_usage_cases::owner(&f).await;
     let a = Reader::new(&f, f.space, 1).await;
     let (space, _) = add_workspace(&f).await;
     let b = Reader::new(&f, space, 2).await;
@@ -35,7 +35,7 @@ async fn model_status_follows_publications_without_counting_other_workspaces_or_
         second,
         OTHER_MODEL,
         1000,
-        ["2", ".50", "3"],
+        ["2", ".40", "3"],
     )
     .await;
     publish(&f.admin, second, 1, None).await;
@@ -93,15 +93,7 @@ async fn model_status_follows_publications_without_counting_other_workspaces_or_
         assert_eq!(end - from, i64::from(hours) * 3_600_000);
         assert_eq!(snapshot["intervals"].as_array().unwrap().len(), n);
         let rows = snapshot["items"].as_array().unwrap();
-        let catalog: Value =
-            sqlx::query_scalar("SELECT relay_hosted.customer_text_models($1,$2,$3,$4)")
-                .bind(ORIGIN)
-                .bind(a.provider)
-                .bind(&[0x11_u8; 32][..])
-                .bind(&a.tag[..])
-                .fetch_one(&a.pool)
-                .await
-                .unwrap();
+        let catalog = a.catalog().await;
         assert_eq!(
             rows.iter()
                 .map(|r| (&r["model"], r.get("publisher").unwrap()))
@@ -158,6 +150,27 @@ async fn model_status_follows_publications_without_counting_other_workspaces_or_
         a.read_status(24).await.unwrap()["summary"]["latency_ms"],
         timing
     );
+    // Temporarily removing the only paid supplier does not withdraw the
+    // publication or discard this workspace's history.
+    for source in [f.a.id, f.b.id] {
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT relay_hosted.change_source_serving($1,$2,$3,gen_random_uuid(),0,'pause',false)",
+            )
+            .bind(ORIGIN)
+            .bind(owner_usage_cases::TAG)
+            .bind(source)
+            .fetch_one(&owner)
+            .await
+            .unwrap(),
+            "applied"
+        );
+    }
+    let outage = a.read_status(24).await.unwrap();
+    assert_eq!(outage["items"].as_array().unwrap().len(), 2);
+    assert_eq!(outage["summary"]["requests"], 1);
+    let catalog = a.catalog().await;
+    assert_eq!(catalog.as_array().unwrap().len(), 0);
     sqlx::query("UPDATE relay_hosted.text_model_rules SET enabled=false WHERE id=$1")
         .bind(f.a.item)
         .execute(&f.admin)

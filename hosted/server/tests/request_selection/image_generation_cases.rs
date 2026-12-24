@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    customer_reader::{Reader, setup_reader},
+    refund_race::{OWNER, owner_session},
+    *,
+};
 use axum::{extract::Path, http::Uri};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -11,6 +15,58 @@ const JPEG: &str = include_str!("../support/image-pixel-jpeg.b64");
 const SALE: i64 = 50_000;
 const EDIT_SALE: i64 = 70_000;
 const PURCHASE_BOUND: i64 = 20_000;
+
+async fn check_image_economics(f: &Fixture, source: Uuid, confirmed: bool) {
+    let data: Value = sqlx::query_scalar(
+        "SELECT relay_hosted.owner_economics($1,$2,date_trunc('month',now() AT TIME ZONE 'UTC')::date)",
+    )
+    .bind(ORIGIN)
+    .bind(OWNER)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    let cost = if confirmed {
+        1001 + PURCHASE_BOUND
+    } else {
+        1000
+    };
+    let finance: Value =
+        sqlx::query_scalar("SELECT relay_hosted.owner_usage_overview($1,$2,24,$3)->'finance'->23")
+            .bind(ORIGIN)
+            .bind(OWNER)
+            .bind(GPT)
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    assert_eq!(finance["revenue"], SALE.to_string());
+    assert_eq!(
+        finance["expense"],
+        if confirmed {
+            json!(cost.to_string())
+        } else {
+            Value::Null
+        }
+    );
+    assert_eq!(data["purchase"], cost.to_string());
+    assert_eq!(data["accounted_margin"], (SALE - cost).to_string());
+    assert_eq!(
+        data["outstanding"],
+        (if confirmed { 0 } else { PURCHASE_BOUND }).to_string()
+    );
+    assert_eq!(data["breakdown"].as_array().unwrap().len(), 3);
+    for row in data["breakdown"].as_array().unwrap() {
+        assert_eq!(row["purchase"], cost.to_string());
+        assert_eq!(row["probes"], "1000");
+        assert_eq!(row["revenue"], SALE.to_string());
+        assert_eq!(row["missing"], if confirmed { "0" } else { "1" });
+        match row["kind"].as_str().unwrap() {
+            "source" => assert_eq!(row["key"], json!(source)),
+            "model" => assert_eq!(row["key"], GPT),
+            "day" => assert_eq!(row["key"].as_str().unwrap().len(), 10),
+            _ => panic!("unexpected dimension"),
+        }
+    }
+}
 
 #[derive(Default)]
 struct Supplier {
@@ -203,7 +259,7 @@ async fn wallet(f: &Fixture) -> (i64, i64) {
         .bind(f.space).fetch_one(&f.admin).await.unwrap()
 }
 
-fn edit_form(
+pub(super) fn edit_form(
     f: &Fixture,
     op: &str,
     model: &str,
@@ -252,6 +308,120 @@ fn edit_form_with_preset(
             format!("multipart/form-data; boundary={boundary}"),
         )
         .body(body)
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn image_model_policy_fences_a_previously_selected_offer() {
+    let f = Fixture::new().await;
+    owner_session(&f.admin).await;
+    setup_reader(&f).await;
+    let reader = Reader::new(&f, f.space, 70).await;
+    let state = Arc::new(Supplier::default());
+    let supplier = Listener::start(
+        Router::new()
+            .route("/v1/images/generations", post(image))
+            .with_state(state.clone()),
+    )
+    .await;
+    let source = Uuid::new_v4();
+    f.vault
+        .put(source, Purpose::Provider, 0, b"fixture-images")
+        .await
+        .unwrap();
+    limit(&f.admin, source, Some(4 * PURCHASE_BOUND)).await;
+    let selected = publish_image(&f, source, &supplier, GPT, 300).await;
+    let proof = digest(&SHA256, f.bearer.as_bytes());
+    let pool = &reader.pool;
+    let claim = || {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT relay_hosted.claim_image_request($1,$2,$3,$4,$4,$4,$5,100,'generate')",
+        )
+        .bind(ORIGIN)
+        .bind(f.key)
+        .bind(proof.as_ref())
+        .bind(SEAL)
+        .bind(selected)
+        .fetch_one(&f.worker)
+    };
+    assert_eq!(reader.key_models().await["items"], json!([MODEL, GPT]));
+    assert_eq!(catalog(&f).await["data"][0]["id"], GPT);
+
+    assert_eq!(
+        reader
+            .change_key_models(pool, f.key, 0, Some(&[MODEL]))
+            .await
+            .0,
+        "updated"
+    );
+    assert_eq!(claim().await.unwrap()["result"], "unoffered");
+    assert_eq!(catalog(&f).await["data"], json!([]));
+    assert_eq!(
+        submit(&f, &f.bearer, "blocked-image-model", GPT, PROMPT)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        reader
+            .change_key_models(pool, f.key, 1, Some(&[GPT]))
+            .await
+            .0,
+        "updated"
+    );
+    assert!(!f.listed().await);
+    assert_eq!(catalog(&f).await["data"][0]["id"], GPT);
+
+    let pool_access = |revision: i64, enabled: bool| {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT relay_hosted.change_text_pool_model_access($1,$2,$3,$4,$5)",
+        )
+        .bind(ORIGIN)
+        .bind(OWNER)
+        .bind(GPT)
+        .bind(revision)
+        .bind(enabled)
+        .fetch_one(pool)
+    };
+    assert_eq!(
+        pool_access(0, false).await.unwrap(),
+        json!({"enabled":false,"revision":"1"})
+    );
+    assert_eq!(claim().await.unwrap()["result"], "unoffered");
+    assert_eq!(catalog(&f).await["data"], json!([]));
+    assert_eq!(wallet(&f).await, (CREDIT, 0));
+    assert_eq!(state.sends.load(SeqCst), 0);
+    assert_eq!(
+        pool_access(1, true).await.unwrap(),
+        json!({"enabled":true,"revision":"2"})
+    );
+
+    let run = || submit(&f, &f.bearer, "allowed-image-model", GPT, PROMPT).send();
+    let result = run().await.unwrap();
+    assert_eq!(result.status(), 200);
+    let id = request_id(&result);
+    assert_eq!(
+        reader
+            .change_key_models(pool, f.key, 2, Some(&[MODEL]))
+            .await
+            .0,
+        "updated"
+    );
+    let repeated = run().await.unwrap();
+    assert_eq!(repeated.status(), 409);
+    assert_eq!(request_id(&repeated), id);
+    let receipt: Value = status(&f, &f.bearer, id)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(receipt["data"]["charge_micro_usd"], SALE.to_string());
+    assert_eq!(wallet(&f).await, (CREDIT - SALE, 0));
+    assert_eq!(state.sends.load(SeqCst), 1);
 }
 
 #[tokio::test]
@@ -445,6 +615,27 @@ async fn image_generation_is_scoped_metered_and_idempotent() {
         .await
         .unwrap();
     assert_eq!(too_large.status(), 413);
+    sqlx::query("UPDATE relay_hosted.customer_keys SET monthly_limit_micro_usd=$2 WHERE id=$1")
+        .bind(f.key)
+        .bind(SALE - 1)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    let blocked = submit(&f, &f.bearer, GPT, GPT, PROMPT)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), 402);
+    assert_eq!(blocked.headers()["x-should-retry"], "false");
+    assert_eq!(
+        blocked.json::<Value>().await.unwrap()["error"]["code"],
+        "relay_key_budget_exceeded"
+    );
+    sqlx::query("UPDATE relay_hosted.customer_keys SET monthly_limit_micro_usd=NULL WHERE id=$1")
+        .bind(f.key)
+        .execute(&f.admin)
+        .await
+        .unwrap();
     assert_eq!(wallet(&f).await, (CREDIT, 0));
     assert_eq!(s.sends.load(SeqCst), 0);
 
@@ -502,6 +693,20 @@ async fn image_generation_is_scoped_metered_and_idempotent() {
         assert_eq!(s.sends.load(SeqCst), index + 1);
     }
     assert_eq!(wallet(&f).await, (CREDIT - 3 * SALE, 0));
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT count(*)=3 AND bool_and(a.source_id=$1 AND a.bound_micro_usd=$2
+                AND a.offer_id=r.offer_id AND r.charged=$3)
+             FROM relay_hosted.image_purchase_attempts a
+             JOIN relay_hosted.text_requests r ON r.id=a.id WHERE r.image_generation"
+        )
+        .bind(source)
+        .bind(PURCHASE_BOUND)
+        .bind(SALE)
+        .fetch_one(&f.admin)
+        .await
+        .unwrap()
+    );
 
     s.reply.store(1, SeqCst);
     let rejected = submit(&f, &f.bearer, "rejected", GPT, PROMPT)
@@ -727,7 +932,10 @@ async fn image_generation_operator_checks_publication_and_supplier_cost() {
         amounts().await.unwrap(),
         ("1000".into(), PURCHASE_BOUND.to_string())
     );
+    owner_session(&f.admin).await;
+    check_image_economics(&f, source, false).await;
     operator.record_cost(rid, PURCHASE_BOUND + 1).await.unwrap();
+    check_image_economics(&f, source, true).await;
     assert_eq!(
         amounts().await.unwrap(),
         ((1001 + PURCHASE_BOUND).to_string(), "0".into())

@@ -52,6 +52,84 @@ pub(super) async fn view(pool: &PgPool, tag: &[u8], source: Uuid) -> Option<Valu
         .unwrap()
 }
 
+async fn pool_access<'e>(db: impl PgExecutor<'e>, revision: i64, enabled: bool) -> Value {
+    sqlx::query_scalar("SELECT relay_hosted.change_text_pool_model_access($1,$2,$3,$4,$5)")
+        .bind(ORIGIN)
+        .bind(OWNER)
+        .bind(MODEL)
+        .bind(revision)
+        .bind(enabled)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn pool_model_pause_fences_new_sends_and_preserves_source_exclusions() {
+    let f = Fixture::new().await;
+    owner_session(&f.admin).await;
+    customer_reader::setup_reader(&f).await;
+    let reader = customer_reader::Reader::new(&f, f.space, 43).await;
+    let pool = &reader.pool;
+    let excluded = Edit::new(&f, f.b.id, 0, json!({(MODEL):false}));
+    assert_eq!(excluded.apply(pool).await, "applied");
+    let members = view(pool, OWNER, f.b.id).await.unwrap();
+    let waiting = Held::reserve(&f, f.key, &f.bearer).await;
+    let later = Held::reserve(&f, f.key, &f.bearer).await;
+    assert_eq!(waiting.quotes(&f.worker).await, [(f.a.item, 1, 2300)]);
+
+    let gate = Arc::new(ReplyGate::default());
+    *f.a.provider.reply_gate.lock().unwrap() = Some(gate.clone());
+    let sent = tokio::spawn(f.submit("sent-before-model-pause", 1000, 100).send());
+    tokio::time::timeout(Duration::from_secs(3), gate.entered.notified())
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let paused = pool_access(&mut *tx, 0, false).await;
+    assert_eq!(paused, json!({"enabled":false,"revision":"1"}));
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let (permit, ()) = tokio::join!(
+        waiting.claim_on(&f.worker, f.space, f.a.id, f.a.item, 1),
+        async {
+            wait_for_block(&f.admin, pid, "relay_hosted.claim_text_candidate(").await;
+            tx.commit().await.unwrap();
+        }
+    );
+    assert_eq!(permit, "denied");
+    assert_eq!(pool_access(pool, 0, false).await, paused);
+    assert_eq!(
+        pool_access(pool, 0, true).await,
+        json!({"error":"conflict"})
+    );
+    assert!(!f.listed().await);
+    let blocked = f.submit("blocked-model", 1000, 100).send().await.unwrap();
+    assert_eq!(blocked.status(), 403);
+    assert!(!blocked.headers().contains_key("x-request-id"));
+    assert!(waiting.quotes(&f.worker).await.is_empty());
+    assert_eq!(waiting.finish(&f.worker, "not_sent").await, "released");
+
+    gate.release.notify_one();
+    f.verify_purchase(sent.await.unwrap().unwrap(), f.a.item, 3500, 2300, "2300")
+        .await;
+    assert_eq!(f.sends(), (1, 0));
+    assert_eq!(
+        pool_access(pool, 1, true).await,
+        json!({"enabled":true,"revision":"2"})
+    );
+    assert!(f.listed().await);
+    assert_eq!(view(pool, OWNER, f.b.id).await.unwrap(), members);
+    // Reopening is a reversible gate. A still-reserved request is eligible
+    // under its original deadline and supplier list, not a new reservation.
+    assert!(!later.claim(&f, f.b.id, f.b.item, 1).await);
+    assert!(later.claim(&f, f.a.id, f.a.item, 1).await);
+    assert_eq!(later.finish(&f.worker, "completed").await, "settled");
+    verify_receipt(&f.admin, later.id, f.a.item, 3500, 2300, "2300").await;
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
 async fn member_models_deny_a_waiting_permit_without_interrupting_dispatched_work() {
@@ -77,7 +155,7 @@ async fn member_models_deny_a_waiting_permit_without_interrupting_dispatched_wor
         other_item,
         OTHER,
         1_000,
-        ["1", "1", "1"],
+        ["1", ".4", "1"],
     )
     .await;
     publish(&f.admin, other_item, 1, None).await;
@@ -176,7 +254,7 @@ async fn member_models_batch_is_owner_only_exact_revisioned_and_receipt_safe() {
             Uuid::new_v4(),
             model,
             1_000,
-            ["1", "1", "1"],
+            ["1", ".4", "1"],
         )
         .await;
     }

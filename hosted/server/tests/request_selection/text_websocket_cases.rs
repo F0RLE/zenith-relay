@@ -15,6 +15,8 @@ use tokio_tungstenite::{
 };
 
 mod native;
+#[cfg(feature = "statement-metrics-tests")]
+mod routes;
 
 type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -42,7 +44,7 @@ async fn fixture_with_limits(
         inference::WorkerOptions {
             websocket_qualification: true,
             websocket_limits,
-            ..Default::default()
+            ..fixture_worker(ORIGIN)
         },
     )
     .await
@@ -54,7 +56,12 @@ async fn fixture_with_options(
 ) -> (Fixture, Listener) {
     let q = qualifier(&f).await;
     qualify(&f, &q, &f.a).await;
-    let server = Listener::start(
+    let server = websocket_listener(&f, options).await;
+    (f, server)
+}
+
+async fn websocket_listener(f: &Fixture, options: inference::WorkerOptions) -> Listener {
+    Listener::start(
         inference::router(
             f.worker.clone(),
             &f.origin,
@@ -65,8 +72,67 @@ async fn fixture_with_options(
         .await
         .unwrap(),
     )
-    .await;
-    (f, server)
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn ambiguous_client_credentials_are_refused_across_inference_routes() {
+    use reqwest::Method;
+
+    let (f, server) = fixture().await;
+    let sends = f.sends();
+    let bearer = format!("Bearer {}", f.bearer);
+    let auth = bearer.as_str();
+    let key = f.bearer.as_str();
+    let status_path = format!("/api/hosted/v1/requests/{}/status", Uuid::nil());
+    for (method, path, name, value) in [
+        (Method::GET, "/v1/models", "authorization", auth),
+        (Method::POST, "/v1/responses", "authorization", auth),
+        (Method::POST, "/v1/messages", "x-api-key", key),
+        (Method::POST, "/v1/messages/count_tokens", "x-api-key", key),
+        (Method::GET, "/v1beta/cachedContents", "x-goog-api-key", key),
+        (Method::GET, "/v1/images/models", "authorization", auth),
+        (
+            Method::POST,
+            "/v1/images/generations",
+            "authorization",
+            auth,
+        ),
+        (Method::GET, status_path.as_str(), "authorization", auth),
+    ] {
+        let mixed = if name == "authorization" {
+            ("x-api-key", key)
+        } else {
+            ("authorization", auth)
+        };
+        for (extra, raw) in [(name, value), mixed, ("connection", name)] {
+            let response = f
+                .http
+                .request(method.clone(), format!("{}{path}", server.url))
+                .header(name, value)
+                .header(extra, raw)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 401, "{method} {path} with {extra}");
+        }
+    }
+
+    for (name, value) in [
+        ("authorization", auth),
+        ("x-goog-api-key", key),
+        ("connection", "Upgrade, Authorization"),
+    ] {
+        let mut request = handshake(&server, Some(key));
+        if name == "connection" {
+            request.headers_mut().insert(name, value.parse().unwrap());
+        } else {
+            request.headers_mut().append(name, value.parse().unwrap());
+        }
+        assert_refused(request, 401).await;
+    }
+    assert_eq!(f.sends(), sends);
 }
 
 #[tokio::test]
@@ -78,7 +144,7 @@ async fn planned_stop_finishes_websocket_turn_and_closes_idle_sockets() {
         inference::WorkerOptions {
             websocket_qualification: true,
             drain: drain.clone(),
-            ..Default::default()
+            ..fixture_worker(ORIGIN)
         },
     )
     .await;
@@ -215,11 +281,16 @@ fn arm(f: &Fixture) -> StreamWriter {
 
 async fn complete(socket: &mut Client, f: &Fixture, request: &Value) -> Uuid {
     let writer = arm(f);
+    #[cfg(feature = "statement-metrics-tests")]
+    let start = std::time::Instant::now();
     send(socket, request).await;
     let created = event(socket, "response.created").await;
     writer.write(delta(1));
     let part = event(socket, "response.output_text.delta").await;
+    #[cfg(feature = "statement-metrics-tests")]
+    let useful = start.elapsed();
     assert_eq!(part["sequence_number"], 1);
+    assert_eq!(part["delta"], "OK ✓");
     let exact = "123456789012345678901234567890";
     writer.write(sse_event(
         "response.fixture.extra",
@@ -238,6 +309,12 @@ async fn complete(socket: &mut Client, f: &Fixture, request: &Value) -> Uuid {
     assert_eq!(done["response"]["id"], created["response"]["id"]);
     assert_eq!(relay_id(&done), relay_id(&created));
     assert_ne!(done["relay_request_id"], done["response"]["id"]);
+    #[cfg(feature = "statement-metrics-tests")]
+    println!(
+        "websocket turn useful_us={} completed_us={}",
+        useful.as_micros(),
+        start.elapsed().as_micros()
+    );
     relay_id(&done)
 }
 
@@ -276,12 +353,14 @@ async fn responses_websocket_qualifies_each_turn_and_recovers_duplicates_across_
         .await
         .unwrap();
     let first = complete(&mut socket, &f, &request).await;
+    assert_eq!(f.sends(), (2, 0), "one qualification and one turn");
     let mut continued = turn("second");
     continued["input"] = json!([
         {"role":"user","content":"Hello."},{"role":"assistant","content":"OK"},
         {"role":"user","content":"Continue."}
     ]);
     let second = complete(&mut socket, &f, &continued).await;
+    assert_eq!(f.sends(), (3, 0), "one qualification and two turns");
     assert_ne!(first, second);
     drop(socket);
     for id in [first, second] {
@@ -354,7 +433,24 @@ async fn responses_websocket_overlapping_turn_disconnects_without_replay_or_new_
     let first = relay_id(&event(&mut socket, "response.created").await);
     send(&mut socket, &turn("overlap")).await;
     writer.cancelled().await;
-    text_stream_fixture::wait_for_diagnostic(&f, first, "hosted_delivery_closed").await;
+    // Wait for the durable transition, not the independent best-effort writer.
+    timeout(Duration::from_secs(3), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT execution='uncertain' AND closed_at IS NULL AND charged IS NULL
+             FROM relay_hosted.text_requests WHERE id=$1",
+        )
+        .bind(first)
+        .fetch_one(&f.admin)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("overlap must leave one uncharged, uncertain attempt");
+    worker_metrics_cases::check_diagnostic(&f, &server.url, first, "hosted_delivery_closed", true)
+        .await;
     let receipt = at_status(&f, first).await;
     assert_eq!(receipt["execution"], "uncertain");
     assert!(receipt["charge_micro_usd"].is_null());
@@ -384,24 +480,41 @@ async fn hosted_request_limits_apply_after_websocket_decompression() {
 
     let (f, server) =
         fixture_with(Fixture::setup_with_input_bound(ORIGIN, false, 128 * 1024).await).await;
-    let response = f
-        .http
-        .get(format!("{}/v1/responses", server.url))
-        .bearer_auth(&f.bearer)
-        .header("connection", "upgrade")
-        .header("upgrade", "websocket")
-        .header("sec-websocket-version", "13")
-        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
-        .header("sec-websocket-extensions", "permessage-deflate")
+    let upgrade = || {
+        f.http
+            .get(format!("{}/v1/responses", server.url))
+            .bearer_auth(&f.bearer)
+            .header("connection", "keep-alive, Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+    };
+    let extension = "sec-websocket-extensions";
+    let plain = upgrade()
+        .header(extension, "permessage-deflate")
+        .header(extension, "permessage-deflate")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plain.status(), reqwest::StatusCode::SWITCHING_PROTOCOLS);
+    assert!(!plain.headers().contains_key(extension));
+    drop(plain.upgrade().await.unwrap());
+
+    let response = upgrade()
+        .header(extension, "permessage-deflate; client_max_window_bits")
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::SWITCHING_PROTOCOLS);
-    let extensions = response.headers()["sec-websocket-extensions"]
-        .to_str()
-        .unwrap()
-        .to_owned();
-    assert!(extensions.starts_with("permessage-deflate;"));
+    let extensions = response.headers()[extension].to_str().unwrap().to_owned();
+    let mut params = extensions.split(';').map(str::trim);
+    assert_eq!(params.next(), Some("permessage-deflate"));
+    let mut flags: Vec<_> = params.collect();
+    flags.sort_unstable();
+    assert_eq!(
+        flags,
+        ["client_no_context_takeover", "server_no_context_takeover"]
+    );
     let mut socket = WebSocket::from_stream_with_extensions(
         response.upgrade().await.unwrap(),
         Role::Client,
@@ -517,7 +630,7 @@ async fn responses_websocket_continuation_pins_supply_and_deduplicates_without_t
     let rid = relay_id(&reply);
     assert_ne!(rid, relay_id(&parent));
     let (items, bound): (Vec<Uuid>, i32) = sqlx::query_as(
-        "SELECT supply_items,input_bound FROM relay_hosted.text_requests WHERE id=$1",
+        "SELECT relay_hosted.text_supply_items(r),input_bound FROM relay_hosted.text_requests r WHERE id=$1",
     )
     .bind(rid)
     .fetch_one(&f.admin)

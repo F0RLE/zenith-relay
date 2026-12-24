@@ -278,7 +278,11 @@ async fn threads_use_only_a_qualified_route_and_reserve_the_retained_context() {
         .unwrap()
         .input_bytes as i32
     };
-    assert_eq!(bound, (source.item, bytes(&create) + 64 + bytes(&second)));
+    // Cache writes have their own meter; retain the full prepared input but
+    // do not roll the parent's 64-token allowance into its actual reply.
+    let used = answer["usage"]["output_tokens"].as_i64().unwrap() as i32;
+    assert!(used < 64);
+    assert_eq!(bound, (source.item, bytes(&create) + used + bytes(&second)));
 
     let duplicate = send(&f, "second", &second, &f.bearer).send().await.unwrap();
     assert_eq!(request_id(&duplicate), second_id);

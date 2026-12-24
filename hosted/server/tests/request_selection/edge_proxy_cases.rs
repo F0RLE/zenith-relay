@@ -49,7 +49,7 @@ async fn count(label: &'static str) -> (Listener, Arc<AtomicUsize>) {
                 let (parts, body) = req.into_parts();
                 let headers = parts.headers;
                 let authority = headers["host"].to_str().unwrap();
-                let bytes = to_bytes(body, 4096).await.unwrap();
+                let bytes = to_bytes(body, 65_536).await.unwrap();
                 ([("set-cookie", COOKIE)], Json(json!({
                     "backend":label,
                     "uri":parts.uri.to_string(),
@@ -442,6 +442,7 @@ async fn edge_routes_only_offered_methods_and_keeps_request_material_out_of_logs
     let id = Uuid::new_v4();
     let status_path = format!("/api/hosted/v1/requests/{id}/status");
     let intake = format!("/api/hosted/v1/transfer/intake/{id}");
+    let proxies = format!("/api/hosted/v1/transfer/proxies/{id}");
     const CACHE: &str = "/v1beta/cachedContents";
     const IMAGE_MODELS: &str = "/v1/images/models";
     const GENERATE_IMAGE: &str = "/v1/images/generations";
@@ -461,6 +462,9 @@ async fn edge_routes_only_offered_methods_and_keeps_request_material_out_of_logs
         refused(off.get(path).send().await.unwrap(), 404).await;
     }
     const RESPONSES_COUNT: &str = "/v1/responses/input_tokens";
+    const CHAT: &str = "/v1/chat/completions";
+    const INTERACTIONS: &str = "/v1/interactions";
+    const INTERACTIONS_BETA: &str = "/v1beta/interactions";
     const CLAUDE: &str = "/v1/messages";
     const CLAUDE_COUNT: &str = "/v1/messages/count_tokens";
     const GEMINI: &str = "/v1beta/models/fixture:generateContent";
@@ -469,6 +473,9 @@ async fn edge_routes_only_offered_methods_and_keeps_request_material_out_of_logs
     for path in [
         "/v1/responses",
         RESPONSES_COUNT,
+        CHAT,
+        INTERACTIONS,
+        INTERACTIONS_BETA,
         GENERATE_IMAGE,
         EDIT_IMAGE,
         CLAUDE,
@@ -478,6 +485,7 @@ async fn edge_routes_only_offered_methods_and_keeps_request_material_out_of_logs
         CACHE,
         COPY_COMMIT_PATH,
         &intake,
+        &proxies,
     ] {
         refused(
             off.http1
@@ -502,6 +510,8 @@ async fn edge_routes_only_offered_methods_and_keeps_request_material_out_of_logs
     for (method, path, target) in [
         (Method::GET, "/", "control"),
         (Method::GET, "/docs", "control"),
+        (Method::GET, "/status", "control"),
+        (Method::GET, "/api/hosted/v1/public/status", "control"),
         (Method::GET, "/admin/connections", "control"),
         (Method::GET, PUBLIC_CONFIG, "control"),
         (Method::GET, "/v1/models", "text"),
@@ -512,6 +522,9 @@ async fn edge_routes_only_offered_methods_and_keeps_request_material_out_of_logs
         (Method::GET, status_path.as_str(), "text"),
         (Method::POST, "/v1/responses", "text"),
         (Method::POST, RESPONSES_COUNT, "text"),
+        (Method::POST, CHAT, "text"),
+        (Method::POST, INTERACTIONS, "text"),
+        (Method::POST, INTERACTIONS_BETA, "text"),
         (Method::POST, CLAUDE, "text"),
         (Method::POST, CLAUDE_COUNT, "text"),
         (Method::POST, GEMINI, "text"),
@@ -525,6 +538,7 @@ async fn edge_routes_only_offered_methods_and_keeps_request_material_out_of_logs
         (Method::GET, COPY_STATUS_PATH, "transfers"),
         (Method::POST, COPY_COMMIT_PATH, "transfers"),
         (Method::POST, intake.as_str(), "transfers"),
+        (Method::POST, proxies.as_str(), "transfers"),
     ] {
         let mut req = edge
             .http1
@@ -541,7 +555,10 @@ async fn edge_routes_only_offered_methods_and_keeps_request_material_out_of_logs
         let claude = matches!(path, CLAUDE | CLAUDE_COUNT);
         let operation = matches!(path, GENERATE_IMAGE | EDIT_IMAGE)
             || (path.starts_with(CACHE) && method != Method::GET);
-        let gemini = matches!(path, GEMINI | GEMINI_SSE | GEMINI_COUNT) || path.starts_with(CACHE);
+        let gemini = matches!(
+            path,
+            GEMINI | GEMINI_SSE | GEMINI_COUNT | INTERACTIONS | INTERACTIONS_BETA
+        ) || path.starts_with(CACHE);
         req = if claude {
             req.header("x-api-key", CLAUDE_KEY)
         } else if gemini {
@@ -552,7 +569,9 @@ async fn edge_routes_only_offered_methods_and_keeps_request_material_out_of_logs
         if operation {
             req = req.header("idempotency-key", "fixture-cache-operation");
         }
-        let size = if matches!(method, Method::POST | Method::PATCH) {
+        let size = if path == proxies {
+            65_536
+        } else if matches!(method, Method::POST | Method::PATCH) {
             3073
         } else {
             0
@@ -590,6 +609,7 @@ async fn edge_routes_only_offered_methods_and_keeps_request_material_out_of_logs
         (Method::GET, "/metrics"),
         (Method::GET, "/health/live"),
         (Method::GET, "/health/ready"),
+        (Method::GET, "/status/internal"),
         (Method::GET, "/v1/responses"),
         (Method::GET, GENERATE_IMAGE),
         (Method::POST, IMAGE_MODELS),
@@ -607,10 +627,14 @@ async fn edge_routes_only_offered_methods_and_keeps_request_material_out_of_logs
         (Method::PUT, &cache),
         (Method::GET, "/v1beta/cachedContents/not-a-uuid"),
         (Method::DELETE, "/v1beta/cachedContents/not-a-uuid"),
-        (Method::POST, "/v1/chat/completions"),
+        (Method::GET, CHAT),
+        (Method::GET, INTERACTIONS),
+        (Method::POST, "/v1/interactions/fixture/cancel"),
         (Method::POST, "/v1/Responses"),
         (Method::POST, "/v1/responses/other"),
         (Method::POST, "/api/hosted/v1/transfer/intake/not-a-uuid"),
+        (Method::POST, "/api/hosted/v1/transfer/proxies/not-a-uuid"),
+        (Method::GET, &proxies),
         (Method::GET, COPY_COMMIT_PATH),
         (Method::POST, &status_path),
     ] {
@@ -643,19 +667,21 @@ async fn edge_routes_only_offered_methods_and_keeps_request_material_out_of_logs
         405,
     )
     .await;
-    refused(
-        edge.http1
-            .post(format!("{}{intake}", edge.origin))
-            .body("x".repeat(3074))
-            .send()
-            .await
-            .unwrap(),
-        413,
-    )
-    .await;
-    assert_eq!(control_hits.load(SeqCst), 5);
-    assert_eq!(text_hits.load(SeqCst), 18);
-    assert_eq!(transfer_hits.load(SeqCst), 3);
+    for (path, size) in [(&intake, 3074), (&proxies, 65_537)] {
+        refused(
+            edge.http1
+                .post(format!("{}{path}", edge.origin))
+                .body("x".repeat(size))
+                .send()
+                .await
+                .unwrap(),
+            413,
+        )
+        .await;
+    }
+    assert_eq!(control_hits.load(SeqCst), 7);
+    assert_eq!(text_hits.load(SeqCst), 21);
+    assert_eq!(transfer_hits.load(SeqCst), 4);
 
     control.task.abort();
     assert!((&mut control.task).await.unwrap_err().is_cancelled());
@@ -736,7 +762,11 @@ async fn edge_sse_flushes_before_terminal_and_cancels_without_replay() {
         .send()
         .await
         .unwrap();
-    refused(blocked, 404).await;
+    assert_eq!(blocked.status(), 400);
+    assert_eq!(
+        blocked.json::<Value>().await.unwrap()["error"]["code"],
+        "relay_invalid_request"
+    );
     let listing = edge
         .get("/v1/models")
         .bearer_auth(&f.bearer)
@@ -748,10 +778,7 @@ async fn edge_sse_flushes_before_terminal_and_cancels_without_replay() {
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(
-        listing["data"],
-        json!([{"id":MODEL,"object":"model","max_input_bytes":1000,"max_output_tokens":1000}])
-    );
+    assert_eq!(listing["data"], json!([published_text_model(MODEL, 1000)]));
     assert_eq!(f.sends(), (0, 0));
 
     let qualifier = qualifier(&f).await;
@@ -778,7 +805,7 @@ async fn edge_sse_flushes_before_terminal_and_cancels_without_replay() {
         );
         writer.write(end.clone());
         assert_eq!(reply.bytes().await.unwrap(), end);
-        verify_receipt(&f.admin, id, f.a.item, 2840, 2300, "1910").await;
+        verify_receipt(&f.admin, id, f.a.item, 2840, 2300, "1900").await;
     }
     assert_eq!(f.sends(), (3, 0));
     payment::assert_wallet(&f.admin, f.space, CREDIT - 2 * 2840, 5).await;

@@ -76,7 +76,7 @@ async fn member_models_keep_a_block_when_a_source_is_parked_and_requalified() {
     let disable = member_models::Edit::new(&f, b.id, 0, json!({(MODEL):false}));
     assert_eq!(disable.apply(&f.admin).await, "applied");
     assert_eq!(
-        serving_change(&f.admin, b.id, Uuid::new_v4(), 0, "park", None).await,
+        serving_change(&f.admin, b.id, Uuid::new_v4(), 0, "park").await,
         "applied"
     );
     assert_eq!(
@@ -86,7 +86,7 @@ async fn member_models_keep_a_block_when_a_source_is_parked_and_requalified() {
     let mut enable = member_models::Edit::new(&f, b.id, 1, json!({(MODEL):true}));
     assert_eq!(enable.apply(&f.admin).await, "conflict");
     assert_eq!(
-        serving_change(&f.admin, b.id, Uuid::new_v4(), 1, "resume", None).await,
+        serving_change(&f.admin, b.id, Uuid::new_v4(), 1, "resume").await,
         "applied"
     );
     let q = qualifier(&f).await;
@@ -148,7 +148,7 @@ async fn parking_an_offer_anchor_fences_waiting_permits_without_withdrawing_the_
     let mut park = f.admin.begin().await.unwrap();
     let op = Uuid::new_v4();
     assert_eq!(
-        serving_change(&mut *park, a.id, op, 0, "park", None).await,
+        serving_change(&mut *park, a.id, op, 0, "park").await,
         "applied"
     );
     let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -187,7 +187,7 @@ async fn parking_an_offer_anchor_fences_waiting_permits_without_withdrawing_the_
 
     let resume = Uuid::new_v4();
     assert_eq!(
-        serving_change(&f.admin, a.id, resume, 1, "resume", None).await,
+        serving_change(&f.admin, a.id, resume, 1, "resume").await,
         "applied"
     );
     assert_eq!(old_check.step(&q, "claim").await, "denied");
@@ -264,20 +264,22 @@ async fn trash_and_restore_drain_a_committed_permit_without_reenabling_the_only_
     let mut send = f.admin.begin().await.unwrap();
     assert_eq!(
         hold.claim_on(&mut *send, f.space, a.id, proxied, 1).await,
-        "claimed"
+        "denied"
+    );
+    assert_eq!(
+        hold.claim_proxied_on(&mut *send, f.space, a.id, proxied)
+            .await,
+        "claimed:1"
     );
     let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *send)
         .await
         .unwrap();
     let op = Uuid::new_v4();
-    let (trashed, ()) = tokio::join!(
-        serving_change(&f.admin, a.id, op, 0, "trash", None),
-        async {
-            wait_for_block(&f.admin, pid, "relay_hosted.change_source_serving(").await;
-            send.commit().await.unwrap();
-        }
-    );
+    let (trashed, ()) = tokio::join!(serving_change(&f.admin, a.id, op, 0, "trash"), async {
+        wait_for_block(&f.admin, pid, "relay_hosted.change_source_serving(").await;
+        send.commit().await.unwrap();
+    });
     assert_eq!(trashed, "applied");
     assert!(!f.listed().await);
     assert_eq!(
@@ -286,24 +288,24 @@ async fn trash_and_restore_drain_a_committed_permit_without_reenabling_the_only_
     );
     let remove = Uuid::new_v4();
     assert_eq!(
-        serving_change(&f.admin, a.id, remove, 1, "remove", Some(1)).await,
+        serving_change(&f.admin, a.id, remove, 1, "remove").await,
         "draining"
     );
     assert_eq!(
-        serving_change(&f.admin, a.id, op, 0, "park", None).await,
+        serving_change(&f.admin, a.id, op, 0, "park").await,
         "conflict"
     );
     assert_eq!(
-        serving_change(&f.admin, a.id, Uuid::new_v4(), 1, "resume", None).await,
+        serving_change(&f.admin, a.id, Uuid::new_v4(), 1, "resume").await,
         "conflict"
     );
     let restored = Uuid::new_v4();
     assert_eq!(
-        serving_change(&f.admin, a.id, restored, 1, "restore", None).await,
+        serving_change(&f.admin, a.id, restored, 1, "restore").await,
         "applied"
     );
     assert_eq!(
-        serving_change(&f.admin, a.id, op, 0, "trash", None).await,
+        serving_change(&f.admin, a.id, op, 0, "trash").await,
         "applied"
     );
     assert_eq!(
@@ -312,13 +314,13 @@ async fn trash_and_restore_drain_a_committed_permit_without_reenabling_the_only_
     );
     let resume = Uuid::new_v4();
     assert_eq!(
-        serving_change(&f.admin, a.id, resume, 2, "resume", None).await,
+        serving_change(&f.admin, a.id, resume, 2, "resume").await,
         "draining"
     );
     assert_eq!(hold.finish(&f.worker, "completed").await, "settled");
     verify_receipt(&f.admin, hold.id, proxied, 3500, 2300, "2300").await;
     assert_eq!(
-        serving_change(&f.admin, a.id, resume, 2, "resume", None).await,
+        serving_change(&f.admin, a.id, resume, 2, "resume").await,
         "applied"
     );
     let saved = connection(&f, a.id).await;
@@ -345,35 +347,31 @@ async fn trash_and_restore_drain_a_committed_permit_without_reenabling_the_only_
     assert_eq!(f.sends(), (0, 0));
 
     assert_eq!(
-        serving_change(&f.admin, a.id, remove, 3, "remove", None).await,
+        serving_change(&f.admin, a.id, remove, 3, "remove").await,
         "conflict"
     );
     assert_eq!(
-        serving_change(&f.admin, a.id, Uuid::new_v4(), 3, "trash", None).await,
+        serving_change(&f.admin, a.id, Uuid::new_v4(), 3, "trash").await,
         "applied"
     );
     assert_eq!(
-        serving_change(&f.admin, a.id, remove, 1, "remove", Some(1)).await,
+        serving_change(&f.admin, a.id, remove, 1, "remove").await,
         "conflict"
     );
     assert_eq!(
-        serving_change(&f.admin, a.id, remove, 4, "remove", None).await,
-        "fresh_required"
-    );
-    assert_eq!(
-        serving_change(&f.admin, a.id, remove, 4, "remove", Some(1)).await,
+        serving_change(&f.admin, a.id, remove, 4, "remove").await,
         "applied"
     );
     assert_eq!(
-        serving_change(&f.admin, a.id, remove, 4, "remove", None).await,
+        serving_change(&f.admin, a.id, remove, 4, "remove").await,
         "applied"
     );
     assert_eq!(
-        serving_change(&f.admin, a.id, remove, 4, "restore", None).await,
+        serving_change(&f.admin, a.id, remove, 4, "restore").await,
         "conflict"
     );
     assert_eq!(
-        serving_change(&f.admin, a.id, Uuid::new_v4(), 5, "restore", None).await,
+        serving_change(&f.admin, a.id, Uuid::new_v4(), 5, "restore").await,
         "missing"
     );
     for purpose in [Purpose::Provider, Purpose::Proxy] {
@@ -386,10 +384,26 @@ async fn trash_and_restore_drain_a_committed_permit_without_reenabling_the_only_
             Err(zenith_relay_hosted::vault::Error::Stale)
         ));
     }
-    let removed = connection(&f, a.id).await;
-    assert_eq!(removed["credential_state"], "revoked");
-    assert_eq!(removed["proxy_bound"], false);
-    assert!(removed["serving"].is_null());
+    let page: Value = sqlx::query_scalar("SELECT relay_hosted.owner_connections($1,$2,NULL)")
+        .bind(ORIGIN)
+        .bind(OWNER)
+        .fetch_one(&f.admin)
+        .await
+        .unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["id"], json!(f.b.id));
+    assert_eq!(page["items"][0]["credential_state"], "revoked");
+    let receipt: String = sqlx::query_scalar(
+        "SELECT relay_hosted.change_source_serving($1,$2,$3,$4,4,'remove',true)",
+    )
+    .bind(ORIGIN)
+    .bind(OWNER)
+    .bind(a.id)
+    .bind(remove)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(receipt, "applied");
     verify_receipt(&f.admin, hold.id, proxied, 3500, 2300, "2300").await;
 }
 
@@ -419,7 +433,7 @@ async fn trash_rejects_late_json_and_stream_evidence() {
     assert_eq!(probe.step(&q, "prepare").await, "prepared");
     assert_eq!(probe.step(&q, "claim").await, "claimed");
     assert_eq!(
-        serving_change(&f.admin, f.a.id, Uuid::new_v4(), 0, "trash", None).await,
+        serving_change(&f.admin, f.a.id, Uuid::new_v4(), 0, "trash").await,
         "applied"
     );
     assert_eq!(Probe::new(&f, &f.a).step(&q, "prepare").await, "denied");
@@ -427,7 +441,7 @@ async fn trash_rejects_late_json_and_stream_evidence() {
     assert!(stream("claim").await.unwrap().is_none());
     assert!(stream("record").await.unwrap().is_none());
     assert_eq!(
-        serving_change(&f.admin, f.a.id, Uuid::new_v4(), 1, "restore", None).await,
+        serving_change(&f.admin, f.a.id, Uuid::new_v4(), 1, "restore").await,
         "applied"
     );
     assert!(!probe.record(&q).await);

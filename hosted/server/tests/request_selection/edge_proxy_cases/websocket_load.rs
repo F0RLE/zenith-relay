@@ -183,7 +183,7 @@ async fn hosted_websocket_capacity_1000_with_caddy() {
     let example = include_str!("../../../config.example.toml");
     let limits = example
         .lines()
-        .find(|line| line.starts_with("text_websocket_limits ="))
+        .find(|line| line.starts_with("# text_websocket_limits ="))
         .unwrap();
     let config = example
         .replace(ORIGIN, &site)

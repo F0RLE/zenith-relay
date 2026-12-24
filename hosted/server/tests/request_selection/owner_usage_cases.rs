@@ -237,6 +237,18 @@ async fn exact_interval_keyset_and_error_population_are_owner_only() {
         .bind(TAG)
     };
     let last_seen = stamp().fetch_one(&f.admin).await.unwrap();
+    let export = |tag: &[u8], model: Option<&str>, errors| {
+        sqlx::query_scalar::<_, Option<Value>>(
+            "SELECT relay_hosted.owner_request_export($1,$2,NULL,$3,$4,
+                ROW($5,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)::relay_hosted.owner_request_filter,$6)",
+        )
+        .bind(ORIGIN)
+        .bind(tag.to_vec())
+        .bind(FROM)
+        .bind(TO)
+        .bind(model.map(str::to_owned))
+        .bind(errors)
+    };
 
     // Include two workspaces, tied microsecond start times and both edges of the UTC range.
     sqlx::query(
@@ -265,6 +277,36 @@ async fn exact_interval_keyset_and_error_population_are_owner_only() {
     let first = list(&pool, None, None, false).await;
     assert_eq!(first["from_ms"], FROM);
     assert_eq!(first["to_ms"], TO);
+    assert_eq!(first["totals"]["requests"], "37");
+    assert_eq!(first["totals"]["completed"], "1");
+    assert_eq!(first["totals"]["finished"], "2");
+    assert_eq!(first["totals"]["unsettled"], "37");
+    assert!(
+        first["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["hold_micro_usd"] == "0" && row["posted_micro_usd"].is_null())
+    );
+    assert!(first["totals"]["total_tokens"].is_null());
+    assert!(
+        first["choices"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == OTHER_MODEL)
+    );
+    let all_time: Value = sqlx::query_scalar(
+        "SELECT relay_hosted.owner_request_page($1,$2,0,NULL,NULL,NULL,NULL,false)",
+    )
+    .bind(ORIGIN)
+    .bind(TAG)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(all_time["from_ms"], FROM - 1);
+    assert_eq!(all_time["to_ms"], all_time["as_of_ms"]);
+    assert_eq!(all_time["totals"]["requests"], "39");
     let first_rows = first["items"].as_array().unwrap();
     assert_eq!(first_rows.len(), 32);
     assert_eq!(first_rows[0]["model"], OTHER_MODEL);
@@ -279,6 +321,8 @@ async fn exact_interval_keyset_and_error_population_are_owner_only() {
     let next = list(&pool, None, Some(cursor), false).await;
     let tail = next["items"].as_array().unwrap();
     assert!(next["next_before"].is_null());
+    assert!(next["totals"].is_null());
+    assert!(next["choices"].is_null());
     assert_eq!(tail.len(), 5);
     let mut ids = std::collections::HashSet::new();
     assert!(
@@ -308,7 +352,42 @@ async fn exact_interval_keyset_and_error_population_are_owner_only() {
 
     let errors = list(&pool, None, None, true).await;
     assert_eq!(errors["items"], json!([first_rows[0], first_rows[1]]));
+    assert_eq!(errors["totals"]["requests"], "2");
+    assert_eq!(errors["totals"]["finished"], "2");
     assert_eq!(first_rows[1]["issues"], json!(["execution"]));
+    let archive = export(TAG, None, false)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(archive["from_ms"], FROM);
+    assert_eq!(archive["to_ms"], TO);
+    assert!(archive["totals"].is_null());
+    assert!(archive["next_before"].is_null());
+    let exported = archive["items"].as_array().unwrap();
+    assert_eq!(
+        exported
+            .iter()
+            .map(|r| &r["receipt"]["request_id"])
+            .collect::<Vec<_>>(),
+        first_rows
+            .iter()
+            .chain(tail)
+            .map(|r| &r["request_id"])
+            .collect::<Vec<_>>(),
+    );
+    let archive = export(TAG, Some(OTHER_MODEL), true)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(archive["filters"]["issues"], true);
+    assert_eq!(archive["filters"]["model"], OTHER_MODEL);
+    assert_eq!(archive["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        archive["items"][0]["receipt"]["request_id"],
+        errors["items"][0]["request_id"]
+    );
     let case = detail(&pool, TAG, cursor).await.unwrap();
     assert_eq!(case["receipt"]["request_id"], cursor.to_string());
     assert_eq!(case["key_name"], "Fixture");
@@ -327,6 +406,11 @@ async fn exact_interval_keyset_and_error_population_are_owner_only() {
     let refreshed = list(&pool, Some(OTHER_MODEL), None, false).await;
     let recovered_receipt = request_detail(&pool, recovered).await;
     assert_eq!(refreshed["items"][0]["total_tokens"], "16");
+    assert_eq!(refreshed["totals"]["requests"], "1");
+    assert_eq!(refreshed["totals"]["total_tokens"], "16");
+    assert_eq!(refreshed["totals"]["activity"]["input_tokens"], "12");
+    assert_eq!(refreshed["totals"]["activity"]["output_tokens"], "4");
+    assert_eq!(refreshed["totals"]["activity"]["cache_read_tokens"], "8");
     assert_eq!(recovered_receipt["receipt"]["total_tokens"], "16");
     assert!(refreshed["items"][0]["posted_micro_usd"].is_null());
     assert_eq!(
@@ -343,6 +427,13 @@ async fn exact_interval_keyset_and_error_population_are_owner_only() {
     .await
     .unwrap();
     assert!(denied.is_none());
+    assert!(
+        export(&customer.tag, None, false)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let forbidden = sqlx::query("SELECT relay_hosted.owner_usage_session($1,$2)")
         .bind(ORIGIN)
         .bind(TAG)
@@ -365,5 +456,12 @@ async fn exact_interval_keyset_and_error_population_are_owner_only() {
         .await
         .unwrap();
     assert!(detail(&pool, TAG, cursor).await.is_none());
+    assert!(
+        export(TAG, None, false)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(f.sends(), (0, 0));
 }

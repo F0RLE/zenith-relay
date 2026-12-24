@@ -12,9 +12,11 @@ use zenith_relay_core::{
 };
 use zenith_relay_hosted::qualification;
 
+mod chat_interactions;
 mod gemini_cache;
 mod gemini_continuations;
 mod message_threads;
+mod message_tools;
 #[cfg(feature = "native-sdk-tests")]
 mod sdk;
 mod token_count;
@@ -98,6 +100,8 @@ async fn messages(
         return message_threads::supplier(&s, uri, h, v);
     }
     native_headers(WireApi::Messages, &h);
+    assert!(!h.contains_key("x-claude-code-session-id"));
+    assert!(v.get("metadata").is_none());
     assert_eq!(v["model"], CLAUDE);
     assert!(v["messages"].is_array());
     assert!(v["max_tokens"].as_u64().is_some());
@@ -214,11 +218,23 @@ async fn native_source() -> Source {
             .route(
                 "/v1/models",
                 get(|h: HeaderMap| async move {
-                    native_headers(WireApi::Messages, &h);
-                    Json(json!({"data":[{"id":CLAUDE,"type":"model"}],"has_more":false}))
+                    if h.contains_key("authorization") {
+                        assert_eq!(h["authorization"], "Bearer fixture-supplier");
+                        assert!(!h.contains_key("x-api-key") && !h.contains_key("x-goog-api-key"));
+                        Json(json!({"data":[{"id":chat_interactions::CHAT}]}))
+                    } else if h.contains_key("x-goog-api-key") {
+                        gemini_cache_fixture::assert_headers(&h);
+                        Json(json!({"models":[{"name":format!("models/{}",chat_interactions::INTERACTIONS)}]}))
+                    } else {
+                        native_headers(WireApi::Messages, &h);
+                        Json(json!({"data":[{"id":CLAUDE,"type":"model"}],"has_more":false}))
+                    }
                 }),
             )
             .route("/v1beta/models/{action}", post(gemini))
+            .route("/v1/chat/completions", post(chat_interactions::chat_supplier))
+            .route("/v1/interactions", post(chat_interactions::interactions_supplier))
+            .route("/v1beta/interactions", post(chat_interactions::interactions_supplier))
             .merge(gemini_cache_fixture::supplier_routes())
             .route(
                 "/v1beta/models",
@@ -302,6 +318,80 @@ async fn prepare_native(f: &Fixture, wire: WireApi, model: &str) -> Source {
     prepare_native_with_input_bound(f, wire, model, 1000).await
 }
 
+fn native_profile(
+    scope: Uuid,
+    source: &Source,
+    wire: WireApi,
+    model: &str,
+    max_input_bytes: i32,
+    proxy_revision: i64,
+) -> Value {
+    let path = match wire {
+        WireApi::Messages => "/v1/messages",
+        WireApi::Gemini => "/v1beta",
+        WireApi::ChatCompletions => "/v1/chat/completions",
+        WireApi::GeminiInteractions => "/v1/interactions",
+        WireApi::Responses => unreachable!("use the Responses fixture"),
+    };
+    json!({
+        "id":source.item,"scope":scope,"source":source.id,"provider_revision":1,
+        "proxy_revision":proxy_revision,"uses_proxy":proxy_revision>0,"endpoint":format!("{}{path}",source.listener.url),
+        "model":model,"source_label":"Native supplier","max_input_bytes":max_input_bytes,"max_output_tokens":1000,
+        "tokens_per_byte":1,"overhead_tokens":0,"close_after_s":65,"valid_for_s":1800,
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn standalone_qualifier_uses_the_saved_proxy_for_gemini_once() {
+    let f = Fixture::new().await;
+    let c = &f._cluster;
+    let root = c.temp.path();
+    let direct = native_source().await;
+    let proxy = native_source().await;
+    f.vault
+        .provision_api(
+            Uuid::new_v4(),
+            direct.id,
+            b"fixture-supplier",
+            zenith_relay_hosted::vault::ImportRoute::Proxy(proxy.listener.url.as_bytes()),
+        )
+        .await
+        .unwrap();
+    let cfg = root.join("qualifier.toml");
+    fs::write(&cfg, include_str!("../../config.example.toml")).unwrap();
+    let profile = root.join("gemini.json");
+    let spec = native_profile(f.scope, &direct, WireApi::Gemini, GEMINI, 4000, 1);
+    fs::write(&profile, spec.to_string()).unwrap();
+    for _ in 0..2 {
+        let mut child = support::Process(
+            c.cli("route_qualifier", &cfg)
+                .args(["qualify-text", "--profile"])
+                .arg(&profile)
+                .arg("--vault-dir")
+                .arg(root.join("vault"))
+                .env("ZENITH_RELAY_HOSTED_VAULT_KEY_FILE", root.join("vault-key"))
+                .env(
+                    "ZENITH_RELAY_HOSTED_VAULT_DATABASE_URL_FILE",
+                    c.role_file("route_vault"),
+                )
+                .spawn()
+                .unwrap(),
+        );
+        let status = support::exited(&mut child).await;
+        assert!(status.success(), "qualify-text: {status}");
+    }
+    assert_eq!(proxy.provider.sends.load(SeqCst), 1);
+    assert_eq!(direct.provider.sends.load(SeqCst), 0);
+    let wire: String =
+        sqlx::query_scalar("SELECT wire_api FROM relay_hosted.text_inventory WHERE id=$1")
+            .bind(direct.item)
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    assert_eq!(wire, "gemini");
+}
+
 async fn prepare_native_with_input_bound(
     f: &Fixture,
     wire: WireApi,
@@ -314,18 +404,9 @@ async fn prepare_native_with_input_bound(
         .put(source.id, Purpose::Provider, 0, b"fixture-supplier")
         .await
         .unwrap();
-    let path = if wire == WireApi::Messages {
-        "/v1/messages"
-    } else {
-        "/v1beta"
-    };
     let profile = tempfile::NamedTempFile::new().unwrap();
-    fs::write(profile.path(), json!({
-        "id":source.item,"scope":f.scope,"source":source.id,"provider_revision":1,
-        "proxy_revision":0,"uses_proxy":false,"endpoint":format!("{}{path}",source.listener.url),
-        "model":model,"source_label":"Native supplier","max_input_bytes":max_input_bytes,"max_output_tokens":1000,
-        "tokens_per_byte":1,"overhead_tokens":0,"close_after_s":65,"valid_for_s":1800,
-    }).to_string()).unwrap();
+    let spec = native_profile(f.scope, &source, wire, model, max_input_bytes, 0);
+    fs::write(profile.path(), spec.to_string()).unwrap();
     let scope = qualification::scope(&q, &f.origin).await.unwrap();
     qualification::check(scope, &f.vault, profile.path(), &OutboundPolicy::default())
         .await
@@ -664,10 +745,10 @@ async fn native_text_qualified_json_and_streams_settle_without_protocol_conversi
             .json()
             .await
             .unwrap();
-        assert!(catalog["data"].as_array().unwrap().contains(&json!({
-            "id":model,"object":"model","wire_api":wire_name,
-            "max_input_bytes":1000,"max_output_tokens":1000
-        })));
+        let mut expected = published_text_model(model, 1000);
+        expected["wire_api"] = json!(wire_name);
+        expected["supported_endpoint_types"] = json!([wire_name]);
+        assert!(catalog["data"].as_array().unwrap().contains(&expected));
 
         let response = authorized(
             request(&f, wire, model, true, "unqualified-stream"),
@@ -947,5 +1028,10 @@ async fn native_text_stream_errors_preserve_usage_without_claiming_completion() 
         assert_eq!(result["execution"], "uncertain");
         assert_eq!(result["accounting"], "pending");
         assert!(result["charge_micro_usd"].is_null());
+        // Only an explicit overload counts. Interrupted reads are not health evidence.
+        assert_eq!(
+            super::routing_cases::supplier_failures(&f, source.item).await,
+            i16::from(wire == WireApi::Messages)
+        );
     }
 }

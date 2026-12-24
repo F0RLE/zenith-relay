@@ -1,7 +1,7 @@
 use super::*;
 use crate::websocket_fixture::qualify;
 
-async fn connect(f: &Fixture, server: &Listener) -> Client {
+pub(super) async fn connect(f: &Fixture, server: &Listener) -> Client {
     connect_async(native_handshake(f, server)).await.unwrap().0
 }
 
@@ -200,7 +200,7 @@ async fn responses_websocket_native_warmup_and_tool_cycle_on_one_qualified_socke
         "SELECT p.valued_micro_usd::text FROM relay_hosted.text_purchase_results p
          JOIN relay_hosted.text_requests r USING(attempt_id) WHERE r.workspace_id=$1 ORDER BY r.started_at",
     ).bind(f.space).fetch_all(&f.admin).await.unwrap();
-    assert_eq!(expenses, ["66", "23", "23"]);
+    assert_eq!(expenses, ["66", "22", "22"]);
     assert_ne!(warm_id, tool_request);
     payment::assert_wallet(&f.admin, f.space, CREDIT - 88 - 32 - 32, 7).await;
     {
@@ -350,7 +350,14 @@ async fn assert_expired_parent_without_replay(input: &str) {
     assert_eq!(refused["error"]["param"], "previous_response_id");
     assert!(!refused.to_string().contains("supplier"));
     assert_eq!(at_status(&f, id).await["execution"], "uncertain");
-    text_stream_fixture::wait_for_diagnostic(&f, id, "upstream_previous_response_not_found").await;
+    worker_metrics_cases::check_diagnostic(
+        &f,
+        &server.url,
+        id,
+        "upstream_previous_response_not_found",
+        true,
+    )
+    .await;
 
     send(&mut client, &follow_up).await;
     let repeat = event(&mut client, "error").await;
@@ -406,7 +413,14 @@ async fn responses_websocket_native_closes_at_an_upstream_connection_limit_witho
         "{next:?}"
     );
     assert_eq!(at_status(&f, id).await["execution"], "uncertain");
-    text_stream_fixture::wait_for_diagnostic(&f, id, "upstream_websocket_connection_limit").await;
+    worker_metrics_cases::check_diagnostic(
+        &f,
+        &server.url,
+        id,
+        "upstream_websocket_connection_limit",
+        true,
+    )
+    .await;
     assert_eq!(
         f.a.provider.websocket.writes.lock().unwrap().len()
             + f.b.provider.websocket.writes.lock().unwrap().len(),
@@ -612,6 +626,20 @@ async fn responses_websocket_native_append_only_keeps_a_megabyte_off_the_supplie
         at_status(&f, relay_id(&final_turn)).await["cached_tokens"],
         "14"
     );
+    // Both continuations inherit 16 input (14 cached) and 4 output, not the
+    // original megabyte or the previous turn's unused output allowance.
+    let bounds: Vec<i32> = sqlx::query_scalar(
+        "SELECT input_bound FROM relay_hosted.text_requests WHERE workspace_id=$1 ORDER BY started_at",
+    )
+    .bind(f.space)
+    .fetch_all(&f.admin)
+    .await
+    .unwrap();
+    {
+        let writes = f.a.provider.websocket.writes.lock().unwrap();
+        let frame = |n: usize| serde_json::to_vec(&writes[n].1).unwrap().len() as i32;
+        assert_eq!(bounds, [frame(0), frame(1) + 20, frame(2) + 20]);
+    }
     println!(
         "full replay client→Relay {legacy_tx} B, Relay→provider {supplier_tx} B; \
          explicit delta client→Relay {native_tx} B, Relay→provider {native_supplier_tx} B, \

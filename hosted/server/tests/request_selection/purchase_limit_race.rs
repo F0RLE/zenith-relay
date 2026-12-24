@@ -28,25 +28,25 @@ async fn purchase_cap_counts_uncapped_spend_and_a_lost_permit_across_models_and_
         prior,
         PRIOR_MODEL,
         1000,
-        ["55000", "0", "0"],
+        ["55", "0", "0"],
     )
     .await;
-    publish(&f.admin, prior, 1, None).await;
+    publish(&f.admin, prior, 1, Some("55")).await;
     f.verify_purchase(
         f.submit_model(&f.bearer, PRIOR_MODEL, "uncapped-spend", 1000, 100)
             .send()
             .await
             .unwrap(),
         prior,
-        3500,
-        55_000_000,
-        "55000000",
+        55_500,
+        55_000,
+        "55000",
     )
     .await;
-    period(&f, "55000000", "0", 1).await;
+    period(&f, "55000", "0", 1).await;
 
     sqlx::query(
-        "WITH rate AS (INSERT INTO relay_hosted.text_purchase_rates VALUES($1,2,3000,0,10000)
+        "WITH rate AS (INSERT INTO relay_hosted.text_purchase_rates VALUES($1,2,3,0,5)
             RETURNING item,revision)
          UPDATE relay_hosted.text_model_rules r SET purchase_revision=rate.revision FROM rate WHERE r.id=rate.item",
     )
@@ -62,18 +62,18 @@ async fn purchase_cap_counts_uncapped_spend_and_a_lost_permit_across_models_and_
         other,
         OTHER_MODEL,
         1000,
-        ["3000", "0", "10000"],
+        ["3", "0", "5"],
     )
     .await;
     publish(&f.admin, other, 1, None).await;
-    limit(&f.admin, f.a.id, Some(60_000_000)).await;
+    limit(&f.admin, f.a.id, Some(60_000)).await;
     limit(&f.admin, f.b.id, Some(0)).await;
 
     let (key, bearer) = issue(&f.admin, f.scope, f.space).await;
     let a = Held::reserve(&f, f.key, &f.bearer).await;
     let b = Held::reserve_model(&f, key, &bearer, OTHER_MODEL).await;
-    assert_eq!(a.quotes(&f.worker).await, [(f.a.item, 2, 4_000_000)]);
-    assert_eq!(b.quotes(&f.worker).await, [(other, 1, 4_000_000)]);
+    assert_eq!(a.quotes(&f.worker).await, [(f.a.item, 2, 3500)]);
+    assert_eq!(b.quotes(&f.worker).await, [(other, 1, 3500)]);
     let mut lock = f.admin.begin().await.unwrap();
     lock_source(&mut *lock, f.a.id).await;
     // Both transactions reach the same physical-source lock before either gets permission.
@@ -91,16 +91,16 @@ async fn purchase_cap_counts_uncapped_spend_and_a_lost_permit_across_models_and_
             ("busy", "claimed") => (&b, other, 1, &a, f.a.item, 2),
             results => panic!("expected exactly one permit, got {results:?}"),
         };
-    period(&f, "55000000", "4000000", 2).await;
+    period(&f, "55000", "3500", 2).await;
 
     // Discard the winning permit before doing I/O: recovery must assume it might have been used.
     f.restart().await;
-    period(&f, "55000000", "4000000", 2).await;
+    period(&f, "55000", "3500", 2).await;
     assert!(!won.claim(&f, f.a.id, item, revision).await);
     assert_eq!(won.finish(&f.worker, "not_sent").await, "pending");
-    for cap in [Some(55_000_000), None, Some(60_000_000)] {
+    for cap in [Some(55_000), None, Some(60_000)] {
         limit(&f.admin, f.a.id, cap).await;
-        period(&f, "55000000", "4000000", 2).await;
+        period(&f, "55000", "3500", 2).await;
     }
     let attempt = won.attempt();
     // A terminal without usage removes the busy slot, not the outstanding bound.
@@ -121,8 +121,8 @@ async fn purchase_cap_counts_uncapped_spend_and_a_lost_permit_across_models_and_
             "settled"
         );
     }
-    period(&f, "58000000", "0", 2).await;
-    verify_receipt(&f.admin, won.id, item, 3000, 4_000_000, "3000000").await;
+    period(&f, "58000", "0", 2).await;
+    verify_receipt(&f.admin, won.id, item, 3000, 3500, "3000").await;
 
     let result = f
         .submit_model(&bearer, MODEL, "capped", 1000, 100)
@@ -145,7 +145,7 @@ async fn purchase_cap_counts_uncapped_spend_and_a_lost_permit_across_models_and_
         .unwrap(),
         ("not_sent".into(), 0)
     );
-    payment::assert_wallet(&f.admin, f.space, CREDIT - 3500 - 3000, 9).await;
+    payment::assert_wallet(&f.admin, f.space, CREDIT - 55_500 - 3000, 9).await;
     assert_eq!(f.sends(), (1, 0));
 
     limit(&f.admin, f.b.id, None).await;
@@ -161,5 +161,5 @@ async fn purchase_cap_counts_uncapped_spend_and_a_lost_permit_across_models_and_
     )
     .await;
     assert_eq!(f.sends(), (1, 1));
-    period(&f, "58000000", "0", 2).await;
+    period(&f, "58000", "0", 2).await;
 }

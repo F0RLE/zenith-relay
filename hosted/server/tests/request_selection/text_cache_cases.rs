@@ -210,7 +210,7 @@ async fn cache_prewarm_responses_needs_its_own_evidence_and_reuses_the_namespace
         f.a.item,
         22,
         wire_size(&generation) * 6 + 6,
-        "17",
+        "16",
     )
     .await;
     assert_eq!(f.sends(), (2, 0));
@@ -329,7 +329,7 @@ async fn cache_responses_qualifies_before_hold_and_settles_native_writes_once() 
             "write_tokens":"70","by_ttl":{"30m":"30","12h":"40"}
         })
     );
-    verify_receipt(&f.admin, id, f.a.item, 496, purchase_bound, "376").await;
+    verify_receipt(&f.admin, id, f.a.item, 496, purchase_bound, "372").await;
     let cache_writes: Value = sqlx::query_scalar(
         "SELECT relay_hosted.platform_usage_overview(24,NULL,clock_timestamp())->'totals'->'activity'->'cache_write_tokens'",
     )
@@ -380,7 +380,7 @@ async fn cache_responses_implicit_tariff_honors_a_zero_even_after_an_omitted_cou
     assert_eq!(paid["basis"], "provider_final");
     assert_eq!(paid["charge_micro_usd"], "266");
     assert!(paid.get("cache_write_usage").is_none());
-    verify_receipt(&f.admin, id, f.a.item, 266, 750, "186").await;
+    verify_receipt(&f.admin, id, f.a.item, 266, 750, "182").await;
 }
 
 #[tokio::test]
@@ -425,15 +425,7 @@ async fn cache_responses_bad_terminal_evidence_cannot_reprice_progress_or_double
     let pending = at_status(&f, id).await;
     assert_eq!(pending["cache_write_usage"], json!({"state":"invalid"}));
     assert!(pending["input_tokens"].is_null() && pending["charge_micro_usd"].is_null());
-    let remaining: f64 = sqlx::query_scalar(
-        "SELECT extract(epoch FROM close_by-clock_timestamp())::double precision
-         FROM relay_hosted.text_requests WHERE id=$1",
-    )
-    .bind(id)
-    .fetch_one(&f.admin)
-    .await
-    .unwrap();
-    tokio::time::sleep(Duration::from_secs_f64(remaining.max(0.0) + 0.1)).await;
+    wait_for_close_deadline(&f, &[id]).await;
     inference::reconcile_due(&f.worker).await.unwrap();
     inference::reconcile_due(&f.worker).await.unwrap();
     let paid = at_status(&f, id).await;

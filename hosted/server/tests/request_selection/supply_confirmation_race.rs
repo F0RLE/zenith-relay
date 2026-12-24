@@ -103,30 +103,23 @@ async fn confirmed_cap_and_physical_admission_serialize_without_repricing_an_exi
     assert_eq!(f.sends(), (0, 0));
 }
 
-async fn serving_change<'e>(
+pub(super) async fn serving_change<'e>(
     db: impl PgExecutor<'e>,
     source: Uuid,
     operation: Uuid,
     revision: i64,
     action: &str,
-    proof_revision: Option<i64>,
 ) -> String {
-    sqlx::query_scalar(
-        "SELECT relay_hosted.change_source_serving($1,$2,$3,$4,$5,$6,$7,$8,$8,$9,$9,
-            floor(extract(epoch FROM clock_timestamp())*1000)::bigint+30000,false)",
-    )
-    .bind(ORIGIN)
-    .bind(OWNER)
-    .bind(source)
-    .bind(operation)
-    .bind(revision)
-    .bind(action)
-    .bind(proof_revision.map(|_| &[0x42_u8][..]))
-    .bind(proof_revision)
-    .bind(proof_revision.map(|_| false))
-    .fetch_one(db)
-    .await
-    .unwrap()
+    sqlx::query_scalar("SELECT relay_hosted.change_source_serving($1,$2,$3,$4,$5,$6,false)")
+        .bind(ORIGIN)
+        .bind(OWNER)
+        .bind(source)
+        .bind(operation)
+        .bind(revision)
+        .bind(action)
+        .fetch_one(db)
+        .await
+        .unwrap()
 }
 
 async fn connection(f: &Fixture, source: Uuid) -> Value {
@@ -193,7 +186,7 @@ async fn source_pause_before_physical_permit_uses_backup_without_repricing() {
         async {
             wait_for_block(&f.admin, pid, "relay_hosted.claim_text_candidate(").await;
             assert_eq!(
-                serving_change(&mut *pause, f.b.id, op, 0, "pause", None).await,
+                serving_change(&mut *pause, f.b.id, op, 0, "pause").await,
                 "applied"
             );
             pause.commit().await.unwrap();
@@ -217,15 +210,15 @@ async fn source_pause_before_physical_permit_uses_backup_without_repricing() {
 
     let resume = Uuid::new_v4();
     assert_eq!(
-        serving_change(&f.admin, f.b.id, resume, 1, "resume", None).await,
+        serving_change(&f.admin, f.b.id, resume, 1, "resume").await,
         "applied"
     );
     assert_eq!(
-        serving_change(&f.admin, f.b.id, op, 0, "pause", None).await,
+        serving_change(&f.admin, f.b.id, op, 0, "pause").await,
         "applied"
     );
     assert_eq!(
-        serving_change(&f.admin, f.a.id, op, 0, "pause", None).await,
+        serving_change(&f.admin, f.a.id, op, 0, "pause").await,
         "conflict"
     );
     assert_eq!(
@@ -248,6 +241,54 @@ async fn source_pause_before_physical_permit_uses_backup_without_repricing() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn resumed_source_cannot_replace_the_only_member_of_an_older_hold() {
+    let f = Fixture::new().await;
+    owner_session(&f.admin).await;
+    assert_eq!(
+        serving_change(&f.admin, f.b.id, Uuid::new_v4(), 0, "pause").await,
+        "applied"
+    );
+    let mut pause = f.admin.begin().await.unwrap();
+    lock_source(&mut *pause, f.a.id).await;
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *pause)
+        .await
+        .unwrap();
+    let (response, held) = tokio::join!(f.submit("before-handoff", 1000, 100).send(), async {
+        wait_for_block(&f.admin, pid, "relay_hosted.claim_text_candidate(").await;
+        let held: Uuid = sqlx::query_scalar(
+            "SELECT r.id FROM relay_hosted.text_requests r WHERE r.execution='reserved'
+             AND r.workspace_id=$1 AND relay_hosted.text_supply_items(r)=ARRAY[$2::uuid]",
+        )
+        .bind(f.space)
+        .bind(f.a.item)
+        .fetch_one(&f.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            serving_change(&f.admin, f.b.id, Uuid::new_v4(), 1, "resume").await,
+            "applied"
+        );
+        assert_eq!(
+            serving_change(&mut *pause, f.a.id, Uuid::new_v4(), 0, "pause").await,
+            "applied"
+        );
+        pause.commit().await.unwrap();
+        held
+    });
+    assert_eq!(not_sent(&f, response.unwrap(), false).await, held);
+    assert_eq!(f.sends(), (0, 0));
+    payment::assert_wallet(&f.admin, f.space, CREDIT, 3).await;
+
+    // Only a new operation can buy from B.
+    let next = f.submit("after-handoff", 1000, 100).send().await.unwrap();
+    f.verify_purchase(next, f.b.item, 3500, 1600, "1600").await;
+    assert_eq!(f.sends(), (0, 1));
+    payment::assert_wallet(&f.admin, f.space, CREDIT - 3500, 5).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
 async fn physical_permit_before_source_pause_drains_without_cancelling_accepted_work() {
     let f = Fixture::new().await;
     owner_session(&f.admin).await;
@@ -262,7 +303,7 @@ async fn physical_permit_before_source_pause_drains_without_cancelling_accepted_
         .fetch_one(&mut *dispatch)
         .await
         .unwrap();
-    let pause = serving_change(&f.admin, f.b.id, Uuid::new_v4(), 0, "pause", None);
+    let pause = serving_change(&f.admin, f.b.id, Uuid::new_v4(), 0, "pause");
     let (changed, ()) = tokio::join!(pause, async {
         wait_for_block(&f.admin, pid, "relay_hosted.change_source_serving(").await;
         dispatch.commit().await.unwrap();
@@ -274,7 +315,7 @@ async fn physical_permit_before_source_pause_drains_without_cancelling_accepted_
     );
     let resume = Uuid::new_v4();
     assert_eq!(
-        serving_change(&f.admin, f.b.id, resume, 1, "resume", None).await,
+        serving_change(&f.admin, f.b.id, resume, 1, "resume").await,
         "draining"
     );
     let new = Held::reserve(&f, f.key, &f.bearer).await;
@@ -287,11 +328,11 @@ async fn physical_permit_before_source_pause_drains_without_cancelling_accepted_
         serving("1", "paused", true, false)
     );
     assert_eq!(
-        serving_change(&f.admin, f.b.id, resume, 1, "resume", None).await,
+        serving_change(&f.admin, f.b.id, resume, 1, "resume").await,
         "applied"
     );
     assert_eq!(
-        serving_change(&f.admin, f.b.id, resume, 1, "resume", None).await,
+        serving_change(&f.admin, f.b.id, resume, 1, "resume").await,
         "applied"
     );
     let receipts: Vec<(i64, bool)> = sqlx::query_as(

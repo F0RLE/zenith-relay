@@ -1,5 +1,6 @@
 #[path = "../support/capture_poll.rs"]
 mod capture_poll;
+mod retention;
 
 use super::{
     customer_reader::Reader,
@@ -268,7 +269,7 @@ async fn capture_fences_scope_retries_expiry_and_audit_recovery() {
         })
     );
     let frozen_expiry: bool = sqlx::query_scalar(
-        "SELECT e.expires_at=r.started_at+interval '720 hours' FROM relay_hosted.diagnostic_capture_events e
+        "SELECT e.expires_at=r.started_at+interval '168 hours' FROM relay_hosted.diagnostic_capture_events e
          JOIN relay_hosted.text_requests r ON r.id=e.request_id",
     ).fetch_one(&f.admin).await.unwrap();
     assert!(frozen_expiry);
@@ -463,6 +464,23 @@ async fn capture_fences_scope_retries_expiry_and_audit_recovery() {
             .await
             .unwrap();
     assert_eq!(count, 0);
+    sql(
+        &f.admin,
+        "UPDATE relay_hosted.diagnostic_capture_audit
+         SET at=now()-CASE WHEN action='start' THEN interval '4320 hours' ELSE interval '4319 hours' END",
+    )
+    .await;
+    for _ in 0..2 {
+        sql(&management, PRUNE).await;
+        let remaining: (i64, i64) = sqlx::query_as(
+            "SELECT count(*),count(*) FILTER (WHERE action='close')
+             FROM relay_hosted.diagnostic_capture_audit",
+        )
+        .fetch_one(&f.admin)
+        .await
+        .unwrap();
+        assert_eq!(remaining, (3, 3));
+    }
     assert_eq!(f.sends(), (0, 0));
     let held = r.amount + another.amount;
     payment::assert_wallet_with_holds(&f.admin, f.space, CREDIT - held, held, 3).await;
@@ -622,7 +640,7 @@ async fn capture_sink_failure_does_not_change_a_stream_or_its_charge() {
             OutboundPolicy::default(),
             inference::WorkerOptions {
                 capture: Some(CAPS),
-                ..Default::default()
+                ..fixture_worker(ORIGIN)
             },
         )
         .await
@@ -686,9 +704,10 @@ async fn capture_sink_failure_does_not_change_a_stream_or_its_charge() {
     wire.write(terminal.clone());
     assert_eq!(reply.bytes().await.unwrap(), terminal);
     wire.cancelled().await;
-    verify_receipt(&f.admin, rid, f.a.item, 2840, 2300, "1910").await;
+    verify_receipt(&f.admin, rid, f.a.item, 2840, 2300, "1900").await;
     payment::assert_wallet(&f.admin, f.space, CREDIT - 2840, 3).await;
     assert_eq!(f.sends(), (2, 0), "capture must not cause a replay");
+    worker_metrics_cases::wait_incomplete(&f, &f.server.url, "unconfirmed", 1).await;
     let after = detail(&management, TAG, id).await.unwrap();
     assert_eq!(after["events"], before);
     assert_eq!(after["coverage"], "partial");

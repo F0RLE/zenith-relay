@@ -24,20 +24,105 @@ pub(super) async fn owner_session(db: &PgPool) {
         .bind(OWNER).execute(db).await.unwrap();
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
-async fn refund_and_real_inference_admission_cannot_spend_the_same_wallet_funds() {
-    let mut f = Fixture::setup(true).await;
+async fn paid_workspace() -> (Fixture, Reader, Uuid, Merchant) {
+    let f = Fixture::setup(true).await;
     setup_reader(&f).await;
     owner_session(&f.admin).await;
     let reader = Reader::new(&f, f.space, 24).await;
-    let payment: Uuid =
+    let invoice: Uuid =
         sqlx::query_scalar("SELECT id FROM relay_hosted.payment_intents WHERE workspace_id=$1")
             .bind(f.space)
             .fetch_one(&f.admin)
             .await
             .unwrap();
     let merchant = Merchant::new(f.merchant.binding, "fund-route-test".into());
+    (f, reader, invoice, merchant)
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn interrupted_refund_during_maintenance_never_reposts_or_changes_the_sale() {
+    use zenith_relay_hosted::payments::refunds::RefundError;
+
+    let (f, reader, invoice, mut merchant) = paid_workspace().await;
+    let response = f
+        .submit("sale-before-refund", 1000, 100)
+        .send()
+        .await
+        .unwrap();
+    let sale = request_id(&response);
+    f.verify_purchase(response, f.b.item, 3500, 1600, "1600")
+        .await;
+    let receipt = reader.current_receipt(sale).await;
+    assert!(!receipt.is_null() && receipt.get("error").is_none());
+    let part = 200_000;
+    let refund = request(&reader, invoice, part).await;
+    assert_eq!(
+        customer_access_cases::pause(&reader.pool, Uuid::new_v4(), Some(1)).await,
+        "applied"
+    );
+    let approval = Uuid::new_v4();
+    // The pause advanced this authenticator's counter to 1. A reset is not a fresh proof.
+    assert_eq!(
+        review(&reader.pool, refund, approval, "approve", Some(2)).await,
+        "passkey_changed"
+    );
+    assert_eq!(
+        review_with_counter(&reader.pool, refund, approval, "approve", Some(2), 2).await,
+        "applied"
+    );
+    merchant.interrupt_after_effect = Some(Default::default());
+    // Drop the worker future after the merchant has paid, before any acknowledgement.
+    tokio::select! {
+        () = merchant.interrupt_after_effect.as_ref().unwrap().notified() => {}
+        result = submit_next(&f.pay, &merchant) => panic!("unexpected refund reply: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(3)) => panic!("refund was not submitted"),
+    }
+    merchant.interrupt_after_effect = None;
+    f.pay.close().await;
+    let worker = db::connect(&fixture_config(), &f._cluster.dsn("route_payment"))
+        .await
+        .unwrap();
+    let net = CREDIT - 3500 - part;
+    assert_eq!(balances(&f.admin, f.space).await, (net, part, part));
+    assert_eq!(
+        pending_lookups(&worker, merchant.binding, None)
+            .await
+            .unwrap(),
+        [refund]
+    );
+    assert_eq!(submit_next(&worker, &merchant).await, Ok(None));
+    merchant.wrong_total.store(true, SeqCst);
+    let lookup = || reconcile(&worker, &merchant, refund);
+    assert_eq!(lookup().await, Err(RefundError::Mismatch));
+    assert_eq!(balances(&f.admin, f.space).await, (net, part, part));
+    merchant.wrong_total.store(false, SeqCst);
+    assert_eq!(tokio::join!(lookup(), lookup()), (Ok(()), Ok(())));
+    assert_eq!(
+        review(&reader.pool, refund, approval, "approve", None).await,
+        "applied"
+    );
+    let late = f
+        .merchant
+        .sign("paid", "late", &merchant.invoice, "USD", 100);
+    reconcile_paid(&worker, &f.merchant, &late).await.unwrap();
+    assert_eq!(merchant.submissions(), 1);
+    assert_eq!(balances(&f.admin, f.space).await, (net, 0, 0));
+    payment::assert_wallet(&f.admin, f.space, net, 5).await;
+    assert_eq!(f.sends(), (0, 1));
+    verify_receipt(&f.admin, sale, f.b.item, 3500, 1600, "1600").await;
+    assert_eq!(reader.current_receipt(sale).await, receipt);
+    let view = supplier_tariff_cases::economics(&f, &reader.pool).await;
+    assert_eq!(view["debits"], "3500");
+    assert_eq!(view["purchase"], "1600");
+    assert_eq!(view["accounted_margin"], "1900");
+    assert_eq!(view["outstanding"], "0");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set RELAY_TEST_PG_BIN"]
+async fn refund_and_real_inference_admission_cannot_spend_the_same_wallet_funds() {
+    let (mut f, reader, payment, merchant) = paid_workspace().await;
 
     let first = request(&reader, payment, CREDIT).await;
     assert_eq!(balances(&f.admin, f.space).await, (CREDIT, 0, 0));
@@ -203,9 +288,20 @@ pub(super) async fn review<'e>(
     action: &str,
     verified_revision: Option<i64>,
 ) -> String {
+    review_with_counter(db, refund, operation, action, verified_revision, 0).await
+}
+
+async fn review_with_counter<'e>(
+    db: impl PgExecutor<'e>,
+    refund: Uuid,
+    operation: Uuid,
+    action: &str,
+    verified_revision: Option<i64>,
+    counter: i64,
+) -> String {
     // Synthetic verifier input tests the SQL boundary; the browser journey proves the actual assertion.
     sqlx::query_scalar(
-        "SELECT relay_hosted.review_payment_refund($1,$2,$3,$4,'requested',$5,$6,$7,0,false,false,
+        "SELECT relay_hosted.review_payment_refund($1,$2,$3,$4,'requested',$5,$6,$7,$8,false,false,
             floor(extract(epoch FROM clock_timestamp())*1000)::bigint+30000)",
     )
     .bind(ORIGIN)
@@ -215,6 +311,7 @@ pub(super) async fn review<'e>(
     .bind(action)
     .bind(verified_revision.map(|_| b"B".as_slice()))
     .bind(verified_revision)
+    .bind(counter)
     .fetch_one(db)
     .await
     .unwrap()

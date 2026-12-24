@@ -147,10 +147,16 @@ async fn desktop_pool_and_generation_use_actual_route_state_and_paced_terminal_r
     .await
     .unwrap();
     assert_eq!(row["key_name"], "Fixture");
+    assert_eq!(row["source_id"], f.a.id.to_string());
+    assert!(row["source_name"].as_str().is_some_and(|s| !s.is_empty()));
     assert_eq!(row["total_tokens"], receipt["total_tokens"]);
     assert_eq!(row["posted_micro_usd"], receipt["charge_micro_usd"]);
     assert_eq!(row["elapsed_ms"], elapsed);
     assert_eq!(row["first_token_ms"], first);
+    assert_eq!(
+        row["generation_tokens_per_second"],
+        sample["generation"]["tokens_per_second"]
+    );
     let owner_receipt = owner_usage_cases::request_detail(&pool, id).await;
     assert_eq!(owner_receipt["key_name"], row["key_name"]);
     assert_eq!(owner_receipt["first_token_ms"], row["first_token_ms"]);
@@ -165,7 +171,7 @@ async fn desktop_pool_and_generation_use_actual_route_state_and_paced_terminal_r
     .unwrap();
     let snapshot = || async {
         sqlx::query_scalar::<_, Value>(
-            "SELECT receipt FROM relay_hosted.usage_report_receipts WHERE report_id=$1 AND request_id=$2",
+            "SELECT receipt FROM relay_hosted.usage_report_rows($1,NULL) WHERE request_id=$2",
         )
         .bind(report)
         .bind(id)

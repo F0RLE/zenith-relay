@@ -246,12 +246,29 @@ async fn paid_backup_requires_consent_complete_fresh_quota_safe_rates_and_purcha
     no_send(&f, "no-operator-budget", (0, 0)).await;
     limit(&f.admin, f.a.id, Some(10_000)).await;
     limit(&f.admin, f.b.id, Some(10_000)).await;
-    no_send(&f, "cache-or-output-below-cost", (0, 0)).await;
+    // Both suppliers raise a different component after consent. No affordable
+    // supply remains, so discovery must stop before a wallet hold.
+    sqlx::query(
+        "WITH price AS (INSERT INTO relay_hosted.text_purchase_rates(item,revision,input_rate,cached_rate,output_rate)
+            VALUES($1,2,2,.41,3),($2,2,1.1,.25,5.01) RETURNING item)
+         UPDATE relay_hosted.text_model_rules r SET purchase_revision=2 FROM price WHERE r.id=price.item",
+    )
+    .bind(f.a.item).bind(f.b.item).execute(&f.admin).await.unwrap();
+    assert!(!f.listed().await);
+    assert_eq!(
+        f.submit("cache-or-output-below-cost", 1000, 100)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(f.sends(), (0, 0));
     // A's cache rate must fit even when the current request reports no cache hit.
     sqlx::query(
         "WITH p AS (INSERT INTO relay_hosted.text_purchase_rates(item,revision,input_rate,cached_rate,output_rate)
-            VALUES($1,2,2,.40,3) RETURNING item)
-         UPDATE relay_hosted.text_model_rules SET purchase_revision=2 FROM p WHERE id=p.item",
+            VALUES($1,3,2,.40,3) RETURNING item)
+         UPDATE relay_hosted.text_model_rules SET purchase_revision=3 FROM p WHERE id=p.item",
     ).bind(f.a.item).execute(&f.admin).await.unwrap();
     limit(&f.admin, f.a.id, Some(4599)).await;
     let api = view(pool, f.a.item, OWNER, true).await.unwrap();
@@ -266,10 +283,10 @@ async fn paid_backup_requires_consent_complete_fresh_quota_safe_rates_and_purcha
     assert!(view(pool, f.a.item, &reader.tag, true).await.is_none());
 
     let held = Held::reserve(&f, f.key, &f.bearer).await;
-    assert_eq!(held.quotes(&f.worker).await, [(f.a.item, 2, 2300)]);
+    assert_eq!(held.quotes(&f.worker).await, [(f.a.item, 3, 2300)]);
     // Recovery after a quote invalidates the pre-send permit.
     capacity(&f.admin, f.offer, a, true, "unknown").await;
-    assert!(!held.claim(&f, f.a.id, f.a.item, 2).await);
+    assert!(!held.claim(&f, f.a.id, f.a.item, 3).await);
     assert_eq!(held.finish(&f.worker, "not_sent").await, "released");
     let a_obs = capacity(&f.admin, f.offer, a, true, "exhausted").await;
     let response = f.submit("approved", 1000, 100).send().await.unwrap();
@@ -307,7 +324,30 @@ async fn paid_backup_requires_consent_complete_fresh_quota_safe_rates_and_purcha
     assert_eq!(observations.len(), 2);
     assert!(observations.contains(&json!(a_obs)) && observations.contains(&json!(b_obs)));
     assert!(owner["receipt"].get("attempt").is_none());
+    let export: Value = sqlx::query_scalar(
+        "SELECT relay_hosted.owner_request_export($1,$2,24,NULL,NULL,NULL,false)",
+    )
+    .bind(ORIGIN)
+    .bind(OWNER)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let claimed = export["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["receipt"]["request_id"] == json!(rid))
+        .unwrap();
+    assert_eq!(claimed["claimed_account"], false);
+    assert_eq!(claimed["attempt"]["backup"], owner["attempt"]["backup"]);
+    assert!(claimed["receipt"].get("claimed_account").is_none());
+    assert!(owner.get("claimed_account").is_none());
     no_send(&f, "monthly-headroom-exhausted", (1, 0)).await;
+    sqlx::query(
+        "WITH p AS (INSERT INTO relay_hosted.text_purchase_rates(item,revision,input_rate,cached_rate,output_rate)
+            VALUES($1,3,1.10,.25,5) RETURNING item)
+         UPDATE relay_hosted.text_model_rules SET purchase_revision=3 FROM p WHERE id=p.item",
+    ).bind(f.b.item).execute(&f.admin).await.unwrap();
     let newer = publish(&f.admin, f.a.item, 2, Some("4")).await;
     assert!(
         !f.listed().await,
