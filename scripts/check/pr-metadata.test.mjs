@@ -147,13 +147,28 @@ describe("dependency automation exception", () => {
     expect(validatePullRequest(dependencyPr, files)).toEqual({ errors: [], dependencyAutomation: true });
   });
 
+  const dependabot = Bun.YAML.parse(readFileSync(new URL("../../.github/dependabot.yml", import.meta.url), "utf8"));
+  const manifests = { bun: ["package.json", "bun.lock"], cargo: ["Cargo.toml", "Cargo.lock"] };
+  const updateFiles = dependabot.updates.flatMap(({ directory, "package-ecosystem": ecosystem }) =>
+    (manifests[ecosystem] ?? []).map((filename) => [directory.slice(1), filename].filter(Boolean).join("/")));
+
+  test.each(updateFiles)("Dependabot may update the configured dependency file %s", (filename) => {
+    const pullRequest = { ...dependencyPr, changed_files: 1 };
+    expect(validatePullRequest(pullRequest, [{ filename }])).toEqual({ errors: [], dependencyAutomation: true });
+  });
+
   test("Actions dependency updates retain the exception", () => {
     expect(validatePullRequest({ ...dependencyPr, changed_files: 1 }, [{ filename: ".github/workflows/build.yml" }]).dependencyAutomation)
       .toBe(true);
   });
 
-  test("source changes in a dependency PR require a human PR", () => {
-    expect(validatePullRequest(dependencyPr, [files[0], { filename: "desktop/frontend/src/main.tsx" }]).errors.length)
+  test.each([
+    "desktop/frontend/src/main.tsx",
+    "hosted/web/vite.config.ts",
+    "hosted/server/src/lib.rs",
+    "hosted/worker/src/main.rs",
+  ])("changes outside dependency files require a human PR: %s", (filename) => {
+    expect(validatePullRequest(dependencyPr, [files[0], { filename }]).errors.length)
       .toBeGreaterThan(0);
   });
 
@@ -223,9 +238,9 @@ describe("workflow integration", () => {
     expect(checkout.with.ref).toBe("${{ github.event.pull_request.base.sha }}");
     expect(checkout.with["persist-credentials"]).toBe(false);
     expect(checkout.with["sparse-checkout-cone-mode"]).toBe(true);
-    const sparse = checkout.with["sparse-checkout"];
-    const sparsePaths = Array.isArray(sparse) ? sparse.join("\n") : String(sparse);
+    const sparsePaths = checkout.with["sparse-checkout"].trim().split(/\s+/);
     expect(sparsePaths).toContain(".github");
+    expect(sparsePaths).toContain("docs");
     expect(sparsePaths).toContain("scripts/check");
     expect(steps.find((step) => step.name === "Test policy").run)
       .toBe("bun test ./scripts/check/pr-metadata.test.mjs");

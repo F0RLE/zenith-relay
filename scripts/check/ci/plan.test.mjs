@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { checkPlan } from "./ci-plan.mjs";
+import { checkPlan } from "./plan.mjs";
 
 const sha = "a".repeat(40);
 const repository = "synthetic/relay";

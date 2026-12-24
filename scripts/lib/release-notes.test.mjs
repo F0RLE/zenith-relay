@@ -38,7 +38,7 @@ describe("localized changelog compilation", () => {
   test("reads separate repository changelogs and compiles published translations", () => {
     const sources = readChangelogs(fileURLToPath(new URL("../../docs/releases/", import.meta.url)));
     expect([...sources.keys()].sort()).toEqual(["en", "ru"]);
-    for (const version of ["Unreleased", "1.1.5", "1.1.4", "1.1.3"]) {
+    for (const version of ["Unreleased", "1.2.0", "1.1.5", "1.1.4", "1.1.3"]) {
       const compiled = buildReleaseNotes(sources, version);
       expect(compiled).toContain("<!-- relay-notes:en -->");
       expect(compiled).toContain("<!-- relay-notes:ru -->");

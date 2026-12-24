@@ -56,11 +56,12 @@ const initialCss = initialAssets.filter((path) => path.endsWith(".css"));
 const allAssets = collectAssets(distDirectory);
 const registry = JSON.parse(readFileSync(new URL("../../desktop/frontend/src/i18n/registry.json", import.meta.url), "utf8"));
 const languageAssets = registry.map(locale => {
-  const entry = manifest[`src/i18n/locales/${locale.code}.${locale.format}`];
-  if (!entry) throw new Error(`Missing lazy language pack: ${locale.code}`);
+  const entry = manifest[`src/i18n/locales/${locale.code}.json`];
+  if (!entry?.isDynamicEntry || entry.imports?.length) throw new Error(`Expected a standalone lazy language pack: ${locale.code}`);
   return assetPath(`/${entry.file}`);
 });
 const languageFiles = new Set(languageAssets);
+if (languageFiles.size !== registry.length) throw new Error("Each language must have its own pack");
 if (initialAssets.some(file => languageFiles.has(file))) throw new Error("Language packs must remain lazy, outside the shared startup graph");
 const helpDocuments = readdirSync(join(distDirectory, "assets"))
   .filter((file) => /^README-.*\.md$/.test(file))

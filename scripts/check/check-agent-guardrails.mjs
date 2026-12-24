@@ -1,12 +1,12 @@
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
 process.chdir(git(["rev-parse", "--show-toplevel"]).trim());
 
-const paths = ["crates", "desktop/src-tauri"];
+const paths = ["crates", "desktop/src-tauri", "hosted/server/src", "hosted/worker/src"];
 // Include the previous native path in history comparisons so Git can detect moves.
 const historyPaths = [...paths, "src-tauri"];
 const rules = [
@@ -125,12 +125,64 @@ function rustCodeLines() {
   };
 }
 
+// The diff includes unchanged context. Track the entire cfg(test) item, not
+// the rest of the file: production code often follows a test helper.
+function productionLines() {
+  const lex = rustCodeLines();
+  let attributed = false, depth = 0;
+  return (line) => {
+    const code = lex(line);
+    if (!depth) {
+      if (/^\s*#\s*\[\s*(?:cfg\(\s*test\s*\)|(?:tokio::)?test(?:\([^)]*\))?)\s*\]\s*$/.test(code)) {
+        attributed = true;
+        return "";
+      }
+      if (!attributed) return code;
+      if (!code.trim() || /^\s*#\[.*\]\s*$/.test(code)) return "";
+      if (!/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|mod|impl)\s/.test(code) && !/^\s*[{(]/.test(code)) {
+        attributed = false;
+        return code;
+      }
+    }
+    for (let i = 0; i < code.length; i++) {
+      if (code[i] === "{") depth++;
+      if ((code[i] === "}" && --depth <= 0) || (!depth && code[i] === ";")) {
+        attributed = false;
+        depth = 0;
+        return code.slice(i + 1);
+      }
+    }
+    return "";
+  };
+}
+
+function testModule(path) {
+  const child = /^([\w/-]+)\/(\w+)\.rs$/.exec(path);
+  if (!child) return false;
+  try {
+    const lex = rustCodeLines();
+    const parent = readFileSync(`${child[1]}.rs`, "utf8").split(/\r?\n/).map(lex).join("\n");
+    const declaration = new RegExp(`^\\s*#\\[cfg\\((?:test|all\\(test,\\s*feature\\s*=\\s*\\))\\)\\]\\s*(?:pub(?:\\([^)]*\\))?\\s+)?mod ${child[2]};`, "m");
+    return declaration.test(parent);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return false;
+  }
+}
+
 function checkAddedLine(path, line, code) {
-  if (testPath.test(path)) {
+  if (!path.endsWith(".rs") || testPath.test(path)) {
     return;
   }
+  // These binaries write their CLI usage and startup diagnostics to stdio.
+  // Keep dbg!, panics and all other rules even on the same line.
+  if (/^hosted\/(server|worker)\/src\/main\.rs$/.test(path)) {
+    code = code.replace(/\be?print(?:ln)?!\s*\(/g, "");
+  }
+  // Hosted reports operational warnings on stderr (not dbg!/stdout).
+  if (path.startsWith("hosted/server/src/")) code = code.replace(/\beprintln!\s*\(/g, "");
   for (const rule of rules) {
-    if (rule.pattern.test(code) && violations.length < 40) {
+    if (rule.pattern.test(code) && violations.length < 40 && !testModule(path)) {
       violations.push(`[${rule.name}] ${path}: ${line}`);
     }
   }
@@ -139,7 +191,7 @@ function checkAddedLine(path, line, code) {
 async function checkDiff(args, env = process.env) {
   // Release branches can have a large diff. Read every line without buffering
   // the whole patch in spawnSync or truncating the end of the check.
-  const child = spawn("git", args, { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  const child = spawn("git", ["-c", "core.quotePath=false", ...args], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   let stderr = "";
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-8_192); });
@@ -149,14 +201,14 @@ async function checkDiff(args, env = process.env) {
   });
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   let currentPath = "";
-  let codeLine = rustCodeLines();
+  let codeLine = productionLines();
   let inHunk = false;
   try {
     lines.on("line", (line) => {
       const header = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
       if (header) {
         currentPath = header[2];
-        codeLine = rustCodeLines();
+        codeLine = productionLines();
         inHunk = false;
         return;
       }

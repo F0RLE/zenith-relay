@@ -50,13 +50,19 @@ if (verify.status !== 0) {
   process.exit(1);
 }
 
+// Don't refresh the registry for every language when the pinned tool is
+// already available. A clean runner still gets the same exact version.
+const version = "5.3.1";
+const tool = ["--ignore-scripts", `jscpd@${version}`];
+const offline = ["x", "--bun", "--no-install", ...tool];
+const cached = spawnSync(process.execPath, [...offline, "--version"], { encoding: "utf8", windowsHide: true });
+const launcher = cached.status === 0 && cached.stdout.trim() === `jscpd ${version}`
+  ? offline : ["x", "--bun", ...tool];
+
 function check(paths, format) {
   console.log(`Checking ${format} clones introduced after ${baseRef}`);
   run(process.execPath, [
-    "x",
-    "--bun",
-    "--ignore-scripts",
-    "jscpd@5.3.1",
+    ...launcher,
     ...paths,
     "--format",
     format,
@@ -78,7 +84,7 @@ function check(paths, format) {
   ]);
 }
 
-check(["crates", "desktop/src-tauri", "hosted/server/src"], "rust");
+check(["crates", "desktop/src-tauri", "hosted/server/src", "hosted/worker/src"], "rust");
 const frontend = ["desktop/frontend/src", "hosted/web/src", "shared/frontend"];
 check(frontend, "typescript");
 check(frontend, "tsx");

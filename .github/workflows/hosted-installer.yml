@@ -1,11 +1,20 @@
 name: Build Hosted installers
 
 on:
+  workflow_call:
   workflow_dispatch:
-  pull_request:
+  push:
     branches: [main, "release/**"]
-    paths: &hosted-paths
+    tags: ["v*"]
+    # The Build workflow uses these same paths for PRs.
+    paths:
+      - ".github/workflows/build.yml"
       - ".github/workflows/hosted-installer.yml"
+      - "scripts/check/ci/**"
+      - "scripts/check/changed.mjs"
+      - "scripts/check/steps.mjs"
+      - "scripts/check/verify.mjs"
+      - ".bun-version"
       - ".cargo/**"
       - ".gitattributes"
       - "hosted/**"
@@ -18,13 +27,13 @@ on:
       - "package.json"
       - "rust-toolchain.toml"
       - "LICENSE"
-  push:
-    branches: [main, "release/**"]
-    tags: ["v*"]
-    paths: *hosted-paths
 
 permissions:
   contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
 
 concurrency:
   group: hosted-installers-${{ github.event_name }}-${{ github.ref }}
@@ -54,12 +63,14 @@ jobs:
             crates/relay-vault-envelope
             hosted
             scripts/build
+            scripts/check/ci
             scripts/lib
             shared/frontend
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.4
-      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+          bun-version-file: .bun-version
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: hosted/server -> target
@@ -99,6 +110,14 @@ jobs:
           test -f "${bundles[0]}/SHA256SUMS"
           echo "HOSTED_BUNDLE=$PWD/${bundles[0]}" >> "$GITHUB_ENV"
           test ! -e desktop
+      - name: Exercise customer dispatch with the packaged server
+        if: matrix.arch == 'amd64'
+        run: |
+          sudo apt-get install -y --no-install-recommends postgresql-16
+          export RELAY_TEST_PG_BIN=/usr/lib/postgresql/16/bin
+          export RELAY_HOSTED_TEST_BUNDLE="$HOSTED_BUNDLE"
+          (cd "$HOSTED_BUNDLE" && sha256sum --strict --quiet -c SHA256SUMS)
+          bun run ci hosted-package
       - name: Verify the native installer
         if: matrix.arch == 'amd64'
         run: |
@@ -161,6 +180,9 @@ jobs:
       - name: Verify the Compose package on a clean stack
         run: |
           bash hosted/deploy/compose/smoke.sh "$RUNNER_TEMP/relay-hosted-baseline" "$RUNNER_TEMP/relay-hosted-compose"
+      - name: Verify the Compose text API and qualifier on a clean stack
+        run: |
+          bash hosted/deploy/compose/smoke.sh "$RUNNER_TEMP/relay-hosted-baseline" "$RUNNER_TEMP/relay-hosted-compose" --text-api
       - name: Verify the native install and rolling update on systemd
         if: matrix.arch == 'amd64'
         run: |

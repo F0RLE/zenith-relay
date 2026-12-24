@@ -10,12 +10,16 @@ const requiredHeadings = [
 const dependencyFiles = new Set([
   "desktop/frontend/package.json",
   "desktop/frontend/bun.lock",
-  "Cargo.toml",
-  "Cargo.lock",
   "crates/relay-core/Cargo.toml",
   "crates/relay-core/Cargo.lock",
   "desktop/src-tauri/Cargo.toml",
   "desktop/src-tauri/Cargo.lock",
+  "hosted/server/Cargo.toml",
+  "hosted/server/Cargo.lock",
+  "hosted/worker/Cargo.toml",
+  "hosted/worker/Cargo.lock",
+  "hosted/web/package.json",
+  "hosted/web/bun.lock",
 ]);
 
 function isDependencyFile(path) {

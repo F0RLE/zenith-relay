@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { parseVerifyArgs, runVerification, verificationSteps } from "./verify.mjs";
+import { ciSteps } from "./ci/run.mjs";
+import { formatSteps } from "../maintenance/format.mjs";
 
 function completedChild(result = { status: 0 }) {
   const child = new EventEmitter();
@@ -13,6 +15,15 @@ function completedChild(result = { status: 0 }) {
 }
 
 describe("repository verification command", () => {
+  test("local formatting uses the CI manifests and writes only on explicit request", () => {
+    const checks = ciSteps("format");
+    expect(formatSteps([])).toEqual(checks);
+    expect(checks).toHaveLength(4);
+    const writes = formatSteps(["--write"]);
+    expect(writes.map(step => [...step.args, "--", "--check"])).toEqual(checks.map(step => step.args));
+    for (const args of [["--write", "--quick"], ["--writ"], ["core"]]) expect(() => formatSteps(args)).toThrow();
+  });
+
   test("root and frontend commands use the same repository runner", () => {
     const root = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
     const frontend = JSON.parse(readFileSync(new URL("../../desktop/frontend/package.json", import.meta.url), "utf8"));
@@ -21,13 +32,20 @@ describe("repository verification command", () => {
     const workflow = readFileSync(new URL("../../.github/workflows/build.yml", import.meta.url), "utf8");
     // CI owns separate browser/native/audit jobs; it must not recurse into all of them.
     expect(workflow).not.toMatch(/bun run verify/);
-    expect(workflow).toContain("bun run test:unit");
-    expect(workflow).toContain("bun ../../scripts/build/cargo.mjs test --manifest-path desktop/src-tauri/Cargo.toml --locked -- --test-threads=1");
+    expect(workflow).toContain("bun run ci desktop-ui");
+    expect(workflow).toContain("bun run ci desktop\n");
+    expect(verificationSteps()).toEqual(expect.arrayContaining([
+      ...ciSteps("dev"), ...ciSteps("desktop-ui"), ...ciSteps("hosted-ui"),
+      ...ciSteps("format"), ...ciSteps("worker").slice(1), ciSteps("desktop").find(s => s.args[1] === "test"),
+    ]));
+    expect(() => ciSteps("constructor")).toThrow("Unknown CI group");
+    expect(() => ciSteps("hosted", "HEAD")).toThrow("dev group only");
   });
 
-  test("full checks include both Rust packages, browsers and all dependency audits", () => {
+  test("full checks include Core, Desktop, Hosted server and worker, browsers and all dependency audits", () => {
     const steps = verificationSteps();
-    for (const manifest of ["crates/relay-core/Cargo.toml", "desktop/src-tauri/Cargo.toml"]) {
+    expect(steps.find(step => step.lane === "rust").args).toEqual(["run", "check:rust"]);
+    for (const manifest of ["crates/relay-core/Cargo.toml", "desktop/src-tauri/Cargo.toml", "hosted/server/Cargo.toml", "hosted/worker/Cargo.toml"]) {
       for (const command of ["fmt", "clippy", "test"]) {
         expect(steps.some(({ args }) => args[1] === command && args.includes(manifest))).toBe(true);
       }
@@ -39,13 +57,17 @@ describe("repository verification command", () => {
     }
     const desktop = steps.find(({ args }) => args[1] === "test" && args.includes("desktop/src-tauri/Cargo.toml"));
     expect(desktop.args).toContain("--test-threads=1");
+    for (const target of ["zenith-relay-hosted-device", "zenith-relay-vault-envelope", "local-account-workspace",
+      ...(process.platform === "win32" ? ["zenith-relay-windows-power", "zenith-relay-windows-launch"] : [])]) {
+      expect(steps.some(({ args }) => args[1] === "test" && args.includes("--lib") && args.includes(target))).toBe(true);
+    }
   });
 
   test("quick mode retains local checks and makes its narrower scope explicit", () => {
     const quick = verificationSteps({ quick: true, base: "origin/release/1.1.5" });
     expect(quick).toHaveLength(8);
     expect(quick.filter(({ args }) => args.includes("origin/release/1.1.5"))).toHaveLength(2);
-    expect(quick.some(({ args }) => args.includes("scripts/build/cargo.mjs") || args.includes("audit") || args.includes("test:e2e"))).toBe(false);
+    expect(quick.some(({ args }) => args.some(arg => ["scripts/build/cargo.mjs", "audit", "test:e2e", "test:built"].includes(arg)))).toBe(false);
     expect(quick.filter(({ args }) => args.includes("build"))).toHaveLength(2);
   });
 
@@ -53,8 +75,10 @@ describe("repository verification command", () => {
     expect(parseVerifyArgs(["--quick", "--base", "HEAD"])).toEqual({ quick: true, help: false, base: "HEAD", jobs: 2 });
     expect(parseVerifyArgs(["--jobs", "1"]).jobs).toBe(1);
     expect(parseVerifyArgs(["--jobs", "3"]).jobs).toBe(3);
+    expect(parseVerifyArgs(["--jobs", "12"]).jobs).toBe(12);
+    expect(parseVerifyArgs(["--jobs", "auto"]).jobs).toBeGreaterThan(3);
     expect(parseVerifyArgs(["-h"]).help).toBe(true);
-    for (const args of [["--skip-tests"], ["--base"], ["--base", "--quick"], ["--jobs"], ["--jobs", "0"], ["--jobs", "4"], ["--jobs", "2junk"]]) {
+    for (const args of [["--skip-tests"], ["--base"], ["--base", "--quick"], ["--jobs"], ["--jobs", "0"], ["--jobs", "-1"], ["--jobs", "2junk"]]) {
       expect(() => parseVerifyArgs(args)).toThrow();
     }
   });
@@ -170,7 +194,20 @@ describe("repository verification command", () => {
     expect(await runVerification(steps, { jobs: 1, log() {}, spawn(_command, args) { calls.push(args[0]); return completedChild(); } })).toBe(0);
     expect(calls).toEqual(["desktop", "desktop", "web", "web", "rust", "rust"]);
     expect(await runVerification(steps, { log() {}, spawn() { throw new Error("synthetic spawn failure"); } })).toBe(1);
-    for (const jobs of [0, 4, 1.5]) await expect(runVerification([], { jobs, log() {} })).rejects.toThrow();
+    for (const jobs of [0, -1, 1.5]) await expect(runVerification([], { jobs, log() {} })).rejects.toThrow();
+  });
+
+  test("a zero exit with no exact test is a CI failure and stops subsequent commands", async () => {
+    const discover = { label: "Inventory", directory: ".", requiredTests: ["expected"],
+      args: ["-e", 'console.log("not_expected: test\\nexpected: benchmark")'] };
+    const messages = [];
+    const result = await runVerification([discover, { ...discover, label: "Must not start" }],
+      { log: message => messages.push(message) });
+    expect(result).toBe(1);
+    expect(messages.at(-1)).toContain("missing required tests: expected");
+    expect(messages.join("")).not.toContain("Must not start");
+    expect(await runVerification([{ ...discover, args: ["-e", 'console.log("\\x1b[32mexpected\\x1b[0m: test\\r\\n")'] }],
+      { log() {} })).toBe(0);
   });
 
   test("native commands stay in one lane and each frontend builds before its browser suite", () => {
@@ -179,7 +216,10 @@ describe("repository verification command", () => {
     for (const [directory, lane] of [["desktop/frontend", "desktop"], ["hosted/web", "web"]]) {
       const frontend = steps.filter((step) => step.directory === directory);
       expect(frontend.every((step) => step.lane === lane)).toBe(true);
-      expect(frontend.findIndex(({ args }) => args.includes("build"))).toBeLessThan(frontend.findIndex(({ args }) => args.includes("test:e2e")));
+      const build = frontend.findIndex(({ args }) => args.includes("build"));
+      expect(build).toBeGreaterThanOrEqual(0);
+      expect(frontend.findIndex(({ args }) => args.includes("test:e2e"))).toBeGreaterThan(build);
+      if (lane === "web") expect(frontend.findIndex(({ args }) => args.includes("test:built"))).toBeGreaterThan(build);
     }
   });
 });
