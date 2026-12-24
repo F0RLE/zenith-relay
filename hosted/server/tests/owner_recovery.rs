@@ -50,7 +50,7 @@ async fn local_recovery_replaces_authority_once_without_changing_customer_money(
         .unwrap();
     let (operation, other_operation) = (Uuid::new_v4(), Uuid::new_v4());
     let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let dist = web.join("dist");
+    let dist = support::fixture_files::browser_dist();
     let setup_dir = tempfile::tempdir_in(root).unwrap();
     let first_dir = tempfile::tempdir_in(root).unwrap();
     let second_dir = tempfile::tempdir_in(root).unwrap();
@@ -104,7 +104,7 @@ async fn local_recovery_replaces_authority_once_without_changing_customer_money(
     let mut browser = Process(
         Command::new("bun")
             .current_dir(&web)
-            .args(["tests/owner-passkey.mjs", &origin])
+            .args(["tests/integration/owner-passkey.mjs", &origin])
             .arg(setup_code(setup_dir.path()))
             .arg("recover-owner")
             .arg(exchange.path())

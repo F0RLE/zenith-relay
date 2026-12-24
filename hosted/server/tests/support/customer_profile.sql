@@ -7,7 +7,7 @@ DECLARE origin text; owner_id uuid:=gen_random_uuid(); provider uuid:=gen_random
     challenge bytea:=decode(repeat('77',32),'hex'); challenge_b bytea:=decode(repeat('88',32),'hex');
     recovered bytea:=decode(repeat('99',32),'hex'); recovery bytea:=decode(repeat('aa',32),'hex');
     sealed bytea:=decode(repeat('bb',64),'hex'); live uuid; sandbox uuid; deadline bigint;
-    space uuid; code uuid; invoice uuid; refund relay_hosted.payment_refunds; summary jsonb;
+    space uuid; invite_code uuid; invoice uuid; refund relay_hosted.payment_refunds; summary jsonb;
 BEGIN
     SELECT public_origin INTO STRICT origin FROM relay_hosted.installations;
     deadline:=floor(extract(epoch FROM clock_timestamp())*1000)::bigint+120000;
@@ -22,16 +22,17 @@ BEGIN
     UPDATE relay_hosted.service_control SET mode='qualification',revision=2,qualification_scope_ref=scope;
     ASSERT (SELECT result FROM relay_hosted.finish_customer_login(origin,provider,'https://identity.example','fixture',
         binding,inviter,2,deadline,session_a,instance,false))='signed_in', 'inviter enters customer scope';
+    SELECT c.code INTO STRICT invite_code FROM relay_hosted.customer_referral_codes c
+        JOIN relay_hosted.customer_sessions s ON s.workspace_id=c.workspace_id WHERE s.verifier=session_a;
     summary:=relay_hosted.read_customer_referrals(origin,provider,binding,session_a,500);
-    code:=(summary->>'code')::uuid;
-    ASSERT code IS NOT NULL;
-    ASSERT relay_hosted.read_customer_referrals(origin,provider,binding,session_a,500)->>'code'=code::text;
+    ASSERT summary->>'code'=invite_code::text AND summary->>'reward_bps'='500';
     ASSERT relay_hosted.read_customer_referrals(origin,provider,binding,session_a,0)->>'code' IS NULL;
     PERFORM relay_hosted.finish_customer_login(origin,provider,'https://identity.example','fixture',
-        binding,invited,2,deadline,session_b,instance,false,code,500);
+        binding,invited,2,deadline,session_b,instance,false,invite_code,500);
     SELECT workspace_id INTO STRICT space FROM relay_hosted.customer_sessions WHERE verifier=session_b;
+    ASSERT (SELECT c.code<>invite_code FROM relay_hosted.customer_referral_codes c WHERE c.workspace_id=space);
     PERFORM relay_hosted.finish_customer_login(origin,provider,'https://identity.example','fixture',
-        binding,invited,2,deadline,session_other,instance,false,code,1000);
+        binding,invited,2,deadline,session_other,instance,false,invite_code,1000);
     ASSERT (SELECT reward_bps FROM relay_hosted.customer_referrals WHERE invited_workspace_id=space)=500;
 
     ASSERT (SELECT login_method IS NULL FROM relay_hosted.customer_account_snapshot(origin,provider,binding,session_b));
@@ -62,23 +63,51 @@ BEGIN
     ASSERT relay_hosted.read_customer_referrals(origin,provider,binding,session_b,500)->>'invited'='0';
     ASSERT relay_hosted.read_customer_referrals(origin,provider,binding,challenge,500) IS NULL;
 
-    ASSERT NOT relay_hosted.customer_totp_status(origin,provider,binding,session_b);
-    ASSERT relay_hosted.prepare_customer_totp(origin,provider,binding,session_b,factor,sealed,recovery)='ready';
+    ASSERT (SELECT NOT enabled AND NOT can_unlink_without_code
+        FROM relay_hosted.customer_totp_status(origin,provider,binding,session_b));
+    INSERT INTO relay_hosted.customer_login_methods(realm,proof_digest,subject_digest,method)
+        VALUES(provider,inviter,inviter,'oidc'),(provider,invited,invited,'oidc');
+    ASSERT relay_hosted.prepare_customer_totp(origin,provider,binding,session_b,factor,sealed,recovery,
+        'oidc',inviter,2,deadline)='wrong_account';
+    ASSERT relay_hosted.prepare_customer_totp(origin,provider,binding,session_b,factor,sealed,recovery,
+        'oidc',invited,1,deadline)='expired';
+    ASSERT relay_hosted.prepare_customer_totp(origin,provider,binding,session_b,factor,sealed,recovery,
+        'oidc',invited,2,0)='expired';
+    ASSERT relay_hosted.prepare_customer_totp(origin,provider,binding,session_b,factor,sealed,recovery,
+        'oidc',invited,2,deadline)='ready';
     ASSERT (SELECT outcome FROM relay_hosted.claim_customer_totp_change(origin,provider,binding,session_b,true))='ready';
+    ASSERT NOT relay_hosted.apply_customer_totp_change(origin,provider,binding,session_b,factor,true,NULL,NULL);
     ASSERT relay_hosted.apply_customer_totp_change(origin,provider,binding,session_b,factor,true,20,NULL);
-    ASSERT relay_hosted.customer_totp_status(origin,provider,binding,session_b);
-    ASSERT relay_hosted.customer_totp_status(origin,provider,binding,session_other) IS NULL;
+    ASSERT (SELECT enabled AND NOT can_unlink_without_code
+        FROM relay_hosted.customer_totp_status(origin,provider,binding,session_b));
+    ASSERT NOT relay_hosted.apply_customer_totp_change(origin,provider,binding,session_b,NULL,false,NULL,NULL),
+        'a fresh primary-only login does not authorize unlinking';
+    ASSERT NOT EXISTS (SELECT FROM relay_hosted.customer_totp_status(origin,provider,binding,session_other));
     ASSERT (SELECT result FROM relay_hosted.complete_customer_proof(origin,provider,'https://identity.example','fixture',
-        binding,invited,'oidc',2,deadline,session_other,instance,false,NULL,0,challenge))='totp';
-    ASSERT relay_hosted.customer_totp_status(origin,provider,binding,session_other) IS NULL;
+        binding,invited,'oidc',2,deadline,session_other,instance,false,NULL,0,challenge,'email.fixture',NULL))='totp';
+    ASSERT NOT EXISTS (SELECT FROM relay_hosted.customer_totp_status(origin,provider,binding,session_other));
     ASSERT (SELECT outcome FROM relay_hosted.claim_customer_totp_login(origin,challenge,gen_random_uuid()))='expired';
     ASSERT (SELECT outcome FROM relay_hosted.claim_customer_totp_login(origin,challenge,instance))='ready';
     ASSERT NOT relay_hosted.complete_customer_totp_login(origin,challenge,instance,session_other,factor,20,NULL),
         'enrollment code cannot be reused';
     ASSERT relay_hosted.complete_customer_totp_login(origin,challenge,instance,session_other,factor,21,NULL);
     ASSERT NOT relay_hosted.complete_customer_totp_login(origin,challenge,instance,recovered,factor,22,NULL);
-    ASSERT relay_hosted.customer_totp_status(origin,provider,binding,session_other);
+    ASSERT (SELECT enabled AND can_unlink_without_code
+        FROM relay_hosted.customer_totp_status(origin,provider,binding,session_other));
+    ASSERT NOT relay_hosted.apply_customer_totp_change(origin,provider,binding,session_b,NULL,false,NULL,NULL),
+        'proof belongs to the exact session';
+    UPDATE relay_hosted.customer_sessions SET verified_totp_factor=gen_random_uuid() WHERE verifier=session_other;
+    ASSERT NOT relay_hosted.apply_customer_totp_change(origin,provider,binding,session_other,NULL,false,NULL,NULL),
+        'proof from a different authenticator cannot unlink the active one';
+    UPDATE relay_hosted.customer_sessions SET verified_totp_factor=factor,
+        verified_totp_at=clock_timestamp()-interval '5 minutes',last_seen_at=clock_timestamp()
+        WHERE verifier=session_other;
+    ASSERT (SELECT NOT can_unlink_without_code
+        FROM relay_hosted.customer_totp_status(origin,provider,binding,session_other));
+    ASSERT NOT relay_hosted.apply_customer_totp_change(origin,provider,binding,session_other,NULL,false,NULL,NULL),
+        'an active session and an earlier positive status do not extend proof freshness';
     ASSERT (SELECT login_method FROM relay_hosted.customer_account_snapshot(origin,provider,binding,session_other))='oidc';
+    ASSERT (SELECT email_name FROM relay_hosted.customer_account_snapshot(origin,provider,binding,session_other))='email.fixture';
     ASSERT (SELECT display_name FROM relay_hosted.customer_account_snapshot(origin,provider,binding,session_other))='Мария 李';
     ASSERT relay_hosted.set_customer_display_name(origin,provider,binding,session_other,NULL);
     ASSERT (SELECT display_name IS NULL FROM relay_hosted.customer_account_snapshot(origin,provider,binding,session_other));
@@ -86,6 +115,10 @@ BEGIN
         binding,invited,2,deadline,recovered,instance,false,NULL,0,challenge_b))='totp';
     ASSERT (SELECT outcome FROM relay_hosted.claim_customer_totp_login(origin,challenge_b,instance))='ready';
     ASSERT relay_hosted.complete_customer_totp_login(origin,challenge_b,instance,recovered,factor,NULL,recovery);
+    ASSERT (SELECT enabled AND NOT can_unlink_without_code
+        FROM relay_hosted.customer_totp_status(origin,provider,binding,recovered));
+    ASSERT NOT relay_hosted.apply_customer_totp_change(origin,provider,binding,recovered,NULL,false,NULL,NULL),
+        'recovery sign-in does not authorize a code-free unlink';
     ASSERT NOT relay_hosted.apply_customer_totp_change(origin,provider,binding,recovered,factor,false,NULL,recovery),
         'recovery code is single use';
     FOR i IN 1..7 LOOP
@@ -95,6 +128,10 @@ BEGIN
     UPDATE relay_hosted.customer_totp_budget SET reset_at=clock_timestamp()-interval '1 second';
     ASSERT (SELECT outcome FROM relay_hosted.claim_customer_totp_change(origin,provider,binding,recovered,false))='ready';
     ASSERT relay_hosted.apply_customer_totp_change(origin,provider,binding,recovered,factor,false,22,NULL);
-    ASSERT NOT relay_hosted.customer_totp_status(origin,provider,binding,recovered);
-    ASSERT relay_hosted.customer_totp_status(origin,provider,binding,session_other) IS NULL;
+    ASSERT (SELECT NOT enabled AND NOT can_unlink_without_code
+        FROM relay_hosted.customer_totp_status(origin,provider,binding,recovered));
+    ASSERT NOT EXISTS (SELECT FROM relay_hosted.customer_totp_status(origin,provider,binding,session_other));
+    UPDATE relay_hosted.customer_sessions SET last_seen_at=clock_timestamp()-interval '31 minutes' WHERE verifier=recovered;
+    ASSERT NOT EXISTS (SELECT FROM relay_hosted.customer_account_snapshot(origin,provider,binding,recovered));
+    ASSERT EXISTS (SELECT FROM relay_hosted.customer_account_snapshot(origin,provider,binding,session_a));
 END $$;

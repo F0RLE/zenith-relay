@@ -20,11 +20,31 @@ pub struct Cluster {
     pub temp: TempDir,
     bin: PathBuf,
     pub pg_port: u16,
+    #[cfg(feature = "statement-metrics-tests")]
+    pub measured_ports: Option<[u16; 3]>,
     pub password: String,
 }
 
 impl Cluster {
     pub fn new() -> Self {
+        let c = Self::initialize();
+        c.start();
+        c
+    }
+
+    #[cfg(feature = "statement-metrics-tests")]
+    #[allow(dead_code)] // Only request_selection measures SQL calls.
+    pub fn with_statement_metrics() -> Self {
+        let c = Self::initialize();
+        c.try_start_with_options(
+            "-c unix_socket_directories= -c shared_preload_libraries=pg_stat_statements \
+             -c pg_stat_statements.track=top",
+        )
+        .unwrap();
+        c
+    }
+
+    fn initialize() -> Self {
         let bin = operator_path(FixturePath::PostgresBin).unwrap();
         let c = Self::isolated(bin, Uuid::new_v4().simple().to_string());
         let pass = c.temp.path().join("init-secret");
@@ -51,7 +71,6 @@ impl Cluster {
             "initdb: {}",
             String::from_utf8_lossy(&init.stderr)
         );
-        c.start();
         c
     }
 
@@ -61,6 +80,8 @@ impl Cluster {
             temp,
             bin,
             pg_port: port(),
+            #[cfg(feature = "statement-metrics-tests")]
+            measured_ports: None,
             password,
         }
     }
@@ -124,16 +145,20 @@ impl Cluster {
     }
 
     pub fn start(&self) {
-        self.start_with_options("-c unix_socket_directories=");
+        self.try_start().unwrap();
+    }
+
+    pub fn try_start(&self) -> Result<(), String> {
+        self.try_start_with_options("-c unix_socket_directories=")
     }
 
     #[cfg(unix)]
     #[allow(dead_code)]
     pub fn start_with_configured_socket(&self) {
-        self.start_with_options("");
+        self.try_start_with_options("").unwrap();
     }
 
-    fn start_with_options(&self, options: &str) {
+    fn try_start_with_options(&self, options: &str) -> Result<(), String> {
         let started = self
             .control()
             .args([
@@ -148,8 +173,10 @@ impl Cluster {
             .stderr(Stdio::null())
             .status()
             .expect("pg_ctl start");
-        assert!(
-            started.success(),
+        if started.success() {
+            return Ok(());
+        }
+        Err(format!(
             "isolated PostgreSQL did not start: {}",
             fs::read_to_string(self.temp.path().join("pg.log"))
                 .unwrap_or_default()
@@ -157,7 +184,7 @@ impl Cluster {
                 .take(4096)
                 .flat_map(char::escape_default)
                 .collect::<String>()
-        );
+        ))
     }
 
     pub fn data(&self) -> PathBuf {
@@ -176,9 +203,17 @@ impl Cluster {
     }
 
     pub fn dsn(&self, role: &str) -> String {
+        let port = self.pg_port;
+        #[cfg(feature = "statement-metrics-tests")]
+        let port = match (self.measured_ports, role) {
+            (Some([worker, _, _]), "route_worker") => worker,
+            (Some([_, vault, _]), "route_vault") => vault,
+            (Some([_, _, report]), "report_reader") => report,
+            _ => port,
+        };
         format!(
             "postgresql://{role}:{}@127.0.0.1:{}/postgres?sslmode=disable",
-            self.password, self.pg_port
+            self.password, port
         )
     }
 

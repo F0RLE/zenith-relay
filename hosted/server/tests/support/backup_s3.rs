@@ -1,4 +1,5 @@
-use super::{Cluster, POINT, fixture_files, grants, path_text, pg_conf, private_file, quoted};
+use super::wal::{path_text, pg_conf, quoted};
+use super::{Cluster, POINT, fixture_files, grants, private_file};
 use crate::support::{Process, port};
 use fixture_files::{FixturePath, executable};
 use reqwest::{Certificate, Client};
@@ -340,7 +341,7 @@ impl Repository {
             path_text(&source.temp.path().join(WRITER_CONFIG)),
         );
         pg_conf(
-            source,
+            &source.data(),
             &format!(
                 "wal_level='replica'\narchive_mode='on'\narchive_command={}\nunix_socket_directories={}",
                 quoted(&push),

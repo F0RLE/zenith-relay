@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) struct Reader {
     pub pool: PgPool,
+    pub origin: String,
     pub provider: Uuid,
     pub tag: [u8; 32],
 }
@@ -23,6 +24,7 @@ impl Reader {
             .unwrap();
         Self {
             pool,
+            origin: f.origin.clone(),
             provider,
             tag,
         }
@@ -32,7 +34,7 @@ impl Reader {
         sqlx::query_scalar(
             "SELECT relay_hosted.read_usage_report($1,$2,$3,$4,NULL,NULL,NULL,$5,'page')",
         )
-        .bind(ORIGIN)
+        .bind(&self.origin)
         .bind(self.provider)
         .bind(&[0x11_u8; 32][..])
         .bind(self.tag.as_slice())
@@ -41,18 +43,79 @@ impl Reader {
         .await
         .unwrap()
     }
+
+    pub(super) async fn catalog(&self) -> Value {
+        sqlx::query_scalar("SELECT relay_hosted.customer_text_models($1,$2,$3,$4)")
+            .bind(&self.origin)
+            .bind(self.provider)
+            .bind(&[0x11_u8; 32][..])
+            .bind(self.tag.as_slice())
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    pub(super) async fn keys(&self, operation: Option<Uuid>, before: Option<Uuid>) -> Value {
+        sqlx::query_scalar("SELECT relay_hosted.read_customer_keys($1,$2,$3,$4,$5,$6)")
+            .bind(&self.origin)
+            .bind(self.provider)
+            .bind(&[0x11_u8; 32][..])
+            .bind(self.tag.as_slice())
+            .bind(operation)
+            .bind(before)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    pub(super) async fn key_models(&self) -> Value {
+        sqlx::query_scalar("SELECT relay_hosted.read_customer_key_models($1,$2,$3,$4)")
+            .bind(&self.origin)
+            .bind(self.provider)
+            .bind(&[0x11_u8; 32][..])
+            .bind(self.tag.as_slice())
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    pub(super) async fn change_key_models<'e>(
+        &self,
+        db: impl PgExecutor<'e>,
+        key: Uuid,
+        revision: i64,
+        models: Option<&[&str]>,
+    ) -> (String, Option<Value>) {
+        sqlx::query_as(
+            "SELECT * FROM relay_hosted.change_customer_key_models($1,$2,$3,$4,$5,$6,$7)",
+        )
+        .bind(&self.origin)
+        .bind(self.provider)
+        .bind(&[0x11_u8; 32][..])
+        .bind(self.tag.as_slice())
+        .bind(key)
+        .bind(revision)
+        .bind(models)
+        .fetch_one(db)
+        .await
+        .unwrap()
+    }
 }
 
 pub(super) async fn setup_reader(f: &Fixture) {
-    f._cluster.create_logins(&f.admin, &["report_reader"]).await;
+    install_reader(&f._cluster, &f.admin).await;
+}
+
+pub(super) async fn install_reader(cluster: &Cluster, admin: &PgPool) {
+    cluster.create_logins(admin, &["report_reader"]).await;
     sqlx::raw_sql(
         "GRANT USAGE ON SCHEMA relay_hosted TO report_reader;
          GRANT SELECT ON relay_hosted.closed_installation,relay_hosted._sqlx_migrations TO report_reader;",
-    ).execute(&f.admin).await.unwrap();
+    ).execute(admin).await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(
         include_str!("../../runtime-grants.sql").replace(":\"runtime_role\"", "report_reader"),
     ))
-    .execute(&f.admin)
+    .execute(admin)
     .await
     .unwrap();
 }

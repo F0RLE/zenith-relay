@@ -34,9 +34,7 @@ pub fn operator_path(selection: FixturePath) -> Option<PathBuf> {
         FixturePath::WebDist => "RELAY_HOSTED_TEST_WEB",
     };
     let path = match std::env::var_os(variable) {
-        Some(value) if matches!(selection, FixturePath::WebDist) && value == "1" => {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/dist")
-        }
+        Some(value) if matches!(selection, FixturePath::WebDist) && value == "1" => default_dist(),
         Some(value) => {
             let path = PathBuf::from(value);
             assert!(
@@ -45,10 +43,19 @@ pub fn operator_path(selection: FixturePath) -> Option<PathBuf> {
             );
             path
         }
-        None if matches!(selection, FixturePath::Bundle) => return None,
+        None if matches!(selection, FixturePath::Bundle | FixturePath::WebDist) => return None,
         None => panic!("set {variable}"),
     };
     Some(path)
+}
+
+fn default_dist() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/dist")
+}
+
+#[allow(dead_code)]
+pub fn browser_dist() -> PathBuf {
+    operator_path(FixturePath::WebDist).unwrap_or_else(default_dist)
 }
 
 #[allow(dead_code)]

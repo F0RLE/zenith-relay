@@ -161,8 +161,8 @@ async fn owner_observations_are_scoped_grouped_bounded_and_independent() {
     ] {
         assert_eq!(job(&runtime, name).await["state"], "succeeded", "{name}");
     }
-    let mut reconcile = Reconciliation::default();
-    assert_eq!(reconcile.run(&worker).await.unwrap(), 0);
+    let mut reconcile = Reconciliation::new(&worker);
+    assert_eq!(reconcile.run().await.unwrap(), 0);
     assert_eq!(
         job(&runtime, "request_reconciliation").await["state"],
         "succeeded"
@@ -171,11 +171,11 @@ async fn owner_observations_are_scoped_grouped_bounded_and_independent() {
 
     sql(
         &admin,
-        "REVOKE EXECUTE ON FUNCTION relay_hosted.due_text() FROM fixture_inference",
+        "REVOKE EXECUTE ON FUNCTION relay_hosted.claim_text_recovery() FROM fixture_inference",
     )
     .await;
     for _ in 0..2 {
-        let error = reconcile.run(&worker).await.unwrap_err();
+        let error = reconcile.run().await.unwrap_err();
         assert_eq!(
             error.as_database_error().unwrap().code().as_deref(),
             Some("42501")
@@ -192,15 +192,15 @@ async fn owner_observations_are_scoped_grouped_bounded_and_independent() {
 
     sql(
         &admin,
-        "GRANT EXECUTE ON FUNCTION relay_hosted.due_text() TO fixture_inference;
+        "GRANT EXECUTE ON FUNCTION relay_hosted.claim_text_recovery() TO fixture_inference;
          REVOKE EXECUTE ON FUNCTION relay_hosted.observe_reconciliation(boolean,boolean) FROM fixture_inference;",
     ).await;
     // A missing optional sink grant neither prevents startup nor changes a pass.
     inference::check_worker(&worker, ORIGIN).await.unwrap();
-    assert_eq!(reconcile.run(&worker).await.unwrap(), 0);
+    assert_eq!(reconcile.run().await.unwrap(), 0);
     assert_eq!(events(&runtime, None).await, failed);
     sql(&admin, "GRANT EXECUTE ON FUNCTION relay_hosted.observe_reconciliation(boolean,boolean) TO fixture_inference").await;
-    assert_eq!(reconcile.run(&worker).await.unwrap(), 0);
+    assert_eq!(reconcile.run().await.unwrap(), 0);
     let recovered = events(&runtime, None).await;
     assert_eq!(recovered["items"][0]["code"], "job_recovered");
     assert_eq!(recovered["items"][1], failed["items"][0]);
@@ -224,10 +224,7 @@ async fn owner_observations_are_scoped_grouped_bounded_and_independent() {
     let reconnected = db::connect(&config, &c.dsn("fixture_inference"))
         .await
         .unwrap();
-    assert_eq!(
-        Reconciliation::default().run(&reconnected).await.unwrap(),
-        0
-    );
+    assert_eq!(Reconciliation::new(&reconnected).run().await.unwrap(), 0);
     assert_eq!(events(&runtime, None).await, recovered);
 
     sql(

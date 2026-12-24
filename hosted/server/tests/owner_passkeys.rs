@@ -2,19 +2,20 @@ mod support;
 
 use ring::rand::{SecureRandom, SystemRandom};
 use sqlx::PgPool;
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-    process::Command,
-    time::Duration,
-};
+use std::{fs, io::Write, path::Path, process::Command, time::Duration};
 use support::{Cluster, Process, fixture_files::setup_code, ready};
 use uuid::Uuid;
 use zenith_relay_hosted::db;
 
 const RUNTIME: &str = "fixture_runtime";
 const SETUP: &str = "fixture_setup";
+
+#[cfg(feature = "local-account-workspace")]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL, built web assets and Chromium"]
+async fn local_accounts_import_and_sign_in_use_the_real_hosted_workspace() {
+    journey("local-accounts", false).await;
+}
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL, built web assets and Chromium"]
@@ -88,15 +89,29 @@ async fn journey(mode: &str, totp: bool) -> (Cluster, PgPool) {
     let cluster = Cluster::new();
     let admin = PgPool::connect(&cluster.dsn("fixture_boot")).await.unwrap();
     cluster.create_logins(&admin, &[SETUP, RUNTIME]).await;
-    let port = support::port();
-    let origin = format!("http://localhost:{port}");
+    let bind = support::port();
+    let local_accounts = mode == "local-accounts";
+    let edge_port = local_accounts.then(|| {
+        std::iter::repeat_with(support::port)
+            .find(|port| *port != bind)
+            .unwrap()
+    });
+    let origin = match edge_port {
+        Some(port) => format!("https://localhost:{port}"),
+        None => format!("http://localhost:{bind}"),
+    };
     let cfg = cluster.temp.path().join("server.toml");
     fs::write(
         &cfg,
-        include_str!("../config.example.toml").replace("1443", &port.to_string()),
+        include_str!("../config.example.toml")
+            .replace("http://localhost:1443", &origin)
+            .replace("127.0.0.1:1443", &format!("127.0.0.1:{bind}")),
     )
     .unwrap();
     db::migrate(&admin, &origin).await.unwrap();
+    if local_accounts {
+        db::enable_runtime_workspace(&admin, &origin).await.unwrap();
+    }
     sqlx::raw_sql(
         "GRANT USAGE ON SCHEMA relay_hosted TO fixture_runtime,fixture_setup;
          GRANT SELECT ON relay_hosted.closed_installation,relay_hosted._sqlx_migrations TO fixture_runtime,fixture_setup;
@@ -121,10 +136,7 @@ async fn journey(mode: &str, totp: bool) -> (Cluster, PgPool) {
     ).fetch_one(&admin).await.unwrap());
 
     let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let dist = std::env::var_os("RELAY_HOSTED_TEST_WEB")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| web.join("dist"));
+    let dist = support::fixture_files::browser_dist();
     let setup_dir = tempfile::tempdir_in(cluster.temp.path()).unwrap();
     let exchange = tempfile::tempdir_in(cluster.temp.path()).unwrap();
     #[cfg(unix)]
@@ -132,11 +144,48 @@ async fn journey(mode: &str, totp: bool) -> (Cluster, PgPool) {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(setup_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let http = reqwest::Client::builder()
+    let mut http = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(3))
-        .build()
+        .timeout(Duration::from_secs(3));
+    let tls = edge_port.map(|port| {
+        let cert = cluster.temp.path().join("edge.pem");
+        let key = cluster.temp.path().join("edge-key.pem");
+        support::fixture_files::self_signed_server_certificate("localhost", &cert, &key);
+        let edge = Process(
+            Command::new("bun")
+                .current_dir(&web)
+                .arg("tests/integration/source-copy-edge.mjs")
+                .args([port.to_string(), bind.to_string(), "-".into()])
+                .arg(&cert)
+                .arg(&key)
+                .spawn()
+                .unwrap(),
+        );
+        (cert, edge)
+    });
+    if let Some((cert, _)) = &tls {
+        let cert = reqwest::Certificate::from_pem(&fs::read(cert).unwrap()).unwrap();
+        http = http.https_only(true).tls_certs_only([cert]);
+    }
+    let http = http.build().unwrap();
+    let accounts = local_accounts.then(support::fixture_files::private_root);
+    #[cfg(feature = "local-account-workspace")]
+    if local_accounts {
+        use zenith_relay_vault_envelope::account_bundle::{SecretString, encrypt};
+        let bundle = br#"{"format":"zenith","version":1,"accounts":[{
+            "provider":"openai","name":"Protected fixture","oauth_client_kind":"siwc",
+            "auth":{"type":"oauth","accessToken":"synthetic-protected-access"},
+            "identity":{"email":"protected-notes@example.test"},
+            "phone":"+12025550187","password":"synthetic-protected-note","2fa":"GEZDGNBVGY3TQOJQ",
+            "siwc":{"issuer":"https://auth.openai.com","subject":"fixture-protected",
+            "clientId":"oaiapp_fixture","hostId":"fixture-host","scopes":[]}
+        }]}"#;
+        fs::write(
+            exchange.path().join("accounts.json.age"),
+            encrypt(bundle, SecretString::from("fixture-file-password")).unwrap(),
+        )
         .unwrap();
+    }
     let mut setup = Process(
         cluster
             .cli(SETUP, &cfg)
@@ -148,23 +197,26 @@ async fn journey(mode: &str, totp: bool) -> (Cluster, PgPool) {
             .unwrap(),
     );
     ready(&mut setup, &http, &format!("{origin}/setup/owner")).await;
-    let mut browser = Process(
-        Command::new("bun")
-            .current_dir(&web)
-            .args(["tests/owner-passkey.mjs", &origin])
-            .arg(setup_code(setup_dir.path()))
-            .arg(mode)
-            .arg(exchange.path())
-            .spawn()
-            .unwrap(),
-    );
+    let mut browser = Command::new("bun");
+    browser
+        .current_dir(&web)
+        .args(["tests/integration/owner-passkey.mjs", &origin])
+        .arg(setup_code(setup_dir.path()))
+        .arg(mode)
+        .arg(exchange.path());
+    if let Some((cert, _)) = &tls {
+        browser
+            .env("RELAY_TEST_EDGE_CERT", cert)
+            .env("NODE_EXTRA_CA_CERTS", cert);
+    }
+    let mut browser = Process(browser.spawn().unwrap());
     await_exit(&mut setup, 30).await;
     let mut key = tempfile::NamedTempFile::new_in(cluster.temp.path()).unwrap();
     let mut key_bytes = zeroize::Zeroizing::new([0_u8; 32]);
     SystemRandom::new().fill(key_bytes.as_mut()).unwrap();
     key.write_all(key_bytes.as_ref()).unwrap();
     drop(key_bytes);
-    let serve = |use_key: bool| {
+    let serve = |use_key: bool, google_secret: Option<&Path>| {
         let mut cmd = cluster.cli(RUNTIME, &cfg);
         cmd.args(["serve", "--web-dist"]).arg(&dist);
         let variable = "ZENITH_RELAY_HOSTED_OWNER_TOTP_KEY_FILE";
@@ -173,11 +225,62 @@ async fn journey(mode: &str, totp: bool) -> (Cluster, PgPool) {
         } else {
             cmd.env_remove(variable);
         }
+        let accounts_dir = "RELAY_HOSTED_LOCAL_ACCOUNTS_DIR";
+        let browser_key = "ZENITH_RELAY_HOSTED_BROWSER_KEY_FILE";
+        if let Some(accounts) = &accounts {
+            cmd.env(accounts_dir, accounts.path())
+                .env(browser_key, key.path())
+                .env("ZENITH_RELAY_HOSTED_DIGEST_KEY_FILE", key.path());
+        } else {
+            cmd.env_remove(accounts_dir).env_remove(browser_key);
+        }
+        let google_secret_file = "ZENITH_RELAY_HOSTED_CUSTOMER_GOOGLE_SECRET_FILE";
+        if let Some(path) = google_secret {
+            cmd.env(google_secret_file, path);
+        } else {
+            cmd.env_remove(google_secret_file);
+        }
         Process(cmd.spawn().unwrap())
     };
     let config = format!("{origin}/api/hosted/v1/public/config");
-    let mut server = serve(totp);
+    let mut server = serve(totp, None);
     ready(&mut server, &http, &config).await;
+    if local_accounts {
+        checkpoint(&mut browser, exchange.path(), "local-owner-signed-in").await;
+        assert_local_api(&admin, false).await;
+        let pool_models = format!("{origin}/api/hosted/v1/local-pool/v1/models");
+        let pool_key = zeroize::Zeroizing::new(
+            fs::read_to_string(accounts.as_ref().unwrap().path().join("pool.key")).unwrap(),
+        );
+        assert_eq!(
+            http.get(&pool_models).send().await.unwrap().status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+        );
+        assert_eq!(
+            http.get(&pool_models)
+                .bearer_auth("synthetic-customer-key")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+        );
+        drop(server);
+        server = serve(false, None);
+        ready(&mut server, &http, &config).await;
+        let models = http
+            .get(&pool_models)
+            .bearer_auth(pool_key.as_str())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(models.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            models.json::<serde_json::Value>().await.unwrap()["data"],
+            serde_json::json!([]),
+        );
+        fs::write(exchange.path().join("local-owner-restarted"), []).unwrap();
+    }
     if totp {
         checkpoint(&mut browser, exchange.path(), "totp-enabled").await;
         let saved: (i32, i64) = sqlx::query_as(
@@ -191,12 +294,12 @@ async fn journey(mode: &str, totp: bool) -> (Cluster, PgPool) {
         reject_stale_totp_completion(&admin).await;
 
         drop(server);
-        server = serve(false);
+        server = serve(false, None);
         ready(&mut server, &http, &config).await;
         fs::write(exchange.path().join("totp-key-missing"), []).unwrap();
         checkpoint(&mut browser, exchange.path(), "totp-key-denied").await;
         drop(server);
-        server = serve(true);
+        server = serve(true, None);
         ready(&mut server, &http, &config).await;
         fs::write(exchange.path().join("totp-key-restored"), []).unwrap();
 
@@ -211,7 +314,7 @@ async fn journey(mode: &str, totp: bool) -> (Cluster, PgPool) {
             10,
         );
         drop(server);
-        server = serve(true);
+        server = serve(true, None);
         ready(&mut server, &http, &config).await;
         fs::write(exchange.path().join("totp-rate-restarted"), []).unwrap();
         checkpoint(&mut browser, exchange.path(), "totp-rate-denied").await;
@@ -237,8 +340,89 @@ async fn journey(mode: &str, totp: bool) -> (Cluster, PgPool) {
         fs::write(exchange.path().join("recent-approval-aged"), []).unwrap();
     }
     await_exit(&mut browser, if totp { 80 } else { 50 }).await;
+    if local_accounts {
+        assert_local_api(&admin, true).await;
+        drop(server);
+        let provider = Uuid::new_v4();
+        let issuer = "https://identity.example.test";
+        let google_client = "fixture-local.apps.googleusercontent.com";
+        let mut google_secret = tempfile::NamedTempFile::new_in(cluster.temp.path()).unwrap();
+        google_secret
+            .write_all(b"synthetic-local-google-secret")
+            .unwrap();
+        let mut settings = fs::OpenOptions::new().append(true).open(&cfg).unwrap();
+        write!(
+            settings,
+            "\n[customer_oidc]\nid=\"{provider}\"\nissuer=\"{issuer}\"\nclient_id=\"fixture\"\n\
+              authorization_endpoint=\"{issuer}/authorize\"\ntoken_endpoint=\"{issuer}/token\"\njwks_uri=\"{issuer}/keys\"\n\
+              [customer_federation]\nid=\"{provider}\"\n[customer_federation.google]\nclient_id=\"{google_client}\"\n"
+        )
+        .unwrap();
+        drop(settings);
+        server = serve(false, Some(google_secret.path()));
+        ready(&mut server, &http, &config).await;
+        let data = http
+            .get(&config)
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            data["data"]["login_methods"],
+            serde_json::json!(["google", provider]),
+        );
+        assert_eq!(data["data"]["registration_open"], true);
+        assert!(data["data"].get("local_cabinet").is_none());
+        let auth = format!("{origin}/api/hosted/v1/auth/customer/google");
+        let begin = http
+            .post(format!("{auth}/begin"))
+            .header(reqwest::header::ORIGIN, &origin)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        let destination =
+            url::Url::parse(begin["data"]["authorization_url"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            destination.origin().ascii_serialization(),
+            "https://accounts.google.com"
+        );
+        assert_eq!(destination.path(), "/o/oauth2/v2/auth");
+        let query: std::collections::HashMap<_, _> =
+            destination.query_pairs().into_owned().collect();
+        assert_eq!(query["redirect_uri"], format!("{auth}/callback"));
+        assert_eq!(query["client_id"], google_client);
+        let saved: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM relay_hosted.workspaces),
+                (SELECT count(*) FROM relay_hosted.customer_keys),
+                (SELECT count(*) FROM relay_hosted.configuration_revisions WHERE provider_id IS NOT NULL)",
+        )
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+        assert_eq!(saved, (1, 1, 0));
+    }
     drop(server);
     (cluster, admin)
+}
+
+async fn assert_local_api(db: &PgPool, enabled: bool) {
+    let state: (bool, bool, String, i64) = sqlx::query_as(
+        "SELECT s.customer_api_enabled,relay_hosted.qualified_key_workspace(i.public_origin,k.id,k.verifier) IS NOT NULL,
+            s.mode,(SELECT count(*) FROM relay_hosted.workspaces)
+         FROM relay_hosted.service_control s JOIN relay_hosted.installations i ON i.id=s.installation_id
+         CROSS JOIN relay_hosted.customer_keys k WHERE k.label='Local cabinet fixture'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(state, (enabled, enabled, "qualification".into(), 1));
 }
 
 async fn reject_mismatched_approvals(db: &PgPool) {
@@ -271,8 +455,19 @@ async fn reject_mismatched_approvals(db: &PgPool) {
     .unwrap();
     assert_eq!(issued, "issued");
 
+    let payout: Uuid = sqlx::query_scalar(
+        "WITH person AS (INSERT INTO relay_hosted.users (id) VALUES (gen_random_uuid()) RETURNING id),
+         space AS (INSERT INTO relay_hosted.workspaces (owner_user_id) SELECT id FROM person RETURNING id)
+         INSERT INTO relay_hosted.referral_payouts
+            (workspace_id,operation_id,method,wallet_terms,amount_micro_usd,fee_micro_usd,requested_at,due_at,state)
+         SELECT id,gen_random_uuid(),'usdt-tron','{}',50000000,3000000,now()-interval '2 days',
+            now()-interval '1 day','processing' FROM space RETURNING id",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
     let result: String = sqlx::query_scalar(
-        "SELECT relay_hosted.change_owner_referrals($1,$2,$3,'method',NULL,'card',0,NULL,
+        "SELECT relay_hosted.change_owner_referrals($1,$2,$3,'paid',$6,NULL,'fixture-transfer-reference',
             uuid_send($4),NULL,NULL,NULL,NULL,$5)",
     )
     .bind(&origin)
@@ -280,6 +475,7 @@ async fn reject_mismatched_approvals(db: &PgPool) {
     .bind(operation)
     .bind(approval)
     .bind(deadline)
+    .bind(payout)
     .fetch_one(&mut *tx)
     .await
     .unwrap();

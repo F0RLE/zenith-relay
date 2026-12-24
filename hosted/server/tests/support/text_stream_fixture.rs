@@ -1,14 +1,11 @@
 use super::*;
 use axum::body::{Body, Bytes};
 use std::io;
-use tokio::{
-    sync::mpsc,
-    time::{sleep, timeout},
-};
+use tokio::{sync::mpsc, time::timeout};
 use tokio_stream::wrappers::ReceiverStream;
 
 const RESPONSE_ID: &str = "resp_fixture";
-const DELTA: &str = "OK ✓";
+pub(super) const DELTA: &str = "OK ✓";
 pub(super) const PRIVATE_ERROR: &str = "fixture-private-upstream-error";
 
 pub(super) struct StreamReply {
@@ -89,16 +86,31 @@ pub(super) fn event(kind: &str, number: u64, fields: Value) -> Bytes {
 }
 
 pub(super) fn response_event(status: &str, sequence: u64, usage: Value) -> Bytes {
-    text_response_event(status, sequence, usage, DELTA)
+    text_response_event(MODEL, status, sequence, usage, DELTA)
+}
+
+pub(super) fn completed_stream(model: &str, counts: Value) -> Vec<u8> {
+    [
+        text_response_event(model, "in_progress", 0, Value::Null, DELTA),
+        delta(1),
+        text_response_event(model, "completed", 2, counts, DELTA),
+    ]
+    .concat()
 }
 
 pub(super) fn measured_terminal() -> Bytes {
     let mut counts = usage(1000, 100, 20);
     counts["output_tokens_details"] = json!({"reasoning_tokens":5});
-    text_response_event("completed", 3, counts, &DELTA.repeat(2))
+    text_response_event(MODEL, "completed", 3, counts, &DELTA.repeat(2))
 }
 
-fn text_response_event(status: &str, sequence: u64, usage: Value, text: &str) -> Bytes {
+pub(super) fn text_response_event(
+    model: &str,
+    status: &str,
+    sequence: u64,
+    usage: Value,
+    text: &str,
+) -> Bytes {
     let kind = if sequence == 0 { "created" } else { status };
     let output = if matches!(status, "completed" | "incomplete") {
         json!([{"id":"msg_fixture","type":"message","role":"assistant","status":status,
@@ -112,7 +124,7 @@ fn text_response_event(status: &str, sequence: u64, usage: Value, text: &str) ->
     event(
         &format!("response.{kind}"),
         sequence,
-        json!({"response":{"object":"response","id":RESPONSE_ID,"model":MODEL,"status":status,
+        json!({"response":{"object":"response","id":RESPONSE_ID,"model":model,"status":status,
             "output":output,"usage":usage,"error":error,"incomplete_details":incomplete}}),
     )
 }
@@ -159,7 +171,11 @@ pub(super) async fn check(
 }
 
 pub(super) async fn qualify(f: &Fixture, q: &PgPool, source: &Source) -> Uuid {
-    let wire = StreamWriter::arm(source, "text/event-stream; charset=utf-8");
+    qualify_via(f, q, source, source).await
+}
+
+pub(super) async fn qualify_via(f: &Fixture, q: &PgPool, source: &Source, peer: &Source) -> Uuid {
+    let wire = StreamWriter::arm(peer, "text/event-stream; charset=utf-8");
     wire.write(response_event("in_progress", 0, Value::Null));
     wire.write(delta(1));
     wire.write(response_event("completed", 2, usage(9, 2, 2)));
@@ -209,35 +225,5 @@ pub(super) async fn duplicate(f: &Fixture, op: &str, request: Uuid, code: &str) 
 }
 
 pub(super) async fn wait_for_diagnostic(f: &Fixture, rid: Uuid, code: &str) {
-    wait_for_diagnostic_link(f, rid, code, true).await;
-}
-
-pub(super) async fn wait_for_unclaimed_diagnostic(f: &Fixture, rid: Uuid, code: &str) {
-    wait_for_diagnostic_link(f, rid, code, false).await;
-}
-
-async fn wait_for_diagnostic_link(f: &Fixture, rid: Uuid, code: &str, claimed: bool) {
-    timeout(Duration::from_secs(3), async {
-        loop {
-            let matches: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM relay_hosted.request_diagnostics d
-                 JOIN relay_hosted.text_requests r ON r.id=d.request_id
-                 WHERE r.id=$1 AND d.code=$2
-                   AND d.attempt_id IS NOT DISTINCT FROM CASE WHEN $3 THEN r.attempt_id END",
-            )
-            .bind(rid)
-            .bind(code)
-            .bind(claimed)
-            .fetch_one(&f.admin)
-            .await
-            .unwrap();
-            if matches > 0 {
-                assert_eq!(matches, 1);
-                break;
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("did not retain {code}"));
+    worker_metrics_cases::check_diagnostic(f, &f.server.url, rid, code, true).await;
 }

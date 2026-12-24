@@ -6,6 +6,8 @@ mod support;
 mod s3;
 #[path = "support/vault_seed.rs"]
 mod vault_seed;
+#[path = "support/wal.rs"]
+mod wal;
 
 use sqlx::PgPool;
 use std::{
@@ -39,13 +41,7 @@ impl Archive {
         match self {
             Self::Files(archive) => {
                 source.stop();
-                pg_conf(
-                    source,
-                    &format!(
-                        "wal_level='replica'\narchive_mode='on'\narchive_library='basic_archive'\nbasic_archive.archive_directory={}",
-                        quoted(&path_text(archive.path()))
-                    ),
-                );
+                wal::archive(&source.data(), archive.path());
                 source.start();
             }
             #[cfg(unix)]
@@ -89,36 +85,6 @@ fn private_file(path: &Path, bytes: &[u8]) {
         options.mode(0o600);
     }
     options.open(path).unwrap().write_all(bytes).unwrap();
-}
-
-fn pg_conf(cluster: &Cluster, block: &str) {
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(cluster.data().join("postgresql.auto.conf"))
-        .unwrap();
-    writeln!(file, "\n{block}").unwrap();
-}
-
-fn quoted(value: &str) -> String {
-    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
-}
-
-fn path_text(path: &Path) -> String {
-    let value = path.to_str().unwrap().replace('\\', "/");
-    assert!(!value.contains(['%', '!', '\r', '\n', '"', '\'']));
-    value
-}
-
-fn restore_command(archive: &Path) -> String {
-    let archive = path_text(archive);
-    #[cfg(unix)]
-    return format!("cp -- '{archive}/%f' '%p'");
-    #[cfg(windows)]
-    return format!(
-        "powershell.exe -NoProfile -NonInteractive -Command \
-         \"try {{ [IO.File]::Copy('{archive}/%f','%p',$true) }} catch {{ exit 1 }}\""
-    );
 }
 
 fn slot_path(cluster: &Cluster, filename: &str) -> PathBuf {
@@ -474,15 +440,7 @@ async fn recover(#[allow(unused_mut)] mut archive: Archive) {
     let recovery_started = Instant::now();
     match &archive {
         Archive::Files(archive) => {
-            pg_conf(
-                &restored,
-                &format!(
-                    "restore_command={}\nrecovery_target_name='{POINT}'\n\
-                     recovery_target_action='promote'\nrecovery_target_timeline='current'",
-                    quoted(&restore_command(archive.path()))
-                ),
-            );
-            private_file(&restored.data().join("recovery.signal"), b"");
+            wal::replay(&restored.data(), archive.path(), POINT);
         }
         #[cfg(unix)]
         Archive::S3(repo) => {
@@ -490,24 +448,9 @@ async fn recover(#[allow(unused_mut)] mut archive: Archive) {
                 .await;
         }
     }
-    pg_conf(
-        &restored,
-        "archive_mode='off'\narchive_library=''\narchive_command=''\nhot_standby=off",
-    );
+    wal::isolate(&restored.data());
     restored.start();
-    let admin = PgPool::connect(&restored.dsn("fixture_boot"))
-        .await
-        .expect("connect to the recovered PostgreSQL fixture");
-    assert!(
-        sqlx::query_scalar::<_, bool>(
-            "SELECT NOT pg_is_in_recovery() AND pg_last_wal_replay_lsn() = $1::pg_lsn",
-        )
-        .bind(&point_lsn)
-        .fetch_one(&admin)
-        .await
-        .unwrap(),
-        "replay must end at the named restore point"
-    );
+    let admin = wal::connect_at_point(&restored.dsn("fixture_boot"), &point_lsn).await;
     assert_eq!(slot_revision(&admin, id).await, 2);
     assert_eq!(slot_revision(&admin, another_id).await, 1);
     assert_eq!(frame_count(&admin).await, 4);

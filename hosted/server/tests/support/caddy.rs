@@ -57,7 +57,6 @@ impl Edge {
         transfers: Option<u16>,
         websocket: bool,
     ) -> Self {
-        let origin = origin(&port);
         let addr = port.local_addr().unwrap();
         let binary = executable(FixturePath::Caddy);
         let config = bundle().map_or_else(
@@ -66,8 +65,6 @@ impl Edge {
         );
         let root = fixture_files::private_root();
         let state = root.path().join("edge state");
-        let ca = state.join("pki/authorities/local/root.crt");
-        let log = root.path().join("caddy.log");
         let mut cmd = Command::new(binary);
         cmd.current_dir(root.path())
             .args(["run", "--adapter", "caddyfile", "--config"])
@@ -78,10 +75,7 @@ impl Edge {
             .env_remove("RELAY_EDGE_TEXT_ROUTES")
             .env_remove("RELAY_EDGE_TEXT_WEBSOCKET_ROUTES")
             .env_remove("RELAY_EDGE_TEXT_BALANCING")
-            .env_remove("RELAY_EDGE_TRANSFER_ROUTES")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(fs::File::create(&log).unwrap());
+            .env_remove("RELAY_EDGE_TRANSFER_ROUTES");
         if let Some(port) = text {
             cmd.env("RELAY_EDGE_TEXT_ROUTES", "relay_text")
                 .env("RELAY_EDGE_TEXT_PORT", port.to_string());
@@ -97,6 +91,24 @@ impl Edge {
             cmd.env("RELAY_EDGE_TRANSFER_ROUTES", "relay_transfers")
                 .env("RELAY_EDGE_TRANSFER_PORT", port.to_string());
         }
+        Self::launch(port, "localhost", root, cmd).await
+    }
+
+    pub(super) async fn launch(
+        port: PortReservation,
+        host: &str,
+        root: tempfile::TempDir,
+        mut cmd: Command,
+    ) -> Self {
+        let addr = port.local_addr().unwrap();
+        let origin = format!("https://{host}:{}", addr.port());
+        let ca = root
+            .path()
+            .join("edge state/pki/authorities/local/root.crt");
+        let log = root.path().join("caddy.log");
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log).unwrap());
         drop(port);
         let mut child = Process(cmd.spawn().expect("start the local Caddy edge"));
         let (http1, http2) = timeout(Duration::from_secs(12), async {
@@ -107,10 +119,13 @@ impl Edge {
                 if let Ok(bytes) = fs::read(&ca)
                     && let Ok(root_pem) = Certificate::from_pem(&bytes)
                 {
-                    let h1 = client(addr, root_pem.clone()).http1_only().build().unwrap();
+                    let h1 = client(host, addr, root_pem.clone())
+                        .http1_only()
+                        .build()
+                        .unwrap();
                     if let Ok(response) = h1.get(format!("{origin}/__edge_fixture")).send().await {
                         assert_eq!(response.status(), 404);
-                        break (h1, client(addr, root_pem).build().unwrap());
+                        break (h1, client(host, addr, root_pem).build().unwrap());
                     }
                 }
                 sleep(Duration::from_millis(40)).await;
@@ -139,9 +154,9 @@ impl Edge {
     }
 }
 
-fn client(addr: SocketAddr, certificate: Certificate) -> reqwest::ClientBuilder {
+fn client(host: &str, addr: SocketAddr, certificate: Certificate) -> reqwest::ClientBuilder {
     Client::builder()
-        .resolve("localhost", addr)
+        .resolve(host, addr)
         .no_proxy()
         .https_only(true)
         .tls_certs_only([certificate])

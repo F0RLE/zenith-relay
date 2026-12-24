@@ -14,10 +14,11 @@ pub async fn check(
 ) {
     let mut tx = db.begin().await.unwrap();
     let offer = Uuid::new_v4();
+    // Keep both purchase revisions (8/2/10 and 16/3/13) eligible for dispatch.
     sqlx::query("INSERT INTO relay_hosted.text_offers(id,inventory_id,scope_id,source_id,provider_revision,base_url,model,revision,
         max_input_bytes,max_output_tokens,tokens_per_byte,overhead_tokens,input_rate,cached_rate,output_rate,close_after_s)
         SELECT $1,inventory_id,scope_id,source_id,provider_revision,base_url,model,revision+1,max_input_bytes,max_output_tokens,
-        1,0,1.25,0.5,2.125,65 FROM relay_hosted.text_offers WHERE id=$2")
+        1,0,16.25,3.5,13.125,65 FROM relay_hosted.text_offers WHERE id=$2")
         .bind(offer).bind(previous).execute(&mut *tx).await.unwrap();
     sqlx::query("UPDATE relay_hosted.text_model_rules SET last_offer=$1 WHERE last_offer=$2")
         .bind(offer)
@@ -32,18 +33,39 @@ pub async fn check(
         "SELECT result,rid,attempt,held FROM relay_hosted.reserve_text($1,$2,$3,$4,NULL,$5,$5,'fixture-text',4,3)")
         .bind(origin).bind(offer).bind(key).bind(proof.as_ref()).bind(seal)
     };
-    for case in ["partial", "final", "excess"] {
+    let raise_price = async |conn: &mut sqlx::PgConnection| {
+        let result = sqlx::query(
+            "WITH price AS (
+                INSERT INTO relay_hosted.text_purchase_rates(item,revision,input_rate,cached_rate,output_rate)
+                SELECT id,purchase_revision+1,16,3,13 FROM relay_hosted.text_model_rules WHERE last_offer=$1
+                RETURNING item,revision
+             ) UPDATE relay_hosted.text_model_rules r SET purchase_revision=p.revision FROM price p WHERE r.id=p.item",
+        )
+        .bind(offer)
+        .execute(conn)
+        .await
+        .unwrap();
+        assert_eq!(result.rows_affected(), 1);
+    };
+    for case in ["repriced", "partial", "final", "excess"] {
         let mut step = tx.begin().await.unwrap();
+        if case == "partial" {
+            // A fresh reservation must see the new purchase revision.
+            raise_price(&mut step).await;
+        }
         let (state, rid, aid, hold) = reserve().fetch_one(&mut *step).await.unwrap();
+        assert_eq!((state.as_str(), hold), ("new", Some(105)));
         let (rid, aid) = (rid.unwrap(), aid.unwrap());
-        assert_eq!((state.as_str(), hold), ("new", Some(12)));
         let claim = |offset: i64| {
-            sqlx::query_scalar::<_,bool>("SELECT relay_hosted.claim_text($1,r.offer_id,r.id,r.attempt_id,r.workspace_id,
-            r.key_id,o.source_id,o.model,r.authority_epoch+$3,o.revision,r.held,r.send_tag,o.max_input_bytes,r.output_bound)
-            FROM relay_hosted.text_requests r JOIN relay_hosted.text_offers o ON o.id=r.offer_id WHERE r.id=$2")
-            .bind(origin).bind(rid).bind(offset)
+            sqlx::query_scalar::<_,String>("SELECT relay_hosted.claim_proxied_text_candidate($1,r.id,r.attempt_id,r.workspace_id,
+            r.key_id,o.source_id,o.model,r.authority_epoch+$3,o.revision,r.held,r.send_tag,o.max_input_bytes,r.output_bound,
+            i.id,m.purchase_revision,$4,3,3,i.proxy_ipv4)
+            FROM relay_hosted.text_requests r JOIN relay_hosted.text_offers o ON o.id=r.offer_id
+            JOIN relay_hosted.text_inventory i ON i.id=o.inventory_id
+            JOIN relay_hosted.text_model_rules m ON m.id=i.id WHERE r.id=$2")
+            .bind(origin).bind(rid).bind(offset).bind(&[7_u8;32][..])
         };
-        assert!(!claim(1).fetch_one(&mut *step).await.unwrap());
+        assert_eq!(claim(1).fetch_one(&mut *step).await.unwrap(), "denied");
         let purchase = || {
             sqlx::query_as::<_, (i64, i64, Option<String>)>(
                 "SELECT a.rate_revision,a.bound_micro_usd,p.valued_micro_usd::text
@@ -59,21 +81,19 @@ pub async fn check(
                 .unwrap()
                 .is_none()
         );
-        if case == "partial" {
-            sqlx::query(
-                "WITH price AS (
-                    INSERT INTO relay_hosted.text_purchase_rates(item,revision,input_rate,cached_rate,output_rate)
-                    SELECT id,purchase_revision+1,16,3,13 FROM relay_hosted.text_model_rules WHERE last_offer=$1
-                    RETURNING item,revision
-                 ) UPDATE relay_hosted.text_model_rules r SET purchase_revision=p.revision FROM price p WHERE r.id=p.item",
-            )
-            .bind(offer)
-            .execute(&mut *step)
-            .await
-            .unwrap();
+        if case == "repriced" {
+            // The new rate still fits the sale, but the old reservation
+            // never authorized it. No supplier obligation may be recorded.
+            raise_price(&mut step).await;
+            assert_eq!(claim(0).fetch_one(&mut *step).await.unwrap(), "denied");
+            let recorded = purchase().fetch_optional(&mut *step).await.unwrap();
+            assert!(recorded.is_none());
+            step.rollback().await.unwrap();
+            continue;
         }
-        assert!(claim(0).fetch_one(&mut *step).await.unwrap());
-        assert!(!claim(0).fetch_one(&mut *step).await.unwrap());
+        let result = claim(0).fetch_one(&mut *step).await.unwrap();
+        assert_eq!(result, "claimed:1", "{case}");
+        assert_eq!(claim(0).fetch_one(&mut *step).await.unwrap(), "denied");
         let (revision, bound) = if case == "partial" { (3, 103) } else { (2, 62) };
         assert_eq!(
             purchase().fetch_one(&mut *step).await.unwrap(),
@@ -121,7 +141,14 @@ pub async fn check(
         .await
         .unwrap();
         // Fractional disjoint lines are rounded once. Excess is never customer debt.
-        assert_eq!(amounts, if case == "final" { (8, 8) } else { (105, 12) });
+        assert_eq!(
+            amounts,
+            if case == "final" {
+                (66, 66)
+            } else {
+                (1327, 105)
+            }
+        );
         let expense = if case == "final" { "40" } else { "660" };
         assert_eq!(
             purchase().fetch_one(&mut *step).await.unwrap(),
@@ -145,7 +172,7 @@ pub async fn check(
     );
     let wallet:(i64,i64)=sqlx::query_as("SELECT available_micro_usd,reserved_micro_usd FROM relay_hosted.wallets WHERE workspace_id=$1")
         .bind(workspace).fetch_one(&mut *tx).await.unwrap();
-    assert_eq!(wallet, (8_800_000 - 8 - 12, 0));
+    assert_eq!(wallet, (8_800_000 - 66 - 105, 0));
     sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
         .execute(&mut *tx)
         .await

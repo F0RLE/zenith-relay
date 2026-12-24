@@ -3,6 +3,148 @@ use zenith_relay_hosted::config::{Config, validate_database_url};
 const EXAMPLE: &str = include_str!("../config.example.toml");
 
 #[test]
+fn boolean_switches_apply_to_the_selected_installation_without_changing_registration() {
+    use zenith_relay_core::providers::{chatgpt::OAuthClientKind, partner::Access};
+    let config = format!(
+        r#"{EXAMPLE}
+[network.auth]
+codex = false
+devin = true
+antigravity = false
+[[network.partner_oauth]]
+application = {{ provider = "devin", redirect_uri = "http://127.0.0.1:53218/callback", extra_usage_disabled = true }}
+pins = {{ "api.devin.ai" = "1.1.1.1" }}
+"#
+    );
+    let policy = Config::parse(&config).unwrap().network;
+    assert!(!policy.auth.account(OAuthClientKind::Codex));
+    assert!(policy.auth.account(OAuthClientKind::Siwc));
+    assert!(policy.partner_oauth[0].application.access == Access::Hosted);
+    let off = Config::parse(&config.replace("devin = true", "devin = false")).unwrap();
+    assert!(off.network.partner_oauth[0].application.access == Access::Off);
+    let legacy = Config::parse(&config.replace(
+        "antigravity = false",
+        "antigravity = true\nvertex = true\nopenrouter = true\nhuggingface = true",
+    ))
+    .unwrap();
+    assert_eq!(legacy.network.partner_oauth.len(), 1);
+    assert!(legacy.network.vertex_auth_ipv4.is_none());
+    assert!(legacy.network.openrouter_auth_ipv4.is_none());
+    assert!(legacy.network.huggingface_device.is_none());
+    assert!(Config::parse(&config.replace("devin = true", "devin = 1")).is_err());
+    assert!(Config::parse(&config.replace("codex = false", "codez = false")).is_err());
+}
+
+#[test]
+fn applications_resolve_without_switches_and_cannot_escalate_a_login_only_entry() {
+    use zenith_relay_core::providers::partner::Access;
+    assert!(
+        Config::parse(EXAMPLE)
+            .unwrap()
+            .network
+            .partner_oauth
+            .is_empty()
+    );
+    let parse =
+        |entry: &str| Config::parse(&format!("{EXAMPLE}\n[[network.partner_oauth]]\n{entry}"));
+    assert!(parse("application = { provider = 'kimi_ai' }").is_err());
+    assert!(parse("application = { provider = 'kimi_ai', access = 'off' }").is_ok());
+    let device = r#"
+application = { provider = "kimi_ai", access = "sign_in", client_id = "fixture" }
+pins = { "auth.kimi.ai" = "1.1.1.1" }
+"#;
+    assert!(parse(device).is_ok());
+    let automatic = device.replace("access = \"sign_in\", ", "");
+    let access = |text: &str| {
+        parse(text).unwrap().network.partner_oauth[0]
+            .application
+            .access
+    };
+    assert!(access(&automatic) == Access::Hosted);
+    assert!(
+        access(&automatic.replace("client_id", "extra_usage_disabled = true, client_id"))
+            == Access::Hosted
+    );
+    let hosted = device.replace("sign_in", "hosted");
+    assert!(parse(&hosted).is_ok());
+    assert!(access(&hosted) == Access::Hosted);
+    assert!(parse(&hosted.replace("client_id", "extra_usage_disabled = true, client_id")).is_ok());
+    assert!(parse(&device.replace("sign_in", "desktop")).is_err());
+    assert!(parse(&device.replace("auth.kimi.ai", "auth.kimi.com")).is_err());
+    assert!(parse(&device.replace("client_id", "client_secret")).is_err());
+    let browser = r#"
+application = { provider = "devin", access = "sign_in", redirect_uri = "http://127.0.0.1:53218/callback" }
+pins = { "api.devin.ai" = "1.1.1.1" }
+"#;
+    assert!(parse(browser).is_ok());
+    assert!(
+        access("application = { provider = 'devin' }\npins = { 'api.devin.ai' = '1.1.1.1' }")
+            == Access::Hosted
+    );
+    assert!(parse(&browser.replace("127.0.0.1", "example.invalid")).is_err());
+    assert!(parse(&browser.replace("sign_in", "hosted")).is_ok());
+}
+
+#[test]
+fn text_request_limits_are_separate_from_open_sockets_and_shared_permits() {
+    let defaults = Config::parse(EXAMPLE).unwrap().server.text_request_limits;
+    assert_eq!((defaults.per_worker, defaults.per_workspace), (None, None));
+    for (worker, space, valid) in [
+        (1, 1, true),
+        (64, 20, true),
+        (1024, 20, true),
+        (1025, 20, false),
+        (64, 21, true),
+        (8, 9, false),
+        (8, 0, false),
+        (0, 1, false),
+    ] {
+        let text = EXAMPLE.replace(
+            "[server]",
+            &format!("[server]\ntext_request_limits = {{ per_worker = {worker}, per_workspace = {space} }}"),
+        );
+        assert_eq!(Config::parse(&text).is_ok(), valid, "{worker}/{space}");
+    }
+}
+
+#[test]
+fn automatic_limits_accept_only_unambiguous_bounded_overrides() {
+    let parse = |fields: &str| Config::parse(&format!("{EXAMPLE}\n[server.limits]\n{fields}"));
+    let config = parse(
+        "max_concurrent_requests = 80\nmax_concurrent_per_workspace = 40\n\
+         max_queue_requests = 48\nmax_queue_memory_mb = 256\nmax_queue_wait_seconds = 5\n\
+         max_websocket_connections = 200\nmax_image_requests = 3\n\
+         max_token_count_requests = 6\nmax_requests_per_second = 500",
+    )
+    .unwrap();
+    let limits = config.server.text_request_limits;
+    assert_eq!(
+        (limits.per_worker, limits.per_workspace),
+        (Some(80), Some(40))
+    );
+    assert_eq!(limits.max_requests_per_second, Some(500));
+    assert!(parse("max_concurrent_requests = 1").is_ok());
+    for invalid in [
+        "max_queue_requests = 0",
+        "max_queue_memory_mb = 1025",
+        "max_queue_wait_seconds = 31",
+        "max_websocket_connections = 2049",
+        "max_image_requests = -1",
+        "max_token_count_requests = 0",
+        "max_requests_per_second = 0",
+        "max_concurrent_per_workspace = 2\nmax_concurrent_requests = 1",
+        "per_worker = 2\nmax_concurrent_requests = 3",
+        "max_request_per_second = 4",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+    let auto = Config::parse(EXAMPLE).unwrap();
+    assert!((2..=8).contains(&auto.database.max_connections));
+    let manual = EXAMPLE.replace("# max_connections = 4", "max_connections = 24");
+    assert_eq!(Config::parse(&manual).unwrap().database.max_connections, 24);
+}
+
+#[test]
 fn text_drain_defaults_and_has_bounded_overrides() {
     let field = "text_drain_seconds = 180";
     assert!(EXAMPLE.contains(field));
@@ -43,22 +185,38 @@ fn landing_activity_requires_explicit_opt_in() {
 }
 
 #[test]
-fn catalog_refresh_inherits_local_https_qualification_and_can_be_restricted() {
+fn catalog_refresh_requires_https_and_can_be_restricted() {
     let example = Config::parse(EXAMPLE).unwrap();
     assert!(example.server.catalog_refresh_sources.is_empty());
+    assert!(!example.server.source_balance_refresh);
+    let balances = |s: &str| s.replace("[server]", "[server]\nsource_balance_refresh=true");
+    assert!(Config::parse(&balances(EXAMPLE)).is_err());
     let src = "7a45d6d6-f58e-4f3f-8fc8-f91b2d16559f";
     let config = EXAMPLE.replace(
         "[server]",
         &format!("[server]\ncatalog_refresh_sources=['{src}']"),
     );
     assert!(Config::parse(&config).is_err());
-    let enabled = config.replace("[server]", "[server]\nweb_model_checks=true");
+    let enabled = config.replace("[server]", "[server]\nsource_catalog_refresh=true");
     assert!(Config::parse(&enabled).is_err());
     let https = enabled.replace("http://localhost:1443", "https://localhost:1443");
+    assert!(
+        Config::parse(&balances(&https))
+            .unwrap()
+            .server
+            .source_balance_refresh
+    );
     let automatic = https.replace(&format!("catalog_refresh_sources=['{src}']"), "");
     let automatic = Config::parse(&automatic).unwrap();
-    assert!(automatic.server.web_model_checks);
+    assert!(automatic.server.source_catalog_refresh);
     assert!(automatic.server.catalog_refresh_sources.is_empty());
+    let previous = https.replace("source_catalog_refresh=true", "web_model_checks=true");
+    assert!(
+        Config::parse(&previous)
+            .unwrap()
+            .server
+            .source_catalog_refresh
+    );
     assert_eq!(
         Config::parse(&https)
             .unwrap()
@@ -206,7 +364,7 @@ jwks_uri = "https://identity.example/jwks"
 fn example_is_closed_loopback_and_config_cannot_open_service() {
     let c = Config::parse(EXAMPLE).unwrap();
     assert!(c.server.bind.ip().is_loopback());
-    assert_eq!(c.branding.name, "Relay Hosted");
+    assert_eq!(c.branding.name, "Relay");
     for (before, after) in [
         ("bind = \"127.0.0.1", "bind = \"0.0.0.0"),
         ("http://localhost:1443", "http://example.org"),
@@ -216,10 +374,10 @@ fn example_is_closed_loopback_and_config_cannot_open_service() {
             "admin_rp_id = \"localhost\"",
             "admin_rp_id = \"another.example\"",
         ),
-        ("max_connections = 4", "max_connections = 0"),
+        ("# max_connections = 4", "max_connections = 0"),
         ("lock_timeout_ms = 1000", "lock_timeout_ms = 6000"),
         ("[database]", "[database]\nurl = \"not-a-secret\""),
-        ("name = \"Relay Hosted\"", "name = \"   \""),
+        ("name = \"Relay\"", "name = \"   \""),
         ("[server]", "[server]\nmode = \"live\""),
     ] {
         assert!(EXAMPLE.contains(before), "missing fixture value: {before}");
@@ -270,6 +428,26 @@ fn policy_links_are_optional_public_destinations_only() {
 }
 
 #[test]
+fn only_named_public_policy_texts_are_accepted_and_never_inlined_in_links() {
+    let with = |entry: &str| Config::parse(&format!("{EXAMPLE}\n[policies.documents]\n{entry}"));
+    let config = with("terms = 'One'\nrefunds = 'Two'\nprivacy = \"Three\\nFour\"").unwrap();
+    assert!(!config.policies.is_empty());
+    assert_eq!(
+        serde_json::to_value(config.policies).unwrap(),
+        serde_json::json!({})
+    );
+    for invalid in [
+        "support = 'Help'",
+        "copy = 'Other'",
+        "privacy = '   '",
+        "terms = \"Test\\u0000\"",
+        "refunds = 1",
+    ] {
+        assert!(with(invalid).is_err());
+    }
+}
+
+#[test]
 fn public_price_comparisons_require_a_model_exact_rates_and_a_source() {
     let settings = r#"
 [public_pricing]
@@ -281,6 +459,14 @@ source = "https://prices.example.org/text"
 expires_at_s = 1800000000
 "#;
     assert!(Config::parse(&format!("{EXAMPLE}\n{settings}")).is_ok());
+    let with_bands =
+        |bands: &str| Config::parse(&format!("{EXAMPLE}\n{settings}\nbands = [{bands}]"));
+    let band = r#"{after = 97531, input = "1", output = "20"}"#;
+    assert!(with_bands(band).is_ok());
+    assert!(with_bands(&format!("{band}, {band}")).is_err());
+    assert!(with_bands(&band.replace("97531", "0")).is_err());
+    assert!(with_bands(&band.replace("\"20\"", "\"1000000000000\"")).is_err());
+    assert!(with_bands(r#"{after = 97531, input = "1"}"#).is_err());
     for (before, after) in [
         ("provider/fixture-text", "invalid model"),
         ("\"0.300000000001\"", "0.3"),

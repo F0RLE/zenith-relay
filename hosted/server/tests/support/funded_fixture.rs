@@ -266,13 +266,18 @@ pub async fn run(
         }
     };
     let mut worker = ready(serve()).await;
-    let list = || {
-        http.get(format!("http://{bind}/v1/models"))
-            .bearer_auth(ak)
+    let models = async |key: &str| {
+        let response = http
+            .get(format!("http://{bind}/v1/models"))
+            .bearer_auth(key)
             .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let catalog = response.json::<Value>().await.unwrap();
+        catalog["data"].as_array().unwrap().clone()
     };
-    let models = |v: &Value| v["data"].as_array().unwrap().len();
-    assert_eq!(models(&list().await.unwrap().json().await.unwrap()), 0);
+    assert!(models(ak).await.is_empty());
     let file = c.temp.path().join("review.json");
     let profile = json!({"id":item,"scope":scope,"source":source,"source_label":"Test connection","endpoint":upstream_url,"model":"fixture-text",
         "provider_revision":1,"proxy_revision":1,"uses_proxy":true,"max_input_bytes":40000,"max_output_tokens":30000,
@@ -324,9 +329,30 @@ pub async fn run(
     assert_eq!(verified[0].label.as_deref(), Some("Test connection"));
     assert_eq!(verified[0].verified_models, ["fixture-text"]);
     assert_eq!((up.reads.load(SeqCst), up.probes.load(SeqCst)), (2, 1));
-    assert_eq!(models(&list().await.unwrap().json().await.unwrap()), 0);
+    assert!(models(ak).await.is_empty());
     let exchange = c.temp.path().join("checkpoints");
     fs::write(exchange.join("inventory-ready"), []).unwrap();
+    let body = json!({"model":"fixture-text","input":"x".repeat(40000),"max_output_tokens":30000});
+    let submit = |key: &str, op: &str, body: &Value| {
+        http.post(&url)
+            .bearer_auth(key)
+            .header("Idempotency-Key", op)
+            .header("X-Workspace-Id", b.to_string())
+            .json(body)
+            .send()
+    };
+    super::checkpoint(browser, &exchange.join("last-source-paused")).await;
+    let unavailable = submit(ak, "last-source-paused", &body).await.unwrap();
+    assert_eq!(unavailable.status(), 403);
+    assert!(!unavailable.headers().contains_key("x-request-id"));
+    assert_eq!(
+        unavailable.json::<Value>().await.unwrap()["error"]["code"],
+        "relay_model_unavailable"
+    );
+    assert!(models(ak).await.is_empty());
+    assert_eq!(up.sends.load(SeqCst), 0);
+    crate::payment::assert_wallet(admin, a, 10_000_000, 1).await;
+    fs::write(exchange.join("last-source-refused"), []).unwrap();
     super::checkpoint(browser, &exchange.join("rule-published")).await;
     let serving: Vec<(i64, bool, bool)> = sqlx::query_as(
         "SELECT c.revision,c.paused,num_nonnulls(c.confirmed_by_passkey_id,c.approval_id)=0
@@ -337,17 +363,32 @@ pub async fn run(
     .fetch_all(admin)
     .await
     .unwrap();
-    assert_eq!(serving, [(1, true, true), (2, false, true)]);
+    assert_eq!(
+        serving,
+        [
+            (1, true, true),
+            (2, false, true),
+            (3, true, true),
+            (4, false, true)
+        ]
+    );
     let offer: Uuid =
         sqlx::query_scalar("SELECT id FROM relay_hosted.active_text_listings WHERE item=$1")
             .bind(item)
             .fetch_one(admin)
             .await
             .unwrap();
-    let published = list().await.unwrap().json::<Value>().await.unwrap();
+    let published = models(ak).await;
     assert_eq!(
-        published["data"],
-        json!([{"id":"fixture-text","object":"model","max_input_bytes":40000,"max_output_tokens":30000}])
+        published,
+        [json!({
+            "id":"fixture-text","object":"model","max_input_bytes":40000,"max_output_tokens":30000,
+            "supported_endpoint_types":["responses"],"service_tiers":[],"relay_http_features":[],
+            "formats":{"input":["text"],"output":["text"]},
+            "context_tariff":{"revision":"1","usd_per_million":{
+                "input":"20.000000000000","cached":"20.000000000000","output":"40.000000000000"
+            }}
+        })]
     );
     assert_eq!((up.reads.load(SeqCst), up.probes.load(SeqCst)), (2, 1));
     let purchases = || {
@@ -361,15 +402,11 @@ pub async fn run(
         )
         .fetch_all(admin)
     };
-    let body = json!({"model":"fixture-text","input":"x".repeat(40000),"max_output_tokens":30000});
-    let submit = |key: &str, op: &str, body: &Value| {
-        http.post(&url)
-            .bearer_auth(key)
-            .header("Idempotency-Key", op)
-            .header("X-Workspace-Id", b.to_string())
-            .json(body)
-            .send()
-    };
+    let media = json!({"model":"fixture-text","max_output_tokens":16,
+        "input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.invalid/image"}]}]});
+    let unsupported = submit(ak, "unsupported-media", &media).await.unwrap();
+    assert_eq!(unsupported.status(), 400);
+    assert!(!unsupported.headers().contains_key("x-request-id"));
     // No funds and no grant are different refusals; neither sends nor reserves.
     assert_eq!(submit(bk, "one", &body).await.unwrap().status(), 402);
     let mut other = body.clone();
@@ -412,6 +449,12 @@ pub async fn run(
     );
     fs::write(exchange.join("first-hold"), []).unwrap();
     super::checkpoint(browser, &exchange.join("lower-price")).await;
+    // New clients see the updated tariff while the in-flight receipt stays on revision 1.
+    let mut repriced = published;
+    let tariff = &mut repriced[0]["context_tariff"];
+    tariff["revision"] = json!("2");
+    tariff["usd_per_million"]["input"] = json!("19.000000000001");
+    assert_eq!(models(ak).await, repriced);
     assert_eq!(purchases().await.unwrap(), [first_bound]);
     let mut equiv = body.clone();
     equiv["store"] = json!(false);
@@ -447,12 +490,33 @@ pub async fn run(
     assert_eq!(reply.headers()["x-request-id"], logical);
     fs::write(exchange.join("capture-finished"), []).unwrap();
     super::checkpoint(browser, &exchange.join("capture-checked")).await;
+    let (started, closed): (i64, i64) = sqlx::query_as(
+        "SELECT floor(extract(epoch FROM started_at)*1000)::bigint,
+                floor(extract(epoch FROM closed_at)*1000)::bigint
+         FROM relay_hosted.text_requests WHERE id=$1",
+    )
+    .bind(Uuid::parse_str(&logical).unwrap())
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    let rendered = exchange.join("usage-rendered");
+    super::checkpoint(browser, &rendered).await;
+    let times: [[i64; 2]; 2] = serde_json::from_slice(&fs::read(rendered).unwrap()).unwrap();
+    for (role, [held, posted]) in ["customer", "owner"].into_iter().zip(times) {
+        assert!(held >= started && posted >= closed && held < posted);
+        println!(
+            "live usage {role}: admission-to-row={}ms settlement-to-price={}ms",
+            held - started,
+            posted - closed
+        );
+    }
     assert_eq!(wallet().await.unwrap(), (8_800_000, 0));
     assert_eq!(up.sends.load(SeqCst), 1);
     // Lose the successful response body, restart, and repeat the operation.
     drop(reply);
     drop(worker);
     worker = ready(serve()).await;
+    assert_eq!(models(ak).await, repriced);
     let again = submit(ak, "one", &body).await.unwrap();
     assert_eq!(again.status(), 409);
     assert_eq!(again.headers()["x-request-id"], logical);
@@ -649,7 +713,7 @@ pub async fn run(
     .unwrap();
     fs::write(exchange.join("receipts-closed"), []).unwrap();
     super::checkpoint(browser, &exchange.join("withdrawn")).await;
-    assert_eq!(models(&list().await.unwrap().json().await.unwrap()), 0);
+    assert!(models(ak).await.is_empty());
     assert_eq!(submit(ak, "withdrawn", &body).await.unwrap().status(), 403);
     fs::write(exchange.join("withdrawal-seen"), []).unwrap();
     super::checkpoint(browser, &exchange.join("republished")).await;
@@ -659,7 +723,7 @@ pub async fn run(
         old_authority.is_none(),
         "resuming must not revive a withdrawn permit"
     );
-    assert_eq!(models(&list().await.unwrap().json().await.unwrap()), 1);
+    assert_eq!(models(ak).await.len(), 1);
 
     let second_source = Uuid::from_u128(2);
     vault
@@ -742,21 +806,34 @@ pub async fn run(
     ] {
         let reached = format!("catalog-order-{phase}");
         super::checkpoint(browser, &exchange.join(&reached)).await;
-        let catalog: Value = list()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ids: Vec<_> = catalog["data"]
-            .as_array()
-            .unwrap()
+        let catalog = models(bk).await;
+        let ids: Vec<_> = catalog
             .iter()
             .map(|item| item["id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, expected);
+        let restricted = models(ak).await;
+        assert_eq!(restricted.len(), 1);
+        assert_eq!(restricted[0]["id"], "fixture-text");
+        if phase == "custom" {
+            let request = json!({"model":"review-text","input":"test","max_output_tokens":16});
+            let denied = submit(ak, "model-not-on-key", &request).await.unwrap();
+            assert_eq!(denied.status(), 403);
+            assert!(!denied.headers().contains_key("x-request-id"));
+            assert_eq!(
+                denied.json::<Value>().await.unwrap()["error"]["code"],
+                "relay_model_unavailable"
+            );
+            assert_eq!(
+                submit(bk, "allowed-no-funds", &request)
+                    .await
+                    .unwrap()
+                    .status(),
+                402
+            );
+            assert_eq!(up.sends.load(SeqCst), 2);
+            assert_eq!(wallet().await.unwrap(), (8_800_000, 0));
+        }
         fs::write(exchange.join(format!("{reached}-verified")), []).unwrap();
     }
     super::checkpoint(browser, &exchange.join("review-awaits-supplier-removal")).await;
@@ -880,7 +957,7 @@ pub async fn run(
                 "fixed".into(),
                 "3.000000000000".into(),
                 "5.000000000000".into(),
-                "0.400000000000".into()
+                "0.500000000000".into()
             ),
             (
                 "model_markup".into(),
@@ -890,7 +967,7 @@ pub async fn run(
             ),
         ]
     );
-    assert_eq!(models(&list().await.unwrap().json().await.unwrap()), 1);
+    assert_eq!(models(ak).await.len(), 1);
     assert_eq!(up.sends.load(SeqCst), 2, "price edits do not send requests");
     // Start the next phase from durable state, with a fresh confirmation window.
     restart_web().await;
@@ -899,18 +976,18 @@ pub async fn run(
     let lifecycle: Vec<(String, bool, i64, bool)> = sqlx::query_as(
         "SELECT c.action,c.paused,c.inventory_epoch,num_nonnulls(c.confirmed_by_passkey_id,c.approval_id)=0
          FROM relay_hosted.source_serving_changes c
-         WHERE c.source_id=$1 AND c.revision>2 ORDER BY c.revision",
+         WHERE c.source_id=$1 AND c.revision>4 ORDER BY c.revision",
     ).bind(source).fetch_all(admin).await.unwrap();
     assert_eq!(
         lifecycle,
         [
-            ("park".into(), true, 3, true),
-            ("trash".into(), true, 4, true),
-            ("restore".into(), true, 5, true),
-            ("resume".into(), false, 5, true),
+            ("park".into(), true, 5, true),
+            ("trash".into(), true, 6, true),
+            ("restore".into(), true, 7, true),
+            ("resume".into(), false, 7, true),
         ]
     );
-    assert_eq!(models(&list().await.unwrap().json().await.unwrap()), 0);
+    assert!(models(ak).await.is_empty());
     up.omit_usage.store(true, SeqCst);
     let mut uncertain = profile.clone();
     uncertain["id"] = json!(Uuid::new_v4());
@@ -960,7 +1037,7 @@ pub async fn run(
     let rejected = qualify(&direct, "fixture_qualifier").await.unwrap();
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("check unavailable"));
-    assert_eq!(models(&list().await.unwrap().json().await.unwrap()), 0);
+    assert!(models(ak).await.is_empty());
     assert_eq!(
         submit(ak, "proxy-revoked", &body).await.unwrap().status(),
         403
@@ -1068,10 +1145,12 @@ pub async fn run(
     .await
     .unwrap();
     // Consecutive reconciliation failures stay grouped; the same worker retries.
-    sqlx::query("REVOKE EXECUTE ON FUNCTION relay_hosted.due_text() FROM fixture_inference")
-        .execute(admin)
-        .await
-        .unwrap();
+    sqlx::query(
+        "REVOKE EXECUTE ON FUNCTION relay_hosted.claim_text_recovery() FROM fixture_inference",
+    )
+    .execute(admin)
+    .await
+    .unwrap();
     let wait_reconciliation = |code, minimum| async move {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -1096,10 +1175,12 @@ pub async fn run(
     assert!(worker.0.try_wait().unwrap().is_none());
     fs::write(exchange.join("operations-failed"), []).unwrap();
     super::checkpoint(browser, &exchange.join("operations-failure-seen")).await;
-    sqlx::query("GRANT EXECUTE ON FUNCTION relay_hosted.due_text() TO fixture_inference")
-        .execute(admin)
-        .await
-        .unwrap();
+    sqlx::query(
+        "GRANT EXECUTE ON FUNCTION relay_hosted.claim_text_recovery() TO fixture_inference",
+    )
+    .execute(admin)
+    .await
+    .unwrap();
     wait_reconciliation("job_recovered", 1).await;
     assert!(worker.0.try_wait().unwrap().is_none());
     fs::write(exchange.join("operations-recovered"), []).unwrap();
@@ -1107,4 +1188,29 @@ pub async fn run(
     assert_eq!(wallet().await.unwrap(), (8_799_400, 0));
     assert_eq!(up.sends.load(SeqCst), 2);
     task.abort();
+}
+
+pub(super) async fn assert_after_refund(db: &PgPool, workspace: Uuid) {
+    // A refund returns unused credit. It is neither a reversal of the
+    // customer's generation charge nor a credit from the supplier.
+    let (revenue, costs): (i64, Vec<i64>) = sqlx::query_as(
+        "SELECT (SELECT sum(p.amount_micro_usd)::bigint
+                 FROM relay_hosted.journal_transactions j
+                 JOIN relay_hosted.journal_postings p ON p.transaction_id=j.id
+                 JOIN relay_hosted.ledger_accounts a ON a.id=p.account_id
+                 WHERE j.workspace_id=$1 AND a.account_kind='inference_revenue'),
+                ARRAY(SELECT v.valued_micro_usd::bigint FROM relay_hosted.text_requests r
+                      JOIN relay_hosted.text_purchase_attempts t USING(attempt_id)
+                      LEFT JOIN relay_hosted.text_purchase_results v USING(attempt_id)
+                      WHERE r.workspace_id=$1 ORDER BY v.valued_micro_usd)",
+    )
+    .bind(workspace)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    // Original charge, then the partial request net of its late correction.
+    assert_eq!(revenue, 1_200_000 + 4_000 - 3_400);
+    // Partial, completed and waived (but purchased) requests, respectively.
+    assert_eq!(costs, [160, 310_000, 420_000]);
+    crate::payment::assert_wallet(db, workspace, 10_000_000 - 2_000_000 - revenue, 18).await;
 }

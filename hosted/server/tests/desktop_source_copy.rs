@@ -4,6 +4,7 @@ mod browser;
 mod support;
 
 use reqwest::{Client, RequestBuilder, Response};
+use ring::{digest, hmac};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::{fs, time::Duration};
@@ -60,7 +61,9 @@ async fn review(
 async fn worker(vault: &Vault) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let local = format!("http://{}", listener.local_addr().unwrap());
-    let app = transfers::router(ORIGIN, vault.clone()).await.unwrap();
+    let app = transfers::configured_router(ORIGIN, vault.clone(), Some([1, 1, 1, 1].into()))
+        .await
+        .unwrap();
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (local, task)
 }
@@ -77,6 +80,30 @@ async fn state(response: Response) -> Value {
     assert!(!reply.to_string().contains("fixture-password"));
     assert!(!reply.to_string().contains(PROVIDER));
     reply["data"]["state"].clone()
+}
+
+// Migration 0136 preserves this mode only for installations already claimed.
+// A freshly paired device must not change a new installation's strict policy.
+async fn previously_claimed_installation(admin: &PgPool, iid: Uuid) {
+    let updated = sqlx::query(
+        "UPDATE relay_hosted.desktop_auth_policy p SET strict=false
+         FROM relay_hosted.installations i WHERE p.installation_id=i.id AND i.id=$1
+           AND i.setup_state='claimed' AND p.strict",
+    )
+    .bind(iid)
+    .execute(admin)
+    .await
+    .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+}
+
+async fn copy_denied(request: RequestBuilder) {
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), 401);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let reply: Value = response.json().await.unwrap();
+    assert_eq!(reply["error"]["code"], "copy_not_authorized");
+    assert!(reply.get("data").is_none());
 }
 
 async fn expire_waiting_copy(db: &PgPool, op: Uuid, submit: RequestBuilder) -> Response {
@@ -280,11 +307,15 @@ async fn copy_is_fenced_atomic_and_never_uses_the_read_grant_to_write() {
         .fetch_one(&bootstrap)
     };
     let body = format!("{PROVIDER}\n{PROXY}");
+    copy_denied(status()).await;
+    copy_denied(submit(body.clone())).await;
+    assert_eq!(count().await.unwrap(), 0);
+    previously_claimed_installation(&bootstrap, iid).await;
     assert_eq!(
         state(status().send().await.unwrap()).await,
         "awaiting_approval"
     );
-    assert_eq!(submit(body.clone()).send().await.unwrap().status(), 401);
+    copy_denied(submit(body.clone())).await;
     assert_eq!(
         review(
             &runtime,
@@ -484,9 +515,15 @@ async fn copy_is_fenced_atomic_and_never_uses_the_read_grant_to_write() {
             .header("content-type", "application/octet-stream")
             .body(format!("{PROVIDER}\n"))
     };
-    assert_eq!(
-        state(apply(&direct).send().await.unwrap()).await,
-        "committed"
+    let (first, duplicate) = tokio::join!(apply(&direct).send(), apply(&direct).send());
+    for reply in [first, duplicate] {
+        assert_eq!(state(reply.unwrap()).await, "committed");
+    }
+    assert!(
+        reopened
+            .read(direct.review().plan.source_id, Purpose::Provider, 1)
+            .await
+            .is_ok_and(|value| *value == PROVIDER.as_bytes())
     );
     assert!(
         vault
@@ -495,6 +532,7 @@ async fn copy_is_fenced_atomic_and_never_uses_the_read_grant_to_write() {
             .is_err()
     );
     check_proxy_inventory(&bootstrap, iid, owner, source).await;
+    check_web_uploads(&runtime, &reopened, &http, &local).await;
 
     let expired = new_key(None, Uuid::new_v4());
     assert_eq!(confirm(&expired, 3).await["state"], "applied");
@@ -536,6 +574,20 @@ async fn copy_is_fenced_atomic_and_never_uses_the_read_grant_to_write() {
         confirm(&revoked, passkey_revision(&bootstrap).await).await["state"],
         "applied"
     );
+    // Neither a retained receipt nor a still-valid approval bypasses a policy change.
+    sqlx::query("UPDATE relay_hosted.desktop_auth_policy SET strict=true WHERE installation_id=$1")
+        .bind(iid)
+        .execute(&bootstrap)
+        .await
+        .unwrap();
+    copy_denied(
+        http.get(format!("{local}{COPY_STATUS_PATH}"))
+            .bearer_auth(auth.as_str()),
+    )
+    .await;
+    copy_denied(apply(&revoked)).await;
+    assert_eq!(preview(&revoked).await["state"], "approved");
+    previously_claimed_installation(&bootstrap, iid).await;
     sqlx::query(
         "UPDATE relay_hosted.management_devices SET revoked_at=now(),revision=3 WHERE id=$1",
     )
@@ -567,36 +619,314 @@ async fn copy_is_fenced_atomic_and_never_uses_the_read_grant_to_write() {
     task.abort();
 }
 
+async fn check_web_uploads(runtime: &PgPool, vault: &Vault, http: &Client, worker: &str) {
+    let sign = |verifier: &[u8; 32], body: &str| {
+        let digest = digest::digest(&digest::SHA256, verifier);
+        let key = hmac::Key::new(hmac::HMAC_SHA256, verifier);
+        (digest, hmac::sign(&key, body.as_bytes()))
+    };
+    let post = async |path: &str, op: Uuid, verifier: &[u8; 32], body: &str| {
+        let response = http
+            .post(format!("{worker}/api/hosted/v1/transfer/{path}/{op}"))
+            .header("origin", ORIGIN)
+            .header("content-type", "application/octet-stream")
+            .bearer_auth(hex::encode(verifier))
+            .body(body.to_owned())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let status = response.status().as_u16();
+        let reply: Value = response.json().await.unwrap();
+        let text = reply.to_string();
+        assert!(!text.contains(PROVIDER) && !text.contains("fixture-password"));
+        (status, reply)
+    };
+    let inventory = || {
+        sqlx::query_scalar::<_, Value>("SELECT relay_hosted.owner_proxies($1,$2)")
+            .bind(ORIGIN)
+            .bind(SESSION.as_slice())
+            .fetch_one(runtime)
+    };
+
+    // The challenge is generated locally; never send an exchange to an issuer.
+    let marker = "Zenith Relay OpenRouter PKCE v1\n";
+    for (url, allowed) in [
+        ("https://openrouter.ai/api/v1", true),
+        ("https://other.example.test/v1", false),
+    ] {
+        let id = Uuid::new_v4();
+        let verifier = [43; 32];
+        let (digest, mac) = sign(&verifier, marker);
+        let approved: String = sqlx::query_scalar(
+            "SELECT relay_hosted.approve_web_source($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+        )
+        .bind(ORIGIN)
+        .bind(SESSION.as_slice())
+        .bind(id)
+        .bind("Synthetic PKCE")
+        .bind(url)
+        .bind(vec!["fixture-model"])
+        .bind(false)
+        .bind(digest.as_ref())
+        .bind(mac.as_ref())
+        .fetch_one(runtime)
+        .await
+        .unwrap();
+        assert_eq!(approved, "approved");
+        assert_eq!(post("intake", id, &[44; 32], marker).await.0, 401);
+        let (status, response) = post("intake", id, &verifier, marker).await;
+        assert_eq!(status, if allowed { 200 } else { 401 });
+        if allowed {
+            let prompt = &response["data"]["authorization"];
+            assert!(
+                prompt["authorizationUrl"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("https://openrouter.ai/auth?code_challenge=")
+            );
+            assert!(prompt["expiresInSeconds"].as_u64().unwrap() <= 120);
+            assert!(!response.to_string().contains("verifier"));
+        }
+        sqlx::query("SELECT relay_hosted.cancel_web_source($1,$2,$3)")
+            .bind(ORIGIN)
+            .bind(SESSION.as_slice())
+            .bind(id)
+            .execute(runtime)
+            .await
+            .unwrap();
+        assert_eq!(post("intake", id, &verifier, marker).await.0, 401);
+    }
+
+    let proxy_op = Uuid::new_v4();
+    let proxy_verifier = [41; 32];
+    let (digest, mac) = sign(&proxy_verifier, PROXY);
+    let approved: String =
+        sqlx::query_scalar("SELECT relay_hosted.approve_owner_proxy_import($1,$2,$3,$4,$5)")
+            .bind(ORIGIN)
+            .bind(SESSION.as_slice())
+            .bind(proxy_op)
+            .bind(digest.as_ref())
+            .bind(mac.as_ref())
+            .fetch_one(runtime)
+            .await
+            .unwrap();
+    assert_eq!(approved, "approved");
+    // A trailing newline changes the approved bytes, not the parsed proxy.
+    let (status, reply) = post("proxies", proxy_op, &proxy_verifier, &format!("{PROXY}\n")).await;
+    assert_eq!(status, 401);
+    assert_eq!(reply["error"]["code"], "proxy_import_not_authorized");
+    assert_eq!(inventory().await.unwrap()["items"], json!([]));
+    let (status, reply) = post("proxies", proxy_op, &proxy_verifier, PROXY).await;
+    assert_eq!(status, 200);
+    assert_eq!(reply["data"], json!({"added": 1, "duplicates": 0}));
+    assert_eq!(
+        post("proxies", proxy_op, &proxy_verifier, PROXY).await.0,
+        401
+    );
+    let row = inventory().await.unwrap()["items"][0].clone();
+    assert_eq!(row["endpoint"], "http://127.0.0.1:9080");
+    let proxy: Uuid = serde_json::from_value(row["id"].clone()).unwrap();
+
+    let source_op = Uuid::new_v4();
+    let source_verifier = [42; 32];
+    let body = format!("{PROVIDER}\nsaved:{proxy}");
+    let (digest, mac) = sign(&source_verifier, &body);
+    let approved: String =
+        sqlx::query_scalar("SELECT relay_hosted.approve_web_source($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+            .bind(ORIGIN)
+            .bind(SESSION.as_slice())
+            .bind(source_op)
+            .bind("Synthetic web source")
+            .bind(ENDPOINT)
+            .bind(vec!["fixture-model"])
+            .bind(true)
+            .bind(digest.as_ref())
+            .bind(mac.as_ref())
+            .fetch_one(runtime)
+            .await
+            .unwrap();
+    assert_eq!(approved, "approved");
+    let (status, reply) = post(
+        "intake",
+        source_op,
+        &source_verifier,
+        &format!("other-{body}"),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(reply["error"]["code"], "source_intake_conflict");
+    let (status, reply) = post("intake", source_op, &source_verifier, &body).await;
+    assert_eq!(status, 200);
+    assert_eq!(reply["data"]["state"], "saved");
+    let source: Uuid = serde_json::from_value(reply["data"]["source_id"].clone()).unwrap();
+    assert_eq!(
+        post("intake", source_op, &source_verifier, &body).await.0,
+        401
+    );
+    assert_eq!(inventory().await.unwrap()["items"][0]["source_count"], 1);
+    for (purpose, expected) in [(Purpose::Provider, PROVIDER), (Purpose::Proxy, PROXY)] {
+        assert_eq!(
+            &*vault.read(source, purpose, 1).await.unwrap(),
+            expected.as_bytes()
+        );
+    }
+
+    let configuration = async |tag: &[u8]| {
+        sqlx::query_scalar::<_, Option<Value>>(
+            "SELECT relay_hosted.owner_source_configuration($1,$2,$3)",
+        )
+        .bind(ORIGIN)
+        .bind(tag)
+        .bind(source)
+        .fetch_one(runtime)
+        .await
+        .unwrap()
+    };
+    assert_eq!(configuration(&[0; 32]).await, None);
+    assert_eq!(
+        configuration(&SESSION).await.unwrap(),
+        json!({"source_id":source,"revision":"0","label":"Synthetic web source","endpoint":ENDPOINT,
+            "proxied":true,"proxy_id":proxy,"route_editable":true})
+    );
+    let edit = async |op, body: &str, name: &str, url: &str, revision: i64, route: &str| {
+        let (digest, mac) = sign(&source_verifier, body);
+        sqlx::query_scalar::<_, String>(
+            "SELECT relay_hosted.approve_web_source_edit($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+        )
+        .bind(ORIGIN)
+        .bind(SESSION.as_slice())
+        .bind(op)
+        .bind(name)
+        .bind(url)
+        .bind(digest.as_ref())
+        .bind(mac.as_ref())
+        .bind(source)
+        .bind(revision)
+        .bind(route)
+        .fetch_one(runtime)
+        .await
+        .unwrap()
+    };
+    let receipt = async |op| {
+        sqlx::query_scalar::<_, Value>("SELECT relay_hosted.web_source_receipt($1,$2,$3)")
+            .bind(ORIGIN)
+            .bind(SESSION.as_slice())
+            .bind(op)
+            .fetch_one(runtime)
+            .await
+            .unwrap()
+    };
+    let rename = Uuid::new_v4();
+    let stale = Uuid::new_v4();
+    assert_eq!(
+        edit(rename, "\n", "Renamed", ENDPOINT, 0, "keep").await,
+        "approved"
+    );
+    assert_eq!(
+        edit(stale, "\n", "Stale", ENDPOINT, 0, "keep").await,
+        "approved"
+    );
+    assert_eq!(post("intake", rename, &source_verifier, "\n").await.0, 200);
+    assert_eq!(
+        receipt(rename).await,
+        json!({"state":"saved","operation_id":rename,"source_id":source})
+    );
+    assert_eq!(post("intake", stale, &source_verifier, "\n").await.0, 409);
+    assert_eq!(
+        edit(Uuid::new_v4(), "\n", "Stale", ENDPOINT, 0, "keep").await,
+        "conflict"
+    );
+    assert_eq!(
+        configuration(&SESSION).await.unwrap(),
+        json!({"source_id":source,"revision":"1","label":"Renamed","endpoint":ENDPOINT,
+            "proxied":true,"proxy_id":proxy,"route_editable":true})
+    );
+    assert_eq!(
+        &*vault.read(source, Purpose::Provider, 1).await.unwrap(),
+        PROVIDER.as_bytes()
+    );
+    assert_eq!(inventory().await.unwrap()["items"][0]["source_count"], 1);
+
+    let new_endpoint = "http://127.0.0.1:9082/v1";
+    let no_key = Uuid::new_v4();
+    assert_eq!(
+        edit(no_key, "\n", "Renamed", new_endpoint, 1, "keep").await,
+        "approved"
+    );
+    assert_eq!(post("intake", no_key, &source_verifier, "\n").await.0, 409);
+    let rotate = Uuid::new_v4();
+    let new_key = "synthetic-replacement-key";
+    let body = format!("{new_key}\n");
+    assert_eq!(
+        edit(rotate, &body, "Renamed", new_endpoint, 1, "direct").await,
+        "approved"
+    );
+    let (status, result) = post("intake", rotate, &source_verifier, &body).await;
+    assert_eq!(status, 200);
+    assert!(!result.to_string().contains(new_key));
+    assert_eq!(result["data"], receipt(rotate).await);
+    assert_eq!(
+        &*vault.read(source, Purpose::Provider, 2).await.unwrap(),
+        new_key.as_bytes()
+    );
+    assert!(vault.read(source, Purpose::Provider, 1).await.is_err());
+    assert!(vault.read(source, Purpose::Proxy, 1).await.is_err());
+    assert_eq!(inventory().await.unwrap()["items"][0]["source_count"], 0);
+    assert_eq!(
+        configuration(&SESSION).await.unwrap(),
+        json!({"source_id":source,"revision":"2","label":"Renamed","endpoint":new_endpoint,
+            "proxied":false,"proxy_id":null,"route_editable":true})
+    );
+    let unavailable = Uuid::new_v4();
+    assert_eq!(
+        edit(unavailable, &body, "Renamed", new_endpoint, 2, "keep").await,
+        "approved"
+    );
+    assert_eq!(vault.revoke(source, Purpose::Provider, 2).await.unwrap(), 3);
+    assert_eq!(
+        post("intake", unavailable, &source_verifier, &body).await.0,
+        409
+    );
+    assert_eq!(configuration(&SESSION).await.unwrap(), json!({}));
+    assert_eq!(vault.collect_unreferenced().await.unwrap(), 3);
+}
+
 async fn check_proxy_inventory(admin: &PgPool, iid: Uuid, owner: Uuid, copied: Uuid) {
     let mut tx = admin.begin().await.unwrap();
     let [trashed, revoked] = std::array::from_fn(|_| Uuid::new_v4());
+    let removed = Uuid::from_u128(1);
     // Lower IDs fill a page before the copied source. Filter before taking the cursor.
     sqlx::query(
         "WITH fixture AS (SELECT marker_digest FROM relay_hosted.vault_bindings WHERE installation_id=$1)
          INSERT INTO relay_hosted.connection_secret_slots
          (installation_id,connection_id,purpose,revision,generation,manifest_digest)
          SELECT $1::uuid,lpad(to_hex(n),32,'0')::uuid,'provider',1,gen_random_uuid(),marker_digest
-         FROM generate_series(1,40) n CROSS JOIN fixture
+         FROM generate_series(2,40) n CROSS JOIN fixture
          UNION ALL
-         SELECT $1,id,purpose,1,
-           CASE WHEN id<>$3 OR purpose='proxy' THEN gen_random_uuid() END,
-           CASE WHEN id<>$3 OR purpose='proxy' THEN marker_digest END
-         FROM unnest(ARRAY[$2,$3]::uuid[]) id CROSS JOIN unnest(ARRAY['provider','proxy']) purpose CROSS JOIN fixture",
+         SELECT $1,id,purpose,CASE WHEN id=$4 THEN 2 ELSE 1 END,
+           CASE WHEN id<>$4 AND (id<>$3 OR purpose='proxy') THEN gen_random_uuid() END,
+           CASE WHEN id<>$4 AND (id<>$3 OR purpose='proxy') THEN marker_digest END
+         FROM unnest(ARRAY[$2,$3,$4]::uuid[]) id CROSS JOIN unnest(ARRAY['provider','proxy']) purpose CROSS JOIN fixture",
     )
     .bind(iid)
     .bind(trashed)
     .bind(revoked)
+    .bind(removed)
     .execute(&mut *tx)
     .await
     .unwrap();
     sqlx::query(
         "INSERT INTO relay_hosted.source_serving_changes
-         (installation_id,source_id,revision,operation_id,actor,paused,changed_at,action)
-         VALUES ($1,$2,1,gen_random_uuid(),$3,true,now(),'trash')",
+         (installation_id,source_id,revision,operation_id,actor,paused,changed_at,action,inventory_epoch)
+         VALUES ($1,$2,1,gen_random_uuid(),$3,true,now(),'trash',1),
+                ($1,$4,1,gen_random_uuid(),$3,true,now(),'trash',1),
+                ($1,$4,2,gen_random_uuid(),$3,true,now(),'remove',2)",
     )
     .bind(iid)
     .bind(trashed)
     .bind(owner)
+    .bind(removed)
     .execute(&mut *tx)
     .await
     .unwrap();
@@ -618,7 +948,8 @@ async fn check_proxy_inventory(admin: &PgPool, iid: Uuid, owner: Uuid, copied: U
         .unwrap()
         .unwrap();
     assert_eq!(api["items"].as_array().unwrap().len(), 32);
-    assert!(!api["next_after"].is_null());
+    assert_eq!(api["items"][0]["id"], json!(Uuid::from_u128(2)));
+    assert_eq!(api["next_after"], json!(Uuid::from_u128(33)));
     assert!(
         api["items"]
             .as_array()
@@ -626,6 +957,14 @@ async fn check_proxy_inventory(admin: &PgPool, iid: Uuid, owner: Uuid, copied: U
             .iter()
             .all(|row| row["proxy_bound"] == false)
     );
+    let trash = read("trash", &SESSION, None)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(trash["items"].as_array().unwrap().len(), 1);
+    assert_eq!(trash["items"][0]["id"], json!(trashed));
+    assert_eq!(trash["next_after"], Value::Null);
     let page = read("proxies", &SESSION, None)
         .fetch_one(&mut *tx)
         .await
@@ -744,12 +1083,32 @@ async fn check_shared_proxy_bindings(
     assert_eq!(submit(&b, "").await, "conflict");
     assert!(stored(b_id).await.is_none());
     assert_eq!(submit(&a, PROXY).await, "committed");
+    let a_slot = stored(a_id).await.unwrap();
     assert_eq!(status(&b).await["data"]["reuse_proxy"], true);
+
+    let toggle_route_tag = || {
+        sqlx::query(
+            "UPDATE relay_hosted.desktop_copy_proxies
+             SET route_tag=set_byte(route_tag,0,get_byte(route_tag,0) # 1)
+             WHERE proxy_id=$1",
+        )
+        .bind(a_slot.0)
+        .execute(admin)
+    };
+    toggle_route_tag().await.unwrap();
+    assert_eq!(submit(&b, "").await, "conflict");
+    assert!(stored(b_id).await.is_none());
+    toggle_route_tag().await.unwrap();
+
     assert_eq!(submit(&b, "").await, "committed");
     assert_eq!(status(&b).await["data"]["reuse_proxy"], Value::Null);
-    let a_slot = stored(a_id).await.unwrap();
     assert_eq!(stored(b_id).await, Some(a_slot));
     assert_ne!(a_slot.0, binding);
+    let uploaded_again = approve(binding, PROXY).await;
+    let uploaded_id = uploaded_again.review().plan.source_id;
+    assert_eq!(submit(&uploaded_again, PROXY).await, "committed");
+    assert_eq!(stored(uploaded_id).await, Some(a_slot));
+    vault.revoke(uploaded_id, Purpose::Proxy, 1).await.unwrap();
 
     const OTHER: &str = "http://fixture-proxy:other-password@127.0.0.1:9080/";
     let mismatch = approve(binding, OTHER).await;
@@ -789,6 +1148,21 @@ async fn check_shared_proxy_bindings(
     vault.revoke(b_id, Purpose::Proxy, 1).await.unwrap();
     assert_eq!(vault.collect_unreferenced().await.unwrap(), 1);
     assert_eq!(submit(&mismatch, OTHER).await, "conflict");
+
+    let reopened = approve(binding, PROXY).await;
+    let reopened_id = reopened.review().plan.source_id;
+    assert_eq!(status(&reopened).await["data"]["reuse_proxy"], Value::Null);
+    assert_eq!(submit(&reopened, "").await, "conflict");
+    assert!(stored(reopened_id).await.is_none());
+    assert_eq!(submit(&reopened, PROXY).await, "committed");
+    let reopened_slot = stored(reopened_id).await.unwrap();
+    assert_eq!(reopened_slot.0, a_slot.0);
+    assert_ne!(reopened_slot.1, a_slot.1);
+    assert_eq!(
+        &*vault.read(reopened_id, Purpose::Proxy, 1).await.unwrap(),
+        PROXY.as_bytes()
+    );
+    assert!(stored(b_id).await.is_none());
     assert_eq!(stored(other_id).await, Some(other_slot));
     assert_eq!(vault.collect_unreferenced().await.unwrap(), 0);
 

@@ -154,6 +154,8 @@ async fn serve_fixture(mut socket: WebSocket<HttpStream>, state: Arc<Provider>, 
             gate.entered.notify_one();
             gate.release.notified().await;
         }
+        #[cfg(feature = "statement-metrics-tests")]
+        state.pause_reply(&body, true).await;
         let first = body["generate"] == false;
         let has_result = body["input"].as_array().is_some_and(|items| {
             items

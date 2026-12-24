@@ -109,7 +109,7 @@ pub async fn verify(
     let browser = || {
         let mut cmd = Command::new("bun");
         cmd.current_dir(&web)
-            .args(["tests/owner-passkey.mjs", origin])
+            .args(["tests/integration/owner-passkey.mjs", origin])
             .arg(get_file());
         cmd
     };

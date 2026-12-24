@@ -11,7 +11,6 @@ use zenith_relay_hosted::payments::refunds::{
     RefundError, pending_lookups, reconcile, submit_next,
 };
 
-const TOTAL: i64 = 10_000_000;
 const REFUND: i64 = 2_000_000;
 
 pub(super) async fn run(
@@ -21,7 +20,9 @@ pub(super) async fn run(
     browser: &mut Process,
     exchange: &Path,
     space: Uuid,
+    available: i64,
 ) {
+    let remaining = available - REFUND;
     let payment: Uuid = fs::read_to_string(exchange.join("checkout-confirmed"))
         .unwrap()
         .parse()
@@ -29,7 +30,7 @@ pub(super) async fn run(
     let merchant = Merchant::new(binding, payment.to_string());
     let worker = connect().await;
     let id = read_case(browser, exchange, "refund-requested").await;
-    assert_eq!(balances(admin, space).await, (TOTAL, 0, 0));
+    assert_eq!(balances(admin, space).await, (available, 0, 0));
     assert_eq!(submit_next(&worker, &merchant).await, Ok(None));
     assert!(
         pending_lookups(&worker, binding, None)
@@ -48,10 +49,7 @@ pub(super) async fn run(
     fs::write(exchange.join("refund-passkey-aged"), []).unwrap();
 
     assert_eq!(read_case(browser, exchange, "refund-approved").await, id);
-    assert_eq!(
-        balances(admin, space).await,
-        (TOTAL - REFUND, REFUND, REFUND)
-    );
+    assert_eq!(balances(admin, space).await, (remaining, REFUND, REFUND));
     let another_binding = Uuid::new_v4();
     assert!(
         pending_lookups(&worker, another_binding, None)
@@ -85,10 +83,7 @@ pub(super) async fn run(
     );
     assert!(matches!((one, two), (Ok(Some(a)), Ok(None)) | (Ok(None), Ok(Some(a))) if a==id));
     assert_eq!(merchant.submissions(), 1);
-    assert_eq!(
-        balances(admin, space).await,
-        (TOTAL - REFUND, REFUND, REFUND)
-    );
+    assert_eq!(balances(admin, space).await, (remaining, REFUND, REFUND));
     fs::write(exchange.join("refund-unknown"), []).unwrap();
     checkpoint(browser, &exchange.join("refund-read-unknown")).await;
     worker.close().await;
@@ -114,17 +109,14 @@ pub(super) async fn run(
         reconcile(&worker, &merchant, id).await,
         Err(RefundError::Mismatch)
     );
-    assert_eq!(
-        balances(admin, space).await,
-        (TOTAL - REFUND, REFUND, REFUND)
-    );
+    assert_eq!(balances(admin, space).await, (remaining, REFUND, REFUND));
     merchant.wrong_total.store(false, SeqCst);
     let (one, two) = tokio::join!(
         reconcile(&worker, &merchant, id),
         reconcile(&worker, &merchant, id)
     );
     assert_eq!((one, two), (Ok(()), Ok(())));
-    assert_eq!(balances(admin, space).await, (TOTAL - REFUND, 0, 0));
+    assert_eq!(balances(admin, space).await, (remaining, 0, 0));
     assert_eq!(merchant.submissions(), 1);
 
     let observation = |value: bool, minor: i64| {
@@ -150,19 +142,19 @@ pub(super) async fn run(
     assert_ne!(failed, id);
     assert_eq!(
         balances(admin, space).await,
-        (TOTAL - REFUND - 1_000_000, 1_000_000, 1_000_000)
+        (remaining - 1_000_000, 1_000_000, 1_000_000)
     );
     merchant.lose_reply.store(false, SeqCst);
     merchant.refuse.store(true, SeqCst);
     assert_eq!(submit_next(&worker, &merchant).await, Ok(Some(failed)));
     reconcile(&worker, &merchant, failed).await.unwrap();
     assert_eq!(merchant.submissions(), 2);
-    assert_eq!(balances(admin, space).await, (TOTAL - REFUND, 0, 0));
+    assert_eq!(balances(admin, space).await, (remaining, 0, 0));
     let closed: Vec<(Uuid, String, Vec<String>, Vec<i64>)> = sqlx::query_as(
         "SELECT j.refund_id,j.operation_kind,array_agg(a.account_kind ORDER BY p.sequence),
             array_agg(p.amount_micro_usd ORDER BY p.sequence)
          FROM relay_hosted.journal_transactions j JOIN relay_hosted.journal_postings p ON p.transaction_id=j.id
-         JOIN relay_hosted.ledger_accounts a ON a.id=p.account_id WHERE j.workspace_id=$1 AND j.payment_id IS NULL
+         JOIN relay_hosted.ledger_accounts a ON a.id=p.account_id WHERE j.workspace_id=$1 AND j.refund_id IS NOT NULL
          GROUP BY j.id ORDER BY j.created_at",
     ).bind(space).fetch_all(admin).await.unwrap();
     let posting = |case, kind: &str, to: &str, n: i64| {
@@ -201,7 +193,7 @@ pub(super) async fn run(
         ]
     );
     assert_eq!(submit_next(&worker, &merchant).await, Ok(None));
-    assert_eq!(balances(admin, space).await, (TOTAL - REFUND, 0, 0));
+    assert_eq!(balances(admin, space).await, (remaining, 0, 0));
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM relay_hosted.journal_transactions WHERE refund_id=$1"

@@ -1,17 +1,16 @@
-// Standalone child process with the pinned pgBackRest JSON command shapes.
-use std::{env, fs, path::Path, process::ExitCode};
+// Standalone child process with the pgBackRest listing and raw read shapes.
+use std::{env, fs, io::Write, path::Path, process::ExitCode};
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    let [cfg, repo, stanza, output, console, stderr, log, tail @ ..] = args.as_slice() else {
+    let [cfg, repo, stanza, console, stderr, log, tail @ ..] = args.as_slice() else {
         return ExitCode::FAILURE;
     };
-    if [*repo, *stanza, *output, *console, *stderr, *log]
+    if [*repo, *stanza, *console, *stderr, *log]
         != [
             "--repo=3",
             "--stanza=fixture",
-            "--output=json",
             "--log-level-console=off",
             "--log-level-stderr=off",
             "--log-level-file=off",
@@ -27,13 +26,30 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let file = match tail {
-        ["info"] => "info.json",
-        ["repo-ls", "backup/fixture/20261122-110000F/backup.manifest"] => "manifest.json",
-        [filter, "repo-ls", path]
-            if fs::read_to_string(root.join("wal-args")).ok().as_deref()
-                == Some(&format!("{filter}\n{path}")) =>
+        ["--output=json", "info"] => "info.json",
+        [
+            "--output=json",
+            "repo-ls",
+            "backup/fixture/20261122-110000F/backup.manifest",
+        ] => "manifest.json",
+        ["--output=json", "repo-ls", path]
+            if fs::read_to_string(root.join("wal-args")).ok().as_deref() == Some(*path) =>
         {
             "wal.json"
+        }
+        ["--raw", "repo-get", path] => {
+            let object = if *path == "backup/fixture/20261122-110000F/backup.manifest" {
+                "manifest.raw"
+            } else if fs::read_to_string(root.join("wal-path")).ok().as_deref() == Some(path) {
+                "wal.raw"
+            } else {
+                return ExitCode::FAILURE;
+            };
+            let Ok(data) = fs::read(root.join(object)) else {
+                return ExitCode::FAILURE;
+            };
+            std::io::stdout().write_all(&data).unwrap();
+            return ExitCode::SUCCESS;
         }
         _ => return ExitCode::FAILURE,
     };

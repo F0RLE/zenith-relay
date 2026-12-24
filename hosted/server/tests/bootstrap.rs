@@ -67,9 +67,10 @@ async fn empty_install_restart_and_fail_closed() {
         include_str!("../config.example.toml"),
     )
     .replace("1443", &port.to_string())
-    .replace("name = \"Relay Hosted\"", "name = \"Fixture Site\"")
+    .replace("name = \"Relay\"", "name = \"Fixture Site\"")
     .replace("# logo = \"logo.svg\"", "logo = \"logo.svg\"")
-    .replace("# terms =", "terms =");
+    .replace("# terms =", "terms =")
+        + "\n[policies.documents]\nprivacy = \"First line.\\nSecond line.\"";
     fs::write(&cfg, &toml).unwrap();
     let config = Config::parse(&toml).unwrap();
     let runtime = db::connect(&config, &c.dsn(RUNTIME)).await.unwrap();
@@ -250,11 +251,7 @@ async fn empty_install_restart_and_fail_closed() {
     let dist = match &bundle {
         Some(dir) if dir.join("web").is_dir() => Some(dir.join("web")),
         Some(_) => None,
-        None => match std::env::var_os("RELAY_HOSTED_TEST_WEB") {
-            Some(value) if value == "1" => Some(web.join("dist")),
-            Some(path) if Path::new(&path).is_absolute() => Some(path.into()),
-            _ => None,
-        },
+        None => support::fixture_files::operator_path(support::fixture_files::FixturePath::WebDist),
     };
     let serve = || {
         let mut cmd = c.cli(RUNTIME, &cfg);
@@ -307,7 +304,7 @@ async fn empty_install_restart_and_fail_closed() {
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(public["data"]["display_name"], "Relay Hosted");
+    assert_eq!(public["data"]["display_name"], "Relay");
     assert!(public["data"].get("logo_url").is_none());
     assert_eq!(
         http.get(format!("{alt}public/logo"))
@@ -358,11 +355,34 @@ async fn empty_install_restart_and_fail_closed() {
         assert_eq!(
             v,
             json!({"data":{"display_name":"Fixture Site","logo_url":logo_url,"login_methods":[],"studio_enabled":false,"registration_open":false,
-            "policy_links":{"terms":"https://docs.example.org/terms"}},
+            "policy_links":{"terms":"https://docs.example.org/terms"},"policy_documents":["privacy"]},
             "meta":{"api_version":"1","request_id":id}})
         );
     }
     assert_ne!(ids[0], ids[1]);
+    let policies = format!("{origin}/api/hosted/v1/public/policies");
+    let doc = http
+        .get(format!("{policies}/privacy"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(doc.status(), StatusCode::OK);
+    assert_eq!(doc.headers()["cache-control"], "no-store");
+    assert!(!doc.headers().contains_key("set-cookie"));
+    assert_eq!(
+        doc.json::<Value>().await.unwrap()["data"],
+        json!({"text":"First line.\nSecond line."})
+    );
+    for missing in ["terms", "support", "unknown"] {
+        assert_eq!(
+            http.get(format!("{policies}/{missing}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
     for headers in [
         ("cookie", "__Host-relay_customer=fixture"),
         ("authorization", "Bearer fixture"),
@@ -416,7 +436,7 @@ async fn empty_install_restart_and_fail_closed() {
         assert!(
             Command::new("bun")
                 .current_dir(&web)
-                .args(["tests/production-entry.mjs", &origin])
+                .args(["tests/integration/production-entry.mjs", &origin])
                 .status()
                 .expect("production browser test")
                 .success()

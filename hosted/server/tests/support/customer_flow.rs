@@ -42,6 +42,14 @@ pub(super) async fn checkpoint(browser: &mut Process, path: &Path) {
 }
 
 pub async fn journey(with_inference: bool) {
+    run_journey(with_inference, false).await;
+}
+
+pub async fn run_journey(with_inference: bool, runtime_workspace: bool) {
+    run_journey_mode(with_inference, runtime_workspace, "customer-identity").await;
+}
+
+pub async fn run_journey_mode(with_inference: bool, runtime_workspace: bool, mode: &str) {
     let c = Cluster::new();
     let admin = PgPool::connect(&c.dsn("fixture_boot")).await.unwrap();
     c.create_logins(
@@ -77,7 +85,8 @@ pub async fn journey(with_inference: bool) {
         );
     if with_inference {
         toml.push_str(
-            "\n[diagnostics.capture]\nmax_events=16\nmax_bytes=4096\nmax_events_per_second=16\n",
+            "\n[public_pricing]\nenabled=true\n\
+             [diagnostics.capture]\nmax_events=16\nmax_bytes=4096\nmax_events_per_second=16\n",
         );
     }
     fs::write(&cfg, &toml).unwrap();
@@ -86,6 +95,11 @@ pub async fn journey(with_inference: bool) {
         .await
         .unwrap();
     db::migrate(&migrator, &origin).await.unwrap();
+    if runtime_workspace {
+        db::enable_runtime_workspace(&migrator, &origin)
+            .await
+            .unwrap();
+    }
     sqlx::raw_sql(
         "GRANT USAGE ON SCHEMA relay_hosted TO fixture_runtime,fixture_setup;
          GRANT SELECT ON relay_hosted.closed_installation,relay_hosted._sqlx_migrations TO fixture_runtime,fixture_setup;
@@ -119,9 +133,7 @@ pub async fn journey(with_inference: bool) {
         fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).unwrap();
     }
     let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let dist = std::env::var_os("RELAY_HOSTED_TEST_WEB")
-        .filter(|path| Path::new(path).is_absolute())
-        .map_or_else(|| web.join("dist"), Into::into);
+    let dist = support::fixture_files::browser_dist();
     let http = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(3))
@@ -142,13 +154,18 @@ pub async fn journey(with_inference: bool) {
     let mut browser = Process(
         Command::new("bun")
             .current_dir(&web)
-            .arg("tests/owner-passkey.mjs")
+            .arg("tests/integration/owner-passkey.mjs")
             .arg(&origin)
             .arg(code)
-            .arg("customer-identity")
+            .arg(mode)
             .arg(&issuer)
             .arg(&exchange)
             .arg(if with_inference { "funded" } else { "identity" })
+            .arg(if runtime_workspace {
+                "runtime"
+            } else {
+                "reviewed"
+            })
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -166,13 +183,15 @@ pub async fn journey(with_inference: bool) {
     .await
     .unwrap();
     let serve = || {
+        let mut command = c.cli("fixture_runtime", &cfg);
+        command.env("ZENITH_RELAY_HOSTED_DIGEST_KEY_FILE", &key_file);
+        if with_inference {
+            command.env("ZENITH_RELAY_HOSTED_REFERRAL_BPS", "0");
+        } else {
+            command.env_remove("ZENITH_RELAY_HOSTED_REFERRAL_BPS");
+        }
         Process(
-            c.cli("fixture_runtime", &cfg)
-                .env("ZENITH_RELAY_HOSTED_DIGEST_KEY_FILE", &key_file)
-                .env(
-                    "ZENITH_RELAY_HOSTED_REFERRAL_BPS",
-                    if with_inference { "0" } else { "500" },
-                )
+            command
                 .arg("serve")
                 .arg("--web-dist")
                 .arg(&dist)
@@ -183,16 +202,25 @@ pub async fn journey(with_inference: bool) {
     let mut server = serve();
     let config_url = format!("{origin}/api/hosted/v1/public/config");
     support::ready(&mut server, &http, &config_url).await;
+    if mode == "customer-totp" {
+        checkpoint(&mut browser, &exchange.join("totp-checked")).await;
+        assert!(browser.0.wait().unwrap().success());
+        drop(server);
+        c.stop();
+        return;
+    }
     let paired = device::pair(&mut browser, &exchange, &origin, &admin).await;
-    checkpoint(&mut browser, &exchange.join("review")).await;
     let counts = || {
         sqlx::query_as::<_,(i64,i64,i64,i64)>(
         "SELECT (SELECT count(*) FROM relay_hosted.users), (SELECT count(*) FROM relay_hosted.workspaces),
          (SELECT count(*) FROM relay_hosted.wallets), (SELECT count(*) FROM relay_hosted.identity_candidates)",
     ).fetch_one(&admin)
     };
-    assert_eq!(counts().await.unwrap(), (1, 0, 0, 2));
-    fs::write(exchange.join("approve"), []).unwrap();
+    if !runtime_workspace {
+        checkpoint(&mut browser, &exchange.join("review")).await;
+        assert_eq!(counts().await.unwrap(), (1, 0, 0, 2));
+        fs::write(exchange.join("approve"), []).unwrap();
+    }
     let runtime = db::connect(&config, &c.dsn("fixture_runtime"))
         .await
         .unwrap();
@@ -218,15 +246,23 @@ pub async fn journey(with_inference: bool) {
         )
         .fetch_one(&admin)
     };
-    assert_eq!(confirmations().await.unwrap(), (1, 1));
+    assert_eq!(
+        confirmations().await.unwrap(),
+        (1, i64::from(!runtime_workspace))
+    );
     payment::assert_wallet(&admin, a, 0, 0).await;
     payment::assert_wallet(&admin, b, 0, 0).await;
-    let worker = db::connect(&config, &c.dsn("fixture_payments"))
-        .await
-        .unwrap();
+    let payments = async || {
+        db::connect(&config, &c.dsn("fixture_payments"))
+            .await
+            .unwrap()
+    };
+    let worker = payments().await;
     let mut merchant =
         payment::Adapter::new(&admin, "sandbox", payment::Adapter::signing_key()).await;
-    if with_inference {
+    // Keep the reviewed-scope control independent of checkout. The persistent
+    // workspace follows one payment through inference, a refund and restart.
+    if with_inference && !runtime_workspace {
         payment::invoice(&admin, a, merchant.binding, "customer-top-up", 10_000_000).await;
         let rejected = merchant.paid("paid", "customer-top-up").tamper();
         assert_eq!(
@@ -253,11 +289,7 @@ pub async fn journey(with_inference: bool) {
     } else {
         checkout::run(
             &admin,
-            (worker, async || {
-                db::connect(&config, &c.dsn("fixture_payments"))
-                    .await
-                    .unwrap()
-            }),
+            (worker, &payments),
             &origin,
             &merchant,
             &mut browser,
@@ -270,15 +302,12 @@ pub async fn journey(with_inference: bool) {
     if !with_inference {
         refunds::run(
             &admin,
-            async || {
-                db::connect(&config, &c.dsn("fixture_payments"))
-                    .await
-                    .unwrap()
-            },
+            &payments,
             merchant.binding,
             &mut browser,
             &exchange,
             a,
+            10_000_000,
         )
         .await;
     }
@@ -295,7 +324,7 @@ pub async fn journey(with_inference: bool) {
         qualified_workspace(&admin, &origin, &original)
             .await
             .unwrap(),
-        Some(a)
+        None
     );
     assert_eq!(
         qualified_workspace(&admin, &origin, &replacement)
@@ -304,6 +333,8 @@ pub async fn journey(with_inference: bool) {
         Some(a)
     );
     for query in [
+        "SELECT key_id FROM relay_hosted.customer_key_rotations",
+        "SELECT relay_hosted.customer_key_for_operation(gen_random_uuid(),gen_random_uuid())",
         "SELECT verifier FROM relay_hosted.management_devices",
         "SELECT id FROM relay_hosted.customer_sessions",
         "SELECT operation_id FROM relay_hosted.customer_access_changes",
@@ -349,8 +380,8 @@ pub async fn journey(with_inference: bool) {
     );
     fs::write(exchange.join("keys-verified"), []).unwrap();
     assert!(
-        !sqlx::query_scalar::<_, bool>(
-            "SELECT has_function_privilege('relay_hosted.own_active_customer_sessions(relay_hosted.customer_sessions,timestamptz)', 'EXECUTE')",
+        sqlx::query_scalar::<_, bool>(
+            "SELECT to_regprocedure('relay_hosted.read_customer_sessions(text,uuid,bytea,bytea)') IS NULL",
         )
         .fetch_one(&runtime)
         .await
@@ -379,21 +410,20 @@ pub async fn journey(with_inference: bool) {
         )
         .await;
         fs::write(exchange.join("charge-complete"), []).unwrap();
-    } else {
-        let request = exchange.join("age-customer-session");
-        checkpoint(&mut browser, &request).await;
-        let id: Uuid = fs::read_to_string(request).unwrap().parse().unwrap();
-        let aged = sqlx::query(
-            "UPDATE relay_hosted.customer_sessions SET last_seen_at=clock_timestamp()-interval '31 minutes'
-             WHERE id=$1 AND workspace_id=$2",
-        )
-        .bind(id)
-        .bind(a)
-        .execute(&admin)
-        .await
-        .unwrap();
-        assert_eq!(aged.rows_affected(), 1);
-        fs::write(exchange.join("customer-session-aged"), []).unwrap();
+        if runtime_workspace {
+            payment::assert_wallet(&admin, a, 8_799_400, 14).await;
+            refunds::run(
+                &admin,
+                &payments,
+                merchant.binding,
+                &mut browser,
+                &exchange,
+                a,
+                8_799_400,
+            )
+            .await;
+            funded::assert_after_refund(&admin, a).await;
+        }
     }
     checkpoint(&mut browser, &exchange.join("restart")).await;
     assert_eq!(
@@ -434,10 +464,10 @@ pub async fn journey(with_inference: bool) {
         let after = inventory
             .next_after
             .expect("cursor for the remaining sources");
-        assert_eq!(
-            paired.connections(Some(after)).await.unwrap().items.len(),
-            2
-        );
+        let tail = paired.connections(Some(after)).await.unwrap();
+        assert_eq!(tail.items.len(), 1);
+        assert_eq!(tail.items[0].label.as_deref(), Some("Test connection"));
+        assert!(tail.next_after.is_none());
     } else {
         assert!(inventory.next_after.is_none());
     }
@@ -483,7 +513,26 @@ pub async fn journey(with_inference: bool) {
             .fetch_one(&admin)
     };
     let sessions_before_expiry = session_count().await.unwrap();
-    let candidates_after_pause = if with_inference {
+    let candidates_after_pause = if runtime_workspace {
+        fs::write(exchange.join("check-maintenance"), []).unwrap();
+        checkpoint(&mut browser, &exchange.join("maintenance-read")).await;
+        let state: (String, bool, bool, i64, i64, bool) = sqlx::query_as(
+            "SELECT mode,runtime_enabled,customer_api_enabled,revision,admission_epoch,
+                 qualification_scope_ref IS NOT DISTINCT FROM
+                     (SELECT id FROM relay_hosted.configuration_revisions WHERE reason_code='initialize_runtime')
+             FROM relay_hosted.service_control",
+        ).fetch_one(&admin).await.unwrap();
+        // Turning customer API admission off and on fences requests without changing the service revision.
+        assert_eq!(state, ("qualification".into(), true, true, 4, 6, true));
+        assert_eq!(confirmations().await.unwrap(), (3, 2));
+        assert_eq!(counts().await.unwrap(), (3, 2, 2, 0));
+        assert!(browser.0.wait().unwrap().success());
+        funded::assert_after_refund(&admin, a).await;
+        payment::assert_wallet(&admin, b, 0, 0).await;
+        drop(server);
+        c.stop();
+        return;
+    } else if with_inference {
         fs::write(exchange.join("check-maintenance"), []).unwrap();
         checkpoint(&mut browser, &exchange.join("maintenance-read")).await;
         assert_eq!(counts().await.unwrap(), (3, 2, 2, 2));

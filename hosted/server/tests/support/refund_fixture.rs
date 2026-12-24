@@ -18,6 +18,7 @@ pub struct Merchant {
     pub refuse: AtomicBool,
     pub wrong_total: AtomicBool,
     pub lookups: AtomicUsize,
+    pub interrupt_after_effect: Option<tokio::sync::Notify>,
     effects: Mutex<HashMap<Uuid, (i64, bool)>>,
 }
 
@@ -30,6 +31,7 @@ impl Merchant {
             refuse: false.into(),
             wrong_total: false.into(),
             lookups: 0.into(),
+            interrupt_after_effect: None,
             effects: Mutex::default(),
         }
     }
@@ -74,6 +76,10 @@ impl RefundAdapter for Merchant {
                 .is_none(),
             "merchant operation must never be submitted twice"
         );
+        if let Some(interrupt) = &self.interrupt_after_effect {
+            interrupt.notify_one();
+            return std::future::pending().await;
+        }
         if self.lose_reply.load(SeqCst) {
             RefundObservation::Uncertain
         } else {

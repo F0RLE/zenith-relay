@@ -133,9 +133,9 @@ BEGIN
     ASSERT result->>'available_micro_usd'='130000000';
 
     SET LOCAL ROLE fixture_runtime;
-    ASSERT relay_hosted.change_owner_referrals(origin,admin_tag,gen_random_uuid(),'promo',sponsor,NULL,800,NULL,
+    ASSERT relay_hosted.change_owner_referrals(origin,admin_tag,gen_random_uuid(),'promo',sponsor,800,NULL,
         NULL,NULL,NULL,NULL,NULL,NULL)='fresh_required';
-    ASSERT relay_hosted.change_owner_referrals(origin,admin_tag,gen_random_uuid(),'promo',sponsor,NULL,800,NULL,
+    ASSERT relay_hosted.change_owner_referrals(origin,admin_tag,gen_random_uuid(),'promo',sponsor,800,NULL,
         '\x42',1,0,false,false,deadline)='applied';
     promo:=(relay_hosted.read_customer_referrals(origin,provider,binding,sponsor_session,500)->'promo'->>'code')::uuid;
     RESET ROLE;
@@ -154,5 +154,5 @@ BEGIN
     ASSERT NOT has_function_privilege('fixture_runtime',
         'relay_hosted.record_referral_payment_evidence(uuid,text,text,bigint,boolean,bigint)','EXECUTE');
     ASSERT NOT has_function_privilege('fixture_payment',
-        'relay_hosted.change_owner_referrals(text,bytea,uuid,text,uuid,text,bigint,uuid,bytea,bigint,bigint,boolean,boolean,bigint)','EXECUTE');
+        'relay_hosted.change_owner_referrals(text,bytea,uuid,text,uuid,bigint,text,bytea,bigint,bigint,boolean,boolean,bigint)','EXECUTE');
 END $$;

@@ -3,13 +3,7 @@ mod support;
 use fixture_files::{FixturePath, executable, operator_path};
 use reqwest::{Certificate, Client, StatusCode};
 use sqlx::PgPool;
-use std::{
-    fs,
-    net::TcpListener,
-    path::Path,
-    process::{Command, Stdio},
-    time::Duration,
-};
+use std::{fs, net::TcpListener, path::Path, process::Command, time::Duration};
 use support::{Cluster, Process, fixture_files, port, ready};
 use zenith_relay_hosted::{config::Config, db, setup};
 
@@ -25,7 +19,7 @@ async fn install_owner_enters_admin_without_a_second_sign_in() {
     let cluster = Cluster::new();
     let root = cluster.temp.path();
     let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let dist = operator_path(FixturePath::WebDist).unwrap();
+    let dist = operator_path(FixturePath::WebDist).expect("set RELAY_HOSTED_TEST_WEB");
     let caddy = executable(FixturePath::Caddy);
     assert!(dist.join("index.html").is_file());
     let boot = PgPool::connect(&cluster.dsn("fixture_boot")).await.unwrap();
@@ -52,6 +46,9 @@ async fn install_owner_enters_admin_without_a_second_sign_in() {
         .await
         .unwrap();
     db::migrate(&migrator, &origin).await.unwrap();
+    db::enable_runtime_workspace(&migrator, &origin)
+        .await
+        .unwrap();
     sqlx::raw_sql(
         "GRANT USAGE ON SCHEMA relay_hosted TO fixture_runtime;
          GRANT SELECT ON relay_hosted.closed_installation, relay_hosted._sqlx_migrations TO fixture_runtime;",
@@ -99,6 +96,8 @@ async fn install_owner_enters_admin_without_a_second_sign_in() {
         format!(
             "# relay-rollout-v1 blue fixture -\n\
              (relay-intake) {{\n\treverse_proxy @intake 127.0.0.1:{}\n}}\n\
+             (relay-copy) {{\n}}\n\
+             (relay-inference) {{\n}}\n\
              (relay-route-marker) {{\n\
              \theader /api/hosted/v1/public/config X-Relay-Installation fixture-installation\n}}\n\
              (relay-private-probes) {{\n\trespond 404\n}}\n\
@@ -139,8 +138,8 @@ async fn install_owner_enters_admin_without_a_second_sign_in() {
     }
     #[cfg(not(unix))]
     fs::create_dir(&codes).unwrap();
+    #[cfg(not(unix))]
     let setup_port = port();
-    let setup_config = Config::parse(&config(&origin, setup_port)).unwrap();
     #[cfg(unix)]
     let upstream = format!("unix/{}", root.join("setup.sock").display());
     #[cfg(not(unix))]
@@ -176,7 +175,6 @@ async fn install_owner_enters_admin_without_a_second_sign_in() {
                 routes.to_string_lossy().replace('\\', "/"),
             )
             .env("XDG_CONFIG_HOME", root)
-            .stderr(Stdio::null())
             .spawn()
             .unwrap(),
     );
@@ -213,6 +211,10 @@ async fn install_owner_enters_admin_without_a_second_sign_in() {
     })
     .await
     .expect("the owner fixture did not become ready over HTTPS");
+    let status_page = https.get(format!("{origin}/status")).send().await.unwrap();
+    assert_eq!(status_page.status(), StatusCode::OK);
+    let content_type = status_page.headers()["content-type"].to_str().unwrap();
+    assert!(content_type.starts_with("text/html"));
     for path in [
         "/setup/owner",
         "/setup/recovery",
@@ -243,7 +245,7 @@ async fn install_owner_enters_admin_without_a_second_sign_in() {
         .unwrap();
     fs::write(&cert_path, cert.to_pem().unwrap()).unwrap();
 
-    let setup_db = db::connect(&setup_config, &cluster.dsn("fixture_setup"))
+    let setup_db = db::connect(&c, &cluster.dsn("fixture_setup"))
         .await
         .unwrap();
     let setup = tokio::spawn({
@@ -252,15 +254,14 @@ async fn install_owner_enters_admin_without_a_second_sign_in() {
         let socket = root.join("setup.sock");
         async move {
             #[cfg(unix)]
-            let result =
-                setup::run_installer(&setup_config, &setup_db, &dist, &codes, &socket).await;
+            let result = setup::run_installer(&c, &setup_db, &dist, &codes, &socket).await;
             #[cfg(not(unix))]
-            let result = setup::run(
-                &setup_config,
+            let result = setup::run_local_browser(
+                &c,
                 &setup_db,
                 &dist,
                 &codes,
-                setup::OwnerOperation::Install,
+                ([127, 0, 0, 1], setup_port).into(),
             )
             .await;
             result
@@ -271,7 +272,7 @@ async fn install_owner_enters_admin_without_a_second_sign_in() {
     let mut browser = Process(
         Command::new("bun")
             .current_dir(web)
-            .args(["tests/installer-owner.mjs", &origin])
+            .args(["tests/integration/installer-owner.mjs", &origin])
             .arg(&code)
             .arg(&cert_path)
             .spawn()
@@ -299,7 +300,7 @@ async fn install_owner_enters_admin_without_a_second_sign_in() {
     .fetch_one(&boot)
     .await
     .unwrap();
-    assert_eq!(counts, (1, 1, 0, "setup".into()));
+    assert_eq!(counts, (1, 1, 0, "qualification".into()));
     drop(normal);
     cluster.stop();
 }

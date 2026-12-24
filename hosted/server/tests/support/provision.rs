@@ -67,10 +67,28 @@ pub(super) async fn verify(vault: &Vault, db: &PgPool, runtime: &PgPool) {
         vault.read(source, Purpose::Proxy, 1).await.err(),
         Some(Error::Stale)
     );
+
+    let reserved = Uuid::new_v4();
+    let direct_op = Uuid::new_v4();
+    vault.put(reserved, Purpose::Proxy, 0, proxy).await.unwrap();
+    let try_direct = || vault.provision_api(direct_op, reserved, provider, ImportRoute::Direct);
+    assert_eq!(try_direct().await, Err(Error::Conflict));
+    assert_eq!(vault.revoke(reserved, Purpose::Proxy, 1).await, Ok(2));
+    assert_eq!(try_direct().await, Err(Error::Conflict));
+    assert_eq!(
+        vault
+            .provision_api(direct_op, reserved, provider, ImportRoute::Proxy(proxy))
+            .await,
+        Err(Error::Conflict)
+    );
+    assert_eq!(
+        vault.read(reserved, Purpose::Provider, 1).await.err(),
+        Some(Error::Stale)
+    );
     let direct = Uuid::new_v4();
     assert_eq!(
         vault
-            .provision_api(Uuid::new_v4(), direct, provider, ImportRoute::Direct)
+            .provision_api(direct_op, direct, provider, ImportRoute::Direct)
             .await,
         Ok(Created)
     );

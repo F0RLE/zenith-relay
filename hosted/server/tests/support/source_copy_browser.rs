@@ -108,7 +108,7 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
         .replace("127.0.0.1:1443", &format!("127.0.0.1:{web_port}"))
         .replace(
             "[server]",
-            "[server]\nweb_api_intake = true\nweb_model_checks = true",
+            "[server]\nweb_api_intake = true\nsource_catalog_refresh = true",
         );
     let conf = root.join("copy.toml");
     fs::write(&conf, &toml).unwrap();
@@ -129,14 +129,11 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
         .build()
         .unwrap();
     let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let dist = std::env::var_os("RELAY_HOSTED_TEST_WEB")
-        .map(std::path::PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| web.join("dist"));
+    let dist = crate::support::fixture_files::browser_dist();
     let _edge = Process(
         Command::new("bun")
             .current_dir(&web)
-            .arg("tests/source-copy-edge.mjs")
+            .arg("tests/integration/source-copy-edge.mjs")
             .args([
                 edge_port.to_string(),
                 web_port.to_string(),
@@ -182,7 +179,7 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
             .current_dir(&web)
             .env("RELAY_TEST_EDGE_CERT", &cert)
             .env("NODE_EXTRA_CA_CERTS", &cert)
-            .arg("tests/owner-passkey.mjs")
+            .arg("tests/integration/owner-passkey.mjs")
             .arg(&origin)
             .arg(code)
             .arg("source-copy")
@@ -191,6 +188,12 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
             .unwrap(),
     );
     wait_exit(&mut setup).await;
+    let (iid, owner): (Uuid, Uuid) =
+        sqlx::query_as("SELECT id,owner_user_id FROM relay_hosted.installations")
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    super::previously_claimed_installation(&admin, iid).await;
     let mut web_server = Process(
         c.cli("fixture_runtime", &conf)
             .arg("serve")
@@ -216,11 +219,6 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
         )
     };
     let mut worker = start_worker();
-    let (iid, owner): (Uuid, Uuid) =
-        sqlx::query_as("SELECT id,owner_user_id FROM relay_hosted.installations")
-            .fetch_one(&admin)
-            .await
-            .unwrap();
     let device = Uuid::new_v4();
     let target = Destination::parse(&format!(
         "{origin}/admin/connections#relay-device={iid}.{device}"
@@ -426,36 +424,10 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
         0
     );
 
-    checkpoint(&mut browser, &exchange.join("simulate-check-interruption")).await;
-    let abandoned: Uuid = fs::read_to_string(exchange.join("simulate-check-interruption"))
-        .unwrap()
-        .parse()
-        .unwrap();
     let qp = db::connect(&config, &c.dsn("fixture_qualifier"))
         .await
         .unwrap();
-    let take = || {
-        sqlx::query_scalar::<_, Option<serde_json::Value>>(
-            "SELECT relay_hosted.take_web_model_check($1)",
-        )
-        .bind(&origin)
-        .fetch_one(&qp)
-    };
-    let (left, right) = tokio::join!(take(), take());
-    let taken: Vec<_> = [left.unwrap(), right.unwrap()]
-        .into_iter()
-        .flatten()
-        .collect();
-    assert_eq!(taken.len(), 1);
-    assert_eq!(taken[0]["id"], abandoned.to_string());
-    sqlx::query("UPDATE relay_hosted.web_model_checks SET started_at=clock_timestamp()-interval '2 minutes' WHERE operation_id=$1")
-        .bind(abandoned).execute(&admin).await.unwrap();
-    assert!(
-        take().await.unwrap().is_none(),
-        "claimed checks never run again"
-    );
-
-    checkpoint(&mut browser, &exchange.join("start-model-worker")).await;
+    checkpoint(&mut browser, &exchange.join("start-catalog-worker")).await;
     assert_eq!(
         web_route.counts(),
         [0, 0, 0],
@@ -483,16 +455,9 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
         .unwrap();
     assert_eq!(
         web_route.counts(),
-        [3, 1, 0],
-        "discovery, one successful check and one catalog-only rejection used the saved proxy"
+        [1, 0, 0],
+        "catalog discovery used the saved proxy without generation"
     );
-    let wire: String =
-        sqlx::query_scalar("SELECT wire_api FROM relay_hosted.text_inventory WHERE source_id=$1")
-            .bind(source)
-            .fetch_one(&admin)
-            .await
-            .unwrap();
-    assert_eq!(wire, "gemini");
     drop(qualifier);
     let take_refresh = |ids: Vec<Uuid>| {
         sqlx::query_scalar::<_, Option<serde_json::Value>>(
@@ -526,10 +491,54 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
     assert!(worker.0.try_wait().unwrap().is_none());
     assert_eq!(
         web_route.counts(),
-        [6, 1, 0],
+        [4, 0, 0],
         "scheduled work only reads the saved catalog"
     );
     drop(worker);
+    let profile = root.join("operator-qualification.json");
+    let source_label: String = sqlx::query_scalar(
+        "SELECT label FROM relay_hosted.web_source_intakes WHERE (installation_id,source_id)=($1,$2)",
+    )
+    .bind(iid)
+    .bind(source)
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    fs::write(
+        &profile,
+        serde_json::to_vec(&serde_json::json!({
+            "id": Uuid::new_v4(), "scope": scope, "source": source,
+            "source_label": source_label, "endpoint": web_route.endpoint, "model": "fixture-text",
+            "provider_revision": 1, "proxy_revision": 1, "uses_proxy": true,
+            "max_input_bytes": 4000, "max_output_tokens": 64, "tokens_per_byte": 1, "overhead_tokens": 0,
+            "close_after_s": 65, "valid_for_s": 3600,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut operator = Process(
+        c.cli("fixture_qualifier", &conf)
+            .args(["qualify-text", "--profile"])
+            .arg(&profile)
+            .arg("--vault-dir")
+            .arg(&vault_dir)
+            .env("ZENITH_RELAY_HOSTED_VAULT_KEY_FILE", &vault_key)
+            .env(
+                "ZENITH_RELAY_HOSTED_VAULT_DATABASE_URL_FILE",
+                c.role_file("fixture_vault"),
+            )
+            .spawn()
+            .unwrap(),
+    );
+    wait_exit(&mut operator).await;
+    assert_eq!(web_route.counts(), [5, 1, 0]);
+    let wire: String =
+        sqlx::query_scalar("SELECT wire_api FROM relay_hosted.text_inventory WHERE source_id=$1")
+            .bind(source)
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    assert_eq!(wire, "gemini");
     assert_eq!(reschedule().await.unwrap().rows_affected(), 1);
     let (one, two) = tokio::join!(take_refresh(Vec::new()), take_refresh(Vec::new()));
     let leases: Vec<_> = [one.unwrap(), two.unwrap()].into_iter().flatten().collect();
@@ -644,7 +653,7 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
     );
     assert_eq!(
         web_route.counts(),
-        [6, 1, 0],
+        [5, 1, 0],
         "parking and subsequent reads do not probe"
     );
 
@@ -656,6 +665,18 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
     let stored_proxy = web_vault.read(source, Purpose::Proxy, 1).await.unwrap();
     assert!(stored_key.as_slice() == PROVIDER.as_bytes());
     assert!(stored_proxy.as_slice() == web_route.proxy.as_bytes());
+    let (saved_id, bound_source): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT p.id,b.source_id FROM relay_hosted.owner_saved_proxies p
+         JOIN relay_hosted.owner_proxy_sources b ON (b.installation_id,b.proxy_id)=(p.installation_id,p.id)
+         WHERE p.label='Stored fixture proxy'",
+    )
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    for id in [saved_id, bound_source] {
+        let route = web_vault.read(id, Purpose::Proxy, 1).await.unwrap();
+        assert!(route.as_slice() == web_route.proxy.as_bytes());
+    }
     let routes: (bool, bool, bool) = sqlx::query_as(
         "SELECT relay_hosted.source_copy_route($1,$2,$3,true),
             relay_hosted.source_copy_route($1,$2,$3,false),
@@ -669,13 +690,16 @@ async fn owner_reviews_one_https_copy_and_the_worker_keeps_its_authenticated_pro
     .await
     .unwrap();
     assert_eq!(routes, (true, false, false));
-    let created: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM relay_hosted.web_source_intakes WHERE committed_at IS NOT NULL",
+    let created: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT source_id FROM relay_hosted.web_source_intakes
+         WHERE committed_at IS NOT NULL AND edit_target IS NULL ORDER BY source_id",
     )
-    .fetch_one(&admin)
+    .fetch_all(&admin)
     .await
     .unwrap();
-    assert_eq!(created, 1);
+    let mut expected = [source, bound_source];
+    expected.sort_unstable();
+    assert_eq!(created, expected);
 
     route
         .verify(&c, &config, scope, &plan, &vault_dir, &vault_key)

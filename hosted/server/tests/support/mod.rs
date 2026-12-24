@@ -46,19 +46,23 @@ impl Cluster {
 }
 
 pub async fn ready(child: &mut Process, client: &reqwest::Client, url: &str) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    let mut observation = "no response".to_owned();
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            assert!(child.0.try_wait().unwrap().is_none(), "serve exited early");
-            if let Ok(r) = client.get(url).send().await
-                && r.status().is_success()
-            {
-                return;
-            }
+            let status = child.0.try_wait().unwrap();
+            assert!(status.is_none(), "serve exited early: {status:?}");
+            observation = match client.get(url).send().await {
+                Ok(response) if response.status().is_success() => return,
+                Ok(response) => format!("HTTP {}", response.status()),
+                Err(error) if error.is_timeout() => "HTTP request timed out".into(),
+                Err(error) if error.is_connect() => "connection failed".into(),
+                Err(_) => "HTTP request failed".into(),
+            };
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     })
-    .await
-    .expect("serve readiness");
+    .await;
+    assert!(result.is_ok(), "serve readiness: {observation}");
 }
 
 #[allow(dead_code)]
