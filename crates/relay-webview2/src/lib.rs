@@ -1,19 +1,64 @@
 #![cfg(windows)]
 
+mod messages;
+mod navigation;
+pub use messages::{post_web_message, read_host_cookie, receive_web_messages};
+pub use navigation::{InitialNavigation, watch_initial_navigation};
+
 use webview2_com::{
     ContextMenuRequestedEventHandler,
     Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, ICoreWebView2, ICoreWebView2_11,
-        ICoreWebView2ContextMenuRequestedEventArgs, ICoreWebView2Controller,
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT,
+        ICoreWebView2, ICoreWebView2_3, ICoreWebView2_11, ICoreWebView2_13,
+        ICoreWebView2ContextMenuRequestedEventArgs, ICoreWebView2Controller, ICoreWebView2Profile3,
+        ICoreWebView2Settings4,
     },
-    take_pwstr,
+    TrySuspendCompletedHandler, take_pwstr,
 };
 use windows_core::{Interface, PWSTR, Result};
+
+/// Pause a hidden view without ending its browser session.
+pub fn suspend_hidden_view(webview: &ICoreWebView2) -> Result<()> {
+    let suspendable = webview.cast::<ICoreWebView2_3>()?;
+    let done = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+    // SAFETY: Called on the controller's owning thread after hiding it.
+    unsafe { suspendable.TrySuspend(&done) }
+}
 
 pub fn enable_controller_edit_menu(controller: &ICoreWebView2Controller) -> Result<()> {
     // SAFETY: Called on the controller's UI thread with a live WebView2 controller.
     let webview = unsafe { controller.CoreWebView2()? };
     enable_edit_menu(&webview)
+}
+
+pub fn configure_sign_in_controller(controller: &ICoreWebView2Controller) -> Result<()> {
+    // SAFETY: Called on the controller's UI thread with a live WebView2 controller.
+    let webview = unsafe { controller.CoreWebView2()? };
+    configure_sign_in(&webview)
+}
+
+/// Only for isolated sign-in profiles, before navigating to the provider.
+/// Tracking prevention applies to the entire profile, not just this view.
+pub fn configure_sign_in(webview: &ICoreWebView2) -> Result<()> {
+    // SAFETY: The caller owns the live view on its UI thread. All interfaces
+    // are queried and used synchronously on that same thread.
+    unsafe {
+        let settings = webview.Settings()?.cast::<ICoreWebView2Settings4>()?;
+        settings.SetIsPasswordAutosaveEnabled(false)?;
+        settings.SetIsGeneralAutofillEnabled(false)?;
+        let profile = webview.cast::<ICoreWebView2_13>()?.Profile()?;
+        let mut private = windows_core::BOOL::default();
+        profile.IsInPrivateModeEnabled(&mut private)?;
+        if !private.as_bool() {
+            return Err(windows_core::Error::from_hresult(windows_core::HRESULT(
+                0x80070005u32 as i32,
+            )));
+        }
+        let profile = profile.cast::<ICoreWebView2Profile3>()?;
+        profile
+            .SetPreferredTrackingPreventionLevel(COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT)?;
+    }
+    enable_edit_menu(webview)
 }
 
 /// Enable WebView2's native menu with only built-in text editing commands.
