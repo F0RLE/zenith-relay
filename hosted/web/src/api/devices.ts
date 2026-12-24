@@ -1,5 +1,5 @@
-import { control, isUnixSeconds as stamp, record, uuidText } from "./control";
-import { confirmDesktopAction } from "./ownerSession";
+import { control, isNonNilUuid, isUnixSeconds as stamp, record } from "./control";
+import { confirmDesktopAction } from "./owner/ownerSession";
 
 export const desktopReadScopes = ["overview.read", "usage.read"] as const;
 export type DesktopReadScope = typeof desktopReadScopes[number];
@@ -12,11 +12,10 @@ export interface PairedDevice {
 }
 export interface DeviceList { installation_id: string; items: PairedDevice[] }
 const fail = (): never => { throw new Error("Invalid device response"); };
-const id = (s: unknown): s is string => typeof s === "string" && s.length === 36 && uuidText.test(s) && s !== "00000000-0000-0000-0000-000000000000";
 export const validDeviceLabel = (s: string) =>
   !!s && s === s.trim() && new TextEncoder().encode(s).length <= 64 && !/\p{Cc}/u.test(s);
 export const validDeviceApproval = (device: string, s: string) =>
-  id(device) && s.length === 109 && s.startsWith(`review1.${device}.`) && /^[0-9a-f]{64}$/.test(s.slice(-64));
+  isNonNilUuid(device) && s.length === 109 && s.startsWith(`review1.${device}.`) && /^[0-9a-f]{64}$/.test(s.slice(-64));
 function parseReadScopes(value: unknown): DesktopReadScope[] {
   if (!Array.isArray(value)) return fail();
   const scopes = desktopReadScopes.filter(scope => value.includes(scope));
@@ -24,10 +23,10 @@ function parseReadScopes(value: unknown): DesktopReadScope[] {
   return scopes;
 }
 export function parseDevices(data: unknown, origin: string): DeviceList {
-  if (!record(data) || data.origin !== origin || !id(data.installation_id) || !Array.isArray(data.items) || data.items.length > 32) return fail();
+  if (!record(data) || data.origin !== origin || !isNonNilUuid(data.installation_id) || !Array.isArray(data.items) || data.items.length > 32) return fail();
   const seen = new Set<string>();
   const items = data.items.map((v: unknown): PairedDevice => {
-    if (!record(v) || !id(v.id) || seen.has(v.id) || v.scope !== "connections.read" || typeof v.label !== "string" ||
+    if (!record(v) || !isNonNilUuid(v.id) || seen.has(v.id) || v.scope !== "connections.read" || typeof v.label !== "string" ||
       !validDeviceLabel(v.label) || !stamp(v.expires_at_s) ||
       (v.last_used_at_s !== null && !stamp(v.last_used_at_s)) || typeof v.revision !== "string" || !["1","2","3"].includes(v.revision) ||
       (v.state !== "pending" && v.state !== "active" && v.state !== "revoked" && v.state !== "expired") ||
